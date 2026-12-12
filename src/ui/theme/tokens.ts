@@ -55,8 +55,30 @@ export function createUiFontSizer(settings: Pick<ReaderStyleSettings, 'uiFontSca
   return (size: number) => Math.round(size * settings.uiFontScale);
 }
 
-export function textSizeStyle(fontSize: number, lineHeight = Math.round(fontSize * 1.4)) {
+function defaultLineHeight(fontSize: number) {
+  return Math.round(fontSize * 1.4);
+}
+
+export function textSizeStyle(fontSize: number, lineHeight = defaultLineHeight(fontSize)) {
   return { fontSize, lineHeight, includeFontPadding: false } as const;
+}
+
+export function createUiTypography(settings: Pick<ReaderStyleSettings, 'uiFontFamily' | 'uiFontScale'>) {
+  const fontFamily = fontFamilyValue(settings.uiFontFamily);
+  const size = createUiFontSizer(settings);
+
+  function text(color: string, points: number, lineHeight?: number) {
+    const fontSize = size(points);
+    return {
+      color,
+      fontFamily,
+      fontSize,
+      lineHeight: lineHeight === undefined ? defaultLineHeight(fontSize) : size(lineHeight),
+      includeFontPadding: false
+    } as const;
+  }
+
+  return { fontFamily, size, text };
 }
 
 export const topicListSpacing = {

@@ -4,9 +4,20 @@ import {
   buildDiscourseSearchQuery,
   discourseSearchFilterError,
   filterSearchResponseItems,
+  parseSearchExpression,
   searchFilterSummary
 } from './searchFilters';
-import type { Category } from './models';
+import type { Category, SearchTopic } from './models';
+
+const topic: SearchTopic = {
+  source: 'linuxdo',
+  id: '1',
+  title: 'Hello VPS',
+  author: '山月',
+  authorId: 'reader_one',
+  url: 'https://example.com/1',
+  createdAt: '2026-05-20T00:00:00.000Z'
+};
 
 const categories: Category[] = [
   { source: 'linuxdo', id: '4', name: '开发调优', slug: 'dev' },
@@ -205,22 +216,37 @@ describe('Android search site filters', () => {
     );
   });
 
-  it('keeps child-category results returned by a linux.do parent-category search', () => {
-    const items = [
-      { title: '父分类主题', categoryId: '4' },
-      { title: '子分类主题', categoryId: '15' }
-    ];
-
-    expect(filterSearchResponseItems(items, { ...DEFAULT_SEARCH_FILTERS.linuxdo, category: '4' }, '主题')).toEqual(
-      items
+  it('keeps both the linux.do nickname and account searchable for local exclusion terms', () => {
+    const items = [topic, { ...topic, source: 'nodeseek' as const }];
+    expect(filterSearchResponseItems(items, undefined, parseSearchExpression('VPS -山月')).items).toEqual([]);
+    expect(filterSearchResponseItems(items, undefined, parseSearchExpression('VPS -READER_ONE')).items).toEqual(
+      items.slice(1)
     );
   });
 
+  it('keeps child-category results returned by a linux.do parent-category search', () => {
+    const items = [
+      { ...topic, title: '父分类主题', categoryId: '4' },
+      { ...topic, title: '子分类主题', categoryId: '15' }
+    ];
+
+    expect(
+      filterSearchResponseItems(
+        items,
+        { ...DEFAULT_SEARCH_FILTERS.linuxdo, category: '4' },
+        parseSearchExpression('主题')
+      ).items
+    ).toEqual(items);
+  });
+
   it('preserves Discourse title search phrases and inline filters', () => {
-    const items = [{ title: 'red fox today' }, { title: 'different topic' }];
+    const items = [
+      { ...topic, title: 'red fox today' },
+      { ...topic, title: 'different topic' }
+    ];
     const filter = { ...DEFAULT_SEARCH_FILTERS.linuxdo, scope: 'title' as const };
     for (const query of ['red fox', '"red fox"', '"red fox" before:2026-01-01']) {
-      expect(filterSearchResponseItems(items, filter, query)).toEqual(items.slice(0, 1));
+      expect(filterSearchResponseItems(items, filter, parseSearchExpression(query)).items).toEqual(items.slice(0, 1));
     }
   });
 });

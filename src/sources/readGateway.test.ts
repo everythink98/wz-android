@@ -28,6 +28,22 @@ import { recoverReadNetworkRuntime } from '@/platform/network/networkProxy';
 
 afterEach(() => setDiagnosticWriter(null));
 
+function testReading(scope: () => string | null = () => 'alice') {
+  return createDiscourseReadingRuntime({ queryClient: new QueryClient(), scope, send: async () => undefined });
+}
+
+function confirmedReadingSession(source: SessionSource, identityKey = 'alice', sessionEpoch = 1) {
+  return {
+    source,
+    authenticated: true,
+    identityTrust: 'confirmed' as const,
+    identityKey,
+    sessionEpoch,
+    authSurfaceOpen: false,
+    sourceEnabled: true
+  };
+}
+
 it.each([
   { name: 'anonymous page', user: null, actual: '/post-42-1', postId: 42, accepted: false },
   { name: 'different member', user: 8, actual: '/post-42-1', postId: 42, accepted: false },
@@ -831,11 +847,7 @@ describe('source gateway reads', () => {
   it.each(['target', 'start'] as const)(
     'merges topic progress and individual read floors from the existing %s reply request',
     async (kind) => {
-      const reading = createDiscourseReadingRuntime({
-        queryClient: new QueryClient(),
-        scope: () => 'alice',
-        send: async () => undefined
-      });
+      const reading = testReading();
       let privateMessage = false;
       const posts = [1, 2, 3].map((floor) => ({
         id: floor + 10,
@@ -868,15 +880,7 @@ describe('source gateway reads', () => {
         fetcher,
         anonymousFetcher: fetcher,
         nodeSeekUserAgent: () => 'test',
-        readSessionRuntimeSnapshot: (source) => ({
-          source,
-          authenticated: true,
-          identityTrust: 'confirmed',
-          identityKey: 'alice',
-          sessionEpoch: 1,
-          authSurfaceOpen: false,
-          sourceEnabled: true
-        })
+        readSessionRuntimeSnapshot: confirmedReadingSession
       });
       const request = {
         source: 'linuxdo' as const,
@@ -915,11 +919,7 @@ describe('source gateway reads', () => {
 
   it('merges account reading only at the authenticated gateway boundary and ignores anonymous read flags', async () => {
     let authenticated = true;
-    const reading = createDiscourseReadingRuntime({
-      queryClient: new QueryClient(),
-      scope: () => (authenticated ? 'alice' : null),
-      send: async () => undefined
-    });
+    const reading = testReading(() => (authenticated ? 'alice' : null));
     const fetcher = vi.fn(
       async () =>
         new Response(
@@ -958,11 +958,7 @@ describe('source gateway reads', () => {
   });
 
   it('deduplicates overlapping reading batches without treating missing IDs as unread', async () => {
-    const reading = createDiscourseReadingRuntime({
-      queryClient: new QueryClient(),
-      scope: () => 'alice',
-      send: async () => undefined
-    });
+    const reading = testReading();
     const replies = [Promise.withResolvers<Response>(), Promise.withResolvers<Response>()];
     const fetcher = vi.fn(async () => replies[fetcher.mock.calls.length - 1].promise);
     const gateway = createReadGateway({
@@ -970,15 +966,7 @@ describe('source gateway reads', () => {
       fetcher,
       anonymousFetcher: fetcher,
       nodeSeekUserAgent: () => 'test',
-      readSessionRuntimeSnapshot: (source) => ({
-        source,
-        authenticated: true,
-        identityTrust: 'confirmed',
-        identityKey: 'alice',
-        sessionEpoch: 1,
-        authSurfaceOpen: false,
-        sourceEnabled: true
-      })
+      readSessionRuntimeSnapshot: confirmedReadingSession
     });
     const first = gateway.getReadingBatch(['1', '2']);
     const second = gateway.getReadingBatch(['2', '3']);
@@ -1018,15 +1006,7 @@ describe('source gateway reads', () => {
       fetcher,
       anonymousFetcher: fetcher,
       nodeSeekUserAgent: () => 'test',
-      readSessionRuntimeSnapshot: (source) => ({
-        source,
-        authenticated: true,
-        identityTrust: 'confirmed',
-        identityKey: account.id,
-        sessionEpoch: account.epoch,
-        authSurfaceOpen: false,
-        sourceEnabled: true
-      })
+      readSessionRuntimeSnapshot: (source) => confirmedReadingSession(source, account.id, account.epoch)
     });
     return {
       queryClient,
@@ -1718,6 +1698,24 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
     ...extra
   });
 
+  function backfillGateway(
+    reading: ReturnType<typeof createDiscourseReadingRuntime>,
+    fetcher: Fetcher,
+    options: Partial<
+      Pick<Parameters<typeof createReadGateway>[0], 'getEnabledSources' | 'readSessionRuntimeSnapshot'>
+    > = {}
+  ) {
+    return createReadGateway({
+      reading,
+      fetcher,
+      anonymousFetcher: fetcher,
+      linuxDoUserAgent: () => 'test-ua',
+      nodeSeekUserAgent: () => 'test-ua',
+      readSessionRuntimeSnapshot: confirmedReadingSession,
+      ...options
+    });
+  }
+
   const seedLocalProgress = (reading: ReturnType<typeof createDiscourseReadingRuntime>, topicId: string) => {
     reading.observe(
       [{ topicId, lastReadPostNumber: 3, highestPostNumber: 5, readPostNumbers: [1, 3] }],
@@ -1753,11 +1751,7 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
 
   it('skips reading backfill for explicitly unseen single-site feed topics while keeping identical pages, pins, floors, and cursors', async () => {
     const run = async (markUnseen: boolean) => {
-      const reading = createDiscourseReadingRuntime({
-        queryClient: new QueryClient(),
-        scope: () => 'alice',
-        send: async () => undefined
-      });
+      const reading = testReading();
       seedLocalProgress(reading, '101');
       const pin71 = makeTopic(71, 1, {
         pinned_globally: true,
@@ -1800,22 +1794,7 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
           }
         });
       });
-      const gateway = createReadGateway({
-        reading,
-        fetcher,
-        anonymousFetcher: fetcher,
-        linuxDoUserAgent: () => 'test-ua',
-        nodeSeekUserAgent: () => 'test-ua',
-        readSessionRuntimeSnapshot: (source) => ({
-          source,
-          authenticated: true,
-          identityTrust: 'confirmed',
-          identityKey: 'alice',
-          sessionEpoch: 1,
-          authSurfaceOpen: false,
-          sourceEnabled: true
-        })
-      });
+      const gateway = backfillGateway(reading, fetcher);
       try {
         const page1 = await gateway.getFeed({ source: 'linuxdo', limit: 3 });
         await flushMicrotasks();
@@ -1878,11 +1857,7 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
 
   it('skips reading backfill across aggregate pages including buffered topics while preserving cross-page pin exclusion and exact cursors', async () => {
     const run = async (markUnseen: boolean) => {
-      const reading = createDiscourseReadingRuntime({
-        queryClient: new QueryClient(),
-        scope: () => 'alice',
-        send: async () => undefined
-      });
+      const reading = testReading();
       seedLocalProgress(reading, '101');
       const pin71 = makeTopic(71, 1, {
         pinned_globally: true,
@@ -1936,23 +1911,7 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
           }
         });
       });
-      const gateway = createReadGateway({
-        reading,
-        fetcher,
-        anonymousFetcher: fetcher,
-        getEnabledSources: () => ['linuxdo', 'v2ex'],
-        linuxDoUserAgent: () => 'test-ua',
-        nodeSeekUserAgent: () => 'test-ua',
-        readSessionRuntimeSnapshot: (source) => ({
-          source,
-          authenticated: true,
-          identityTrust: 'confirmed',
-          identityKey: 'alice',
-          sessionEpoch: 1,
-          authSurfaceOpen: false,
-          sourceEnabled: true
-        })
-      });
+      const gateway = backfillGateway(reading, fetcher, { getEnabledSources: () => ['linuxdo', 'v2ex'] });
       try {
         const page1 = await gateway.getFeed({ source: 'all', limit: 2 });
         await flushMicrotasks();
@@ -2019,11 +1978,7 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
   it('still backfills unknown reading progress when unseen is not explicitly true and isolates aggregate unseen state across account scopes', async () => {
     let identityKey = 'alice';
     let sessionEpoch = 1;
-    const reading = createDiscourseReadingRuntime({
-      queryClient: new QueryClient(),
-      scope: () => `${identityKey}:${sessionEpoch}`,
-      send: async () => undefined
-    });
+    const reading = testReading(() => `${identityKey}:${sessionEpoch}`);
     const batchRequests: string[][] = [];
     const fetcher = vi.fn<Fetcher>(async (input) => {
       const url = new URL(input);
@@ -2056,22 +2011,9 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
         }
       });
     });
-    const gateway = createReadGateway({
-      reading,
-      fetcher,
-      anonymousFetcher: fetcher,
+    const gateway = backfillGateway(reading, fetcher, {
       getEnabledSources: () => ['linuxdo', 'v2ex'],
-      linuxDoUserAgent: () => 'test-ua',
-      nodeSeekUserAgent: () => 'test-ua',
-      readSessionRuntimeSnapshot: (source) => ({
-        source,
-        authenticated: true,
-        identityTrust: 'confirmed',
-        identityKey,
-        sessionEpoch,
-        authSurfaceOpen: false,
-        sourceEnabled: true
-      })
+      readSessionRuntimeSnapshot: (source) => confirmedReadingSession(source, identityKey, sessionEpoch)
     });
     try {
       await gateway.getFeed({ source: 'linuxdo', limit: 5 });
@@ -2112,11 +2054,7 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
   it.each(['linuxdo', 'all'] as const)(
     'keeps reading backfill in %s feed when unseen is true but reading floor is malformed or highest floor is missing',
     async (feedSource) => {
-      const reading = createDiscourseReadingRuntime({
-        queryClient: new QueryClient(),
-        scope: () => 'alice',
-        send: async () => undefined
-      });
+      const reading = testReading();
       const batchRequests: string[][] = [];
       const backfillById = new Map<string, Record<string, unknown>>([
         ['301', { id: 301, last_read_post_number: 7, highest_post_number: 12 }],
@@ -2154,23 +2092,7 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
           }
         });
       });
-      const gateway = createReadGateway({
-        reading,
-        fetcher,
-        anonymousFetcher: fetcher,
-        getEnabledSources: () => ['linuxdo'],
-        linuxDoUserAgent: () => 'test-ua',
-        nodeSeekUserAgent: () => 'test-ua',
-        readSessionRuntimeSnapshot: (source) => ({
-          source,
-          authenticated: true,
-          identityTrust: 'confirmed',
-          identityKey: 'alice',
-          sessionEpoch: 1,
-          authSurfaceOpen: false,
-          sourceEnabled: true
-        })
-      });
+      const gateway = backfillGateway(reading, fetcher, { getEnabledSources: () => ['linuxdo'] });
       try {
         await gateway.getFeed({ source: feedSource, limit: 10 });
         await flushMicrotasks();
@@ -2199,11 +2121,7 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
   );
 
   it('combines current aggregate reading facts and backfills only the unresolved visible buffer row', async () => {
-    const reading = createDiscourseReadingRuntime({
-      queryClient: new QueryClient(),
-      scope: () => 'alice',
-      send: async () => undefined
-    });
+    const reading = testReading();
     const batchRequests: string[][] = [];
     const fetcher = vi.fn<Fetcher>(async (input) => {
       const url = new URL(input);
@@ -2255,23 +2173,7 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
         }
       });
     });
-    const gateway = createReadGateway({
-      reading,
-      fetcher,
-      anonymousFetcher: fetcher,
-      getEnabledSources: () => ['linuxdo', 'v2ex'],
-      linuxDoUserAgent: () => 'test-ua',
-      nodeSeekUserAgent: () => 'test-ua',
-      readSessionRuntimeSnapshot: (source) => ({
-        source,
-        authenticated: true,
-        identityTrust: 'confirmed',
-        identityKey: 'alice',
-        sessionEpoch: 1,
-        authSurfaceOpen: false,
-        sourceEnabled: true
-      })
-    });
+    const gateway = backfillGateway(reading, fetcher, { getEnabledSources: () => ['linuxdo', 'v2ex'] });
     try {
       const page1 = await gateway.getFeed({ source: 'all', limit: 4 });
       await flushMicrotasks();
@@ -2310,11 +2212,7 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
   });
 
   it('observes merged reading progress and restores backfill for duplicate IDs within one upstream response', async () => {
-    const reading = createDiscourseReadingRuntime({
-      queryClient: new QueryClient(),
-      scope: () => 'alice',
-      send: async () => undefined
-    });
+    const reading = testReading();
     const batchRequests: string[][] = [];
     const fetcher = vi.fn<Fetcher>(async (input) => {
       const url = new URL(input);
@@ -2349,23 +2247,7 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
         }
       });
     });
-    const gateway = createReadGateway({
-      reading,
-      fetcher,
-      anonymousFetcher: fetcher,
-      getEnabledSources: () => ['linuxdo'],
-      linuxDoUserAgent: () => 'test-ua',
-      nodeSeekUserAgent: () => 'test-ua',
-      readSessionRuntimeSnapshot: (source) => ({
-        source,
-        authenticated: true,
-        identityTrust: 'confirmed',
-        identityKey: 'alice',
-        sessionEpoch: 1,
-        authSurfaceOpen: false,
-        sourceEnabled: true
-      })
-    });
+    const gateway = backfillGateway(reading, fetcher, { getEnabledSources: () => ['linuxdo'] });
     try {
       const page1 = await gateway.getFeed({ source: 'linuxdo', limit: 10 });
       await flushMicrotasks();
@@ -2459,23 +2341,7 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
           }
         });
       });
-      const gateway = createReadGateway({
-        reading,
-        fetcher,
-        anonymousFetcher: fetcher,
-        getEnabledSources: () => ['linuxdo'],
-        linuxDoUserAgent: () => 'test-ua',
-        nodeSeekUserAgent: () => 'test-ua',
-        readSessionRuntimeSnapshot: (source) => ({
-          source,
-          authenticated: true,
-          identityTrust: 'confirmed',
-          identityKey: 'alice',
-          sessionEpoch: 1,
-          authSurfaceOpen: false,
-          sourceEnabled: true
-        })
-      });
+      const gateway = backfillGateway(reading, fetcher, { getEnabledSources: () => ['linuxdo'] });
       try {
         const page1 = await gateway.getFeed({ source: feedSource, limit: 5 });
         await flushMicrotasks();
@@ -2548,11 +2414,7 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
 
   it('selectively backfills only finally selected stale-buffer IDs without a cross-page unseen cache, recovers server floor 7, and keeps guest backfill at 0', async () => {
     const runScenario = async (authenticated: boolean, staleFloor?: number, carryPriorReading = false) => {
-      const reading = createDiscourseReadingRuntime({
-        queryClient: new QueryClient(),
-        scope: () => (authenticated ? 'alice' : null),
-        send: async () => undefined
-      });
+      const reading = testReading(() => (authenticated ? 'alice' : null));
       const requests: string[] = [];
       const batchRequests: string[][] = [];
       const fetcher = vi.fn<Fetcher>(async (input) => {
@@ -2595,13 +2457,8 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
           }
         });
       });
-      const gateway = createReadGateway({
-        reading,
-        fetcher,
-        anonymousFetcher: fetcher,
+      const gateway = backfillGateway(reading, fetcher, {
         getEnabledSources: () => ['linuxdo', 'v2ex'],
-        linuxDoUserAgent: () => 'test-ua',
-        nodeSeekUserAgent: () => 'test-ua',
         readSessionRuntimeSnapshot: (source) => ({
           source,
           authenticated,
@@ -2685,11 +2542,7 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
   it('restarts a bound aggregate cursor after account switch without displaying or backfilling its old buffer', async () => {
     let identityKey = 'alice';
     let sessionEpoch = 1;
-    const reading = createDiscourseReadingRuntime({
-      queryClient: new QueryClient(),
-      scope: () => `${identityKey}:${sessionEpoch}`,
-      send: async () => undefined
-    });
+    const reading = testReading(() => `${identityKey}:${sessionEpoch}`);
     const batchRequests: string[][] = [];
     const fetcher = vi.fn<Fetcher>(async (input) => {
       const url = new URL(input);
@@ -2727,22 +2580,9 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
         }
       });
     });
-    const gateway = createReadGateway({
-      reading,
-      fetcher,
-      anonymousFetcher: fetcher,
+    const gateway = backfillGateway(reading, fetcher, {
       getEnabledSources: () => ['linuxdo', 'v2ex'],
-      linuxDoUserAgent: () => 'test-ua',
-      nodeSeekUserAgent: () => 'test-ua',
-      readSessionRuntimeSnapshot: (source) => ({
-        source,
-        authenticated: true,
-        identityTrust: 'confirmed',
-        identityKey,
-        sessionEpoch,
-        authSurfaceOpen: false,
-        sourceEnabled: true
-      })
+      readSessionRuntimeSnapshot: (source) => confirmedReadingSession(source, identityKey, sessionEpoch)
     });
     try {
       const alicePage1 = await gateway.getFeed({ source: 'all', limit: 2 });
@@ -2772,11 +2612,7 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
   });
 
   it('sends conflicting same-response duplicate reading evidence (7 vs 2, 7 vs 0, 7 vs null, unseen vs 7) to batch confirmation while keeping valid-over-missing without backfill', async () => {
-    const reading = createDiscourseReadingRuntime({
-      queryClient: new QueryClient(),
-      scope: () => 'alice',
-      send: async () => undefined
-    });
+    const reading = testReading();
     const batchRequests: string[][] = [];
     const fetcher = vi.fn<Fetcher>(async (input) => {
       const url = new URL(input);
@@ -2809,23 +2645,7 @@ describe('linux.do explicit unseen reading backfill optimization', () => {
         }
       });
     });
-    const gateway = createReadGateway({
-      reading,
-      fetcher,
-      anonymousFetcher: fetcher,
-      getEnabledSources: () => ['linuxdo'],
-      linuxDoUserAgent: () => 'test-ua',
-      nodeSeekUserAgent: () => 'test-ua',
-      readSessionRuntimeSnapshot: (source) => ({
-        source,
-        authenticated: true,
-        identityTrust: 'confirmed',
-        identityKey: 'alice',
-        sessionEpoch: 1,
-        authSurfaceOpen: false,
-        sourceEnabled: true
-      })
-    });
+    const gateway = backfillGateway(reading, fetcher, { getEnabledSources: () => ['linuxdo'] });
     try {
       await gateway.getFeed({ source: 'linuxdo', limit: 10 });
       await flushMicrotasks();

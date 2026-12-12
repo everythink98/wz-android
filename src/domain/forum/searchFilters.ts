@@ -1,5 +1,5 @@
 import type { SearchSort } from './feed';
-import type { Category, Source } from './models';
+import type { Category, SearchTopic, Source } from './models';
 import { sourceCatalog } from './sourceCatalog';
 
 type SearchTimeRange = 'all' | 'day' | 'week' | 'month' | 'year';
@@ -215,7 +215,12 @@ function validRangeValue(value: number | null) {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null;
 }
 
-const discourseRangeFields = ['minPosts', 'maxPosts', 'minViews', 'maxViews'] as const;
+export const discourseSearchRanges = [
+  { kind: 'posts', name: '帖子数', summary: '帖子', fields: ['minPosts', 'maxPosts'] },
+  { kind: 'views', name: '浏览量', summary: '浏览', fields: ['minViews', 'maxViews'] }
+] as const;
+
+const discourseRangeFields = discourseSearchRanges.flatMap(({ fields }) => fields);
 
 export type DiscourseSearchFilterError = Readonly<{
   field: 'date' | (typeof discourseRangeFields)[number];
@@ -233,11 +238,15 @@ export function discourseSearchFilterError(filter: DiscourseSearchFilter): Disco
   if (invalidField) {
     return { field: invalidField, message: '帖子数和浏览量必须是非负整数' };
   }
-  if (filter.minPosts !== null && filter.maxPosts !== null && filter.minPosts > filter.maxPosts) {
-    return { field: 'maxPosts', message: '帖子数最小值不能大于最大值' };
-  }
-  if (filter.minViews !== null && filter.maxViews !== null && filter.minViews > filter.maxViews) {
-    return { field: 'maxViews', message: '浏览量最小值不能大于最大值' };
+  for (const {
+    name,
+    fields: [min, max]
+  } of discourseSearchRanges) {
+    const lower = filter[min];
+    const upper = filter[max];
+    if (lower !== null && upper !== null && lower > upper) {
+      return { field: max, message: `${name}最小值不能大于最大值` };
+    }
   }
   return null;
 }
@@ -342,15 +351,13 @@ export function searchFilterSummary(
     } else if (filter.timeRange !== 'all') {
       parts.push(searchTimeRangeLabel(filter.timeRange));
     }
-    const minPosts = validRangeValue(filter.minPosts);
-    const maxPosts = validRangeValue(filter.maxPosts);
-    if (minPosts !== null || maxPosts !== null) {
-      parts.push(`帖子 ${minPosts ?? 0}–${maxPosts ?? '∞'}`);
-    }
-    const minViews = validRangeValue(filter.minViews);
-    const maxViews = validRangeValue(filter.maxViews);
-    if (minViews !== null || maxViews !== null) {
-      parts.push(`浏览 ${minViews ?? 0}–${maxViews ?? '∞'}`);
+    for (const {
+      summary,
+      fields: [min, max]
+    } of discourseSearchRanges) {
+      const lower = validRangeValue(filter[min]);
+      const upper = validRangeValue(filter[max]);
+      if (lower !== null || upper !== null) parts.push(`${summary} ${lower ?? 0}–${upper ?? '∞'}`);
     }
     if (filter.expertResponse) {
       parts.push('专家回应');
@@ -380,25 +387,44 @@ function titleSearchTerms(query: string) {
     .map((term) => term.replace(/^"|"$/g, '').toLowerCase());
 }
 
-export function filterSearchResponseItems<T extends { categoryId?: string; category?: string; title: string }>(
-  items: T[],
-  filter: SourceSearchFilter | undefined,
-  query = ''
-) {
-  if (!filter) {
-    return items;
+export function parseSearchExpression(query: string) {
+  const exclude: string[] = [];
+  if (!query.includes('-')) return { query, adapterQuery: query, exclude };
+
+  const include: string[] = [];
+  for (const part of query.trim().split(/\s+/)) {
+    if (part.startsWith('-') && part.length > 1) exclude.push(part.slice(1).toLowerCase());
+    else include.push(part);
   }
-  const titleTerms = 'scope' in filter && filter.scope === 'title' ? titleSearchTerms(query) : [];
-  return items.filter((item) => {
+  return { query, adapterQuery: exclude.length ? include.join(' ') : query, exclude };
+}
+
+export type SearchExpression = ReturnType<typeof parseSearchExpression>;
+
+export function filterSearchResponseItems(
+  items: SearchTopic[],
+  filter: SourceSearchFilter | undefined,
+  { query, exclude }: SearchExpression
+) {
+  const titleTerms = filter?.source === 'linuxdo' && filter.scope === 'title' ? titleSearchTerms(query) : [];
+  const category = filter?.source === 'nodeseek' || filter?.source === 'yaohuo' ? filter.category : '';
+  const matchCategory = category.trim() && category !== '0';
+  let missingTitleCount = 0;
+  const matches = items.filter((item) => {
+    if (!item.title.trim()) {
+      missingTitleCount++;
+      return false;
+    }
+    if (matchCategory && item.categoryId !== category && item.category !== category) return false;
     if (titleTerms.length) {
       const title = item.title.toLowerCase();
-      if (!titleTerms.every((term) => title.includes(term))) {
-        return false;
-      }
+      if (!titleTerms.every((term) => title.includes(term))) return false;
     }
-    if ('category' in filter && !isDiscourseSearchFilter(filter) && filter.category.trim() && filter.category !== '0') {
-      return item.categoryId === filter.category || item.category === filter.category;
-    }
-    return true;
+    if (!exclude.length) return true;
+    const account = item.source === 'linuxdo' ? item.authorId || '' : '';
+    const text =
+      `${item.title} ${item.excerpt || ''} ${item.author || ''} ${item.category || ''} ${account}`.toLowerCase();
+    return exclude.every((term) => !text.includes(term));
   });
+  return { items: matches, missingTitleCount };
 }

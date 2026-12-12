@@ -19,8 +19,8 @@ export type NotificationListPage = {
   retryTargets?: Partial<Record<NotificationSource, NotificationRetryCursor>>;
 };
 
-type NotificationListData = InfiniteData<NotificationListPage, NotificationPageParam>;
-type NotificationListSource = 'all' | NotificationSource;
+export type NotificationListData = InfiniteData<NotificationListPage, NotificationPageParam>;
+export type NotificationListSource = 'all' | NotificationSource;
 type NotificationRetryTarget = {
   listSource: NotificationListSource;
   source: NotificationSource;
@@ -37,8 +37,24 @@ export function notificationPageCursor(
   return listSource === 'all' ? page?.allCursors?.[source] : page?.sourceCursor;
 }
 
-function notificationItemKey(item: ForumNotification) {
+export function notificationItemKey(item: ForumNotification) {
   return `${item.source}:${item.id}`;
+}
+
+export function previousAggregateSourcePage(
+  previous: NotificationListData | undefined,
+  requested: NotificationPageParam,
+  source: NotificationSource
+) {
+  if (!previous?.pages.length) return undefined;
+  if (!requested.allCursors) return previous.pages[0];
+  const requestKey = JSON.stringify(requested);
+  const exactIndex = previous.pageParams.findIndex((param) => JSON.stringify(param) === requestKey);
+  if (exactIndex >= 0) return previous.pages[exactIndex];
+  const cursor = requested.allCursors[source];
+  if (cursor == null) return undefined;
+  const sourceIndex = previous.pageParams.findIndex((param) => param.allCursors?.[source] === cursor);
+  return sourceIndex < 0 ? undefined : previous.pages[sourceIndex];
 }
 
 function retainUnmatchedNotifications(
@@ -141,25 +157,52 @@ export function compatibleNotificationRefreshPrefix(
   return retry.pageIndex;
 }
 
+function firstRepeatedCursorPage(
+  data: NotificationListData,
+  listSource: NotificationListSource,
+  source: NotificationSource
+) {
+  if (listSource !== 'all' && source !== listSource) return undefined;
+  const consumed = new Set<string>();
+  for (const [index, page] of data.pages.entries()) {
+    const cursor = notificationPageCursor(data.pageParams[index], listSource, source);
+    if (cursor) consumed.add(cursor);
+    const next = notificationPageCursor(page.nextPage, listSource, source);
+    if (page.hasMore && next && consumed.has(next)) return index;
+  }
+  return undefined;
+}
+
+export function notificationPageFeedback(data: NotificationListData | undefined, listSource: NotificationListSource) {
+  const errors: NotificationListPage['errors'] = {};
+  const historyNotices: NonNullable<NotificationListPage['historyNotices']> = {};
+  if (data) {
+    for (const page of data.pages) {
+      Object.assign(errors, page.errors);
+      Object.assign(historyNotices, page.historyNotices);
+    }
+    for (const source of listSource === 'all' ? notificationSources : [listSource]) {
+      if (!errors[source] && firstRepeatedCursorPage(data, listSource, source) !== undefined) {
+        errors[source] = { kind: 'ordinary', message: '来源返回了重复的消息分页，请重试该站。' };
+      }
+    }
+  }
+  return { errors, historyNotices };
+}
+
 export function findNotificationSourceRetryTarget(
   cached: NotificationListData | undefined,
   listSource: NotificationListSource,
   source: NotificationSource
 ): NotificationRetryTarget {
-  const retainedFailureIndex = cached?.pages.findIndex((page) => page.retryTargets?.[source]) ?? -1;
-  const failedPageIndex =
-    retainedFailureIndex >= 0
-      ? retainedFailureIndex
-      : (cached?.pages.findIndex(
-          (page, index) =>
-            page.errors[source] ||
-            resolveNotificationNextPage({
-              source: listSource,
-              ...page,
-              consumedPages: cached.pageParams.slice(0, index + 1)
-            }).repeatedSources.includes(source)
-        ) ?? -1);
-  const pageIndex = Math.max(0, failedPageIndex);
+  // Retained refresh failures carry the exact cursor to replay, ahead of any older cached errors.
+  const pages = cached?.pages ?? [];
+  let pageIndex = pages.findIndex((page) => page.retryTargets?.[source]);
+  if (pageIndex < 0) {
+    const repeatedPage = cached && firstRepeatedCursorPage(cached, listSource, source);
+    const firstFailure = pages.findIndex((page, index) => page.errors[source] || index === repeatedPage);
+    pageIndex = Math.max(0, firstFailure);
+  }
   const retainedFailure = cached?.pages[pageIndex]?.retryTargets?.[source];
   const cursor = retainedFailure
     ? retainedFailure.cursor

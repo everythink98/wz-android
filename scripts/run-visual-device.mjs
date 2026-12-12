@@ -53,7 +53,7 @@ export function assertVisualEnvironment(expected, actual) {
   if (!isDeepStrictEqual(expected, actual)) throw new Error('Visual environment mismatch; baseline comparison refused');
 }
 
-export function assertVisualFontFrames(directory) {
+function assertVisualFontFrames(directory) {
   for (const frame of visualFrames.filter((frame) => frame.font > 1)) {
     const regular = PNG.sync.read(readFileSync(path.join(directory, `${frame.scene}-${frame.theme}-1.png`)));
     const enlarged = PNG.sync.read(readFileSync(path.join(directory, frame.name)));
@@ -87,7 +87,7 @@ export function loadApprovedVisualBaseline(directory) {
   return report;
 }
 
-export function approveVisualBaseline(candidate, directory = baselineDirectory) {
+function approveVisualBaseline(candidate) {
   const report = readJson(path.join(candidate, 'candidate.json'));
   if (!report.stable || report.frames?.length !== visualFrames.length || report.restoration?.phase !== 'restored')
     throw new Error('Candidate lacks three stable captures and a completed checkpoint restore');
@@ -101,11 +101,11 @@ export function approveVisualBaseline(candidate, directory = baselineDirectory) 
     }
   }
   for (let round = 1; round <= 3; round++) assertVisualFontFrames(path.join(candidate, `round-${round}`));
-  mkdirSync(directory, { recursive: true });
+  mkdirSync(baselineDirectory, { recursive: true });
   for (const frame of visualFrames)
-    copyFileSync(path.join(candidate, 'round-1', frame.name), path.join(directory, frame.name));
+    copyFileSync(path.join(candidate, 'round-1', frame.name), path.join(baselineDirectory, frame.name));
   writeFileSync(
-    path.join(directory, 'baseline.json'),
+    path.join(baselineDirectory, 'baseline.json'),
     JSON.stringify({ ...report, approvedAt: new Date().toISOString(), candidate: path.resolve(candidate) }, null, 2)
   );
 }

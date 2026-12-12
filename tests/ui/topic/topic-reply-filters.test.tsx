@@ -565,15 +565,8 @@ jest.mock('@/features/topic/components/TopicContentBlock', () => {
     '@/features/topic/components/TopicContentBlock'
   );
   return {
-    MemoizedTopicContentBlock: (props: {
-      contentWidth: number;
-      html?: string;
-      query?: string;
-      row: import('@/features/topic/model/topicOpeningPresentation').TopicRenderableContentRow;
-      selectable?: boolean;
-      trimTrailingBlockSpacing?: boolean;
-    }) => {
-      const { html, row } = props;
+    MemoizedTopicContentBlock: (props: React.ComponentProps<typeof actual.TopicContentBlock>) => {
+      const { row, query = '' } = props;
       const originalImageUpgradeEnabled = (
         require('@/platform/media/originalImageLoading') as typeof import('@/platform/media/originalImageLoading')
       ).useOriginalImageUpgradeEnabled();
@@ -586,7 +579,8 @@ jest.mock('@/features/topic/components/TopicContentBlock', () => {
         }
       ).__useMockRenderers();
       const continuation = row.ancestorFrames[0]?.part || row.part;
-      const resolvedHtml = html ?? ('html' in row ? row.html : '');
+      const { highlightHtml } = jest.requireActual<typeof import('@/ui/text/highlight')>('@/ui/text/highlight');
+      const resolvedHtml = 'html' in row ? highlightHtml(row.html, query) : '';
       mockOriginalImageUpgradeStates.push({ enabled: originalImageUpgradeEnabled, html: resolvedHtml });
       const compactShellMatch = resolvedHtml
         .trim()
@@ -711,41 +705,25 @@ jest.mock('@/features/topic/components/ReplyItem', () => {
         { testID: `reaction-${stat.id}` },
         `${stat.label} ${stat.value}${stat.imageUrl ? ` ${stat.imageUrl}` : ''}`
       ),
-    MemoizedReplyItem: (
-      props: MockActualReplyItemProps & {
-        section?: { contentToken?: string; instanceKey?: string; measureForMaterialization?: boolean };
-      }
-    ) => {
-      const { isTerminal, onQuoteContentLayout, reply, section } = props;
+    MemoizedReplyItem: (props: MockActualReplyItemProps) => {
+      const { isTerminal, row } = props;
+      const { reply } = row;
       if (mockRealViewportCells) {
         if (reply.floor) mockViewportReplyInputs.set(reply.floor, props);
         return ReactModule.createElement(actual.MemoizedReplyItem, props);
       }
-      if (!section && props.bodyContent?.type === 'codeBlock') {
-        return ReactModule.createElement(actual.ReplyItem, props as never);
-      }
       if (
-        section?.type === 'replyContent' ||
-        section?.type === 'replySignatureContent' ||
-        section?.type === 'replyQuoteContent'
+        (row.type === 'reply' && row.bodyContent?.type === 'codeBlock') ||
+        row.type === 'replyContent' ||
+        row.type === 'replySignatureContent' ||
+        row.type === 'replyQuoteContent'
       ) {
-        return ReactModule.createElement(actual.ReplyItem, props as never);
+        return ReactModule.createElement(actual.ReplyItem, props);
       }
-      if (section?.type === 'replyEnd') {
+      if (row.type === 'replyEnd') {
         return isTerminal ? ReactModule.createElement(NativeView, { testID: 'terminal-reply' }) : null;
       }
-      if (section?.type === 'replyQuoteSummary') {
-        return section.measureForMaterialization
-          ? ReactModule.createElement(NativeView, {
-              onLayout: () =>
-                onQuoteContentLayout?.({
-                  contentToken: section.contentToken!,
-                  instanceKey: section.instanceKey!
-                }),
-              testID: `reply-quote-materialization-${section.key}`
-            })
-          : null;
-      }
+      if (row.type === 'replyQuoteSummary') return null;
       return ReactModule.createElement(
         NativeView,
         isTerminal ? { testID: 'terminal-reply' } : undefined,
@@ -760,7 +738,7 @@ jest.mock('@/features/topic/components/ReplyItem', () => {
               {
                 accessibilityLabel: `定位回复目标，第 ${reply.replyTarget.floor} 楼`,
                 accessibilityRole: 'link',
-                onPress: () => props.onLocateReply({ floor: reply.replyTarget!.floor })
+                onPress: () => props.actions.onLocateReply({ floor: reply.replyTarget!.floor })
               },
               ReactModule.createElement(NativeText, null, `#${reply.replyTarget.floor}`)
             )
@@ -1406,8 +1384,13 @@ describe('Topic reply filters', () => {
       ] as const) {
         const after = mockViewportReplyInputs.get(floor);
         if (!after) throw new Error('Stable reply inputs missing after viewport move');
-        for (const key of ['reply', 'bodyContent', 'onLocateReply', 'onOpenUser', 'onReplyToFloor'] as const)
-          expect(after[key]).toBe(before[key]);
+        expect(after.row).toBe(before.row);
+        expect(after.row.reply).toBe(before.row.reply);
+        if (after.row.type !== 'reply' || before.row.type !== 'reply') throw new Error('Expected complete reply rows');
+        expect(after.row.bodyContent).toBe(before.row.bodyContent);
+        expect(after.actions).toBe(before.actions);
+        for (const key of ['onLocateReply', 'onOpenUser', 'onReplyToFloor'] as const)
+          expect(after.actions[key]).toBe(before.actions[key]);
       }
       expect(mockViewportAdmissions.get(replies[0].authorAvatar!)).toBe(false);
       expect(mockViewportAdmissions.get(replies[5].authorAvatar!)).toBe(true);
@@ -1428,13 +1411,14 @@ describe('Topic reply filters', () => {
       const { MemoizedReplyItem: ActualMemoizedReplyItem } = jest.requireActual<
         typeof import('@/features/topic/components/ReplyItem')
       >('@/features/topic/components/ReplyItem');
-      const controlA: MockActualReplyItemProps = {
+      if (beforeA.row.type !== 'reply' || beforeB.row.type !== 'reply') throw new Error('Expected complete reply rows');
+      const controlA = {
         ...beforeA,
-        reply: { ...beforeA.reply, authorAvatar: 'https://img.example.com/control-A.png' }
+        row: { ...beforeA.row, reply: { ...beforeA.row.reply, authorAvatar: 'https://img.example.com/control-A.png' } }
       };
-      const controlB: MockActualReplyItemProps = {
+      const controlB = {
         ...beforeB,
-        reply: { ...beforeB.reply, authorAvatar: 'https://img.example.com/control-B.png' }
+        row: { ...beforeB.row, reply: { ...beforeB.row.reply, authorAvatar: 'https://img.example.com/control-B.png' } }
       };
       const controlTree = (propsA: MockActualReplyItemProps = controlA) => (
         <>
@@ -1445,15 +1429,17 @@ describe('Topic reply filters', () => {
       control = await render(controlTree());
       mockViewportBodyCommit.mockClear();
       const changed = prepareReplyContent(
-        { ...controlA.reply, contentHtml: '<pre><code>viewport changed A</code></pre>' },
+        { ...controlA.row.reply, contentHtml: '<pre><code>viewport changed A</code></pre>' },
         'linuxdo'
       );
       const changedBody = changed.preparedContent.contentPlan.rows[0];
       if (changedBody?.type !== 'codeBlock') throw new Error('Expected one prepared code row');
-      await control.rerender(controlTree({ ...controlA, reply: changed, bodyContent: changedBody }));
+      await control.rerender(
+        controlTree({ ...controlA, row: { ...controlA.row, reply: changed, bodyContent: changedBody } })
+      );
       expect(control.getByText('viewport changed A')).toBeTruthy();
-      expect(callsFor(mockViewportBodyCommit.mock.calls, controlA.reply.authorAvatar)).toBeGreaterThan(0);
-      expect(callsFor(mockViewportBodyCommit.mock.calls, controlB.reply.authorAvatar)).toBe(0);
+      expect(callsFor(mockViewportBodyCommit.mock.calls, controlA.row.reply.authorAvatar)).toBeGreaterThan(0);
+      expect(callsFor(mockViewportBodyCommit.mock.calls, controlB.row.reply.authorAvatar)).toBe(0);
       expect(moved).toEqual({
         bodyRenderA: 0,
         bodyRenderB: 0,
@@ -6278,6 +6264,28 @@ describe('Topic reply filters', () => {
     expect(lastFlashListItemTypes).not.toContain('topicPostlude');
     if (upvoteCount) expect(view.getByText(/ · 6 UP 票/)).toBeTruthy();
     else expect(view.queryByText(/UP 票/)).toBeNull();
+  });
+
+  it('keeps the list renderer stable when the screen menu opens and updates when action eligibility changes', async () => {
+    const detail: TopicDetail = { ...topic, source: 'nodeseek', url: 'https://www.nodeseek.com/post-2-1' };
+    const allowed = jest.fn<TopicActionDecisionFor>(() => ({ allowed: true, reason: 'allowed' }));
+    const tree = (decisionFor: TopicActionDecisionFor) => (
+      <TopicFilterHarness selectedTopic={detail} topicDetail={detail} decisionForOverride={decisionFor} />
+    );
+    const view = await render(tree(allowed));
+    expect(view.getByText('收藏')).toBeTruthy();
+    const { data, renderItem } = lastFlashListProps;
+    allowed.mockClear();
+    await fireEvent.press(view.getByLabelText('更多操作'));
+    expect(view.getByLabelText('刷新全文')).toBeTruthy();
+    expect(lastFlashListProps.data).toBe(data);
+    expect(
+      allowed.mock.calls.filter(([request]) => request.action === 'like' || request.action === 'bookmark')
+    ).toEqual([]);
+    expect(lastFlashListProps.renderItem).toBe(renderItem);
+    await fireEvent.press(view.getByLabelText('关闭更多操作'));
+    await view.rerender(tree(() => ({ allowed: false, reason: 'login-required' })));
+    expect(view.queryByText('收藏')).toBeNull();
   });
 
   it('uses the concise favorite label for source-site bookmark actions', async () => {

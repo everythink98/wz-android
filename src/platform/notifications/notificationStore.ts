@@ -4,7 +4,7 @@ import {
   addChatWork,
   chatDeliveryStateSchema,
   decideChatDelivery,
-  type ChatDeliveryObservation,
+  type ChatDeliveryScan,
   type ChatDeliveryState,
   type ChatWork
 } from '@/domain/notifications/chatDelivery';
@@ -39,66 +39,75 @@ function emptySourceState(): NotificationSourceState {
   return { intentEnabled: false, baselineReady: false, deliveredIds: [] };
 }
 
+function sourceStates(create: (source: NotificationSource) => NotificationSourceState) {
+  const sources = {} as NotificationState['sources'];
+  for (const source of notificationSources) sources[source] = create(source);
+  return sources;
+}
+
 export function defaultNotificationState(): NotificationState {
   return {
     version: 1,
     globalEnabled: false,
     hasOptedIn: false,
     androidPermissionRequestStarted: false,
-    sources: Object.fromEntries(notificationSources.map((source) => [source, emptySourceState()])) as Record<
-      NotificationSource,
-      NotificationSourceState
-    >
+    sources: sourceStates(emptySourceState)
   };
 }
 
-function shortString(value: unknown, maxLength = 256) {
-  return typeof value === 'string' && value.length <= maxLength ? value : undefined;
+function stateFields(value: unknown) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+}
+
+function shortString(value: unknown) {
+  return typeof value === 'string' && value.length <= 256 ? value : undefined;
+}
+
+function positiveGeneration(value: unknown) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+function normalizeDeliveredIds(values: unknown) {
+  if (!Array.isArray(values) || !values.length) return [];
+  const ids = new Set<string>();
+  for (const value of values) {
+    const id = shortString(value);
+    if (id) ids.add(id);
+    if (ids.size === MAX_DELIVERED_IDS) break;
+  }
+  return [...ids];
 }
 
 function normalizeSourceState(source: NotificationSource, value: unknown): NotificationSourceState {
-  const data = value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+  const data = stateFields(value);
   const identityKey = shortString(data.identityKey);
-  const deliveredIds = Array.isArray(data.deliveredIds)
-    ? [...new Set(data.deliveredIds.map((id) => shortString(id)).filter((id): id is string => Boolean(id)))].slice(
-        0,
-        MAX_DELIVERED_IDS
-      )
-    : [];
+  const lastSuccessAt = shortString(data.lastSuccessAt);
+  const notificationIdentifier = shortString(data.notificationIdentifier);
   const unreadCount = Number(data.unreadCount);
-  const deliveryGeneration = data.deliveryGeneration;
-  const identityGeneration = data.identityGeneration;
+  const deliveryGeneration = positiveGeneration(data.deliveryGeneration);
+  const identityGeneration = positiveGeneration(data.identityGeneration);
   const baselineReady = data.baselineReady === true;
   const chat =
-    baselineReady && source === 'linuxdo' && identityKey?.startsWith('linuxdo:')
+    baselineReady && source === 'linuxdo' && identityKey?.startsWith('linuxdo:') && data.chat != null
       ? chatDeliveryStateSchema.safeParse(data.chat)
       : undefined;
   return {
     intentEnabled: data.intentEnabled === true,
     ...(identityKey?.startsWith(`${source}:`) ? { identityKey } : {}),
-    ...(typeof identityGeneration === 'number' && Number.isSafeInteger(identityGeneration) && identityGeneration > 0
-      ? { identityGeneration }
-      : {}),
-    ...(typeof deliveryGeneration === 'number' && Number.isSafeInteger(deliveryGeneration) && deliveryGeneration > 0
-      ? { deliveryGeneration }
-      : {}),
+    ...(identityGeneration ? { identityGeneration } : {}),
+    ...(deliveryGeneration ? { deliveryGeneration } : {}),
     baselineReady,
     ...(chat?.success ? { chat: chat.data } : {}),
-    deliveredIds,
-    ...(shortString(data.lastSuccessAt) ? { lastSuccessAt: shortString(data.lastSuccessAt) } : {}),
+    deliveredIds: normalizeDeliveredIds(data.deliveredIds),
+    ...(lastSuccessAt ? { lastSuccessAt } : {}),
     ...(Number.isInteger(unreadCount) && unreadCount >= 0 ? { unreadCount } : {}),
-    ...(shortString(data.notificationIdentifier)
-      ? { notificationIdentifier: shortString(data.notificationIdentifier) }
-      : {})
+    ...(notificationIdentifier ? { notificationIdentifier } : {})
   };
 }
 
 export function normalizeNotificationState(value: unknown): NotificationState {
-  const data = value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
-  const rawSources =
-    data.sources && typeof data.sources === 'object' && !Array.isArray(data.sources)
-      ? (data.sources as Record<string, unknown>)
-      : {};
+  const data = stateFields(value);
+  const rawSources = stateFields(data.sources);
   const hasOptedIn = data.hasOptedIn === true;
   const androidPermissionRequestStarted =
     typeof data.androidPermissionRequestStarted === 'boolean' ? data.androidPermissionRequestStarted : hasOptedIn;
@@ -107,9 +116,7 @@ export function normalizeNotificationState(value: unknown): NotificationState {
     globalEnabled: data.globalEnabled === true,
     hasOptedIn,
     androidPermissionRequestStarted,
-    sources: Object.fromEntries(
-      notificationSources.map((source) => [source, normalizeSourceState(source, rawSources[source])])
-    ) as Record<NotificationSource, NotificationSourceState>
+    sources: sourceStates((source) => normalizeSourceState(source, rawSources[source]))
   };
 }
 
@@ -133,8 +140,12 @@ function parseNotificationState(raw: string | null) {
   }
 }
 
-export async function loadNotificationState() {
-  return parseNotificationState(await AsyncStorage.getItem(NOTIFICATION_STORAGE_KEY));
+async function readNotificationState(parse = parseNotificationState) {
+  return parse(await AsyncStorage.getItem(NOTIFICATION_STORAGE_KEY));
+}
+
+export function loadNotificationState() {
+  return readNotificationState();
 }
 
 async function persistNotificationState(state: NotificationState, previousRaw?: string | null) {
@@ -161,6 +172,10 @@ function updateNotificationState(update: (state: NotificationState) => Notificat
   return operation;
 }
 
+function replaceSourceState(current: NotificationState, source: NotificationSource, next: NotificationSourceState) {
+  return { ...current, sources: { ...current.sources, [source]: next } };
+}
+
 function restartNotificationDelivery(previous: NotificationSourceState) {
   return {
     deliveryGeneration: (previous.deliveryGeneration ?? 0) + 1,
@@ -174,15 +189,14 @@ export function setGlobalNotificationIntent(enabled: boolean) {
   return updateNotificationState((current) => {
     const firstOptIn = enabled && !current.hasOptedIn;
     if (!firstOptIn && current.globalEnabled === enabled) return current;
-    const sources = { ...current.sources };
-    for (const source of notificationSources) {
+    const sources = sourceStates((source) => {
       const previous = current.sources[source];
-      sources[source] = {
+      return {
         ...previous,
         ...restartNotificationDelivery(previous),
         intentEnabled: previous.intentEnabled || (firstOptIn && firstOptInSources.has(source))
       };
-    }
+    });
     return {
       ...current,
       globalEnabled: enabled,
@@ -193,27 +207,21 @@ export function setGlobalNotificationIntent(enabled: boolean) {
 }
 
 export function markAndroidNotificationPermissionRequestStarted() {
-  return updateNotificationState((current) =>
-    current.androidPermissionRequestStarted
-      ? current
-      : {
-          ...current,
-          androidPermissionRequestStarted: true
-        }
-  );
+  return updateNotificationState((current) => {
+    if (current.androidPermissionRequestStarted) return current;
+    return { ...current, androidPermissionRequestStarted: true };
+  });
 }
 
 export function setSourceNotificationIntent(source: NotificationSource, enabled: boolean) {
   return updateNotificationState((current) => {
     const previous = current.sources[source];
     if (previous.intentEnabled === enabled) return current;
-    return {
-      ...current,
-      sources: {
-        ...current.sources,
-        [source]: { ...previous, ...restartNotificationDelivery(previous), intentEnabled: enabled }
-      }
-    };
+    return replaceSourceState(current, source, {
+      ...previous,
+      ...restartNotificationDelivery(previous),
+      intentEnabled: enabled
+    });
   });
 }
 
@@ -230,10 +238,7 @@ export function confirmDisabledNotificationDismissal(
       state.notificationIdentifier !== identifier
     )
       return current;
-    return {
-      ...current,
-      sources: { ...current.sources, [source]: { ...state, notificationIdentifier: undefined } }
-    };
+    return replaceSourceState(current, source, { ...state, notificationIdentifier: undefined });
   });
 }
 
@@ -256,18 +261,12 @@ export function clearNotificationSourceForContentDisable(
         ? ownsNotificationDelivery(previous, guard)
         : previous.identityKey === guard.identityKey && (previous.identityGeneration ?? 0) === guard.identityGeneration;
     if (!owned || (guard.sourceStillDisabled && !(await guard.sourceStillDisabled()))) return current;
-    return {
-      ...current,
-      sources: {
-        ...current.sources,
-        [source]: {
-          intentEnabled,
-          ...(identityKey ? { identityKey } : {}),
-          ...(previous.identityGeneration ? { identityGeneration: previous.identityGeneration } : {}),
-          ...restartNotificationDelivery(previous)
-        }
-      }
-    };
+    return replaceSourceState(current, source, {
+      intentEnabled,
+      ...(identityKey ? { identityKey } : {}),
+      ...(previous.identityGeneration ? { identityGeneration: previous.identityGeneration } : {}),
+      ...restartNotificationDelivery(previous)
+    });
   });
 }
 
@@ -277,26 +276,40 @@ export function advanceNotificationDelivery(
   scannedIds: string[],
   { chat }: Omit<NotificationDeliveryScanFields, 'lastSuccessAt'> = {}
 ) {
-  const ids = [...new Set(scannedIds.filter(Boolean))];
   const identityChanged = previous?.identityKey !== identityKey;
   // Older NodeSeek clients persisted timestamp fallbacks before recognizing the site's max_id.
   const legacyNodeSeekMessages =
     identityKey.startsWith('nodeseek:') && previous?.deliveredIds.some((id) => id.startsWith('message:fallback:'));
   const baselineReady = previous?.baselineReady === true && !identityChanged && !legacyNodeSeekMessages;
-  const known = new Set(baselineReady ? (previous?.deliveredIds ?? []) : []);
+  const known = new Set(baselineReady ? previous?.deliveredIds : undefined);
+  const delivered = new Set<string>();
+  const newIds: string[] = [];
+  for (const id of scannedIds) {
+    if (!id || delivered.has(id)) continue;
+    delivered.add(id);
+    if (baselineReady && !known.has(id)) newIds.push(id);
+  }
   const existingChat = baselineReady ? previous?.chat : undefined;
   const chatDelivery =
     chat && identityKey.startsWith('linuxdo:') ? decideChatDelivery(existingChat, chat, known) : undefined;
-  const chatRows = chatDelivery?.rows ?? [];
+  if (chatDelivery) {
+    for (const row of chatDelivery.rows) newIds.push(row.id);
+    for (const id of chatDelivery.settled) delivered.add(id);
+  }
+  // Reserve space for this scan and settled chat IDs before carrying older receipts forward.
+  for (const id of known) {
+    if (delivered.size >= MAX_DELIVERED_IDS) break;
+    delivered.add(id);
+  }
   return {
-    newIds: [...(baselineReady ? ids.filter((id) => !known.has(id)) : []), ...chatRows.map(({ id }) => id)],
-    chatRows,
+    newIds,
+    chatRows: chatDelivery?.rows ?? [],
     state: {
       ...(previous || emptySourceState()),
       identityKey,
       baselineReady: true,
       chat: chatDelivery?.state ?? existingChat,
-      deliveredIds: [...new Set([...ids, ...(chatDelivery?.settled ?? []), ...known])].slice(0, MAX_DELIVERED_IDS)
+      deliveredIds: [...delivered].slice(0, MAX_DELIVERED_IDS)
     }
   };
 }
@@ -309,7 +322,7 @@ export interface NotificationDeliveryCommit {
 
 export interface NotificationDeliveryScanFields {
   lastSuccessAt: string;
-  chat?: ChatDeliveryObservation;
+  chat?: ChatDeliveryScan;
 }
 
 export type NotificationDeliveryScope = Readonly<{ identityKey: string; deliveryGeneration: number }>;
@@ -384,17 +397,11 @@ export function recordNotificationDelivery(
         deliveredIds: sourceState.deliveredIds
       }
     };
-    return {
-      ...current,
-      sources: {
-        ...current.sources,
-        [source]: {
-          ...advanced.state,
-          lastSuccessAt: fields.lastSuccessAt,
-          ...(delivery ? { notificationIdentifier: delivery.notificationIdentifier } : {})
-        }
-      }
-    };
+    return replaceSourceState(current, source, {
+      ...advanced.state,
+      lastSuccessAt: fields.lastSuccessAt,
+      ...(delivery ? { notificationIdentifier: delivery.notificationIdentifier } : {})
+    });
   });
   return operation.then((state) => {
     const receipt = recording;
@@ -402,47 +409,38 @@ export function recordNotificationDelivery(
       state,
       newIds: receipt.newIds,
       committed: receipt.phase === 'committed',
-      rollback: () =>
-        receipt.phase !== 'committed' || !delivery
-          ? Promise.resolve(state)
-          : updateNotificationState((current) => {
-              const sourceState = current.sources[source];
-              if (
-                !notificationDeliveryAllowed(current, source, scope) ||
-                !sourceState.baselineReady ||
-                sourceState.notificationIdentifier !== delivery.notificationIdentifier
-              ) {
-                return current;
-              }
-              return {
-                ...current,
-                sources: {
-                  ...current.sources,
-                  [source]: {
-                    ...sourceState,
-                    ...receipt.previous,
-                    notificationIdentifier: delivery.previousIdentifier
-                  }
-                }
-              };
-            })
+      rollback() {
+        if (receipt.phase !== 'committed' || !delivery) return Promise.resolve(state);
+        return updateNotificationState((current) => {
+          const sourceState = current.sources[source];
+          if (
+            !notificationDeliveryAllowed(current, source, scope) ||
+            !sourceState.baselineReady ||
+            sourceState.notificationIdentifier !== delivery.notificationIdentifier
+          ) {
+            return current;
+          }
+          return replaceSourceState(current, source, {
+            ...sourceState,
+            ...receipt.previous,
+            notificationIdentifier: delivery.previousIdentifier
+          });
+        });
+      }
     };
   });
 }
 
 export function resetNotificationSourceIdentity(source: NotificationSource, identityKey?: string) {
-  return updateNotificationState((current) => ({
-    ...current,
-    sources: {
-      ...current.sources,
-      [source]: {
-        ...restartNotificationDelivery(current.sources[source]),
-        identityGeneration: (current.sources[source].identityGeneration ?? 0) + 1,
-        intentEnabled: current.sources[source].intentEnabled,
-        ...(identityKey ? { identityKey } : {})
-      }
-    }
-  }));
+  return updateNotificationState((current) => {
+    const previous = current.sources[source];
+    return replaceSourceState(current, source, {
+      ...restartNotificationDelivery(previous),
+      identityGeneration: (previous.identityGeneration ?? 0) + 1,
+      intentEnabled: previous.intentEnabled,
+      ...(identityKey ? { identityKey } : {})
+    });
+  });
 }
 
 export function recordNotificationSnapshot(
@@ -454,21 +452,16 @@ export function recordNotificationSnapshot(
 ) {
   return updateNotificationState((current) => {
     if (!canCommit()) return current;
-    return {
-      ...current,
-      sources: {
-        ...current.sources,
-        [source]: {
-          ...current.sources[source],
-          ...(current.sources[source].identityKey !== identityKey
-            ? { identityGeneration: (current.sources[source].identityGeneration ?? 0) + 1, chat: undefined }
-            : {}),
-          identityKey,
-          unreadCount,
-          lastSuccessAt
-        }
-      }
-    };
+    const previous = current.sources[source];
+    return replaceSourceState(current, source, {
+      ...previous,
+      ...(previous.identityKey !== identityKey
+        ? { identityGeneration: (previous.identityGeneration ?? 0) + 1, chat: undefined }
+        : {}),
+      identityKey,
+      unreadCount,
+      lastSuccessAt
+    });
   });
 }
 
@@ -482,16 +475,29 @@ export function rememberChatDeliveryWork(
     if (!source.chat || !notificationDeliveryAllowed(current, 'linuxdo', scope)) return current;
     await assertCurrent();
     const chat = addChatWork(source.chat, work, new Set(source.deliveredIds));
-    return chat === source.chat
-      ? current
-      : { ...current, sources: { ...current.sources, linuxdo: { ...source, chat } } };
+    return chat === source.chat ? current : replaceSourceState(current, 'linuxdo', { ...source, chat });
   });
 }
 
 export const notificationWorkerStore = {
   rememberChatDeliveryWork,
 
-  load: loadNotificationState,
+  load: readNotificationState,
+  // Every request checks storage. Only identical bytes within this job can reuse a validated guard snapshot.
+  createGuardReader() {
+    let previous: { raw: string | null; state: NotificationState } | undefined;
+    const parse = (raw: string | null) => {
+      if (!previous || previous.raw !== raw) {
+        const state = parseNotificationState(raw);
+        // Protect every field consulted by notificationDeliveryAllowed from writes between checks.
+        for (const source of notificationSources) Object.freeze(state.sources[source]);
+        Object.freeze(state.sources);
+        previous = { raw, state: Object.freeze(state) };
+      }
+      return previous.state;
+    };
+    return () => this.load(parse);
+  },
   record: recordNotificationDelivery,
   clearForContentDisable: clearNotificationSourceForContentDisable
 };

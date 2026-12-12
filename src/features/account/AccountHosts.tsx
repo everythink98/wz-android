@@ -1,10 +1,12 @@
-import { useCallback, useMemo, type RefObject } from 'react';
-import type { WebView, WebViewMessageEvent } from 'react-native-webview';
+import { memo, useCallback, type RefObject } from 'react';
+import type { WebView } from 'react-native-webview';
 import type { LoginNavigationRequest } from '@/domain/session/loginNavigation';
 import type { Stage2ResultMessage } from '@/platform/network/customLoginScripts';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { AccountHost } from './AccountHost';
+import { MemoizedLinuxDoVerifyModal } from './components/LinuxDoVerifyModal';
+import { NodeImageAuthModal } from './components/NodeImageAuthModal';
 import { HiddenBrowserHost } from './HiddenBrowserHost';
+import { useHiddenBrowserFetchController } from './useHiddenBrowserFetchController';
 import { createAccountHostStyles } from './accountHostStyles';
 import { NodeSeekLoginHost } from './components/NodeSeekLoginHost';
 import { LinuxDoCreditAuthModal } from './components/LinuxDoCreditAuthModal';
@@ -19,6 +21,9 @@ import type { useLinuxDoCreditAuthController } from './useLinuxDoCreditAuthContr
 import type { useSessionController } from './useSessionController';
 import type { useVerificationController } from './useVerificationController';
 
+const MemoizedLinuxDoCreditAuthModal = memo(LinuxDoCreditAuthModal);
+const MemoizedNodeImageAuthModal = memo(NodeImageAuthModal);
+
 type AccountHostsView = {
   recoveryPanel: import('./useVerificationController').LinuxDoRecoveryPanel;
   inlineRecovery?: import('@/ui/navigation/LoginWebViewModal').InlineLoginWebView;
@@ -26,8 +31,6 @@ type AccountHostsView = {
   checkNodeSeekLoginAndRetry: () => unknown;
   hasPendingNodeSeekRecovery: boolean;
   changeNodeSeekLoginPanel: (visible: boolean) => void;
-  handleLinuxDoBrowserFetchMessage: (event: WebViewMessageEvent) => void;
-  handleNodeSeekBrowserFetchMessage: (event: WebViewMessageEvent) => void;
   linuxDoBrowserWebViewRef: RefObject<WebView | null>;
   linuxDoWebViewError: string;
   linuxDoWebViewKey: number;
@@ -87,8 +90,8 @@ export function AccountHosts({
 }: AccountHostsProps) {
   const { styles } = useReaderThemeStyles(createAccountHostStyles);
   const accountSessionViewModels = status.accountSessionViewModels;
-  const authBlock = (source: 'nodeseek' | 'linuxdo' | 'yaohuo') =>
-    blockedMessage || authSurfaceBlockMessages[source] || '';
+  const linuxDoBlock = blockedMessage || authSurfaceBlockMessages.linuxdo || '';
+  const nodeSeekBlock = blockedMessage || authSurfaceBlockMessages.nodeseek || '';
 
   const { clearLinuxDoCookie, clearLogin } = account;
   const { openAccountLogin, retireCredentialFillDocument } = credentials;
@@ -116,24 +119,7 @@ export function AccountHosts({
   );
   const handleRequestNodeSeekCredentialFill = useCallback(() => openAccountLogin('nodeseek', true), [openAccountLogin]);
 
-  const hiddenBrowserState = useMemo(
-    () => ({
-      linuxDo: {
-        request: session.hiddenBrowserFetchRequests.linuxDo,
-        userAgent: view.linuxDoWebViewUserAgent
-      },
-      nodeSeek: {
-        request: session.hiddenBrowserFetchRequests.nodeSeek,
-        userAgent: view.nodeSeekWebViewUserAgent
-      }
-    }),
-    [
-      session.hiddenBrowserFetchRequests.linuxDo,
-      session.hiddenBrowserFetchRequests.nodeSeek,
-      view.linuxDoWebViewUserAgent,
-      view.nodeSeekWebViewUserAgent
-    ]
-  );
+  const browserMessages = useHiddenBrowserFetchController(session);
 
   const customLoginLinuxDoActive = Boolean(customLogin?.visible && customLogin.site === 'linuxdo');
   const customLoginNodeSeekActive = Boolean(customLogin?.visible && customLogin.site === 'nodeseek');
@@ -157,71 +143,66 @@ export function AccountHosts({
           testID="site-logout-webview"
         />
       ) : null}
-      <LinuxDoCreditAuthModal
+      <MemoizedLinuxDoCreditAuthModal
         key={linuxDoCredit.panel.generation}
         panel={linuxDoCredit.panel}
         styles={styles}
-        webViewBlockMessage={authBlock('linuxdo')}
+        webViewBlockMessage={linuxDoBlock}
       />
       <HiddenBrowserHost
         blockedMessage={blockedMessage}
         failLinuxDoBrowserFetchById={session.failLinuxDoBrowserFetchById}
         failNodeSeekBrowserFetchById={session.failNodeSeekBrowserFetchById}
-        handleLinuxDoBrowserFetchMessage={view.handleLinuxDoBrowserFetchMessage}
-        handleNodeSeekBrowserFetchMessage={view.handleNodeSeekBrowserFetchMessage}
+        {...browserMessages}
         linuxDoBrowserWebViewRef={view.linuxDoBrowserWebViewRef}
         nodeSeekBrowserWebViewRef={view.nodeSeekBrowserWebViewRef}
-        state={hiddenBrowserState}
-        styles={styles}
+        requests={session.hiddenBrowserFetchRequests}
+        linuxDoUserAgent={view.linuxDoWebViewUserAgent}
+        nodeSeekUserAgent={view.nodeSeekWebViewUserAgent}
         onLinuxDoHttpErrorStatus={session.markLinuxDoBrowserFetchHttpError}
         onNodeSeekHttpErrorStatus={session.markNodeSeekBrowserFetchHttpError}
         onNodeSeekAccountHomeLoaded={session.markNodeSeekAccountHomeLoaded}
       />
-      <AccountHost
-        onLinuxDoForumDocument={verification.observeLinuxDoForumDocument}
-        onLinuxDoDocumentNavigation={verification.beginLinuxDoDocumentNavigation}
-        onLinuxDoVerificationPageEvent={verification.recordLinuxDoVerificationPageEvent}
+      <MemoizedLinuxDoVerifyModal
+        onForumDocument={verification.observeLinuxDoForumDocument}
+        onDocumentNavigation={verification.beginLinuxDoDocumentNavigation}
+        onVerificationPageEvent={verification.recordLinuxDoVerificationPageEvent}
         recoveryPanel={view.recoveryPanel}
         inlineRecovery={view.inlineRecovery}
-        retryLinuxDoRecovery={verification.retryLinuxDoRecovery}
+        onRetryRecovery={verification.retryLinuxDoRecovery}
         checking={view.checking}
-        credentialFillAttempt={
+        credentialAttempt={
           credentials.credentialFillAttempt?.site === 'linuxdo' ? credentials.credentialFillAttempt.attempt : 0
         }
         credentialFillPending={credentials.pendingCredentialFillSite === 'linuxdo'}
-        checkLinuxDoCookie={verification.checkLinuxDoCookie}
-        clearLinuxDoCookie={handleClearLinuxDoCookie}
-        handleLinuxDoMessage={verification.handleLinuxDoMessage}
-        handleLinuxDoNavigation={loginNavigation.linuxdo}
-        handleCredentialLoginFormMessage={credentials.handleCredentialLoginFormMessage}
-        onLinuxDoLoginFormDocumentRetired={handleLinuxDoLoginFormDocumentRetired}
-        handleNodeImageAuthMessage={nodeImage.panel.handleMessage}
-        handleNodeImageAuthNavigation={loginNavigation.nodeimage}
-        linuxDoCredentialSaved={credentials.credentialSummaries.linuxdo.hasCredential}
-        linuxDoLoginFormMode={credentials.credentialLoginSite === 'linuxdo'}
+        credentialSaved={credentials.credentialSummaries.linuxdo.hasCredential}
+        loginFormMode={credentials.credentialLoginSite === 'linuxdo'}
         linuxDoSession={accountSessionViewModels.linuxdo}
         linuxDoWebViewError={view.linuxDoWebViewError}
         linuxDoWebViewKey={view.linuxDoWebViewKey}
         linuxDoWebViewRef={view.linuxDoWebViewRef}
-        loadingLinuxDoPage={view.loadingLinuxDoPage}
-        loadingNodeImageAuthPage={nodeImage.panel.loading}
         mountLinuxDoWebView={view.mountLinuxDoWebView}
-        nodeImageAuthDocument={nodeImage.panel.document}
-        nodeImageAuthError={nodeImage.panel.error}
-        nodeImageWebViewBlockMessage={authBlock('nodeseek')}
-        nodeImageAuthWebViewRef={nodeImage.panel.webViewRef}
-        resetLinuxDoWebView={verification.resetLinuxDoWebView}
-        setLinuxDoWebViewErrorForSession={verification.setLinuxDoWebViewErrorForSession}
-        setLoadingLinuxDoPageForSession={verification.setLoadingLinuxDoPageForSession}
-        setLoadingNodeImageAuthPage={nodeImage.panel.setLoading}
-        failNodeImageAuthPage={nodeImage.panel.fail}
+        loadingLinuxDoPage={view.loadingLinuxDoPage}
         showLinuxDoPanel={view.showLinuxDoPanel && !customLoginLinuxDoActive}
-        showNodeImageAuthPanel={nodeImage.panel.visible}
+        webViewBlockMessage={linuxDoBlock}
         styles={styles}
-        webViewBlockMessage={authBlock('linuxdo')}
-        changeLinuxDoPanel={verification.changeLinuxDoPanel}
-        requestLinuxDoCredentialFill={handleRequestLinuxDoCredentialFill}
-        closeNodeImageAuthPanel={nodeImage.panel.close}
+        onCheckLinuxDoCookie={verification.checkLinuxDoCookie}
+        onClearLinuxDoCookie={handleClearLinuxDoCookie}
+        handleLinuxDoNavigation={loginNavigation.linuxdo}
+        onHandleLinuxDoMessage={verification.handleLinuxDoMessage}
+        onLoginFormDocumentRetired={handleLinuxDoLoginFormDocumentRetired}
+        onLoginFormMessage={credentials.handleCredentialLoginFormMessage}
+        onRequestCredentialFill={handleRequestLinuxDoCredentialFill}
+        onResetLinuxDoWebView={verification.resetLinuxDoWebView}
+        onSetLinuxDoWebViewError={verification.setLinuxDoWebViewErrorForSession}
+        onSetLoadingLinuxDoPage={verification.setLoadingLinuxDoPageForSession}
+        onShowLinuxDoPanelChange={verification.changeLinuxDoPanel}
+      />
+      <MemoizedNodeImageAuthModal
+        panel={nodeImage.panel}
+        styles={styles}
+        webViewBlockMessage={nodeSeekBlock}
+        onNavigation={loginNavigation.nodeimage}
       />
       <NodeSeekLoginHost
         recoveryPending={view.hasPendingNodeSeekRecovery}
@@ -236,7 +217,7 @@ export function AccountHosts({
         session={accountSessionViewModels.nodeseek}
         styles={styles}
         visible={view.showLoginPanel && !customLoginNodeSeekActive}
-        webViewBlockMessage={authBlock('nodeseek')}
+        webViewBlockMessage={nodeSeekBlock}
         webViewRef={view.webViewRef}
         onCheck={handleCheckNodeSeekLogin}
         onClear={handleClearNodeSeekLogin}

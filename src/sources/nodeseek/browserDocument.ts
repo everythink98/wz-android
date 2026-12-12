@@ -125,43 +125,46 @@ export const NODESEEK_BROWSER_FETCH_SCRIPT = `
         signature: signature ? childMarkup(signature) : ""
       };
     }).filter(Boolean);
-    const commentFloor = (comment) => {
-      const value = comment?.floorIndex ?? comment?.floor;
-      return value !== null && value !== undefined && /^\\d+$/.test(String(value)) ? Number(value) : null;
+    const commentIdentity = (comment) => {
+      const value = comment.floorIndex ?? comment.floor;
+      return {
+        comment,
+        commentId: String(comment.commentId || "").trim(),
+        floorIndex: value !== null && value !== undefined && /^\\d+$/.test(String(value)) ? Number(value) : null
+      };
     };
-    const renderedRowForComment = (rows, comments, comment) => {
-      const commentId = String(comment?.commentId || "").trim();
-      const floorIndex = commentFloor(comment);
-      const byId = commentId ? rows.filter((row) => row.commentId === commentId) : [];
-      const byFloor = floorIndex !== null ? rows.filter((row) => row.floorIndex === floorIndex) : [];
-      if (byId.length > 1 || byFloor.length > 1) return null;
-      if (byId[0] && byFloor[0] && byId[0] !== byFloor[0]) return null;
-      const row = byId[0] || byFloor[0];
-      if (!row || (commentId && row.commentId && row.commentId !== commentId)
-        || (floorIndex !== null && row.floorIndex !== null && row.floorIndex !== floorIndex)) return null;
-      if ((row.commentId && rows.filter((candidate) => candidate.commentId === row.commentId).length !== 1)
-        || (row.floorIndex !== null && rows.filter((candidate) => candidate.floorIndex === row.floorIndex).length !== 1)) return null;
-      const owners = comments.filter((candidate) => candidate && typeof candidate === "object" && (
-        (row.commentId && String(candidate.commentId || "").trim() === row.commentId)
-        || (row.floorIndex !== null && commentFloor(candidate) === row.floorIndex)
-      ));
-      return owners.length === 1 && owners[0] === comment ? row : null;
+    // A missing key permits a match on the other key. An ambiguous key never does.
+    const uniqueMatchIn = (items) => {
+      const ids = new Map();
+      const floors = new Map();
+      for (const item of items) {
+        const { commentId, floorIndex } = item;
+        if (commentId) ids.set(commentId, ids.has(commentId) ? null : item);
+        if (floorIndex !== null) floors.set(floorIndex, floors.has(floorIndex) ? null : item);
+      }
+      return ({ commentId, floorIndex }) => {
+        const byId = ids.get(commentId);
+        const byFloor = floors.get(floorIndex);
+        if (byId === null || byFloor === null || (byId && byFloor && byId !== byFloor)) return null;
+        const match = byId || byFloor;
+        if (!match || (commentId && match.commentId && commentId !== match.commentId)
+          || (floorIndex !== null && match.floorIndex !== null && floorIndex !== match.floorIndex)) return null;
+        return match;
+      };
     };
     const postData = clonePostData(config.postData);
     if (postData && typeof postData === "object" && Array.isArray(postData.comments)) {
-      const rows = renderedRows();
-      postData.comments.forEach((comment) => {
-        if (!comment || typeof comment !== "object") {
-          return;
-        }
-        const row = renderedRowForComment(rows, postData.comments, comment);
-        if (row?.content) {
-          comment.content = row.content;
-        }
-        if (row?.signature && !comment.signature) {
-          comment.signature = row.signature;
-        }
-      });
+      const comments = postData.comments.filter((item) => item && typeof item === "object").map(commentIdentity);
+      const findRow = uniqueMatchIn(renderedRows());
+      const findOwner = uniqueMatchIn(comments);
+      for (const owner of comments) {
+        const row = findRow(owner);
+        // Check both row keys even if the payload supplied only one of them.
+        if (!row || findRow(row) !== row || findOwner(row) !== owner) continue;
+        const { comment } = owner;
+        if (row.content) comment.content = row.content;
+        if (row.signature && !comment.signature) comment.signature = row.signature;
+      }
     }
     const payload = {
       postData
@@ -228,13 +231,7 @@ export const NODESEEK_BROWSER_FETCH_SCRIPT = `
       return !(input.getAttribute("value") || "").trim() || !labelText;
     });
   };
-  const hasReadablePage = () => Boolean(
-    jsonText()
-    || embeddedPostDataHtml()
-    || hasReadableContent()
-    || hasRestrictedNotice()
-    || hasSearchPageContent()
-  );
+  const hasReadablePage = () => hasReadableContent() || hasRestrictedNotice() || hasSearchPageContent();
   const postBridgeMessage = (payload) => {
     if (!isCurrentDocument()) return;
     requestDocument.cancel();
@@ -267,10 +264,11 @@ export const NODESEEK_BROWSER_FETCH_SCRIPT = `
       window.stop();
     } catch {}
   };
-  const postResult = () => {
-    const json = jsonText();
-    const challenge = !json && (isChallengePage()
-      || (!(requestOwner === "account-overview" ? hasRuntimeAccountUser() : hasReadablePage()) && isChallengePage(true)));
+  const postResult = ({ json = "", postHtml = json ? "" : embeddedPostDataHtml() } = {}) => {
+    const hasRequestedContent = () => requestOwner === "account-overview"
+      ? hasRuntimeAccountUser()
+      : postHtml || hasReadablePage();
+    const challenge = !json && (isChallengePage() || (!hasRequestedContent() && isChallengePage(true)));
     const anonymousAccountHtml = !challenge
       && (requestOwner === "account" || requestOwner === "account-overview")
       && window.__config__
@@ -279,14 +277,13 @@ export const NODESEEK_BROWSER_FETCH_SCRIPT = `
       && window.__config__.user === null
       ? '<html><head><meta name="nodeseekAccountState" content="anonymous"></head><body></body></html>'
       : "";
-    const compactHtml = challenge ? "" : (anonymousAccountHtml || embeddedPostDataHtml());
     postBridgeMessage({
       type: 'nodeseek-browser-fetch',
       id: requestId,
       url: location.href,
       title: document.title || "",
       challenge,
-      html: challenge ? "" : (json || compactHtml || windowConfigUserHtml()),
+      html: challenge ? "" : (json || anonymousAccountHtml || postHtml || windowConfigUserHtml()),
       userAgent: navigator.userAgent || ""
     });
     try {
@@ -296,8 +293,9 @@ export const NODESEEK_BROWSER_FETCH_SCRIPT = `
   const deadline = performance.now() + ${NODESEEK_BROWSER_FETCH_TIMEOUT_MS};
   const waitForReadablePage = () => {
     if (!isCurrentDocument()) return;
-    if (jsonText()) {
-      postResult();
+    const json = jsonText();
+    if (json) {
+      postResult({ json });
       return;
     }
     if (requestOwner === "account-overview") {
@@ -320,24 +318,18 @@ export const NODESEEK_BROWSER_FETCH_SCRIPT = `
       scheduleNextRead();
       return;
     }
-    if (embeddedPostDataHtml()) {
-      postResult();
-      return;
-    }
-    if ((hasReadableContent() || hasRestrictedNotice() || hasSearchPageContent()) && !hasPendingVotePanel()) {
-      postResult();
-      return;
-    }
-    if (isChallengePage()) {
-      postResult();
+    const postHtml = embeddedPostDataHtml();
+    const ready = postHtml || (hasReadablePage() && !hasPendingVotePanel());
+    if (ready || isChallengePage()) {
+      postResult({ postHtml });
       return;
     }
     if (performance.now() >= deadline) {
-      if (!isChallengePage() && isNodeSeekSearchPage() && !hasSearchPageContent()) {
+      if (isNodeSeekSearchPage() && !hasSearchPageContent()) {
         postError('NodeSeek 搜索页结果没有加载完成，请重试');
         return;
       }
-      postResult();
+      postResult({ postHtml });
       return;
     }
     scheduleNextRead();

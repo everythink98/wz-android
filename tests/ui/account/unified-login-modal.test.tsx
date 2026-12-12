@@ -39,13 +39,15 @@ import { QueryTestWrapper } from '../QueryTestWrapper';
 import { seedLinuxDoAccount } from '../seedLinuxDoAccount';
 import { settleLocalIdentityRestore } from '../settleLocalIdentityRestore';
 
-type MockWebViewRecord = {
-  testID: string;
-  props: Record<string, unknown>;
-  injectJavaScript: jest.Mock<(script: string) => void>;
-};
+import { createLoginWebViewFixture } from './loginWebViewFixture';
 
-let mockMountedWebViews: Map<string, MockWebViewRecord> = new Map();
+const {
+  views: mockMountedWebViews,
+  mount: mockMountWebView,
+  emitWebViewMessage,
+  extractStage1Nonce,
+  extractStage2AttemptId
+} = createLoginWebViewFixture();
 let mockInlineStage1MountCount = 0;
 let mockStage2MountCount = 0;
 let mockStage2InjectedScripts: string[] = [];
@@ -115,13 +117,7 @@ jest.mock('react-native-webview', () => {
         if (testID === 'stage2-clean-submit-webview') {
           mockStage2MountCount += 1;
         }
-        const record: MockWebViewRecord = { testID, props, injectJavaScript };
-        mockMountedWebViews.set(testID, record);
-        return () => {
-          if (mockMountedWebViews.get(testID) === record) {
-            mockMountedWebViews.delete(testID);
-          }
-        };
+        return mockMountWebView(testID, { props, injectJavaScript });
       }, [injectJavaScript, props, testID]);
       return ReactModule.createElement(View, { ...props, testID });
     })
@@ -165,28 +161,6 @@ function seedNodeSeekAccount(id = '42', username = 'alice') {
   });
 }
 
-function emitWebViewMessage(
-  testID: string,
-  url: string,
-  payload: Record<string, unknown>,
-  record = mockMountedWebViews.get(testID)
-) {
-  if (!record) {
-    throw new Error(`Expected mounted WebView "${testID}", mounted: [${[...mockMountedWebViews.keys()].join(', ')}]`);
-  }
-  const onMessage = record.props.onMessage as
-    ((event: { nativeEvent: { data: string; url: string } }) => void) | undefined;
-  if (!onMessage) {
-    throw new Error(`WebView "${testID}" has no onMessage prop`);
-  }
-  onMessage({
-    nativeEvent: {
-      url,
-      data: JSON.stringify(payload)
-    }
-  });
-}
-
 async function reportLinuxDoLoginPage(
   view: Awaited<ReturnType<typeof renderUnifiedRuntime>>['view'],
   path: string,
@@ -213,24 +187,6 @@ async function reportLinuxDoLoginPage(
   };
   await act(async () => emitWebViewMessage(testID, 'https://linux.do', page));
   return page;
-}
-
-function extractStage1Nonce(testID: string): string {
-  const record = mockMountedWebViews.get(testID);
-  if (!record) throw new Error(`Missing Stage 1 WebView ${testID}`);
-  const html = String((record.props.source as { html?: string })?.html || '');
-  const match = /const nonce = ("[^"]+")/.exec(html);
-  if (!match) throw new Error(`Could not extract nonce from ${testID}`);
-  return JSON.parse(match[1]) as string;
-}
-
-function extractStage2AttemptId(testID = 'stage2-clean-submit-webview'): string {
-  const record = mockMountedWebViews.get(testID);
-  if (!record) throw new Error(`Missing Stage 2 WebView ${testID}`);
-  const html = String((record.props.source as { html?: string })?.html || '');
-  const match = /attemptId:\s*("[^"]+")/.exec(html);
-  if (!match) throw new Error(`Could not extract attemptId from ${testID}`);
-  return JSON.parse(match[1]) as string;
 }
 
 type HarnessProps = {
@@ -300,7 +256,7 @@ beforeEach(async () => {
   await AsyncStorage.clear();
   await AsyncStorage.setItem('account-session.migration.v1', '1');
   appQueryClient.clear();
-  mockMountedWebViews = new Map();
+  mockMountedWebViews.clear();
   mockInlineStage1MountCount = 0;
   mockStage2MountCount = 0;
   mockStage2InjectedScripts = [];

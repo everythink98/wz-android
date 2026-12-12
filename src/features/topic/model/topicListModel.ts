@@ -62,9 +62,13 @@ export function unresolvedLinuxDoAuthorReferences(
         : item.type === 'topicAcceptedAnswer'
           ? expandedAnswer?.quotedPosts?.slice(0, 3)
           : undefined;
-  return (quotes ?? []).flatMap(({ reference, author }) =>
-    reference.source === 'linuxdo' && (!author?.username || author.label === author.username) ? [reference] : []
-  );
+  const references: QuotedPostReference[] = [];
+  for (const { reference, author } of quotes ?? []) {
+    if (reference.source === 'linuxdo' && (!author?.username || author.label === author.username)) {
+      references.push(reference);
+    }
+  }
+  return references;
 }
 
 export function topicListReadingFloor(item: TopicListItem, acceptedFloor?: number): number | undefined {
@@ -139,24 +143,27 @@ export function topicListReadingRevision(item: TopicListItem) {
   return revision;
 }
 
+function isReplyContentRow(item: TopicListItem) {
+  return item.type === 'replyContent' || item.type === 'replyQuoteContent' || item.type === 'replySignatureContent';
+}
+
 export function topicListCompiledRow(item: TopicListItem): CompiledForumContentRow | null {
   if (item.type === 'topicContent' || item.type === 'topicQuoteContent') {
     return item.content.type === 'accessNotice' ? null : item.content.row;
   }
   if (item.type === 'topicQuoteSummary') return item.content.row;
-  if (item.type === 'replyContent' || item.type === 'replyQuoteContent') return item.content;
-  if (item.type === 'replySignatureContent') return item.content;
+  if (isReplyContentRow(item)) return item.content;
   return null;
 }
 
 export function topicListItemType(item: TopicListItem) {
   if (item.type === 'reply') {
-    const contentTypes = [item.bodyContent?.type, item.signatureContent?.type].filter(Boolean);
-    return contentTypes.length ? `${item.type}:${contentTypes.join('+')}` : item.type;
+    const body = item.bodyContent?.type;
+    const signature = item.signatureContent?.type;
+    if (body && signature) return `reply:${body}+${signature}`;
+    return body || signature ? `reply:${body || signature}` : item.type;
   }
-  if (item.type === 'replyQuoteContent') return `${item.type}:${item.content.type}`;
-  if (item.type === 'replyContent') return `${item.type}:${item.content.type}`;
-  if (item.type === 'replySignatureContent') return `${item.type}:${item.content.type}`;
+  if (isReplyContentRow(item)) return `${item.type}:${item.content.type}`;
   if (item.type === 'topicContent' || item.type === 'topicQuoteContent') {
     return item.content.type === 'content'
       ? `${item.type}:${item.content.row.type}`
@@ -191,12 +198,7 @@ export function projectTopicListItems(items: readonly TopicListItem[], isVisible
       plannedRowCount += item.plannedRowCount || 0;
       continue;
     }
-    if (item.type === 'replySignatureContent') {
-      networkMediaCount += item.content.networkMediaCount;
-      plannedRowCount += 1;
-      continue;
-    }
-    if (item.type === 'replyContent' || item.type === 'replyQuoteContent') {
+    if (isReplyContentRow(item)) {
       networkMediaCount += item.content.networkMediaCount;
       plannedRowCount += 1;
       continue;

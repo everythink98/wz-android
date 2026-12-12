@@ -31,7 +31,7 @@ export function TopicRouteBackBoundary({
   );
 }
 
-export function useTopicRouteBeforeRemove({
+function useTopicRouteBeforeRemove({
   imagePreviewOpen,
   replyComposerOpen,
   closeImagePreview,

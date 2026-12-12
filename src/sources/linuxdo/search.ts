@@ -22,7 +22,6 @@ import { stripDiscourseCalloutMarkersFromExcerpt } from '@/sources/discourse/con
 import { LINUXDO_BASE_URL as BASE_URL, linuxDoAvatarUrl as avatarUrl, linuxDoRequestError } from './protocol';
 import {
   categoryMapForTopics,
-  categoryMapFromData,
   fetchLinuxDoJson,
   linuxDoErrorText,
   normalizeTopic,
@@ -126,7 +125,7 @@ async function topicsFromLinuxDoSearchData(
   for (const post of posts ?? []) {
     if (isRecord(post)) postsByTopicId.set(String(post.topic_id), post);
   }
-  const categoryMap = await categoryMapForTopics(data, rows, categoryMapFromData(data), options);
+  const categoryMap = await categoryMapForTopics(data, rows, options);
   const rawItems = rows.map<SearchTopic | null>((topic) => {
     const post = isRecord(topic) ? postsByTopicId.get(String(topic.id)) : undefined;
     const postNumber = Number(post?.post_number);

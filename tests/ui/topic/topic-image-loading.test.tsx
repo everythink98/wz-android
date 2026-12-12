@@ -21,7 +21,6 @@ import {
 } from '@/domain/forum/html';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { createTheme, readerRadii } from '@/ui/theme/tokens';
-import { createTestStyles as createStyles } from '../styleFixture';
 import type { MediaReferrerContext, MediaReferrerPolicy, TopicDetail } from '@/domain/forum/models';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 afterEach(() => setDiagnosticWriter(null));
@@ -359,7 +358,6 @@ jest.mock('react-native-render-html', () => ({
 
 const readerData = createEmptyReaderData();
 const theme = createTheme(readerData.settings);
-const styles = createStyles(theme, readerData.settings, 800);
 const noop = () => undefined;
 let defaultMediaSessionIdentity = 'test:topic-image';
 const topic: TopicDetail = {
@@ -373,6 +371,29 @@ const topic: TopicDetail = {
   title: '图片加载测试',
   url: 'https://yaohuo.me/bbs-1.html'
 };
+
+function nodeSeekMediaSession(topicRef: string, networkMediaCount = 1) {
+  return { source: 'nodeseek' as const, topicRef, networkMediaCount, plannedRowCount: 1 };
+}
+
+function MediaViewportRow({
+  rowKey,
+  children,
+  ...props
+}: Pick<
+  React.ComponentProps<typeof TopicBodyMediaCoordinatorProvider>,
+  'children' | 'diagnosticSession' | 'onDiagnosticFinish'
+> & {
+  rowKey: string;
+  active?: boolean;
+  paused?: boolean;
+}) {
+  return (
+    <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={[rowKey]} {...props}>
+      <TopicBodyMediaRowBoundary rowKey={rowKey}>{children}</TopicBodyMediaRowBoundary>
+    </TopicBodyMediaCoordinatorProvider>
+  );
+}
 
 function TopicImageHarness({
   attributes = { alt: '测试图片', src: imageUrl },
@@ -668,11 +689,15 @@ function htmlRenderingControllerProps(mediaSessionIdentity: string) {
     onOpenUser: noop,
     selectedTopic: topic,
     settings: readerData.settings,
-    styles,
     theme,
     topicDetail: topic,
     webViewBlockMessage: ''
   };
+}
+
+function yaohuoImageIdentity(url: string, epoch: number) {
+  const mediaContext = { contentSource: 'yaohuo', sessionIdentity: `yaohuo:${epoch}` } as const;
+  return originalImageDisplayIdentity(imageSourceFromUrl(url, { mediaContext }));
 }
 
 it('retains a displayed original across equal rerenders while active revisions exceed the cache budget', async () => {
@@ -680,16 +705,19 @@ it('retains a displayed original across equal rerenders while active revisions e
     uri: 'https://img.example.com/stable-subscription-pressure.png',
     headers: { 'X-WZ-Forum-Media-Identity': 'linuxdo:41' }
   };
-  markOriginalImageDisplayed(source);
-  const view = await renderHook(({ image }: { image: typeof source }) => useOriginalImageDisplayRevision(image), {
-    initialProps: { image: source }
-  });
+  markOriginalImageDisplayed(originalImageDisplayIdentity(source));
+  const view = await renderHook(
+    ({ image }: { image: typeof source }) => useOriginalImageDisplayRevision(originalImageDisplayIdentity(image)),
+    {
+      initialProps: { image: source }
+    }
+  );
   const releases: (() => void)[] = [];
   try {
     for (let index = 0; index < 513; index++) {
       const image = { uri: `https://img.example.com/retained-revision-pressure-${index}.png` };
       releases.push(subscribeOriginalImageIdentity(originalImageDisplayIdentity(image), () => {}));
-      markOriginalImageDisplayed(image);
+      markOriginalImageDisplayed(originalImageDisplayIdentity(image));
     }
     expect(view.result.current).toBe(1);
     await view.rerender({ image: { ...source, headers: { ...source.headers } } });
@@ -698,9 +726,9 @@ it('retains a displayed original across equal rerenders while active revisions e
     const next = { ...source, headers: { 'X-WZ-Forum-Media-Identity': 'linuxdo:42' } };
     await view.rerender({ image: next });
     expect(view.result.current).toBe(0);
-    await act(() => markOriginalImageDisplayed(next));
+    await act(() => markOriginalImageDisplayed(originalImageDisplayIdentity(next)));
     expect(view.result.current).toBe(1);
-    await act(() => markOriginalImageDisplayed(source));
+    await act(() => markOriginalImageDisplayed(originalImageDisplayIdentity(source)));
     expect(view.result.current).toBe(1);
   } finally {
     await view.unmount();
@@ -815,11 +843,9 @@ describe('topic block image loading', () => {
 
   it('does not create an Expo Image source before the route coordinator grants a permit', async () => {
     await render(
-      <TopicBodyMediaCoordinatorProvider active paused viewportRowKeys={['opening-row']}>
-        <TopicBodyMediaRowBoundary rowKey="opening-row">
-          <TopicImageHarness />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="opening-row" paused>
+        <TopicImageHarness />
+      </MediaViewportRow>
     );
 
     expect(mockExpoImageProps).not.toHaveBeenCalled();
@@ -827,14 +853,12 @@ describe('topic block image loading', () => {
 
   it('keeps stickers, link-card art, and iframe browsers unmounted while their row is paused', async () => {
     await render(
-      <TopicBodyMediaCoordinatorProvider active paused viewportRowKeys={['special-media-row']}>
-        <TopicBodyMediaRowBoundary rowKey="special-media-row">
-          <NodeSeekImageStickerHarness src={trailingStickerUrl} />
-          <NodeSeekLinkCardHarness />
-          <NodeSeekVideoStickerHarness />
-          <NodeSeekIframeHarness />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="special-media-row" paused>
+        <NodeSeekImageStickerHarness src={trailingStickerUrl} />
+        <NodeSeekLinkCardHarness />
+        <NodeSeekVideoStickerHarness />
+        <NodeSeekIframeHarness />
+      </MediaViewportRow>
     );
 
     expect(mockExpoImageProps).not.toHaveBeenCalled();
@@ -863,19 +887,17 @@ describe('topic block image loading', () => {
 
   it('does not let whitespace-only art consume the remaining media permit', async () => {
     await render(
-      <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['special-media-row']}>
-        <TopicBodyMediaRowBoundary rowKey="special-media-row">
-          <ThreeMediaLeaseBlockers />
-          {[' ', '\t', '\n', ' \t '].map((src, index) => (
-            <NodeSeekCustomMediaHarness
-              key={`blank-art-${index}`}
-              rendererKey={FORUM_STICKER_TAG}
-              attributes={{ alt: 'blank art', src }}
-            />
-          ))}
-          <NodeSeekImageStickerHarness src={trailingStickerUrl} />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="special-media-row">
+        <ThreeMediaLeaseBlockers />
+        {[' ', '\t', '\n', ' \t '].map((src, index) => (
+          <NodeSeekCustomMediaHarness
+            key={`blank-art-${index}`}
+            rendererKey={FORUM_STICKER_TAG}
+            attributes={{ alt: 'blank art', src }}
+          />
+        ))}
+        <NodeSeekImageStickerHarness src={trailingStickerUrl} />
+      </MediaViewportRow>
     );
 
     await waitFor(() => expect(latestImageProps(trailingStickerUrl)).toBeTruthy());
@@ -883,13 +905,11 @@ describe('topic block image loading', () => {
 
   it('gives link-card icon, thumbnail, and sticker independent image leases', async () => {
     await render(
-      <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['special-media-row']}>
-        <TopicBodyMediaRowBoundary rowKey="special-media-row">
-          <ThreeMediaLeaseBlockers />
-          <NodeSeekLinkCardHarness />
-          <NodeSeekImageStickerHarness src={trailingStickerUrl} />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="special-media-row">
+        <ThreeMediaLeaseBlockers />
+        <NodeSeekLinkCardHarness />
+        <NodeSeekImageStickerHarness src={trailingStickerUrl} />
+      </MediaViewportRow>
     );
 
     await waitFor(() => expect(latestImageProps(linkCardIconUrl)).toBeTruthy());
@@ -935,23 +955,21 @@ describe('topic block image loading', () => {
 
   it('releases an admitted sticker lease when that renderer unmounts', async () => {
     const tree = (showFirst: boolean) => (
-      <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['special-media-row']}>
-        <TopicBodyMediaRowBoundary rowKey="special-media-row">
-          <ThreeMediaLeaseBlockers />
-          {showFirst ? (
-            <NodeSeekCustomMediaHarness
-              key="first-sticker"
-              rendererKey={FORUM_STICKER_TAG}
-              attributes={{ alt: 'first sticker', src: trailingStickerUrl }}
-            />
-          ) : null}
+      <MediaViewportRow rowKey="special-media-row">
+        <ThreeMediaLeaseBlockers />
+        {showFirst ? (
           <NodeSeekCustomMediaHarness
-            key="second-sticker"
+            key="first-sticker"
             rendererKey={FORUM_STICKER_TAG}
-            attributes={{ alt: 'second sticker', src: secondStickerUrl }}
+            attributes={{ alt: 'first sticker', src: trailingStickerUrl }}
           />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+        ) : null}
+        <NodeSeekCustomMediaHarness
+          key="second-sticker"
+          rendererKey={FORUM_STICKER_TAG}
+          attributes={{ alt: 'second sticker', src: secondStickerUrl }}
+        />
+      </MediaViewportRow>
     );
     const screen = await render(tree(true));
 
@@ -967,14 +985,12 @@ describe('topic block image loading', () => {
   it('settles video-sticker readiness and iframe load before admitting the next resource', async () => {
     const fallbackUrl = 'https://www.nodeseek.com/static/image/sticker/emoji/13.png';
     await render(
-      <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['special-media-row']}>
-        <TopicBodyMediaRowBoundary rowKey="special-media-row">
-          <ThreeMediaLeaseBlockers />
-          <NodeSeekVideoStickerHarness />
-          <NodeSeekIframeHarness />
-          <NodeSeekImageStickerHarness src={trailingStickerUrl} />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="special-media-row">
+        <ThreeMediaLeaseBlockers />
+        <NodeSeekVideoStickerHarness />
+        <NodeSeekIframeHarness />
+        <NodeSeekImageStickerHarness src={trailingStickerUrl} />
+      </MediaViewportRow>
     );
 
     await waitFor(() => expect(latestImageProps(fallbackUrl)).toBeTruthy());
@@ -1023,22 +1039,13 @@ describe('topic block image loading', () => {
     jest.setSystemTime(10_000);
     try {
       const screen = await render(
-        <TopicBodyMediaCoordinatorProvider
-          active
-          diagnosticSession={{
-            networkMediaCount: 2,
-            plannedRowCount: 1,
-            source: 'nodeseek',
-            topicRef: 'topic-video-sticker-buffering'
-          }}
+        <MediaViewportRow
+          rowKey="special-media-row"
+          diagnosticSession={nodeSeekMediaSession('topic-video-sticker-buffering', 2)}
           onDiagnosticFinish={onDiagnosticFinish}
-          paused={false}
-          viewportRowKeys={['special-media-row']}
         >
-          <TopicBodyMediaRowBoundary rowKey="special-media-row">
-            <NodeSeekVideoStickerHarness />
-          </TopicBodyMediaRowBoundary>
-        </TopicBodyMediaCoordinatorProvider>
+          <NodeSeekVideoStickerHarness />
+        </MediaViewportRow>
       );
       await waitFor(() => expect(latestImageProps(fallbackUrl)).toBeTruthy());
       await act(() => latestImageProps(fallbackUrl).onDisplay?.());
@@ -1080,13 +1087,11 @@ describe('topic block image loading', () => {
   it('remounts a failed video sticker once before releasing its slot', async () => {
     const fallbackUrl = 'https://www.nodeseek.com/static/image/sticker/emoji/13.png';
     await render(
-      <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['special-media-row']}>
-        <TopicBodyMediaRowBoundary rowKey="special-media-row">
-          <ThreeMediaLeaseBlockers />
-          <NodeSeekVideoStickerHarness />
-          <NodeSeekImageStickerHarness src={trailingStickerUrl} />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="special-media-row">
+        <ThreeMediaLeaseBlockers />
+        <NodeSeekVideoStickerHarness />
+        <NodeSeekImageStickerHarness src={trailingStickerUrl} />
+      </MediaViewportRow>
     );
     await waitFor(() => expect(latestImageProps(fallbackUrl)).toBeTruthy());
     await act(() => latestImageProps(fallbackUrl).onDisplay?.());
@@ -1128,11 +1133,9 @@ describe('topic block image loading', () => {
   it('detaches a displayed Bilibili browser off route and lets the reader retry a failed embed', async () => {
     mockWebView.mockImplementation((props) => <View {...(props as { testID: string })} />);
     const tree = (active: boolean) => (
-      <TopicBodyMediaCoordinatorProvider active={active} paused={false} viewportRowKeys={['embed']}>
-        <TopicBodyMediaRowBoundary rowKey="embed">
-          <NodeSeekIframeHarness />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="embed" active={active}>
+        <NodeSeekIframeHarness />
+      </MediaViewportRow>
     );
     try {
       const screen = await render(tree(true));
@@ -1153,13 +1156,11 @@ describe('topic block image loading', () => {
 
   it('settles an iframe error before admitting a second iframe', async () => {
     await render(
-      <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['special-media-row']}>
-        <TopicBodyMediaRowBoundary rowKey="special-media-row">
-          <ThreeMediaLeaseBlockers />
-          <NodeSeekIframeHarness src={firstBilibiliIframeUrl} />
-          <NodeSeekIframeHarness src={secondBilibiliIframeUrl} />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="special-media-row">
+        <ThreeMediaLeaseBlockers />
+        <NodeSeekIframeHarness src={firstBilibiliIframeUrl} />
+        <NodeSeekIframeHarness src={secondBilibiliIframeUrl} />
+      </MediaViewportRow>
     );
 
     await waitFor(() =>
@@ -1202,14 +1203,12 @@ describe('topic block image loading', () => {
 
   it('does not retain a native generation or create a video player while its row is paused', async () => {
     await render(
-      <TopicBodyMediaCoordinatorProvider active paused viewportRowKeys={['video-row']}>
-        <TopicBodyMediaRowBoundary rowKey="video-row">
-          <NodeSeekCustomMediaHarness
-            rendererKey={FORUM_VIDEO_TAG}
-            attributes={{ src: 'https://cdn.example.com/paused-video.mp4' }}
-          />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="video-row" paused>
+        <NodeSeekCustomMediaHarness
+          rendererKey={FORUM_VIDEO_TAG}
+          attributes={{ src: 'https://cdn.example.com/paused-video.mp4' }}
+        />
+      </MediaViewportRow>
     );
 
     expect(mockRetainReadNetworkGeneration).not.toHaveBeenCalled();
@@ -1219,12 +1218,10 @@ describe('topic block image loading', () => {
   it('retains the exact native generation and creates a player only after video admission', async () => {
     const videoUrl = 'https://cdn.example.com/admitted-video.mp4';
     const tree = (blocked: boolean) => (
-      <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['video-row']}>
-        <TopicBodyMediaRowBoundary rowKey="video-row">
-          {blocked ? <FourMediaLeaseBlockers /> : <ThreeMediaLeaseBlockers />}
-          <NodeSeekCustomMediaHarness rendererKey={FORUM_VIDEO_TAG} attributes={{ src: videoUrl }} />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="video-row">
+        {blocked ? <FourMediaLeaseBlockers /> : <ThreeMediaLeaseBlockers />}
+        <NodeSeekCustomMediaHarness rendererKey={FORUM_VIDEO_TAG} attributes={{ src: videoUrl }} />
+      </MediaViewportRow>
     );
     const screen = await render(tree(true));
 
@@ -1336,22 +1333,13 @@ describe('topic block image loading', () => {
     jest.useFakeTimers();
     jest.setSystemTime(10_000);
     const tree = () => (
-      <TopicBodyMediaCoordinatorProvider
-        active
-        diagnosticSession={{
-          networkMediaCount: 1,
-          plannedRowCount: 1,
-          source: 'nodeseek',
-          topicRef: 'topic-video-buffering'
-        }}
+      <MediaViewportRow
+        rowKey="video-row"
+        diagnosticSession={nodeSeekMediaSession('topic-video-buffering')}
         onDiagnosticFinish={onDiagnosticFinish}
-        paused={false}
-        viewportRowKeys={['video-row']}
       >
-        <TopicBodyMediaRowBoundary rowKey="video-row">
-          <CoordinatedVideoHarness src={videoUrl} />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+        <CoordinatedVideoHarness src={videoUrl} />
+      </MediaViewportRow>
     );
     try {
       const screen = await render(tree());
@@ -1389,21 +1377,19 @@ describe('topic block image loading', () => {
       const firstVideoUrl = `https://cdn.example.com/${settledStatus}-first.mp4`;
       const secondVideoUrl = `https://cdn.example.com/${settledStatus}-second.mp4`;
       const tree = () => (
-        <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['video-row']}>
-          <TopicBodyMediaRowBoundary rowKey="video-row">
-            <ThreeMediaLeaseBlockers />
-            <NodeSeekCustomMediaHarness
-              key="first-video"
-              rendererKey={FORUM_VIDEO_TAG}
-              attributes={{ src: firstVideoUrl }}
-            />
-            <NodeSeekCustomMediaHarness
-              key="second-video"
-              rendererKey={FORUM_VIDEO_TAG}
-              attributes={{ src: secondVideoUrl }}
-            />
-          </TopicBodyMediaRowBoundary>
-        </TopicBodyMediaCoordinatorProvider>
+        <MediaViewportRow rowKey="video-row">
+          <ThreeMediaLeaseBlockers />
+          <NodeSeekCustomMediaHarness
+            key="first-video"
+            rendererKey={FORUM_VIDEO_TAG}
+            attributes={{ src: firstVideoUrl }}
+          />
+          <NodeSeekCustomMediaHarness
+            key="second-video"
+            rendererKey={FORUM_VIDEO_TAG}
+            attributes={{ src: secondVideoUrl }}
+          />
+        </MediaViewportRow>
       );
       const screen = await render(tree());
 
@@ -1439,23 +1425,21 @@ describe('topic block image loading', () => {
     const firstVideoUrl = 'https://cdn.example.com/unmounted-first.mp4';
     const secondVideoUrl = 'https://cdn.example.com/unmounted-second.mp4';
     const tree = (showFirst: boolean) => (
-      <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['video-row']}>
-        <TopicBodyMediaRowBoundary rowKey="video-row">
-          <ThreeMediaLeaseBlockers />
-          {showFirst ? (
-            <NodeSeekCustomMediaHarness
-              key="first-video"
-              rendererKey={FORUM_VIDEO_TAG}
-              attributes={{ src: firstVideoUrl }}
-            />
-          ) : null}
+      <MediaViewportRow rowKey="video-row">
+        <ThreeMediaLeaseBlockers />
+        {showFirst ? (
           <NodeSeekCustomMediaHarness
-            key="second-video"
+            key="first-video"
             rendererKey={FORUM_VIDEO_TAG}
-            attributes={{ src: secondVideoUrl }}
+            attributes={{ src: firstVideoUrl }}
           />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+        ) : null}
+        <NodeSeekCustomMediaHarness
+          key="second-video"
+          rendererKey={FORUM_VIDEO_TAG}
+          attributes={{ src: secondVideoUrl }}
+        />
+      </MediaViewportRow>
     );
     const screen = await render(tree(true));
     const generation = getReadNetworkRuntimeSnapshot().generation;
@@ -1514,21 +1498,9 @@ describe('topic block image loading', () => {
 
   it('restarts a same-source loading body image without changing visual identity', async () => {
     const view = await render(
-      <TopicBodyMediaCoordinatorProvider
-        active
-        diagnosticSession={{
-          networkMediaCount: 1,
-          plannedRowCount: 1,
-          source: 'nodeseek',
-          topicRef: 'topic-body-runtime-remount'
-        }}
-        paused={false}
-        viewportRowKeys={['body-image-row']}
-      >
-        <TopicBodyMediaRowBoundary rowKey="body-image-row">
-          <TopicImageHarness topicSource="nodeseek" />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="body-image-row" diagnosticSession={nodeSeekMediaSession('topic-body-runtime-remount')}>
+        <TopicImageHarness topicSource="nodeseek" />
+      </MediaViewportRow>
     );
     const firstImage = latestImageProps(imageUrl);
     const before = getReadNetworkRuntimeSnapshot();
@@ -1550,22 +1522,13 @@ describe('topic block image loading', () => {
     jest.setSystemTime(10_000);
     try {
       const screen = await render(
-        <TopicBodyMediaCoordinatorProvider
-          active
-          diagnosticSession={{
-            networkMediaCount: 1,
-            plannedRowCount: 1,
-            source: 'nodeseek',
-            topicRef: 'topic-body-runtime-deadline'
-          }}
+        <MediaViewportRow
+          rowKey="body-image-row"
+          diagnosticSession={nodeSeekMediaSession('topic-body-runtime-deadline')}
           onDiagnosticFinish={onDiagnosticFinish}
-          paused={false}
-          viewportRowKeys={['body-image-row']}
         >
-          <TopicBodyMediaRowBoundary rowKey="body-image-row">
-            <TopicImageHarness topicSource="nodeseek" />
-          </TopicBodyMediaRowBoundary>
-        </TopicBodyMediaCoordinatorProvider>
+          <TopicImageHarness topicSource="nodeseek" />
+        </MediaViewportRow>
       );
       const firstImage = latestImageProps(imageUrl);
       await act(async () => {
@@ -1590,21 +1553,12 @@ describe('topic block image loading', () => {
 
   it('keeps an already displayed body image mounted across runtime rotation', async () => {
     const view = await render(
-      <TopicBodyMediaCoordinatorProvider
-        active
-        diagnosticSession={{
-          networkMediaCount: 1,
-          plannedRowCount: 1,
-          source: 'nodeseek',
-          topicRef: 'topic-body-runtime-displayed'
-        }}
-        paused={false}
-        viewportRowKeys={['body-image-row']}
+      <MediaViewportRow
+        rowKey="body-image-row"
+        diagnosticSession={nodeSeekMediaSession('topic-body-runtime-displayed')}
       >
-        <TopicBodyMediaRowBoundary rowKey="body-image-row">
-          <TopicImageHarness topicSource="nodeseek" />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+        <TopicImageHarness topicSource="nodeseek" />
+      </MediaViewportRow>
     );
     const displayedImage = latestImageProps(imageUrl);
     await loadAndDisplayImage(displayedImage);
@@ -1623,34 +1577,25 @@ describe('topic block image loading', () => {
     await loadAndDisplayImage(latestImageProps(displayUrl));
     const pending = latestImageProps(originalUrl);
     const source = pending.source!;
-    const revision = originalImageDisplayRevision(source);
+    const revision = originalImageDisplayRevision(originalImageDisplayIdentity(source));
     await view.unmount();
     await act(() => pending.onDisplay?.());
-    expect(originalImageDisplayRevision(source)).toBe(revision);
+    expect(originalImageDisplayRevision(originalImageDisplayIdentity(source))).toBe(revision);
   });
 
   it('retries only the still-loading original upgrade layer', async () => {
     const displayUrl = 'https://cdn.example.com/runtime-display.png';
     const originalUrl = 'https://cdn.example.com/runtime-original.png';
     await render(
-      <TopicBodyMediaCoordinatorProvider
-        active
-        diagnosticSession={{
-          networkMediaCount: 2,
-          plannedRowCount: 1,
-          source: 'nodeseek',
-          topicRef: 'topic-original-runtime-remount'
-        }}
-        paused={false}
-        viewportRowKeys={['original-image-row']}
+      <MediaViewportRow
+        rowKey="original-image-row"
+        diagnosticSession={nodeSeekMediaSession('topic-original-runtime-remount', 2)}
       >
-        <TopicBodyMediaRowBoundary rowKey="original-image-row">
-          <TopicImageHarness
-            attributes={{ alt: '运行时轮换图片', 'data-original': originalUrl, src: displayUrl }}
-            topicSource="nodeseek"
-          />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+        <TopicImageHarness
+          attributes={{ alt: '运行时轮换图片', 'data-original': originalUrl, src: displayUrl }}
+          topicSource="nodeseek"
+        />
+      </MediaViewportRow>
     );
     const displayImage = latestImageProps(displayUrl);
     await loadAndDisplayImage(displayImage);
@@ -1675,25 +1620,16 @@ describe('topic block image loading', () => {
     jest.setSystemTime(10_000);
     try {
       const screen = await render(
-        <TopicBodyMediaCoordinatorProvider
-          active
-          diagnosticSession={{
-            networkMediaCount: 2,
-            plannedRowCount: 1,
-            source: 'nodeseek',
-            topicRef: 'topic-original-runtime-deadline'
-          }}
+        <MediaViewportRow
+          rowKey="original-image-row"
+          diagnosticSession={nodeSeekMediaSession('topic-original-runtime-deadline', 2)}
           onDiagnosticFinish={onDiagnosticFinish}
-          paused={false}
-          viewportRowKeys={['original-image-row']}
         >
-          <TopicBodyMediaRowBoundary rowKey="original-image-row">
-            <TopicImageHarness
-              attributes={{ alt: '运行时轮换原图', 'data-original': originalUrl, src: displayUrl }}
-              topicSource="nodeseek"
-            />
-          </TopicBodyMediaRowBoundary>
-        </TopicBodyMediaCoordinatorProvider>
+          <TopicImageHarness
+            attributes={{ alt: '运行时轮换原图', 'data-original': originalUrl, src: displayUrl }}
+            topicSource="nodeseek"
+          />
+        </MediaViewportRow>
       );
       await loadAndDisplayImage(latestImageProps(displayUrl));
       const firstOriginal = latestImageProps(originalUrl);
@@ -1721,24 +1657,15 @@ describe('topic block image loading', () => {
     const displayUrl = 'https://cdn.example.com/failed-runtime-display.png';
     const originalUrl = 'https://cdn.example.com/failed-runtime-original.png';
     const view = await render(
-      <TopicBodyMediaCoordinatorProvider
-        active
-        diagnosticSession={{
-          networkMediaCount: 2,
-          plannedRowCount: 1,
-          source: 'nodeseek',
-          topicRef: 'topic-original-runtime-exhausted'
-        }}
-        paused={false}
-        viewportRowKeys={['failed-original-row']}
+      <MediaViewportRow
+        rowKey="failed-original-row"
+        diagnosticSession={nodeSeekMediaSession('topic-original-runtime-exhausted', 2)}
       >
-        <TopicBodyMediaRowBoundary rowKey="failed-original-row">
-          <TopicImageHarness
-            attributes={{ alt: '失败原图', 'data-original': originalUrl, src: displayUrl }}
-            topicSource="nodeseek"
-          />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+        <TopicImageHarness
+          attributes={{ alt: '失败原图', 'data-original': originalUrl, src: displayUrl }}
+          topicSource="nodeseek"
+        />
+      </MediaViewportRow>
     );
     await loadAndDisplayImage(latestImageProps(displayUrl));
     const firstOriginal = latestImageProps(originalUrl);
@@ -1764,27 +1691,18 @@ describe('topic block image loading', () => {
   it('remounts bounded media on runtime rotation', async () => {
     const inlineUrl = 'https://img.example.com/runtime-inline.png';
     const view = await render(
-      <TopicBodyMediaCoordinatorProvider
-        active
-        diagnosticSession={{
-          networkMediaCount: 5,
-          plannedRowCount: 1,
-          source: 'nodeseek',
-          topicRef: 'topic-special-media-runtime'
-        }}
-        paused={false}
-        viewportRowKeys={['special-media-row']}
+      <MediaViewportRow
+        rowKey="special-media-row"
+        diagnosticSession={nodeSeekMediaSession('topic-special-media-runtime', 5)}
       >
-        <TopicBodyMediaRowBoundary rowKey="special-media-row">
-          <TopicImageHarness
-            attributes={{ alt: 'inline', class: 'emoji', height: '24', src: inlineUrl, width: '24' }}
-            topicSource="nodeseek"
-          />
-          <NodeSeekImageStickerHarness src={trailingStickerUrl} />
-          <NodeSeekLinkCardHarness />
-          <NodeSeekIframeHarness />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+        <TopicImageHarness
+          attributes={{ alt: 'inline', class: 'emoji', height: '24', src: inlineUrl, width: '24' }}
+          topicSource="nodeseek"
+        />
+        <NodeSeekImageStickerHarness src={trailingStickerUrl} />
+        <NodeSeekLinkCardHarness />
+        <NodeSeekIframeHarness />
+      </MediaViewportRow>
     );
     const runningUrls = [trailingStickerUrl, linkCardIconUrl, linkCardThumbnailUrl];
     await waitFor(() => runningUrls.forEach((url) => expect(latestImageProps(url)).toBeTruthy()));
@@ -1815,21 +1733,9 @@ describe('topic block image loading', () => {
 
   it('remounts an admitted iframe through the coordinator runtime attempt', async () => {
     await render(
-      <TopicBodyMediaCoordinatorProvider
-        active
-        diagnosticSession={{
-          networkMediaCount: 1,
-          plannedRowCount: 1,
-          source: 'nodeseek',
-          topicRef: 'topic-iframe-runtime'
-        }}
-        paused={false}
-        viewportRowKeys={['iframe-row']}
-      >
-        <TopicBodyMediaRowBoundary rowKey="iframe-row">
-          <NodeSeekIframeHarness />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="iframe-row" diagnosticSession={nodeSeekMediaSession('topic-iframe-runtime')}>
+        <NodeSeekIframeHarness />
+      </MediaViewportRow>
     );
     const iframeCalls = () =>
       mockWebView.mock.calls
@@ -1848,21 +1754,9 @@ describe('topic block image loading', () => {
   it('remounts only an unhealthy same-source video player', async () => {
     const videoUrl = 'https://cdn.example.com/runtime-video.mp4';
     const tree = () => (
-      <TopicBodyMediaCoordinatorProvider
-        active
-        diagnosticSession={{
-          networkMediaCount: 1,
-          plannedRowCount: 1,
-          source: 'nodeseek',
-          topicRef: 'topic-video-runtime'
-        }}
-        paused={false}
-        viewportRowKeys={['video-row']}
-      >
-        <TopicBodyMediaRowBoundary rowKey="video-row">
-          <CoordinatedVideoHarness src={videoUrl} />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="video-row" diagnosticSession={nodeSeekMediaSession('topic-video-runtime')}>
+        <CoordinatedVideoHarness src={videoUrl} />
+      </MediaViewportRow>
     );
     const before = getReadNetworkRuntimeSnapshot();
     const loadingVideo = await render(tree());
@@ -1909,22 +1803,13 @@ describe('topic block image loading', () => {
     jest.setSystemTime(10_000);
     try {
       const screen = await render(
-        <TopicBodyMediaCoordinatorProvider
-          active
-          diagnosticSession={{
-            networkMediaCount: 1,
-            plannedRowCount: 1,
-            source: 'nodeseek',
-            topicRef: 'topic-video-runtime-deadline'
-          }}
+        <MediaViewportRow
+          rowKey="video-row"
+          diagnosticSession={nodeSeekMediaSession('topic-video-runtime-deadline')}
           onDiagnosticFinish={onDiagnosticFinish}
-          paused={false}
-          viewportRowKeys={['video-row']}
         >
-          <TopicBodyMediaRowBoundary rowKey="video-row">
-            <CoordinatedVideoHarness src={videoUrl} />
-          </TopicBodyMediaRowBoundary>
-        </TopicBodyMediaCoordinatorProvider>
+          <CoordinatedVideoHarness src={videoUrl} />
+        </MediaViewportRow>
       );
       await waitFor(() =>
         expect(
@@ -1962,11 +1847,9 @@ describe('topic block image loading', () => {
     mockGetDefaultUserAgent.mockImplementationOnce(() => userAgent);
     const mediaUrl = `https://cdn.example.com/identity-gated.${kind === 'audio' ? 'mp3' : 'mp4'}`;
     const screen = await render(
-      <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['media-row']}>
-        <TopicBodyMediaRowBoundary rowKey="media-row">
-          <NodeSeekCustomMediaHarness rendererKey={rendererKey} attributes={{ src: mediaUrl }} />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="media-row">
+        <NodeSeekCustomMediaHarness rendererKey={rendererKey} attributes={{ src: mediaUrl }} />
+      </MediaViewportRow>
     );
 
     try {
@@ -2005,15 +1888,13 @@ describe('topic block image loading', () => {
     mockGetDefaultUserAgent.mockImplementation(() => userAgent);
     const mediaUrl = `https://cdn.example.com/cancel-identity.${kind === 'audio' ? 'mp3' : 'mp4'}`;
     const tree = (epoch: number) => (
-      <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['media-row']}>
-        <TopicBodyMediaRowBoundary rowKey="media-row">
-          <NodeSeekCustomMediaHarness
-            rendererKey={rendererKey}
-            attributes={{ src: mediaUrl }}
-            mediaSessionIdentity={`nodeseek:${epoch}`}
-          />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="media-row">
+        <NodeSeekCustomMediaHarness
+          rendererKey={rendererKey}
+          attributes={{ src: mediaUrl }}
+          mediaSessionIdentity={`nodeseek:${epoch}`}
+        />
+      </MediaViewportRow>
     );
     const screen = await render(tree(4));
     try {
@@ -2053,11 +1934,9 @@ describe('topic block image loading', () => {
       mockGetDefaultUserAgent.mockRejectedValueOnce(new Error('native provider unavailable'));
       const mediaUrl = `https://cdn.example.com/retry-identity.${kind === 'audio' ? 'mp3' : 'mp4'}`;
       const screen = await render(
-        <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['media-row']}>
-          <TopicBodyMediaRowBoundary rowKey="media-row">
-            <NodeSeekCustomMediaHarness rendererKey={rendererKey} attributes={{ src: mediaUrl }} />
-          </TopicBodyMediaRowBoundary>
-        </TopicBodyMediaCoordinatorProvider>
+        <MediaViewportRow rowKey="media-row">
+          <NodeSeekCustomMediaHarness rendererKey={rendererKey} attributes={{ src: mediaUrl }} />
+        </MediaViewportRow>
       );
       await waitFor(() => expect(screen.getByLabelText(retryLabel)).toBeTruthy());
       expect(mockCreateVideoPlayer).not.toHaveBeenCalled();
@@ -2084,14 +1963,12 @@ describe('topic block image loading', () => {
     jest.useFakeTimers();
     try {
       const screen = await render(
-        <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['audio-row']}>
-          <TopicBodyMediaRowBoundary rowKey="audio-row">
-            <NodeSeekCustomMediaHarness
-              rendererKey={FORUM_AUDIO_TAG}
-              attributes={{ src: 'https://cdn.example.com/late-identity.mp3' }}
-            />
-          </TopicBodyMediaRowBoundary>
-        </TopicBodyMediaCoordinatorProvider>
+        <MediaViewportRow rowKey="audio-row">
+          <NodeSeekCustomMediaHarness
+            rendererKey={FORUM_AUDIO_TAG}
+            attributes={{ src: 'https://cdn.example.com/late-identity.mp3' }}
+          />
+        </MediaViewportRow>
       );
       await waitFor(() => expect(mockGetDefaultUserAgent).toHaveBeenCalledTimes(1));
       await act(() => jest.advanceTimersByTime(30_001));
@@ -2201,21 +2078,12 @@ describe('topic block image loading', () => {
     });
 
     const video = await render(
-      <TopicBodyMediaCoordinatorProvider
-        active
-        diagnosticSession={{
-          networkMediaCount: 1,
-          plannedRowCount: 1,
-          source: 'nodeseek',
-          topicRef: 'topic-managed-native-publish-window'
-        }}
-        paused={false}
-        viewportRowKeys={['video-row']}
+      <MediaViewportRow
+        rowKey="video-row"
+        diagnosticSession={nodeSeekMediaSession('topic-managed-native-publish-window')}
       >
-        <TopicBodyMediaRowBoundary rowKey="video-row">
-          <CoordinatedVideoHarness src={videoUrl} />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+        <CoordinatedVideoHarness src={videoUrl} />
+      </MediaViewportRow>
     );
 
     await waitFor(() => expect(mockRetainReadNetworkGeneration).toHaveBeenNthCalledWith(1, staleGeneration));
@@ -2239,21 +2107,12 @@ describe('topic block image loading', () => {
       .mockResolvedValueOnce({ generation, retained: false });
 
     const video = await render(
-      <TopicBodyMediaCoordinatorProvider
-        active
-        diagnosticSession={{
-          networkMediaCount: 1,
-          plannedRowCount: 1,
-          source: 'nodeseek',
-          topicRef: 'topic-managed-native-lease-failure'
-        }}
-        paused={false}
-        viewportRowKeys={['video-row']}
+      <MediaViewportRow
+        rowKey="video-row"
+        diagnosticSession={nodeSeekMediaSession('topic-managed-native-lease-failure')}
       >
-        <TopicBodyMediaRowBoundary rowKey="video-row">
-          <CoordinatedVideoHarness src="https://cdn.example.com/managed-native-lease-failure.mp4" />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+        <CoordinatedVideoHarness src="https://cdn.example.com/managed-native-lease-failure.mp4" />
+      </MediaViewportRow>
     );
 
     await waitFor(() => expect(video.getByLabelText('视频加载失败，点按重试')).toBeTruthy());
@@ -2344,14 +2203,12 @@ describe('topic block image loading', () => {
     const displayUrl = 'https://img.example.com/stable-key-display.png';
     const originalUrl = 'https://img.example.com/stable-key-original.png';
     const screen = await render(
-      <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['stable-original-row']}>
-        <TopicBodyMediaRowBoundary rowKey="stable-original-row">
-          <TopicImageHarness
-            attributes={{ alt: '稳定原图', 'data-original': originalUrl, src: displayUrl }}
-            mediaSessionIdentity="yaohuo:2"
-          />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="stable-original-row">
+        <TopicImageHarness
+          attributes={{ alt: '稳定原图', 'data-original': originalUrl, src: displayUrl }}
+          mediaSessionIdentity="yaohuo:2"
+        />
+      </MediaViewportRow>
     );
     await loadAndDisplayImage(latestImageProps(displayUrl));
     const firstOriginal = latestImageProps(originalUrl);
@@ -2395,22 +2252,10 @@ describe('topic block image loading', () => {
     await loadAndDisplayImage(latestImageProps(displayUrl));
     expect(screen.queryByTestId('topic-image-original')).toBeNull();
 
-    await act(() =>
-      markOriginalImageDisplayed(
-        imageSourceFromUrl(originalUrl, {
-          mediaContext: { contentSource: 'yaohuo', sessionIdentity: 'yaohuo:1' }
-        })
-      )
-    );
+    await act(() => markOriginalImageDisplayed(yaohuoImageIdentity(originalUrl, 1)));
     expect(screen.queryByTestId('topic-image-original')).toBeNull();
 
-    await act(() =>
-      markOriginalImageDisplayed(
-        imageSourceFromUrl(originalUrl, {
-          mediaContext: { contentSource: 'yaohuo', sessionIdentity: 'yaohuo:2' }
-        })
-      )
-    );
+    await act(() => markOriginalImageDisplayed(yaohuoImageIdentity(originalUrl, 2)));
     expect(screen.queryByTestId('topic-image-original')).toBeNull();
 
     await screen.rerender(
@@ -2495,13 +2340,7 @@ describe('topic block image loading', () => {
     expect(screen.queryByText('测试图片')).toBeNull();
     expect(screen.root?.queryAll((instance) => instance.props.accessibilityRole === 'progressbar')).toHaveLength(0);
 
-    await act(() =>
-      markOriginalImageDisplayed(
-        imageSourceFromUrl(originalUrl, {
-          mediaContext: { contentSource: 'yaohuo', sessionIdentity: 'yaohuo:2' }
-        })
-      )
-    );
+    await act(() => markOriginalImageDisplayed(yaohuoImageIdentity(originalUrl, 2)));
     await waitFor(() => expect(screen.getByTestId('topic-image-original')).toBeTruthy());
   });
 
@@ -2626,15 +2465,13 @@ describe('topic block image loading', () => {
     async ({ rendererKey, testID, src }) => {
       mockVideoStatus = 'readyToPlay';
       const tree = (webViewBlockMessage = '') => (
-        <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['stable-media']}>
-          <TopicBodyMediaRowBoundary rowKey="stable-media">
-            <NodeSeekCustomMediaHarness
-              attributes={{ src }}
-              rendererKey={rendererKey}
-              webViewBlockMessage={webViewBlockMessage}
-            />
-          </TopicBodyMediaRowBoundary>
-        </TopicBodyMediaCoordinatorProvider>
+        <MediaViewportRow rowKey="stable-media">
+          <NodeSeekCustomMediaHarness
+            attributes={{ src }}
+            rendererKey={rendererKey}
+            webViewBlockMessage={webViewBlockMessage}
+          />
+        </MediaViewportRow>
       );
       const view = await render(tree());
       await waitFor(() => expect(mockCreateVideoPlayer).toHaveBeenCalledTimes(1));
@@ -3180,14 +3017,12 @@ describe('topic block image loading', () => {
     mockVideoStatus = 'readyToPlay';
     mockVideoDuration = 90;
     const screen = await render(
-      <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['audio-row']}>
-        <TopicBodyMediaRowBoundary rowKey="audio-row">
-          <NodeSeekCustomMediaHarness
-            rendererKey={FORUM_AUDIO_TAG}
-            attributes={{ src: 'https://cdn.example.com/buffer.mp3' }}
-          />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="audio-row">
+        <NodeSeekCustomMediaHarness
+          rendererKey={FORUM_AUDIO_TAG}
+          attributes={{ src: 'https://cdn.example.com/buffer.mp3' }}
+        />
+      </MediaViewportRow>
     );
     await waitFor(() => expect(screen.getByLabelText('播放音频')).toBeTruthy());
     await fireEvent.press(screen.getByLabelText('播放音频'));
@@ -3215,19 +3050,13 @@ describe('topic block image loading', () => {
     mockVideoDuration = 90;
     const mediaContext = { contentSource: 'nodeseek' as const, sessionIdentity: 'nodeseek:mutual' };
     const screen = await render(
-      <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['mixed']}>
-        <TopicBodyMediaRowBoundary rowKey="mixed">
-          <NodeSeekCustomMediaHarness
-            rendererKey={FORUM_AUDIO_TAG}
-            attributes={{ src: 'https://cdn.example.com/mutual.mp3' }}
-          />
-          <ManagedTopicContentVideo
-            src="https://cdn.example.com/mutual.mp4"
-            mediaContext={mediaContext}
-            theme={theme}
-          />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="mixed">
+        <NodeSeekCustomMediaHarness
+          rendererKey={FORUM_AUDIO_TAG}
+          attributes={{ src: 'https://cdn.example.com/mutual.mp3' }}
+        />
+        <ManagedTopicContentVideo src="https://cdn.example.com/mutual.mp4" mediaContext={mediaContext} theme={theme} />
+      </MediaViewportRow>
     );
     await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(2));
     await fireEvent.press(screen.getByLabelText('播放音频'));
@@ -3250,14 +3079,12 @@ describe('topic block image loading', () => {
       mockVideoStatus = 'readyToPlay';
       mockVideoDuration = 90;
       const screen = await render(
-        <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['audio']}>
-          <TopicBodyMediaRowBoundary rowKey="audio">
-            <NodeSeekCustomMediaHarness
-              rendererKey={FORUM_AUDIO_TAG}
-              attributes={{ src: 'https://cdn.example.com/stall.mp3' }}
-            />
-          </TopicBodyMediaRowBoundary>
-        </TopicBodyMediaCoordinatorProvider>
+        <MediaViewportRow rowKey="audio">
+          <NodeSeekCustomMediaHarness
+            rendererKey={FORUM_AUDIO_TAG}
+            attributes={{ src: 'https://cdn.example.com/stall.mp3' }}
+          />
+        </MediaViewportRow>
       );
       await waitFor(() => expect(screen.getByLabelText('播放音频')).toBeTruthy());
       const player = mockCreateVideoPlayer.mock.results[0]!.value as ReturnType<typeof createMockManualVideoPlayer>;
@@ -3346,15 +3173,13 @@ describe('topic block image loading', () => {
     mockVideoDuration = 12;
 
     const screen = await render(
-      <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['audio-row']}>
-        <TopicBodyMediaRowBoundary rowKey="audio-row">
-          <NodeSeekCustomMediaHarness
-            rendererKey={FORUM_AUDIO_TAG}
-            attributes={{ src: audioUrl }}
-            nodeSeekMediaUserAgent="saved-node-agent"
-          />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="audio-row">
+        <NodeSeekCustomMediaHarness
+          rendererKey={FORUM_AUDIO_TAG}
+          attributes={{ src: audioUrl }}
+          nodeSeekMediaUserAgent="saved-node-agent"
+        />
+      </MediaViewportRow>
     );
 
     await waitFor(() => expect(mockCreateVideoPlayer).toHaveBeenCalledTimes(1));
@@ -3434,14 +3259,12 @@ describe('topic block image loading', () => {
     mockVideoStatus = 'readyToPlay';
     mockVideoDuration = 20;
     const screen = await render(
-      <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['audio-row']}>
-        <TopicBodyMediaRowBoundary rowKey="audio-row">
-          <NodeSeekCustomMediaHarness
-            rendererKey={FORUM_AUDIO_TAG}
-            attributes={{ src: 'https://cdn.example.com/finished-topic-audio.mp3' }}
-          />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="audio-row">
+        <NodeSeekCustomMediaHarness
+          rendererKey={FORUM_AUDIO_TAG}
+          attributes={{ src: 'https://cdn.example.com/finished-topic-audio.mp3' }}
+        />
+      </MediaViewportRow>
     );
     await waitFor(() => expect(mockCreateVideoPlayer).toHaveBeenCalledTimes(1));
     const player = mockCreateVideoPlayer.mock.results[0]?.value as ReturnType<typeof createMockManualVideoPlayer>;
@@ -3627,16 +3450,9 @@ describe('topic block image loading', () => {
     mockVideoStatus = 'readyToPlay';
     mockVideoDuration = 90;
     const tree = () => (
-      <TopicBodyMediaCoordinatorProvider
-        active
-        diagnosticSession={{ networkMediaCount: 1, plannedRowCount: 1, source: 'nodeseek', topicRef: 'topic-audio' }}
-        paused={false}
-        viewportRowKeys={['audio-row']}
-      >
-        <TopicBodyMediaRowBoundary rowKey="audio-row">
-          <NodeSeekCustomMediaHarness rendererKey={FORUM_AUDIO_TAG} attributes={{ src: audioUrl }} />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="audio-row" diagnosticSession={nodeSeekMediaSession('topic-audio')}>
+        <NodeSeekCustomMediaHarness rendererKey={FORUM_AUDIO_TAG} attributes={{ src: audioUrl }} />
+      </MediaViewportRow>
     );
     await render(tree());
     await waitFor(() => expect(mockCreateVideoPlayer).toHaveBeenCalledTimes(1));
@@ -3702,11 +3518,9 @@ describe('topic block image loading', () => {
     const recordedEvents = captureDiagnosticEvents();
     const audioUrl = 'https://cdn.example.com/retry-topic-audio.mp3';
     const tree = () => (
-      <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['audio-row']}>
-        <TopicBodyMediaRowBoundary rowKey="audio-row">
-          <NodeSeekCustomMediaHarness rendererKey={FORUM_AUDIO_TAG} attributes={{ src: audioUrl }} />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="audio-row">
+        <NodeSeekCustomMediaHarness rendererKey={FORUM_AUDIO_TAG} attributes={{ src: audioUrl }} />
+      </MediaViewportRow>
     );
     mockVideoStatus = 'error';
     const screen = await render(tree());
@@ -3986,17 +3800,15 @@ describe('topic block image loading', () => {
     };
 
     await render(
-      <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['video-row']}>
-        <TopicBodyMediaRowBoundary rowKey="video-row">
-          <ManagedTopicContentVideo
-            mediaContext={mediaContext}
-            referrerPolicy="no-referrer"
-            src={videoUrl}
-            theme={theme}
-          />
-          <ManagedTopicContentVideo mediaContext={mediaContext} referrerPolicy="origin" src={videoUrl} theme={theme} />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="video-row">
+        <ManagedTopicContentVideo
+          mediaContext={mediaContext}
+          referrerPolicy="no-referrer"
+          src={videoUrl}
+          theme={theme}
+        />
+        <ManagedTopicContentVideo mediaContext={mediaContext} referrerPolicy="origin" src={videoUrl} theme={theme} />
+      </MediaViewportRow>
     );
 
     await waitFor(() =>
@@ -4015,11 +3827,9 @@ describe('topic block image loading', () => {
   it('does not recreate an Expo player until the user retries a failed native video', async () => {
     const videoUrl = 'https://cdn.example.com/no-auto-retry.mp4';
     const tree = () => (
-      <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['video-row']}>
-        <TopicBodyMediaRowBoundary rowKey="video-row">
-          <CoordinatedVideoHarness src={videoUrl} />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="video-row">
+        <CoordinatedVideoHarness src={videoUrl} />
+      </MediaViewportRow>
     );
     const screen = await render(tree());
     const playerCalls = () =>
@@ -4277,11 +4087,9 @@ describe('topic block image loading', () => {
         };
       }, []);
       return (
-        <TopicBodyMediaCoordinatorProvider active={active} paused={false} viewportRowKeys={['long-image-row']}>
-          <TopicBodyMediaRowBoundary rowKey="long-image-row">
-            <TopicImageHarness attributes={{ alt: '长图', src: longImageUrl }} />
-          </TopicBodyMediaRowBoundary>
-        </TopicBodyMediaCoordinatorProvider>
+        <MediaViewportRow rowKey="long-image-row" active={active}>
+          <TopicImageHarness attributes={{ alt: '长图', src: longImageUrl }} />
+        </MediaViewportRow>
       );
     }
     const screen = await render(<LongImageLeaseHarness />);
@@ -4335,11 +4143,9 @@ describe('topic block image loading', () => {
         };
       }, []);
       return (
-        <TopicBodyMediaCoordinatorProvider active={active} paused={false} viewportRowKeys={['recycled-image-row']}>
-          <TopicBodyMediaRowBoundary rowKey="recycled-image-row">
-            <TopicImageHarness attributes={{ alt: testCase.name, src: imageUrl }} />
-          </TopicBodyMediaRowBoundary>
-        </TopicBodyMediaCoordinatorProvider>
+        <MediaViewportRow rowKey="recycled-image-row" active={active}>
+          <TopicImageHarness attributes={{ alt: testCase.name, src: imageUrl }} />
+        </MediaViewportRow>
       );
     }
     const screen = await render(<RecycledImageLeaseHarness />);
@@ -4505,8 +4311,8 @@ describe('topic block image loading', () => {
     jest.useFakeTimers();
     try {
       const screen = await render(
-        <TopicBodyMediaCoordinatorProvider
-          active
+        <MediaViewportRow
+          rowKey="timeout-row"
           diagnosticSession={{
             networkMediaCount: 1,
             plannedRowCount: 1,
@@ -4514,13 +4320,9 @@ describe('topic block image loading', () => {
             topicRef: 'topic-timeout-test'
           }}
           onDiagnosticFinish={onDiagnosticFinish}
-          paused={false}
-          viewportRowKeys={['timeout-row']}
         >
-          <TopicBodyMediaRowBoundary rowKey="timeout-row">
-            <TopicImageHarness attributes={{ alt: '超时图片', src: timeoutImageUrl }} />
-          </TopicBodyMediaRowBoundary>
-        </TopicBodyMediaCoordinatorProvider>
+          <TopicImageHarness attributes={{ alt: '超时图片', src: timeoutImageUrl }} />
+        </MediaViewportRow>
       );
       const stalledImageProps = latestImageProps(timeoutImageUrl);
 
@@ -4642,11 +4444,9 @@ describe('topic block image loading', () => {
     });
     const fetchSpy = jest.spyOn(global, 'fetch').mockImplementation(() => pendingResponse);
     const renderBody = (active: boolean) => (
-      <TopicBodyMediaCoordinatorProvider active={active} paused={false} viewportRowKeys={['svg-row']}>
-        <TopicBodyMediaRowBoundary rowKey="svg-row">
-          <TopicImageHarness attributes={{ alt: '测试图片', src: svgImageUrl }} />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="svg-row" active={active}>
+        <TopicImageHarness attributes={{ alt: '测试图片', src: svgImageUrl }} />
+      </MediaViewportRow>
     );
     try {
       const screen = await render(renderBody(true));
@@ -4679,25 +4479,13 @@ describe('topic block image loading', () => {
     const fetchSpy = jest.spyOn(global, 'fetch').mockImplementation(() => pendingResponse);
     try {
       await render(
-        <TopicBodyMediaCoordinatorProvider
-          active
-          diagnosticSession={{
-            networkMediaCount: 1,
-            plannedRowCount: 1,
-            source: 'nodeseek',
-            topicRef: 'topic-svg-attempt-owner'
-          }}
-          paused={false}
-          viewportRowKeys={['svg-row']}
-        >
-          <TopicBodyMediaRowBoundary rowKey="svg-row">
-            <TopicImageHarness
-              attributes={{ alt: '测试图片', src: svgImageUrl }}
-              mediaSessionIdentity="nodeseek:svg-attempt"
-              topicSource="nodeseek"
-            />
-          </TopicBodyMediaRowBoundary>
-        </TopicBodyMediaCoordinatorProvider>
+        <MediaViewportRow rowKey="svg-row" diagnosticSession={nodeSeekMediaSession('topic-svg-attempt-owner')}>
+          <TopicImageHarness
+            attributes={{ alt: '测试图片', src: svgImageUrl }}
+            mediaSessionIdentity="nodeseek:svg-attempt"
+            topicSource="nodeseek"
+          />
+        </MediaViewportRow>
       );
       const oldAttempt = latestImageProps(svgImageUrl);
       await act(() => oldAttempt.onError?.({ error: 'native SVG failure' }));
@@ -4873,9 +4661,9 @@ describe('topic block image loading', () => {
     };
     const image = <TopicImageHarness attributes={attributes} continuation="middle" />;
     const tree = (paused: boolean) => (
-      <TopicBodyMediaCoordinatorProvider active paused={paused} viewportRowKeys={['waiting-flow-row']}>
-        <TopicBodyMediaRowBoundary rowKey="waiting-flow-row">{image}</TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="waiting-flow-row" paused={paused}>
+        {image}
+      </MediaViewportRow>
     );
     const view = await render(tree(true));
 
@@ -5024,18 +4812,16 @@ describe('topic block image loading', () => {
       .mockResolvedValue(new Response('not svg', { headers: { 'content-type': 'image/png' } }));
     try {
       const view = await render(
-        <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['textual-failure-row']}>
-          <TopicBodyMediaRowBoundary rowKey="textual-failure-row">
-            <TopicImageHarness
-              attributes={{
-                [FORUM_FLOW_IMAGE_CONTEXT_ATTRIBUTE]: 'standalone',
-                alt: '失败普通图',
-                src: failedUrl
-              }}
-              contentWidth={320}
-            />
-          </TopicBodyMediaRowBoundary>
-        </TopicBodyMediaCoordinatorProvider>
+        <MediaViewportRow rowKey="textual-failure-row">
+          <TopicImageHarness
+            attributes={{
+              [FORUM_FLOW_IMAGE_CONTEXT_ATTRIBUTE]: 'standalone',
+              alt: '失败普通图',
+              src: failedUrl
+            }}
+            contentWidth={320}
+          />
+        </MediaViewportRow>
       );
       const firstAttempt = latestImageProps(failedUrl);
       await act(() => firstAttempt.onError?.({ error: 'first attempt failed' }));
@@ -5161,16 +4947,11 @@ describe('topic block image loading', () => {
     const urls = Array.from({ length: 5 }, (_, index) => `https://img.example.com/emoji-${index}.png`);
 
     const view = await render(
-      <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['inline-row']}>
-        <TopicBodyMediaRowBoundary rowKey="inline-row">
-          {urls.map((src) => (
-            <TopicImageHarness
-              key={src}
-              attributes={{ alt: 'emoji', class: 'emoji', height: '24', src, width: '24' }}
-            />
-          ))}
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="inline-row">
+        {urls.map((src) => (
+          <TopicImageHarness key={src} attributes={{ alt: 'emoji', class: 'emoji', height: '24', src, width: '24' }} />
+        ))}
+      </MediaViewportRow>
     );
 
     await waitFor(() => expect(view.getAllByTestId('topic-inline-image')).toHaveLength(4));
@@ -5284,16 +5065,11 @@ describe('topic block image loading', () => {
   it('remounts a failed attachment and ignores the old attempt completion', async () => {
     const urls = Array.from({ length: 5 }, (_, index) => `https://img.example.com/retry-emoji-${index}.png`);
     const view = await render(
-      <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['inline-retry-row']}>
-        <TopicBodyMediaRowBoundary rowKey="inline-retry-row">
-          {urls.map((src) => (
-            <TopicImageHarness
-              key={src}
-              attributes={{ alt: 'emoji', class: 'emoji', height: '24', src, width: '24' }}
-            />
-          ))}
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
+      <MediaViewportRow rowKey="inline-retry-row">
+        {urls.map((src) => (
+          <TopicImageHarness key={src} attributes={{ alt: 'emoji', class: 'emoji', height: '24', src, width: '24' }} />
+        ))}
+      </MediaViewportRow>
     );
     await waitFor(() => expect(view.getAllByTestId('topic-inline-image')).toHaveLength(4));
     const failedSpan = view.getAllByTestId('topic-inline-image')[0];
@@ -5319,19 +5095,17 @@ describe('topic block image loading', () => {
     jest.useFakeTimers();
     try {
       const view = await render(
-        <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={['inline-timeout-row']}>
-          <TopicBodyMediaRowBoundary rowKey="inline-timeout-row">
-            <TopicImageHarness
-              attributes={{
-                alt: 'emoji',
-                class: 'emoji',
-                height: '24',
-                src: 'https://img.example.com/timeout-emoji.png',
-                width: '24'
-              }}
-            />
-          </TopicBodyMediaRowBoundary>
-        </TopicBodyMediaCoordinatorProvider>
+        <MediaViewportRow rowKey="inline-timeout-row">
+          <TopicImageHarness
+            attributes={{
+              alt: 'emoji',
+              class: 'emoji',
+              height: '24',
+              src: 'https://img.example.com/timeout-emoji.png',
+              width: '24'
+            }}
+          />
+        </MediaViewportRow>
       );
       const firstSpan = view.getByTestId('topic-inline-image');
       const stableUri = firstSpan.props.source.uri;
@@ -5388,21 +5162,9 @@ describe('topic block image loading', () => {
     });
     try {
       const view = await render(
-        <TopicBodyMediaCoordinatorProvider
-          active
-          paused={false}
-          viewportRowKeys={['sticker-owner-row']}
-          diagnosticSession={{
-            source: 'nodeseek',
-            topicRef: 'topic-sticker-owner',
-            networkMediaCount: 2,
-            plannedRowCount: 1
-          }}
-        >
-          <TopicBodyMediaRowBoundary rowKey="sticker-owner-row">
-            <NodeSeekVideoStickerHarness />
-          </TopicBodyMediaRowBoundary>
-        </TopicBodyMediaCoordinatorProvider>
+        <MediaViewportRow rowKey="sticker-owner-row" diagnosticSession={nodeSeekMediaSession('topic-sticker-owner', 2)}>
+          <NodeSeekVideoStickerHarness />
+        </MediaViewportRow>
       );
       const fallbackUrl = 'https://www.nodeseek.com/static/image/sticker/emoji/13.png';
       await waitFor(() => expect(latestImageProps(fallbackUrl)).toBeTruthy());

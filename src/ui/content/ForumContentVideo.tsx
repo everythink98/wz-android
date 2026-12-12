@@ -65,16 +65,22 @@ const UNMANAGED_MEDIA_ADMISSION: ForumContentMediaAdmission = {
   settle: () => undefined
 };
 
-type ForumContentVideoProps = {
-  contentType?: 'hls';
-  admission?: ForumContentMediaAdmission;
-  boundarySpacing?: StyleProp<ViewStyle>;
+export type ForumContentMediaSource = {
   mediaContext: ForumMediaRequestContext;
   nodeSeekMediaUserAgent?: string;
-  poster?: ReactNode;
   referrerPolicy?: MediaReferrerPolicy;
   src: string;
+};
+
+export type ForumContentMediaProps = ForumContentMediaSource & {
+  boundarySpacing?: StyleProp<ViewStyle>;
   theme: ReaderTheme;
+};
+
+type ForumContentVideoProps = ForumContentMediaProps & {
+  contentType?: 'hls';
+  admission?: ForumContentMediaAdmission;
+  poster?: ReactNode;
 };
 
 type ForumMediaPlayerSource = Awaited<ReturnType<typeof forumMediaPlayerSourceFromUrl>>;

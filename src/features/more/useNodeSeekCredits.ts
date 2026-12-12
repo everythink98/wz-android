@@ -87,14 +87,8 @@ export function useNodeSeekCredits({
   const summary = useMemo(
     () =>
       summarizeCredits({
-        entries: ledger.data?.pages.flatMap((page) => page.entries) ?? [],
+        pages: ledger.data?.pages,
         hasMore: Boolean(ledger.hasNextPage),
-        loaded: Boolean(ledger.data),
-        consistent:
-          ledger.data?.pages.every((page) => {
-            const first = ledger.data?.pages[0];
-            return !('total' in page) || (first && 'total' in first && page.total === first.total);
-          }) ?? true,
         now: new Date(todayTimestamp)
       }),
     [ledger.data, ledger.hasNextPage, todayTimestamp]

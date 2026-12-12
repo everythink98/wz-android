@@ -8,11 +8,14 @@ import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 export type TopicDraftBodySource = 'local' | 'remote' | 'fresh';
 type Durability =
   { kind: 'unknown' } | { kind: 'saved'; draftId: string; revision: number } | { kind: 'retired'; draftId: string };
-type DisplayedBodySource = { draftId: string; source: TopicDraftBodySource };
-type Feedback =
-  | { kind: 'empty' }
-  | { kind: 'saving' | 'saved' | 'restored' | 'remote' | 'fresh' | 'discarded' }
-  | { kind: 'failed'; message: string };
+const messages = {
+  saving: '正在保存…',
+  saved: '已保存到本机',
+  local: '已恢复本机草稿',
+  remote: '已载入原站最新内容',
+  fresh: '自动保存到本机',
+  discarded: '草稿已丢弃'
+};
 
 export class TopicDraftConflictError extends Error {
   constructor() {
@@ -28,15 +31,22 @@ export function useTopicDraftPersistence(input: {
 }) {
   const inputRef = useCommittedRef(input);
   const durability = useRef<Durability>({ kind: 'unknown' });
-  const displayedSource = useRef<DisplayedBodySource | null>(null);
+  // The editor can show the remote original while the saved local revision is still our write baseline.
+  const remoteDraftId = useRef<string | null>(null);
   const tail = useRef<Promise<unknown>>(Promise.resolve());
-  const issues = useRef<{ draftId: string; issues: ComposerSnapshot['validationIssues'] } | null>(null);
-  const [feedback, setFeedback] = useState<Feedback>({ kind: 'empty' });
+  const issue = useRef<{ draftId: string; message: string } | null>(null);
+  const [saveStatus, setSaveStatus] = useState('');
   const report = useCallback(
-    (value: Feedback) => {
-      if (inputRef.current.isMounted()) setFeedback(value);
+    (message: string) => {
+      if (inputRef.current.isMounted()) setSaveStatus(message);
     },
     [inputRef]
+  );
+  const saveFailed = useCallback(
+    (draftId: string, cause: unknown) => {
+      if (inputRef.current.getDraft()?.id === draftId) report(`保存失败：${errorMessage(cause)}`);
+    },
+    [inputRef, report]
   );
   const alreadyDurable = useCallback((value: TopicDraft) => {
     const current = durability.current;
@@ -63,12 +73,11 @@ export function useTopicDraftPersistence(input: {
           if (!(await saveTopicDraft(value, expectedRevision, inputRef.current.completedSubmissionId(value))))
             throw new TopicDraftConflictError();
           const current = inputRef.current.getDraft();
-          if (current?.id === value.id) {
-            durability.current = { kind: 'saved', draftId: value.id, revision: value.revision };
-            displayedSource.current = { draftId: value.id, source: 'local' };
-          }
-          if (current?.id === value.id && current.revision === value.revision && inputRef.current.isMounted()) {
-            report({ kind: 'saved' });
+          if (current?.id !== value.id) return;
+          durability.current = { kind: 'saved', draftId: value.id, revision: value.revision };
+          remoteDraftId.current = null;
+          if (current.revision === value.revision && inputRef.current.isMounted()) {
+            report(messages.saved);
             inputRef.current.onSaved(value.source);
           }
         });
@@ -76,12 +85,11 @@ export function useTopicDraftPersistence(input: {
       try {
         await operation;
       } catch (cause) {
-        if (inputRef.current.getDraft()?.id === value.id)
-          report({ kind: 'failed', message: `保存失败：${errorMessage(cause)}` });
+        saveFailed(value.id, cause);
         throw cause;
       }
     },
-    [alreadyDurable, inputRef, report]
+    [alreadyDurable, inputRef, report, saveFailed]
   );
   const flush = useCallback(
     async ({
@@ -93,7 +101,7 @@ export function useTopicDraftPersistence(input: {
     }) => {
       const before = inputRef.current.getDraft();
       if (!before) return null;
-      report({ kind: 'saving' });
+      report(messages.saving);
       try {
         if (capture) {
           const snapshot = await capture();
@@ -106,83 +114,53 @@ export function useTopicDraftPersistence(input: {
           const current = inputRef.current.getDraft();
           if (current?.id !== before.id) throw new Error('草稿已切换，请重试');
           if (current.revision === latest.revision) {
-            const source = displayedSource.current?.draftId === latest.id ? displayedSource.current.source : undefined;
-            report({
-              kind:
-                source === 'remote' && latest.revision === 0 ? 'remote' : hasSavedDraft(latest.id) ? 'saved' : 'fresh'
-            });
+            const remote = remoteDraftId.current === latest.id && latest.revision === 0;
+            report(remote ? messages.remote : hasSavedDraft(latest.id) ? messages.saved : messages.fresh);
             return latest;
           }
           latest = current;
         }
         return null;
       } catch (cause) {
-        if (inputRef.current.getDraft()?.id === before.id)
-          report({ kind: 'failed', message: `保存失败：${errorMessage(cause)}` });
+        saveFailed(before.id, cause);
         throw cause;
       }
     },
-    [hasSavedDraft, inputRef, persist, report]
+    [hasSavedDraft, inputRef, persist, report, saveFailed]
   );
-  const edited = useCallback(() => report({ kind: 'saving' }), [report]);
+  const edited = useCallback(() => report(messages.saving), [report]);
   const restored = useCallback(
     (draft: TopicDraft, stored: TopicDraft | null, source: TopicDraftBodySource = stored ? 'local' : 'fresh') => {
       durability.current = stored
         ? { kind: 'saved', draftId: stored.id, revision: stored.revision }
         : { kind: 'unknown' };
-      displayedSource.current = { draftId: draft.id, source };
-      report({ kind: source === 'local' ? 'restored' : source });
+      remoteDraftId.current = source === 'remote' ? draft.id : null;
+      report(messages[source]);
     },
     [report]
   );
-  const restorationFailed = useCallback(
-    (cause: unknown) => {
-      report({
-        kind: 'failed',
-        message: `保存或恢复失败：${errorMessage(cause)}`
-      });
-    },
-    [report]
-  );
-  const conflict = useCallback(
-    (draftId: string) => {
-      if (inputRef.current.getDraft()?.id === draftId)
-        report({ kind: 'failed', message: `保存失败：${new TopicDraftConflictError().message}` });
-    },
-    [inputRef, report]
-  );
+  const restorationFailed = useCallback((cause: unknown) => report(`保存或恢复失败：${errorMessage(cause)}`), [report]);
+  const conflict = useCallback((draftId: string) => saveFailed(draftId, new TopicDraftConflictError()), [saveFailed]);
   const retire = useCallback((draftId: string) => {
     durability.current = { kind: 'retired', draftId };
-    if (displayedSource.current?.draftId === draftId) displayedSource.current = null;
+    if (remoteDraftId.current === draftId) remoteDraftId.current = null;
   }, []);
-  const fresh = useCallback(() => {
-    const current = inputRef.current.getDraft();
-    displayedSource.current = current ? { draftId: current.id, source: 'fresh' } : null;
-    report({ kind: 'fresh' });
-  }, [inputRef, report]);
-  const discarded = useCallback(() => {
-    const current = inputRef.current.getDraft();
-    displayedSource.current = current ? { draftId: current.id, source: 'fresh' } : null;
-    report({ kind: 'discarded' });
-  }, [inputRef, report]);
-  const recordSnapshot = useCallback((draftId: string, value: ComposerSnapshot['validationIssues']) => {
-    issues.current = { draftId, issues: value };
+  const reset = useCallback(
+    (reason: 'fresh' | 'discarded') => {
+      remoteDraftId.current = null;
+      report(messages[reason]);
+    },
+    [report]
+  );
+  const recordSnapshot = useCallback((draftId: string, issues: ComposerSnapshot['validationIssues']) => {
+    issue.current = issues[0] ? { draftId, message: issues[0].message } : null;
   }, []);
   const snapshotIssue = useCallback(
-    (draftId: string) => (issues.current?.draftId === draftId ? issues.current.issues[0]?.message : undefined),
+    (draftId: string) => (issue.current?.draftId === draftId ? issue.current.message : undefined),
     []
   );
-  const messages = {
-    empty: '',
-    saving: '正在保存…',
-    saved: '已保存到本机',
-    restored: '已恢复本机草稿',
-    remote: '已载入原站最新内容',
-    fresh: '自动保存到本机',
-    discarded: '草稿已丢弃'
-  };
   return {
-    saveStatus: feedback.kind === 'failed' ? feedback.message : messages[feedback.kind],
+    saveStatus,
     persist,
     hasSavedDraft,
     flush,
@@ -191,8 +169,7 @@ export function useTopicDraftPersistence(input: {
     restorationFailed,
     conflict,
     retire,
-    fresh,
-    discarded,
+    reset,
     recordSnapshot,
     snapshotIssue
   };

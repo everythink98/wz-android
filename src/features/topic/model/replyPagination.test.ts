@@ -3,8 +3,8 @@ import type { Reply, TopicDetail } from '@/domain/forum/models';
 import { replyKey } from '@/domain/forum/feed';
 import {
   firstReplyData,
-  hasNextReplyPage,
-  hasPreviousReplyPage,
+  nextReplyPage,
+  previousReplyPage,
   mergedReplyPages,
   topicHasCompleteReplies,
   type ReplyPage
@@ -22,45 +22,57 @@ describe('topic query pagination', () => {
 
   it('accepts an advancing reply cursor', () => {
     expect(
-      hasNextReplyPage({
+      nextReplyPage({
         hasMore: true,
         requestedPage: 1,
         requestedOffset: 0,
         nextPage: 2,
         nextOffset: 20
       })
-    ).toBe(true);
+    ).toEqual({ kind: 'cursor', page: 2, offset: 20 });
   });
 
   it('rejects a repeated reply cursor', () => {
     expect(
-      hasNextReplyPage({
+      nextReplyPage({
         hasMore: true,
         requestedPage: 2,
         requestedOffset: 20,
         nextPage: 2,
         nextOffset: 20
       })
-    ).toBe(false);
+    ).toBeUndefined();
   });
 
   it('accepts an advancing previous cursor and rejects a repeated one', () => {
     expect(
-      hasPreviousReplyPage({
+      previousReplyPage({
         requestedPage: 16,
         requestedOffset: 150,
         previousPage: 15,
         previousOffset: 140
       })
-    ).toBe(true);
+    ).toEqual({ kind: 'cursor', page: 15, offset: 140 });
     expect(
-      hasPreviousReplyPage({
+      previousReplyPage({
         requestedPage: 16,
         requestedOffset: 150,
         previousPage: 16,
         previousOffset: 150
       })
-    ).toBe(false);
+    ).toBeUndefined();
+  });
+
+  it('skips loaded cursors in either direction but accepts another offset on the same page', () => {
+    const loaded = [{ requestedPage: 2, requestedOffset: 20 }];
+    const current = { requestedPage: 3, requestedOffset: 40 };
+    expect(nextReplyPage({ ...current, hasMore: true, nextPage: 2, nextOffset: 20 }, loaded)).toBeUndefined();
+    expect(previousReplyPage({ ...current, previousPage: 2, previousOffset: 20 }, loaded)).toBeUndefined();
+    expect(previousReplyPage({ ...current, previousPage: 2, previousOffset: 10 }, loaded)).toEqual({
+      kind: 'cursor',
+      page: 2,
+      offset: 10
+    });
   });
 
   it('requires explicit completeness before enabling full-collection behavior', () => {

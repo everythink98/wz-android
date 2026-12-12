@@ -428,6 +428,82 @@ afterAll(() => {
   mockDatabases.forEach((db) => db.close());
 });
 
+async function renderPendingEditRetry(updatedTitle?: string) {
+  const accountId = String(70000 + ++sequence);
+  const { transport, identity, olderDraft } = await seedOlderUntouchedEditDraft({
+    accountId,
+    title: '旧草稿标题',
+    body: '旧草稿正文'
+  });
+  if (updatedTitle !== undefined) transport.state.title = updatedTitle;
+  transport.state.body = '原站更新后的正文';
+
+  let offline = true;
+  const retryStarted = Promise.withResolvers<void>();
+  const releaseRetry = Promise.withResolvers<void>();
+  let holdRetry = false;
+  const fetcher: Fetcher = async (url, init) => {
+    if (offline) throw new Error('网络连接失败');
+    return transport.fetcher(url, init);
+  };
+  const runtime = createRuntime({
+    accountId,
+    fetcher,
+    getTopicEditContext: async (options) => {
+      if (offline) throw new Error('网络连接失败');
+      if (holdRetry) {
+        holdRetry = false;
+        retryStarted.resolve();
+        await releaseRetry.promise;
+      }
+      return loadNodeSeekTopicEditContext({ ...options, fetcher });
+    }
+  });
+  let controller!: Controller;
+  const view = await render(
+    <ComposerTestHost
+      runtime={runtime}
+      intent={{ kind: 'edit', source: 'nodeseek', topicId: '123' }}
+      onController={(value) => {
+        controller = value;
+      }}
+    />
+  );
+  async function dispose() {
+    releaseRetry.resolve();
+    await view.unmount();
+  }
+  try {
+    await waitFor(() => expect(controller.loading).toBe(false));
+    await waitFor(() => expect(controller.contextError).toContain('网络连接失败'));
+    const webView = view.getByTestId('structured-composer-webview');
+    const bridge = await attachWebViewBridge(webView);
+    bridge.clearMessages();
+
+    offline = false;
+    holdRetry = true;
+    await act(() => {
+      controller.reloadContext();
+    });
+    await retryStarted.promise;
+    return {
+      view,
+      transport,
+      identity,
+      olderDraft,
+      bridge,
+      releaseRetry,
+      dispose,
+      get controller() {
+        return controller;
+      }
+    };
+  } catch (error) {
+    await dispose();
+    throw error;
+  }
+}
+
 describe('H12 offline untouched edit recovery & refocus receipt settlement', () => {
   it.each(['leave', 'switch', 'discard', 'retry'] as const)(
     'offers confirmed draft recovery for %s when the topic WebView never becomes ready',
@@ -866,75 +942,24 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
   });
 
   it('retains user input and routes through conflict flow when user edits while offline retry is in flight', async () => {
-    const accountId = String(70000 + ++sequence);
-    const { transport, identity, olderDraft } = await seedOlderUntouchedEditDraft({
-      accountId,
-      title: '旧草稿标题',
-      body: '旧草稿正文'
-    });
-    transport.state.title = '原站更新标题';
-    transport.state.body = '原站更新后的正文';
-
-    let offline = true;
-    const retryStarted = Promise.withResolvers<void>();
-    const releaseRetry = Promise.withResolvers<void>();
-    let holdRetry = false;
-    const fetcher: Fetcher = async (url, init) => {
-      if (offline) throw new Error('网络连接失败');
-      return transport.fetcher(url, init);
-    };
-    const runtime = createRuntime({
-      accountId,
-      fetcher,
-      getTopicEditContext: async (options) => {
-        if (offline) throw new Error('网络连接失败');
-        if (holdRetry) {
-          holdRetry = false;
-          retryStarted.resolve();
-          await releaseRetry.promise;
-        }
-        return loadNodeSeekTopicEditContext({ ...options, fetcher });
-      }
-    });
-    let controller!: Controller;
-    const view = await render(
-      <ComposerTestHost
-        runtime={runtime}
-        intent={{ kind: 'edit', source: 'nodeseek', topicId: '123' }}
-        onController={(value) => {
-          controller = value;
-        }}
-      />
-    );
+    const retry = await renderPendingEditRetry('原站更新标题');
+    const { transport, identity, olderDraft, bridge, releaseRetry, view } = retry;
     try {
-      await waitFor(() => expect(controller.loading).toBe(false));
-      await waitFor(() => expect(controller.contextError).toContain('网络连接失败'));
-      const webView = view.getByTestId('structured-composer-webview');
-      const bridge = await attachWebViewBridge(webView);
-      bridge.clearMessages();
-
-      offline = false;
-      holdRetry = true;
       await act(() => {
-        controller.reloadContext();
-      });
-      await retryStarted.promise;
-
-      await act(() => {
-        controller.change((draft) => ({ ...draft, title: '重试期间输入的标题', body: '重试期间输入的正文' }));
+        retry.controller.change((draft) => ({ ...draft, title: '重试期间输入的标题', body: '重试期间输入的正文' }));
       });
       await act(async () => {
         releaseRetry.resolve();
       });
 
-      await waitFor(() => expect(controller.editContext?.original.body).toBe('原站更新后的正文'));
-      expect(controller.draft).toMatchObject({
+      await waitFor(() => expect(retry.controller.editContext?.original.body).toBe('原站更新后的正文'));
+      expect(retry.controller.draft).toMatchObject({
         id: olderDraft.id,
         title: '重试期间输入的标题',
         body: '重试期间输入的正文'
       });
-      expect(controller.saveStatus).not.toBe('已载入原站最新内容');
-      expect(controller.error).toContain('原站内容已更新');
+      expect(retry.controller.saveStatus).not.toBe('已载入原站最新内容');
+      expect(retry.controller.error).toContain('原站内容已更新');
       expect(view.getByRole('button', { name: '核对原站最新内容' })).toBeTruthy();
       expect(bridge.state.markdown).toBe('重试期间输入的正文');
       expect(
@@ -944,99 +969,47 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       ).toBe(false);
 
       await act(async () => {
-        await controller.submit();
+        await retry.controller.submit();
       });
-      expect(controller.attempt?.status).toBe('conflict');
+      expect(retry.controller.attempt?.status).toBe('conflict');
       expect(transport.writes()).toHaveLength(0);
       expect(await loadTopicDraft('nodeseek', identity, 'edit:123')).toMatchObject({
         title: '重试期间输入的标题',
         body: '重试期间输入的正文'
       });
     } finally {
-      releaseRetry.resolve();
-      await view.unmount();
+      await retry.dispose();
     }
   });
 
   it('retains WebView editor snapshot input delivered while offline retry is in flight', async () => {
-    const accountId = String(70000 + ++sequence);
-    const { transport, identity, olderDraft } = await seedOlderUntouchedEditDraft({
-      accountId,
-      title: '旧草稿标题',
-      body: '旧草稿正文'
-    });
-    transport.state.body = '原站更新后的正文';
-
-    let offline = true;
-    const retryStarted = Promise.withResolvers<void>();
-    const releaseRetry = Promise.withResolvers<void>();
-    let holdRetry = false;
-    const fetcher: Fetcher = async (url, init) => {
-      if (offline) throw new Error('网络连接失败');
-      return transport.fetcher(url, init);
-    };
-    const runtime = createRuntime({
-      accountId,
-      fetcher,
-      getTopicEditContext: async (options) => {
-        if (offline) throw new Error('网络连接失败');
-        if (holdRetry) {
-          holdRetry = false;
-          retryStarted.resolve();
-          await releaseRetry.promise;
-        }
-        return loadNodeSeekTopicEditContext({ ...options, fetcher });
-      }
-    });
-    let controller!: Controller;
-    const view = await render(
-      <ComposerTestHost
-        runtime={runtime}
-        intent={{ kind: 'edit', source: 'nodeseek', topicId: '123' }}
-        onController={(value) => {
-          controller = value;
-        }}
-      />
-    );
+    const retry = await renderPendingEditRetry();
+    const { transport, identity, olderDraft, bridge, releaseRetry } = retry;
     try {
-      await waitFor(() => expect(controller.loading).toBe(false));
-      await waitFor(() => expect(controller.contextError).toContain('网络连接失败'));
-      const webView = view.getByTestId('structured-composer-webview');
-      const bridge = await attachWebViewBridge(webView);
-      bridge.clearMessages();
-
-      offline = false;
-      holdRetry = true;
-      await act(() => {
-        controller.reloadContext();
-      });
-      await retryStarted.promise;
-
       await bridge.emitUserEdit('WebView 重试期间输入的正文');
       await act(async () => {
         releaseRetry.resolve();
       });
 
-      await waitFor(() => expect(controller.editContext?.original.body).toBe('原站更新后的正文'));
-      expect(controller.draft).toMatchObject({ id: olderDraft.id, body: 'WebView 重试期间输入的正文' });
+      await waitFor(() => expect(retry.controller.editContext?.original.body).toBe('原站更新后的正文'));
+      expect(retry.controller.draft).toMatchObject({ id: olderDraft.id, body: 'WebView 重试期间输入的正文' });
       expect(bridge.state.markdown).toBe('WebView 重试期间输入的正文');
-      expect(controller.saveStatus).not.toBe('已载入原站最新内容');
-      expect(controller.error).toContain('原站内容已更新');
+      expect(retry.controller.saveStatus).not.toBe('已载入原站最新内容');
+      expect(retry.controller.error).toContain('原站内容已更新');
       expect(
         bridge.state.messages.some(
           (message) => message.type === 'INIT' && message.payload?.markdown === '原站更新后的正文'
         )
       ).toBe(false);
       await act(async () => {
-        await controller.flush();
+        await retry.controller.flush();
       });
       expect(await loadTopicDraft('nodeseek', identity, 'edit:123')).toMatchObject({
         body: 'WebView 重试期间输入的正文'
       });
       expect(transport.writes()).toHaveLength(0);
     } finally {
-      releaseRetry.resolve();
-      await view.unmount();
+      await retry.dispose();
     }
   });
 
@@ -1216,72 +1189,22 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
   });
 
   it('retains attachment changes and routes through conflict flow when attachments change during offline retry', async () => {
-    const accountId = String(70000 + ++sequence);
-    const { transport, identity, olderDraft } = await seedOlderUntouchedEditDraft({
-      accountId,
-      title: '旧草稿标题',
-      body: '旧草稿正文'
-    });
-    transport.state.body = '原站更新后的正文';
-
-    let offline = true;
-    const retryStarted = Promise.withResolvers<void>();
-    const releaseRetry = Promise.withResolvers<void>();
-    let holdRetry = false;
-    const fetcher: Fetcher = async (url, init) => {
-      if (offline) throw new Error('网络连接失败');
-      return transport.fetcher(url, init);
-    };
-    const runtime = createRuntime({
-      accountId,
-      fetcher,
-      getTopicEditContext: async (options) => {
-        if (offline) throw new Error('网络连接失败');
-        if (holdRetry) {
-          holdRetry = false;
-          retryStarted.resolve();
-          await releaseRetry.promise;
-        }
-        return loadNodeSeekTopicEditContext({ ...options, fetcher });
-      }
-    });
-    let controller!: Controller;
-    const view = await render(
-      <ComposerTestHost
-        runtime={runtime}
-        intent={{ kind: 'edit', source: 'nodeseek', topicId: '123' }}
-        onController={(value) => {
-          controller = value;
-        }}
-      />
-    );
+    const retry = await renderPendingEditRetry();
+    const { transport, identity, olderDraft, bridge, releaseRetry } = retry;
     try {
-      await waitFor(() => expect(controller.loading).toBe(false));
-      await waitFor(() => expect(controller.contextError).toContain('网络连接失败'));
-      const webView = view.getByTestId('structured-composer-webview');
-      const bridge = await attachWebViewBridge(webView);
-      bridge.clearMessages();
-
-      offline = false;
-      holdRetry = true;
-      await act(() => {
-        controller.reloadContext();
-      });
-      await retryStarted.promise;
-
       const added = draftAttachment(olderDraft, 'mid-retry-img');
       await act(() => {
-        controller.change((draft) => ({ ...draft, attachments: [added] }));
+        retry.controller.change((draft) => ({ ...draft, attachments: [added] }));
       });
       await act(async () => {
         releaseRetry.resolve();
       });
 
-      await waitFor(() => expect(controller.editContext?.original.body).toBe('原站更新后的正文'));
-      expect(controller.draft?.body).toBe('旧草稿正文');
-      expect(controller.draft?.attachments).toEqual([added]);
-      expect(controller.saveStatus).not.toBe('已载入原站最新内容');
-      expect(controller.error).toContain('原站内容已更新');
+      await waitFor(() => expect(retry.controller.editContext?.original.body).toBe('原站更新后的正文'));
+      expect(retry.controller.draft?.body).toBe('旧草稿正文');
+      expect(retry.controller.draft?.attachments).toEqual([added]);
+      expect(retry.controller.saveStatus).not.toBe('已载入原站最新内容');
+      expect(retry.controller.error).toContain('原站内容已更新');
       expect(bridge.state.markdown).toBe('旧草稿正文');
       expect(
         bridge.state.messages.some(
@@ -1289,7 +1212,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
         )
       ).toBe(false);
       await act(async () => {
-        await controller.flush();
+        await retry.controller.flush();
       });
       expect(await loadTopicDraft('nodeseek', identity, 'edit:123')).toMatchObject({
         body: '旧草稿正文',
@@ -1297,65 +1220,14 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       });
       expect(transport.writes()).toHaveLength(0);
     } finally {
-      releaseRetry.resolve();
-      await view.unmount();
+      await retry.dispose();
     }
   });
 
   it('preserves local content and routes through SQLite conflict flow when another page saves to SQLite during retry', async () => {
-    const accountId = String(70000 + ++sequence);
-    const { transport, identity, olderDraft } = await seedOlderUntouchedEditDraft({
-      accountId,
-      title: '旧草稿标题',
-      body: '旧草稿正文'
-    });
-    transport.state.body = '原站更新后的正文';
-
-    let offline = true;
-    const retryStarted = Promise.withResolvers<void>();
-    const releaseRetry = Promise.withResolvers<void>();
-    let holdRetry = false;
-    const fetcher: Fetcher = async (url, init) => {
-      if (offline) throw new Error('网络连接失败');
-      return transport.fetcher(url, init);
-    };
-    const runtime = createRuntime({
-      accountId,
-      fetcher,
-      getTopicEditContext: async (options) => {
-        if (offline) throw new Error('网络连接失败');
-        if (holdRetry) {
-          holdRetry = false;
-          retryStarted.resolve();
-          await releaseRetry.promise;
-        }
-        return loadNodeSeekTopicEditContext({ ...options, fetcher });
-      }
-    });
-    let controller!: Controller;
-    const view = await render(
-      <ComposerTestHost
-        runtime={runtime}
-        intent={{ kind: 'edit', source: 'nodeseek', topicId: '123' }}
-        onController={(value) => {
-          controller = value;
-        }}
-      />
-    );
+    const retry = await renderPendingEditRetry();
+    const { transport, identity, olderDraft, bridge, releaseRetry } = retry;
     try {
-      await waitFor(() => expect(controller.loading).toBe(false));
-      await waitFor(() => expect(controller.contextError).toContain('网络连接失败'));
-      const webView = view.getByTestId('structured-composer-webview');
-      const bridge = await attachWebViewBridge(webView);
-      bridge.clearMessages();
-
-      offline = false;
-      holdRetry = true;
-      await act(() => {
-        controller.reloadContext();
-      });
-      await retryStarted.promise;
-
       // Another page saves revision 1 to SQLite while retry is in flight.
       const peerDraft: TopicDraft = {
         ...olderDraft,
@@ -1371,12 +1243,12 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
         releaseRetry.resolve();
       });
 
-      await waitFor(() => expect(controller.editContext?.original.body).toBe('原站更新后的正文'));
-      expect(controller.draft?.body).toBe('旧草稿正文');
+      await waitFor(() => expect(retry.controller.editContext?.original.body).toBe('原站更新后的正文'));
+      expect(retry.controller.draft?.body).toBe('旧草稿正文');
       expect(bridge.state.markdown).toBe('旧草稿正文');
-      expect(controller.saveStatus).toContain('其他页面更新');
-      expect(controller.saveStatus).not.toBe('已载入原站最新内容');
-      expect(controller.error).toContain('其他页面更新');
+      expect(retry.controller.saveStatus).toContain('其他页面更新');
+      expect(retry.controller.saveStatus).not.toBe('已载入原站最新内容');
+      expect(retry.controller.error).toContain('其他页面更新');
       expect(mockDraftWriteCount).toBe(0);
       expect(
         bridge.state.messages.some(
@@ -1386,7 +1258,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
 
       // Existing conflict flow on leave protects the peer SQLite row.
       await act(() => {
-        controller.change((draft) => ({ ...draft, title: '本页后续编辑标题' }));
+        retry.controller.change((draft) => ({ ...draft, title: '本页后续编辑标题' }));
       });
       const confirmExit = jest
         .spyOn(Alert, 'alert')
@@ -1394,7 +1266,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
           buttons?.find((button) => button.style === 'cancel')?.onPress?.()
         );
       await act(async () => {
-        expect(await controller.leave()).toBe(false);
+        expect(await retry.controller.leave()).toBe(false);
       });
       expect(confirmExit).toHaveBeenCalledTimes(1);
       expect(await loadTopicDraft('nodeseek', identity, 'edit:123')).toMatchObject({
@@ -1405,8 +1277,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       });
       expect(transport.writes()).toHaveLength(0);
     } finally {
-      releaseRetry.resolve();
-      await view.unmount();
+      await retry.dispose();
     }
   });
 

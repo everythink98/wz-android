@@ -304,11 +304,16 @@ describe('compatible remote image sources', () => {
     const original = await recoverCompatibleSvgArtifact(source, { fetcher, renderPoster });
     expect(original).not.toBeNull();
 
-    const [first, concurrent] = await Promise.all([
+    const controller = new AbortController();
+    const canceled = refreshCompatibleSvgPoster(original!, { renderPoster, signal: controller.signal });
+    const shared = Promise.all([
       refreshCompatibleSvgPoster(original!, { renderPoster }),
       refreshCompatibleSvgPoster(original!, { renderPoster })
     ]);
+    controller.abort();
 
+    await expect(canceled).rejects.toThrow('SVG 海报重建已取消');
+    const [first, concurrent] = await shared;
     expect(concurrent).toBe(first);
     expect(first.documentDataUri).toBe(original?.documentDataUri);
     expect(first.posterRevision).toBeGreaterThan(original?.posterRevision || 0);

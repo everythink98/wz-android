@@ -88,29 +88,21 @@ function calloutMarker(blockquote: HTMLElement) {
   };
 }
 
-type InlineSplit = {
-  after: Node[];
-  before: Node[];
-  separated: boolean;
-};
-
-function splitInlineNodes(nodes: Node[]): InlineSplit {
-  type Frame = InlineSplit & {
-    element?: HTMLElement;
-    index: number;
-    nodes: Node[];
-    beforeMeaningful: boolean;
-    afterMeaningful: boolean;
-  };
-  const root: Frame = {
-    after: [],
-    before: [],
+function inlineFrame(nodes: Node[], element?: HTMLElement) {
+  return {
+    element,
+    after: [] as Node[],
+    before: [] as Node[],
     index: 0,
     nodes,
     separated: false,
     beforeMeaningful: false,
     afterMeaningful: false
   };
+}
+
+function splitInlineNodes(nodes: Node[]) {
+  const root = inlineFrame(nodes);
   const pending = [root];
   while (pending.length) {
     const frame = pending.at(-1)!;
@@ -141,16 +133,7 @@ function splitInlineNodes(nodes: Node[]): InlineSplit {
       } else if (node.rawTagName.toLowerCase() === 'br') {
         frame.separated = true;
       } else {
-        pending.push({
-          after: [],
-          before: [],
-          element: node as HTMLElement,
-          index: 0,
-          nodes: [...node.childNodes],
-          separated: false,
-          beforeMeaningful: false,
-          afterMeaningful: false
-        });
+        pending.push(inlineFrame(node.childNodes, node as HTMLElement));
       }
       continue;
     }
@@ -165,19 +148,19 @@ function splitInlineNodes(nodes: Node[]): InlineSplit {
       continue;
     }
     element.set_content(frame.before);
-    const afterElement = new HTMLElement(element.rawTagName, {}, element.rawAttrs);
-    afterElement.set_content(frame.after);
     if (frame.beforeMeaningful) {
       parent.before.push(element);
       parent.beforeMeaningful = true;
     }
     if (frame.afterMeaningful) {
+      const afterElement = new HTMLElement(element.rawTagName, {}, element.rawAttrs);
+      afterElement.set_content(frame.after);
       parent.after.push(afterElement);
       parent.afterMeaningful = true;
     }
     parent.separated = true;
   }
-  return { after: root.after, before: root.before, separated: root.separated };
+  return root;
 }
 
 function removeEmptyMarkerWrapper(textNode: TextNode, paragraph: HTMLElement) {
@@ -191,30 +174,20 @@ function removeEmptyMarkerWrapper(textNode: TextNode, paragraph: HTMLElement) {
   }
 }
 
-function stripForgedCalloutSemantics(root: HTMLElement) {
-  const pending = [...root.children].reverse();
-  while (pending.length) {
-    const node = pending.pop()!;
-    Object.keys(node.attributes).forEach((name) => {
-      if (name.toLowerCase().startsWith('data-forum-callout')) {
-        node.removeAttribute(name);
-      }
-    });
-    const classAttributeNames = Object.keys(node.attributes).filter((name) => name.toLowerCase() === 'class');
-    const className = classAttributeNames.map((name) => String(node.attributes[name] || '')).join(' ');
-    if (className) {
-      const next = className
-        .split(/\s+/)
-        .filter((name) => name && !name.toLowerCase().startsWith('forum-callout-'))
-        .join(' ');
-      classAttributeNames.forEach((name) => node.removeAttribute(name));
-      if (next) {
-        node.setAttribute('class', next);
-      }
-    }
-    const children = node.children;
-    for (let index = children.length - 1; index >= 0; index -= 1) pending.push(children[index]);
+function stripForgedCalloutSemantics(node: HTMLElement) {
+  const attributes = Object.keys(node.attributes);
+  for (const name of attributes) {
+    if (name.toLowerCase().startsWith('data-forum-callout')) node.removeAttribute(name);
   }
+  const classAttributes = attributes.filter((name) => name.toLowerCase() === 'class');
+  const className = classAttributes.map((name) => String(node.attributes[name] || '')).join(' ');
+  if (!className) return;
+  const next = className
+    .split(/\s+/)
+    .filter((name) => name && !name.toLowerCase().startsWith('forum-callout-'))
+    .join(' ');
+  for (const name of classAttributes) node.removeAttribute(name);
+  if (next) node.setAttribute('class', next);
 }
 
 function stripCalloutTitleInlineStyles(nodes: Node[]) {
@@ -231,34 +204,23 @@ function stripCalloutTitleInlineStyles(nodes: Node[]) {
   }
 }
 
-function normalizeCallout(blockquote: HTMLElement, depth: number) {
+function normalizeCallout(blockquote: HTMLElement) {
   const marker = calloutMarker(blockquote);
-  if (!marker || depth > MAX_CALLOUT_DEPTH) {
-    return;
-  }
+  if (!marker) return;
   if (marker.rawMatch) {
     marker.textNode.rawText = marker.textNode.rawText.slice(marker.rawMatch[0].length);
   } else {
     marker.textNode.textContent = marker.textNode.text.slice(marker.match[0].length);
   }
   removeEmptyMarkerWrapper(marker.textNode, marker.paragraph);
-  marker.paragraph.childNodes
-    .filter((node) => isElementNode(node) && !nodeHasMeaningfulContent(node))
-    .forEach((node) => node.remove());
-  const title = splitInlineNodes([...marker.paragraph.childNodes]);
+  const title = splitInlineNodes(
+    marker.paragraph.childNodes.filter((node) => !isElementNode(node) || nodeHasMeaningfulContent(node))
+  );
   const paragraphIndex = blockquote.childNodes.indexOf(marker.paragraph);
   const remaining = blockquote.childNodes.slice(paragraphIndex + 1);
-  const paragraphBody =
-    title.separated && title.after.some(nodeHasMeaningfulContent)
-      ? marker.paragraph.set_content(title.after)
-      : undefined;
-  if (!paragraphBody) {
-    marker.paragraph.set_content([]);
-  }
-  const bodyNodes: Node[] = [...(paragraphBody ? [paragraphBody] : []), ...remaining];
-  const titleNodes = title.before.some(nodeHasMeaningfulContent)
-    ? title.before
-    : [new TextNode(marker.definition.title)];
+  marker.paragraph.set_content(title.afterMeaningful ? title.after : []);
+  if (title.afterMeaningful) remaining.unshift(marker.paragraph);
+  const titleNodes = title.beforeMeaningful ? title.before : [new TextNode(marker.definition.title)];
   stripCalloutTitleInlineStyles(titleNodes);
 
   blockquote.set_content([]);
@@ -267,9 +229,9 @@ function normalizeCallout(blockquote: HTMLElement, depth: number) {
   });
   titleElement.set_content(titleNodes);
   const calloutNodes: Node[] = [titleElement];
-  if (bodyNodes.some(nodeHasMeaningfulContent)) {
+  if (title.afterMeaningful || remaining.some(nodeHasMeaningfulContent)) {
     const contentElement = new HTMLElement('div', { class: DISCOURSE_CALLOUT_CONTENT_CLASS });
-    contentElement.set_content(bodyNodes);
+    contentElement.set_content(remaining);
     calloutNodes.push(contentElement);
   }
   blockquote.set_content(calloutNodes);
@@ -289,26 +251,27 @@ export function discourseContentNeedsCalloutNormalization(html: unknown) {
 }
 
 export function normalizeDiscourseCallouts(root: HTMLElement) {
-  stripForgedCalloutSemantics(root);
-  const blockquotes = root.querySelectorAll('blockquote');
-  const depths = new Map<HTMLElement, number>();
-  // Ancestor markers remain source markers until their descendants have been normalized.
-  // Snapshot their cumulative depth once before the reverse mutation phase.
-  for (const blockquote of blockquotes) {
-    const pending: HTMLElement[] = [];
-    let node: HTMLElement | null = blockquote;
-    while (node && !depths.has(node)) {
-      pending.push(node);
-      node = node.parentNode;
+  let inherited = 0;
+  for (let parent: HTMLElement | null = root; parent; parent = parent.parentNode) {
+    if (parent.rawTagName?.toLowerCase() === 'blockquote' && calloutMarker(parent)) inherited++;
+  }
+  // Count markers in the original tree, then rewrite descendants before their ancestors.
+  const blockquotes: HTMLElement[] = [];
+  const pending = root.children.map((node) => ({ node, depth: inherited })).reverse();
+  while (pending.length) {
+    const { node, depth } = pending.pop()!;
+    stripForgedCalloutSemantics(node);
+    let childDepth = depth;
+    if (node.rawTagName.toLowerCase() === 'blockquote') {
+      if (calloutMarker(node)) childDepth++;
+      if (childDepth <= MAX_CALLOUT_DEPTH) blockquotes.push(node);
     }
-    let depth = (node && depths.get(node)) || 0;
-    while (pending.length) {
-      const current = pending.pop()!;
-      if (current.rawTagName?.toLowerCase() === 'blockquote' && calloutMarker(current)) depth++;
-      depths.set(current, depth);
+    const children = node.children;
+    for (let index = children.length - 1; index >= 0; index--) {
+      pending.push({ node: children[index], depth: childDepth });
     }
   }
-  blockquotes.reverse().forEach((blockquote) => normalizeCallout(blockquote, depths.get(blockquote)!));
+  blockquotes.reverse().forEach(normalizeCallout);
 }
 
 export function stripDiscourseCalloutMarkersFromExcerpt(value: unknown) {

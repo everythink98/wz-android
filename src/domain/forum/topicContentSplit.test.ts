@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { parseHtml } from './html';
 import { domNodeCount } from '../../../tests/helpers/domNodeCount';
+import { withHtmlDecodedInputBudget, withHtmlWorkBudget } from '../../../tests/helpers/htmlWorkBudget';
 import { withTrackedParseHtml } from '../../../tests/helpers/trackedParseHtml';
 import {
   compileForumContent,
@@ -268,6 +269,39 @@ it.each(['opening', 'reply'] as const)(
     }
   }
 );
+
+it('distinguishes one code block from many inline snippets with linear sibling reads', () => {
+  const snippets = Array.from({ length: 512 }, (_, index) => `snippet-${index}`);
+  const html =
+    '<div> ' +
+    snippets.map((snippet) => `<code>${snippet}</code> `).join('') +
+    '</div>' +
+    '<section> \n<code>one &amp; two</code> </section>';
+  const { result, reads } = withHtmlWorkBudget(5_000_000, () =>
+    prepareSanitizedForumContent(html, { baseUrl: 'https://www.nodeseek.com/', role: 'opening', source: 'nodeseek' })
+  );
+  const rows = result.contentPlan.rows;
+  expect(rows.filter((row) => row.type === 'codeBlock')).toMatchObject([{ copyText: 'one & two' }]);
+  expect(rows.flatMap((row) => selectionToken(row).owners.map((owner) => owner.text))).toEqual([
+    snippets.join(' '),
+    'one & two'
+  ]);
+  expect(reads).toBeLessThan(snippets.length * 512);
+});
+
+it.each(['p', 'div'])('decodes ordinary %s prose once and preserves selection whitespace', (tag) => {
+  const prose = 'a\u200b \r\n \u200bb\n\u200bc\t\t d&nbsp; e';
+  const html = ['A  \t  B<br> \t\r\n\f', prose, 'A<br>&nbsp;'].map((text) => `<${tag}>${text}</${tag}>`).join('');
+  const { result, units } = withHtmlDecodedInputBudget(1000, () =>
+    prepareSanitizedForumContent(html, { baseUrl: 'https://www.nodeseek.com/', role: 'opening', source: 'nodeseek' })
+  );
+  expect(result.contentPlan.rows.flatMap((row) => selectionToken(row).owners.map((owner) => owner.text))).toEqual([
+    'A B',
+    'a\u200bb\u200bc d\u00a0 e',
+    'A\n\u00a0'
+  ]);
+  expect(units).toBeLessThanOrEqual(html.replace(/<[^>]+>/g, '').length);
+});
 
 it.each(['span', 'div'])('bounds selection analysis before copying deeply nested %s content', (tag) => {
   const depth = 2_048;
@@ -1876,6 +1910,22 @@ describe('Android topic content splitting', () => {
     expect(plan.rows).toHaveLength(1);
     expect(plan.rows.map((row) => row.columns)).toEqual(Array.from({ length: plan.rows.length }, () => 80));
     expect(new Set(plan.rows.map((row) => row.semanticId))).toEqual(new Set(['node-0']));
+  });
+
+  it('fills a table to the text budget and removes duplicate anchors only on continuations', () => {
+    const values = ['a'.repeat(6_000), 'b'.repeat(6_000), 'c', 'd'.repeat(11_999), 'e'];
+    const rows = values.map((value) => `<tr><td>${value}</td></tr>`);
+    const plan = compileForumContent({
+      html: `<table id="sizes" class="data"><tbody name="values">${rows.join('')}</tbody></table>`,
+      role: 'opening',
+      source: 'v2ex'
+    });
+    expect(plan.rows.map((row) => (row.type === 'table' ? row.html : undefined))).toEqual([
+      `<table id="sizes" class="data"><tbody name="values">${rows[0]}${rows[1]}</tbody></table>`,
+      `<table class="data"><tbody>${rows[2]}${rows[3]}</tbody></table>`,
+      `<table class="data"><tbody>${rows[4]}</tbody></table>`
+    ]);
+    expect(plan.rows.flatMap((row) => selectionToken(row).owners.map((owner) => owner.text))).toEqual(values);
   });
 
   it('groups a multi-row table only at complete tr boundaries', () => {

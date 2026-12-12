@@ -1,6 +1,43 @@
 import { describe, expect, it, vi } from 'vitest';
 
 describe('V2EX topic reader', () => {
+  it.each(['target', 'newest'] as const)(
+    'prepares the seed and selected replies only when following intermediate links for %s',
+    async (mode) => {
+      const { getV2exReplies } = await import('./reader');
+      const compiler = await import('@/domain/forum/topicContentSplit');
+      const prepare = vi.spyOn(compiler, 'prepareSanitizedForumContent');
+      const pages: number[] = [];
+      const fetcher = async (input: string) => {
+        const page = Number(new URL(input).searchParams.get('p') || 1);
+        pages.push(page);
+        const next = page < 4 ? `<a href="?p=${page + 1}">下一页</a>` : '';
+        return new Response(
+          next +
+            `<div id="r_${page}"><span class="no">${(page - 1) * 100 + 1}</span>` +
+            '<strong><a href="/member/alice">alice</a></strong>' +
+            `<div class="reply_content"><p>Reply ${page}</p></div></div>`
+        );
+      };
+      try {
+        const result = await getV2exReplies('555', {
+          fetcher,
+          ...(mode === 'target'
+            ? { position: { kind: 'target', target: { commentId: 4, expectedAuthorUsername: 'alice' } } as const }
+            : { order: 'newest' as const })
+        });
+        expect(pages).toEqual([1, 2, 3, 4]);
+        expect(result).toMatchObject({
+          currentPage: 4,
+          items: [{ commentId: 4, floor: 301, contentHtml: '<p>Reply 4</p>' }]
+        });
+        expect(prepare.mock.calls.map(([html]) => html)).toEqual(['<p>Reply 1</p>', '<p>Reply 4</p>']);
+      } finally {
+        prepare.mockRestore();
+      }
+    }
+  );
+
   it.each([
     ['file://www.v2ex.com/t/505', 'https://www.v2ex.com/t/505'],
     ['https://test-user@www.v2ex.com/t/505', 'https://www.v2ex.com/t/505'],
@@ -368,6 +405,38 @@ describe('V2EX feed continuation', () => {
     const result = await getV2exUserTopics(profile, { fetcher });
     expect(result.topics?.map((item) => item.title)).toEqual(['Text', 'Another title']);
   });
+  it('pairs member replies within each parent and counts repeated anonymous entries separately from stable IDs', async () => {
+    const { getV2exUserReplies } = await import('./account');
+    const header = '<div class="dock_area">回复了 <a href="/t/345">Topic</a></div>';
+    const reply = '<div class="reply_content">same</div>';
+    const html =
+      '<section>' +
+      header +
+      ' text ' +
+      reply +
+      header.replace('/t/345', '/t/345#r_42') +
+      reply +
+      '</section>' +
+      '<section>' +
+      header +
+      '<!-- spacer --><div class="cell">' +
+      reply +
+      '</div></section>' +
+      '<section>' +
+      header +
+      '</section><section>' +
+      reply +
+      '</section>';
+    const { replies = [] } = await getV2exUserReplies(
+      { source: 'v2ex', id: '7', username: 'alice', displayName: 'Alice', url: 'https://www.v2ex.com/member/alice' },
+      { fetcher: async () => new Response(html) }
+    );
+    expect(replies.map((reply) => reply.excerpt)).toEqual(['same', 'same', 'same', undefined]);
+    expect(replies[0].id).toMatch(/:0$/);
+    expect(replies[1].id).toBe('345:reply:42');
+    expect(replies[2].id).toBe(replies[0].id.replace(/:0$/, ':1'));
+  });
+
   it('reports malformed member replies and a null member payload as parsing failures', async () => {
     const { getV2exUserDetails, getV2exUserReplies } = await import('./account');
     const { sourceDiagnosticSummary } = await import('@/platform/diagnostics/sourceDiagnosticSummary');

@@ -18,7 +18,7 @@ import {
 } from '@tanstack/react-query';
 import { captureDiscoursePolicyRead } from '@/platform/query/discoursePolicyCache';
 import type { ReadGateway } from '@/sources/readGateway';
-import { applyEditedReplyContent, fillNodeSeekReplyPolls } from '@/sources/replyContent';
+import { createEditedReplyUpdater, fillNodeSeekReplyPolls } from '@/sources/replyContent';
 import { topicKey } from '@/domain/reader/readerData';
 import type { ReaderCommand, ReaderView } from '@/domain/reader/readerRecordState';
 import { readHistoryReplyBaseline } from '@/platform/storage/readerDataStore';
@@ -41,6 +41,7 @@ import {
   type ReplyWindowEdge
 } from './model/replyPagination';
 import {
+  mapReplyPages,
   matchesReplyRefreshTarget,
   removeRepliesForRefresh,
   replaceConfirmedReplyBody,
@@ -66,9 +67,9 @@ import type {
   TopicDetail
 } from '@/domain/forum/models';
 import type { ReplyRefreshCommand } from './model/types';
+import { planQuoteReads, type QuoteRequest } from './model/quoteReads';
 import {
   quotedPostReferenceKey,
-  quotedPostsForSource,
   replyQuotedPostInstanceKey,
   topicOpeningPostAsReply,
   type ToggleReplyQuoteOptions,
@@ -85,6 +86,7 @@ import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { isDiscourseSource, isSessionSource, type SessionSource } from '@/domain/forum/sourceCatalog';
 import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { initialForumSessionEpochs, type ForumSessionEpochs } from '@/platform/query/sessionEpochs';
+import { getQueryEntry, markQueryStale } from '@/platform/query/queryEntry';
 import { forumQueryKeys, forumReplyWindowKeys } from '@/platform/query/serverState';
 import { resumeExactQuery, resumeInfiniteQueryPage } from '@/platform/query/useFirstPageInfiniteQuery';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
@@ -108,13 +110,6 @@ type QuoteQueryProjection = Pick<
   UseQueryResult<Reply>,
   'data' | 'error' | 'errorUpdatedAt' | 'isFetching' | 'isPending'
 >;
-type QuoteRead = {
-  key: string;
-  reference: QuotedPostReference;
-  requestedInstances: string[];
-  interactive: boolean;
-  authorOnly: boolean;
-};
 
 type ResumedTopicRead = Readonly<{ isCurrent: () => boolean; signal: AbortSignal | undefined }>;
 type TopicReadRun = ReplyWindowRun | ResumedTopicRead;
@@ -234,7 +229,6 @@ export function useTopicController({
     commands: { quotes: topicQuotes, topic: topicCommands }
   } = topicSession;
   const selectedTopic = sessionTopic || topic;
-  type QuoteRequest = Pick<ToggleTopicBodyQuoteOptions, 'prefetch' | 'reference'>;
   const [quoteRequests, setQuoteRequests] = useState<Record<string, QuoteRequest>>({});
   const [authorRequests, setAuthorRequests] = useState<{ scope: string; requests: Record<string, QuoteRequest> }>({
     scope: '',
@@ -334,8 +328,7 @@ export function useTopicController({
   } = useTopicReplyWindow(replyOrderScope, repliesQueryIdentity);
   const activateCenteredReplyWindow = useCallback(
     (openingMayBeStale: boolean) => {
-      if (openingMayBeStale)
-        void queryClient.invalidateQueries({ queryKey: sharedRepliesQueryKey, exact: true, refetchType: 'none' });
+      if (openingMayBeStale) markQueryStale(queryClient, sharedRepliesQueryKey);
       setCenteredWindowOrders((current) => {
         if (current.scope !== replyWindowScope) return { scope: replyWindowScope, orders: [replyOrder] };
         return current.orders.includes(replyOrder) ? current : { ...current, orders: [...current.orders, replyOrder] };
@@ -495,8 +488,8 @@ export function useTopicController({
           },
           { updatedAt: queryClient.getQueryState(topicQueryKey)?.dataUpdatedAt }
         );
-      void queryClient.invalidateQueries({ queryKey: topicQueryKey, exact: true, refetchType: 'none' });
-      void queryClient.invalidateQueries({ queryKey: otherRepliesQueryKey, exact: true, refetchType: 'none' });
+      markQueryStale(queryClient, topicQueryKey);
+      markQueryStale(queryClient, otherRepliesQueryKey);
     },
     [otherRepliesQueryKey, queryClient, topicQueryKey]
   );
@@ -642,7 +635,6 @@ export function useTopicController({
           if (newer) return newer;
           throw new RequestCanceledError();
         }
-        const deferred = new Set(nodeSeekTopicPage.pollIds);
         if (updatesOpening && current.nodeSeekReplyPollIds?.some((id) => !detail.nodeSeekReplyPollIds?.includes(id)))
           throw new RequestCanceledError();
         const latest = cachedPage();
@@ -653,14 +645,16 @@ export function useTopicController({
               ? firstReplyData(current, order)?.pages[0]?.items
               : undefined;
         if (currentRows && currentRows !== nodeSeekTopicPage.page.items) {
-          const polls = page.items.flatMap((reply) =>
-            (reply.polls ?? []).filter((poll) => poll.id && deferred.has(poll.id))
-          );
-          page.items = fillNodeSeekReplyPolls(currentRows, polls);
+          page.items = fillNodeSeekReplyPolls(currentRows, page.items, nodeSeekTopicPage.pollIds);
         }
         if (updatesOpening && !snapshot.isInvalidated) {
           const { nodeSeekReplyPollIds, ...opening } = current;
-          const confirmed = new Set(page.items.flatMap((reply) => reply.polls?.map((poll) => poll.id) ?? []));
+          const confirmed = new Set<string>();
+          for (const reply of page.items) {
+            reply.polls?.forEach(({ id }) => {
+              if (id !== undefined) confirmed.add(id);
+            });
+          }
           const remaining = nodeSeekReplyPollIds?.filter((id) => !confirmed.has(id));
           queryClient.setQueryData<TopicDetail>(
             topicQueryKey,
@@ -771,7 +765,7 @@ export function useTopicController({
     if (!needsOpeningWindow) return;
     // Resetting the Query would revive its obsolete initialData from the topic response.
     queryClient.setQueryData<InfiniteData<ReplyPage, ReplyPageParam>>(repliesQueryKey, { pages: [], pageParams: [] });
-    void queryClient.invalidateQueries({ queryKey: repliesQueryKey, exact: true, refetchType: 'none' });
+    markQueryStale(queryClient, repliesQueryKey);
   }, [needsOpeningWindow, queryClient, repliesQueryKey]);
   const readReplyForQuery = useCallback(
     async ({ pageParam, signal }: QueryFunctionContext<QueryKey, ReplyPageParam>, ownsRead?: () => boolean) => {
@@ -1147,37 +1141,14 @@ export function useTopicController({
   }, [authorScope]);
   const quoteReads = useMemo(() => {
     if (replyAccessDenied) return [];
-    const active = {
-      ...(authorScope && authorScope === authorRequests.scope ? authorRequests.requests : {}),
-      ...quoteRequests
-    };
-    topicReplies.forEach((reply) => {
-      const replyKey = replyRenderKey(reply);
-      quotedPostsForSource(reply, selectedTopic.source).forEach(({ reference, occurrence }) => {
-        const instanceKey = replyQuotedPostInstanceKey(replyKey, reference, occurrence);
-        if (expandedQuotes[instanceKey] && !active[instanceKey]) {
-          active[instanceKey] = { reference };
-        }
-      });
+    return planQuoteReads({
+      authorRequests: authorScope && authorScope === authorRequests.scope ? authorRequests.requests : undefined,
+      quoteRequests,
+      expandedQuotes,
+      replies: topicReplies,
+      source: selectedSource
     });
-    const byReference = new Map<string, QuoteRead>();
-    for (const [instanceKey, { reference, prefetch }] of Object.entries(active)) {
-      const key = quotedPostReferenceKey(reference);
-      const read: QuoteRead = byReference.get(key) ?? {
-        key,
-        reference,
-        requestedInstances: [],
-        interactive: false,
-        authorOnly: true
-      };
-      const expanded = Boolean(expandedQuotes[instanceKey]);
-      if (prefetch || expanded) read.requestedInstances.push(instanceKey);
-      read.interactive ||= !prefetch && expanded;
-      read.authorOnly &&= prefetch === 'author';
-      byReference.set(key, read);
-    }
-    return [...byReference.values()];
-  }, [authorRequests, authorScope, expandedQuotes, quoteRequests, replyAccessDenied, selectedTopic, topicReplies]);
+  }, [authorRequests, authorScope, expandedQuotes, quoteRequests, replyAccessDenied, selectedSource, topicReplies]);
   const currentQuoteReads = useCommittedRef(quoteReads);
   const authorOnlyQuotedReferences = useMemo(() => {
     const authors = quoteReads.filter((read) => read.authorOnly).map((read) => read.key);
@@ -1472,7 +1443,7 @@ export function useTopicController({
         : undefined;
       const capturedPosition = command.kind === 'edited' || command.kind === 'deleted' ? command.position : undefined;
       if (target && !capturedPosition && !targetPage) {
-        void queryClient.invalidateQueries({ queryKey: otherRepliesQueryKey, exact: true, refetchType: 'none' });
+        markQueryStale(queryClient, otherRepliesQueryKey);
         return refreshReplies({ kind: 'manual', silent: command.silent }, undefined, resumedRead);
       }
 
@@ -1639,19 +1610,12 @@ export function useTopicController({
                 pages[index] = refreshedPage;
                 pageParams[index] = pageParam;
               }
-              const filtered = pages.map((candidate) => ({
-                ...candidate,
-                items: removeRepliesForRefresh(candidate.items, deleted)
-              }));
-              return shouldApplyEditedReplyFallback(refreshedPage.items, edited, selectedTopic.source)
-                ? {
-                    pages: filtered.map((candidate) => ({
-                      ...candidate,
-                      items: applyEditedReplyContent(candidate.items, edited!, selectedTopic.source)
-                    })),
-                    pageParams
-                  }
-                : { pages: filtered, pageParams };
+              const update = deleted
+                ? (items: Reply[]) => removeRepliesForRefresh(items, deleted)
+                : shouldApplyEditedReplyFallback(refreshedPage.items, edited, selectedTopic.source)
+                  ? createEditedReplyUpdater(edited, selectedTopic.source)
+                  : undefined;
+              return { pages: update ? mapReplyPages(pages, update) : pages, pageParams };
             });
           if (replaceEditedBody) {
             const quotePlan = readGateway.getReadPlan(selectedTopic.source, 'reply');
@@ -2009,7 +1973,7 @@ export function useTopicController({
         const segmentKey = cursor ? [...targetQueryKey, 'continue', cursor.nextPage] : targetQueryKey;
         const entryResume =
           !resumedRead && normalizedTarget.readingResume && floor === prefetchedResumeFloor
-            ? queryClient.getQueryCache().find<PrefetchedResumePage>({ queryKey: entryResumeQueryKey, exact: true })
+            ? getQueryEntry<PrefetchedResumePage>(queryClient, entryResumeQueryKey)
             : undefined;
         const queryKey = resumedRead ? [...segmentKey, 'verification'] : segmentKey;
         if (!ownsWindow()) {

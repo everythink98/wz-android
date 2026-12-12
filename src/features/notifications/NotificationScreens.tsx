@@ -26,8 +26,7 @@ import {
 import { createNotificationStyles } from './styles';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import { NotificationEmptyState } from './NotificationEmptyState';
-
-export type NotificationFilterSource = 'all' | NotificationSource;
+import { notificationItemKey, type NotificationListSource } from './notificationPagination';
 
 const NotificationRow = memo(function NotificationRow({
   item,
@@ -146,10 +145,10 @@ export const NotificationsScreen = memo(function NotificationsScreen({
   pagination?: Partial<Record<NotificationSource, 'more' | 'complete'>>;
   refreshing: boolean;
   sessions: SiteSessionViewModels;
-  source: NotificationFilterSource;
+  source: NotificationListSource;
   unreadOnly: boolean;
   onChangeCategory?: (categoryId: string) => void;
-  onChangeSource: (source: NotificationFilterSource) => void;
+  onChangeSource: (source: NotificationListSource) => void;
   onChangeUnreadOnly: (value: boolean) => void;
   onItemPress: (item: ForumNotification) => void;
   onLoadMore: () => void;
@@ -172,12 +171,38 @@ export const NotificationsScreen = memo(function NotificationsScreen({
   useEffect(() => {
     listRef.current?.scrollToOffset({ offset: 0, animated: false });
   }, [source, categoryId, unreadOnly]);
+  const visibleSourceKey = notificationSources
+    .filter((candidate) => enabledSources.includes(candidate) && activeSources.includes(candidate))
+    .join('|');
+  const visibleItems = useMemo(() => {
+    const visibleSources = new Set(visibleSourceKey.split('|'));
+    return items.filter((item) => visibleSources.has(item.source));
+  }, [items, visibleSourceKey]);
+  const onPageLayout = useStartupPageLayout();
+  if (!storageReady) {
+    return (
+      <View style={styles.screen} onLayout={onPageLayout}>
+        {initializationError ? (
+          <NotificationEmptyState
+            title="通知初始化失败"
+            text={initializationError}
+            action={onRetryInitialization ? { label: '重试通知初始化', run: onRetryInitialization } : undefined}
+          />
+        ) : (
+          <NotificationListPlaceholder animating={active} label="正在恢复通知" />
+        )}
+      </View>
+    );
+  }
+
   const sourceItems = [
     { value: 'all', label: '全部' },
     ...enabledSources.map((candidate) => ({ value: candidate, label: sourceCatalog[candidate].label }))
   ];
-  const selectedSources = enabledSources.filter((candidate) => source === 'all' || source === candidate);
+  const selectedSources =
+    source === 'all' ? enabledSources : enabledSources.filter((candidate) => source === candidate);
   const errorSources = selectedSources.filter((candidate) => errors[candidate]);
+  const hasErrors = errorSources.length > 0;
   const accountSites = selectedSources
     .filter((candidate) => !activeSources.includes(candidate) && !errors[candidate])
     .map((site) => {
@@ -186,61 +211,52 @@ export const NotificationsScreen = memo(function NotificationsScreen({
       return { site, state };
     });
   const sourceAvailable = source === 'all' ? activeSources.length > 0 : activeSources.includes(source);
-  const onlyAccountSites = !sourceAvailable && !errorSources.length && accountSites.length > 0;
+  const onlyAccountSites = !sourceAvailable && !hasErrors && accountSites.length > 0;
   const sourceUnknown = onlyAccountSites && accountSites.every(({ state }) => state === 'unknown');
   const sourcePending = onlyAccountSites && accountSites.every(({ state }) => state === 'pending');
   const showAccountSites = accountSites.length > 0 && !sourceUnknown && !sourcePending;
-  const visibleSourceKey = notificationSources
-    .filter((candidate) => enabledSources.includes(candidate) && activeSources.includes(candidate))
-    .join('|');
-  const visibleItems = useMemo(() => {
-    const visibleSources = new Set(visibleSourceKey.split('|'));
-    return items.filter((item) => visibleSources.has(item.source));
-  }, [items, visibleSourceKey]);
   const noEnabledSources = enabledSources.length === 0;
-  const emptyTitle = noEnabledSources
-    ? '尚未启用内容源'
-    : sourcePending
-      ? '账号确认中'
-      : sourceUnknown
-        ? '账号状态暂不可确认'
-        : !sourceAvailable
-          ? '账号尚未就绪'
-          : hasMore
-            ? '当前页没有匹配消息'
-            : unreadOnly
-              ? '暂无未读消息'
-              : '暂无消息';
-  const emptyText =
-    !noEnabledSources && !sourceAvailable
-      ? sourcePending
-        ? source === 'all'
-          ? '正在确认已启用站点的账号身份；完成后会自动加载可用消息。'
-          : `正在确认${sourceCatalog[source].label}账号身份；完成后会自动加载消息。`
-        : sourceUnknown
-          ? '本次账号核对失败；消息请求已暂停，可在账号中心重试核对。'
-          : ''
-      : '';
   const showMarkAll = source !== 'all' && source !== 'yaohuo' && sourceAvailable && categoryId === categories[0]?.id;
-  const chatDirectory =
-    source === 'linuxdo' && categoryId === 'chat'
-      ? categories.find((category) => category.id === 'chat-conversations')
-      : undefined;
-  const outcome = loading
-    ? undefined
-    : noEnabledSources
-      ? 'sources'
-      : !sourceAvailable
-        ? 'auth'
-        : visibleItems.length > 0
-          ? errorSources.length > 0
-            ? 'partial'
-            : 'data'
-          : errorSources.length > 0
-            ? 'error'
-            : 'empty';
   const emptyList = visibleItems.length === 0;
-  const failedSites = errorSources.length ? (
+  const result = emptyList ? (hasErrors ? 'error' : 'empty') : hasErrors ? 'partial' : 'data';
+  const outcome = loading ? undefined : noEnabledSources ? 'sources' : sourceAvailable ? result : 'auth';
+
+  function emptyListContent() {
+    if (loading && !fetchingMore)
+      return refreshing ? null : <NotificationListPlaceholder animating={active} label="加载中" />;
+    if (hasErrors || (!sourceAvailable && showAccountSites)) return null;
+    if (sourcePending) {
+      const text =
+        source === 'all'
+          ? '正在确认已启用站点的账号身份；完成后会自动加载可用消息。'
+          : `正在确认${sourceCatalog[source].label}账号身份；完成后会自动加载消息。`;
+      return <NotificationEmptyState title="账号确认中" text={text} />;
+    }
+    if (sourceUnknown) {
+      return (
+        <NotificationEmptyState
+          title="账号状态暂不可确认"
+          text="本次账号核对失败；消息请求已暂停，可在账号中心重试核对。"
+          action={{ label: '重试账号核对', run: onRetryAccountStatus }}
+        />
+      );
+    }
+    const pageTitle = hasMore ? '当前页没有匹配消息' : unreadOnly ? '暂无未读消息' : '暂无消息';
+    const title = noEnabledSources ? '尚未启用内容源' : sourceAvailable ? pageTitle : '账号尚未就绪';
+    const chatDirectory =
+      source === 'linuxdo' && categoryId === 'chat'
+        ? categories.find((category) => category.id === 'chat-conversations')
+        : undefined;
+    const action =
+      sourceAvailable && unreadOnly
+        ? { label: '查看全部消息', run: () => onChangeUnreadOnly(false) }
+        : sourceAvailable && !hasMore && chatDirectory && onChangeCategory
+          ? { label: '查看聊天室', run: () => onChangeCategory(chatDirectory.id) }
+          : undefined;
+    return <NotificationEmptyState title={title} action={action} />;
+  }
+
+  const failedSites = hasErrors ? (
     <View style={styles.noticeGroup} accessibilityLiveRegion="polite">
       {emptyList ? (
         <Text accessibilityRole="header" style={styles.noticeTitle}>
@@ -310,8 +326,8 @@ export const NotificationsScreen = memo(function NotificationsScreen({
           })}
         </View>
       ) : null}
-      {enabledSources
-        .filter((candidate) => (source === 'all' || source === candidate) && historyNotices[candidate])
+      {selectedSources
+        .filter((candidate) => historyNotices[candidate])
         .map((candidate) => (
           <View key={candidate} style={styles.sourceNotice}>
             <Text style={styles.noticeText}>
@@ -379,22 +395,6 @@ export const NotificationsScreen = memo(function NotificationsScreen({
       ) : null}
     </View>
   );
-  const onPageLayout = useStartupPageLayout();
-  if (!storageReady) {
-    return (
-      <View style={styles.screen} onLayout={onPageLayout}>
-        {initializationError ? (
-          <NotificationEmptyState
-            title="通知初始化失败"
-            text={initializationError}
-            action={onRetryInitialization ? { label: '重试通知初始化', run: onRetryInitialization } : undefined}
-          />
-        ) : (
-          <NotificationListPlaceholder animating={active} label="正在恢复通知" />
-        )}
-      </View>
-    );
-  }
   return (
     <View style={styles.screen} onLayout={onPageLayout}>
       {toolbar}
@@ -408,37 +408,17 @@ export const NotificationsScreen = memo(function NotificationsScreen({
         contentContainerStyle={[styles.listContent, { paddingBottom: bottomBarHeight + 24 }]}
         data={visibleItems}
         extraData={settings}
-        keyExtractor={(item) => `${item.source}:${item.id}`}
+        keyExtractor={notificationItemKey}
         getItemType={(item) => item.source}
         {...TOPIC_LIST_PERFORMANCE_PROPS}
         drawDistance={250}
         maintainVisibleContentPosition={{ disabled: false }}
         onScrollPositionSync={(sample) => reportScrollPositionSync('notifications', sample)}
         ListHeaderComponent={notices}
-        ListEmptyComponent={
-          loading && !fetchingMore ? (
-            refreshing ? null : (
-              <NotificationListPlaceholder animating={active} label="加载中" />
-            )
-          ) : errorSources.length || (!sourceAvailable && showAccountSites) ? null : (
-            <NotificationEmptyState
-              title={emptyTitle}
-              text={emptyText}
-              action={
-                sourceUnknown
-                  ? { label: '重试账号核对', run: onRetryAccountStatus }
-                  : sourceAvailable && unreadOnly && !errorSources.length
-                    ? { label: '查看全部消息', run: () => onChangeUnreadOnly(false) }
-                    : sourceAvailable && !hasMore && chatDirectory && onChangeCategory
-                      ? { label: '查看聊天室', run: () => onChangeCategory(chatDirectory.id) }
-                      : undefined
-              }
-            />
-          )
-        }
+        ListEmptyComponent={emptyList ? emptyListContent() : null}
         ListFooterComponent={
           <View>
-            {source === 'all' && !loading && (hasMore || (visibleItems.length > 0 && errorSources.length > 0)) ? (
+            {source === 'all' && !loading && (hasMore || (!emptyList && hasErrors)) ? (
               <View style={styles.paginationSources}>
                 {enabledSources
                   .filter(

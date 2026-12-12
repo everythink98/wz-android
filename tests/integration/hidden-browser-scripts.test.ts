@@ -924,6 +924,7 @@ describe('hidden browser fetch scripts', () => {
   });
 
   it('returns NodeSeek window config post data when the rendered page has no temp script', () => {
+    const encode = vi.spyOn(window, 'btoa');
     Object.defineProperty(window, '__config__', {
       configurable: true,
       value: {
@@ -964,6 +965,7 @@ describe('hidden browser fetch scripts', () => {
     );
 
     expect(postMessage).toHaveBeenCalledTimes(1);
+    expect(encode).toHaveBeenCalledTimes(1);
     const payload = JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
     expect(payload.html).toContain('id="temp-script"');
     const encoded = payload.html.match(/<script[^>]*id="temp-script"[^>]*>([\s\S]*?)<\/script>/)?.[1] || '';
@@ -1044,6 +1046,24 @@ describe('hidden browser fetch scripts', () => {
       expected: ['main', 'Alice', 'original Bob']
     },
     {
+      name: 'ambiguous rendered ID when the payload has only a floor',
+      omit: 'id',
+      rows: [
+        [101, '1', 'wrong'],
+        [101, '40', 'other']
+      ],
+      expected: ['original main', 'original Alice', 'original Bob']
+    },
+    {
+      name: 'ambiguous rendered floor when the payload has only an ID',
+      omit: 'floor',
+      rows: [
+        [101, '1', 'wrong'],
+        [140, '1', 'other']
+      ],
+      expected: ['original main', 'original Alice', 'original Bob']
+    },
+    {
       name: 'duplicate embedded ID',
       duplicate: 'id',
       rows: [[101, '1', 'wrong']],
@@ -1055,10 +1075,10 @@ describe('hidden browser fetch scripts', () => {
       rows: [[101, '1', 'wrong']],
       expected: ['original main', 'original Alice', 'original Bob']
     }
-  ])('keeps NodeSeek author and body identity with $name', ({ rows, expected, duplicate }) => {
+  ])('keeps NodeSeek author and body identity with $name', ({ rows, expected, duplicate, omit }) => {
     const comments = ['main', 'Alice', 'Bob'].map((name, floorIndex) => ({
-      commentId: 100 + floorIndex,
-      floorIndex,
+      commentId: omit === 'id' && floorIndex === 1 ? null : 100 + floorIndex,
+      floorIndex: omit === 'floor' && floorIndex === 1 ? null : floorIndex,
       content: `<p>original ${name}</p>`,
       poster: { uid: 10 + floorIndex, name }
     }));
@@ -1085,7 +1105,7 @@ describe('hidden browser fetch scripts', () => {
     const detail = normalizePostData(data, '123', 'https://www.nodeseek.com/post-123-1');
     expect(detail.contentHtml).toBe(`<p>${expected[0]}</p>`);
     expect(detail.replies.map(({ author, commentId, contentHtml }) => ({ author, commentId, contentHtml }))).toEqual([
-      { author: 'Alice', commentId: 101, contentHtml: `<p>${expected[1]}</p>` },
+      { author: 'Alice', commentId: omit === 'id' ? undefined : 101, contentHtml: `<p>${expected[1]}</p>` },
       { author: 'Bob', commentId: duplicate === 'id' ? 101 : 102, contentHtml: `<p>${expected[2]}</p>` }
     ]);
   });

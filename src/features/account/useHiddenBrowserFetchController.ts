@@ -1,96 +1,53 @@
 import { useCallback } from 'react';
 import type { WebViewMessageEvent } from 'react-native-webview';
+import type { LinuxDoHiddenBrowserFailureReason } from '@/sources/browserReadGateway';
 
-function hasTrustedBrowserFetchMessageOrigin(sourceUrl: string | undefined, payloadUrl: string | undefined) {
-  try {
-    const source = new URL(String(sourceUrl || ''));
-    const payload = new URL(String(payloadUrl || ''));
-    return source.protocol === 'https:' && source.origin === payload.origin;
-  } catch {
-    return false;
-  }
+type BrowserMessage = {
+  type?: string;
+  id?: number;
+  url?: string;
+  userAgent?: string;
+  challenge?: boolean;
+  error?: string;
+  httpErrorStatus?: number;
+};
+
+export type BrowserMessages = {
+  'nodeseek-browser-fetch': BrowserMessage & { html?: string };
+  'linuxdo-browser-fetch': BrowserMessage & {
+    body?: string;
+    failureReason?: LinuxDoHiddenBrowserFailureReason;
+  };
+};
+
+function useBrowserMessage<Type extends keyof BrowserMessages>(
+  type: Type,
+  complete: (message: BrowserMessages[Type]) => void
+) {
+  return useCallback(
+    (event: WebViewMessageEvent) => {
+      try {
+        const data = JSON.parse(event.nativeEvent.data) as BrowserMessages[Type];
+        if (data.type !== type) return;
+        const source = new URL(String(event.nativeEvent.url || ''));
+        const payload = new URL(String(data.url || ''));
+        if (source.protocol === 'https:' && source.origin === payload.origin) complete(data);
+      } catch {
+        // Ignore unrelated messages from the page.
+      }
+    },
+    [complete, type]
+  );
 }
 
 export function useHiddenBrowserFetchController({
   completeLinuxDoBrowserFetch,
   completeNodeSeekBrowserFetch
 }: {
-  completeLinuxDoBrowserFetch: (data: {
-    type?: string;
-    id?: number;
-    url?: string;
-    body?: string;
-    userAgent?: string;
-    challenge?: boolean;
-    error?: string;
-    failureReason?: 'content-too-large' | 'unreadable' | 'script-error' | 'network' | 'renderer' | 'canceled' | 'stale';
-    httpErrorStatus?: number;
-  }) => void;
-  completeNodeSeekBrowserFetch: (data: {
-    type?: string;
-    id?: number;
-    url?: string;
-    html?: string;
-    userAgent?: string;
-    challenge?: boolean;
-    error?: string;
-  }) => void;
+  completeLinuxDoBrowserFetch: (data: BrowserMessages['linuxdo-browser-fetch']) => void;
+  completeNodeSeekBrowserFetch: (data: BrowserMessages['nodeseek-browser-fetch']) => void;
 }) {
-  const handleNodeSeekBrowserFetchMessage = useCallback(
-    (event: WebViewMessageEvent) => {
-      try {
-        const data = JSON.parse(event.nativeEvent.data) as {
-          type?: string;
-          id?: number;
-          url?: string;
-          html?: string;
-          userAgent?: string;
-          challenge?: boolean;
-          error?: string;
-          failureReason?:
-            'content-too-large' | 'unreadable' | 'script-error' | 'network' | 'renderer' | 'canceled' | 'stale';
-          httpErrorStatus?: number;
-        };
-        if (
-          data.type === 'nodeseek-browser-fetch' &&
-          hasTrustedBrowserFetchMessageOrigin(event.nativeEvent.url, data.url)
-        ) {
-          completeNodeSeekBrowserFetch(data);
-        }
-      } catch {
-        // Ignore unrelated messages from the page.
-      }
-    },
-    [completeNodeSeekBrowserFetch]
-  );
-
-  const handleLinuxDoBrowserFetchMessage = useCallback(
-    (event: WebViewMessageEvent) => {
-      try {
-        const data = JSON.parse(event.nativeEvent.data) as {
-          type?: string;
-          id?: number;
-          url?: string;
-          body?: string;
-          userAgent?: string;
-          challenge?: boolean;
-          error?: string;
-        };
-        if (
-          data.type === 'linuxdo-browser-fetch' &&
-          hasTrustedBrowserFetchMessageOrigin(event.nativeEvent.url, data.url)
-        ) {
-          completeLinuxDoBrowserFetch(data);
-        }
-      } catch {
-        // Ignore unrelated messages from the page.
-      }
-    },
-    [completeLinuxDoBrowserFetch]
-  );
-
-  return {
-    handleLinuxDoBrowserFetchMessage,
-    handleNodeSeekBrowserFetchMessage
-  };
+  const handleNodeSeekBrowserFetchMessage = useBrowserMessage('nodeseek-browser-fetch', completeNodeSeekBrowserFetch);
+  const handleLinuxDoBrowserFetchMessage = useBrowserMessage('linuxdo-browser-fetch', completeLinuxDoBrowserFetch);
+  return { handleLinuxDoBrowserFetchMessage, handleNodeSeekBrowserFetchMessage };
 }

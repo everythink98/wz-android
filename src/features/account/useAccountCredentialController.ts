@@ -16,6 +16,7 @@ import {
 } from '@/domain/session/loginFormAdapters';
 import type { SessionSite } from '@/domain/session/siteSessionState';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { initializeRef } from '@/ui/hooks/initializeRef';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import {
   normalizeDiagnosticReason,
@@ -61,8 +62,9 @@ export function useAccountCredentialController({
   const nativeFillSiteRef = useRef<CredentialSite | null>(null);
   const summaryLoadGenerationRef = useRef(0);
   const summaryRevisionRef = useRef({ nodeseek: 0, linuxdo: 0, yaohuo: 0 });
-  const lifetimeRef = useRef(new AbortController());
-  const pendingWritesRef = useRef(new Set<CredentialWrite>());
+  const lifetimeRef = useRef<AbortController>(null);
+  initializeRef(lifetimeRef, () => new AbortController());
+  const [pendingWrites] = useState(() => new Set<CredentialWrite>());
   const notifyRef = useCommittedRef(notify);
   const canPrepareCredentialFillRef = useCommittedRef(canPrepareCredentialFill);
   const openCustomLoginRef = useCommittedRef(openCustomLogin);
@@ -73,9 +75,9 @@ export function useAccountCredentialController({
     const owner = lifetime.signal;
     // Strict effect reconstruction keeps the same logical fill and dispatched writes.
     fillSession.adopt(owner);
-    for (const write of pendingWritesRef.current) write.owner = owner;
+    for (const write of pendingWrites) write.owner = owner;
     return () => lifetime.abort();
-  }, [fillSession]);
+  }, [fillSession, pendingWrites]);
 
   const reloadCredentialSummaries = useCallback(async () => {
     const owner = lifetimeRef.current.signal;
@@ -483,7 +485,7 @@ export function useAccountCredentialController({
           isAuthenticationRequired
         });
         const write = { owner: lifetimeRef.current.signal };
-        pendingWritesRef.current.add(write);
+        pendingWrites.add(write);
         try {
           const summary = await credentialVault.save(command.site, {
             account: command.account,
@@ -522,7 +524,7 @@ export function useAccountCredentialController({
           });
           throw error;
         } finally {
-          pendingWritesRef.current.delete(write);
+          pendingWrites.delete(write);
           summaryRevisionRef.current[command.site] += 1;
         }
       }
@@ -535,7 +537,7 @@ export function useAccountCredentialController({
       markDiagnosticStage(trace, 'guard', { site: command.site, state: 'confirmed', generation });
       let deleted = false;
       const write = { owner: lifetimeRef.current.signal };
-      pendingWritesRef.current.add(write);
+      pendingWrites.add(write);
       try {
         await credentialVault.delete(command.site);
         deleted = true;
@@ -565,7 +567,7 @@ export function useAccountCredentialController({
         finishDiagnosticTrace(trace, 'failure', { site: command.site, reason: 'storage_error' });
         throw error;
       } finally {
-        pendingWritesRef.current.delete(write);
+        pendingWrites.delete(write);
         summaryRevisionRef.current[command.site] += 1;
       }
     },
@@ -575,6 +577,7 @@ export function useAccountCredentialController({
       notifyRef,
       openAccountLogin,
       openCustomLoginRef,
+      pendingWrites,
       refreshAccountStatus
     ]
   );

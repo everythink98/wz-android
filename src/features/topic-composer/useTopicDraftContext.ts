@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   TopicCreationContext,
   TopicCreationSource,
@@ -21,6 +21,16 @@ type Emojis = { urls: Record<string, string> } & (
   { phase: 'idle' } | { phase: 'loading'; run: ReadRun } | { phase: 'ready'; key: string; request: object }
 );
 type State = { request: object; rules: Rules; editContext: TopicEditContext | null; emojis: Emojis };
+
+function initialState(): State {
+  return {
+    request: {},
+    rules: { phase: 'idle', preloaded: null },
+    editContext: null,
+    emojis: { phase: 'idle', urls: {} }
+  };
+}
+
 export function useTopicDraftContext(input: {
   source: TopicCreationSource | null;
   identityKey: string;
@@ -40,14 +50,13 @@ export function useTopicDraftContext(input: {
   rulesReady(value: TopicDraft, context: TopicCreationContext): void;
 }) {
   const inputRef = useCommittedRef(input);
-  const key = JSON.stringify([input.source, input.identityKey, input.target, input.draft?.id, input.sessionEpoch]);
+  const { source, identityKey, target, draft, sessionEpoch } = input;
+  const key = useMemo(
+    () => JSON.stringify([source, identityKey, target, draft?.id, sessionEpoch]),
+    [source, identityKey, target, draft?.id, sessionEpoch]
+  );
   const keyRef = useCommittedRef(key);
-  const [snapshot, setSnapshot] = useState<State>({
-    request: {},
-    rules: { phase: 'idle', preloaded: null },
-    editContext: null,
-    emojis: { phase: 'idle', urls: {} }
-  });
+  const [snapshot, setSnapshot] = useState(initialState);
   const current = useRef(snapshot);
   const category = useRef<object | null>(null);
   const publish = useCallback((value: State) => {
@@ -59,12 +68,7 @@ export function useTopicDraftContext(input: {
     if (state.rules.phase === 'loading') state.rules.run.controller.abort();
     if (state.emojis.phase === 'loading') state.emojis.run.controller.abort();
     category.current = null;
-    publish({
-      request: {},
-      rules: { phase: 'idle', preloaded: null },
-      editContext: null,
-      emojis: { phase: 'idle', urls: {} }
-    });
+    publish(initialState());
   }, [publish]);
   const request = snapshot.request;
   const reload = useCallback(() => {
@@ -114,9 +118,7 @@ export function useTopicDraftContext(input: {
       inputRef.current.getDraft()?.id === draftId,
     [inputRef, keyRef]
   );
-  const eligible =
-    input.canRead &&
-    Boolean(input.draft && input.draft.source === input.source && input.draft.identityKey === input.identityKey);
+  const eligible = input.canRead && draft?.source === source && draft?.identityKey === identityKey;
   useEffect(() => {
     if (!eligible) return;
     const state = current.current;

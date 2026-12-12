@@ -355,47 +355,97 @@ async function readLog(name: string) {
   return file.exists ? file.text() : '';
 }
 
-function mergeDiagnosticLinesChronologically(contents: string[]) {
-  let damagedLineCount = 0;
-  const lines = contents
-    .flatMap((content) => content.split('\n'))
-    .filter(Boolean)
-    .flatMap((line, index) => {
-      let time = Number.NEGATIVE_INFINITY;
-      try {
-        const parsed = JSON.parse(line) as { time?: unknown };
-        if (typeof parsed.time === 'string') {
-          const candidate = Date.parse(parsed.time);
-          if (Number.isFinite(candidate)) time = candidate;
-        }
-      } catch {
-        damagedLineCount += 1;
-        return [];
-      }
-      return [{ index, line, time }];
-    })
-    .sort((left, right) => left.time - right.time || left.index - right.index)
-    .map(({ line }) => line);
-  return { lines: [...new Set(lines)], damagedLineCount };
+type DiagnosticLine = {
+  line: string;
+  index: number;
+  timestamp: number;
+  time?: string;
+  accountCheck?: { state: unknown; processSessionId: unknown };
+};
+
+function timeRange(events: Iterable<DiagnosticLine>) {
+  let first: DiagnosticLine | undefined;
+  let last: DiagnosticLine | undefined;
+  for (const event of events) {
+    if (!event.time) continue;
+    if (!first || event.timestamp < first.timestamp) first = event;
+    if (!last || event.timestamp >= last.timestamp) last = event;
+  }
+  return first && last ? { firstEventAt: first.time, lastEventAt: last.time } : {};
 }
 
-function sourceCoverage(content: string, status: string) {
-  const merged = mergeDiagnosticLinesChronologically([content]);
-  const times = merged.lines.flatMap((line) => {
-    const event = JSON.parse(line) as { time?: unknown };
-    return typeof event.time === 'string' && Number.isFinite(Date.parse(event.time)) ? [event.time] : [];
-  });
+type DiagnosticTimeline = Map<string, DiagnosticLine>;
+
+function indexDiagnosticLine(timeline: DiagnosticTimeline, line: string, parsed?: Record<string, unknown>) {
+  const existing = timeline.get(line);
+  if (existing) return existing;
+  const event = parsed ?? (JSON.parse(line) as Record<string, unknown>);
+  const time = typeof event.time === 'string' ? event.time : undefined;
+  const timestamp = time ? Date.parse(time) : NaN;
+  const entry: DiagnosticLine = {
+    line,
+    index: timeline.size,
+    timestamp: Number.isFinite(timestamp) ? timestamp : Number.NEGATIVE_INFINITY,
+    time: Number.isFinite(timestamp) ? time : undefined
+  };
+  if (event.source === 'linuxdo' && event.operation === 'account-reconcile' && event.phase === 'finish') {
+    entry.accountCheck = { state: event.state, processSessionId: event.processSessionId };
+  }
+  timeline.set(line, entry);
+  return entry;
+}
+
+function addDiagnosticSource(timeline: DiagnosticTimeline, content: string, status: string) {
+  const source = new Set<DiagnosticLine>();
+  let damagedLineCount = 0;
+  for (const line of content.split('\n')) {
+    if (!line) continue;
+    try {
+      source.add(indexDiagnosticLine(timeline, line));
+    } catch {
+      damagedLineCount++;
+    }
+  }
   return {
-    status: merged.damagedLineCount && status === 'available' ? 'partial' : status,
-    eventCount: merged.lines.length,
-    damagedLineCount: merged.damagedLineCount,
-    ...(times.length ? { firstEventAt: times[0], lastEventAt: times.at(-1) } : {})
+    status: damagedLineCount && status === 'available' ? 'partial' : status,
+    eventCount: source.size,
+    damagedLineCount,
+    ...timeRange(source)
+  };
+}
+
+function addNativeSource(timeline: DiagnosticTimeline, content: string, status: string) {
+  const source = new Set<DiagnosticLine>();
+  const network: unknown[] = [];
+  let damaged = 0;
+  for (const line of content.split('\n')) {
+    if (!line) continue;
+    try {
+      const event = JSON.parse(line) as Record<string, unknown>;
+      if (event.diagnosticKind === 'network') network.push(event);
+      else source.add(indexDiagnosticLine(timeline, line, event));
+    } catch {
+      damaged++;
+    }
+  }
+  const normalized = normalizeNativeReadNetworkDiagnosticEvents(network);
+  for (const event of normalized) source.add(indexDiagnosticLine(timeline, JSON.stringify(event), event));
+  // Native damage is reported separately, before network normalization.
+  return {
+    damaged,
+    rejected: network.length - normalized.length,
+    coverage: {
+      status: damaged ? 'partial' : status,
+      eventCount: source.size,
+      damagedLineCount: 0,
+      ...timeRange(source)
+    }
   };
 }
 
 export async function exportDiagnosticLog(metadata: DiagnosticExportMetadata) {
   const deadline = Date.now() + 5_000;
-  const bufferedJs = mergeDiagnosticLinesChronologically([bufferedDiagnosticLines()]).lines.join('\n');
+  const bufferedJs = bufferedDiagnosticLines();
   flushPendingDiagnosticLines();
   closeActiveLogHandle();
   const writer = beforeDiagnosticDeadline(async () => {
@@ -432,107 +482,76 @@ export async function exportDiagnosticLog(metadata: DiagnosticExportMetadata) {
   ]);
   const legacyReadFailures = [previous, current].filter((result) => result.status === 'rejected').length;
   const jsLines = `${persisted?.jsLines || ''}\n${bufferedJs}`;
-  const networkEvents: unknown[] = [];
-  const nativeAppLines: string[] = [];
-  let damagedNativeLines = 0;
-  for (const line of (persisted?.nativeLines || '').split('\n').filter(Boolean)) {
-    try {
-      const event = JSON.parse(line) as Record<string, unknown>;
-      if (event.diagnosticKind === 'network') networkEvents.push(event);
-      else nativeAppLines.push(line);
-    } catch {
-      damagedNativeLines += 1;
-    }
-  }
-  const normalizedNetwork = normalizeNativeReadNetworkDiagnosticEvents(networkEvents).map((event) =>
-    JSON.stringify(event)
-  );
-  const merged = mergeDiagnosticLinesChronologically([
-    previous.status === 'fulfilled' ? previous.value : '',
-    current.status === 'fulfilled' ? current.value : '',
+  // Preserve the original source order for events sharing a timestamp. Count duplicates once per source.
+  const timeline = new Map<string, DiagnosticLine>();
+  const addLegacy = (log: PromiseSettledResult<string>) =>
+    log.status === 'fulfilled'
+      ? addDiagnosticSource(timeline, log.value, 'available')
+      : addDiagnosticSource(timeline, '', log.reason instanceof DiagnosticDeadlineError ? 'timeout' : 'failed');
+  const journalStatus = persisted?.status || 'failed';
+  const legacyPrevious = addLegacy(previous);
+  const legacyCurrent = addLegacy(current);
+  const js = addDiagnosticSource(
+    timeline,
     jsLines,
+    persisted?.health.jsReadFailureCount || (bufferedJs && journalStatus !== 'available') ? 'partial' : journalStatus
+  );
+  const crash = addDiagnosticSource(
+    timeline,
     persisted?.crashLines || '',
-    nativeAppLines.join('\n'),
-    normalizedNetwork.join('\n'),
-    legacyNativeLines
-  ]);
-  const timestamps = merged.lines.flatMap((line) => {
-    const value = (JSON.parse(line) as { time?: unknown }).time;
-    return typeof value === 'string' && Number.isFinite(Date.parse(value)) ? [value] : [];
-  });
+    persisted?.health.crashReadFailureCount ? 'partial' : journalStatus
+  );
+  const nativeSource = addNativeSource(
+    timeline,
+    persisted?.nativeLines || '',
+    persisted?.health.nativeReadFailureCount ? 'partial' : journalStatus
+  );
+  const legacyNative = addDiagnosticSource(timeline, legacyNativeLines, legacyNativeStatus);
+  const sources = { legacyPrevious, legacyCurrent, js, native: nativeSource.coverage, crash, legacyNative };
+  const events = [...timeline.values()].sort((a, b) => a.timestamp - b.timestamp || a.index - b.index);
+  let lastCheck: DiagnosticLine | undefined;
+  const lines: string[] = [];
+  for (const event of events) {
+    if (event.accountCheck) lastCheck = event;
+    lines.push(event.line);
+  }
   const coverage = JSON.stringify({
     type: 'diagnostic-coverage',
     schemaVersion: 1,
     writerStatus,
-    journalStatus: persisted?.status || 'failed',
+    journalStatus,
     legacyStatus: legacyReadFailures ? 'partial' : 'available',
     legacyNativeStatus,
     legacyReadFailures,
-    ...(timestamps.length ? { firstEventAt: timestamps[0], lastEventAt: timestamps.at(-1) } : {}),
-    eventCount: merged.lines.length,
-    damagedLineCount: merged.damagedLineCount + damagedNativeLines,
-    nativeRejectedEventCount: networkEvents.length - normalizedNetwork.length,
+    ...timeRange(events),
+    eventCount: lines.length,
+    damagedLineCount: Object.values(sources).reduce(
+      (sum, source) => sum + source.damagedLineCount,
+      nativeSource.damaged
+    ),
+    nativeRejectedEventCount: nativeSource.rejected,
     droppedCount,
     writeFailureCount,
     rotationCount,
     ...persisted?.health,
-    sources: {
-      legacyPrevious: sourceCoverage(
-        previous.status === 'fulfilled' ? previous.value : '',
-        previous.status === 'fulfilled'
-          ? 'available'
-          : previous.reason instanceof DiagnosticDeadlineError
-            ? 'timeout'
-            : 'failed'
-      ),
-      legacyCurrent: sourceCoverage(
-        current.status === 'fulfilled' ? current.value : '',
-        current.status === 'fulfilled'
-          ? 'available'
-          : current.reason instanceof DiagnosticDeadlineError
-            ? 'timeout'
-            : 'failed'
-      ),
-      js: sourceCoverage(
-        jsLines,
-        persisted?.health.jsReadFailureCount || (bufferedJs && persisted?.status !== 'available')
-          ? 'partial'
-          : persisted?.status || 'failed'
-      ),
-      native: sourceCoverage(
-        [...nativeAppLines, ...normalizedNetwork].join('\n'),
-        persisted?.health.nativeReadFailureCount || damagedNativeLines ? 'partial' : persisted?.status || 'failed'
-      ),
-      crash: sourceCoverage(
-        persisted?.crashLines || '',
-        persisted?.health.crashReadFailureCount ? 'partial' : persisted?.status || 'failed'
-      ),
-      legacyNative: sourceCoverage(legacyNativeLines, legacyNativeStatus)
-    }
+    sources
   });
   // The metadata status is a local snapshot, not a fresh authentication result.
-  const checks = merged.lines
-    .map((line) => JSON.parse(line) as Record<string, unknown>)
-    .filter(
-      (event) => event.source === 'linuxdo' && event.operation === 'account-reconcile' && event.phase === 'finish'
-    );
-  const lastCheck = checks.at(-1);
+  const check = lastCheck?.accountCheck;
   const accountSummary = JSON.stringify({
     type: 'diagnostic-account-summary',
     schemaVersion: 1,
     source: 'linuxdo',
     localSnapshot: safeSessionStatus(metadata.linuxDoSession),
     lastCheckResult:
-      lastCheck?.state === 'confirmed' ? 'authenticated' : lastCheck?.state === 'anonymous' ? 'anonymous' : 'unknown',
-    ...(lastCheck && typeof lastCheck.time === 'string' && Number.isFinite(Date.parse(lastCheck.time))
-      ? { lastCheckAt: lastCheck.time }
-      : {}),
+      check?.state === 'confirmed' ? 'authenticated' : check?.state === 'anonymous' ? 'anonymous' : 'unknown',
+    ...(lastCheck?.time ? { lastCheckAt: lastCheck.time } : {}),
     checkedInCurrentProcess: Boolean(
-      lastCheck?.processSessionId && lastCheck.processSessionId === diagnosticBuildContext().processSessionId
+      check?.processSessionId && check.processSessionId === diagnosticBuildContext().processSessionId
     )
   });
   const file = await createDiagnosticExport(
-    `${metadataLine(metadata)}\n${coverage}\n${accountSummary}\n${merged.lines.join('\n')}${merged.lines.length ? '\n' : ''}`
+    `${metadataLine(metadata)}\n${coverage}\n${accountSummary}\n${lines.join('\n')}${lines.length ? '\n' : ''}`
   );
   let preserveForReceiver = false;
   try {

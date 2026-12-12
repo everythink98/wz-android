@@ -38,11 +38,14 @@ import {
   recordLinuxDoFeedReading,
   readingEvidenceForTopic,
   setLinuxDoResponseReadingEvidence,
-  mergeSameResponseDuplicateLinuxDoTopic,
-  shouldUpdateAccessRequirement
+  mergeSameResponseDuplicateLinuxDoTopic
 } from './feedReadingEvidence';
 import { discoursePostPolicy } from '@/sources/discourse/policy';
-import { accessRequirementFromObject, accessRequirementFromText } from '@/domain/forum/accessRequirements';
+import {
+  accessRequirementFromObject,
+  accessRequirementFromText,
+  shouldUpdateAccessRequirement
+} from '@/domain/forum/accessRequirements';
 import { isCloudflareChallengeResponse, LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { parseHttpDate } from '@/platform/network/httpDate';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
@@ -136,30 +139,25 @@ type LinuxDoFeedCursorState = {
   pinIds: Set<string>;
   pinnedIds: Set<string>;
   accessById: Map<string, AccessRequirement>;
-  pageHistory: string[];
-  positionHistory: string[];
+  pageHistory: Set<string>;
+  positionHistory: Set<string>;
 };
 
 type LinuxDoFeedCursor = LinuxDoFeedCursorPosition &
   LinuxDoFeedCursorState & {
-    fromCursor: boolean;
-    restarted: boolean;
+    origin: 'legacy' | 'restart' | 'cursor';
   };
 
 type LinuxDoFeedScan =
   | {
       kind: 'reading';
       page: number;
-      items: Topic[];
-      droppedCount: number;
       categories: LinuxDoCategoryMap;
       overlapPages: number;
       invalidPages: number;
     }
   | {
       kind: 'ready';
-      items: Topic[];
-      droppedCount: number;
       manualContinuation?: true;
       nextPosition?: LinuxDoFeedCursorPosition;
     };
@@ -239,11 +237,7 @@ export async function readLinuxDoReplyEditTarget(
   const readOptions = withDefaultBrowserFetchIntent(options, 'topic', 'foreground');
   const data = await readLinuxDoActionTopic(id, readOptions, floor);
   const posts =
-    floor === undefined
-      ? await fetchPosts(id, [commentId], readOptions)
-      : isRecord(data.post_stream) && Array.isArray(data.post_stream.posts)
-        ? data.post_stream.posts
-        : [];
+    floor === undefined ? await fetchPosts(id, [commentId], readOptions) : topicStreamState(data).embeddedPosts;
   const matches = posts.filter((post): post is Record<string, unknown> => isRecord(post) && post.id === commentId);
   const post = matches[0];
   if (
@@ -259,8 +253,9 @@ export async function readLinuxDoReplyEditTarget(
     throw new Error('原站未确认回复身份或编辑权限，草稿会保留。');
 }
 
-export function categoryMapFromData(data: unknown) {
-  const map: LinuxDoCategoryMap = new Map();
+export function categoryMapFromData(data: unknown, cached?: LinuxDoCategoryMap, supplied?: LinuxDoCategoryMap) {
+  const map: LinuxDoCategoryMap = new Map(cached);
+  if (supplied) for (const [id, entry] of supplied) map.set(id, entry);
   if (!isRecord(data)) {
     return map;
   }
@@ -364,19 +359,19 @@ function waitForCategoryData(options: LinuxDoOptions) {
 export async function categoryMapForTopics(
   data: unknown,
   topics: unknown[],
-  categoryMap: LinuxDoCategoryMap,
-  options: LinuxDoOptions
+  options: LinuxDoOptions,
+  knownCategories?: LinuxDoCategoryMap
 ) {
   if (options.signal?.aborted) throw new RequestCanceledError();
   const cache = activateCategoryCacheScope(options);
-  const cachedMap = cache.scope !== null && cache.state.kind === 'ready' ? cache.state.map : [];
-  let nextCategoryMap = new Map([...cachedMap, ...categoryMap, ...categoryMapFromData(data)]);
+  const cached = cache.scope !== null && cache.state.kind === 'ready' ? cache.state.map : undefined;
+  let nextCategoryMap = categoryMapFromData(data, cached, knownCategories);
   if (!topicsNeedCategoryMap(topics, nextCategoryMap)) {
     return nextCategoryMap;
   }
   try {
     const siteData = await waitForCategoryData(options);
-    nextCategoryMap = new Map([...nextCategoryMap, ...categoryMapFromData(siteData)]);
+    nextCategoryMap = categoryMapFromData(siteData, nextCategoryMap);
   } catch (error) {
     if (options.signal?.aborted) throw new RequestCanceledError();
     if (error instanceof LinuxDoCloudflareError || error instanceof RequestCanceledError) {
@@ -418,8 +413,6 @@ export function normalizeTopic(
   if (!fields) {
     return null;
   }
-  const createdAt = fields.createdAt;
-  const lastReplyAt = fields.lastReplyAt;
   const category = fields.categoryId ? categoryMap.get(fields.categoryId) : undefined;
   const accessRequirement = preferredLinuxDoAccessRequirement(
     accessRequirementFromObject(raw),
@@ -447,8 +440,6 @@ export function normalizeTopic(
     authorUrl: username ? userUrl(username) : undefined,
     category: category?.name || UNCATEGORIZED_CATEGORY_NAME,
     url: BASE_URL + discourseTopicPath(fields.id, raw.slug),
-    createdAt,
-    lastReplyAt,
     ...(authorLevelLabel ? { authorLevelLabel } : {}),
     ...(accessRequirement ? { accessRequirement } : {})
   };
@@ -656,8 +647,8 @@ export async function fetchLinuxDoJsonWithMeta<T>(...args: Parameters<typeof fet
   return { data, responseDateMs: parseHttpDate(response.headers.get('date')) };
 }
 
-function topicStreamState(data: unknown) {
-  const postStream = isRecord(data) && isRecord(data.post_stream) ? data.post_stream : {};
+function topicStreamState(data: Record<string, unknown>): { stream: unknown[]; embeddedPosts: unknown[] } {
+  const postStream = isRecord(data.post_stream) ? data.post_stream : {};
   const stream = Array.isArray(postStream.stream) ? postStream.stream : [];
   const embeddedPosts = Array.isArray(postStream.posts) ? postStream.posts : [];
   return { stream, embeddedPosts };
@@ -682,37 +673,25 @@ function normalizeLinuxDoFeedRows(
   readingScope: string | null = null
 ) {
   const users = discourseUsersById(data?.users);
-  return rows.flatMap((raw) => {
-    if (!isRecord(raw)) return [];
+  const byId = new Map<string, Topic>();
+  let validCount = 0;
+  for (const raw of rows) {
+    if (!isRecord(raw)) continue;
     const topic = normalizeTopic(raw, categoryMap, discourseOriginalPoster(raw, users));
-    if (!topic) return [];
+    if (!topic) continue;
     // Forum feed endpoints list ordinary topics even when they omit the archetype.
     topic.isPrivateMessage ??= false;
     topic.pinned = isLinuxDoFeedPin(raw, category, sitePins) || undefined;
     recordLinuxDoFeedReading(topic, raw, readingScope);
-    return [topic];
-  });
-}
-
-function deduplicateSameResponseLinuxDoRows(rows: readonly Topic[]): Topic[] {
-  const pageUnique: Topic[] = [];
-  const pageIndexById = new Map<string, number>();
-  for (const item of rows) {
-    const existingIndex = pageIndexById.get(item.id);
-    if (existingIndex !== undefined) {
-      pageUnique[existingIndex] = mergeSameResponseDuplicateLinuxDoTopic(pageUnique[existingIndex]!, item);
-      continue;
-    }
-    pageIndexById.set(item.id, pageUnique.length);
-    pageUnique.push(item);
+    validCount++;
+    const previous = byId.get(topic.id);
+    byId.set(topic.id, previous ? mergeSameResponseDuplicateLinuxDoTopic(previous, topic) : topic);
   }
-  return pageUnique;
+  return { byId, droppedCount: rows.length - validCount };
 }
 
 type LinuxDoUpstreamContinuation =
-  | { kind: 'none' }
-  | { kind: 'points-back'; targetUpstreamPage: number }
-  | { kind: 'advances'; nextPage: number; explicitPage?: number };
+  { kind: 'none' } | { kind: 'points-back' } | { kind: 'advances'; nextPage: number; explicitPage?: number };
 
 function linuxDoFilterBaseSegment(filter: DiscourseFeedFilter) {
   return filter === 'hot' ? 'hot' : filter === 'latest' ? 'latest' : 'new';
@@ -766,7 +745,7 @@ function parseLinuxDoUpstreamContinuation(
       const targetUpstreamPage = Number(rawPage);
       if (!Number.isSafeInteger(targetUpstreamPage)) return { kind: 'none' };
       if (targetUpstreamPage <= currentUpstreamPage) {
-        return { kind: 'points-back', targetUpstreamPage };
+        return { kind: 'points-back' };
       }
       return { kind: 'advances', nextPage: targetUpstreamPage + 1, explicitPage: targetUpstreamPage };
     }
@@ -877,8 +856,8 @@ async function readLinuxDoFeedWindow({
   try {
     const data = await pendingLatest;
     const topics = linuxDoFeedRows(data);
-    const categoryMap = await categoryMapForTopics(data, topics, knownCategories, options);
-    const normalized = normalizeLinuxDoFeedRows(
+    const categoryMap = await categoryMapForTopics(data, topics, options, knownCategories);
+    const { byId, droppedCount } = normalizeLinuxDoFeedRows(
       topics,
       data,
       categoryMap,
@@ -886,9 +865,8 @@ async function readLinuxDoFeedWindow({
       filter === 'latest' && signedIn,
       readingScope
     );
-    const pageUnique = deduplicateSameResponseLinuxDoRows(normalized);
     let indexed: Topic[] = [];
-    if (pinRead !== 'none' && pageUnique.length && !signal?.aborted) {
+    if (pinRead !== 'none' && byId.size && !signal?.aborted) {
       const pages = await (pendingPins ?? readLinuxDoPinPages(options, categoryMap, category));
       for (const page of pages) {
         for (const [id, entry] of categoryMapFromData(page)) {
@@ -897,18 +875,15 @@ async function readLinuxDoFeedWindow({
         const scoped = linuxDoFeedRows(page).filter(
           (row) => isRecord(row) && isLinuxDoFeedPin(row, category, signedIn)
         );
-        const normalized = normalizeLinuxDoFeedRows(scoped, page, categoryMap, category, signedIn, readingScope);
-        indexed = mergeTopicsWithLinuxDoMetadata(indexed, deduplicateSameResponseLinuxDoRows(normalized));
+        const { byId: pins } = normalizeLinuxDoFeedRows(scoped, page, categoryMap, category, signedIn, readingScope);
+        indexed = mergeTopicsWithLinuxDoMetadata(indexed, [...pins.values()]);
       }
     }
-    return {
-      data,
-      topics,
-      categoryMap,
-      pageUnique,
-      indexed,
-      droppedCount: Math.max(0, topics.length - normalized.length)
-    };
+    const rawMoreTopicsUrl = isRecord(data.topic_list) ? data.topic_list.more_topics_url : undefined;
+    const continuation: LinuxDoUpstreamContinuation = topics.length
+      ? parseLinuxDoUpstreamContinuation(rawMoreTopicsUrl, filter, category, upstreamPage - 1)
+      : { kind: 'none' };
+    return { continuation, categoryMap, byId, indexed, droppedCount };
   } finally {
     if (pinController) {
       cancelPinRead();
@@ -926,24 +901,24 @@ function legacyLinuxDoFeedPosition(page: number, limit: number): LinuxDoFeedCurs
   };
 }
 
-function parseCursorIdSet(value: unknown) {
-  return new Set<string>(
-    Array.isArray(value) ? value.map((item) => (typeof item === 'string' ? item.trim() : '')).filter(Boolean) : []
-  );
+function parseCursorStrings(value: unknown, items = new Set<string>()) {
+  if (Array.isArray(value)) {
+    for (const raw of value) {
+      const item = typeof raw === 'string' ? raw.trim() : '';
+      if (item) items.add(item);
+    }
+  }
+  return items;
 }
 
-function parseCursorStringList(value: unknown, limit: number) {
-  if (!Array.isArray(value)) return [];
-  const items: string[] = [];
-  const seen = new Set<string>();
-  for (const raw of value) {
-    if (typeof raw !== 'string') continue;
-    const trimmed = raw.trim();
-    if (!trimmed || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    items.push(trimmed);
-  }
-  return items.slice(-limit);
+function parseCursorHistory(value: unknown) {
+  const items = parseCursorStrings(value);
+  return items.size > LINUXDO_FEED_HISTORY_LIMIT ? new Set([...items].slice(-LINUXDO_FEED_HISTORY_LIMIT)) : items;
+}
+
+function appendHistory(history: Set<string>, entry: string) {
+  history.add(entry);
+  if (history.size > LINUXDO_FEED_HISTORY_LIMIT) history.delete(history.values().next().value!);
 }
 
 function parseCursorAccessMap(value: unknown) {
@@ -961,14 +936,16 @@ function parseCursorAccessMap(value: unknown) {
   return map;
 }
 
-function emptyLinuxDoFeedCursorState(): LinuxDoFeedCursorState {
+function initialFeedCursor(position: LinuxDoFeedCursorPosition, origin: 'legacy' | 'restart'): LinuxDoFeedCursor {
   return {
-    seenIds: new Set<string>(),
-    pinIds: new Set<string>(),
-    pinnedIds: new Set<string>(),
-    accessById: new Map<string, AccessRequirement>(),
-    pageHistory: [],
-    positionHistory: []
+    ...position,
+    origin,
+    seenIds: new Set(),
+    pinIds: new Set(),
+    pinnedIds: new Set(),
+    accessById: new Map(),
+    pageHistory: new Set(),
+    positionHistory: new Set()
   };
 }
 
@@ -1024,38 +1001,18 @@ function decodeLinuxDoFeedCursor(
   limit: number,
   binding: LinuxDoFeedCursorBinding
 ): LinuxDoFeedCursor {
-  const fallback = (): LinuxDoFeedCursor => ({
-    ...legacyLinuxDoFeedPosition(page, limit),
-    ...emptyLinuxDoFeedCursorState(),
-    fromCursor: false,
-    restarted: false
-  });
-  const restartFromPageZero = (): LinuxDoFeedCursor => ({
-    page: 1,
-    offset: 0,
-    ...emptyLinuxDoFeedCursorState(),
-    fromCursor: false,
-    restarted: true
-  });
+  const fallback = (legacyPage = page) => initialFeedCursor(legacyLinuxDoFeedPosition(legacyPage, limit), 'legacy');
   const trimmed = typeof cursor === 'string' ? cursor.trim() : '';
   if (!trimmed) return fallback();
   if (/^[1-9]\d*$/.test(trimmed)) {
     const legacyPage = Number(trimmed);
-    if (Number.isSafeInteger(legacyPage) && legacyPage >= 1) {
-      return {
-        ...legacyLinuxDoFeedPosition(legacyPage, limit),
-        ...emptyLinuxDoFeedCursorState(),
-        fromCursor: false,
-        restarted: false
-      };
-    }
-    return fallback();
+    return Number.isSafeInteger(legacyPage) ? fallback(legacyPage) : fallback();
   }
   try {
     const parsed: unknown = JSON.parse(decodeURIComponent(trimmed));
     if (!isRecord(parsed)) return fallback();
     if ('bind' in parsed && !cursorBindingMatches(parsed.bind, binding)) {
-      return restartFromPageZero();
+      return initialFeedCursor({ page: 1, offset: 0 }, 'restart');
     }
     const upstreamPage = parsed.page;
     if (typeof upstreamPage !== 'number' || !Number.isSafeInteger(upstreamPage) || upstreamPage < 1) {
@@ -1065,25 +1022,19 @@ function decodeLinuxDoFeedCursor(
       typeof parsed.offset === 'number' && Number.isSafeInteger(parsed.offset) && parsed.offset >= 0
         ? parsed.offset
         : 0;
-    const firstId = typeof parsed.firstId === 'string' && parsed.firstId.trim() ? parsed.firstId.trim() : undefined;
-    const seenIds = parseCursorIdSet(parsed.seenIds);
-    const pinIds = parseCursorIdSet(parsed.pinIds);
-    const pinnedIds = new Set<string>([...pinIds, ...parseCursorIdSet(parsed.pinnedIds)]);
-    const accessById = parseCursorAccessMap(parsed.accessById);
-    const pageHistory = parseCursorStringList(parsed.pageHistory, LINUXDO_FEED_HISTORY_LIMIT);
-    const positionHistory = parseCursorStringList(parsed.positionHistory, LINUXDO_FEED_HISTORY_LIMIT);
+    const firstId = typeof parsed.firstId === 'string' ? parsed.firstId.trim() : '';
+    const pinIds = parseCursorStrings(parsed.pinIds);
     return {
       page: upstreamPage,
       offset,
       ...(firstId ? { firstId } : {}),
-      seenIds,
+      origin: 'cursor',
+      seenIds: parseCursorStrings(parsed.seenIds),
       pinIds,
-      pinnedIds,
-      accessById,
-      pageHistory,
-      positionHistory,
-      fromCursor: true,
-      restarted: false
+      pinnedIds: parseCursorStrings(parsed.pinnedIds, new Set(pinIds)),
+      accessById: parseCursorAccessMap(parsed.accessById),
+      pageHistory: parseCursorHistory(parsed.pageHistory),
+      positionHistory: parseCursorHistory(parsed.positionHistory)
     };
   } catch {
     return fallback();
@@ -1105,8 +1056,8 @@ function encodeLinuxDoFeedCursor(
     (id) => retainedIdSet.has(id) && !retainedPinIdSet.has(id)
   );
   const retainedAccessEntries = Array.from(state.accessById.entries()).filter(([id]) => retainedIdSet.has(id));
-  const retainedPageHistory = state.pageHistory.slice(-LINUXDO_FEED_HISTORY_LIMIT);
-  const retainedPositionHistory = state.positionHistory.slice(-LINUXDO_FEED_HISTORY_LIMIT);
+  const retainedPageHistory = [...state.pageHistory];
+  const retainedPositionHistory = [...state.positionHistory];
   return encodeURIComponent(
     JSON.stringify({
       v: 2,
@@ -1141,25 +1092,22 @@ export async function getLinuxDoFeed(
   const authenticated = options.linuxDoAccess?.authenticated === true;
   const cursorBinding = linuxDoFeedCursorBinding(options.linuxDoAccess, linuxDoFilter, options.category);
   const startCursor = decodeLinuxDoFeedCursor(options.cursor, page, limit, cursorBinding);
-  const seenIds = new Set(startCursor.seenIds);
-  const pinIds = new Set(startCursor.pinIds);
-  const pinnedIds = new Set(startCursor.pinnedIds);
-  const accessById = new Map(startCursor.accessById);
-  const pageHistory = [...startCursor.pageHistory];
-  const pageHistorySet = new Set(pageHistory);
-  const positionHistory = [...startCursor.positionHistory];
-  const positionHistorySet = new Set(positionHistory);
+  const { seenIds, pinIds, pinnedIds, accessById, pageHistory, positionHistory } = startCursor;
+  const initialKnownCount = seenIds.size + pinIds.size;
+  const currentItems = new Map<string, Topic>();
   const topicUpdatesById = new Map<string, Topic>();
+  let droppedCount = 0;
   let pins: Topic[] = [];
 
-  const appendHistory = (list: string[], set: Set<string>, entry: string) => {
-    if (set.has(entry)) return;
-    list.push(entry);
-    set.add(entry);
-    while (list.length > LINUXDO_FEED_HISTORY_LIMIT) {
-      const evicted = list.shift();
-      if (evicted !== undefined) set.delete(evicted);
-    }
+  const alreadyListed = (topic: Topic) => seenIds.has(topic.id) || pinIds.has(topic.id);
+
+  const resumeOffset = (topics: Topic[]) => {
+    if (startCursor.offset <= initialKnownCount) return 0;
+    // A moving page may contain old entries before the cursor anchor.
+    const boundary = topics.findIndex(
+      (topic) => topic.id === startCursor.firstId || (initialKnownCount > 0 && alreadyListed(topic))
+    );
+    return boundary >= 0 ? boundary : startCursor.offset;
   };
 
   const recordTopicMetadata = (topic: Topic) => {
@@ -1169,8 +1117,10 @@ export async function getLinuxDoFeed(
     }
   };
 
-  const recordTopicUpdate = (candidate: Topic, currentItems: Topic[], isKnownCompletedPage: boolean) => {
-    const wasPinned = pinnedIds.has(candidate.id);
+  const recordTopicUpdate = (topic: Topic, firstLatest: boolean, isKnownCompletedPage: boolean) => {
+    if (firstLatest && pinIds.has(topic.id)) return;
+    const wasPinned = pinnedIds.has(topic.id);
+    const candidate = options.aggregateHead && (topic.pinned || wasPinned) ? stripLinuxDoTopicReading(topic) : topic;
     const previousAccess = accessById.get(candidate.id);
     const gainedPin = !wasPinned && candidate.pinned === true;
     const updatedAccess = shouldUpdateAccessRequirement(previousAccess, candidate.accessRequirement);
@@ -1189,14 +1139,10 @@ export async function getLinuxDoFeed(
     if (updatedAccess && candidate.accessRequirement) {
       accessById.set(candidate.id, candidate.accessRequirement);
     }
-    const inCurrentIndex = currentItems.findIndex((item) => item.id === candidate.id);
-    if (inCurrentIndex >= 0) {
-      currentItems[inCurrentIndex] = applyFeedTopicUpdate(currentItems[inCurrentIndex]!, candidate);
-      return;
-    }
-    const existingUpdate = topicUpdatesById.get(candidate.id);
-    if (existingUpdate) {
-      topicUpdatesById.set(candidate.id, applyFeedTopicUpdate(existingUpdate, candidate));
+    const target = currentItems.has(candidate.id) ? currentItems : topicUpdatesById;
+    const existing = target.get(candidate.id);
+    if (existing) {
+      target.set(candidate.id, applyFeedTopicUpdate(existing, candidate));
       return;
     }
     const updateTopic: Topic = {
@@ -1213,29 +1159,29 @@ export async function getLinuxDoFeed(
       ? {
           kind: 'reading',
           page: startCursor.page,
-          items: [],
-          droppedCount: 0,
           categories: new Map(),
           overlapPages: 0,
           invalidPages: 0
         }
-      : { kind: 'ready', items: [], droppedCount: 0 };
+      : { kind: 'ready' };
 
   while (scan.kind === 'reading') {
     if (options.signal?.aborted) throw new Error(REQUEST_CANCELED_MESSAGE);
     const currentUpstreamPage = scan.page - 1;
     const firstLatest =
-      (page === 1 || startCursor.restarted) && !startCursor.fromCursor && scan.page === 1 && linuxDoFilter === 'latest';
+      (page === 1 || startCursor.origin === 'restart') &&
+      startCursor.origin !== 'cursor' &&
+      scan.page === 1 &&
+      linuxDoFilter === 'latest';
     const pinRead = firstLatest
       ? authenticated && page === 1 && !options.category
         ? 'parallel'
         : 'after-latest'
       : 'none';
     const {
-      data,
-      topics,
+      continuation: upstreamContinuation,
       categoryMap,
-      pageUnique,
+      byId,
       indexed,
       droppedCount: droppedInWindow
     } = await readLinuxDoFeedWindow({
@@ -1245,10 +1191,11 @@ export async function getLinuxDoFeed(
       knownCategories: scan.categories,
       pinRead
     });
-    if (firstLatest && pageUnique.length && !options.signal?.aborted) {
-      const latestById = new Map(pageUnique.map((topic) => [topic.id, topic]));
+    droppedCount += droppedInWindow;
+    const pageUnique = [...byId.values()];
+    if (firstLatest && indexed.length && !options.signal?.aborted) {
       pins = indexed.map((pin) => {
-        const latest = latestById.get(pin.id);
+        const latest = byId.get(pin.id);
         return latest ? applyFeedTopicUpdate(latest, pin) : pin;
       });
       for (const pin of pins) {
@@ -1256,125 +1203,70 @@ export async function getLinuxDoFeed(
         recordTopicMetadata(pin);
       }
     }
-    const droppedCount = scan.droppedCount + droppedInWindow;
 
-    // Judgment 1: whether upstream provides a verifiable same-site advancing next page.
-    const rawMoreTopicsUrl = isRecord(data.topic_list) ? data.topic_list.more_topics_url : undefined;
-    const upstreamContinuation: LinuxDoUpstreamContinuation =
-      topics.length > 0
-        ? parseLinuxDoUpstreamContinuation(rawMoreTopicsUrl, linuxDoFilter, options.category, currentUpstreamPage)
-        : { kind: 'none' };
-    const continuationPointsBack =
-      upstreamContinuation.kind === 'points-back' ||
-      (upstreamContinuation.kind === 'advances' &&
-        upstreamContinuation.explicitPage !== undefined &&
-        positionHistorySet.has(`p:${upstreamContinuation.explicitPage}`));
-    const upstreamHasNext = upstreamContinuation.kind === 'advances' && !continuationPointsBack;
+    const upstreamHasNext =
+      upstreamContinuation.kind === 'advances' &&
+      (upstreamContinuation.explicitPage === undefined ||
+        !positionHistory.has(`p:${upstreamContinuation.explicitPage}`));
 
-    // Judgment 2: whether displayable new items exist on this page (independent of 200-ID cache for known full pages).
+    // A completed page can outlive the bounded set of seen topic IDs.
     const isResumingPartialStartPage = scan.page === startCursor.page && startCursor.offset > 0;
     const fullPageFingerprint = pageUnique.length > 0 ? computeLinuxDoPageFingerprint(pageUnique) : null;
     const isKnownCompletedPage =
-      !isResumingPartialStartPage && fullPageFingerprint !== null && pageHistorySet.has(fullPageFingerprint);
+      !isResumingPartialStartPage && fullPageFingerprint !== null && pageHistory.has(fullPageFingerprint);
 
-    const anchorIndex = startCursor.firstId ? pageUnique.findIndex((item) => item.id === startCursor.firstId) : -1;
-    let sliceStart: number;
-    if (scan.page !== startCursor.page || startCursor.offset === 0) {
-      sliceStart = 0;
-    } else if (startCursor.seenIds.size > 0 || startCursor.pinIds.size > 0) {
-      if (startCursor.offset <= startCursor.seenIds.size + startCursor.pinIds.size) {
-        sliceStart = 0;
-      } else {
-        const searchLimit = anchorIndex >= 0 ? anchorIndex : pageUnique.length;
-        const knownBoundary = pageUnique
-          .slice(0, searchLimit)
-          .findIndex((item) => seenIds.has(item.id) || pinIds.has(item.id));
-        sliceStart = knownBoundary >= 0 ? knownBoundary : anchorIndex >= 0 ? anchorIndex : startCursor.offset;
-      }
-    } else {
-      sliceStart = anchorIndex >= 0 ? anchorIndex : startCursor.offset;
+    const sliceStart = scan.page === startCursor.page ? resumeOffset(pageUnique) : 0;
+    const remaining = limit - currentItems.size;
+    const fresh: Topic[] = [];
+    for (let index = 0; index < sliceStart && index < pageUnique.length; index++) {
+      const topic = pageUnique[index]!;
+      if (alreadyListed(topic)) recordTopicUpdate(topic, firstLatest, isKnownCompletedPage);
     }
-
-    const freshEntries: { topic: Topic; pageIndex: number }[] = [];
-    const seenEntries: { topic: Topic; pageIndex: number }[] = [];
-    if (isKnownCompletedPage) {
-      for (let index = 0; index < pageUnique.length; index++) {
-        seenEntries.push({ topic: pageUnique[index]!, pageIndex: index });
-      }
-    } else {
-      for (let index = 0; index < Math.min(sliceStart, pageUnique.length); index++) {
-        const candidate = pageUnique[index]!;
-        if (seenIds.has(candidate.id) || pinIds.has(candidate.id)) {
-          seenEntries.push({ topic: candidate, pageIndex: index });
-        }
-      }
-      for (let index = sliceStart; index < pageUnique.length; index++) {
-        const candidate = pageUnique[index]!;
-        if (seenIds.has(candidate.id) || pinIds.has(candidate.id) || (options.aggregateHead && candidate.pinned)) {
-          seenEntries.push({ topic: candidate, pageIndex: index });
-          continue;
-        }
-        freshEntries.push({ topic: candidate, pageIndex: index });
+    let overflow: LinuxDoFeedCursorPosition | undefined;
+    for (let index = sliceStart; index < pageUnique.length; index++) {
+      const topic = pageUnique[index]!;
+      if (isKnownCompletedPage || alreadyListed(topic) || (options.aggregateHead && topic.pinned)) {
+        recordTopicUpdate(topic, firstLatest, isKnownCompletedPage);
+      } else if (fresh.length === remaining) {
+        overflow = { page: scan.page, offset: index, firstId: topic.id };
+        break;
+      } else if (fresh.length < remaining) {
+        fresh.push(topic);
       }
     }
-
-    const hasDisplayableNewItems = freshEntries.length > 0;
-    const remaining = limit - scan.items.length;
-    const takeCount = Math.min(remaining, freshEntries.length);
-    const overflow = freshEntries[takeCount];
-    const consumedEnd = overflow ? overflow.pageIndex : pageUnique.length;
-
-    for (const entry of seenEntries) {
-      if (entry.pageIndex < consumedEnd) {
-        const topic = entry.topic;
-        if (firstLatest && pinIds.has(topic.id)) continue;
-        const hiddenPin = options.aggregateHead && (topic.pinned || pinnedIds.has(topic.id));
-        recordTopicUpdate(hiddenPin ? stripLinuxDoTopicReading(topic) : topic, scan.items, isKnownCompletedPage);
-      }
+    // Cursor order matters. Apply updates to known IDs before recording fresh metadata and hidden pins.
+    for (const topic of fresh) {
+      currentItems.set(topic.id, topic);
+      seenIds.add(topic.id);
+      recordTopicMetadata(topic);
     }
-    for (let index = 0; index < takeCount; index++) {
-      const entry = freshEntries[index]!;
-      scan.items.push(entry.topic);
-      seenIds.add(entry.topic.id);
-      recordTopicMetadata(entry.topic);
-    }
-    for (let index = sliceStart; index < consumedEnd; index++) {
-      seenIds.add(pageUnique[index]!.id);
-    }
+    const consumedEnd = overflow?.offset ?? pageUnique.length;
+    for (let index = sliceStart; index < consumedEnd; index++) seenIds.add(pageUnique[index]!.id);
 
     if (!overflow) {
-      appendHistory(positionHistory, positionHistorySet, `p:${currentUpstreamPage}`);
+      appendHistory(positionHistory, `p:${currentUpstreamPage}`);
       if (fullPageFingerprint && !isKnownCompletedPage) {
-        appendHistory(pageHistory, pageHistorySet, fullPageFingerprint);
+        appendHistory(pageHistory, fullPageFingerprint);
       }
     }
 
-    const nextInvalidPages = !hasDisplayableNewItems && pageUnique.length === 0 ? scan.invalidPages + 1 : 0;
+    const hasDisplayableNewItems = fresh.length > 0;
+    const nextInvalidPages = pageUnique.length === 0 ? scan.invalidPages + 1 : 0;
     const nextOverlapPages = hasDisplayableNewItems ? 0 : scan.overlapPages + 1;
 
     // Aggregate head returns the first usable upstream page after removing pins and duplicates.
-    if (scan.items.length >= limit || (options.aggregateHead && hasDisplayableNewItems)) {
-      const nextPosition = overflow
-        ? { page: scan.page, offset: overflow.pageIndex, firstId: overflow.topic.id }
-        : upstreamHasNext
-          ? { page: upstreamContinuation.nextPage, offset: 0 }
-          : undefined;
-      scan = {
-        kind: 'ready',
-        items: scan.items,
-        droppedCount,
-        nextPosition
-      };
+    if (currentItems.size >= limit || (options.aggregateHead && hasDisplayableNewItems)) {
+      const nextPosition =
+        overflow ?? (upstreamHasNext ? { page: upstreamContinuation.nextPage, offset: 0 } : undefined);
+      scan = { kind: 'ready', nextPosition };
     } else if (
       !upstreamHasNext ||
       (upstreamContinuation.explicitPage === undefined && nextInvalidPages >= LINUXDO_FEED_MAX_STALLED_PAGES)
     ) {
-      scan = { kind: 'ready', items: scan.items, droppedCount };
+      scan = { kind: 'ready' };
     } else if (nextOverlapPages >= LINUXDO_FEED_MAX_OVERLAP_PAGES) {
       scan = {
         kind: 'ready',
-        items: scan.items,
-        droppedCount,
         manualContinuation: true,
         nextPosition: { page: upstreamContinuation.nextPage, offset: 0 }
       };
@@ -1382,8 +1274,6 @@ export async function getLinuxDoFeed(
       scan = {
         kind: 'reading',
         page: upstreamContinuation.nextPage,
-        items: scan.items,
-        droppedCount,
         categories: categoryMap,
         overlapPages: nextOverlapPages,
         invalidPages: nextInvalidPages
@@ -1391,31 +1281,19 @@ export async function getLinuxDoFeed(
     }
   }
 
-  let items = pins.length ? [...pins, ...scan.items] : scan.items;
-  if (topicUpdatesById.size) {
-    items = items.map((item) => {
-      const update = topicUpdatesById.get(item.id);
-      if (!update) return item;
+  const items = [...pins, ...currentItems.values()];
+  for (let index = 0; topicUpdatesById.size && index < items.length; index++) {
+    const item = items[index]!;
+    const update = topicUpdatesById.get(item.id);
+    if (update) {
+      items[index] = applyFeedTopicUpdate(item, update);
       topicUpdatesById.delete(item.id);
-      return applyFeedTopicUpdate(item, update);
-    });
+    }
   }
   const topicUpdates = topicUpdatesById.size ? [...topicUpdatesById.values()] : undefined;
   const hasMore = Boolean(scan.nextPosition);
   const nextCursor = scan.nextPosition
-    ? encodeLinuxDoFeedCursor(
-        scan.nextPosition,
-        {
-          seenIds,
-          pinIds,
-          pinnedIds,
-          accessById,
-          pageHistory,
-          positionHistory
-        },
-        cursorBinding,
-        limit
-      )
+    ? encodeLinuxDoFeedCursor(scan.nextPosition, startCursor, cursorBinding, limit)
     : null;
   const result: FeedResponse = {
     items,
@@ -1428,12 +1306,12 @@ export async function getLinuxDoFeed(
   };
   return annotateSourceDiagnosticSummary(result, {
     parserVariant: 'discourse-feed',
-    candidateCount: result.items.length + scan.droppedCount,
+    candidateCount: result.items.length + droppedCount,
     validCount: result.items.length,
-    droppedCount: scan.droppedCount,
+    droppedCount,
     isExpectedEmpty:
-      result.items.length === 0 && scan.droppedCount === 0 && (page > 1 || Boolean(options.category) || hasMore),
-    isParseEmpty: page === 1 && !options.category && !hasMore && result.items.length === 0 && scan.droppedCount === 0,
+      result.items.length === 0 && droppedCount === 0 && (page > 1 || Boolean(options.category) || hasMore),
+    isParseEmpty: page === 1 && !options.category && !hasMore && result.items.length === 0 && droppedCount === 0,
     hasRepeatedCursor: result.nextPage === page || Boolean(nextCursor && nextCursor === options.cursor)
   });
 }
@@ -1471,6 +1349,42 @@ async function topicData(id: string, options: LinuxDoOptions, targetFloor?: numb
   assertDiscourseTopicIdentity(data, id);
   if (options.expectPrivateMessage) assertPrivateTopic(data, id, options);
   return data;
+}
+
+function topicBookmarkFields(data: Record<string, unknown>, topicId: string) {
+  if (Array.isArray(data.bookmarks)) {
+    let bookmarked = false;
+    let bookmarkId: number | undefined;
+    for (const entry of data.bookmarks) {
+      if (!isRecord(entry) || entry.bookmarkable_type !== 'Topic' || String(entry.bookmarkable_id) !== topicId)
+        continue;
+      bookmarked = true;
+      const id = positiveNumber(entry.id);
+      bookmarkId ??= id;
+    }
+    return bookmarkId ? { bookmarkId, bookmarked } : { bookmarked };
+  }
+  const bookmarkId = positiveNumber(data.bookmark_id);
+  if (bookmarkId) return { bookmarkId, bookmarked: true };
+  return typeof data.bookmarked === 'boolean' ? { bookmarked: data.bookmarked } : {};
+}
+
+function missingFloorCount(posts: readonly unknown[], start = 0) {
+  let missing = 0;
+  for (let i = start; i < posts.length; i++) {
+    const post = posts[i];
+    if (isRecord(post) && !parsePositiveInteger(post.post_number)) missing++;
+  }
+  return missing;
+}
+
+function normalizeReplies(posts: readonly unknown[], topicId: string) {
+  const replies: Reply[] = [];
+  for (const post of posts) {
+    const reply = normalizePost(post, topicId);
+    if (reply) replies.push(reply);
+  }
+  return replies;
 }
 
 export async function getLinuxDoTopic(
@@ -1511,8 +1425,8 @@ export async function getLinuxDoTopic(
       }
     );
   }
-  const posts = isRecord(data.post_stream) && Array.isArray(data.post_stream.posts) ? data.post_stream.posts : [];
-  const [firstPost, ...replyPosts] = posts;
+  const { stream, embeddedPosts: posts } = topicStreamState(data);
+  const firstPost = posts[0];
   const firstPostRecord = isRecord(firstPost) ? firstPost : undefined;
   const polls = discoursePolls(firstPost);
   const preparedDeletedOpening =
@@ -1529,18 +1443,17 @@ export async function getLinuxDoTopic(
   if (!firstPostFields || Number(firstPostRecord?.post_number) !== 1) {
     throw new Error('linux.do 主题正文解析失败');
   }
-  const categoryMap = await categoryMapForTopics(data, [data], categoryMapFromData(data), options);
+  const categoryMap = await categoryMapForTopics(data, [data], options);
   const topic = normalizeTopic(data, categoryMap, firstPostRecord);
   if (!topic) {
     throw new Error('linux.do 主题不存在');
   }
-  const replyLimit = options.replyLimit || 30;
-  const stream = isRecord(data.post_stream) && Array.isArray(data.post_stream.stream) ? data.post_stream.stream : [];
-  const initialReplyPosts = replyPosts.slice(0, replyLimit);
-  const replies = initialReplyPosts.map((post) => normalizePost(post, topic.id)).filter((reply) => reply !== null);
+  const replyLimit = Math.trunc(options.replyLimit || 30);
+  const initialReplyPosts = posts.slice(1, replyLimit < 0 ? replyLimit : replyLimit + 1);
+  const replies = normalizeReplies(initialReplyPosts, topic.id);
   const totalPosts = stream.length || (topic.replyCount || 0) + 1;
   const replyHasMore = totalPosts > initialReplyPosts.length + 1;
-  const firstPostBoostCount = isRecord(firstPost) ? boostCountFromPost(firstPost) : undefined;
+  const firstPostBoostCount = firstPostRecord ? boostCountFromPost(firstPostRecord) : undefined;
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
   if (options.signal?.aborted) {
     throw new Error(REQUEST_CANCELED_MESSAGE);
@@ -1576,15 +1489,15 @@ export async function getLinuxDoTopic(
     replyHasMore,
     replyNextPage: replyHasMore ? 2 : null,
     replyNextOffset: replyHasMore ? initialReplyPosts.length : null,
-    ...(firstPostFields?.commentId ? { commentId: firstPostFields.commentId } : {}),
+    ...(firstPostFields.commentId ? { commentId: firstPostFields.commentId } : {}),
     canEdit:
       firstPostFields.canEdit === true ||
       (isRecord(data.details) && (data.details.can_edit === true || data.details.can_edit_tags === true)),
-    ...(firstPostFields?.likeCount === undefined ? {} : { likeCount: firstPostFields.likeCount }),
-    ...(firstPostFields?.liked === undefined ? {} : { liked: firstPostFields.liked }),
-    ...(firstPostFields?.canLike === undefined ? {} : { canLike: firstPostFields.canLike }),
+    ...(firstPostFields.likeCount === undefined ? {} : { likeCount: firstPostFields.likeCount }),
+    ...(firstPostFields.liked === undefined ? {} : { liked: firstPostFields.liked }),
+    ...(firstPostFields.canLike === undefined ? {} : { canLike: firstPostFields.canLike }),
     ...(polls ? { polls } : {}),
-    ...(firstPostFields?.reactionSummary ? { reactionSummary: firstPostFields.reactionSummary } : {}),
+    ...(firstPostFields.reactionSummary ? { reactionSummary: firstPostFields.reactionSummary } : {}),
     ...('currentUserReaction' in firstPostFields ? { currentUserReaction: firstPostFields.currentUserReaction } : {}),
     ...(firstPostRecord && (firstPostBoostCount || 'boosts' in firstPostRecord || 'can_boost' in firstPostRecord)
       ? {
@@ -1594,34 +1507,14 @@ export async function getLinuxDoTopic(
           }
         }
       : {}),
-    ...(() => {
-      if (Array.isArray(data.bookmarks)) {
-        const topicBookmarks = data.bookmarks.filter(
-          (entry): entry is Record<string, unknown> =>
-            isRecord(entry) && entry.bookmarkable_type === 'Topic' && String(entry.bookmarkable_id) === topic.id
-        );
-        if (!topicBookmarks.length) {
-          return { bookmarked: false };
-        }
-        const bookmarkId = topicBookmarks
-          .map((entry) => positiveNumber(entry.id))
-          .find((id): id is number => id !== undefined);
-        return bookmarkId ? { bookmarkId, bookmarked: true } : { bookmarked: true };
-      }
-      const legacyId = positiveNumber(data.bookmark_id);
-      return legacyId
-        ? { bookmarkId: legacyId, bookmarked: true }
-        : typeof data.bookmarked === 'boolean'
-          ? { bookmarked: data.bookmarked }
-          : {};
-    })()
+    ...topicBookmarkFields(data, topic.id)
   };
   return annotateSourceDiagnosticSummary(result, {
     parserVariant: 'discourse-topic',
-    candidateCount: 1 + Math.max(0, posts.length - 1),
+    candidateCount: posts.length,
     validCount: 1 + replies.length,
     droppedCount: Math.max(0, posts.length - 1 - replies.length),
-    missingFloorCount: replyPosts.filter((post) => isRecord(post) && !parsePositiveInteger(post.post_number)).length
+    missingFloorCount: missingFloorCount(posts, 1)
   });
 }
 
@@ -1631,7 +1524,11 @@ async function fetchPosts(id: string, postIds: unknown[], options: LinuxDoOption
     { 'post_ids[]': postIds.map(String), ...(options.linuxDoAccess?.authenticated ? { include_raw: 'true' } : {}) },
     options
   );
-  return isRecord(data.post_stream) && Array.isArray(data.post_stream.posts) ? data.post_stream.posts : [];
+  return topicStreamState(data).embeddedPosts;
+}
+
+function isConversationPostId(value: string) {
+  return /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
 }
 
 export async function getLinuxDoConversationPage(
@@ -1639,55 +1536,56 @@ export async function getLinuxDoConversationPage(
   options: LinuxDoOptions & { beforePostId?: string } = {}
 ): Promise<{ topic: Topic; items: Reply[]; olderCursor: string | null; lastReadPostNumber?: number }> {
   const beforePostId = options.beforePostId;
-  if (beforePostId !== undefined && (!/^[1-9]\d*$/.test(beforePostId) || !Number.isSafeInteger(Number(beforePostId)))) {
+  if (beforePostId !== undefined && !isConversationPostId(beforePostId)) {
     throw new Error('私信历史游标不正确');
   }
   options = withDefaultBrowserFetchIntent(options, 'topic', 'foreground');
   const data = await topicData(id, { ...options, expectPrivateMessage: true, trackVisit: false, trackView: false });
-  const rawStream = topicStreamState(data).stream;
-  const stream = rawStream.map(String);
-  if (
-    !stream.length ||
-    stream.some((postId) => !/^[1-9]\d*$/.test(postId) || !Number.isSafeInteger(Number(postId))) ||
-    new Set(stream).size !== stream.length
-  )
-    throw new Error('私信历史列表不完整，请刷新会话后重试');
-  const end = beforePostId === undefined ? stream.length : stream.indexOf(beforePostId);
+  const { stream: rawStream, embeddedPosts } = topicStreamState(data);
+  const seen = new Set<string>();
+  let end = beforePostId === undefined ? rawStream.length : -1;
+  for (const rawId of rawStream) {
+    const postId = String(rawId);
+    if (!isConversationPostId(postId) || seen.has(postId)) {
+      throw new Error('私信历史列表不完整，请刷新会话后重试');
+    }
+    if (postId === beforePostId) end = seen.size;
+    seen.add(postId);
+  }
+  if (!seen.size) throw new Error('私信历史列表不完整，请刷新会话后重试');
   if (end < 0) throw new Error('私信历史游标已变化，请刷新会话后重试');
   const start = Math.max(0, end - 30);
-  const ids = stream.slice(start, end);
-  const embeddedPosts =
-    isRecord(data.post_stream) && Array.isArray(data.post_stream.posts) ? data.post_stream.posts : [];
-  const byId = new Map<string, unknown>();
-  for (const post of embeddedPosts) {
-    if (!isRecord(post) || !ids.includes(String(post.id))) continue;
-    if (byId.has(String(post.id))) throw new Error('私信历史内容不完整，请重试');
-    byId.set(String(post.id), post);
-  }
-  const missingIds = ids.filter((postId) => !byId.has(postId));
-  if (missingIds.length) {
-    const fetched = await fetchPosts(id, missingIds, options);
-    for (const post of fetched) {
-      if (!isRecord(post) || !missingIds.includes(String(post.id)) || byId.has(String(post.id))) {
-        throw new Error('私信历史内容不完整，请重试');
-      }
-      byId.set(String(post.id), post);
+  const ids = rawStream.slice(start, end).map(String);
+  // Embedded posts can lie outside the window. A fetched batch must fill only missing slots.
+  const byId = new Map<string, Record<string, unknown> | null>();
+  for (const postId of ids) byId.set(postId, null);
+  const fill = (posts: unknown[], source: 'embedded' | 'fetched') => {
+    for (const raw of posts) {
+      const post = isRecord(raw) ? raw : null;
+      const postId = String(post?.id);
+      if (source === 'embedded' && !byId.has(postId)) continue;
+      if (!post || byId.get(postId) !== null) throw new Error('私信历史内容不完整，请重试');
+      byId.set(postId, post);
     }
-  }
-  const items = ids.flatMap((postId) => {
-    const raw = byId.get(postId);
-    if (!isRecord(raw)) throw new Error('私信历史内容不完整，请重试');
-    if (raw.deleted_at) return [];
+  };
+  fill(embeddedPosts, 'embedded');
+  const missingIds = ids.filter((postId) => byId.get(postId) === null);
+  if (missingIds.length) fill(await fetchPosts(id, missingIds, options), 'fetched');
+
+  const items: Reply[] = [];
+  for (const [postId, raw] of byId) {
+    if (!raw) throw new Error('私信历史内容不完整，请重试');
+    if (raw.deleted_at) continue;
     const reply = normalizePost(raw, id);
-    if (!reply && raw.user_deleted === true) return [];
+    if (!reply && raw.user_deleted === true) continue;
     if (
       !reply ||
       String(reply.commentId) !== postId ||
       (!reply.systemAction && !reply.actionCode && !reply.polls?.length && !hasRenderableHtmlContent(reply.contentHtml))
     )
       throw new Error('私信历史内容不完整，请重试');
-    return [reply];
-  });
+    items.push(reply);
+  }
   const topic = normalizeTopic(data, categoryMapFromData(data));
   if (!topic) throw new Error('私信会话信息不完整');
   const lastReadPostNumber =
@@ -1697,7 +1595,7 @@ export async function getLinuxDoConversationPage(
   return {
     topic: { ...topic, canCreatePost: linuxDoReplyPermission(data, options) },
     items,
-    olderCursor: start > 0 ? stream[start]! : null,
+    olderCursor: start > 0 ? ids[0]! : null,
     lastReadPostNumber
   };
 }
@@ -1731,7 +1629,7 @@ export async function getLinuxDoReplies(
     const data = await topicData(id, options, targetFloor);
     const reading = discourseReadingFromJson(data);
     const window = discourseReplyWindow(data, limit);
-    const items = window.posts.map((post) => normalizePost(post, id)).filter((reply) => reply !== null);
+    const items = normalizeReplies(window.posts, id);
     const hasTarget = items.some((reply) =>
       targetCommentId === undefined ? reply.floor === targetFloor : reply.commentId === targetCommentId
     );
@@ -1755,7 +1653,7 @@ export async function getLinuxDoReplies(
         candidateCount: posts.length,
         validCount: items.length,
         droppedCount: Math.max(0, posts.length - items.length),
-        missingFloorCount: posts.filter((post) => isRecord(post) && !parsePositiveInteger(post.post_number)).length
+        missingFloorCount: missingFloorCount(posts)
       }
     );
     return orientReplyWindow(chronological, options.order);
@@ -1795,20 +1693,21 @@ async function readLinuxDoStreamReplies(
       }
     );
   }
-  const wanted = new Set(postIds.map(String));
-  const posts = streamState.embeddedPosts.filter(
-    (post: unknown) =>
-      isRecord(post) &&
-      wanted.has(String(post.id)) &&
-      (post.topic_id === undefined || String(post.topic_id) === id) &&
-      (Boolean(post.deleted_at) ||
-        (typeof post.cooked === 'string' && (parsePositiveInteger(post.post_number) ?? 0) > 1))
-  );
-  const known = new Set(posts.map((post) => String(post.id)));
-  const missing = postIds.filter((postId) => !known.has(String(postId)));
+  const present = new Map<string, boolean>();
+  for (const postId of postIds) present.set(String(postId), false);
+  const posts: unknown[] = [];
+  for (const post of streamState.embeddedPosts) {
+    if (!isRecord(post)) continue;
+    const postId = String(post.id);
+    if (!present.has(postId) || (post.topic_id !== undefined && String(post.topic_id) !== id)) continue;
+    if (!post.deleted_at && (typeof post.cooked !== 'string' || parsePositiveInteger(post.post_number) <= 1)) continue;
+    posts.push(post);
+    present.set(postId, true);
+  }
+  const missing = postIds.filter((postId) => !present.get(String(postId)));
   if (missing.length) posts.push(...(await fetchPosts(id, missing, options)));
   const visiblePostIds = discourseVisiblePostIds(posts, postIds);
-  const normalizedItems = posts.map((post) => normalizePost(post, id)).filter((reply) => reply !== null);
+  const normalizedItems = normalizeReplies(posts, id);
   const items = discourseRepliesInStreamOrder(normalizedItems, visiblePostIds, options.order);
   const result = {
     items,
@@ -1822,7 +1721,7 @@ async function readLinuxDoStreamReplies(
     candidateCount: postIds.length,
     validCount: items.length,
     droppedCount: Math.max(0, postIds.length - items.length),
-    missingFloorCount: posts.filter((post) => isRecord(post) && !parsePositiveInteger(post.post_number)).length,
+    missingFloorCount: missingFloorCount(posts),
     hasRepeatedCursor:
       position.kind === 'cursor' && result.nextPage === position.page && result.nextOffset === position.offset
   });
@@ -1832,7 +1731,7 @@ export async function getLinuxDoReply(id: string, floor: number, options: LinuxD
   options = withDefaultBrowserFetchIntent(options, 'topic', 'foreground');
   if (!Number.isSafeInteger(floor) || floor < 1) throw new Error('引用楼层不正确');
   const data = await topicData(id, options, floor);
-  const posts = isRecord(data.post_stream) && Array.isArray(data.post_stream.posts) ? data.post_stream.posts : [];
+  const { embeddedPosts: posts } = topicStreamState(data);
   const matches = posts.filter((post) => isRecord(post) && post.post_number === floor);
   const reply = matches.length === 1 ? normalizePost(matches[0], id) : null;
   if (!reply) {
@@ -1843,6 +1742,6 @@ export async function getLinuxDoReply(id: string, floor: number, options: LinuxD
     candidateCount: posts.length,
     validCount: 1,
     droppedCount: Math.max(0, posts.length - 1),
-    missingFloorCount: posts.filter((item) => isRecord(item) && !parsePositiveInteger(item.post_number)).length
+    missingFloorCount: missingFloorCount(posts)
   });
 }

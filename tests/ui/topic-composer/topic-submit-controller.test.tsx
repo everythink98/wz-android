@@ -29,7 +29,7 @@ import {
   type TopicCreationSource,
   type TopicSubmissionAttempt
 } from '@/domain/forum/topicComposer';
-import { projectTestAccountSessions, testAccountUser } from '../../helpers/accountSessions';
+import { authenticatedReadPlan, projectTestAccountSessions, testAccountUser } from '../../helpers/accountSessions';
 import { useAccountRuntime } from '@/features/account/useAccountRuntime';
 import * as SecureStore from 'expo-secure-store';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -244,14 +244,7 @@ async function setup(
     requestAccountRecheck: jest.fn(),
     ensureNodeImageApiKey: async () => null,
     getUserAgent: () => 'fixture',
-    getReadPlan: (source, operation) => ({
-      source,
-      operation,
-      state: 'ready',
-      lane: 'authenticated',
-      transport: 'managed-session',
-      cacheScope: 'authenticated:0'
-    }),
+    getReadPlan: authenticatedReadPlan(),
     getTopic: async () => {
       throw new Error('No cached topic in this fixture');
     },
@@ -272,20 +265,22 @@ async function setup(
   const onPosted = jest.fn();
   const onAccepted = jest.fn();
   const onEdited = jest.fn();
-  const hook = await renderHook(
-    ({ value, active = true }: { value: TopicComposerRouteRuntimeValue; active?: boolean }) =>
-      useTopicComposerController({
-        runtime: value,
-        intent: editing ? { kind: 'edit', source, topicId: '123' } : { kind: 'create', initialSource: source },
-        active,
-        onPosted,
-        onAccepted,
-        onEdited
-      }),
-    { initialProps: { value: runtime } }
-  );
+  const reopen = ({ runtime: initialRuntime = runtime, withOnEdited = true } = {}) =>
+    renderHook(
+      ({ value, active = true }: { value: TopicComposerRouteRuntimeValue; active?: boolean }) =>
+        useTopicComposerController({
+          runtime: value,
+          intent: editing ? { kind: 'edit', source, topicId: '123' } : { kind: 'create', initialSource: source },
+          active,
+          onPosted,
+          onAccepted,
+          ...(withOnEdited ? { onEdited } : {})
+        }),
+      { initialProps: { value: initialRuntime } }
+    );
   return {
-    ...hook,
+    ...(await reopen()),
+    reopen,
     editTransport,
     onEdited,
     runtime,
@@ -617,6 +612,7 @@ async function setupAccountChain(source: TopicCreationSource, failureStatus: num
   }
   function Harness() {
     const account = useAccountRuntime({
+      initialAuthDeepLinkSettled: true,
       appActive: true,
       enabledSources: [source],
       fetcher,
@@ -852,6 +848,7 @@ describe('写入账号恢复接线', () => {
     }
     function Harness() {
       const account = useAccountRuntime({
+        initialAuthDeepLinkSettled: true,
         appActive: true,
         enabledSources: ['linuxdo'],
         fetcher,
@@ -1224,16 +1221,7 @@ describe('创建主题发布控制器', () => {
         await loadTopicDraft(source, siteSessionIdentityKey(test.runtime.sessions[source]), 'edit:123')
       ).toBeNull();
       await test.unmount();
-      const returned = await renderHook(() =>
-        useTopicComposerController({
-          runtime: test.runtime,
-          intent: { kind: 'edit', source, topicId: '123' },
-          active: true,
-          onPosted: test.onPosted,
-          onAccepted: test.onAccepted,
-          onEdited: test.onEdited
-        })
-      );
+      const returned = await test.reopen();
       await waitFor(() => expect(returned.result.current.editContext).not.toBeNull());
       expect(test.onEdited).toHaveBeenCalledTimes(1);
       expect(returned.result.current.draft?.title).toBe('第一次编辑');
@@ -1460,16 +1448,7 @@ describe('创建主题发布控制器', () => {
         edit: { original: { title: '第一版提交的标题' } }
       });
       await test.unmount();
-      const resumed = await renderHook(() =>
-        useTopicComposerController({
-          runtime: test.runtime,
-          intent: { kind: 'edit', source: 'nodeseek', topicId: '123' },
-          active: true,
-          onEdited: test.onEdited,
-          onAccepted: test.onAccepted,
-          onPosted: test.onPosted
-        })
-      );
+      const resumed = await test.reopen();
       await waitFor(() => expect(resumed.result.current.editContext).not.toBeNull());
       expect(test.onEdited).not.toHaveBeenCalled();
       expect(resumed.result.current.draft?.body).toBe(latest);
@@ -1542,15 +1521,7 @@ describe('创建主题发布控制器', () => {
       await test.unmount();
 
       test.editTransport.state.body = '原站更新后的正文';
-      const reopened = await renderHook(() =>
-        useTopicComposerController({
-          runtime: test.runtime,
-          intent: { kind: 'edit', source: 'nodeseek', topicId: '123' },
-          active: true,
-          onPosted: test.onPosted,
-          onAccepted: test.onAccepted
-        })
-      );
+      const reopened = await test.reopen({ withOnEdited: false });
       try {
         await waitFor(() => expect(reopened.result.current.editContext?.original.body).toBe('原站更新后的正文'));
         expect(reopened.result.current.draft?.body).toBe('原站更新后的正文');
@@ -1597,15 +1568,7 @@ describe('创建主题发布控制器', () => {
     await test.unmount();
 
     test.editTransport.state.body = '原站更新后的正文';
-    const reopened = await renderHook(() =>
-      useTopicComposerController({
-        runtime: test.runtime,
-        intent: { kind: 'edit', source: 'nodeseek', topicId: '123' },
-        active: true,
-        onPosted: test.onPosted,
-        onAccepted: test.onAccepted
-      })
-    );
+    const reopened = await test.reopen({ withOnEdited: false });
     try {
       await waitFor(() => expect(reopened.result.current.draft?.body).toBe('本机修改后尚未发布的正文'));
       expect(reopened.result.current.saveStatus).toBe('已恢复本机草稿');
@@ -1639,16 +1602,7 @@ describe('创建主题发布控制器', () => {
     await test.unmount();
 
     test.editTransport.state.body = '旧草稿正文';
-    const olderSession = await renderHook(() =>
-      useTopicComposerController({
-        runtime: test.runtime,
-        intent: { kind: 'edit', source: 'nodeseek', topicId: '123' },
-        active: true,
-        onPosted: test.onPosted,
-        onAccepted: test.onAccepted,
-        onEdited: test.onEdited
-      })
-    );
+    const olderSession = await test.reopen();
     let olderDraft!: NonNullable<typeof olderSession.result.current.draft>;
     try {
       await waitFor(() => expect(olderSession.result.current.draft?.body).toBe('旧草稿正文'));
@@ -1661,16 +1615,7 @@ describe('创建主题发布控制器', () => {
     }
 
     test.editTransport.state.body = '原站更新后的正文';
-    const reopened = await renderHook(() =>
-      useTopicComposerController({
-        runtime: test.runtime,
-        intent: { kind: 'edit', source: 'nodeseek', topicId: '123' },
-        active: true,
-        onPosted: test.onPosted,
-        onAccepted: test.onAccepted,
-        onEdited: test.onEdited
-      })
-    );
+    const reopened = await test.reopen();
     try {
       await waitFor(() => expect(reopened.result.current.editContext?.original.body).toBe('原站更新后的正文'));
       await waitFor(() => expect(reopened.result.current.loading).toBe(false));
@@ -1772,16 +1717,7 @@ describe('创建主题发布控制器', () => {
       getTopicEditContext: (options) => loadNodeSeekTopicEditContext({ ...options, fetcher: offlineFetcher })
     };
 
-    const reopened = await renderHook(() =>
-      useTopicComposerController({
-        runtime: offlineRuntime,
-        intent: { kind: 'edit', source: 'nodeseek', topicId: '123' },
-        active: true,
-        onPosted: test.onPosted,
-        onAccepted: test.onAccepted,
-        onEdited: test.onEdited
-      })
-    );
+    const reopened = await test.reopen({ runtime: offlineRuntime });
     try {
       await waitFor(() => expect(reopened.result.current.loading).toBe(false));
       expect(reopened.result.current.editing).toBe(true);
@@ -1885,16 +1821,7 @@ describe('创建主题发布控制器', () => {
       getTopicEditContext: (options) => loadNodeSeekTopicEditContext({ ...options, fetcher: offlineFetcher })
     };
 
-    const reopened = await renderHook(() =>
-      useTopicComposerController({
-        runtime: offlineRuntime,
-        intent: { kind: 'edit', source: 'nodeseek', topicId: '123' },
-        active: true,
-        onPosted: test.onPosted,
-        onAccepted: test.onAccepted,
-        onEdited: test.onEdited
-      })
-    );
+    const reopened = await test.reopen({ runtime: offlineRuntime });
     try {
       await waitFor(() => expect(reopened.result.current.loading).toBe(false));
       expect(reopened.result.current.draft).toMatchObject({
@@ -1965,16 +1892,7 @@ describe('创建主题发布控制器', () => {
     await test.unmount();
 
     test.editTransport.state.body = '原站更新后的正文';
-    const reopened = await renderHook(() =>
-      useTopicComposerController({
-        runtime: test.runtime,
-        intent: { kind: 'edit', source: 'nodeseek', topicId: '123' },
-        active: true,
-        onPosted: test.onPosted,
-        onAccepted: test.onAccepted,
-        onEdited: test.onEdited
-      })
-    );
+    const reopened = await test.reopen();
     try {
       await waitFor(() => expect(reopened.result.current.editContext?.original.body).toBe('原站更新后的正文'));
       await waitFor(() => expect(reopened.result.current.loading).toBe(false));
@@ -2028,16 +1946,7 @@ describe('创建主题发布控制器', () => {
     await test.unmount();
 
     test.editTransport.state.body = '原站更新后的正文';
-    const reopened = await renderHook(() =>
-      useTopicComposerController({
-        runtime: test.runtime,
-        intent: { kind: 'edit', source: 'nodeseek', topicId: '123' },
-        active: true,
-        onPosted: test.onPosted,
-        onAccepted: test.onAccepted,
-        onEdited: test.onEdited
-      })
-    );
+    const reopened = await test.reopen();
     try {
       await waitFor(() => expect(reopened.result.current.editContext?.original.body).toBe('原站更新后的正文'));
       await waitFor(() => expect(reopened.result.current.loading).toBe(false));
@@ -2081,16 +1990,7 @@ describe('创建主题发布控制器', () => {
     await test.unmount();
 
     test.editTransport.state.body = '旧草稿正文';
-    const olderSession = await renderHook(() =>
-      useTopicComposerController({
-        runtime: test.runtime,
-        intent: { kind: 'edit', source: 'nodeseek', topicId: '123' },
-        active: true,
-        onPosted: test.onPosted,
-        onAccepted: test.onAccepted,
-        onEdited: test.onEdited
-      })
-    );
+    const olderSession = await test.reopen();
     let olderDraft!: NonNullable<typeof olderSession.result.current.draft>;
     try {
       await waitFor(() => expect(olderSession.result.current.draft?.body).toBe('旧草稿正文'));
@@ -2102,16 +2002,7 @@ describe('创建主题发布控制器', () => {
     }
 
     test.editTransport.state.body = '原站更新后的正文';
-    const reopened = await renderHook(() =>
-      useTopicComposerController({
-        runtime: test.runtime,
-        intent: { kind: 'edit', source: 'nodeseek', topicId: '123' },
-        active: true,
-        onPosted: test.onPosted,
-        onAccepted: test.onAccepted,
-        onEdited: test.onEdited
-      })
-    );
+    const reopened = await test.reopen();
     try {
       await waitFor(() => expect(reopened.result.current.editContext?.original.body).toBe('原站更新后的正文'));
       await waitFor(() => expect(reopened.result.current.loading).toBe(false));
@@ -2162,18 +2053,7 @@ describe('创建主题发布控制器', () => {
       await act(async () => {
         await test.result.current.flush();
       });
-      const enter = () =>
-        renderHook(() =>
-          useTopicComposerController({
-            runtime: test.runtime,
-            intent: { kind: 'edit', source: 'yaohuo', topicId: '123' },
-            active: true,
-            onEdited: test.onEdited,
-            onAccepted: test.onAccepted,
-            onPosted: test.onPosted
-          })
-        );
-      let other = await enter();
+      let other = await test.reopen();
       await waitFor(() => expect(other.result.current.editContext).not.toBeNull());
       const sent = Promise.withResolvers<void>();
       const receipt = Promise.withResolvers<void>();
@@ -2200,7 +2080,7 @@ describe('创建主题发布控制器', () => {
       test.editTransport.respond(undefined);
       if (state === 'reopened') {
         await other.unmount();
-        other = await enter();
+        other = await test.reopen();
         await waitFor(() => expect(other.result.current.editContext).not.toBeNull());
         expect(other.result.current.draft).toMatchObject({ body: latest, additionalReward: '' });
       }
@@ -2299,16 +2179,7 @@ describe('创建主题发布控制器', () => {
     expect(test.result.current.draft?.edit?.original.title).toBe('已保存标题');
     await test.unmount();
     test.editTransport.respond(undefined);
-    const resumed = await renderHook(() =>
-      useTopicComposerController({
-        runtime: test.runtime,
-        intent: { kind: 'edit', source: 'linuxdo', topicId: '123' },
-        active: true,
-        onPosted: test.onPosted,
-        onAccepted: test.onAccepted,
-        onEdited: test.onEdited
-      })
-    );
+    const resumed = await test.reopen();
     await waitFor(() => expect(resumed.result.current.context?.source).toBe('linuxdo'));
     expect(resumed.result.current.error).toContain('部分修改已保存');
     expect(resumed.result.current.error).toContain(message);
@@ -2367,16 +2238,7 @@ describe('创建主题发布控制器', () => {
         await test.unmount();
         resumed = {
           ...test,
-          ...(await renderHook(() =>
-            useTopicComposerController({
-              runtime: test.runtime,
-              intent: { kind: 'edit', source: 'linuxdo', topicId: '123' },
-              active: true,
-              onPosted: test.onPosted,
-              onAccepted: test.onAccepted,
-              onEdited: test.onEdited
-            })
-          ))
+          ...(await test.reopen())
         };
         await waitFor(() => expect(resumed.result.current.editContext).not.toBeNull());
       }

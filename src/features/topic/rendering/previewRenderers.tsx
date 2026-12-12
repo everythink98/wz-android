@@ -341,7 +341,7 @@ function useOriginalImageUpgrade(
   imageDisplayed: boolean
 ) {
   const originalRequestIdentity = useMemo(() => originalImageDisplayIdentity(originalSource), [originalSource]);
-  const displayRevision = useOriginalImageDisplayRevision(originalSource);
+  const displayRevision = useOriginalImageDisplayRevision(originalRequestIdentity);
   const upgradeEnabled = useOriginalImageUpgradeEnabled();
   const [forcedIdentity, setForcedIdentity] = useRecyclingState('', [requestIdentity]);
   const [displayedIdentity, setDisplayedIdentity] = useRecyclingState('', [requestIdentity]);
@@ -385,7 +385,7 @@ function useOriginalImageUpgrade(
         onDisplay={() => {
           if (!acceptsResult()) return;
           setDisplayedIdentity(identity, true);
-          markOriginalImageDisplayed(originalSource);
+          markOriginalImageDisplayed(originalRequestIdentity);
         }}
         onTerminalFailure={() => {
           if (acceptsResult()) setFailedOriginal({ identity, revision: displayRevision }, true);

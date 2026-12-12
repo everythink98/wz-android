@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { NodeSeekCreditEntry } from '@/domain/forum/accountData';
-import { creditDayKey, summarizeCredits } from './nodeSeekCredits';
+import { formatLocalDate } from '@/domain/forum/presentation';
+import { summarizeCredits } from './nodeSeekCredits';
 
 const now = new Date(2026, 9, 2, 12);
 function entry(day: number, change: number, reason = '回帖奖励'): NodeSeekCreditEntry {
@@ -10,10 +11,11 @@ function entry(day: number, change: number, reason = '回帖奖励'): NodeSeekCr
 describe('chicken-leg daily summaries', () => {
   it('never marks changed page sets complete even when the final page is loaded', () => {
     const result = summarizeCredits({
-      entries: [entry(2, 5), entry(1, 2)],
+      pages: [
+        { entries: [entry(2, 5)], total: 2 },
+        { entries: [entry(1, 2)], total: 3 }
+      ],
       hasMore: false,
-      loaded: true,
-      consistent: false,
       now
     });
     expect(result.today).toMatchObject({ income: 5, complete: false });
@@ -23,11 +25,11 @@ describe('chicken-leg daily summaries', () => {
 
   it('keeps unordered amounts but does not claim completeness before the final page', () => {
     const entries = [entry(2, 5), entry(1, 2), entry(2, 3)];
-    const partial = summarizeCredits({ entries, hasMore: true, loaded: true, now });
+    const partial = summarizeCredits({ pages: [{ entries }], hasMore: true, now });
     expect(partial.ordered).toBe(false);
     expect(partial.today).toMatchObject({ income: 8, complete: false });
     expect(partial.days.every((day) => !day.complete)).toBe(true);
-    expect(summarizeCredits({ entries, hasMore: false, loaded: true, now }).today).toMatchObject({
+    expect(summarizeCredits({ pages: [{ entries }], hasMore: false, now }).today).toMatchObject({
       income: 8,
       complete: true
     });
@@ -35,9 +37,8 @@ describe('chicken-leg daily summaries', () => {
 
   it('sums numeric changes, keeps spending positive, and never parses the amount from a reason', () => {
     const result = summarizeCredits({
-      entries: [entry(2, 5, '签到收益999个鸡腿'), entry(2, 12), entry(2, -7), entry(2, 0)],
+      pages: [{ entries: [entry(2, 5, '签到收益999个鸡腿'), entry(2, 12), entry(2, -7), entry(2, 0)] }],
       hasMore: false,
-      loaded: true,
       now
     });
     expect(result.today).toMatchObject({
@@ -51,28 +52,26 @@ describe('chicken-leg daily summaries', () => {
   });
 
   it('withholds the boundary day total until an older day or the end is loaded', () => {
-    const incomplete = summarizeCredits({ entries: [entry(2, 5)], hasMore: true, loaded: true, now });
+    const incomplete = summarizeCredits({ pages: [{ entries: [entry(2, 5)] }], hasMore: true, now });
     expect(incomplete.today.complete).toBe(false);
-    const result = summarizeCredits({ entries: [entry(2, 5), entry(1, -3)], hasMore: true, loaded: true, now });
+    const result = summarizeCredits({ pages: [{ entries: [entry(2, 5), entry(1, -3)] }], hasMore: true, now });
     expect(result.today.complete).toBe(true);
     expect(result.days.map((day) => [day.day, day.complete])).toEqual([
       ['2026-10-02', true],
       ['2026-10-01', false]
     ]);
-    expect(summarizeCredits({ entries: [entry(1, -3)], hasMore: false, loaded: true, now }).days[0].complete).toBe(
-      true
-    );
+    expect(summarizeCredits({ pages: [{ entries: [entry(1, -3)] }], hasMore: false, now }).days[0].complete).toBe(true);
   });
 
   it('distinguishes unread data from a fully loaded empty day', () => {
-    expect(summarizeCredits({ entries: [], hasMore: false, loaded: false, now }).today.complete).toBe(false);
-    expect(summarizeCredits({ entries: [], hasMore: false, loaded: true, now }).today).toMatchObject({
+    expect(summarizeCredits({ pages: undefined, hasMore: false, now }).today.complete).toBe(false);
+    expect(summarizeCredits({ pages: [{ entries: [] }], hasMore: false, now }).today).toMatchObject({
       income: 0,
       expense: 0,
       net: 0,
       complete: true
     });
-    expect(summarizeCredits({ entries: [entry(1, 3)], hasMore: true, loaded: true, now }).today).toMatchObject({
+    expect(summarizeCredits({ pages: [{ entries: [entry(1, 3)] }], hasMore: true, now }).today).toMatchObject({
       income: 0,
       complete: true
     });
@@ -81,14 +80,17 @@ describe('chicken-leg daily summaries', () => {
   it('groups records by the device calendar boundary rather than their UTC date', () => {
     const before = new Date(2026, 9, 1, 23, 59);
     const after = new Date(2026, 9, 2, 0, 0);
-    expect(creditDayKey(before)).toBe('2026-10-01');
+    expect(formatLocalDate(before)).toBe('2026-10-01');
     const result = summarizeCredits({
-      entries: [
-        { ...entry(2, 1), createdAt: after.toISOString() },
-        { ...entry(1, 2), createdAt: before.toISOString() }
+      pages: [
+        {
+          entries: [
+            { ...entry(2, 1), createdAt: after.toISOString() },
+            { ...entry(1, 2), createdAt: before.toISOString() }
+          ]
+        }
       ],
       hasMore: false,
-      loaded: true,
       now
     });
     expect(result.days.map((day) => [day.day, day.income])).toEqual([
@@ -111,9 +113,14 @@ describe('chicken-leg daily summaries', () => {
       })
     );
 
+    const ledger = pages.map((entries) => ({ entries, total: 2000 }));
     for (let loadedPages = 1; loadedPages <= pages.length; loadedPages++) {
       const entries = pages.slice(0, loadedPages).flat();
-      const summary = summarizeCredits({ entries, hasMore: loadedPages < pages.length, loaded: true, now });
+      const summary = summarizeCredits({
+        pages: ledger.slice(0, loadedPages),
+        hasMore: loadedPages < pages.length,
+        now
+      });
       const todayPages = Math.min(loadedPages, 50);
       expect(summary.ordered).toBe(true);
       expect(summary.today).toMatchObject({
@@ -140,7 +147,11 @@ describe('chicken-leg daily summaries', () => {
 
     const entries = pages.flat();
     expect(entries.filter((item) => item.change === 0)).toHaveLength(500);
-    const inconsistent = summarizeCredits({ entries, hasMore: false, loaded: true, consistent: false, now });
+    const inconsistent = summarizeCredits({
+      pages: [...ledger, { entries: [], total: entries.length + 1 }],
+      hasMore: false,
+      now
+    });
     expect(inconsistent.today).toMatchObject({ income: 1750, expense: 750, net: 1000, complete: false });
     expect(inconsistent.days.every((day) => !day.complete)).toBe(true);
     expect(inconsistent.days.flatMap((day) => day.entries)).toEqual(entries);
@@ -149,7 +160,7 @@ describe('chicken-leg daily summaries', () => {
     const timings: number[] = [];
     for (let sample = 0; sample < 8; sample++) {
       const started = performance.now();
-      summarizeCredits({ entries: pages.flat(), hasMore: false, loaded: true, now });
+      summarizeCredits({ pages: ledger, hasMore: false, now });
       if (sample > 0) timings.push(performance.now() - started);
     }
     timings.sort((left, right) => left - right);

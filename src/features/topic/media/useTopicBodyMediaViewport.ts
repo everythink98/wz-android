@@ -41,8 +41,11 @@ function dynamicRegionIdentities(item: TopicListItem) {
   }
 
   const row = topicListCompiledRow(item);
+  // Ordinary rows never need a region key, which can include a hash of the reply body.
+  if (!row || (!row.ancestorFrames.length && row.type !== 'disclosureHeader' && row.type !== 'terminalReportHeader'))
+    return identities;
   const scope = topicListContentScope(item, 'media');
-  if (!row || !scope) return identities;
+  if (!scope) return identities;
   if (row.type === 'disclosureHeader') {
     identities.push(`${scope}:disclosure:${row.disclosureKind}:${row.semanticId}`);
   }
@@ -66,17 +69,19 @@ function createViewportItemMetadata(items: readonly TopicListItem[]): ViewportIt
   items.forEach((item, index) => {
     indexByKey.set(item.key, index);
     const regions = dynamicRegionIdentities(item);
-    if (regions.length) regionsByIndex.set(index, regions);
-    regions.forEach((identity) => {
-      const rowKeys = membership.get(identity) || [];
-      rowKeys.push(item.key);
-      membership.set(identity, rowKeys);
-    });
+    if (!regions.length) return;
+    regionsByIndex.set(index, regions);
+    for (const identity of regions) {
+      const rowKeys = membership.get(identity);
+      if (rowKeys) rowKeys.push(item.key);
+      else membership.set(identity, [item.key]);
+    }
   });
   return { indexByKey, regionMembership: membership, regionsByIndex };
 }
 
 function sameSnapshot(left: ViewportSnapshot, right: ViewportSnapshot) {
+  if (left === right) return true;
   return (
     left.sessionIdentity === right.sessionIdentity &&
     left.scrollingForward === right.scrollingForward &&
@@ -110,7 +115,8 @@ function directionalWindowIndexes(visibleIndexes: readonly number[], scrollingFo
   const nearbyIndexes = scrollingForward
     ? [lastVisibleIndex + 1, lastVisibleIndex + 2, firstVisibleIndex - 1]
     : [firstVisibleIndex - 1, firstVisibleIndex - 2, lastVisibleIndex + 1];
-  return [...new Set([...visibleIndexes, ...nearbyIndexes])].filter((index) => index >= 0 && index < itemCount);
+  // The visible indexes are sorted and unique. Each neighbor lies strictly outside that range.
+  return visibleIndexes.concat(nearbyIndexes.filter((index) => index >= 0 && index < itemCount));
 }
 
 function reconcileSnapshot(
@@ -207,16 +213,14 @@ export function useTopicBodyMediaViewport({
   const observeViewableItems = useCallback(
     ({ viewableItems }: { viewableItems: readonly ViewableTopicListItem[] }) => {
       const { indexByKey, regionMembership: membership, regionsByIndex } = itemMetadata;
-      const visibleIndexes = [
-        ...new Set(
-          viewableItems.flatMap(({ index, isViewable, item }) => {
-            if (isViewable === false) return [];
-            const stableIndex = indexByKey.get(item.key);
-            if (stableIndex !== undefined) return [stableIndex];
-            return typeof index === 'number' && items[index]?.key === item.key ? [index] : [];
-          })
-        )
-      ].sort((left, right) => left - right);
+      const visible = new Set<number>();
+      for (const { index, isViewable, item } of viewableItems) {
+        if (isViewable === false) continue;
+        const stableIndex = indexByKey.get(item.key);
+        if (stableIndex !== undefined) visible.add(stableIndex);
+        else if (typeof index === 'number' && items[index]?.key === item.key) visible.add(index);
+      }
+      const visibleIndexes = [...visible].sort((left, right) => left - right);
       const firstVisibleIndex = visibleIndexes[0];
       const previous = previousVisibleRef.current;
       const previousFirstIndex = indexByKey.get(previous.firstKey) ?? previous.firstIndex;

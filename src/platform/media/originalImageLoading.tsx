@@ -49,8 +49,7 @@ export function originalImageDisplayIdentity(source: ImageURISource | null) {
   return source?.uri ? compatibleImageRequestIdentity(source) : '';
 }
 
-export function markOriginalImageDisplayed(source: ImageURISource | null) {
-  const identity = originalImageDisplayIdentity(source);
+export function markOriginalImageDisplayed(identity: string) {
   if (!identity) {
     return;
   }
@@ -67,8 +66,7 @@ export function markOriginalImageDisplayed(source: ImageURISource | null) {
   displayListeners.get(identity)?.forEach((listener) => listener());
 }
 
-export function originalImageDisplayRevision(source: ImageURISource | null) {
-  const identity = originalImageDisplayIdentity(source);
+export function originalImageDisplayRevision(identity: string) {
   return identity ? displayRevisions.get(identity) || 0 : 0;
 }
 
@@ -92,12 +90,11 @@ export function subscribeOriginalImageIdentity(identity: string, listener: () =>
   };
 }
 
-export function useOriginalImageDisplayRevision(source: ImageURISource | null) {
-  const identity = originalImageDisplayIdentity(source);
+export function useOriginalImageDisplayRevision(identity: string) {
   const subscribe = useCallback(
     (listener: () => void) => subscribeOriginalImageIdentity(identity, listener),
     [identity]
   );
-  const snapshot = useCallback(() => (identity ? displayRevisions.get(identity) || 0 : 0), [identity]);
+  const snapshot = useCallback(() => originalImageDisplayRevision(identity), [identity]);
   return useSyncExternalStore(subscribe, snapshot, () => 0);
 }

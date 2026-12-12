@@ -30,11 +30,11 @@ export function useTopicVisibleAuthors({
   loadedQuotedReplies: Record<string, Reply>;
   prefetch: (options: ToggleTopicBodyQuoteOptions) => unknown;
 }) {
-  const reads = useRef<{ scope: string; seen: Set<string> }>({ scope: '', seen: new Set() });
+  const reads = useRef<{ scope: string; seen: Set<string> } | null>(null);
   const scope = JSON.stringify([topicKey, sessionIdentity]);
   const read = useCallback(() => {
     if (!enabled || topic?.source !== 'linuxdo' || viewport.current.topicKey !== topicKey) return;
-    if (reads.current.scope !== scope) reads.current = { scope, seen: new Set() };
+    if (reads.current?.scope !== scope) reads.current = { scope, seen: new Set() };
     for (const { item } of viewport.current.rows) {
       for (const reference of unresolvedLinuxDoAuthorReferences(item, topic.id, expandedAnswer)) {
         const key = quotedPostReferenceKey(reference);

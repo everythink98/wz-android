@@ -2,7 +2,6 @@ package com.wz.reader
 
 import android.app.NotificationManager
 import android.graphics.Color
-import android.os.Build
 import androidx.core.app.NotificationManagerCompat
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
@@ -87,11 +86,9 @@ class NotificationDigestModule(private val reactContext: ReactApplicationContext
       }
       val notificationManager = NotificationManagerCompat.from(reactContext)
       check(notificationManager.areNotificationsEnabled()) { "notifications disabled" }
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        val channelManager = reactContext.getSystemService(NotificationManager::class.java)
-        check(channelManager.getNotificationChannel(CHANNEL_ID)?.importance != NotificationManager.IMPORTANCE_NONE) {
-          "notification channel disabled"
-        }
+      val channelManager = reactContext.getSystemService(NotificationManager::class.java)
+      check(channelManager.getNotificationChannel(CHANNEL_ID)?.importance != NotificationManager.IMPORTANCE_NONE) {
+        "notification channel disabled"
       }
       notificationManager.notify(identifier, 0, androidNotification)
       promise.resolve(identifier)

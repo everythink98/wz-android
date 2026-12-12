@@ -8,6 +8,8 @@ import { buildSearchListItems, type SearchGroup } from '@/features/search/listIt
 import { createUserListItems, userListItemKey } from '@/features/user/userScreenItems';
 
 function measure<T>(name: string, operation: () => T) {
+  if (process.env.npm_lifecycle_event !== 'test:performance') return operation();
+
   operation();
   const timings: number[] = [];
   let result!: T;

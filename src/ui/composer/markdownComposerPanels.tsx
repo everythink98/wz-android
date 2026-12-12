@@ -25,7 +25,11 @@ import {
   Redo2,
   X
 } from 'lucide-react';
-import { type ComposerToolbarState as HostToolbarState } from './structuredComposerBridge';
+import type {
+  ComposerToolbarState as HostToolbarState,
+  ComposerToolbarAction,
+  ComposerInitPayload
+} from './structuredComposerBridge';
 import { type Editor as TiptapEditor, findParentNodeClosestToPos } from '@tiptap/core';
 import React, { useEffect, useCallback, useState, useRef } from 'react';
 import { useEditorState } from '@tiptap/react';
@@ -35,15 +39,13 @@ import {
   EditorButton,
   EditorDropdownItem,
   EditorSeparator,
-  EditorDropdownRadioGroup,
-  EditorDropdownRadioItem,
+  EditorDropdownChoice,
+  EditorToolbar,
   EditorCard,
   EditorCardHeader,
   EditorCardBody,
-  EditorInput,
-  EditorDropdownCheckboxItem
+  EditorInput
 } from './tiptapUi';
-import { type LinuxDoPollCapabilities } from '@/domain/forum/linuxDoPoll';
 import { setGfmColumnAlignment } from './markdownComposerEditors';
 
 const editorIcons = {
@@ -130,20 +132,132 @@ function selectToolbarState({ editor }: { editor: TiptapEditor | null }): Toolba
   return toolbarState;
 }
 
-export function ComposerToolbarState({
-  children,
+export function MarkdownToolbar({
   editor,
-  onChange
+  open,
+  rich,
+  site,
+  privateMessage,
+  onChange,
+  onAction,
+  onClose
 }: {
-  children?: (state: ToolbarState) => React.ReactNode;
   editor: TiptapEditor;
-  onChange?: (state: ToolbarState) => void;
+  open: boolean;
+  rich: boolean;
+  site: ComposerInitPayload['site'];
+  privateMessage: boolean;
+  onChange: (state: ToolbarState) => void;
+  onAction: (action: ComposerToolbarAction) => void;
+  onClose: () => void;
 }) {
-  const state = useEditorState({ editor, selector: selectToolbarState });
+  const selection = useEditorState({ editor, selector: selectToolbarState });
   useEffect(() => {
-    if (state) onChange?.(state);
-  }, [onChange, state]);
-  return state ? children?.(state) : null;
+    if (selection) onChange(selection);
+  }, [onChange, selection]);
+
+  if (!open || !selection) return null;
+  const state = rich ? selection : EMPTY_TOOLBAR_STATE;
+  function format(action: ComposerToolbarAction, label: string, icon: EditorIconName, active?: boolean) {
+    return (
+      <EditorButton active={active} aria-label={label} iconOnly type="button" onClick={() => onAction(action)}>
+        <EditorIcon name={icon} />
+      </EditorButton>
+    );
+  }
+  function tool(action: ComposerToolbarAction, label: string, icon: EditorIconName) {
+    return (
+      <EditorButton aria-label={label} type="button" onClick={() => onAction(action)}>
+        <EditorIcon name={icon} />
+        {label}
+      </EditorButton>
+    );
+  }
+
+  return (
+    <BuilderPanel title="文字格式" onClose={onClose}>
+      <div className="toolbar-stack">
+        <div className="toolbar-shell">
+          <EditorToolbar aria-label="格式与插入选项" className="toolbar toolbar-scroll">
+            {format('bold', '粗体', 'bold', state.bold)}
+            {format('italic', '斜体', 'italic', state.italic)}
+            <EditorDropdown
+              label="段落与标题选项"
+              trigger={
+                <EditorButton aria-label="段落与标题" aria-haspopup="menu" className="block-type" type="button">
+                  <EditorIcon name="paragraph" />
+                  <EditorIcon name="chevronDown" />
+                </EditorButton>
+              }
+            >
+              <div role="group">
+                {([0, 1, 2, 3, 4, 5, 6] as const).map((level) => (
+                  <EditorDropdownChoice
+                    key={level}
+                    checked={(state.heading || 0) === level}
+                    label={level === 0 ? '正文' : `标题 ${level}`}
+                    onSelect={() => onAction(`heading-${level}`)}
+                  />
+                ))}
+              </div>
+            </EditorDropdown>
+            {format('strike', '删除线', 'strike', state.strike)}
+            {site === 'linuxdo' ? format('underline', '下划线', 'underline', state.underline) : null}
+            {format('link', '链接', 'link', state.link)}
+            {format('quote', '引用', 'quote', state.blockquote)}
+            {format('code', '代码', 'code', state.code)}
+            <EditorDropdown
+              label="列表选项"
+              trigger={
+                <EditorButton
+                  active={state.bulletList || state.orderedList || state.taskList}
+                  aria-label="列表选项"
+                  aria-haspopup="menu"
+                  className="list-type"
+                  type="button"
+                >
+                  <EditorIcon name="list" />
+                  <EditorIcon name="chevronDown" />
+                </EditorButton>
+              }
+            >
+              <div role="group">
+                <EditorDropdownChoice checked={state.bulletList} label="无序列表" onSelect={() => onAction('list')} />
+                <EditorDropdownChoice
+                  checked={state.orderedList}
+                  label="有序列表"
+                  onSelect={() => onAction('ordered-list')}
+                />
+                <EditorDropdownChoice
+                  checked={state.taskList}
+                  label="任务列表"
+                  onSelect={() => onAction('task-list')}
+                />
+              </div>
+            </EditorDropdown>
+            {format('code-block', '代码块', 'codeBlock', state.codeBlock)}
+            {format('divider', '分隔线', 'divider')}
+            {format('table', '表格', 'table', state.table)}
+            <div className="toolbar-site-tools">
+              {site === 'nodeseek' && !privateMessage ? (
+                <>
+                  {tool('poll', '投票', 'poll')}
+                  {tool('stardust', 'Stardust 收款', 'wallet')}
+                </>
+              ) : null}
+              {site === 'linuxdo' ? (
+                <>
+                  {tool('poll', '投票', 'poll')}
+                  {tool('private', '正文工具', 'tools')}
+                  {tool('templates', '动态模板', 'template')}
+                </>
+              ) : null}
+            </div>
+          </EditorToolbar>
+        </div>
+      </div>
+    </BuilderPanel>
+  );
 }
 
 /*
@@ -156,23 +270,51 @@ export function TableContextMenu({ editor }: { editor: TiptapEditor }) {
     editor,
     selector: ({ editor: currentEditor }) => {
       if (!currentEditor || !selectToolbarState({ editor: currentEditor }).table) return null;
+      const can = currentEditor.can();
       return {
         alignment: (currentEditor.getAttributes('tableCell').align ||
           currentEditor.getAttributes('tableHeader').align ||
           'left') as TableAlignment,
-        canAddColumnAfter: currentEditor.can().addColumnAfter(),
-        canAddColumnBefore: currentEditor.can().addColumnBefore(),
-        canAddRowAfter: currentEditor.can().addRowAfter(),
-        canAddRowBefore: currentEditor.can().addRowBefore(),
-        canDeleteColumn: currentEditor.can().deleteColumn(),
-        canDeleteRow: currentEditor.can().deleteRow(),
-        canDeleteTable: currentEditor.can().deleteTable()
+        actions: {
+          addColumnAfter: can.addColumnAfter(),
+          addColumnBefore: can.addColumnBefore(),
+          addRowAfter: can.addRowAfter(),
+          addRowBefore: can.addRowBefore(),
+          deleteColumn: can.deleteColumn(),
+          deleteRow: can.deleteRow(),
+          deleteTable: can.deleteTable()
+        }
       };
     }
   });
   const focusEditor = () => {
     if (!editor.isFocused) editor.commands.focus();
   };
+  function menuProps(label: string, caption: string) {
+    return {
+      label,
+      onCloseAutoFocus: focusEditor,
+      portal: false,
+      trigger: (
+        <EditorButton aria-label={label} aria-haspopup="menu" className="table-menu-trigger" type="button">
+          {caption}
+          <EditorIcon name="chevronDown" />
+        </EditorButton>
+      )
+    };
+  }
+  function menuItem(command: keyof NonNullable<typeof tableState>['actions'], label: string) {
+    return (
+      <EditorDropdownItem
+        danger={command === 'deleteRow' || command === 'deleteColumn'}
+        disabled={!tableState?.actions[command]}
+        label={label}
+        onSelect={() => editor.chain().focus()[command]().run()}
+      >
+        {label}
+      </EditorDropdownItem>
+    );
+  }
   const getTableReference = useCallback(() => {
     const parent = findParentNodeClosestToPos(editor.state.selection.$anchor, (node) => node.type.name === 'table');
     if (!parent) return null;
@@ -207,88 +349,20 @@ export function TableContextMenu({ editor }: { editor: TiptapEditor }) {
       shouldShow={({ editor: currentEditor }) => currentEditor.isEditable && currentEditor.isActive('table')}
       updateDelay={250}
     >
-      <EditorDropdown
-        label="行操作"
-        onCloseAutoFocus={focusEditor}
-        portal={false}
-        trigger={
-          <EditorButton aria-label="行操作" aria-haspopup="menu" className="table-menu-trigger" type="button">
-            行
-            <EditorIcon name="chevronDown" />
-          </EditorButton>
-        }
-      >
-        <EditorDropdownItem
-          disabled={!tableState?.canAddRowBefore}
-          label="在上方插入"
-          onSelect={() => editor.chain().focus().addRowBefore().run()}
-        >
-          在上方插入
-        </EditorDropdownItem>
-        <EditorDropdownItem
-          disabled={!tableState?.canAddRowAfter}
-          label="在下方插入"
-          onSelect={() => editor.chain().focus().addRowAfter().run()}
-        >
-          在下方插入
-        </EditorDropdownItem>
-        <EditorDropdownItem
-          danger
-          disabled={!tableState?.canDeleteRow}
-          label="删除当前行"
-          onSelect={() => editor.chain().focus().deleteRow().run()}
-        >
-          删除当前行
-        </EditorDropdownItem>
+      <EditorDropdown {...menuProps('行操作', '行')}>
+        {menuItem('addRowBefore', '在上方插入')}
+        {menuItem('addRowAfter', '在下方插入')}
+        {menuItem('deleteRow', '删除当前行')}
       </EditorDropdown>
       <EditorSeparator />
-      <EditorDropdown
-        label="列操作"
-        onCloseAutoFocus={focusEditor}
-        portal={false}
-        trigger={
-          <EditorButton aria-label="列操作" aria-haspopup="menu" className="table-menu-trigger" type="button">
-            列
-            <EditorIcon name="chevronDown" />
-          </EditorButton>
-        }
-      >
-        <EditorDropdownItem
-          disabled={!tableState?.canAddColumnBefore}
-          label="在左侧插入"
-          onSelect={() => editor.chain().focus().addColumnBefore().run()}
-        >
-          在左侧插入
-        </EditorDropdownItem>
-        <EditorDropdownItem
-          disabled={!tableState?.canAddColumnAfter}
-          label="在右侧插入"
-          onSelect={() => editor.chain().focus().addColumnAfter().run()}
-        >
-          在右侧插入
-        </EditorDropdownItem>
-        <EditorDropdownItem
-          danger
-          disabled={!tableState?.canDeleteColumn}
-          label="删除当前列"
-          onSelect={() => editor.chain().focus().deleteColumn().run()}
-        >
-          删除当前列
-        </EditorDropdownItem>
+      <EditorDropdown {...menuProps('列操作', '列')}>
+        {menuItem('addColumnBefore', '在左侧插入')}
+        {menuItem('addColumnAfter', '在右侧插入')}
+        {menuItem('deleteColumn', '删除当前列')}
       </EditorDropdown>
       <EditorSeparator />
-      <EditorDropdown
-        label="列对齐"
-        onCloseAutoFocus={focusEditor}
-        portal={false}
-        trigger={
-          <EditorButton aria-label="列对齐" aria-haspopup="menu" className="table-menu-trigger" type="button">
-            对齐
-            <EditorIcon name="chevronDown" />
-          </EditorButton>
-        }
-      >
-        <EditorDropdownRadioGroup>
+      <EditorDropdown {...menuProps('列对齐', '对齐')}>
+        <div role="group">
           {(
             [
               ['left', '左对齐'],
@@ -296,23 +370,21 @@ export function TableContextMenu({ editor }: { editor: TiptapEditor }) {
               ['right', '右对齐']
             ] as const
           ).map(([value, label]) => (
-            <EditorDropdownRadioItem
+            <EditorDropdownChoice
               checked={tableState?.alignment === value}
               key={value}
               label={label}
               onSelect={() => setGfmColumnAlignment(editor, value)}
-            >
-              {label}
-            </EditorDropdownRadioItem>
+            />
           ))}
-        </EditorDropdownRadioGroup>
+        </div>
       </EditorDropdown>
       <EditorSeparator />
       <EditorButton
         aria-label="删除整个表格"
         className="table-delete"
         danger
-        disabled={!tableState?.canDeleteTable}
+        disabled={!tableState?.actions.deleteTable}
         type="button"
         onClick={() => editor.chain().focus().deleteTable().run()}
       >
@@ -477,124 +549,4 @@ export function PollOptionFields({
       </EditorButton>
     </fieldset>
   );
-}
-
-export function LinuxDoGroupChooser({
-  capabilities,
-  error,
-  loading,
-  onChange,
-  onRetry,
-  selected
-}: {
-  capabilities: LinuxDoPollCapabilities | null;
-  error: string;
-  loading: boolean;
-  onChange: (groups: string[]) => void;
-  onRetry: () => void;
-  selected: string[];
-}) {
-  const [query, setQuery] = useState('');
-  const available = capabilities?.groups || [];
-  const availableByName = new Map(available.map((group) => [group.name, group]));
-  const normalizedQuery = query.trim().toLowerCase();
-  const filtered = available.filter((group) =>
-    `${group.displayName}\n${group.name}`.toLowerCase().includes(normalizedQuery)
-  );
-  const displayNameFor = (name: string) => availableByName.get(name)?.displayName || name;
-  const triggerLabel = selected.length
-    ? selected.length === 1
-      ? displayNameFor(selected[0]!)
-      : `已选 ${selected.length} 个用户组`
-    : '选择用户组';
-  return (
-    <div className="tiptap-field group-chooser-field">
-      <span>允许用户组</span>
-      <EditorDropdown
-        label="允许用户组"
-        trigger={
-          <EditorButton
-            aria-label="允许用户组"
-            aria-haspopup="menu"
-            className="group-chooser-trigger"
-            disabled={loading || !capabilities}
-            type="button"
-          >
-            <span>{loading ? '正在加载用户组…' : triggerLabel}</span>
-            <EditorIcon name="chevronDown" />
-          </EditorButton>
-        }
-      >
-        <div className="group-chooser-menu">
-          <div className="expression-search">
-            <EditorIcon name="search" />
-            <EditorInput
-              aria-label="搜索允许用户组"
-              autoComplete="off"
-              placeholder="搜索用户组"
-              type="search"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-            />
-          </div>
-          <div className="group-option-list">
-            {filtered.map((group) => {
-              const checked = selected.includes(group.name);
-              return (
-                <EditorDropdownCheckboxItem
-                  checked={checked}
-                  key={group.id}
-                  label={`${checked ? '取消选择' : '选择'}用户组 ${group.displayName}`}
-                  onSelect={() =>
-                    onChange(checked ? selected.filter((name) => name !== group.name) : [...selected, group.name])
-                  }
-                >
-                  {group.displayName}
-                </EditorDropdownCheckboxItem>
-              );
-            })}
-            {!filtered.length ? <p className="hint">没有匹配的用户组</p> : null}
-          </div>
-        </div>
-      </EditorDropdown>
-      {selected.length ? (
-        <div aria-label="已选用户组" className="group-chip-list">
-          {selected.map((name) => (
-            <EditorButton
-              aria-label={`移除用户组 ${displayNameFor(name)}`}
-              className={`group-chip${availableByName.has(name) ? '' : ' unavailable'}`}
-              key={name}
-              type="button"
-              onClick={() => onChange(selected.filter((group) => group !== name))}
-            >
-              <span>{displayNameFor(name)}</span>
-              {!availableByName.has(name) ? <small>不可用，已保留</small> : null}
-              <EditorIcon name="close" />
-            </EditorButton>
-          ))}
-        </div>
-      ) : null}
-      {error ? (
-        <div className="inline-retry" role="alert">
-          <span>{error}</span>
-          <EditorButton type="button" onClick={onRetry}>
-            重试
-          </EditorButton>
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-export function linuxDoPollCloseParts(close: string) {
-  const date = new Date(close);
-  if (!close || Number.isNaN(date.getTime())) return { date: '', time: '' };
-  const local = new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString();
-  return { date: local.slice(0, 10), time: local.slice(11, 16) };
-}
-
-export function linuxDoPollCloseIso(date: string, time: string) {
-  if (!date) return '';
-  const value = new Date(`${date}T${time || '12:00'}:00`);
-  return Number.isNaN(value.getTime()) ? '' : value.toISOString();
 }

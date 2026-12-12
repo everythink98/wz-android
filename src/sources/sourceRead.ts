@@ -34,116 +34,96 @@ import type {
 import { type Fetcher } from '@/platform/network/request';
 import type { BrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
-import { dispatchSourceRead } from './readAggregation';
-export function getTopic({
-  source,
-  id,
-  topic,
-  fetcher,
-  nodeSeekAuthenticated,
-  nodeSeekUserAgent,
-  discourseAuth,
-  diagnosticTrace,
-  deferNodeSeekReplyPolls,
-  nodeSeekVerifiedTarget,
-  trackVisit,
-  signal,
-  timeoutMs
-}: {
+import { unsupportedSourceRead } from './readAggregation';
+
+type ReadOptions = {
   source: Source;
-  id: string;
-  topic?: Topic;
   fetcher?: Fetcher;
-  nodeSeekAuthenticated?: boolean;
-  nodeSeekUserAgent?: string;
   discourseAuth?: LinuxDoReadAuth;
-  diagnosticTrace?: DiagnosticTrace;
-  deferNodeSeekReplyPolls?: boolean;
-  nodeSeekVerifiedTarget?: NodeSeekOptions['verification'];
-  trackVisit?: boolean;
   signal?: AbortSignal;
   timeoutMs?: number;
-}): Promise<TopicDetail> {
+};
+
+type SiteReadOptions = ReadOptions & {
+  nodeSeekAuthenticated?: boolean;
+  nodeSeekUserAgent?: string;
+};
+
+type TopicReadOptions = SiteReadOptions & {
+  id: string;
+  nodeSeekVerifiedTarget?: NodeSeekOptions['verification'];
+};
+
+export function getTopic(
+  input: TopicReadOptions & {
+    topic?: Topic;
+    diagnosticTrace?: DiagnosticTrace;
+    deferNodeSeekReplyPolls?: boolean;
+    trackVisit?: boolean;
+  }
+): Promise<TopicDetail> {
+  const { source, id, topic, fetcher, signal, timeoutMs } = input;
   if (source === 'yaohuo') {
     if (!topic) throw new Error('妖火详情需要主题上下文');
     return getYaohuoTopicDirect({ topic, yaohuoFetcher: fetcher, signal, timeoutMs });
   }
-  const options = { authenticated: nodeSeekAuthenticated, fetcher, nodeSeekUserAgent, signal, timeoutMs };
   if (isDiscourseSource(source)) {
+    const privateMessage = topic?.isPrivateMessage === true;
+    const trackVisit = input.trackVisit && !privateMessage;
     return getLinuxDoTopic(id, {
-      linuxDoAccess: discourseAuth,
-      expectPrivateMessage: topic?.isPrivateMessage === true,
-      trackVisit: trackVisit && topic?.isPrivateMessage !== true,
-      trackView: trackVisit && topic?.isPrivateMessage !== true,
+      linuxDoAccess: input.discourseAuth,
+      expectPrivateMessage: privateMessage,
+      trackVisit,
+      trackView: trackVisit,
       fetcher,
       signal,
       timeoutMs
     });
   }
-  return dispatchSourceRead<TopicDetail>(source, {
-    nodeseek: () =>
-      getNodeSeekTopic(
-        id,
-        { ...options, deferReplyPolls: deferNodeSeekReplyPolls, verification: nodeSeekVerifiedTarget },
-        diagnosticTrace
-      ),
-    v2ex: () => getV2exTopic(id, options)
-  });
-}
-
-export function getReplies({
-  source,
-  id,
-  categoryId,
-  order,
-  position,
-  limit = source === 'yaohuo' ? 30 : 20,
-  fetcher,
-  nodeSeekAuthenticated,
-  nodeSeekUserAgent,
-  discourseAuth,
-  isPrivateMessage,
-  fillPages,
-  nodeSeekTopicPage,
-  nodeSeekVerifiedTarget,
-  replyCount,
-  signal,
-  timeoutMs
-}: {
-  source: Source;
-  id: string;
-  categoryId?: string;
-  order: ReplyOrder;
-  position: ReplyWindowPosition;
-  limit?: number;
-  fetcher?: Fetcher;
-  nodeSeekAuthenticated?: boolean;
-  nodeSeekUserAgent?: string;
-  discourseAuth?: LinuxDoReadAuth;
-  isPrivateMessage?: boolean;
-  fillPages?: boolean;
-  nodeSeekTopicPage?: NodeSeekTopicReplyPage;
-  nodeSeekVerifiedTarget?: NodeSeekOptions['verification'];
-  replyCount?: number;
-  signal?: AbortSignal;
-  timeoutMs?: number;
-}): Promise<RepliesResponse> {
   const options = {
-    authenticated: nodeSeekAuthenticated,
-    order,
-    position,
-    limit,
+    authenticated: input.nodeSeekAuthenticated,
     fetcher,
-    nodeSeekUserAgent,
-    fillPages,
-    replyCount,
+    nodeSeekUserAgent: input.nodeSeekUserAgent,
     signal,
     timeoutMs
   };
+  if (source === 'v2ex') return getV2exTopic(id, options);
+  if (source === 'nodeseek')
+    return getNodeSeekTopic(
+      id,
+      { ...options, deferReplyPolls: input.deferNodeSeekReplyPolls, verification: input.nodeSeekVerifiedTarget },
+      input.diagnosticTrace
+    );
+  return unsupportedSourceRead(source);
+}
+
+export function getReplies(
+  input: TopicReadOptions & {
+    categoryId?: string;
+    order: ReplyOrder;
+    position: ReplyWindowPosition;
+    limit?: number;
+    isPrivateMessage?: boolean;
+    fillPages?: boolean;
+    nodeSeekTopicPage?: NodeSeekTopicReplyPage;
+    replyCount?: number;
+  }
+): Promise<RepliesResponse> {
+  const {
+    source,
+    id,
+    order,
+    position,
+    limit = source === 'yaohuo' ? 30 : 20,
+    fetcher,
+    replyCount,
+    signal,
+    timeoutMs
+  } = input;
   if (isDiscourseSource(source)) {
     return getLinuxDoReplies(id, {
-      linuxDoAccess: discourseAuth,
-      expectPrivateMessage: isPrivateMessage,
+      linuxDoAccess: input.discourseAuth,
+      expectPrivateMessage: input.isPrivateMessage,
       fetcher,
       limit,
       order,
@@ -152,23 +132,38 @@ export function getReplies({
       timeoutMs
     });
   }
-  return dispatchSourceRead<RepliesResponse>(source, {
-    nodeseek: () =>
-      getNodeSeekReplies(id, { ...options, topicPage: nodeSeekTopicPage, verification: nodeSeekVerifiedTarget }),
-    v2ex: () => getV2exReplies(id, options),
-    yaohuo: () =>
-      getYaohuoRepliesDirect({
-        id,
-        categoryId,
-        order,
-        position,
-        limit,
-        replyCount,
-        yaohuoFetcher: fetcher,
-        signal,
-        timeoutMs
-      })
-  });
+  if (source === 'yaohuo')
+    return getYaohuoRepliesDirect({
+      id,
+      categoryId: input.categoryId,
+      order,
+      position,
+      limit,
+      replyCount,
+      yaohuoFetcher: fetcher,
+      signal,
+      timeoutMs
+    });
+  const options = {
+    authenticated: input.nodeSeekAuthenticated,
+    order,
+    position,
+    limit,
+    fetcher,
+    nodeSeekUserAgent: input.nodeSeekUserAgent,
+    fillPages: input.fillPages,
+    replyCount,
+    signal,
+    timeoutMs
+  };
+  if (source === 'v2ex') return getV2exReplies(id, options);
+  if (source === 'nodeseek')
+    return getNodeSeekReplies(id, {
+      ...options,
+      topicPage: input.nodeSeekTopicPage,
+      verification: input.nodeSeekVerifiedTarget
+    });
+  return unsupportedSourceRead(source);
 }
 
 export function getReply({
@@ -179,138 +174,91 @@ export function getReply({
   discourseAuth,
   signal,
   timeoutMs
-}: {
-  source: Source;
-  id: string;
-  floor: number;
-  fetcher?: Fetcher;
-  discourseAuth?: LinuxDoReadAuth;
-  signal?: AbortSignal;
-  timeoutMs?: number;
-}): Promise<Reply> {
-  if (!isDiscourseSource(source)) {
-    throw new Error('该来源不支持按楼层读取引用');
-  }
-  return getLinuxDoReply(id, floor, {
-    linuxDoAccess: discourseAuth,
-    fetcher,
-    signal,
-    timeoutMs
-  });
+}: ReadOptions & { id: string; floor: number }): Promise<Reply> {
+  if (!isDiscourseSource(source)) throw new Error('该来源不支持按楼层读取引用');
+  return getLinuxDoReply(id, floor, { linuxDoAccess: discourseAuth, fetcher, signal, timeoutMs });
 }
 
-// Local interfaces split the existing canonical profile and activity fields.
-export type UserReadOptions = {
-  source: Source;
-  id: string;
-  username?: string;
-  fetcher?: Fetcher;
-  nodeSeekAuthenticated?: boolean;
-  nodeSeekUserAgent?: string;
-  discourseAuth?: LinuxDoReadAuth;
-  browserFetchIntent?: BrowserFetchIntent;
-  signal?: AbortSignal;
-  timeoutMs?: number;
-};
-type UserActivityReadOptions = Omit<UserReadOptions, 'id' | 'username'> & {
+type UserAccess = SiteReadOptions & { browserFetchIntent?: BrowserFetchIntent };
+export type UserReadOptions = UserAccess & { id: string; username?: string };
+type UserActivityReadOptions = UserAccess & {
   profile: UserDetails;
   cursor?: string | null;
 };
 
 export function getUserDetails(options: UserReadOptions): Promise<UserDetails> {
   const { source, id, username, discourseAuth, nodeSeekAuthenticated, ...request } = options;
-  return dispatchSourceRead(source, {
-    linuxdo: () => getLinuxDoUserDetails(id, username || id, { ...request, linuxDoAccess: discourseAuth }),
-    nodeseek: () => getNodeSeekUserDetails(id, { ...request, authenticated: nodeSeekAuthenticated }),
-    v2ex: () => getV2exUserDetails(id, username || id, request),
-    yaohuo: () => getYaohuoUserDetails(id, username, request)
-  });
+  if (source === 'linuxdo')
+    return getLinuxDoUserDetails(id, username || id, { ...request, linuxDoAccess: discourseAuth });
+  if (source === 'nodeseek') return getNodeSeekUserDetails(id, { ...request, authenticated: nodeSeekAuthenticated });
+  if (source === 'v2ex') return getV2exUserDetails(id, username || id, request);
+  if (source === 'yaohuo') return getYaohuoUserDetails(id, username, request);
+  return unsupportedSourceRead(source);
 }
 
 export function getUserTopics(options: UserActivityReadOptions) {
   const { source, profile, discourseAuth, nodeSeekAuthenticated, ...request } = options;
   if (profile.source !== source) throw new Error('用户活动来源不匹配');
-  return dispatchSourceRead(source, {
-    linuxdo: () => getLinuxDoUserTopics(profile, { ...request, linuxDoAccess: discourseAuth }),
-    nodeseek: () => getNodeSeekUserTopics(profile, { ...request, authenticated: nodeSeekAuthenticated }),
-    v2ex: () => getV2exUserTopics(profile, request),
-    yaohuo: () => getYaohuoUserTopics(profile, request)
-  });
+  if (source === 'linuxdo') return getLinuxDoUserTopics(profile, { ...request, linuxDoAccess: discourseAuth });
+  if (source === 'nodeseek')
+    return getNodeSeekUserTopics(profile, { ...request, authenticated: nodeSeekAuthenticated });
+  if (source === 'v2ex') return getV2exUserTopics(profile, request);
+  if (source === 'yaohuo') return getYaohuoUserTopics(profile, request);
+  return unsupportedSourceRead(source);
 }
 
 export function getUserReplies(options: UserActivityReadOptions) {
   const { source, profile, discourseAuth, nodeSeekAuthenticated, ...request } = options;
   if (profile.source !== source) throw new Error('用户活动来源不匹配');
-  return dispatchSourceRead(source, {
-    linuxdo: () => getLinuxDoUserReplies(profile, { ...request, linuxDoAccess: discourseAuth }),
-    nodeseek: () => getNodeSeekUserReplies(profile, { ...request, authenticated: nodeSeekAuthenticated }),
-    v2ex: () => getV2exUserReplies(profile, request),
-    yaohuo: () => getYaohuoUserReplies(profile, request)
-  });
+  if (source === 'linuxdo') return getLinuxDoUserReplies(profile, { ...request, linuxDoAccess: discourseAuth });
+  if (source === 'nodeseek')
+    return getNodeSeekUserReplies(profile, { ...request, authenticated: nodeSeekAuthenticated });
+  if (source === 'v2ex') return getV2exUserReplies(profile, request);
+  if (source === 'yaohuo') return getYaohuoUserReplies(profile, request);
+  return unsupportedSourceRead(source);
 }
 
-export function getCurrentUserIdentity({
-  source,
-  browserFetchIntent,
-  onHomepageUser,
-  fetcher,
-  discourseAuth,
-  nodeSeekAuthenticated,
-  nodeSeekUserAgent,
-  signal,
-  timeoutMs
-}: {
-  source: Source;
-  fetcher?: Fetcher;
-  discourseAuth?: LinuxDoReadAuth;
-  nodeSeekAuthenticated?: boolean;
-  nodeSeekUserAgent?: string;
-  signal?: AbortSignal;
-  timeoutMs?: number;
-  browserFetchIntent?: NodeSeekOptions['browserFetchIntent'];
-  onHomepageUser?: NonNullable<Parameters<typeof getNodeSeekCurrentUserIdentity>[0]>['onHomepageUser'];
-}): Promise<UserIdentity> {
+export function getCurrentUserIdentity(
+  input: SiteReadOptions & {
+    browserFetchIntent?: NodeSeekOptions['browserFetchIntent'];
+    onHomepageUser?: NonNullable<Parameters<typeof getNodeSeekCurrentUserIdentity>[0]>['onHomepageUser'];
+  }
+): Promise<UserIdentity> {
+  const { source, browserFetchIntent, fetcher, signal, timeoutMs } = input;
   if (isDiscourseSource(source)) {
     return getLinuxDoCurrentUserIdentity({
       browserFetchIntent,
-      linuxDoUserAgent: discourseAuth?.userAgent,
+      linuxDoUserAgent: input.discourseAuth?.userAgent,
       fetcher,
       signal,
       timeoutMs
     });
   }
-  return dispatchSourceRead(source, {
-    nodeseek: () =>
-      getNodeSeekCurrentUserIdentity({
-        browserFetchIntent,
-        onHomepageUser,
-        authenticated: nodeSeekAuthenticated,
-        fetcher,
-        nodeSeekUserAgent,
-        signal,
-        timeoutMs
-      }),
-    v2ex: () => {
-      throw new Error('V2EX 不支持当前登录身份读取');
-    },
-    yaohuo: async () => {
-      const check = await checkYaohuoLoginDirect({
-        yaohuoFetcher: fetcher,
-        signal,
-        timeoutMs
-      });
-      if (check.currentUser) {
-        return check.currentUser;
-      }
-      if (check.loginRequired) {
-        throw Object.assign(new Error(check.message || '妖火登录已失效，请重新登录。'), {
-          source: 'yaohuo',
-          loginRequired: true,
-          reason: check.reason,
-          loginUrl: check.loginUrl
-        });
-      }
-      throw new Error('无法读取当前妖火用户身份，请重新检测妖火登录状态。');
-    }
-  });
+  if (source === 'nodeseek')
+    return getNodeSeekCurrentUserIdentity({
+      browserFetchIntent,
+      onHomepageUser: input.onHomepageUser,
+      authenticated: input.nodeSeekAuthenticated,
+      fetcher,
+      nodeSeekUserAgent: input.nodeSeekUserAgent,
+      signal,
+      timeoutMs
+    });
+  if (source === 'v2ex') throw new Error('V2EX 不支持当前登录身份读取');
+  if (source === 'yaohuo') return readYaohuoIdentity(input);
+  return unsupportedSourceRead(source);
+}
+
+async function readYaohuoIdentity({ fetcher, signal, timeoutMs }: ReadOptions): Promise<UserIdentity> {
+  const check = await checkYaohuoLoginDirect({ yaohuoFetcher: fetcher, signal, timeoutMs });
+  if (check.currentUser) return check.currentUser;
+  if (check.loginRequired) {
+    throw Object.assign(new Error(check.message || '妖火登录已失效，请重新登录。'), {
+      source: 'yaohuo',
+      loginRequired: true,
+      reason: check.reason,
+      loginUrl: check.loginUrl
+    });
+  }
+  throw new Error('无法读取当前妖火用户身份，请重新检测妖火登录状态。');
 }

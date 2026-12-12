@@ -1,5 +1,5 @@
 import type { InfiniteData } from '@tanstack/react-query';
-import type { RepliesResponse, ReplyOrder, ReplyWindowPosition, TopicDetail } from '@/domain/forum/models';
+import type { RepliesResponse, Reply, ReplyOrder, ReplyWindowPosition, TopicDetail } from '@/domain/forum/models';
 import { isDiscourseSource } from '@/domain/forum/sourceCatalog';
 import { replyKey } from '@/domain/forum/feed';
 
@@ -64,38 +64,46 @@ export function cachedReplyPageAt(data: InfiniteData<ReplyPage, ReplyPageParam> 
 }
 
 export function mergedReplyPages(data: InfiniteData<ReplyPage, ReplyPageParam> | undefined) {
-  const seen = new Set<string>();
-  return (
-    data?.pages
-      .flatMap((page) => page.items)
-      .filter((reply) => {
-        const key = replyKey(reply);
-        if (seen.has(key)) return false;
-        seen.add(key);
-        return true;
-      }) ?? []
-  );
+  const seen = new Set<number | string>();
+  const replies: Reply[] = [];
+  for (const page of data?.pages ?? []) {
+    for (const reply of page.items) {
+      const key = reply.commentId ?? replyKey(reply);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      replies.push(reply);
+    }
+  }
+  return replies;
 }
 
-function isLoadedReplyPage(pages: ReplyPage[], candidate: ReplyCursorPosition) {
-  return pages.some((page) => page.requestedPage === candidate.page && page.requestedOffset === candidate.offset);
+type ReplyRequest = Pick<ReplyPage, 'requestedPage' | 'requestedOffset'>;
+
+function unvisitedCursor(
+  current: ReplyRequest,
+  loaded: readonly ReplyRequest[] | undefined,
+  page: number,
+  offset: number | null = null
+): ReplyCursorPosition | undefined {
+  if (current.requestedPage === page && (current.requestedOffset ?? null) === offset) return;
+  if (loaded?.some((item) => item.requestedPage === page && item.requestedOffset === offset)) return;
+  return { kind: 'cursor', page, offset };
 }
 
-export function nextReplyPage(lastPage: ReplyPage, loadedPages: ReplyPage[] = []): ReplyCursorPosition | undefined {
-  const candidate: ReplyCursorPosition | undefined = hasNextReplyPage(lastPage)
-    ? { kind: 'cursor', page: lastPage.nextPage!, offset: lastPage.nextOffset ?? null }
-    : undefined;
-  return candidate && !isLoadedReplyPage(loadedPages, candidate) ? candidate : undefined;
+export function nextReplyPage(
+  last: ReplyRequest & Pick<ReplyPage, 'hasMore' | 'nextPage' | 'nextOffset'>,
+  loaded?: readonly ReplyRequest[]
+) {
+  if (!last.hasMore || !last.nextPage) return;
+  return unvisitedCursor(last, loaded, last.nextPage, last.nextOffset);
 }
 
 export function previousReplyPage(
-  firstPage: ReplyPage,
-  loadedPages: ReplyPage[] = []
-): ReplyCursorPosition | undefined {
-  const candidate: ReplyCursorPosition | undefined = hasPreviousReplyPage(firstPage)
-    ? { kind: 'cursor', page: firstPage.previousPage!, offset: firstPage.previousOffset ?? null }
-    : undefined;
-  return candidate && !isLoadedReplyPage(loadedPages, candidate) ? candidate : undefined;
+  first: ReplyRequest & Pick<ReplyPage, 'previousPage' | 'previousOffset'>,
+  loaded?: readonly ReplyRequest[]
+) {
+  if (!first.previousPage || first.previousPage <= 0) return;
+  return unvisitedCursor(first, loaded, first.previousPage, first.previousOffset);
 }
 
 export function replyEdgePosition(
@@ -106,20 +114,4 @@ export function replyEdgePosition(
   if (!pages.length) return { kind: 'start' };
   const cursor = edge === 'start' ? previousReplyPage(pages[0], pages) : nextReplyPage(pages.at(-1)!, pages);
   return cursor || { kind: 'start' };
-}
-
-export function hasNextReplyPage(page: Partial<ReplyPage>) {
-  return Boolean(
-    page.hasMore &&
-    page.nextPage &&
-    !(page.nextPage === page.requestedPage && (page.nextOffset ?? null) === (page.requestedOffset ?? null))
-  );
-}
-
-export function hasPreviousReplyPage(page: Partial<ReplyPage>) {
-  return Boolean(
-    page.previousPage &&
-    page.previousPage > 0 &&
-    !(page.previousPage === page.requestedPage && (page.previousOffset ?? null) === (page.requestedOffset ?? null))
-  );
 }

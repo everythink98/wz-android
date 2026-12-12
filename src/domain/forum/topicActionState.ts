@@ -1,3 +1,4 @@
+import { mapChanged } from './mapChanged';
 import { positiveInteger } from './numericValues';
 import type { Reply, Source, TopicDetail, TopicPoll } from './models';
 import { prepareReplyContent, prepareTopicContent } from './topicContentSplit';
@@ -86,8 +87,7 @@ export function applyInteractionToTopic<T extends TopicDetail | null>(topic: T, 
 }
 
 export function applyInteractionToReplies(replies: Reply[], patch: InteractionPatch) {
-  const updated = replies.map((reply) => applyInteractionFields(reply, patch));
-  return updated.every((reply, index) => reply === replies[index]) ? replies : updated;
+  return mapChanged(replies, (reply) => applyInteractionFields(reply, patch));
 }
 
 export function applyBookmarkToTopic<T extends TopicDetail | null>(
@@ -132,8 +132,7 @@ function applyPollVoteToPolls(polls: TopicDetail['polls'], patch: PollVotePatch)
   if (!polls?.length) {
     return polls;
   }
-  const selectedIds = new Set(patch.optionIds.map(String));
-  const next = polls.map((poll) => {
+  return mapChanged(polls, (poll) => {
     if (patch.pollPostId && poll.postId !== patch.pollPostId) {
       return poll;
     }
@@ -151,6 +150,7 @@ function applyPollVoteToPolls(polls: TopicDetail['polls'], patch: PollVotePatch)
         ...patch.confirmedPoll
       };
     }
+    const selectedIds = new Set(patch.optionIds.map(String));
     const participantCount =
       typeof poll.participantCount === 'number' && !poll.voted
         ? nextCount(poll.participantCount, 1)
@@ -173,7 +173,6 @@ function applyPollVoteToPolls(polls: TopicDetail['polls'], patch: PollVotePatch)
       })
     };
   });
-  return next.every((poll, index) => poll === polls[index]) ? polls : next;
 }
 
 export function applyPollVoteToTopic<T extends TopicDetail | null>(topic: T, patch: PollVotePatch): T {
@@ -185,11 +184,10 @@ export function applyPollVoteToTopic<T extends TopicDetail | null>(topic: T, pat
 }
 
 export function applyPollVoteToReplies(replies: Reply[], patch: PollVotePatch, source: Source) {
-  const updated = replies.map((reply) => {
+  return mapChanged(replies, (reply) => {
     const polls = applyPollVoteToPolls(reply.polls, patch);
     return polls === reply.polls ? reply : prepareReplyContent({ ...reply, polls }, source);
   });
-  return updated.every((reply, index) => reply === replies[index]) ? replies : updated;
 }
 
 export function discourseBookmarkIdFromActionResult(value: unknown): number | undefined {

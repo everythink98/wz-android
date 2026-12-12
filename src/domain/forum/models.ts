@@ -143,7 +143,7 @@ export interface ReplyTargetAuthor {
   url?: string;
 }
 
-export interface ReplyTarget {
+interface ReplyTarget {
   floor?: number;
   author?: ReplyTargetAuthor;
 }

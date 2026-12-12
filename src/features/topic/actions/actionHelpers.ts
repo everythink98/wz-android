@@ -1,29 +1,15 @@
+import { mapChanged } from '@/domain/forum/mapChanged';
 import type { Reply, Source, Topic, TopicDetail, TopicPoll, UserIdentity } from '@/domain/forum/models';
 import { findReplyLocation } from '@/domain/forum/replyLocation';
 import { sourceSupportsTopicAction } from '@/domain/forum/sourceCatalog';
 import { topicActionStateKey } from '@/domain/forum/topicActionState';
 import { topicKey } from '@/domain/reader/readerData';
+import { markQueryStale } from '@/platform/query/queryEntry';
 import type { InfiniteData, QueryClient, QueryKey } from '@tanstack/react-query';
 import type { ReplyPage, ReplyPageParam } from '../model/replyPagination';
 import type { ReplyEditTarget, ReplyRefreshTarget } from '../model/types';
 
-type TopicActionTopic = Topic | TopicDetail;
-
-export function currentTopicActionTopic(topicDetail: TopicDetail | null, selectedTopic: Topic | null) {
-  return topicDetail || selectedTopic;
-}
-
-export function isNodeSeekActionTopic(
-  topic: TopicActionTopic | null
-): topic is TopicActionTopic & { source: 'nodeseek' } {
-  return topic?.source === 'nodeseek';
-}
-
-export function isYaohuoActionTopic(topic: TopicActionTopic | null): topic is TopicActionTopic & { source: 'yaohuo' } {
-  return topic?.source === 'yaohuo';
-}
-
-export function canSubmitReplyToTopic(topic: TopicActionTopic | null): topic is TopicActionTopic {
+export function canSubmitReplyToTopic(topic: Topic | null): topic is Topic {
   return Boolean(
     topic &&
     sourceSupportsTopicAction(topic.source, 'reply') &&
@@ -31,7 +17,7 @@ export function canSubmitReplyToTopic(topic: TopicActionTopic | null): topic is 
   );
 }
 
-export function canVotePollOnTopic(topic: TopicActionTopic | null): topic is TopicActionTopic {
+export function canVotePollOnTopic(topic: Topic | null): topic is Topic {
   return Boolean(topic && sourceSupportsTopicAction(topic.source, 'vote'));
 }
 
@@ -48,7 +34,9 @@ export function matchesReplyRefreshTarget(reply: Reply, target: ReplyRefreshTarg
 }
 
 export function removeRepliesForRefresh(replies: Reply[], target?: ReplyRefreshTarget) {
-  return target ? replies.filter((reply) => !matchesReplyRefreshTarget(reply, target)) : replies;
+  if (!target) return replies;
+  const keep = replies.filter((reply) => !matchesReplyRefreshTarget(reply, target));
+  return keep.length === replies.length ? replies : keep;
 }
 
 export function replaceConfirmedReplyBody(replies: Reply[], commentId: number, body: Reply, submittedMarkdown: string) {
@@ -67,6 +55,13 @@ export function replaceConfirmedReplyBody(replies: Reply[], commentId: number, b
   );
 }
 
+export function mapReplyPages<Page extends { items: Reply[] }>(pages: Page[], update: (replies: Reply[]) => Reply[]) {
+  return mapChanged(pages, (page) => {
+    const items = update(page.items);
+    return items === page.items ? page : { ...page, items };
+  });
+}
+
 export function updateConfirmedReplyCaches(
   queryClient: QueryClient,
   keys: readonly QueryKey[],
@@ -77,13 +72,10 @@ export function updateConfirmedReplyCaches(
     const state = queryClient.getQueryState<InfiniteData<ReplyPage, ReplyPageParam>>(queryKey);
     if (!state?.data) continue;
     const { data, dataUpdatedAt, isInvalidated } = state;
-    const pages = data.pages.map((page) => {
-      const items = update(page.items);
-      return items === page.items ? page : { ...page, items };
-    });
-    if (pages.every((page, index) => page === data.pages[index])) continue;
+    const pages = mapReplyPages(data.pages, update);
+    if (pages === data.pages) continue;
     queryClient.setQueryData(queryKey, { ...data, pages }, { updatedAt: dataUpdatedAt });
-    if (isInvalidated) void queryClient.invalidateQueries({ queryKey, exact: true, refetchType: 'none' });
+    if (isInvalidated) markQueryStale(queryClient, queryKey);
   }
   if (!quotedReplyKey) return;
   const quote = queryClient.getQueryState<Reply>(quotedReplyKey);
@@ -91,8 +83,7 @@ export function updateConfirmedReplyCaches(
   const [reply] = update([quote.data]);
   if (reply === quote.data) return;
   queryClient.setQueryData(quotedReplyKey, reply, { updatedAt: quote.dataUpdatedAt });
-  if (quote.isInvalidated)
-    void queryClient.invalidateQueries({ queryKey: quotedReplyKey, exact: true, refetchType: 'none' });
+  if (quote.isInvalidated) markQueryStale(queryClient, quotedReplyKey);
 }
 
 export function siteBookmarkActionKey(topic: Pick<Topic, 'id' | 'source'>) {
@@ -142,8 +133,7 @@ export function markCurrentNodeSeekOwnRepliesUnlikable(
   if (!cleanCurrentUserId) {
     return replies;
   }
-  let changed = false;
-  const next = replies.map((reply) => {
+  return mapChanged(replies, (reply) => {
     if (!isCurrentNodeSeekReply(reply, currentUser, cleanCurrentUserId)) {
       return reply;
     }
@@ -151,15 +141,11 @@ export function markCurrentNodeSeekOwnRepliesUnlikable(
     if (reply.canLike === false && reply.canEdit === canEdit) {
       return reply;
     }
-    changed = true;
-    if (canEdit) {
-      return { ...reply, canEdit: true, canLike: false };
-    }
-    const nextReply = { ...reply };
-    if (reply.canEdit !== false) delete nextReply.canEdit;
-    return { ...nextReply, canLike: false };
+    const next = { ...reply, canLike: false };
+    if (canEdit) next.canEdit = true;
+    else if (reply.canEdit !== false) delete next.canEdit;
+    return next;
   });
-  return changed ? next : replies;
 }
 
 export function canEditNodeSeekReply(reply: Reply, memberId?: string | number | null) {

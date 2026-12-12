@@ -19,7 +19,6 @@ import { discoursePostPolicy } from '@/sources/discourse/policy';
 import { notificationPageError, notificationPageQuality } from '@/domain/notifications/notificationQuality';
 import {
   annotateSourceDiagnosticSummary,
-  copySourceDiagnosticSummary,
   mergeSourceDiagnosticSummaries
 } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import type {
@@ -135,14 +134,18 @@ function notificationKind(value: unknown) {
   return typeKinds.get(type) || (knownSystemTypes.has(type) ? 'system' : 'other');
 }
 
-async function fetchSite(options: NotificationAdapterAccess) {
-  return fetchLinuxDoJson<Record<string, unknown>>('/site.json', undefined, {
+function notificationListRequest(options: NotificationAdapterAccess) {
+  return {
     fetcher: options.fetcher,
     linuxDoAccess: { authenticated: true, userAgent: options.userAgent },
     signal: options.signal,
     timeoutMs: options.timeoutMs,
     browserFetchIntent: { owner: 'account', priority: 'background' }
-  });
+  } as const;
+}
+
+async function fetchSite(options: NotificationAdapterAccess) {
+  return fetchLinuxDoJson<Record<string, unknown>>('/site.json', undefined, notificationListRequest(options));
 }
 
 function notificationTypeNames(site: Record<string, unknown>) {
@@ -200,7 +203,7 @@ function discourseCreatedAtMs(value: unknown) {
   return parsed.success ? maxDefined(Date.parse(parsed.data)) : undefined;
 }
 
-function parseNotification(value: unknown, ownUsername?: string): ForumNotification | null {
+function parseNotification(value: unknown, options: NotificationListOptions): ForumNotification | null {
   if (!isRecord(value)) return null;
   const id = text(value, 'id');
   if (!id) return null;
@@ -267,10 +270,11 @@ function parseNotification(value: unknown, ownUsername?: string): ForumNotificat
   } else {
     target = { type: 'information' };
   }
+  const privateEntry = options.categoryId === 'messages' && target.type === 'private-conversation';
   return withoutOwnConversationActor(
     {
       source: 'linuxdo',
-      id,
+      id: privateEntry ? `private-notification:${id}` : id,
       kind,
       actor: {
         name: actorName,
@@ -285,11 +289,32 @@ function parseNotification(value: unknown, ownUsername?: string): ForumNotificat
       target,
       ...(isChatMessageNotification ? { chatNotification: true } : {}),
       ...(chatMessageId ? { chatMessageId } : {}),
-      remoteGroup: String(value.notification_type ?? ''),
+      remoteGroup: privateEntry ? 'private-message-notification' : String(value.notification_type ?? ''),
       remoteReadId: id
     },
-    ownUsername
+    options.username
   );
+}
+
+function parseNotificationRows(
+  groups: unknown[][],
+  options: NotificationListOptions,
+  selectedTypes?: ReadonlyMap<number, string>
+) {
+  const items: ForumNotification[] = [];
+  let filteredCount = 0;
+  for (const rows of groups) {
+    for (const row of rows) {
+      const item = parseNotification(row, options);
+      if (!item) continue;
+      if ((options.unreadOnly && !item.unread) || (selectedTypes && !selectedTypes.has(Number(item.remoteGroup)))) {
+        filteredCount++;
+      } else {
+        items.push(item);
+      }
+    }
+  }
+  return { items, filteredCount };
 }
 
 function decodeNotificationCursor(params: URLSearchParams) {
@@ -339,18 +364,9 @@ async function fetchNotifications(
     ...(options.unreadOnly ? { filter: 'unread' } : {}),
     ...(types ? { filter_by_types: types } : {})
   };
-  return fetchLinuxDoJsonWithMeta<Record<string, unknown>>(
-    '/notifications',
-    params,
-    {
-      fetcher: options.fetcher,
-      linuxDoAccess: { authenticated: true, userAgent: options.userAgent },
-      signal: options.signal,
-      timeoutMs: options.timeoutMs,
-      browserFetchIntent: { owner: 'account', priority: 'background' }
-    },
-    { requireObject: true }
-  );
+  return fetchLinuxDoJsonWithMeta<Record<string, unknown>>('/notifications', params, notificationListRequest(options), {
+    requireObject: true
+  });
 }
 
 const chatTrackingCount = z.number().int().nonnegative();
@@ -401,13 +417,7 @@ async function fetchChatDirectory(options: NotificationAdapterAccess) {
   const { data, responseDateMs } = await fetchLinuxDoJsonWithMeta<Record<string, unknown>>(
     '/chat/api/me/channels',
     undefined,
-    {
-      fetcher: options.fetcher,
-      linuxDoAccess: { authenticated: true, userAgent: options.userAgent },
-      signal: options.signal,
-      timeoutMs: options.timeoutMs,
-      browserFetchIntent: { owner: 'account', priority: 'background' }
-    },
+    notificationListRequest(options),
     { requireObject: true }
   );
   if (!Array.isArray(data.direct_message_channels) || !Array.isArray(data.public_channels)) {
@@ -510,16 +520,35 @@ async function fetchPrivateMessageTopics(options: NotificationListOptions) {
   const username = options.username?.trim();
   if (!username) throw new Error('linux.do 当前账号缺少用户名');
   const path = `/u/${encodeURIComponent(username)}/user-menu-private-messages`;
-  return fetchLinuxDoJson<Record<string, unknown>>(path, undefined, {
-    fetcher: options.fetcher,
-    linuxDoAccess: { authenticated: true, userAgent: options.userAgent },
-    signal: options.signal,
-    timeoutMs: options.timeoutMs,
-    browserFetchIntent: { owner: 'account', priority: 'background' }
-  });
+  return fetchLinuxDoJson<Record<string, unknown>>(path, undefined, notificationListRequest(options));
 }
 
-function privateMessageItems(data: Record<string, unknown>, ownUsername: string, unreadOnly: boolean) {
+function privateConversationActor(
+  topic: Record<string, unknown>,
+  users: ReadonlyMap<string, Record<string, unknown>>,
+  ownUsername: string
+) {
+  const participants = topic.participants;
+  if (!Array.isArray(participants) || !participants.length) {
+    return isRecord(topic.last_poster) ? topic.last_poster : undefined;
+  }
+  // 只有成员资料完整、除自己外恰有一个用户名时，才显示对方身份。
+  let peer: Record<string, unknown> | undefined;
+  let peerName = '';
+  for (const entry of participants) {
+    const user = isRecord(entry) ? users.get(text(entry, 'user_id')) : undefined;
+    if (!user) return undefined;
+    const username = text(user, 'username').toLowerCase();
+    if (!username) return undefined;
+    if (username === ownUsername) continue;
+    if (peerName && peerName !== username) return undefined;
+    peer = user;
+    peerName = username;
+  }
+  return peer;
+}
+
+function privateMessagePage(data: Record<string, unknown>, options: NotificationListOptions): NotificationPage {
   if (
     !Array.isArray(data.topics) ||
     !Array.isArray(data.unread_notifications) ||
@@ -527,55 +556,32 @@ function privateMessageItems(data: Record<string, unknown>, ownUsername: string,
   ) {
     throw new Error('linux.do 私信列表格式不正确');
   }
-  const users = Array.isArray(data.users) ? data.users.filter(isRecord) : [];
-  const userById = new Map(users.map((user) => [text(user, 'id'), user]));
-  let filteredCount = 0;
-  const notifications = [...data.unread_notifications, ...data.read_notifications].flatMap((value) => {
-    const item = parseNotification(value, ownUsername);
-    if (!item) return [];
-    if (unreadOnly && !item.unread) {
-      filteredCount += 1;
-      return [];
-    }
-    if (item.target.type !== 'private-conversation') return [item];
-    return [
-      {
-        ...item,
-        id: `private-notification:${item.id}`,
-        remoteGroup: 'private-message-notification'
-      } satisfies ForumNotification
-    ];
-  });
-  const topics = data.topics.flatMap((value) => {
-    if (!isRecord(value)) return [];
+  const { items, filteredCount: filteredNotifications } = parseNotificationRows(
+    [data.unread_notifications, data.read_notifications],
+    options
+  );
+  let filteredCount = filteredNotifications;
+  const users = new Map<string, Record<string, unknown>>();
+  if (Array.isArray(data.users)) {
+    for (const user of data.users) if (isRecord(user)) users.set(text(user, 'id'), user);
+  }
+  const ownUsername = options.username?.trim().toLowerCase() || '';
+  for (const value of data.topics) {
+    if (!isRecord(value)) continue;
     const id = text(value, 'id');
-    if (!id) return [];
-    const participants = Array.isArray(value.participants) ? value.participants : [];
-    const participantUsers = participants.map((entry) =>
-      isRecord(entry) ? userById.get(text(entry, 'user_id')) : undefined
-    );
-    const peers = new Map(
-      participantUsers.flatMap((user) => {
-        const username = user ? text(user, 'username').toLowerCase() : '';
-        return user && username && username !== ownUsername.toLowerCase() ? [[username, user] as const] : [];
-      })
-    );
-    const participantActor =
-      peers.size === 1 && participantUsers.every((user) => user && text(user, 'username'))
-        ? peers.values().next().value
-        : undefined;
-    const actor =
-      participantActor ?? (!participants.length && isRecord(value.last_poster) ? value.last_poster : undefined);
+    if (!id) continue;
+    const unread = boolean(value.unread) || Number(value.unread_posts) > 0;
+    if (options.unreadOnly && !unread) {
+      filteredCount++;
+      continue;
+    }
+    const actor = privateConversationActor(value, users, ownUsername);
     const actorUsername = actor ? text(actor, 'username') : '';
     const actorName = discourseDisplayName(actor) || actorUsername || '私信会话';
     const avatarTemplate = actor ? text(actor, 'avatar_template') : '';
-    const unread = boolean(value.unread) || Number(value.unread_posts) > 0;
-    if (unreadOnly && !unread) {
-      filteredCount += 1;
-      return [];
-    }
     const createdValue = text(value, 'bumped_at', 'last_posted_at', 'created_at');
-    return [
+    const createdAt = toIsoString(createdValue) || null;
+    items.push(
       withoutOwnConversationActor(
         {
           source: 'linuxdo',
@@ -587,27 +593,33 @@ function privateMessageItems(data: Record<string, unknown>, ownUsername: string,
             ...(avatarTemplate ? { avatarUrl: discourseAvatarUrl(avatarTemplate, LINUXDO_BASE_URL) } : {})
           },
           title: discourseNotificationTitle(value) || '个人信息',
-          createdAt: toIsoString(createdValue) || null,
-          ...(!toIsoString(createdValue) && createdValue ? { displayTime: createdValue } : {}),
+          createdAt: createdAt,
+          ...(!createdAt && createdValue ? { displayTime: createdValue } : {}),
           unread,
           target: { type: 'private-conversation', conversationId: id },
           remoteGroup: 'private-message-topic'
-        } satisfies ForumNotification,
+        },
         ownUsername
       )
-    ];
-  });
-  const items = [...notifications, ...topics];
+    );
+  }
   const candidateCount = data.unread_notifications.length + data.read_notifications.length + data.topics.length;
+  const validCount = items.length + filteredCount;
   return annotateSourceDiagnosticSummary(
-    { items, quality: notificationPageQuality(candidateCount, items.length + filteredCount) },
+    {
+      items,
+      quality: notificationPageQuality(candidateCount, validCount),
+      cursor: null,
+      hasMore: false,
+      historyNotice: '此分类仅展示原站菜单提供的近期私信，不含全部历史会话。'
+    },
     {
       parserVariant: 'discourse-private-messages',
       candidateCount,
-      validCount: items.length + filteredCount,
+      validCount,
       filteredCount,
       isExpectedEmpty: candidateCount === 0,
-      hasDegradation: candidateCount > items.length + filteredCount
+      hasDegradation: candidateCount > validCount
     }
   );
 }
@@ -1059,16 +1071,7 @@ export const linuxDoNotificationAdapter = {
     const limit = Math.max(1, Math.min(60, options.limit || 30));
     if (options.categoryId === 'messages') {
       const data = await fetchPrivateMessageTopics(options);
-      const result = privateMessageItems(data, options.username?.trim() || '', Boolean(options.unreadOnly));
-      return copySourceDiagnosticSummary(
-        {
-          ...result,
-          cursor: null,
-          hasMore: false,
-          historyNotice: '此分类仅展示原站菜单提供的近期私信，不含全部历史会话。'
-        },
-        result
-      );
+      return privateMessagePage(data, options);
     }
     const selectedTypes = await categoryTypes(options.categoryId || 'all', options);
     if (selectedTypes?.size === 0)
@@ -1097,16 +1100,7 @@ export const linuxDoNotificationAdapter = {
         : undefined
     ]);
     const rawRows = notificationRows(data);
-    let filteredCount = 0;
-    const items = rawRows.flatMap((row) => {
-      const item = parseNotification(row, options.username);
-      if (!item) return [];
-      if ((options.unreadOnly && !item.unread) || (selectedTypes && !selectedTypes.has(Number(item.remoteGroup)))) {
-        filteredCount++;
-        return [];
-      }
-      return [item];
-    });
+    const { items, filteredCount } = parseNotificationRows([rawRows], options, selectedTypes);
     const candidateCount = rawRows.length;
     const validCount = items.length + filteredCount;
     const link = data.load_more_notifications;

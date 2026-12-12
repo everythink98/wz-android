@@ -55,8 +55,7 @@ type ControllerOverrides = Partial<Omit<ControllerProps, 'readGateway'>> & {
 async function renderAccountController(overrides: ControllerOverrides = {}) {
   const baseProps: ControllerProps = {
     checkingRequestIdRef: ref(0),
-    clearLinuxDoLoginState: jest.fn(async () => true),
-    clearNodeSeekLoginState: jest.fn(async () => true),
+    clearLoginState: jest.fn(async () => true),
     commitNodeSeekWebViewUserAgent: jest.fn(),
     sessionEpochs: initialForumSessionEpochs,
     linuxDoLevelPlan: confirmedLevelPlan,
@@ -554,10 +553,10 @@ describe('account workflows with canonical identity reconciliation', () => {
   });
 
   it('keeps unknown identity retryable without invoking a logout or clear path', async () => {
-    const clearNodeSeekLoginState = jest.fn(async () => true);
+    const clearLoginState = jest.fn<ControllerProps['clearLoginState']>(async () => true);
     const notify = jest.fn();
     const { hook } = await renderAccountController({
-      clearNodeSeekLoginState,
+      clearLoginState,
       notify,
       reconcileAccountStatus: jest.fn<Parameters<typeof useAccountController>[0]['reconcileAccountStatus']>(
         async () => ({
@@ -573,14 +572,14 @@ describe('account workflows with canonical identity reconciliation', () => {
     });
 
     expect(notify).toHaveBeenCalledWith('network unavailable');
-    expect(clearNodeSeekLoginState).not.toHaveBeenCalled();
+    expect(clearLoginState).not.toHaveBeenCalled();
   });
 
   it('reports confirmed anonymous without invoking a logout command during validation', async () => {
-    const clearNodeSeekLoginState = jest.fn(async () => true);
+    const clearLoginState = jest.fn<ControllerProps['clearLoginState']>(async () => true);
     const notify = jest.fn();
     const { hook } = await renderAccountController({
-      clearNodeSeekLoginState,
+      clearLoginState,
       notify,
       reconcileAccountStatus: jest.fn<Parameters<typeof useAccountController>[0]['reconcileAccountStatus']>(
         async () => ({
@@ -600,7 +599,7 @@ describe('account workflows with canonical identity reconciliation', () => {
     });
 
     expect(notify).toHaveBeenCalledWith('NodeSeek当前未登录。');
-    expect(clearNodeSeekLoginState).not.toHaveBeenCalled();
+    expect(clearLoginState).not.toHaveBeenCalled();
   });
 
   it('ignores a stale result after a newer manual check owns the request', async () => {
@@ -632,26 +631,27 @@ describe('account workflows with canonical identity reconciliation', () => {
   });
 
   it('invokes Cookie clearing only from the explicit NodeSeek clear command', async () => {
-    const clearNodeSeekLoginState = jest.fn(async () => true);
+    const clearLoginState = jest.fn<ControllerProps['clearLoginState']>(async () => true);
     const reload = jest.fn();
     const { hook } = await renderAccountController({
-      clearNodeSeekLoginState,
+      clearLoginState,
       webViewRef: ref({ reload }) as never
     });
 
-    expect(clearNodeSeekLoginState).not.toHaveBeenCalled();
+    expect(clearLoginState).not.toHaveBeenCalled();
     await act(async () => {
       await hook.result.current.clearLogin();
     });
 
-    expect(clearNodeSeekLoginState).toHaveBeenCalledTimes(1);
+    expect(clearLoginState).toHaveBeenCalledTimes(1);
+    expect(clearLoginState).toHaveBeenCalledWith('nodeseek');
     expect(reload).toHaveBeenCalledTimes(1);
   });
 
   it('does not reload a login surface when native Cookie clear is unconfirmed', async () => {
     const reload = jest.fn();
     const { hook } = await renderAccountController({
-      clearNodeSeekLoginState: jest.fn(async () => false),
+      clearLoginState: jest.fn(async () => false),
       webViewRef: ref({ reload }) as never
     });
 
@@ -663,11 +663,11 @@ describe('account workflows with canonical identity reconciliation', () => {
   });
 
   it('resets linux.do views only after an explicit confirmed native clear', async () => {
-    const clearLinuxDoLoginState = jest.fn(async () => true);
+    const clearLoginState = jest.fn<ControllerProps['clearLoginState']>(async () => true);
     const resetLinuxDoLevelState = jest.fn();
     const resetLinuxDoWebView = jest.fn();
     const { hook } = await renderAccountController({
-      clearLinuxDoLoginState,
+      clearLoginState,
       resetLinuxDoLevelState,
       resetLinuxDoWebView
     });
@@ -676,7 +676,8 @@ describe('account workflows with canonical identity reconciliation', () => {
       await hook.result.current.clearLinuxDoCookie();
     });
 
-    expect(clearLinuxDoLoginState).toHaveBeenCalledTimes(1);
+    expect(clearLoginState).toHaveBeenCalledTimes(1);
+    expect(clearLoginState).toHaveBeenCalledWith('linuxdo');
     expect(resetLinuxDoLevelState).toHaveBeenCalledTimes(1);
     expect(resetLinuxDoWebView).toHaveBeenCalledTimes(1);
   });

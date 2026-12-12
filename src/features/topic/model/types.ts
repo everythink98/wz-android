@@ -1,5 +1,7 @@
-import type { Reply, ReplyWindowPosition } from '@/domain/forum/models';
+import type { Reply } from '@/domain/forum/models';
 import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
+
+import type { ReplyCursorPosition } from './replyPagination';
 
 export type ReplyFilter = 'all' | 'author' | 'images';
 
@@ -28,8 +30,6 @@ type ReplyCommentIdRefreshTarget = { kind: 'comment-id'; commentId: number };
 
 export type ReplyRefreshTarget = ReplyCommentIdRefreshTarget | { kind: 'delete-path'; deletePath: string };
 
-type ReplyCursor = Extract<ReplyWindowPosition, { kind: 'cursor' }>;
-
 export type ReplyRefreshCommand =
   | { kind: 'manual'; silent?: boolean }
   | { kind: 'polls'; silent?: boolean }
@@ -42,12 +42,12 @@ export type ReplyRefreshCommand =
       kind: 'edited';
       target: ReplyCommentIdRefreshTarget;
       contentMarkdown: string;
-      position?: ReplyCursor;
+      position?: ReplyCursorPosition;
       silent?: boolean;
     }
   | {
       kind: 'deleted';
       target: ReplyRefreshTarget;
-      position?: ReplyCursor;
+      position?: ReplyCursorPosition;
       silent?: boolean;
     };

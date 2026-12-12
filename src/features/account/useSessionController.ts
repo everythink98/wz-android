@@ -4,6 +4,7 @@ import type { WebViewHttpError } from 'react-native-webview/lib/WebViewTypes';
 import * as SecureStore from 'expo-secure-store';
 import { sanitizeWebViewUserAgent } from '@/platform/android/userAgent';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { initializeRef } from '@/ui/hooks/initializeRef';
 import {
   prepareRequestToSend,
   RequestCanceledError,
@@ -16,15 +17,14 @@ import {
   isBrowserReadPair,
   isNodeSeekRequestUrl,
   isLinuxDoRequestUrl,
-  LinuxDoHiddenBrowserFailureError,
-  type LinuxDoHiddenBrowserFailureReason
+  LinuxDoHiddenBrowserFailureError
 } from '@/sources/browserReadGateway';
 
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { browserFetchIntentFromInit, type BrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { clearManagedLoginCookies } from '@/platform/network/managedCookies';
 import { recoverReadNetworkRuntime } from '@/platform/network/networkProxy';
-import { LEGACY_COOKIE_SNAPSHOT_KEYS } from '@/platform/storage/legacyCookieSnapshotMigration';
+import { legacyCookieSnapshotKeys } from '@/platform/storage/legacyCookieSnapshotMigration';
 import {
   advanceCredentialWriteGeneration,
   createCredentialWriteGate,
@@ -45,25 +45,15 @@ import {
   createBrowserFetchQueue,
   forumBrowserResponse,
   requestHeaderValue,
-  type BrowserFetchQueueRequest
+  type BrowserFetchQueueRequest,
+  type BrowserFetchRequestView
 } from './browserFetchQueue';
+import type { BrowserMessages } from './useHiddenBrowserFetchController';
 import { forumSessionEpochsAfterSourceChange, resetForumSourceQueries } from './sessionQueryOwnership';
 
 const LINUXDO_BROWSER_FETCH_TIMEOUT_MS = 15000;
 
-export type NodeSeekBrowserFetchRequest = {
-  id: number;
-  url: string;
-  userAgent?: string;
-  owner?: BrowserFetchIntent['owner'];
-};
-
-export type LinuxDoBrowserFetchRequest = {
-  id: number;
-  url: string;
-  userAgent?: string;
-  owner?: BrowserFetchIntent['owner'];
-};
+type BrowserSource = 'nodeseek' | 'linuxdo';
 
 type PendingBrowserFetchRequest = BrowserFetchQueueRequest & {
   diagnosticTrace: DiagnosticTrace;
@@ -151,109 +141,89 @@ export function useSessionController({
   notify: (message: string) => void;
   onSiteSessionEvent?: (event: ScopedSiteSessionEvent) => void;
 }) {
-  const nodeSeekBrowserFetchIdRef = useRef(0);
-  const linuxDoBrowserFetchIdRef = useRef(0);
-  const [nodeSeekBrowserFetchRequest, setNodeSeekBrowserFetchRequest] = useState<NodeSeekBrowserFetchRequest | null>(
-    null
-  );
-  const [linuxDoBrowserFetchRequest, setLinuxDoBrowserFetchRequest] = useState<LinuxDoBrowserFetchRequest | null>(null);
-  const nodeSeekCredentialGateRef = useRef(createCredentialWriteGate());
-  const linuxDoCredentialGateRef = useRef(createCredentialWriteGate());
-  const yaohuoCredentialGateRef = useRef(createCredentialWriteGate());
+  const browserFetchIds = useRef({ nodeseek: 0, linuxdo: 0 });
+  const [nodeSeekBrowserFetchRequest, setNodeSeekBrowserFetchRequest] = useState<BrowserFetchRequestView | null>(null);
+  const [linuxDoBrowserFetchRequest, setLinuxDoBrowserFetchRequest] = useState<BrowserFetchRequestView | null>(null);
+  const [credentialGates] = useState(() => ({
+    nodeseek: createCredentialWriteGate(),
+    linuxdo: createCredentialWriteGate(),
+    yaohuo: createCredentialWriteGate()
+  }));
   const [forumSessionEpochs, setForumSessionEpochs] = useState(forumSessionEpochsRef.current);
-  const browserLifetimeRef = useRef(new AbortController());
   const browserWebViewRefs = useCommittedRef({
-    linuxDo: linuxDoBrowserWebViewRef,
-    nodeSeek: nodeSeekBrowserWebViewRef
+    linuxdo: linuxDoBrowserWebViewRef,
+    nodeseek: nodeSeekBrowserWebViewRef
   });
-  const createBrowserQueues = useCallback(
-    () => ({
-      nodeSeek: createBrowserFetchQueue<PendingBrowserFetchRequest>({
-        canStart: (request) =>
-          !browserLifetimeRef.current.signal.aborted &&
-          request.credentialGeneration === nodeSeekCredentialGateRef.current.generation,
+  const createBrowserSession = useCallback(() => {
+    const lifetime = new AbortController();
+    const callbacks = (source: BrowserSource) => ({
+      canStart: (request: PendingBrowserFetchRequest) =>
+        !lifetime.signal.aborted && isCredentialWriteCurrent(credentialGates[source], request.credentialGeneration),
+      onQueued: (request: PendingBrowserFetchRequest, queueLength: number) =>
+        markDiagnosticStage(request.diagnosticTrace, 'guard', {
+          source,
+          channel: 'webview',
+          state: 'queued',
+          queueLength
+        }),
+      onStarted: (request: PendingBrowserFetchRequest, queueLength: number) =>
+        markDiagnosticStage(request.diagnosticTrace, 'transport', {
+          source,
+          channel: 'webview',
+          state: 'active',
+          queueLength
+        }),
+      stopLoading: () => browserWebViewRefs.current[source].current?.stopLoading()
+    });
+    const queues = {
+      nodeseek: createBrowserFetchQueue<PendingBrowserFetchRequest>({
+        ...callbacks('nodeseek'),
         onActiveRequest: setNodeSeekBrowserFetchRequest,
-        onQueued: (request, queueLength) =>
-          markDiagnosticStage(request.diagnosticTrace, 'guard', {
-            source: 'nodeseek',
-            channel: 'webview',
-            state: 'queued',
-            queueLength
-          }),
-        onStarted: (request, queueLength) =>
-          markDiagnosticStage(request.diagnosticTrace, 'transport', {
-            source: 'nodeseek',
-            channel: 'webview',
-            state: 'active',
-            queueLength
-          }),
-        stopLoading: () => browserWebViewRefs.current.nodeSeek.current?.stopLoading(),
         documentTimeoutMs: NODESEEK_ACCOUNT_DOCUMENT_TIMEOUT_MS,
         timeoutMs: NODESEEK_BROWSER_FETCH_TIMEOUT_MS,
         timeoutMessage: 'NodeSeek 页面读取超时'
       }),
-      linuxDo: createBrowserFetchQueue<PendingBrowserFetchRequest>({
-        canStart: (request) =>
-          !browserLifetimeRef.current.signal.aborted &&
-          request.credentialGeneration === linuxDoCredentialGateRef.current.generation,
+      linuxdo: createBrowserFetchQueue<PendingBrowserFetchRequest>({
+        ...callbacks('linuxdo'),
         onActiveRequest: setLinuxDoBrowserFetchRequest,
-        onQueued: (request, queueLength) =>
-          markDiagnosticStage(request.diagnosticTrace, 'guard', {
-            source: 'linuxdo',
-            channel: 'webview',
-            state: 'queued',
-            queueLength
-          }),
-        onStarted: (request, queueLength) =>
-          markDiagnosticStage(request.diagnosticTrace, 'transport', {
-            source: 'linuxdo',
-            channel: 'webview',
-            state: 'active',
-            queueLength
-          }),
-        stopLoading: () => browserWebViewRefs.current.linuxDo.current?.stopLoading(),
         timeoutMs: LINUXDO_BROWSER_FETCH_TIMEOUT_MS,
         timeoutMessage: 'linux.do 页面读取超时'
       })
-    }),
-    [browserWebViewRefs]
-  );
-  const [browserQueuesRef] = useState(() => ({ current: createBrowserQueues() }));
+    };
+    return { lifetime, queues };
+  }, [browserWebViewRefs, credentialGates]);
+  const browserSessionRef = useRef<ReturnType<typeof createBrowserSession>>(null);
+  initializeRef(browserSessionRef, createBrowserSession);
   useEffect(() => {
-    if (browserLifetimeRef.current.signal.aborted) {
-      browserLifetimeRef.current = new AbortController();
-      browserQueuesRef.current = createBrowserQueues();
+    if (browserSessionRef.current.lifetime.signal.aborted) {
+      browserSessionRef.current = createBrowserSession();
       setNodeSeekBrowserFetchRequest(null);
       setLinuxDoBrowserFetchRequest(null);
     }
-    const lifetime = browserLifetimeRef.current;
-    const queues = browserQueuesRef.current;
+    const { lifetime, queues } = browserSessionRef.current;
     return () => {
       lifetime.abort();
       const failures: unknown[] = [];
-      try {
-        queues.nodeSeek.dispose();
-      } catch (error) {
-        failures.push(error);
-      }
-      try {
-        queues.linuxDo.dispose();
-      } catch (error) {
-        failures.push(error);
+      for (const queue of Object.values(queues)) {
+        try {
+          queue.dispose();
+        } catch (error) {
+          failures.push(error);
+        }
       }
       if (failures.length === 1) throw failures[0];
       if (failures.length > 1) throw new AggregateError(failures, '隐藏浏览器请求清理失败');
     };
-  }, [browserWebViewRefs, createBrowserQueues]);
+  }, [browserSessionRef, createBrowserSession]);
   const ownBrowserFetch = useCallback(
     (fetcher: Fetcher): Fetcher =>
       (input, init) => {
-        const lifetime = browserLifetimeRef.current.signal;
+        const lifetime = browserSessionRef.current.lifetime.signal;
         return withRequestBeforeSend(fetcher, () => {
           if (lifetime.aborted) throw new RequestCanceledError();
         })(input, init);
       },
-    []
+    [browserSessionRef]
   );
 
   const commitAccountStatusChange = useCallback((site: SessionSite) => {
@@ -294,21 +264,15 @@ export function useSessionController({
     [dispatchSiteSessionEvent]
   );
 
-  const nodeSeekFetchWithWebView: Fetcher = useCallback(
-    async (input, init) => {
-      const url = String(input);
-      if (!isNodeSeekRequestUrl(url)) {
-        return defaultFetcher(input, init);
-      }
-      const userAgent = requestHeaderValue(init?.headers, 'User-Agent');
-      return new Promise<Response>((resolve, reject) => {
-        const id = ++nodeSeekBrowserFetchIdRef.current;
+  const enqueueBrowserFetch = useCallback(
+    (source: BrowserSource, id: number, url: string, userAgent: string | undefined, init?: RequestInit) =>
+      new Promise<Response>((resolve, reject) => {
         const browserFetchIntent = browserFetchIntentFromInit(init);
         const inheritedTrace = diagnosticTraceForRequest(init);
         const diagnosticTrace =
           inheritedTrace ||
           beginDiagnosticTrace('webview', 'browser-fetch', {
-            source: 'nodeseek',
+            source,
             channel: 'webview',
             ...diagnosticBrowserIntent(browserFetchIntent)
           });
@@ -320,36 +284,35 @@ export function useSessionController({
           diagnosticOwnsTrace: !inheritedTrace,
           resolve,
           reject: (error) => {
-            finishBrowserFetchFailure(diagnosticTrace, !inheritedTrace, 'nodeseek', error);
+            finishBrowserFetchFailure(diagnosticTrace, !inheritedTrace, source, error);
             reject(error);
           },
-          credentialGeneration: nodeSeekCredentialGateRef.current.generation,
+          credentialGeneration: credentialGates[source].generation,
           browserFetchIntent,
-          beforeSend: () => {
-            prepareRequestToSend(init);
-          },
+          beforeSend: () => prepareRequestToSend(init),
           abortSignal: init?.signal || undefined
         };
-        browserQueuesRef.current.nodeSeek.enqueue(request);
-      });
+        browserSessionRef.current.queues[source].enqueue(request);
+      }),
+    [browserSessionRef, credentialGates]
+  );
+
+  const nodeSeekFetchWithWebView: Fetcher = useCallback(
+    async (input, init) => {
+      const url = String(input);
+      if (!isNodeSeekRequestUrl(url)) return defaultFetcher(input, init);
+      const userAgent = requestHeaderValue(init?.headers, 'User-Agent');
+      return enqueueBrowserFetch('nodeseek', ++browserFetchIds.current.nodeseek, url, userAgent, init);
     },
-    [defaultFetcher]
+    [defaultFetcher, enqueueBrowserFetch]
   );
 
   const completeNodeSeekBrowserFetch = useCallback(
-    async (data: {
-      id?: number;
-      url?: string;
-      html?: string;
-      userAgent?: string;
-      challenge?: boolean;
-      error?: string;
-      httpErrorStatus?: number;
-    }) => {
-      browserQueuesRef.current.nodeSeek.complete(data.id, (current) => {
+    async (data: BrowserMessages['nodeseek-browser-fetch']) => {
+      browserSessionRef.current.queues.nodeseek.complete(data.id, (current) => {
         if (!data.url || !isBrowserReadPair('nodeseek', data.url, current.url))
           throw new Error('NodeSeek 页面跳转到外部地址，已停止读取');
-        if (current.credentialGeneration !== nodeSeekCredentialGateRef.current.generation)
+        if (!isCredentialWriteCurrent(credentialGates.nodeseek, current.credentialGeneration))
           throw new Error('请求已取消');
         if (data.error) throw new Error(data.error);
         const userAgent = sanitizeWebViewUserAgent(data.userAgent);
@@ -369,70 +332,44 @@ export function useSessionController({
         );
       });
     },
-    [commitNodeSeekWebViewUserAgent]
+    [browserSessionRef, commitNodeSeekWebViewUserAgent, credentialGates]
   );
 
   const failNodeSeekBrowserFetchById = useCallback(
     (requestId: number, message: string, options: { skipStopLoading?: boolean } = {}) => {
-      browserQueuesRef.current.nodeSeek.cancel(requestId, message, options);
+      browserSessionRef.current.queues.nodeseek.cancel(requestId, message, options);
     },
-    []
+    [browserSessionRef]
   );
 
-  const markNodeSeekBrowserFetchHttpError = useCallback((requestId: number, statusCode?: number) => {
-    browserQueuesRef.current.nodeSeek.markHttpError(requestId, statusCode);
-  }, []);
+  const markNodeSeekBrowserFetchHttpError = useCallback(
+    (requestId: number, statusCode?: number) => {
+      browserSessionRef.current.queues.nodeseek.markHttpError(requestId, statusCode);
+    },
+    [browserSessionRef]
+  );
 
-  const markNodeSeekAccountHomeLoaded = useCallback((requestId: number) => {
-    browserQueuesRef.current.nodeSeek.documentLoaded(requestId);
-  }, []);
+  const markNodeSeekAccountHomeLoaded = useCallback(
+    (requestId: number) => {
+      browserSessionRef.current.queues.nodeseek.documentLoaded(requestId);
+    },
+    [browserSessionRef]
+  );
 
   const cancelLinuxDoBrowserHandoff = useCallback(() => {
-    advanceCredentialWriteGeneration(linuxDoCredentialGateRef.current);
-    const queue = browserQueuesRef.current.linuxDo;
+    advanceCredentialWriteGeneration(credentialGates.linuxdo);
+    const queue = browserSessionRef.current.queues.linuxdo;
     if (queue.active) queue.cancel(queue.active.id, '账号页面交接，请求已取消');
-  }, []);
+  }, [browserSessionRef, credentialGates]);
 
   const linuxDoFetchWithWebView: Fetcher = useCallback(
     async (input, init) => {
       const url = String(input);
-      if (!isLinuxDoRequestUrl(url)) {
-        return defaultFetcher(input, init);
-      }
-      return new Promise<Response>((resolve, reject) => {
-        const id = ++linuxDoBrowserFetchIdRef.current;
-        const userAgent = requestHeaderValue(init?.headers, 'User-Agent');
-        const browserFetchIntent = browserFetchIntentFromInit(init);
-        const inheritedTrace = diagnosticTraceForRequest(init);
-        const diagnosticTrace =
-          inheritedTrace ||
-          beginDiagnosticTrace('webview', 'browser-fetch', {
-            source: 'linuxdo',
-            channel: 'webview',
-            ...diagnosticBrowserIntent(browserFetchIntent)
-          });
-        const request: PendingBrowserFetchRequest = {
-          id,
-          url,
-          userAgent,
-          diagnosticTrace,
-          diagnosticOwnsTrace: !inheritedTrace,
-          resolve,
-          reject: (error) => {
-            finishBrowserFetchFailure(diagnosticTrace, !inheritedTrace, 'linuxdo', error);
-            reject(error);
-          },
-          credentialGeneration: linuxDoCredentialGateRef.current.generation,
-          browserFetchIntent,
-          beforeSend: () => {
-            prepareRequestToSend(init);
-          },
-          abortSignal: init?.signal || undefined
-        };
-        browserQueuesRef.current.linuxDo.enqueue(request);
-      });
+      if (!isLinuxDoRequestUrl(url)) return defaultFetcher(input, init);
+      const id = ++browserFetchIds.current.linuxdo;
+      return enqueueBrowserFetch('linuxdo', id, url, requestHeaderValue(init?.headers, 'User-Agent'), init);
     },
-    [defaultFetcher]
+    [defaultFetcher, enqueueBrowserFetch]
   );
 
   const nodeSeekFetchWithWebViewFallback = useMemo(
@@ -463,19 +400,12 @@ export function useSessionController({
   );
 
   const completeLinuxDoBrowserFetch = useCallback(
-    async (data: {
-      id?: number;
-      url?: string;
-      body?: string;
-      userAgent?: string;
-      challenge?: boolean;
-      error?: string;
-      failureReason?: LinuxDoHiddenBrowserFailureReason;
-    }) => {
-      browserQueuesRef.current.linuxDo.complete(data.id, (current) => {
+    async (data: BrowserMessages['linuxdo-browser-fetch']) => {
+      browserSessionRef.current.queues.linuxdo.complete(data.id, (current) => {
         if (!data.url || !isBrowserReadPair('linuxdo', data.url, current.url))
           throw new Error('linux.do 页面跳转到外部地址，已停止读取');
-        if (current.credentialGeneration !== linuxDoCredentialGateRef.current.generation) throw new Error('请求已取消');
+        if (!isCredentialWriteCurrent(credentialGates.linuxdo, current.credentialGeneration))
+          throw new Error('请求已取消');
         if (data.error)
           throw data.failureReason
             ? new LinuxDoHiddenBrowserFailureError(data.failureReason, data.error)
@@ -496,19 +426,19 @@ export function useSessionController({
         else current.resolve(forumBrowserResponse(data.body || '', false, current.httpErrorStatus, data.url));
       });
     },
-    [commitLinuxDoWebViewUserAgent]
+    [browserSessionRef, commitLinuxDoWebViewUserAgent, credentialGates]
   );
 
   const failLinuxDoBrowserFetchById = useCallback(
     (requestId: number, message: string, options: { skipStopLoading?: boolean } = {}) => {
-      browserQueuesRef.current.linuxDo.cancel(requestId, message, options);
+      browserSessionRef.current.queues.linuxdo.cancel(requestId, message, options);
     },
-    []
+    [browserSessionRef]
   );
 
   const markLinuxDoBrowserFetchHttpError = useCallback(
     (requestId: number, error?: WebViewHttpError) => {
-      const current = browserQueuesRef.current.linuxDo.markHttpError(requestId, error?.statusCode);
+      const current = browserSessionRef.current.queues.linuxdo.markHttpError(requestId, error?.statusCode);
       if (!current || !error) return;
       markDiagnosticStage(current.diagnosticTrace, 'transport', {
         source: 'linuxdo',
@@ -527,18 +457,13 @@ export function useSessionController({
         void completeLinuxDoBrowserFetch({ id: requestId, url: error.url, body: '' });
       }
     },
-    [completeLinuxDoBrowserFetch]
+    [browserSessionRef, completeLinuxDoBrowserFetch]
   );
 
   const clearManagedLoginState = useCallback(
-    async (source: 'linuxdo' | 'nodeseek' | 'yaohuo', isAccountCurrent: () => boolean = () => true) => {
+    async (source: SessionSite, isAccountCurrent: () => boolean = () => true) => {
       const trace = beginDiagnosticTrace('credential', 'clear', { source });
-      const gate =
-        source === 'nodeseek'
-          ? nodeSeekCredentialGateRef.current
-          : source === 'linuxdo'
-            ? linuxDoCredentialGateRef.current
-            : yaohuoCredentialGateRef.current;
+      const gate = credentialGates[source];
       const sessionEpoch = forumSessionEpochsRef.current[source];
       const generation = gate.generation + 1;
       const isCurrent = () =>
@@ -559,20 +484,14 @@ export function useSessionController({
           finishDiagnosticTrace(trace, 'stale', { source, reason: 'stale' });
           return false;
         }
-        const legacyKeys =
-          source === 'nodeseek'
-            ? LEGACY_COOKIE_SNAPSHOT_KEYS.slice(0, 2)
-            : source === 'linuxdo'
-              ? LEGACY_COOKIE_SNAPSHOT_KEYS.slice(2, 3)
-              : LEGACY_COOKIE_SNAPSHOT_KEYS.slice(3);
+        const legacyKeys = legacyCookieSnapshotKeys(source);
         const cleanup = await Promise.allSettled(legacyKeys.map((key) => SecureStore.deleteItemAsync(key)));
         if (!isCurrent()) {
           finishDiagnosticTrace(trace, 'stale', { source, reason: 'stale' });
           return false;
         }
         const legacyCleanupFailed = cleanup.some((result) => result.status === 'rejected');
-        const event: SiteSessionEvent = { type: 'cleared' };
-        dispatchSiteSessionEvent({ ...event, site: source });
+        dispatchSiteSessionEvent({ type: 'cleared', site: source });
         finishDiagnosticTrace(trace, legacyCleanupFailed ? 'partial' : 'success', {
           source,
           ...(legacyCleanupFailed ? { reason: 'storage_error' } : {})
@@ -595,33 +514,17 @@ export function useSessionController({
         throw error;
       }
     },
-    [dispatchSiteSessionEvent, forumSessionEpochsRef, notify]
-  );
-
-  const clearNodeSeekLoginState = useCallback(
-    (isCurrent?: () => boolean) => clearManagedLoginState('nodeseek', isCurrent),
-    [clearManagedLoginState]
-  );
-  const clearLinuxDoLoginState = useCallback(
-    (isCurrent?: () => boolean) => clearManagedLoginState('linuxdo', isCurrent),
-    [clearManagedLoginState]
-  );
-  const clearYaohuoLoginState = useCallback(
-    (isCurrent?: () => boolean) => clearManagedLoginState('yaohuo', isCurrent),
-    [clearManagedLoginState]
+    [credentialGates, dispatchSiteSessionEvent, forumSessionEpochsRef, notify]
   );
 
   return {
     cancelLinuxDoBrowserHandoff,
-    clearNodeSeekLoginState,
-    clearLinuxDoLoginState,
-    clearYaohuoLoginState,
+    clearManagedLoginState,
     commitAccountStatusChange,
     completeLinuxDoBrowserFetch,
     completeNodeSeekBrowserFetch,
     failLinuxDoBrowserFetchById,
     failNodeSeekBrowserFetchById,
-    dispatchSiteSessionEvent,
     forumFetchWithWebViewFallback,
     nodeSeekFetchWithWebViewFallback,
     forumSessionEpochs,

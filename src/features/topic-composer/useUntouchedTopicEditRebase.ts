@@ -1,4 +1,4 @@
-import { topicDraftInputSnapshot } from '@/domain/forum/topicDraftSchema';
+import { captureTopicDraftInput } from '@/domain/forum/topicDraftSchema';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   topicDraftTarget,
@@ -13,6 +13,7 @@ import { errorMessage } from '@/platform/network/errors';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { readTopicDraftAndAttempt } from '@/platform/persistence/topicDrafts';
 import { RequestCanceledError } from '@/platform/network/request';
+import { isUnresolvedSubmission, restoredSubmission } from './topicDraftState';
 import { TopicDraftConflictError } from './useTopicDraftPersistence';
 
 type RemoteEditReplacement = {
@@ -46,9 +47,9 @@ export function useUntouchedTopicEditRebase(input: {
   setError(message: string): void;
 }) {
   const owner = useCommittedRef(input);
-  const baselineRef = useRef<{ draft: TopicDraft; snapshot: string } | null>(null);
+  const baselineRef = useRef<{ draft: TopicDraft; matches: (draft: TopicDraft) => boolean } | null>(null);
   const retainBaseline = useCallback((draft: TopicDraft | null) => {
-    baselineRef.current = draft ? { draft, snapshot: topicDraftInputSnapshot(draft) } : null;
+    baselineRef.current = draft ? { draft, matches: captureTopicDraftInput(draft) } : null;
   }, []);
   const hasBaseline = useCallback(
     (draft: TopicDraft | null) => Boolean(draft && baselineRef.current?.draft.id === draft.id),
@@ -65,29 +66,26 @@ export function useUntouchedTopicEditRebase(input: {
   const storedForReplacement = useCallback(
     (
       previous: TopicDraft,
-      snapshot: string,
+      matchesInput: (draft: TopicDraft) => boolean,
       observed: Awaited<ReturnType<typeof readTopicDraftAndAttempt>>,
       phase: 'before-editor' | 'editor-ready'
     ) => {
       const { stored, attempt } = observed;
-      if (attempt?.status === 'sending' || attempt?.status === 'unknown') {
+      if (isUnresolvedSubmission(attempt)) {
         owner.current.installAttempt(attempt);
         return null;
       }
-      const matches = Boolean(stored && topicDraftInputSnapshot(stored) === snapshot);
-      const receipt = attempt?.draftId === previous.id ? attempt : null;
-      if (
-        (matches || phase === 'before-editor') &&
-        receipt &&
-        (receipt.status !== 'saved' || receipt.revision === previous.revision)
-      )
-        owner.current.showReconciledAttempt(receipt);
+      const matches = stored && matchesInput(stored);
+      const receipt = restoredSubmission(previous, attempt);
+      if (receipt && (matches || phase === 'before-editor')) owner.current.showReconciledAttempt(receipt);
       if (!matches) {
         owner.current.onStorageConflict(previous.id);
         owner.current.setError(new TopicDraftConflictError().message);
       }
-      if (!matches || receipt) retainBaseline(null);
-      return matches && !receipt ? stored : null;
+      // Even a saved receipt for an older revision prevents replacing the local draft.
+      if (matches && attempt?.draftId !== previous.id) return stored;
+      retainBaseline(null);
+      return null;
     },
     [owner, retainBaseline]
   );
@@ -144,12 +142,7 @@ export function useUntouchedTopicEditRebase(input: {
           topicDraftTarget(previous)
         );
         if (!validateRemoteLift(request)) return;
-        const stored = storedForReplacement(
-          previous,
-          topicDraftInputSnapshot(request.stored),
-          observed,
-          'editor-ready'
-        );
+        const stored = storedForReplacement(previous, captureTopicDraftInput(request.stored), observed, 'editor-ready');
         if (stored) {
           retainBaseline(null);
           owner.current.installRebasedDraft(request.draft, stored);
@@ -215,7 +208,7 @@ export function useUntouchedTopicEditRebase(input: {
           current &&
           current.id === baseline.draft.id &&
           current.revision === baseline.draft.revision &&
-          topicDraftInputSnapshot(current) === baseline.snapshot
+          baseline.matches(current)
         )
           return current;
         localEditWins(current, editing);
@@ -228,7 +221,7 @@ export function useUntouchedTopicEditRebase(input: {
       if (baselineRef.current !== baseline) return;
       const previous = currentUnchanged();
       if (!previous) return;
-      const stored = storedForReplacement(previous, baseline.snapshot, observed, 'before-editor');
+      const stored = storedForReplacement(previous, baseline.matches, observed, 'before-editor');
       if (!stored) return;
       const draft = draftFromTopicEdit(editing, stored);
       if (!(await stageRemoteLift({ previous, draft, stored, origin: { kind: 'rules', signal } })))

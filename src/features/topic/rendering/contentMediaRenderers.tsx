@@ -428,20 +428,8 @@ export function createContentMediaRenderers({
     const referrerPolicy = normalizeMediaReferrerPolicy(attributes.referrerpolicy);
     const contentWidth = useForumContentWidth();
     const size = inlineForumImageDisplaySize(attributes, settings.fontScale, contentWidth);
-    if (!src) {
-      return fallbackSrc ? (
-        <ManagedTopicMediaImage
-          contentFit="contain"
-          kind="sticker"
-          mediaContext={mediaContext}
-          nodeSeekMediaUserAgent={nodeSeekMediaUserAgent}
-          referrerPolicy={referrerPolicy}
-          src={fallbackSrc}
-          style={[htmlRendererStyles.inlineForumImage, size, boundarySpacing]}
-        />
-      ) : null;
-    }
-    if (!isVideoStickerUrl(src)) {
+    if (!src && !fallbackSrc) return null;
+    if (!src || !isVideoStickerUrl(src)) {
       return (
         <ManagedTopicMediaImage
           contentFit="contain"
@@ -449,7 +437,7 @@ export function createContentMediaRenderers({
           mediaContext={mediaContext}
           nodeSeekMediaUserAgent={nodeSeekMediaUserAgent}
           referrerPolicy={referrerPolicy}
-          src={src}
+          src={src || fallbackSrc}
           style={[htmlRendererStyles.inlineForumImage, size, boundarySpacing]}
         />
       );
@@ -469,49 +457,32 @@ export function createContentMediaRenderers({
     );
   };
 
-  const ForumVideoRenderer: CustomBlockRenderer = (props) => {
-    const boundarySpacing = useContentBoundarySpacing(props.tnode);
-    const attributes = props.tnode.attributes || {};
-    const src = attributes.src || '';
-    const referrerPolicy = normalizeMediaReferrerPolicy(attributes.referrerpolicy);
-    if (!src) {
-      return null;
-    }
-    return (
-      <ManagedTopicContentVideo
-        key={`${mediaSessionIdentity}:${src}`}
-        boundarySpacing={boundarySpacing}
-        mediaContext={mediaContext}
-        nodeSeekMediaUserAgent={nodeSeekMediaUserAgent}
-        poster={attributes.poster}
-        contentType={attributes['data-stream-type'] === 'hls' ? 'hls' : undefined}
-        referrerPolicy={referrerPolicy}
-        src={src}
-        theme={theme}
-      />
-    );
-  };
-
-  const ForumAudioRenderer: CustomBlockRenderer = (props) => {
-    const boundarySpacing = useContentBoundarySpacing(props.tnode);
-    const attributes = props.tnode.attributes || {};
-    const src = attributes.src || '';
-    const referrerPolicy = normalizeMediaReferrerPolicy(attributes.referrerpolicy);
-    if (!src) {
-      return null;
-    }
-    return (
-      <ManagedTopicContentAudio
-        key={`${mediaSessionIdentity}:${src}`}
-        boundarySpacing={boundarySpacing}
-        mediaContext={mediaContext}
-        nodeSeekMediaUserAgent={nodeSeekMediaUserAgent}
-        referrerPolicy={referrerPolicy}
-        src={src}
-        theme={theme}
-      />
-    );
-  };
+  function createPlayerRenderer(kind: 'audio' | 'video'): CustomBlockRenderer {
+    return function ForumPlayerRenderer({ tnode }) {
+      const boundarySpacing = useContentBoundarySpacing(tnode);
+      const attributes = tnode.attributes || {};
+      const src = attributes.src;
+      if (!src) return null;
+      const key = `${mediaSessionIdentity}:${src}`;
+      const media = {
+        boundarySpacing,
+        mediaContext,
+        nodeSeekMediaUserAgent,
+        referrerPolicy: normalizeMediaReferrerPolicy(attributes.referrerpolicy),
+        src,
+        theme
+      };
+      if (kind === 'audio') return <ManagedTopicContentAudio key={key} {...media} />;
+      return (
+        <ManagedTopicContentVideo
+          key={key}
+          {...media}
+          poster={attributes.poster}
+          contentType={attributes['data-stream-type'] === 'hls' ? 'hls' : undefined}
+        />
+      );
+    };
+  }
 
   const LinkCardRenderer: CustomBlockRenderer = (props) => {
     const boundarySpacing = useContentBoundarySpacing(props.tnode);
@@ -602,9 +573,9 @@ export function createContentMediaRenderers({
       textStyle: htmlRendererStyles.inlineForumImageText,
       useContentBoundarySpacing
     }),
-    [FORUM_AUDIO_TAG]: ForumAudioRenderer,
+    [FORUM_AUDIO_TAG]: createPlayerRenderer('audio'),
     [FORUM_LINK_CARD_TAG]: LinkCardRenderer,
-    [FORUM_VIDEO_TAG]: ForumVideoRenderer,
+    [FORUM_VIDEO_TAG]: createPlayerRenderer('video'),
     [FORUM_VIDEO_STICKER_TAG]: ForumVideoStickerRenderer
   };
 }

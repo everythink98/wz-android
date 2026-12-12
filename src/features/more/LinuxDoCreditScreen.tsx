@@ -11,13 +11,7 @@ import { errorMessage } from '@/platform/network/errors';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { EmptyText, LoadingState } from '@/ui/controls/FeedbackStates';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import {
-  createUiFontSizer,
-  fontFamilyValue,
-  type ReaderStyleSettings,
-  type ReaderTheme,
-  textSizeStyle
-} from '@/ui/theme/tokens';
+import { createUiTypography, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
 
 const typeLabels = new Map([
   ['receive', '商户收入'],
@@ -33,39 +27,32 @@ const typeLabels = new Map([
 ]);
 
 function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const fontFamily = fontFamilyValue(settings.uiFontFamily);
-  const size = createUiFontSizer(settings);
+  const ui = createUiTypography(settings);
   return StyleSheet.create({
     list: { flex: 1, backgroundColor: theme.surface },
     content: { paddingHorizontal: 20, paddingBottom: 16 },
     header: { gap: 6, paddingTop: 16, paddingBottom: 12 },
-    title: { fontFamily, color: theme.ink, ...textSizeStyle(size(14), size(21)), fontWeight: '600' },
+    title: { ...ui.text(theme.ink, 14, 21), fontWeight: '600' },
     balance: {
-      fontFamily,
-      color: theme.ink,
-      ...textSizeStyle(size(28)),
+      ...ui.text(theme.ink, 28),
       fontWeight: '600',
       fontVariant: ['tabular-nums']
     },
     text: {
-      fontFamily,
-      color: theme.ink,
-      ...textSizeStyle(size(14), size(21)),
+      ...ui.text(theme.ink, 14, 21),
       flexGrow: 1,
       flexShrink: 1,
       flexBasis: '50%'
     },
     amount: {
-      fontFamily,
-      color: theme.ink,
-      ...textSizeStyle(size(16)),
+      ...ui.text(theme.ink, 16),
       fontWeight: '600',
       fontVariant: ['tabular-nums'],
       maxWidth: '100%',
       marginLeft: 'auto'
     },
-    meta: { fontFamily, color: theme.muted, ...textSizeStyle(size(12), size(18)) },
-    error: { fontFamily, color: theme.danger, ...textSizeStyle(size(13), size(20)) },
+    meta: ui.text(theme.muted, 12, 18),
+    error: ui.text(theme.danger, 13, 20),
     entry: { gap: 4, paddingVertical: 12, borderTopColor: theme.line, borderTopWidth: StyleSheet.hairlineWidth },
     row: {
       flexDirection: 'row',

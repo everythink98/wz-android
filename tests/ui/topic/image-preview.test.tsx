@@ -15,7 +15,8 @@ import { prepareImagePreviewCatalog, projectImagePreviewCatalog } from '@/platfo
 import { ForumSessionEpochProvider, mediaSessionIdentityForSource } from '@/platform/media/mediaSessionEpoch';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
-import { originalImageDisplayRevision } from '@/platform/media/originalImageLoading';
+import * as imageRequestSource from '@/platform/media/imageRequestSource';
+import { originalImageDisplayRevision, originalImageDisplayIdentity } from '@/platform/media/originalImageLoading';
 import {
   getReadNetworkRuntimeSnapshot,
   publishReadNetworkRuntimeRotation
@@ -1228,6 +1229,25 @@ describe('Image preview', () => {
     expect(view.queryByText('图片加载失败')).toBeNull();
   });
 
+  it('keeps the same preview request through layout and unrelated renders without normalizing the URL again', async () => {
+    const original = 'https://example.com/stable-request.png';
+    const preview = previewProps([previewItem(original, 'https://example.com/stable-thumb.png')]);
+    const modal = () => <ImagePreviewModal preview={preview} {...callbacks()} />;
+    const normalize = jest.spyOn(imageRequestSource, 'normalizeImagePreviewUrl');
+    try {
+      const view = await render(modal());
+      const first = view.getByTestId('preview-image-0');
+      expect(normalize).toHaveBeenCalledWith(original);
+      normalize.mockClear();
+      await fireEvent(first, 'load', { source: { height: 900, width: 1_600 } });
+      await view.rerender(modal());
+      expect(view.getByTestId('preview-image-0').props.recyclingKey).toBe(first.props.recyclingKey);
+      expect(normalize.mock.calls.filter(([url]) => url === original)).toHaveLength(0);
+    } finally {
+      normalize.mockRestore();
+    }
+  });
+
   it('publishes fullscreen readiness only after the original is displayed', async () => {
     const originalUrl = 'https://example.com/fullscreen-ready-original.png';
     const view = await render(
@@ -1239,14 +1259,14 @@ describe('Image preview', () => {
     const image = view.getByTestId('preview-image-0');
 
     expect(view.getByText('图片加载中...')).toBeVisible();
-    expect(originalImageDisplayRevision(image.props.source)).toBe(0);
+    expect(originalImageDisplayRevision(originalImageDisplayIdentity(image.props.source))).toBe(0);
     await fireEvent(image, 'load', { source: { height: 900, width: 1_600 } });
     expect(view.getByText('图片加载中...')).toBeVisible();
-    expect(originalImageDisplayRevision(image.props.source)).toBe(0);
+    expect(originalImageDisplayRevision(originalImageDisplayIdentity(image.props.source))).toBe(0);
     await fireEvent(image, 'display');
     expect(view.queryByText('图片加载中...')).toBeNull();
     expect(view.getByTestId('preview-image-0')).toBeVisible();
-    expect(originalImageDisplayRevision(image.props.source)).toBe(1);
+    expect(originalImageDisplayRevision(originalImageDisplayIdentity(image.props.source))).toBe(1);
   });
 
   it('shows one active failure and retries only that page', async () => {
@@ -1466,7 +1486,7 @@ describe('Image preview', () => {
       expect(view.getByText('图片加载中...')).toBeTruthy();
       await fireEvent(firstImage, 'display');
       expect(view.queryByText('图片加载中...')).toBeNull();
-      expect(originalImageDisplayRevision(firstImage.props.source)).toBeGreaterThan(0);
+      expect(originalImageDisplayRevision(originalImageDisplayIdentity(firstImage.props.source))).toBeGreaterThan(0);
 
       await view.rerender(<ImagePreviewModal preview={null} {...props} />);
       await view.rerender(<ImagePreviewModal preview={preview} {...props} />);

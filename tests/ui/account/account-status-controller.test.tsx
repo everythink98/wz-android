@@ -18,7 +18,7 @@ import { checkYaohuoLoginDirect } from '@/sources/yaohuo/reader';
 import { useAccountStatusController } from '@/features/account/useAccountStatusController';
 import { accountQueryKeys, appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import * as accountSessionStore from '@/platform/storage/accountSessionStore';
-import { initialForumSessionEpochs, type ForumSessionEpochs } from '@/platform/query/sessionEpochs';
+import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { resetForumSourceQueries } from '@/features/account/sessionQueryOwnership';
 import {
   createSiteSessionStates,
@@ -77,14 +77,12 @@ type ReadManagedCookieHeader = NonNullable<Parameters<typeof useAccountStatusCon
 
 type StatusTestOptions = {
   readNodeSeekCookieHeader?: () => Promise<string | undefined>;
-  sessionEpochs?: ForumSessionEpochs;
   sessionViewModels?: SiteSessionViewModels;
 };
 
 async function renderStatusController({
   enabledSources = sessionSources,
   enabledSourcesReady = false,
-  sessionEpochs = initialForumSessionEpochs,
   fetcher = jest.fn(async () => new Response('{}')),
   getLinuxDoUserAgent = () => 'safe-agent',
   getNodeSeekUserAgent = () => 'safe-agent',
@@ -138,7 +136,6 @@ async function renderStatusController({
       renderedFetcher,
       renderedEnabledSourcesReady = enabledSourcesReady
     }: {
-      renderedSessionEpochs: ForumSessionEpochs;
       renderedEnabledSources?: readonly (typeof sessionSources)[number][];
       renderedFetcher?: Parameters<typeof useAccountStatusController>[0]['fetcher'];
       renderedEnabledSourcesReady?: boolean;
@@ -154,15 +151,62 @@ async function renderStatusController({
         enabledSourcesReady: renderedEnabledSourcesReady
       }),
     {
-      initialProps: { renderedSessionEpochs: sessionEpochs, renderedEnabledSources: enabledSources },
+      initialProps: { renderedEnabledSources: enabledSources },
       wrapper: QueryTestWrapper
     }
   );
-  return {
-    hook,
-    notify,
-    onAccountStatusChanged
+  const refreshStatus = (...args: Parameters<typeof hook.result.current.refreshAccountStatus>) =>
+    act(async () => {
+      await hook.result.current.refreshAccountStatus(...args);
+    });
+  return { hook, notify, onAccountStatusChanged, refreshStatus };
+}
+
+function mockExpiredNodeSeekSession() {
+  mockGetCurrentUser.mockRejectedValueOnce(
+    Object.assign(new Error('NodeSeek 登录已失效'), {
+      source: 'nodeseek',
+      kind: 'login-expired',
+      loginRequired: true,
+      reason: 'expired'
+    })
+  );
+}
+
+function createStrictRestoreHarness() {
+  const latest = createRef<ReturnType<typeof useAccountStatusController>>();
+  const options: Parameters<typeof useAccountStatusController>[0] = {
+    enabledSources: ['nodeseek'],
+    enabledSourcesReady: true,
+    fetcher: jest.fn(async () => new Response('{}')),
+    getLinuxDoUserAgent: () => 'safe-agent',
+    getNodeSeekUserAgent: () => 'safe-agent',
+    notify: jest.fn(),
+    onAccountStatusChanged: jest.fn()
   };
+  let effectRuns = 0;
+  function Harness() {
+    const status = useAccountStatusController(options);
+    useLayoutEffect(() => {
+      latest.current = status;
+    });
+    useEffect(() => {
+      effectRuns += 1;
+    }, []);
+    return null;
+  }
+  const root = createRoot({ isStrictMode: true });
+  const mount = async () => {
+    await act(async () =>
+      root.render(
+        <QueryTestWrapper>
+          <Harness />
+        </QueryTestWrapper>
+      )
+    );
+    expect(effectRuns).toBe(2);
+  };
+  return { latest, mount, notify: options.notify, root };
 }
 
 describe('account status queries', () => {
@@ -280,6 +324,8 @@ describe('account status queries', () => {
       identityTrust: 'confirmed',
       currentUser: nodeSeekUser
     });
+    expect(consumerCommits.at(-1)?.linuxdo).toBe(models.linuxdo);
+    expect(consumerCommits.at(-1)?.yaohuo).toBe(models.yaohuo);
     expect(fetcher).not.toHaveBeenCalled();
   });
 
@@ -298,9 +344,7 @@ describe('account status queries', () => {
       ).toBeUndefined();
       expect(mockGetCurrentUser).not.toHaveBeenCalled();
       const reads = read.mock.calls.length;
-      await act(async () =>
-        hook.rerender({ renderedSessionEpochs: initialForumSessionEpochs, renderedEnabledSourcesReady: true })
-      );
+      await act(async () => hook.rerender({ renderedEnabledSourcesReady: true }));
       await waitFor(() => expect(hook.result.current.hydrated).toBe(true));
       expect(
         appQueryClient.getQueryData<AccountSessionSnapshot>(accountQueryKeys.snapshot('nodeseek'))?.currentUser?.id
@@ -349,8 +393,8 @@ describe('account status queries', () => {
       });
     });
     const current = appQueryClient.getQueryData(accountQueryKeys.snapshot('nodeseek'));
-    await hook.rerender({ renderedSessionEpochs: initialForumSessionEpochs, renderedEnabledSourcesReady: false });
-    await hook.rerender({ renderedSessionEpochs: initialForumSessionEpochs, renderedEnabledSourcesReady: true });
+    await hook.rerender({ renderedEnabledSourcesReady: false });
+    await hook.rerender({ renderedEnabledSourcesReady: true });
     expect(hook.result.current.hydrated).toBe(true);
     expect(appQueryClient.getQueryData(accountQueryKeys.snapshot('nodeseek'))).toBe(current);
     expect(
@@ -465,7 +509,7 @@ describe('account status queries', () => {
 
   it('keeps confirmed results and refresh notifications unchanged while diagnosing snapshot save failure as partial', async () => {
     mockGetCurrentUser.mockResolvedValue(nodeSeekUser);
-    const { hook, notify, onAccountStatusChanged } = await renderStatusController({
+    const { hook, notify, onAccountStatusChanged, refreshStatus } = await renderStatusController({
       enabledSources: ['nodeseek'],
       readNodeSeekCookieHeader: async () => 'session=PRIVATE_ACCOUNT_COOKIE'
     });
@@ -481,9 +525,7 @@ describe('account status queries', () => {
     );
     expect(onAccountStatusChanged).not.toHaveBeenCalled();
     save.mockRejectedValueOnce(new Error('PRIVATE_ACCOUNT_STORAGE'));
-    await act(async () => {
-      await hook.result.current.refreshAccountStatus();
-    });
+    await refreshStatus();
     expect(notify).toHaveBeenCalledWith('账号状态已刷新');
     expect(
       diagnosticEvents.filter((event) => event.operation === 'account-reconcile' && event.phase === 'finish')
@@ -495,6 +537,30 @@ describe('account status queries', () => {
       diagnosticEvents.find((event) => event.operation === 'account-refresh' && event.phase === 'finish')
     ).toMatchObject({ outcome: 'partial', reason: 'storage_error', errorCount: 1 });
     expect(JSON.stringify(diagnosticEvents)).not.toMatch(/PRIVATE_ACCOUNT|session=|bob|space\/17/);
+  });
+
+  it('reports incomplete sites in catalog order even when the first check finishes last', async () => {
+    const { hook, notify } = await renderStatusController({ enabledSources: ['yaohuo', 'linuxdo', 'nodeseek'] });
+    const sessions = createSiteSessionStates();
+    const delayed = Promise.withResolvers<void>();
+    await act(async () => {
+      const refresh = hook.result.current.refreshAccountStatus({
+        reconcile: async (source) => {
+          if (source === 'nodeseek') {
+            await delayed.promise;
+            return { status: 'stale' };
+          }
+          return { status: 'same', session: sessions[source], partial: source === 'yaohuo' };
+        }
+      });
+      await Promise.resolve();
+      delayed.resolve();
+      await refresh;
+    });
+    expect(notify).toHaveBeenCalledWith('账号状态部分刷新失败：NodeSeek、妖火');
+    expect(
+      diagnosticEvents.find((event) => event.operation === 'account-refresh' && event.phase === 'finish')
+    ).toMatchObject({ outcome: 'partial', itemCount: 3, errorCount: 2 });
   });
 
   it('finishes hydration with diagnostic partial when the migration marker cannot be saved', async () => {
@@ -592,37 +658,9 @@ describe('account status queries', () => {
     jest
       .spyOn(accountSessionStore, 'loadAccountSessionMigrationCompleted')
       .mockImplementationOnce(() => loading.promise);
-    const latest = createRef<ReturnType<typeof useAccountStatusController>>();
-    const options: Parameters<typeof useAccountStatusController>[0] = {
-      enabledSources: ['nodeseek'],
-      enabledSourcesReady: true,
-      fetcher: jest.fn(async () => new Response('{}')),
-      getLinuxDoUserAgent: () => 'safe-agent',
-      getNodeSeekUserAgent: () => 'safe-agent',
-      notify: jest.fn(),
-      onAccountStatusChanged: jest.fn()
-    };
-    let effectRuns = 0;
-    function Harness() {
-      const status = useAccountStatusController(options);
-      useLayoutEffect(() => {
-        latest.current = status;
-      });
-      useEffect(() => {
-        effectRuns += 1;
-      }, []);
-      return null;
-    }
-    const root = createRoot({ isStrictMode: true });
+    const { latest, mount, notify, root } = createStrictRestoreHarness();
     try {
-      await act(async () =>
-        root.render(
-          <QueryTestWrapper>
-            <Harness />
-          </QueryTestWrapper>
-        )
-      );
-      expect(effectRuns).toBe(2);
+      await mount();
       await waitFor(() => expect(latest.current?.hydrated).toBe(true));
 
       await act(async () => {
@@ -636,7 +674,7 @@ describe('account status queries', () => {
           .filter((event) => event.operation === 'account-restore' && event.phase === 'finish')
           .map((event) => event.outcome)
       ).toEqual(['canceled', 'success']);
-      expect(options.notify).not.toHaveBeenCalled();
+      expect(notify).not.toHaveBeenCalled();
       expect(mockGetCurrentUser).not.toHaveBeenCalled();
     } finally {
       loading.resolve(true);
@@ -654,7 +692,6 @@ describe('account status queries', () => {
     });
     await waitFor(() => expect(readCookie).toHaveBeenCalledTimes(1));
     await hook.rerender({
-      renderedSessionEpochs: initialForumSessionEpochs,
       renderedFetcher: jest.fn(async () => new Response('{}'))
     });
     await act(async () => {
@@ -834,37 +871,9 @@ describe('account status queries', () => {
     await AsyncStorage.setItem('account-session.migration.v1', '1');
     const firstRead = Promise.withResolvers<string | null>();
     jest.spyOn(AsyncStorage, 'getItem').mockImplementationOnce(() => firstRead.promise);
-    const latest = createRef<ReturnType<typeof useAccountStatusController>>();
-    const options: Parameters<typeof useAccountStatusController>[0] = {
-      enabledSources: ['nodeseek'],
-      enabledSourcesReady: true,
-      fetcher: jest.fn(async () => new Response('{}')),
-      getLinuxDoUserAgent: () => 'safe-agent',
-      getNodeSeekUserAgent: () => 'safe-agent',
-      notify: jest.fn(),
-      onAccountStatusChanged: jest.fn()
-    };
-    let effectRuns = 0;
-    function Harness() {
-      const status = useAccountStatusController(options);
-      useLayoutEffect(() => {
-        latest.current = status;
-      });
-      useEffect(() => {
-        effectRuns += 1;
-      }, []);
-      return null;
-    }
-    const root = createRoot({ isStrictMode: true });
+    const { latest, mount, root } = createStrictRestoreHarness();
     try {
-      await act(async () =>
-        root.render(
-          <QueryTestWrapper>
-            <Harness />
-          </QueryTestWrapper>
-        )
-      );
-      expect(effectRuns).toBe(2);
+      await mount();
       expect(latest.current?.hydrated).toBe(false);
       await act(async () => {
         firstRead.resolve('1');
@@ -939,13 +948,11 @@ describe('account status queries', () => {
   });
 
   it('probes only enabled sources and treats disabled reconciliation as stale', async () => {
-    const { hook } = await renderStatusController({
+    const { hook, refreshStatus } = await renderStatusController({
       enabledSources: ['nodeseek']
     });
 
-    await act(async () => {
-      await hook.result.current.refreshAccountStatus({ silent: true });
-    });
+    await refreshStatus({ silent: true });
 
     expect(mockGetCurrentUser).toHaveBeenCalledWith(expect.objectContaining({ source: 'nodeseek' }));
     expect(mockGetCurrentUser).not.toHaveBeenCalledWith(expect.objectContaining({ source: 'linuxdo' }));
@@ -959,46 +966,38 @@ describe('account status queries', () => {
   });
 
   it('starts all-disabled without probes or an identity barrier', async () => {
-    const { hook } = await renderStatusController({ enabledSources: [] });
+    const { refreshStatus } = await renderStatusController({ enabledSources: [] });
 
-    await act(async () => {
-      await hook.result.current.refreshAccountStatus({ silent: true });
-    });
+    await refreshStatus({ silent: true });
 
     expect(mockGetCurrentUser).not.toHaveBeenCalled();
     expect(mockCheckYaohuoLogin).not.toHaveBeenCalled();
   });
 
   it('leaves initial hydration probes to the foreground-ready batch', async () => {
-    const { hook } = await renderStatusController({
+    const { hook, refreshStatus } = await renderStatusController({
       enabledSources: []
     });
 
     await hook.rerender({
-      renderedEnabledSources: ['nodeseek'],
-      renderedSessionEpochs: initialForumSessionEpochs
+      renderedEnabledSources: ['nodeseek']
     });
 
     expect(mockGetCurrentUser).not.toHaveBeenCalled();
 
-    await act(async () => {
-      await hook.result.current.refreshAccountStatus({ silent: true });
-    });
+    await refreshStatus({ silent: true });
 
     expect(mockGetCurrentUser).toHaveBeenCalledTimes(1);
     expect(mockGetCurrentUser).toHaveBeenCalledWith(expect.objectContaining({ source: 'nodeseek' }));
   });
 
   it('ignores an enabled-source reorder with unchanged membership', async () => {
-    const { hook } = await renderStatusController({ enabledSources: ['linuxdo', 'nodeseek'] });
-    await act(async () => {
-      await hook.result.current.refreshAccountStatus({ silent: true });
-    });
+    const { hook, refreshStatus } = await renderStatusController({ enabledSources: ['linuxdo', 'nodeseek'] });
+    await refreshStatus({ silent: true });
     jest.clearAllMocks();
 
     await hook.rerender({
-      renderedEnabledSources: ['nodeseek', 'linuxdo'],
-      renderedSessionEpochs: initialForumSessionEpochs
+      renderedEnabledSources: ['nodeseek', 'linuxdo']
     });
 
     expect(mockGetCurrentUser).not.toHaveBeenCalled();
@@ -1023,13 +1022,13 @@ describe('account status queries', () => {
     await waitFor(() => expect(readNodeSeekCookieHeader).toHaveBeenCalledTimes(1));
 
     await act(async () => {
-      const disabling = hook.rerender({ renderedSessionEpochs: initialForumSessionEpochs, renderedEnabledSources: [] });
+      const disabling = hook.rerender({ renderedEnabledSources: [] });
       firstCookie.resolve(undefined);
       await Promise.all([disabling, probe]);
     });
     expect(onAccountStatusChanged).not.toHaveBeenCalled();
 
-    await hook.rerender({ renderedSessionEpochs: initialForumSessionEpochs, renderedEnabledSources: ['nodeseek'] });
+    await hook.rerender({ renderedEnabledSources: ['nodeseek'] });
     expect(readNodeSeekCookieHeader).toHaveBeenCalledTimes(1);
   });
 
@@ -1053,7 +1052,7 @@ describe('account status queries', () => {
       })
     );
 
-    await hook.rerender({ renderedSessionEpochs: initialForumSessionEpochs, renderedEnabledSources: [] });
+    await hook.rerender({ renderedEnabledSources: [] });
     await waitFor(() =>
       expect(hook.result.current.accountSessionViewModels.nodeseek).toMatchObject({
         currentUser: nodeSeekUser,
@@ -1061,7 +1060,7 @@ describe('account status queries', () => {
       })
     );
 
-    await hook.rerender({ renderedSessionEpochs: initialForumSessionEpochs, renderedEnabledSources: ['nodeseek'] });
+    await hook.rerender({ renderedEnabledSources: ['nodeseek'] });
     expect(readNodeSeekCookieHeader).toHaveBeenCalledTimes(1);
     expect(hook.result.current.accountSessionViewModels.nodeseek.identityTrust).toBe('confirmed');
   });
@@ -1096,7 +1095,6 @@ describe('account status queries', () => {
     await Promise.resolve();
 
     await hook.rerender({
-      renderedSessionEpochs: initialForumSessionEpochs,
       renderedEnabledSources: ['nodeseek']
     });
 
@@ -1291,11 +1289,9 @@ describe('account status queries', () => {
       return linuxUser;
     });
     const readNodeSeekCookieHeader = jest.fn(async () => 'session=safe');
-    const { hook, notify } = await renderStatusController({ readNodeSeekCookieHeader });
+    const { hook, notify, refreshStatus } = await renderStatusController({ readNodeSeekCookieHeader });
 
-    await act(async () => {
-      await hook.result.current.refreshAccountStatus();
-    });
+    await refreshStatus();
     await waitFor(() => {
       expect(hook.result.current.accountSessionViewModels.linuxdo).toMatchObject({
         status: 'logged-in',
@@ -1326,7 +1322,7 @@ describe('account status queries', () => {
       }
     });
     const sessionViewModels = projectTestAccountSessions(states);
-    const { hook } = await renderStatusController({
+    const { hook, refreshStatus } = await renderStatusController({
       sessionViewModels: {
         ...sessionViewModels,
         linuxdo: {
@@ -1337,9 +1333,7 @@ describe('account status queries', () => {
       }
     });
 
-    await act(async () => {
-      await hook.result.current.refreshAccountStatus();
-    });
+    await refreshStatus();
 
     await waitFor(() =>
       expect(hook.result.current.accountSessionViewModels.linuxdo).toMatchObject({
@@ -1386,11 +1380,9 @@ describe('account status queries', () => {
       await fetcher?.('https://linux.do/session/current.json');
       return source === 'linuxdo' ? linuxUser : (null as never);
     });
-    const { hook } = await renderStatusController({ enabledSources: ['linuxdo'] });
+    const { hook, refreshStatus } = await renderStatusController({ enabledSources: ['linuxdo'] });
 
-    await act(async () => {
-      await hook.result.current.refreshAccountStatus();
-    });
+    await refreshStatus();
 
     await waitFor(() =>
       expect(hook.result.current.accountSessionViewModels.linuxdo).toMatchObject({
@@ -1429,14 +1421,12 @@ describe('account status queries', () => {
         if (snapshot) committedSnapshots.push(snapshot);
       }
     );
-    const { hook } = await renderStatusController({
+    const { hook, refreshStatus } = await renderStatusController({
       readNodeSeekCookieHeader: jest.fn(async () => 'session=safe'),
       onAccountStatusChanged
     });
 
-    await act(async () => {
-      await hook.result.current.refreshAccountStatus();
-    });
+    await refreshStatus();
     await waitFor(() =>
       expect(hook.result.current.accountSessionViewModels.nodeseek.currentUser).toEqual(nodeSeekUser)
     );
@@ -1662,13 +1652,11 @@ describe('account status queries', () => {
   it('keeps the last confirmed identity trusted while a manual check is running or fails', async () => {
     mockGetCurrentUser.mockResolvedValueOnce(nodeSeekUser);
     const onAccountStatusChanged = jest.fn();
-    const { hook } = await renderStatusController({
+    const { hook, refreshStatus } = await renderStatusController({
       readNodeSeekCookieHeader: jest.fn(async () => 'session=safe'),
       onAccountStatusChanged
     });
-    await act(async () => {
-      await hook.result.current.refreshAccountStatus();
-    });
+    await refreshStatus();
     await waitFor(() => expect(hook.result.current.accountSessionViewModels.nodeseek.identityTrust).toBe('confirmed'));
     onAccountStatusChanged.mockClear();
 
@@ -1792,11 +1780,9 @@ describe('account status queries', () => {
       header: '_forum_session=current-session'
     }));
     mockGetCurrentUser.mockImplementation(async ({ source }) => (source === 'linuxdo' ? linuxUser : (null as never)));
-    const { hook } = await renderStatusController({ readManagedCookieHeader });
+    const { hook, refreshStatus } = await renderStatusController({ readManagedCookieHeader });
 
-    await act(async () => {
-      await hook.result.current.refreshAccountStatus();
-    });
+    await refreshStatus();
 
     await waitFor(() =>
       expect(hook.result.current.accountSessionViewModels.linuxdo).toMatchObject({
@@ -1813,7 +1799,7 @@ describe('account status queries', () => {
   });
 
   it('isolates an exact CookieManager read failure from the other sites', async () => {
-    const { hook, notify } = await renderStatusController({
+    const { hook, notify, refreshStatus } = await renderStatusController({
       readManagedCookieHeader: jest.fn(async (exactUrl: string) =>
         exactUrl.includes('yaohuo.me')
           ? { status: 'error' as const, message: 'CookieManager unavailable' }
@@ -1821,9 +1807,7 @@ describe('account status queries', () => {
       )
     });
 
-    await act(async () => {
-      await hook.result.current.refreshAccountStatus();
-    });
+    await refreshStatus();
     await waitFor(() => {
       expect(hook.result.current.accountSessionViewModels.yaohuo.lastError).toBe('CookieManager unavailable');
       expect(hook.result.current.accountSessionViewModels.nodeseek.status).toBe('anonymous');
@@ -1841,11 +1825,9 @@ describe('account status queries', () => {
       message: 'expired',
       reason: 'expired'
     });
-    const { hook, notify } = await renderStatusController();
+    const { hook, notify, refreshStatus } = await renderStatusController();
 
-    await act(async () => {
-      await hook.result.current.refreshAccountStatus();
-    });
+    await refreshStatus();
     await waitFor(() =>
       expect(hook.result.current.accountSessionViewModels.yaohuo).toMatchObject({
         status: 'anonymous',
@@ -1858,13 +1840,11 @@ describe('account status queries', () => {
   it('never forwards an exact CookieManager header into the Account verifier', async () => {
     mockGetCurrentUser.mockImplementation(async ({ source }) => (source === 'nodeseek' ? nodeSeekUser : linuxUser));
     const readNodeSeekCookieHeader = jest.fn(async () => 'session=safe');
-    const { hook, notify } = await renderStatusController({
+    const { hook, notify, refreshStatus } = await renderStatusController({
       readNodeSeekCookieHeader
     });
 
-    await act(async () => {
-      await hook.result.current.refreshAccountStatus();
-    });
+    await refreshStatus();
     await waitFor(() =>
       expect(hook.result.current.accountSessionViewModels.nodeseek).toMatchObject({
         status: 'logged-in',
@@ -1882,11 +1862,9 @@ describe('account status queries', () => {
   it('lets the NodeSeek current-session response decide identity when the candidate has no known login cookie name', async () => {
     mockGetCurrentUser.mockResolvedValue(nodeSeekUser);
     const readNodeSeekCookieHeader = jest.fn(async () => 'cf_clearance=current-verification');
-    const { hook } = await renderStatusController({ readNodeSeekCookieHeader });
+    const { hook, refreshStatus } = await renderStatusController({ readNodeSeekCookieHeader });
 
-    await act(async () => {
-      await hook.result.current.refreshAccountStatus();
-    });
+    await refreshStatus();
 
     await waitFor(() =>
       expect(hook.result.current.accountSessionViewModels.nodeseek).toMatchObject({
@@ -1907,22 +1885,13 @@ describe('account status queries', () => {
   });
 
   it('projects a confirmed NodeSeek logout without deleting login cookies', async () => {
-    mockGetCurrentUser.mockRejectedValueOnce(
-      Object.assign(new Error('NodeSeek 登录已失效'), {
-        source: 'nodeseek',
-        kind: 'login-expired',
-        loginRequired: true,
-        reason: 'expired'
-      })
-    );
+    mockExpiredNodeSeekSession();
     const readNodeSeekCookieHeader = jest.fn(async () => 'session=expired');
-    const { hook } = await renderStatusController({
+    const { hook, refreshStatus } = await renderStatusController({
       readNodeSeekCookieHeader
     });
 
-    await act(async () => {
-      await hook.result.current.refreshAccountStatus();
-    });
+    await refreshStatus();
 
     await waitFor(() =>
       expect(hook.result.current.accountSessionViewModels.nodeseek).toMatchObject({
@@ -1933,21 +1902,12 @@ describe('account status queries', () => {
   });
 
   it('cannot invoke a failing NodeSeek logout command during status refresh', async () => {
-    mockGetCurrentUser.mockRejectedValueOnce(
-      Object.assign(new Error('NodeSeek 登录已失效'), {
-        source: 'nodeseek',
-        kind: 'login-expired',
-        loginRequired: true,
-        reason: 'expired'
-      })
-    );
-    const { hook, notify } = await renderStatusController({
+    mockExpiredNodeSeekSession();
+    const { hook, notify, refreshStatus } = await renderStatusController({
       readNodeSeekCookieHeader: jest.fn(async () => 'session=expired')
     });
 
-    await act(async () => {
-      await hook.result.current.refreshAccountStatus();
-    });
+    await refreshStatus();
 
     await waitFor(() =>
       expect(hook.result.current.accountSessionViewModels.nodeseek).toMatchObject({
@@ -1959,14 +1919,7 @@ describe('account status queries', () => {
   });
 
   it('keeps confirmed logout detection separate from Cookie deletion', async () => {
-    mockGetCurrentUser.mockRejectedValueOnce(
-      Object.assign(new Error('NodeSeek 登录已失效'), {
-        source: 'nodeseek',
-        kind: 'login-expired',
-        loginRequired: true,
-        reason: 'expired'
-      })
-    );
+    mockExpiredNodeSeekSession();
     const states = createSiteSessionStates({
       nodeseek: {
         site: 'nodeseek',
@@ -1976,14 +1929,12 @@ describe('account status queries', () => {
         currentUser: nodeSeekUser
       }
     });
-    const { hook, notify } = await renderStatusController({
+    const { hook, notify, refreshStatus } = await renderStatusController({
       readNodeSeekCookieHeader: jest.fn(async () => 'session=expired'),
       sessionViewModels: projectTestAccountSessions(states)
     });
 
-    await act(async () => {
-      await hook.result.current.refreshAccountStatus();
-    });
+    await refreshStatus();
 
     await waitFor(() =>
       expect(hook.result.current.accountSessionViewModels.nodeseek).toMatchObject({
@@ -2007,11 +1958,9 @@ describe('account status queries', () => {
       }
       return null as never;
     });
-    const { hook } = await renderStatusController();
+    const { hook, refreshStatus } = await renderStatusController();
 
-    await act(async () => {
-      await hook.result.current.refreshAccountStatus();
-    });
+    await refreshStatus();
     await waitFor(() =>
       expect(hook.result.current.accountSessionViewModels.linuxdo).toMatchObject({
         status: 'anonymous',
@@ -2269,34 +2218,6 @@ describe('account status queries', () => {
     ).toHaveLength(1);
   });
 
-  it('keeps the Account snapshot stable when only the forum epoch changes', async () => {
-    mockGetCurrentUser.mockResolvedValue(nodeSeekUser);
-    const { hook } = await renderStatusController({
-      readNodeSeekCookieHeader: jest.fn(async () => 'session=safe')
-    });
-
-    await act(async () => {
-      await hook.result.current.refreshAccountStatus();
-    });
-    await waitFor(() =>
-      expect(hook.result.current.accountSessionViewModels.nodeseek).toMatchObject({
-        status: 'logged-in',
-        currentUser: nodeSeekUser
-      })
-    );
-
-    await hook.rerender({
-      renderedSessionEpochs: { ...initialForumSessionEpochs, nodeseek: 2 }
-    });
-
-    expect(hook.result.current.accountSessionViewModels.nodeseek).toMatchObject({
-      status: 'logged-in',
-      isLoggedIn: true,
-      currentUser: nodeSeekUser,
-      identityTrust: 'confirmed'
-    });
-  });
-
   it('hydrates a verified Yaohuo self id before projecting the account', async () => {
     const readManagedCookieHeader = jest.fn<ReadManagedCookieHeader>(async () => ({
       status: 'ok' as const,
@@ -2322,11 +2243,9 @@ describe('account status queries', () => {
       }
       throw new Error(`unexpected ${input}`);
     });
-    const { hook } = await renderStatusController({ fetcher, readManagedCookieHeader });
+    const { hook, refreshStatus } = await renderStatusController({ fetcher, readManagedCookieHeader });
 
-    await act(async () => {
-      await hook.result.current.refreshAccountStatus();
-    });
+    await refreshStatus();
 
     await waitFor(() =>
       expect(hook.result.current.accountSessionViewModels.yaohuo.currentUser).toMatchObject({
@@ -2375,11 +2294,9 @@ describe('account status queries', () => {
       }
       throw new Error(`unexpected ${input}`);
     });
-    const { hook, notify } = await renderStatusController({ fetcher });
+    const { hook, notify, refreshStatus } = await renderStatusController({ fetcher });
 
-    await act(async () => {
-      await hook.result.current.refreshAccountStatus();
-    });
+    await refreshStatus();
 
     await waitFor(() =>
       expect(hook.result.current.accountSessionViewModels.yaohuo).toMatchObject({
@@ -2424,13 +2341,11 @@ describe('account status queries', () => {
         currentUser: yaohuoUser
       };
     });
-    const { hook, notify } = await renderStatusController({
+    const { hook, notify, refreshStatus } = await renderStatusController({
       readNodeSeekCookieHeader: jest.fn(async () => 'session=safe')
     });
 
-    await act(async () => {
-      await hook.result.current.refreshAccountStatus();
-    });
+    await refreshStatus();
     await waitFor(() => {
       expect(hook.result.current.accountSessionViewModels.nodeseek.currentUser).toEqual(nodeSeekUser);
       expect(hook.result.current.accountSessionViewModels.linuxdo.currentUser).toEqual(linuxUser);
@@ -2438,9 +2353,7 @@ describe('account status queries', () => {
     });
 
     failing = true;
-    await act(async () => {
-      await hook.result.current.refreshAccountStatus();
-    });
+    await refreshStatus();
 
     await waitFor(() => {
       expect(hook.result.current.accountSessionViewModels.nodeseek).toMatchObject({
@@ -2505,7 +2418,7 @@ describe('account status queries', () => {
       const replacement = hook.result.current.beginAccountSessionClear(source);
       expect(beforeReplacement()).toBe(false);
       expect(replacement()).toBe(true);
-      await hook.rerender({ renderedSessionEpochs: initialForumSessionEpochs, renderedEnabledSources: [] });
+      await hook.rerender({ renderedEnabledSources: [] });
       expect(replacement()).toBe(false);
     }
   );
@@ -2525,14 +2438,12 @@ describe('account status queries', () => {
         currentUser: nodeSeekUser
       }
     });
-    const { hook } = await renderStatusController({
+    const { hook, refreshStatus } = await renderStatusController({
       readNodeSeekCookieHeader: jest.fn(async () => 'session=current'),
       sessionViewModels: projectTestAccountSessions(states)
     });
 
-    await act(async () => {
-      await hook.result.current.refreshAccountStatus();
-    });
+    await refreshStatus();
 
     await waitFor(() =>
       expect(hook.result.current.accountSessionViewModels.nodeseek).toMatchObject({

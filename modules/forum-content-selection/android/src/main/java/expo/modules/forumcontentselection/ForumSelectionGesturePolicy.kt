@@ -9,6 +9,6 @@ internal fun forumLongPressMotionTolerancePx(
 
 internal fun forumCoordinateInRoot(local: Float, hostScreen: Int, rootScreen: Int) = local + (hostScreen - rootScreen)
 
-internal fun <K, V> MutableMap<K, V>.retainForumSelectionRow(key: K, active: Boolean, value: V) {
-  if (active) this[key] = value
+internal inline fun <K, V> MutableMap<K, V>.retainForumSelectionRow(key: K, active: Boolean, value: () -> V) {
+  if (active) this[key] = value()
 }

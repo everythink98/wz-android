@@ -8,7 +8,7 @@ import type { ReplyComposerIntent } from '../useTopicSessionController';
 import type { DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
 import { readerRadii, type ReaderTheme } from '@/ui/theme/tokens';
 import type { Source } from '@/domain/forum/models';
-import type { YaohuoEmoji, YaohuoMention } from '@/domain/forum/yaohuoUbbDocument';
+import type { ComposerHostServices } from '@/ui/composer/useComposerHostActionBridge';
 import { UNKNOWN_UPLOAD_MESSAGE } from '@/platform/network/uploadOutcome';
 import { ComposerBottomSheet } from '@/ui/sheets/ComposerBottomSheet';
 import type { ComposerDismissal } from '@/ui/sheets/composerDismissal';
@@ -21,8 +21,6 @@ import type {
   ComposerSubmissionSettlement,
   PendingNodeSeekPoll
 } from '@/domain/forum/structuredComposer';
-import type { LinuxDoTemplate } from '@/domain/forum/topicComposer';
-import type { LinuxDoPollCapabilities } from '@/domain/forum/linuxDoPoll';
 import type { UploadProgressEvent } from '@/platform/network/request';
 import type { YaohuoReplyFile } from '@/sources/composerGateway';
 
@@ -34,7 +32,7 @@ export function ReplyComposerSheet({
   uploadProgress,
   uploadUncertain,
   onCancelUpload,
-  discourseEmojiUrls = {},
+  discourseEmojiUrls,
   editRecoveryRef,
   intent,
   nodeSeekMemberId,
@@ -59,15 +57,10 @@ export function ReplyComposerSheet({
   onReplyNotifyAuthorChange,
   onReplySnapshot,
   onSubmitReply,
-  onLoadLinuxDoPollCapabilities,
-  onResolveLinuxDoUpload,
-  onLoadLinuxDoTemplates,
-  onUseLinuxDoTemplate,
   onUploadReplyImage,
   onUploadReplyVideo,
-  onLoadYaohuoEmoji,
-  onLoadYaohuoMentions
-}: {
+  ...composerServices
+}: Omit<ComposerHostServices, 'onSelectYaohuoFace'> & {
   actionBusy: boolean;
   mediaBusy?: boolean;
   closeRequestRef?: Ref<() => void>;
@@ -100,14 +93,8 @@ export function ReplyComposerSheet({
   onReplyNotifyAuthorChange?: (value: boolean) => void;
   onReplySnapshot?: (snapshot: ComposerSnapshot) => void;
   onSubmitReply: (snapshot?: ComposerSnapshot, settleSubmission?: ComposerSubmissionSettlement) => unknown;
-  onLoadLinuxDoPollCapabilities?: () => Promise<LinuxDoPollCapabilities>;
-  onResolveLinuxDoUpload?: (shortUrl: string) => Promise<string>;
-  onLoadLinuxDoTemplates?: () => Promise<LinuxDoTemplate[]>;
-  onUseLinuxDoTemplate?: (id: string) => Promise<void>;
   onUploadReplyImage?: () => unknown;
   onUploadReplyVideo?: () => unknown;
-  onLoadYaohuoEmoji?: (category: string, signal?: AbortSignal) => Promise<YaohuoEmoji[]>;
-  onLoadYaohuoMentions?: (query: string, signal?: AbortSignal) => Promise<YaohuoMention[]>;
 }) {
   const structured = source === 'linuxdo' || source === 'nodeseek' || source === 'yaohuo';
   const structuredRef = useRef<StructuredReplyComposerHandle>(null);
@@ -154,8 +141,7 @@ export function ReplyComposerSheet({
         kind: 'edit-reply',
         site: source,
         topicId,
-        commentId: String(intent.target.commentId),
-        sourceMarkdown: intent.target.contentMarkdown
+        commentId: String(intent.target.commentId)
       };
     }
     return {
@@ -223,6 +209,7 @@ export function ReplyComposerSheet({
           </View>
         ) : structuredIntent ? (
           <StructuredReplyComposer
+            {...composerServices}
             ref={structuredRef}
             actionBusy={actionBusy}
             mediaBusy={mediaBusy}
@@ -310,9 +297,6 @@ export function ReplyComposerSheet({
             submitLabel={submitLabel}
             title={title}
             visible={visible && routeActive && !closing}
-            onLoadLinuxDoPollCapabilities={onLoadLinuxDoPollCapabilities}
-            onResolveLinuxDoUpload={onResolveLinuxDoUpload}
-            onLoadLinuxDoTemplates={onLoadLinuxDoTemplates}
             onOpenChange={handleOpenChange}
             onCloseWithConfirmedDraft={closeWithConfirmedDraft}
             onPresentationChange={setPresentation}
@@ -321,11 +305,8 @@ export function ReplyComposerSheet({
             onSubmit={onSubmitReply}
             onUploadImage={onUploadReplyImage}
             onUploadVideo={onUploadReplyVideo}
-            onLoadYaohuoEmoji={onLoadYaohuoEmoji}
-            onLoadYaohuoMentions={onLoadYaohuoMentions}
             onSelectYaohuoFace={source === 'yaohuo' ? onReplyFaceChange : undefined}
             awaitKeyboardSettled={awaitKeyboardSettled}
-            onUseLinuxDoTemplate={onUseLinuxDoTemplate}
           />
         ) : null
       }

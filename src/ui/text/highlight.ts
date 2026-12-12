@@ -26,11 +26,13 @@ interface DecodedTextSpans {
 }
 
 function htmlDomNodeCount(html: string) {
+  if (!html.includes('<')) return 1;
   try {
     const body = parseForumContentHtml(`<body>${html}</body>`).querySelector('body');
     const pending = [...(body?.childNodes || [])];
     let count = 0;
     while (pending.length) {
+      if (count + pending.length >= MAX_HIGHLIGHTED_DOM_NODES) return MAX_HIGHLIGHTED_DOM_NODES;
       const current = pending.pop()!;
       count += 1;
       pending.push(...(current.childNodes || []));
@@ -113,98 +115,55 @@ function emitDecodedRange(source: string, spans: DecodedTextSpans, from: number,
 
 export function highlightTextParts(text: string, query: string): HighlightPart[] {
   const terms = searchTerms(query);
-  if (!text || terms.length === 0) {
-    return [{ text, highlighted: false }];
-  }
+  if (!text || !terms.length) return [{ text, highlighted: false }];
   const pattern = new RegExp(`(${terms.map(escapeSearchTerm).join('|')})`, 'gi');
-  return text
-    .split(pattern)
-    .filter((part) => part.length > 0)
-    .map((part) => ({
-      text: part,
-      highlighted: terms.some((term) => term.toLowerCase() === part.toLowerCase())
-    }));
+  const normalized = new Set(terms.map((term) => term.toLowerCase()));
+  const parts: HighlightPart[] = [];
+  for (const part of text.split(pattern)) {
+    if (part) parts.push({ text: part, highlighted: normalized.has(part.toLowerCase()) });
+  }
+  return parts;
 }
 
 export function highlightHtml(html: string, query: string) {
+  if (!html || !query) return html;
+  let remainingChars = MAX_HIGHLIGHTED_HTML_CHARS - html.length;
+  if (remainingChars < HIGHLIGHT_MARKUP_CHARS) return html;
   const terms = searchTerms(query);
-  if (!html || terms.length === 0) {
-    return html;
-  }
-  let remainingChars = Math.max(0, MAX_HIGHLIGHTED_HTML_CHARS - html.length);
-  const serializedCapacity = Math.floor(remainingChars / HIGHLIGHT_MARKUP_CHARS);
-  const domCapacity = Math.floor(
-    Math.max(0, MAX_HIGHLIGHTED_DOM_NODES - htmlDomNodeCount(html)) / MAX_DOM_NODE_GROWTH_PER_HIGHLIGHT
+  if (!terms.length) return html;
+
+  const pattern = new RegExp(terms.map(escapeSearchTerm).join('|'), 'gi');
+  // Without entities every visible match is also a literal match in the source.
+  if (!html.includes('&') && !pattern.test(html)) return html;
+  let remainingHighlights = Math.floor(
+    (MAX_HIGHLIGHTED_DOM_NODES - htmlDomNodeCount(html)) / MAX_DOM_NODE_GROWTH_PER_HIGHLIGHT
   );
-  let remainingHighlights = Math.min(serializedCapacity, domCapacity);
-  if (remainingHighlights <= 0) {
-    return html;
-  }
-  const pattern = new RegExp(`(${terms.map(escapeSearchTerm).join('|')})`, 'gi');
+  if (remainingHighlights === 0) return html;
   return transformHtmlSegments(
     html,
     (text) => {
-      if (!text || remainingHighlights <= 0) return text;
-      if (!text.includes('&')) {
-        pattern.lastIndex = 0;
-        let output = '';
-        let lastEnd = 0;
-        let matched = false;
-        let escapeOverhead: number | undefined;
-        for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
-          const value = match[0];
-          if (!value) {
-            pattern.lastIndex += 1;
-            continue;
-          }
-          const start = match.index;
-          const end = start + value.length;
-          if (isInsideSurrogatePair(text, start) || isInsideSurrogatePair(text, end)) {
-            continue;
-          }
-          const firstMatchCost = matched ? 0 : (escapeOverhead ??= countDelimiterEscapeOverhead(text));
-          const neededChars = HIGHLIGHT_MARKUP_CHARS + firstMatchCost;
-          if (remainingHighlights <= 0 || remainingChars < neededChars) break;
-          remainingHighlights -= 1;
-          remainingChars -= neededChars;
-          matched = true;
-          output += escapeHtmlDelimiters(text.slice(lastEnd, start));
-          output += `<mark>${escapeHtmlDelimiters(value)}</mark>`;
-          lastEnd = end;
-        }
-        if (!matched) return text;
-        return output + escapeHtmlDelimiters(text.slice(lastEnd));
-      }
-
-      const spans = decodeHtmlTextWithSpans(text);
-      const { decoded } = spans;
+      if (!text || remainingHighlights === 0 || remainingChars < HIGHLIGHT_MARKUP_CHARS) return text;
+      const spans = text.includes('&') ? decodeHtmlTextWithSpans(text) : undefined;
+      const decoded = spans?.decoded ?? text;
+      const emit = (from: number, to: number) =>
+        spans ? emitDecodedRange(text, spans, from, to) : escapeHtmlDelimiters(text.slice(from, to));
       pattern.lastIndex = 0;
       let output = '';
       let lastEnd = 0;
-      let matched = false;
       for (let match = pattern.exec(decoded); match; match = pattern.exec(decoded)) {
-        const value = match[0];
-        if (!value) {
-          pattern.lastIndex += 1;
-          continue;
-        }
         const start = match.index;
-        const end = start + value.length;
-        if (isInsideSurrogatePair(decoded, start) || isInsideSurrogatePair(decoded, end)) {
-          continue;
-        }
-        const firstMatchCost = matched ? 0 : spans.delimiterEscapeOverhead;
-        const neededChars = HIGHLIGHT_MARKUP_CHARS + firstMatchCost;
-        if (remainingHighlights <= 0 || remainingChars < neededChars) break;
+        const end = pattern.lastIndex;
+        if (isInsideSurrogatePair(decoded, start) || isInsideSurrogatePair(decoded, end)) continue;
+        if (remainingHighlights === 0) break;
+        const overhead = lastEnd ? 0 : (spans?.delimiterEscapeOverhead ?? countDelimiterEscapeOverhead(text));
+        const cost = HIGHLIGHT_MARKUP_CHARS + overhead;
+        if (remainingChars < cost) break;
         remainingHighlights -= 1;
-        remainingChars -= neededChars;
-        matched = true;
-        output += emitDecodedRange(text, spans, lastEnd, start);
-        output += `<mark>${emitDecodedRange(text, spans, start, end)}</mark>`;
+        remainingChars -= cost;
+        output += emit(lastEnd, start) + `<mark>${emit(start, end)}</mark>`;
         lastEnd = end;
       }
-      if (!matched) return text;
-      return output + emitDecodedRange(text, spans, lastEnd, decoded.length);
+      return lastEnd ? output + emit(lastEnd, decoded.length) : text;
     },
     (tag) => tag,
     (rawText) => rawText

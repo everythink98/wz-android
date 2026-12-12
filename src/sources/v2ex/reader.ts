@@ -1,5 +1,6 @@
+import type { HTMLElement } from 'node-html-parser';
 import { normalizeTopicId } from '@/domain/forum/numericValues';
-import { mergeTopics } from '@/domain/forum/feed';
+import { mergeTopics, TopicMerge } from '@/domain/forum/feed';
 import {
   DEFAULT_REQUEST_TIMEOUT_MS,
   fetchWithTimeout,
@@ -46,7 +47,7 @@ import {
   safeV2exTopicUrl as safeTopicUrl,
   v2exMemberUrl as memberUrl,
   v2exNodeIdFromHref as nodeIdFromHref,
-  v2exPageHrefFromOnclick as pageHrefFromOnclick
+  v2exPageControlHref
 } from './protocol';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { orientReplyWindow } from '@/sources/replyWindows';
@@ -60,8 +61,6 @@ const V2EX_HTML_TIMEZONE = '+08:00';
 const V2EX_RELATIVE_TIME =
   /\b(?:(?:\d{1,4}\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?|years?|[smhdw])\s*){1,3}ago|just now|yesterday)\b|(?:\d{1,4}\s*(?:年|个月|周|天|小时|分钟|秒)\s*){1,3}前|刚刚|刚才|昨天|前天/i;
 const V2EX_LAST_REPLY_MARKER = /最后回复来自|lastly replied by|last reply from/i;
-type V2exFeedScan =
-  { kind: 'reading'; page: number; items: Topic[] } | { kind: 'ready'; items: Topic[]; remoteHasMore: boolean };
 type V2exRecentPosition = { page: number; firstId?: string };
 type V2exFeedCursor = { seenIds: Set<string>; recent?: V2exRecentPosition };
 
@@ -72,46 +71,8 @@ export interface V2exOptions {
   timeoutMs?: number;
 }
 
-type V2exHtmlReplyMeta = {
-  authorLevelLabel?: Reply['authorLevelLabel'];
-  commentId?: number;
-  createdAt?: string;
-  floor?: number;
-  replyTarget?: Reply['replyTarget'];
-  thanksCount?: number;
-};
-
-type V2exHtmlDetail = {
-  accessRequirement?: TopicDetail['accessRequirement'];
-  linkedPages: number[];
-  replyCount?: number;
-  replyCountConflict: boolean;
-  replyNodeCount: number;
-  supplementHtml: string;
-  tags: string[];
-  upvoteCount?: number;
-  viewCount?: number;
-  replies: Reply[];
-  repliesByCommentId: Map<number, V2exHtmlReplyMeta>;
-  repliesByFloor: Map<number, V2exHtmlReplyMeta>;
-};
-
-type V2exReplyRead =
-  | { kind: 'seed'; detail: V2exHtmlDetail }
-  | {
-      kind: 'target-scan';
-      page: number;
-      detail: V2exHtmlDetail;
-      known: Set<number>;
-      visited: Set<number>;
-      candidates: Reply[];
-      target: ReplyLocationTarget;
-      floorPage: number | undefined;
-    }
-  | { kind: 'tail-scan'; page: number; detail: V2exHtmlDetail; known: Set<number>; visited: Set<number> }
-  | { kind: 'ready'; page: number; detail: V2exHtmlDetail; known: Set<number> }
-  | { kind: 'fallback-failed-html' }
-  | { kind: 'fallback-insufficient-html'; detail: V2exHtmlDetail };
+type V2exReplyDocument = { root: HTMLElement; linkedPages: number[] };
+type V2exHtmlDetail = ReturnType<typeof parseV2exReplyDetail>;
 
 const V2EX_REPLY_COLLECTION_ERROR = 'V2EX 回复总数已变化，无法确认完整集合';
 
@@ -172,10 +133,7 @@ function normalizeApiTopic(raw: unknown): Topic | null {
   };
 }
 
-export function normalizeHtmlTopic(
-  element: ReturnType<ReturnType<typeof parseHtml>['querySelectorAll']>[number],
-  fallbackCategory?: string
-): Topic | null {
+export function normalizeHtmlTopic(element: HTMLElement, fallbackCategory?: string): Topic | null {
   const link = element.querySelector('.topic-link');
   const href = link?.getAttribute('href') || '';
   const id = href.match(/\/t\/(\d+)/)?.[1];
@@ -292,24 +250,6 @@ export function v2exStructuredCount(value: unknown) {
   return Number.isSafeInteger(count) && count >= 0 ? count : undefined;
 }
 
-function statCountByInteraction(data: unknown, pattern: RegExp) {
-  if (!isRecord(data)) {
-    return undefined;
-  }
-  const rawStats = data.interactionStatistic;
-  const stats = Array.isArray(rawStats) ? rawStats : rawStats ? [rawStats] : [];
-  for (const stat of stats) {
-    if (!isRecord(stat) || !pattern.test(interactionTypeName(stat.interactionType))) {
-      continue;
-    }
-    const count = v2exStructuredCount(stat.userInteractionCount);
-    if (typeof count === 'number') {
-      return count;
-    }
-  }
-  return undefined;
-}
-
 function commentCountFromStructuredData(data: unknown): number | undefined {
   if (Array.isArray(data)) {
     for (const item of data) {
@@ -324,31 +264,44 @@ function commentCountFromStructuredData(data: unknown): number | undefined {
   return commentCountFromStructuredData(data['@graph']);
 }
 
-function parseV2exCommentCount(root: ReturnType<typeof parseHtml>) {
+function v2exStructuredCounts(root: HTMLElement) {
+  let commentCount: number | undefined;
+  let replies: number | undefined;
+  let viewCount: number | undefined;
   for (const script of root.querySelectorAll('script[type="application/ld+json"]')) {
+    if (commentCount !== undefined && replies !== undefined && viewCount !== undefined) break;
+    let data: unknown;
     try {
-      const count = commentCountFromStructuredData(JSON.parse(script.text));
-      if (typeof count === 'number') return count;
+      data = JSON.parse(script.text);
     } catch {
-      // Ignore unrelated structured data.
+      continue;
     }
-  }
-  return undefined;
-}
-
-function parseV2exInteractionCount(root: ReturnType<typeof parseHtml>, pattern: RegExp) {
-  for (const script of root.querySelectorAll('script[type="application/ld+json"]')) {
     try {
-      const parsed = JSON.parse(script.text);
-      const count = statCountByInteraction(parsed, pattern);
-      if (typeof count === 'number') {
-        return count;
+      commentCount ??= commentCountFromStructuredData(data);
+    } catch {
+      // A broken graph does not invalidate top-level interaction counts.
+    }
+    if (!isRecord(data)) continue;
+    const stats = data.interactionStatistic;
+    for (const stat of Array.isArray(stats) ? stats : [stats]) {
+      if (replies !== undefined && viewCount !== undefined) break;
+      if (!isRecord(stat)) continue;
+      let type: string;
+      try {
+        type = interactionTypeName(stat.interactionType);
+      } catch {
+        // Keep any earlier matches and continue with the next script.
+        break;
       }
-    } catch {
-      // Ignore unrelated structured data.
+      if (/ReplyAction/i.test(type)) replies ??= v2exStructuredCount(stat.userInteractionCount);
+      if (/ViewAction/i.test(type)) viewCount ??= v2exStructuredCount(stat.userInteractionCount);
     }
   }
-  return undefined;
+  return {
+    replyCount: replies ?? commentCount,
+    replyCountConflict: replies !== undefined && commentCount !== undefined && replies !== commentCount,
+    viewCount
+  };
 }
 
 function parseV2exTopicUpvoteCount(root: ReturnType<typeof parseHtml>) {
@@ -402,14 +355,36 @@ function shouldKeepV2exReply(commentId: number | undefined, author: string, cont
   return Boolean(commentId || author || hasRenderableHtmlContent(contentHtml));
 }
 
-function parseV2exReplyMeta(root: ReturnType<typeof parseHtml>, id: string) {
-  const repliesByCommentId = new Map<number, V2exHtmlReplyMeta>();
-  const repliesByFloor = new Map<number, V2exHtmlReplyMeta>();
+const REPLY_ROWS = '[id^="r_"]';
+
+function v2exRowCommentId(element: HTMLElement) {
+  return parsePositiveInteger(String(element.getAttribute('id') || '').replace(/^r_/, ''));
+}
+
+function v2exRowFloor(element: HTMLElement) {
+  return parsePositiveInteger(element.querySelector('.no')?.text);
+}
+
+function hasV2exTargetRow(rows: HTMLElement[], target: ReplyLocationTarget) {
+  return target.commentId !== undefined
+    ? rows.some((row) => v2exRowCommentId(row) === target.commentId)
+    : rows.some((row) => v2exRowFloor(row) === target.floor);
+}
+
+function v2exReplyTarget(html: string) {
+  const username = v2exReplyTargetAuthor(html);
+  return username ? { author: { name: username, username } } : undefined;
+}
+
+function parseV2exReplyDetail(
+  { root, linkedPages }: V2exReplyDocument,
+  id: string,
+  rows = root.querySelectorAll(REPLY_ROWS)
+) {
   const replies: Reply[] = [];
-  const replyNodes = root.querySelectorAll('[id^="r_"]');
-  for (const element of replyNodes) {
-    const commentId = parsePositiveInteger(String(element.getAttribute('id') || '').replace(/^r_/, ''));
-    const floor = parsePositiveInteger(element.querySelector('.no')?.text);
+  for (const element of rows) {
+    const commentId = v2exRowCommentId(element);
+    const floor = v2exRowFloor(element);
     const replyTimeCandidate = element
       .querySelectorAll('.ago, .fade.small, .small.fade, time')
       .find((item) => parseV2exThanksCount(item.innerHTML || item.text) === undefined);
@@ -428,25 +403,8 @@ function parseV2exReplyMeta(root: ReturnType<typeof parseHtml>, id: string) {
       .querySelectorAll('.small')
       .map((item) => parseV2exThanksCount(item.innerHTML || item.text))
       .find((count): count is number => typeof count === 'number');
-    const replyTargetAuthor = v2exReplyTargetAuthor(replyContent);
-    const replyTarget = replyTargetAuthor
-      ? { author: { name: replyTargetAuthor, username: replyTargetAuthor } }
-      : undefined;
+    const replyTarget = v2exReplyTarget(replyContent);
     const authorLevelLabel = element.querySelector('.badge.pro') ? 'Pro' : undefined;
-    const meta: V2exHtmlReplyMeta = {
-      ...(authorLevelLabel ? { authorLevelLabel } : {}),
-      ...(commentId ? { commentId } : {}),
-      ...(floor ? { floor } : {}),
-      ...(createdAt ? { createdAt } : {}),
-      ...(thanksCount ? { thanksCount } : {}),
-      ...(replyTarget ? { replyTarget } : {})
-    };
-    if (commentId) {
-      repliesByCommentId.set(commentId, meta);
-    }
-    if (floor) {
-      repliesByFloor.set(floor, meta);
-    }
     const authorLink =
       element.querySelector('strong a[href^="/member/"]') ||
       element.querySelector('a.dark[href^="/member/"]') ||
@@ -460,43 +418,46 @@ function parseV2exReplyMeta(root: ReturnType<typeof parseHtml>, id: string) {
       topicId: id
     });
     const contentHtml = preparedContent.contentHtml;
-    const reply: Reply | null = shouldKeepV2exReply(commentId, author, contentHtml)
-      ? {
-          author,
-          authorId: author || undefined,
-          authorAvatar: absoluteUrl(element.querySelector('img.avatar')?.getAttribute('src'), BASE_URL),
-          authorUrl: authorHref ? absoluteUrl(authorHref, BASE_URL) : author ? memberUrl(author) : undefined,
-          contentHtml,
-          preparedContent,
-          createdAt,
-          ...(authorLevelLabel ? { authorLevelLabel } : {}),
-          ...(floor ? { floor } : {}),
-          ...(commentId ? { commentId } : {}),
-          ...(replyTarget ? { replyTarget } : {}),
-          ...(typeof thanksCount === 'number' ? { thanksCount } : {})
-        }
-      : null;
-    if (reply) {
-      replies.push(reply);
-    }
+    if (!shouldKeepV2exReply(commentId, author, contentHtml)) continue;
+    replies.push({
+      author,
+      authorId: author || undefined,
+      authorAvatar: absoluteUrl(element.querySelector('img.avatar')?.getAttribute('src'), BASE_URL),
+      authorUrl: authorHref ? absoluteUrl(authorHref, BASE_URL) : author ? memberUrl(author) : undefined,
+      contentHtml,
+      preparedContent,
+      createdAt,
+      ...(authorLevelLabel ? { authorLevelLabel } : {}),
+      ...(floor ? { floor } : {}),
+      ...(commentId ? { commentId } : {}),
+      ...(replyTarget ? { replyTarget } : {}),
+      ...(typeof thanksCount === 'number' ? { thanksCount } : {})
+    });
   }
-  return { replyNodeCount: replyNodes.length, replies, repliesByCommentId, repliesByFloor };
+  return { linkedPages, ...v2exStructuredCounts(root), replyNodeCount: rows.length, replies };
 }
 
-function parseV2exLinkedTopicPages(root: ReturnType<typeof parseHtml>, id: string) {
+const PAGE_CONTROLS = 'a[href], input[onclick], button[onclick]';
+const TOPIC_CONTENT = `:is(.topic_content, .reply_content, .subtle, .markdown_body, blockquote, ${REPLY_ROWS})`;
+// Ignore both a content wrapper acting as a link and controls nested inside it.
+const TOPIC_PAGE_CONTROLS = `:is(${PAGE_CONTROLS}):not(${TOPIC_CONTENT}, ${TOPIC_CONTENT} *)`;
+
+function parseV2exLinkedTopicPages(root: HTMLElement, id: string) {
   const linkedPages = new Set<number>();
   const expectedOrigin = new URL(BASE_URL).origin;
   const expectedPath = `/t/${encodeURIComponent(id)}`;
   const topicPageUrl = `${BASE_URL}${expectedPath}`;
-  for (const link of root.querySelectorAll('a[href], input[onclick], button[onclick]')) {
-    if (link.closest('.topic_content, .reply_content, .subtle, .markdown_body, blockquote, [id^="r_"]')) continue;
-    const isLink = link.rawTagName.toLowerCase() === 'a';
-    const rawHref = isLink ? link.getAttribute('href') || '' : pageHrefFromOnclick(link.getAttribute('onclick'));
+  for (const link of root.querySelectorAll(TOPIC_PAGE_CONTROLS)) {
+    const rawHref = v2exPageControlHref(link);
     if (!rawHref) continue;
-    const label = elementText(link) || String(link.getAttribute('value') || '').trim();
     const isPager =
-      !isLink || link.classList.contains('page_normal') || /\b(?:next|prev)\b/i.test(link.getAttribute('rel') || '');
-    if (!isPager && !/^(?:\d+|[上下]一?页|next|previous|[‹›«»←→])$/i.test(label)) continue;
+      link.rawTagName.toLowerCase() !== 'a' ||
+      link.classList.contains('page_normal') ||
+      /\b(?:next|prev)\b/i.test(link.getAttribute('rel') || '');
+    if (!isPager) {
+      const label = elementText(link) || String(link.getAttribute('value') || '').trim();
+      if (!/^(?:\d+|[上下]一?页|next|previous|[‹›«»←→])$/i.test(label)) continue;
+    }
     try {
       const url = new URL(rawHref, topicPageUrl);
       const pageValues = url.searchParams.getAll('p');
@@ -515,25 +476,19 @@ function parseV2exLinkedTopicPages(root: ReturnType<typeof parseHtml>, id: strin
   return [...linkedPages].sort((left, right) => left - right);
 }
 
-function parseV2exHtmlDetail(html: string, id: string): V2exHtmlDetail {
+function v2exReplyDocument(html: string, id: string): V2exReplyDocument {
   const root = parseHtml(html);
-  const replyMeta = parseV2exReplyMeta(root, id);
-  const replyActionCount = parseV2exInteractionCount(root, /ReplyAction/i);
-  const commentCount = parseV2exCommentCount(root);
+  return { root, linkedPages: parseV2exLinkedTopicPages(root, id) };
+}
+
+function parseV2exHtmlDetail(html: string, id: string) {
+  const page = v2exReplyDocument(html, id);
   return {
-    accessRequirement: v2exHtmlAccessRequirement(root),
-    linkedPages: parseV2exLinkedTopicPages(root, id),
-    replyCount: replyActionCount ?? commentCount,
-    replyCountConflict:
-      typeof replyActionCount === 'number' && typeof commentCount === 'number' && replyActionCount !== commentCount,
-    replyNodeCount: replyMeta.replyNodeCount,
-    supplementHtml: parseV2exSupplements(root),
-    tags: parseV2exTags(root),
-    upvoteCount: parseV2exTopicUpvoteCount(root),
-    viewCount: parseV2exInteractionCount(root, /ViewAction/i),
-    replies: replyMeta.replies,
-    repliesByCommentId: replyMeta.repliesByCommentId,
-    repliesByFloor: replyMeta.repliesByFloor
+    ...parseV2exReplyDetail(page, id),
+    accessRequirement: v2exHtmlAccessRequirement(page.root),
+    supplementHtml: parseV2exSupplements(page.root),
+    tags: parseV2exTags(page.root),
+    upvoteCount: parseV2exTopicUpvoteCount(page.root)
   };
 }
 
@@ -642,12 +597,14 @@ function v2exReplyPageIsComplete(
   );
 }
 
-function v2exReplyPageNeighbors(detail: V2exHtmlDetail, currentPage: number) {
-  const linkedPages = detail.linkedPages.filter((page) => page !== currentPage);
-  return {
-    previousPage: linkedPages.filter((page) => page < currentPage).at(-1) ?? null,
-    nextPage: linkedPages.find((page) => page > currentPage) ?? null
-  };
+function v2exReplyPageNeighbors(linkedPages: Iterable<number>, currentPage: number) {
+  let previousPage: number | null = null;
+  let nextPage: number | null = null;
+  for (const page of linkedPages) {
+    if (page < currentPage && (previousPage === null || page > previousPage)) previousPage = page;
+    if (page > currentPage && (nextPage === null || page < nextPage)) nextPage = page;
+  }
+  return { previousPage, nextPage };
 }
 
 function v2exHtmlAccessRequirement(root: ReturnType<typeof parseHtml>) {
@@ -721,11 +678,8 @@ function parseV2exListPage(html: string, page: number, path: string, fallbackCat
     .map((element) => normalizeHtmlTopic(element, fallbackCategory))
     .filter(Boolean) as Topic[];
   const expectedOrigin = new URL(BASE_URL).origin;
-  const hasMore = root.querySelectorAll('a[href], input[onclick], button[onclick]').some((control) => {
-    const rawHref =
-      control.rawTagName.toLowerCase() === 'a'
-        ? control.getAttribute('href') || ''
-        : pageHrefFromOnclick(control.getAttribute('onclick'));
+  const hasMore = root.querySelectorAll(PAGE_CONTROLS).some((control) => {
+    const rawHref = v2exPageControlHref(control);
     if (!rawHref) return false;
     try {
       const url = new URL(rawHref, BASE_URL);
@@ -837,19 +791,23 @@ async function fetchHtmlWindow(
   if (!path) {
     return null;
   }
+  let candidateCount = 0;
+  let droppedCount = 0;
+  const readPage = async (page: number, signal = options.signal) => {
+    const html = await fetchText(`${BASE_URL}${path}?p=${page}`, { ...options, signal });
+    const result = parseV2exListPage(html, page, path, options.category);
+    candidateCount += result.candidateCount;
+    droppedCount += result.candidateCount - result.items.length;
+    return result;
+  };
   const cursor = options.continuation;
-  const useCursorScan = Boolean(
-    (!options.category && cursor && (cursor.recent || cursor.seenIds.size)) ||
-    (options.category && (options.page === 1 || (cursor && (cursor.recent || cursor.seenIds.size))))
-  );
-  if (useCursorScan) {
+  if ((options.category && options.page === 1) || cursor?.recent || cursor?.seenIds.size) {
     if (options.limit <= 0) return { items: [], hasMore: false, nextPage: null, candidateCount: 0, droppedCount: 0 };
     const seenIds = cursor?.seenIds ?? new Set<string>();
     return withAbortableTimeout(
       async (signal) => {
-        let items: Topic[] = [];
-        let candidateCount = 0;
-        let droppedCount = 0;
+        const merged = new TopicMerge();
+        const { items } = merged;
         const scannedWindows = new Map<string, number>();
         // Older full cursors have already discarded earlier IDs. Find their first overlap once.
         let seekOverlap =
@@ -858,10 +816,7 @@ async function fetchHtmlWindow(
         const estimatedPage = Math.floor(v2exHtmlWindowStart(options) / HTML_LIST_PAGE_SIZE) + 1;
         for (let page = cursor?.recent?.page ?? 1; ; page++) {
           if (signal.aborted) throw new RequestCanceledError();
-          const html = await fetchText(`${BASE_URL}${path}?p=${page}`, { ...options, signal });
-          const upstream = parseV2exListPage(html, page, path, options.category);
-          candidateCount += upstream.candidateCount;
-          droppedCount += upstream.candidateCount - upstream.items.length;
+          const upstream = await readPage(page, signal);
           let start = 0;
           if (seekOverlap) {
             const overlap = upstream.items.findIndex((item) => seenIds.has(item.id));
@@ -878,10 +833,7 @@ async function fetchHtmlWindow(
             }
           }
           if (!seekOverlap) {
-            items = mergeTopics(
-              items,
-              upstream.items.slice(start).filter((item) => !seenIds.has(item.id))
-            );
+            merged.append(upstream.items.filter((item, index) => index >= start && !seenIds.has(item.id)));
           }
           const firstUnreturned = items[options.limit];
           if (firstUnreturned)
@@ -917,25 +869,16 @@ async function fetchHtmlWindow(
   const firstHtmlPage = Math.floor(start / HTML_LIST_PAGE_SIZE) + 1;
   const skip = start % HTML_LIST_PAGE_SIZE;
   const needed = skip + options.limit;
-  let candidateCount = 0;
-  let droppedCount = 0;
-  let scan: V2exFeedScan =
-    0 < needed
-      ? { kind: 'reading', page: firstHtmlPage, items: [] }
-      : { kind: 'ready', items: [], remoteHasMore: false };
-  while (scan.kind === 'reading') {
-    const html = await fetchText(`${BASE_URL}${path}?p=${scan.page}`, options);
-    const pageResult = parseV2exListPage(html, scan.page, path, options.category);
-    candidateCount += pageResult.candidateCount;
-    droppedCount += pageResult.candidateCount - pageResult.items.length;
-    scan.items.push(...pageResult.items);
-    scan =
-      pageResult.hasMore && pageResult.items.length > 0 && scan.items.length < needed
-        ? { kind: 'reading', page: scan.page + 1, items: scan.items }
-        : { kind: 'ready', items: scan.items, remoteHasMore: pageResult.hasMore };
+  const collected: Topic[] = [];
+  let remoteHasMore = false;
+  for (let page = firstHtmlPage; collected.length < needed; page++) {
+    const upstream = await readPage(page);
+    collected.push(...upstream.items);
+    remoteHasMore = upstream.hasMore;
+    if (!remoteHasMore || !upstream.items.length) break;
   }
-  const items = scan.items.slice(skip, skip + options.limit);
-  const hasMore = items.length === options.limit && (scan.items.length > skip + options.limit || scan.remoteHasMore);
+  const items = collected.slice(skip, needed);
+  const hasMore = items.length === options.limit && (collected.length > needed || remoteHasMore);
   return { items, hasMore, nextPage: hasMore ? options.page + 1 : null, candidateCount, droppedCount };
 }
 
@@ -1126,10 +1069,7 @@ function normalizeReply(raw: unknown, topicId: string): Reply | null {
   const contentHtml = preparedContent.contentHtml;
   const commentId = typeof raw.id === 'number' ? raw.id : parsePositiveInteger(raw.id);
   if (!shouldKeepV2exReply(commentId, author, contentHtml)) return null;
-  const replyTargetAuthor = v2exReplyTargetAuthor(sourceHtml);
-  const replyTarget = replyTargetAuthor
-    ? { author: { name: replyTargetAuthor, username: replyTargetAuthor } }
-    : undefined;
+  const replyTarget = v2exReplyTarget(sourceHtml);
   const authorLevelLabel = v2exMemberLevelLabel(member);
   return {
     author,
@@ -1146,11 +1086,12 @@ function normalizeReply(raw: unknown, topicId: string): Reply | null {
 }
 
 function mergeV2exReplyMeta(replies: Reply[], detail: V2exHtmlDetail | null) {
-  if (!detail) {
-    return replies;
-  }
+  if (!detail) return replies;
+  // Only the API fallback needs an ID lookup. The last row still wins for duplicate IDs.
+  const byId = new Map<number, Reply>();
+  for (const reply of detail.replies) if (reply.commentId) byId.set(reply.commentId, reply);
   return replies.map((reply) => {
-    const meta = reply.commentId ? detail.repliesByCommentId.get(reply.commentId) : undefined;
+    const meta = reply.commentId ? byId.get(reply.commentId) : undefined;
     if (!meta) {
       return reply;
     }
@@ -1235,6 +1176,27 @@ export async function getV2exTopic(
   });
 }
 
+function matchesV2exTarget(replies: readonly Reply[], target: ReplyLocationTarget) {
+  if (findReplyLocation(replies, target)) return true;
+  const identity = { ...target, expectedAuthorUsername: undefined };
+  if (replies.some((reply) => matchesReplyLocation(reply, identity))) {
+    throw new Error('V2EX 目标楼层未找到或引用不匹配');
+  }
+  return false;
+}
+
+function nextV2exTargetPage(known: Set<number>, visited: Set<number>, target: ReplyLocationTarget) {
+  const floorPage = target.floor ? Math.ceil(target.floor / V2EX_REPLY_PAGE_SIZE) : undefined;
+  for (const hint of [target.pageHint, floorPage]) {
+    if (hint && known.has(hint) && !visited.has(hint)) return hint;
+  }
+  let oldest: number | undefined;
+  for (const page of known) {
+    if (!visited.has(page) && (oldest === undefined || page < oldest)) oldest = page;
+  }
+  return oldest;
+}
+
 export async function getV2exReplies(
   id: string,
   options: V2exOptions & {
@@ -1246,7 +1208,7 @@ export async function getV2exReplies(
   const order = options.order || 'oldest';
   const position = options.position || ({ kind: 'start' } as const);
   const readHtmlPage = async (page: number) =>
-    parseV2exHtmlDetail(
+    v2exReplyDocument(
       await fetchText(
         page === 1 ? `${BASE_URL}/t/${encodeURIComponent(id)}` : `${BASE_URL}/t/${encodeURIComponent(id)}?p=${page}`,
         options
@@ -1256,14 +1218,10 @@ export async function getV2exReplies(
   const replyWindow = (
     detail: V2exHtmlDetail,
     currentPage: number,
-    knownReplyCount = options.replyCount,
-    knownPages: readonly number[] = []
+    replies: Reply[],
+    knownPages: Iterable<number> = detail.linkedPages,
+    knownReplyCount = options.replyCount
   ) => {
-    const replies = visibleV2exHtmlReplyPage(
-      detail,
-      currentPage,
-      position.kind === 'target' ? position.target : undefined
-    );
     const declaredTotalCount =
       detail.replyCountConflict ||
       (typeof detail.replyCount === 'number' &&
@@ -1272,11 +1230,7 @@ export async function getV2exReplies(
         ? knownReplyCount
         : (detail.replyCount ?? knownReplyCount);
     const complete = v2exReplyPageIsComplete(detail, replies, currentPage, knownReplyCount);
-    const navigationDetail = {
-      ...detail,
-      linkedPages: [...new Set([...detail.linkedPages, ...knownPages])].sort((left, right) => left - right)
-    };
-    const { previousPage, nextPage } = v2exReplyPageNeighbors(navigationDetail, currentPage);
+    const { previousPage, nextPage } = v2exReplyPageNeighbors(knownPages, currentPage);
     const totalCount = credibleV2exReplyCount(declaredTotalCount, replies, nextPage !== null);
     return orientReplyWindow(
       annotateSourceDiagnosticSummary(
@@ -1309,91 +1263,60 @@ export async function getV2exReplies(
     if (!Number.isSafeInteger(position.page) || position.page <= 0) {
       throw new Error('V2EX 回复页码不正确');
     }
-    const detail = await readHtmlPage(position.page);
-    const result = replyWindow(detail, position.page);
+    const detail = parseV2exReplyDetail(await readHtmlPage(position.page), id);
+    const replies = visibleV2exHtmlReplyPage(detail, position.page);
+    const result = replyWindow(detail, position.page, replies);
     if (!result.items.length && result.totalCount !== 0) throw new Error(V2EX_REPLY_COLLECTION_ERROR);
     return result;
   }
 
-  let read: V2exReplyRead;
+  let first: V2exHtmlDetail | null;
   try {
-    read = { kind: 'seed', detail: await readHtmlPage(1) };
+    first = parseV2exReplyDetail(await readHtmlPage(1), id);
   } catch (error) {
     if (options.signal?.aborted) throw error;
-    read = { kind: 'fallback-failed-html' };
+    first = null;
   }
   const target = position.kind === 'target' ? position.target : undefined;
-  const firstDetail = read.kind === 'seed' ? read.detail : null;
-  const firstReplies = visibleV2exHtmlReplyPage(firstDetail, 1, target);
-  const firstReplyCount = firstDetail?.replyCountConflict
-    ? options.replyCount
-    : (firstDetail?.replyCount ?? options.replyCount);
-  if (read.kind === 'seed') {
-    const detail = read.detail;
-    const known = new Set([1, ...detail.linkedPages]);
-    read =
-      firstReplies.length > 0 || (!detail.replyCountConflict && detail.replyCount === 0)
-        ? position.kind === 'target'
-          ? {
-              kind: 'target-scan',
-              page: 1,
-              detail,
-              known,
-              visited: new Set([1]),
-              candidates: firstReplies,
-              target: position.target,
-              floorPage: position.target.floor ? Math.ceil(position.target.floor / V2EX_REPLY_PAGE_SIZE) : undefined
-            }
-          : order === 'newest'
-            ? { kind: 'tail-scan', page: 1, detail, known, visited: new Set() }
-            : { kind: 'ready', page: 1, detail, known }
-        : { kind: 'fallback-insufficient-html', detail };
-  }
-  while (read.kind === 'target-scan' || read.kind === 'tail-scan') {
-    const scan: V2exReplyRead = read;
-    if (scan.kind === 'target-scan') {
-      if (findReplyLocation(scan.candidates, scan.target)) {
-        read = { kind: 'ready', page: scan.page, detail: scan.detail, known: scan.known };
-      } else {
-        if (
-          scan.candidates.some((reply) =>
-            matchesReplyLocation(reply, { ...scan.target, expectedAuthorUsername: undefined })
-          )
-        ) {
-          throw new Error('V2EX 目标楼层未找到或引用不匹配');
-        }
-        const pendingPages: number[] = [...scan.known].filter((page) => !scan.visited.has(page));
-        const nextPage: number | undefined =
-          pendingPages.find((page) => page === scan.target.pageHint) ??
-          pendingPages.find((page) => page === scan.floorPage) ??
-          pendingPages.reduce((smallest, page) => Math.min(smallest, page), pendingPages[0]);
-        if (!nextPage || scan.visited.size >= V2EX_LINKED_REPLY_PAGE_LIMIT) {
-          throw new Error('V2EX 目标楼层未找到');
-        }
-        scan.visited.add(nextPage);
-        const detail: V2exHtmlDetail = await readHtmlPage(nextPage);
-        detail.linkedPages.forEach((page) => scan.known.add(page));
-        read = { ...scan, page: nextPage, detail, candidates: visibleV2exHtmlReplyPage(detail, nextPage, scan.target) };
+  const firstReplies = visibleV2exHtmlReplyPage(first, 1, target);
+  if (first && (firstReplies.length > 0 || (!first.replyCountConflict && first.replyCount === 0))) {
+    const count = first.replyCountConflict ? options.replyCount : (first.replyCount ?? options.replyCount);
+    const known = new Set([1, ...first.linkedPages]);
+    if (target && !matchesV2exTarget(firstReplies, target)) {
+      const visited = new Set([1]);
+      while (visited.size < V2EX_LINKED_REPLY_PAGE_LIMIT) {
+        const page = nextV2exTargetPage(known, visited, target);
+        if (page === undefined) break;
+        visited.add(page);
+        const document = await readHtmlPage(page);
+        for (const linked of document.linkedPages) known.add(linked);
+        // A duplicate or conflicting target still needs the full page's identity checks.
+        const rows = document.root.querySelectorAll(REPLY_ROWS);
+        if (!hasV2exTargetRow(rows, target)) continue;
+        const detail = parseV2exReplyDetail(document, id, rows);
+        const replies = visibleV2exHtmlReplyPage(detail, page, target);
+        if (matchesV2exTarget(replies, target)) return replyWindow(detail, page, replies, known, count);
       }
-    } else {
-      scan.visited.add(scan.page);
-      let nextPage: number = scan.page;
-      for (const page of scan.known) nextPage = Math.max(nextPage, page);
-      if (nextPage === scan.page) {
-        read = { kind: 'ready', page: scan.page, detail: scan.detail, known: scan.known };
-      } else {
-        const detail: V2exHtmlDetail = await readHtmlPage(nextPage);
-        detail.linkedPages.forEach((page) => scan.known.add(page));
-        read =
-          scan.visited.size >= V2EX_LINKED_REPLY_PAGE_LIMIT
-            ? { kind: 'ready', page: nextPage, detail, known: scan.known }
-            : { ...scan, page: nextPage, detail };
+      throw new Error('V2EX 目标楼层未找到');
+    }
+    if (!target && order === 'newest') {
+      // The origin's largest linked page strictly increases. Intermediate pages supply navigation only.
+      let page = first.linkedPages.at(-1) ?? 1;
+      for (let hops = 1; page > 1; hops++) {
+        const document = await readHtmlPage(page);
+        for (const linked of document.linkedPages) known.add(linked);
+        const latest = document.linkedPages.at(-1) ?? page;
+        if (latest <= page || hops >= V2EX_LINKED_REPLY_PAGE_LIMIT) {
+          const detail = parseV2exReplyDetail(document, id);
+          return replyWindow(detail, page, visibleV2exHtmlReplyPage(detail, page), known, count);
+        }
+        page = latest;
       }
     }
+    return replyWindow(first, 1, firstReplies, known, count);
   }
-  if (read.kind === 'ready') return replyWindow(read.detail, read.page, firstReplyCount, [...read.known]);
 
-  const detail = read.kind === 'fallback-insufficient-html' ? read.detail : null;
+  // No visible HTML replies were available. Preserve any off-page metadata for API rows.
   const topicData = await fetchJson<unknown[]>(
     `${BASE_URL}/api/topics/show.json?id=${encodeURIComponent(id)}`,
     options
@@ -1411,26 +1334,21 @@ export async function getV2exReplies(
         const reply = normalizeReply(raw, id);
         return reply ? [reply] : [];
       }),
-      detail
+      first
     ),
     target
   );
-  const combinedReplies = uniqueV2exReplies([...apiReplies, ...firstReplies], target).sort(
-    (left, right) => (left.floor ?? Number.MAX_SAFE_INTEGER) - (right.floor ?? Number.MAX_SAFE_INTEGER)
-  );
+  apiReplies.sort((left, right) => (left.floor ?? Number.MAX_SAFE_INTEGER) - (right.floor ?? Number.MAX_SAFE_INTEGER));
   const replyCount = topic.replyCount;
-  const laterPage = detail?.linkedPages.find((page) => page > 1) ?? null;
-  const complete =
-    laterPage === null &&
-    combinedReplies.length === apiReplies.length &&
-    isCompleteV2exReplyCollection(apiReplies, apiRows.length, replyCount);
-  if (!complete && combinedReplies.length === 0) throw new Error(V2EX_REPLY_COLLECTION_ERROR);
-  if (position.kind === 'target' && !findReplyLocation(combinedReplies, position.target)) {
+  const laterPage = first?.linkedPages.find((page) => page > 1) ?? null;
+  const complete = laterPage === null && isCompleteV2exReplyCollection(apiReplies, apiRows.length, replyCount);
+  if (!complete && apiReplies.length === 0) throw new Error(V2EX_REPLY_COLLECTION_ERROR);
+  if (position.kind === 'target' && !findReplyLocation(apiReplies, position.target)) {
     throw new Error('V2EX 目标楼层未找到');
   }
   const result = annotateSourceDiagnosticSummary(
     {
-      items: combinedReplies,
+      items: apiReplies,
       completeness: complete ? ('complete' as const) : ('partial' as const),
       currentPage: 1,
       currentOffset: 0,
@@ -1439,17 +1357,17 @@ export async function getV2exReplies(
       hasMore: laterPage !== null,
       nextPage: laterPage,
       nextOffset: null,
-      totalCount: credibleV2exReplyCount(replyCount, combinedReplies),
-      ...(complete && (replyCount === 0 || combinedReplies.some((reply) => reply.floor === replyCount))
+      totalCount: credibleV2exReplyCount(replyCount, apiReplies),
+      ...(complete && (replyCount === 0 || apiReplies.some((reply) => reply.floor === replyCount))
         ? { replyWatermark: replyCount }
         : {})
     },
     {
       parserVariant: complete ? 'api-topic-fallback' : 'api-topic-partial',
-      candidateCount: Math.max(apiRows.length, detail?.replyNodeCount || 0),
-      validCount: combinedReplies.length,
-      droppedCount: Math.max(0, Math.max(apiRows.length, detail?.replyNodeCount || 0) - combinedReplies.length),
-      partialErrorCount: Number(read.kind === 'fallback-failed-html'),
+      candidateCount: Math.max(apiRows.length, first?.replyNodeCount || 0),
+      validCount: apiReplies.length,
+      droppedCount: Math.max(0, Math.max(apiRows.length, first?.replyNodeCount || 0) - apiReplies.length),
+      partialErrorCount: Number(!first),
       isExpectedEmpty: complete && replyCount === 0
     }
   );

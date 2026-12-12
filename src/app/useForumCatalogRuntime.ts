@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { useQueries, useQueryClient } from '@tanstack/react-query';
-import { sourceValues, type Source } from '@/domain/forum/sourceCatalog';
+import { sourcesInCatalogOrder, type Source } from '@/domain/forum/sourceCatalog';
 import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
 import { forumQueryKeys } from '@/platform/query/serverState';
@@ -25,7 +25,7 @@ export function useForumCatalogRuntime({
   sessionEpochs = initialForumSessionEpochs
 }: ForumCatalogRuntimeOptions) {
   const queryClient = useQueryClient();
-  const sources = sourceValues.filter((source) => enabledFeedSources.includes(source));
+  const sources = sourcesInCatalogOrder(enabledFeedSources);
   const plans = sources.map((source) => readGateway.getReadPlan(source, 'categories'));
   const { categories, settled } = useQueries({
     queries: plans.map((plan) => {

@@ -10,15 +10,21 @@ import { EditorView } from '@codemirror/view';
 import { act, createElement, StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { NODESEEK_STICKER_CATEGORIES } from '@/domain/forum/nodeSeekStickers';
+import * as yaohuoUbb from '@/domain/forum/yaohuoUbbDocument';
 import { ComposerEditorRuntime } from './editorRuntime';
 import { composerEditorExtensions, sanitizePastedHtml, setGfmColumnAlignment } from './markdownComposerEditors';
 import { createEditorRuntimeDocument, editorRuntimeDocumentSite } from './editorRuntimeDocument';
-import { composerEditorMessageSchema, type ComposerToolbarAction } from './structuredComposerBridge';
+import {
+  composerEditorMessageSchema,
+  type ComposerHostMessage,
+  type ComposerHostActionRequest,
+  type ComposerInitPayload,
+  type ComposerToolbarAction
+} from './structuredComposerBridge';
 import {
   MAX_COMPOSER_MARKDOWN_LENGTH,
   nodeSeekPendingPollToken,
-  normalizePendingNodeSeekPoll,
-  type PendingNodeSeekPoll
+  normalizePendingNodeSeekPoll
 } from '@/domain/forum/structuredComposer';
 
 const TEST_THEME = {
@@ -37,57 +43,63 @@ const TEST_THEME = {
 
 const mountedRuntimes: { host: HTMLDivElement; root: ReturnType<typeof createRoot> }[] = [];
 
-async function mountRuntime({
-  discourseEmoji = [],
-  documentEpoch,
-  initialize = true,
-  initialDocument = false,
-  intentKind = 'reply',
-  markdown = '',
-  mode = 'rich',
-  nodeSeekMemberId,
-  onReady,
-  pendingNodeSeekPolls = [],
-  readOnly,
-  rootSite = false,
-  runtimeStyle = false,
-  site = 'linuxdo',
-  strict = false,
-  theme = TEST_THEME,
-  waitForFrame = true
-}: {
-  discourseEmoji?: { name: string; url: string }[];
-  documentEpoch?: number;
+type EditorCommand = Extract<ComposerHostMessage, { type: 'COMMAND' }>['payload'];
+
+function initMessage(overrides: Partial<ComposerInitPayload>) {
+  return {
+    type: 'INIT',
+    payload: {
+      site: 'linuxdo',
+      intentKind: 'reply',
+      markdown: '',
+      mode: 'rich',
+      theme: TEST_THEME,
+      pendingNodeSeekPolls: [],
+      ...overrides
+    }
+  };
+}
+
+type RuntimeOptions = Partial<Omit<ComposerInitPayload, 'nodeSeekMemberId'>> & {
+  nodeSeekMemberId?: string | null;
   initialize?: boolean;
   initialDocument?: boolean;
-  intentKind?: 'reply' | 'edit-reply' | 'create-topic' | 'edit-topic' | 'private-message';
-  markdown?: string;
-  mode?: 'rich' | 'source';
-  nodeSeekMemberId?: string | null;
   onReady?: (host: HTMLDivElement) => void;
-  pendingNodeSeekPolls?: PendingNodeSeekPoll[];
-  readOnly?: boolean;
   rootSite?: boolean;
   runtimeStyle?: boolean;
-  site?: 'linuxdo' | 'nodeseek' | 'yaohuo';
   strict?: boolean;
-  theme?: typeof TEST_THEME;
   waitForFrame?: boolean;
-} = {}) {
+};
+
+async function mountRuntime({
+  initialize = true,
+  initialDocument = false,
+  nodeSeekMemberId,
+  onReady,
+  rootSite = false,
+  runtimeStyle = false,
+  strict = false,
+  waitForFrame = true,
+  ...documentOptions
+}: RuntimeOptions = {}) {
   (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   Object.defineProperty(Range.prototype, 'getClientRects', { configurable: true, value: () => [] });
-  Object.defineProperty(Range.prototype, 'getBoundingClientRect', {
-    configurable: true,
-    value: () => ({ bottom: 0, height: 0, left: 0, right: 0, top: 0, width: 0, x: 0, y: 0, toJSON: () => ({}) })
-  });
-  Object.defineProperty(Text.prototype, 'getBoundingClientRect', {
-    configurable: true,
-    value: () => ({ bottom: 0, height: 0, left: 0, right: 0, top: 0, width: 0, x: 0, y: 0, toJSON: () => ({}) })
-  });
+  for (const prototype of [Range.prototype, Text.prototype]) {
+    Object.defineProperty(prototype, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => ({ bottom: 0, height: 0, left: 0, right: 0, top: 0, width: 0, x: 0, y: 0, toJSON: () => ({}) })
+    });
+  }
   const postMessage = vi.fn((raw: string) => {
     if (JSON.parse(raw).type === 'READY') onReady?.(host);
   });
   window.ReactNativeWebView = { postMessage };
+  const posted = (since = 0) => {
+    const { calls } = postMessage.mock;
+    return (since ? calls.slice(since) : calls).map(([raw]) => JSON.parse(raw));
+  };
+  const replyFor = (requestId: string, type?: 'SNAPSHOT') =>
+    posted().findLast((event) => event.payload?.requestId === requestId && (!type || event.type === type));
   if (runtimeStyle) {
     const style = document.createElement('style');
     style.dataset.editorRuntimeTestStyle = '';
@@ -98,7 +110,7 @@ async function mountRuntime({
   document.body.append(host);
   const root = createRoot(host);
   mountedRuntimes.push({ host, root });
-  let currentEpoch = documentEpoch ?? 0;
+  let currentEpoch = documentOptions.documentEpoch ?? 0;
   const send = async (message: unknown) => {
     const incoming = message as { type: string; payload?: { documentEpoch?: number } };
     if (incoming.type === 'INIT') currentEpoch = incoming.payload?.documentEpoch ?? 0;
@@ -107,22 +119,14 @@ async function mountRuntime({
       if (waitForFrame) await new Promise(requestAnimationFrame);
     });
   };
-  const initialMessage = {
-    type: 'INIT',
-    payload: {
-      site,
-      intentKind,
-      markdown,
-      pendingNodeSeekPolls,
-      mode,
-      ...(documentEpoch === undefined ? {} : { documentEpoch }),
-      ...(readOnly === undefined ? {} : { readOnly }),
-      ...(site === 'nodeseek' && nodeSeekMemberId !== null ? { nodeSeekMemberId: nodeSeekMemberId || '54874' } : {}),
-      discourseEmoji,
-      theme
-    }
-  };
-  if ((initialDocument || rootSite) && site === 'yaohuo') {
+  const initialMessage = initMessage({
+    discourseEmoji: [],
+    ...documentOptions,
+    ...(documentOptions.site === 'nodeseek' && nodeSeekMemberId !== null
+      ? { nodeSeekMemberId: nodeSeekMemberId || '54874' }
+      : {})
+  });
+  if ((initialDocument || rootSite) && documentOptions.site === 'yaohuo') {
     host.id = 'root';
     host.dataset.site = 'yaohuo';
   }
@@ -141,47 +145,153 @@ async function mountRuntime({
     )
   );
   if (initialize && !initialDocument) await send(initialMessage);
+  const command = (payload: EditorCommand) => send({ type: 'COMMAND', payload });
+  const requestsFor = (action: ComposerHostActionRequest['action']) =>
+    posted().filter((event) => event.payload?.action === action);
+  const respondTo = (request: { payload: { requestId: string } }, outcome: { result?: unknown; error?: string } = {}) =>
+    command({ name: 'host-action-result', requestId: request.payload.requestId, ...outcome });
+  const requestSnapshot = async (requestId: string, type?: 'SNAPSHOT') => {
+    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId } });
+    return replyFor(requestId, type);
+  };
   const finishPanelHandoff = async (since: number) => {
-    const request = postMessage.mock.calls
-      .slice(since)
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast((message) => message.type === 'REQUEST_HOST_ACTION' && message.payload.action === 'prepare-panel');
-    if (request)
-      await send({ type: 'COMMAND', payload: { name: 'host-action-result', requestId: request.payload.requestId } });
+    const request = posted(since).findLast(
+      (message) => message.type === 'REQUEST_HOST_ACTION' && message.payload.action === 'prepare-panel'
+    );
+    if (request) await respondTo(request);
   };
   const toolbarAction = async (action: ComposerToolbarAction) => {
     const since = postMessage.mock.calls.length;
-    await send({ type: 'COMMAND', payload: { name: 'toolbar-action', documentEpoch: currentEpoch, action } });
+    await command({ name: 'toolbar-action', documentEpoch: currentEpoch, action });
     await finishPanelHandoff(since);
   };
-  const toolbarState = () =>
-    postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast((message) => message.type === 'TOOLBAR_STATE')?.payload.state;
-  return { host, postMessage, root, send, toolbarAction, toolbarState, finishPanelHandoff };
+  const clickPanelButton = async (button: HTMLButtonElement) => {
+    const since = postMessage.mock.calls.length;
+    await act(async () => {
+      button.click();
+      await new Promise(requestAnimationFrame);
+    });
+    await finishPanelHandoff(since);
+  };
+  const toolbarState = () => posted().findLast((message) => message.type === 'TOOLBAR_STATE')?.payload.state;
+  return {
+    host,
+    root,
+    postMessage,
+    posted,
+    replyFor,
+    requestsFor,
+    send,
+    command,
+    respondTo,
+    requestSnapshot,
+    toolbarAction,
+    toolbarState,
+    clickPanelButton
+  };
 }
 
 function activateToolbarUpload(
   send: (message: unknown) => Promise<void>,
-  request: { payload: { data: { uploadId: string; documentEpoch: number } } }
+  request: { payload: { documentEpoch: number; data: { uploadId: string } } }
 ) {
-  return send({ type: 'COMMAND', payload: { name: 'begin-image-upload', ...request.payload.data } });
+  const { documentEpoch, data } = request.payload;
+  return send({ type: 'COMMAND', payload: { name: 'begin-image-upload', documentEpoch, uploadId: data.uploadId } });
+}
+
+function editorDocument(host: ParentNode, selector = '.composer-document') {
+  return host.querySelector<HTMLElement & { editor: Editor }>(selector)!;
+}
+
+function sourceView(host: ParentNode) {
+  return EditorView.findFromDOM(host.querySelector('.cm-editor')!)!;
+}
+
+function clickButton(root: ParentNode, selector: string) {
+  return act(async () => root.querySelector<HTMLButtonElement>(selector)!.click());
+}
+
+function setInputValue(input: HTMLInputElement, value: string) {
+  // Use the native setter so React observes the edit when the input event arrives.
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+async function expectVisibleBodyFocus(body: HTMLElement, pane: HTMLElement, action: () => PromiseLike<unknown>) {
+  const focusBody = body.focus.bind(body);
+  const visibilityAtFocus: string[] = [];
+  const focus = vi.spyOn(body, 'focus').mockImplementation((options) => {
+    visibilityAtFocus.push(getComputedStyle(pane).visibility);
+    focusBody(options);
+  });
+  try {
+    await action();
+    expect(visibilityAtFocus).toContain('visible');
+    expect(visibilityAtFocus).not.toContain('hidden');
+    expect(document.activeElement).toBe(body);
+  } finally {
+    focus.mockRestore();
+  }
 }
 
 describe('Composer editor runtime codec', () => {
+  const resizeCallbacks = new Map<Element, () => void>();
+  beforeEach(() => {
+    resizeCallbacks.clear();
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        constructor(private callback: () => void) {}
+        observe(target: Element) {
+          resizeCallbacks.set(target, this.callback);
+        }
+        disconnect() {
+          resizeCallbacks.forEach((callback, target) => {
+            if (callback === this.callback) resizeCallbacks.delete(target);
+          });
+        }
+      }
+    );
+  });
+
+  const editors: Editor[] = [];
+  afterEach(async () => {
+    // Finish the previous interaction's queued frame while its editor is still mounted.
+    await act(async () => new Promise(requestAnimationFrame));
+    editors.splice(0).forEach((editor) => editor.destroy());
+    for (const { host, root } of mountedRuntimes.splice(0)) {
+      if (!host.isConnected) continue;
+      await act(async () => root.unmount());
+      host.remove();
+    }
+    delete window.ReactNativeWebView;
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    document.querySelectorAll('style[data-tiptap-style]').forEach((node) => node.remove());
+    document.querySelectorAll('[data-editor-runtime-test-style]').forEach((node) => node.remove());
+  });
+
+  function createMarkdownEditor(content: string) {
+    const editor = new Editor({
+      extensions: composerEditorExtensions(),
+      content,
+      contentType: 'markdown',
+      injectCSS: false
+    });
+    editors.push(editor);
+    return editor;
+  }
   it('inserts the calendar date in the time zone written to the Discourse markup', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
       vi.setSystemTime(new Date('2026-12-10T17:15:00Z'));
-      const { host, send, postMessage, toolbarAction } = await mountRuntime({ site: 'linuxdo', mode: 'source' });
+      const { host, requestSnapshot, toolbarAction } = await mountRuntime({ site: 'linuxdo', mode: 'source' });
       await toolbarAction('private');
       const button = [...host.querySelectorAll('button')].find((item) => item.textContent === '日期/时间');
       expect(button).toBeDefined();
       await act(async () => button!.click());
-      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'shanghai-date' } });
-      const reply = postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .findLast((message) => message.payload?.requestId === 'shanghai-date');
+      const reply = await requestSnapshot('shanghai-date');
       expect(reply.payload.snapshot.markdown).toContain('[date=2026-12-11 time=12:00:00 timezone="Asia/Shanghai"]');
     } finally {
       vi.useRealTimers();
@@ -234,8 +344,8 @@ describe('Composer editor runtime codec', () => {
   it('retires the old document immediately on a schema switch and honors a following destroy', async () => {
     const mount = vi.spyOn(Editor.prototype, 'mount');
     try {
-      const { host, postMessage } = await mountRuntime({ site: 'linuxdo', documentEpoch: 1 });
-      const initialEditor = host.querySelector<HTMLElement & { editor: Editor }>('.composer-document')!.editor;
+      const { host, postMessage, posted } = await mountRuntime({ site: 'linuxdo', documentEpoch: 1 });
+      const initialEditor = editorDocument(host).editor;
       expect(new Set(mount.mock.contexts).size).toBe(1);
       const before = postMessage.mock.calls.length;
       await act(async () => {
@@ -258,7 +368,7 @@ describe('Composer editor runtime codec', () => {
           window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) }));
         await new Promise(requestAnimationFrame);
       });
-      const events = postMessage.mock.calls.slice(before).map(([raw]) => JSON.parse(raw));
+      const events = posted(before);
       expect(events.filter(({ type }) => type === 'READY' || type === 'SNAPSHOT')).toEqual([]);
       expect(initialEditor.isDestroyed).toBe(true);
       expect(new Set(mount.mock.contexts).size).toBe(1);
@@ -271,7 +381,7 @@ describe('Composer editor runtime codec', () => {
     const mount = vi.spyOn(Editor.prototype, 'mount');
     try {
       const { host, send } = await mountRuntime({ site: 'yaohuo', initialize: false, rootSite: true });
-      const editor = host.querySelector<HTMLElement & { editor: Editor }>('.yaohuo-ubb')!.editor;
+      const editor = editorDocument(host, '.yaohuo-ubb').editor;
       expect(new Set(mount.mock.contexts).size).toBe(1);
       await send({ type: 'DESTROY' });
       expect(editor.isDestroyed).toBe(true);
@@ -311,22 +421,29 @@ describe('Composer editor runtime codec', () => {
   it.each(
     (['rich', 'source'] as const).flatMap((mode) => [
       { mode, label: '粗体', prefix: '[b]', value: '[b][/b]', richPos: 4 },
-      { mode, label: '代码', prefix: '[code]\n', value: '[code]\n\n[/code]', richPos: 9 }
+      { mode, label: '代码', prefix: '[code]\n', value: '[code]\n\n[/code]', richPos: 9 },
+      { mode, label: 'Markdown', prefix: '[md]\n', value: '[md]\n\n[/md]', richPos: 7 },
+      { mode, label: '居中', prefix: '[center]', value: '[center]', richPos: 9 }
     ])
   )(
-    'places the empty Yaohuo $label cursor inside its tags in $mode mode',
+    'places the empty Yaohuo $label cursor after its prefix in $mode mode',
     async ({ mode, label, prefix, value, richPos }) => {
-      const { host, toolbarAction } = await mountRuntime({ site: 'yaohuo', intentKind: 'create-topic', mode });
+      const { host, toolbarAction, requestSnapshot } = await mountRuntime({
+        site: 'yaohuo',
+        intentKind: 'create-topic',
+        mode
+      });
       await toolbarAction('format');
       const tool = [...host.querySelectorAll<HTMLButtonElement>('button')].find(
         (button) => button.textContent === label
       )!;
       await act(async () => tool.click());
-      const input = host.querySelector<HTMLElement & { editor: Editor }>('.yaohuo-ubb')!;
+      const input = editorDocument(host, '.yaohuo-ubb');
       if (mode === 'rich') {
         expect(input.editor.state.selection.from).toBe(richPos);
+        expect((await requestSnapshot('empty-tool')).payload.snapshot.markdown).toBe(value);
       } else {
-        const view = EditorView.findFromDOM(host.querySelector('.cm-editor')!)!;
+        const view = sourceView(host);
         expect(view.state.doc.toString()).toBe(value);
         expect(view.state.selection.main.from).toBe(prefix.length);
       }
@@ -334,33 +451,27 @@ describe('Composer editor runtime codec', () => {
   );
 
   it('keeps a selected UBB atom when inserting a face and completing an upload beside it', async () => {
-    const { host, send, toolbarAction } = await mountRuntime({
+    const { host, command, toolbarAction } = await mountRuntime({
       site: 'yaohuo',
       intentKind: 'create-topic',
       markdown: '[movie]https://example.com/test.mp4[/movie]'
     });
-    const editor = host.querySelector<HTMLElement & { editor: Editor }>('.yaohuo-ubb')!.editor;
+    const editor = editorDocument(host, '.yaohuo-ubb').editor;
     await act(async () => editor.commands.setNodeSelection(1));
     await toolbarAction('yaohuo-face');
     expect(host.querySelector('[data-expression="true"]')).toBeTruthy();
-    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="淡定"]')!.click());
+    await clickButton(host, '[aria-label="淡定"]');
     expect(editor.state.doc.firstChild?.content.content.map((node) => node.type.name)).toEqual([
       'yaohuoVideo',
       'yaohuoImage'
     ]);
     await act(async () => editor.commands.setNodeSelection(1));
-    await send({
-      type: 'COMMAND',
-      payload: { name: 'begin-image-upload', uploadId: 'beside-video', documentEpoch: 0 }
-    });
-    await send({
-      type: 'COMMAND',
-      payload: {
-        name: 'finish-image-upload',
-        uploadId: 'beside-video',
-        documentEpoch: 0,
-        markdown: '[img]https://example.com/new.jpg[/img]'
-      }
+    await command({ name: 'begin-image-upload', uploadId: 'beside-video', documentEpoch: 0 });
+    await command({
+      name: 'finish-image-upload',
+      uploadId: 'beside-video',
+      documentEpoch: 0,
+      markdown: '[img]https://example.com/new.jpg[/img]'
     });
     expect(editor.state.doc.firstChild?.content.content.map((node) => node.type.name)).toEqual([
       'yaohuoVideo',
@@ -370,25 +481,20 @@ describe('Composer editor runtime codec', () => {
   });
 
   it('sets a classic reply face separately from inserting a body expression', async () => {
-    const { host, send, postMessage, toolbarAction, toolbarState } = await mountRuntime({
+    const { host, posted, send, respondTo, toolbarAction, toolbarState } = await mountRuntime({
       site: 'yaohuo',
       markdown: '回复'
     });
     const message = (kind: string, name: string) =>
-      postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .findLast(
-          (entry) => entry.type === kind && (entry.payload.action === name || entry.payload.requestId === name)
-        );
+      posted().findLast(
+        (entry) => entry.type === kind && (entry.payload.action === name || entry.payload.requestId === name)
+      );
     await toolbarAction('yaohuo-face');
     const face = host.querySelector<HTMLButtonElement>('button[aria-label="淡定"]')!;
     await act(async () => face.click());
     const faceRequest = message('REQUEST_HOST_ACTION', 'select-yaohuo-face');
     expect(faceRequest.payload.data).toBe('淡定.gif');
-    await send({
-      type: 'COMMAND',
-      payload: { name: 'host-action-result', requestId: faceRequest.payload.requestId }
-    });
+    await respondTo(faceRequest);
     expect(host.querySelector('button[aria-label="淡定"]')).toBeNull();
     expect(toolbarState()?.builder).toBeNull();
     await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'classic-face' } });
@@ -396,26 +502,16 @@ describe('Composer editor runtime codec', () => {
 
     await toolbarAction('yaohuo-face');
     expect(host.querySelector('button[aria-label="淡定"]')?.getAttribute('aria-pressed')).toBe('true');
-    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="无表情"]')!.click());
+    await clickButton(host, 'button[aria-label="无表情"]');
     const clearFaceRequest = message('REQUEST_HOST_ACTION', 'select-yaohuo-face');
     await toolbarAction('emoji');
-    await send({
-      type: 'COMMAND',
-      payload: { name: 'host-action-result', requestId: clearFaceRequest.payload.requestId }
-    });
+    await respondTo(clearFaceRequest);
     expect(toolbarState()?.builder).toBe('yaohuo-emoji');
     expect(host.querySelector('button[aria-label="淡定"]')).toBeNull();
     const packRequest = message('REQUEST_HOST_ACTION', 'load-yaohuo-emoji');
     const url = 'https://www.yaohuo.me/NetCSS/Emoji/example.gif';
     const fallback = 'https://cdn.example.com/working.gif';
-    await send({
-      type: 'COMMAND',
-      payload: {
-        name: 'host-action-result',
-        requestId: packRequest.payload.requestId,
-        result: [{ label: '测试表情', urls: [url, fallback] }]
-      }
-    });
+    await respondTo(packRequest, { result: [{ label: '测试表情', urls: [url, fallback] }] });
     const packButton = host.querySelector<HTMLButtonElement>('button[aria-label="测试表情"]')!;
     await act(async () => packButton.querySelector('img')!.dispatchEvent(new Event('error')));
     await act(async () => packButton.click());
@@ -431,7 +527,7 @@ describe('Composer editor runtime codec', () => {
   it('shows uploaded photos without a badge and preserves inline UBB expressions', async () => {
     const photo = '[img]https://cdn.example.com/photo.png[/img]';
     const emoji = '[img]https://www.yaohuo.me/NetCSS/Emoji/example.gif[/img]';
-    const { host, send, postMessage } = await mountRuntime({
+    const { host, requestSnapshot } = await mountRuntime({
       site: 'yaohuo',
       mode: 'rich',
       markdown: photo + '\n喜爱' + emoji
@@ -445,32 +541,20 @@ describe('Composer editor runtime codec', () => {
     expect(host.querySelector('.yaohuo-inline-expression')?.textContent).toBe('表情');
     await act(async () => image.dispatchEvent(new Event('load')));
     expect(photoView.querySelector<HTMLElement>('[role="status"]')?.hidden).toBe(true);
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'yaohuo-media-preview' } });
-    const snapshot = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast((message) => message.payload?.requestId === 'yaohuo-media-preview')?.payload.snapshot;
+    const snapshot = (await requestSnapshot('yaohuo-media-preview'))?.payload.snapshot;
     expect(snapshot.markdown).toBe(photo + '\n喜爱' + emoji);
   });
 
   it('recognizes a restored CDN emoji by exact recent URL and preserves a photo from the same host', async () => {
     const fallback = 'https://cdn.example.com/working.gif';
     const photo = 'https://cdn.example.com/photo.gif';
-    const { host, send, postMessage } = await mountRuntime({
+    const { host, posted, respondTo } = await mountRuntime({
       site: 'yaohuo',
       markdown: '[img]' + fallback + '[/img][img]' + photo + '[/img]'
     });
-    const reads = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(raw))
-      .filter((entry) => entry.payload?.data === 'recent');
+    const reads = posted().filter((entry) => entry.payload?.data === 'recent');
     expect(reads).toHaveLength(1);
-    await send({
-      type: 'COMMAND',
-      payload: {
-        name: 'host-action-result',
-        requestId: reads[0].payload.requestId,
-        result: [{ label: '已选表情', urls: [fallback] }]
-      }
-    });
+    await respondTo(reads[0], { result: [{ label: '已选表情', urls: [fallback] }] });
     expect(host.querySelector('.yaohuo-inline-expression img')?.getAttribute('src')).toBe(fallback);
     expect(host.querySelector('.yaohuo-image-card img')?.getAttribute('src')).toBe(photo);
   });
@@ -479,20 +563,12 @@ describe('Composer editor runtime codec', () => {
     ['emoji', 'load-yaohuo-emoji'],
     ['mention', 'load-yaohuo-mentions']
   ] as const)('shows the original %s loading error and retries the current query', async (tool, action) => {
-    const { host, send, toolbarAction, postMessage } = await mountRuntime({ site: 'yaohuo' });
+    const { host, requestsFor, respondTo, toolbarAction } = await mountRuntime({ site: 'yaohuo' });
     await toolbarAction(tool);
-    const requests = () =>
-      postMessage.mock.calls.map(([raw]) => JSON.parse(raw)).filter((entry) => entry.payload?.action === action);
-    await send({
-      type: 'COMMAND',
-      payload: {
-        name: 'host-action-result',
-        requestId: requests()[0].payload.requestId,
-        error: '妖火登录已失效，请重新登录'
-      }
-    });
+    const requests = () => requestsFor(action);
+    await respondTo(requests()[0], { error: '妖火登录已失效，请重新登录' });
     expect(host.querySelector('[role="alert"]')?.textContent).toContain('妖火登录已失效，请重新登录');
-    await act(async () => host.querySelector<HTMLButtonElement>('[role="alert"] button')!.click());
+    await clickButton(host, '[role="alert"] button');
     expect(requests().map(({ payload }) => payload.data)).toEqual([
       requests()[0].payload.data,
       requests()[0].payload.data
@@ -514,16 +590,14 @@ describe('Composer editor runtime codec', () => {
     async (initialDocument) => {
       const movie = '[movie]https://example.invalid/a.mp4|https://example.invalid/a.png[/movie]';
       const original = 'A \t\r\nB\rC\ninline ' + movie + ' end\r\n' + movie + '\n[code]\r' + movie + '\r[/code]\r\n\n';
-      const { host, send, postMessage, toolbarAction } = await mountRuntime({
+      const { host, requestSnapshot, toolbarAction } = await mountRuntime({
         site: 'yaohuo',
         mode: 'source',
         markdown: original,
         initialDocument
       });
       const snapshot = async (id: string) => {
-        await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: id } });
-        return postMessage.mock.calls.map(([raw]) => JSON.parse(raw)).findLast((msg) => msg.payload?.requestId === id)
-          ?.payload.snapshot.markdown;
+        return (await requestSnapshot(id))?.payload.snapshot.markdown;
       };
       expect(await snapshot('initial-ubb')).toBe(original);
       const source = EditorView.findFromDOM(host)!;
@@ -536,43 +610,93 @@ describe('Composer editor runtime codec', () => {
       expect(host.querySelectorAll('[data-composer-node="yaohuo-video"]')).toHaveLength(2);
       expect(host.querySelector('video')).toBeNull();
       expect(host.querySelector('.yaohuo-video-card img')?.getAttribute('referrerpolicy')).toBe('no-referrer');
-      const editor = host.querySelector<HTMLElement & { editor: Editor }>('.composer-document')!.editor;
+      const editor = editorDocument(host).editor;
       expect(editor.extensionManager.extensions.some((extension) => extension.name === 'markdown')).toBe(false);
       await act(async () => editor.view.dispatch(editor.state.tr.insertText('Y', 1, 2)));
       expect(await snapshot('rich-edited-ubb')).toBe('Y' + original.slice(1));
     }
   );
 
-  it.each(['rich', 'source'] as const)(
-    'retains end-of-line ownership through %s line deletion, undo and redo',
-    async (mode) => {
+  it('skips UBB atom validation for plain text and rechecks existing media when code starts above it', async () => {
+    const markdown = '正文\r\n段落\r'.repeat(128);
+    const { host, command, requestSnapshot } = await mountRuntime({ site: 'yaohuo', markdown });
+    const editor = editorDocument(host, '.yaohuo-ubb').editor;
+    const parse = vi.spyOn(yaohuoUbb, 'yaohuoUbbAtoms');
+    await act(async () => editor.view.dispatch(editor.state.tr.insertText('新增', 1)));
+    expect(parse).not.toHaveBeenCalled();
+    parse.mockRestore();
+
+    const video = '[movie]https://example.invalid/a.mp4[/movie]';
+    await act(async () => editor.commands.setTextSelection(editor.state.doc.content.size - 1));
+    await command({ name: 'insert-markdown', markdown: video });
+    expect(host.querySelector('.yaohuo-video-card')).toBeTruthy();
+    await act(async () => editor.view.dispatch(editor.state.tr.insertText('[code]', 1)));
+    expect(host.querySelector('.yaohuo-video-card')).toBeNull();
+    const message = await requestSnapshot('protected-video');
+    expect(message.payload.snapshot.markdown).toBe('[code]新增' + markdown + video);
+  });
+
+  it('edits a single Yaohuo source line without looking up every other line ending', async () => {
+    const raw = 'A\r\nB\rC\n'.repeat(512);
+    const { host, requestSnapshot } = await mountRuntime({ site: 'yaohuo', mode: 'source', markdown: raw });
+    const source = EditorView.findFromDOM(host)!;
+    const line = vi.spyOn(source.state.doc, 'line');
+    try {
+      await act(async () => source.dispatch({ changes: { from: 2, to: 3, insert: '修改' } }));
+      expect(line).not.toHaveBeenCalled();
+    } finally {
+      line.mockRestore();
+    }
+    const message = await requestSnapshot('one-line');
+    expect(message.payload.snapshot.markdown).toBe(raw.replace('B', '修改'));
+  });
+
+  it.each([
+    { mode: 'rich', operation: 'deletion', expected: 'AB\rC\nD' },
+    { mode: 'rich', operation: 'replacement', expected: 'AX\nYB\rC\nD' },
+    { mode: 'source', operation: 'deletion', expected: 'AB\rC\nD' },
+    { mode: 'source', operation: 'replacement', expected: 'AX\nY\nZ\rC\nD' },
+    { mode: 'source', operation: 'move', expected: 'AB\rC\n\nD' }
+  ] as const)(
+    'retains end-of-line ownership through $mode line $operation, undo and redo',
+    async ({ mode, operation, expected }) => {
       const raw = 'A\r\nB\rC\nD';
-      const { host, send, postMessage } = await mountRuntime({ site: 'yaohuo', mode, markdown: raw });
+      const { host, command, requestSnapshot } = await mountRuntime({ site: 'yaohuo', mode, markdown: raw });
       if (mode === 'source') {
         const source = EditorView.findFromDOM(host)!;
-        await act(async () => source.dispatch({ changes: { from: 1, to: 2 } }));
+        const deletion = { from: 1, to: 2 };
+        const changes = {
+          deletion,
+          move: [deletion, { from: 6, insert: '\n' }],
+          replacement: [
+            { ...deletion, insert: 'X\n' },
+            { from: 2, to: 3, insert: 'Y\nZ' }
+          ]
+        };
+        await act(async () => source.dispatch({ changes: changes[operation] }));
       } else {
-        const editor = host.querySelector<HTMLElement & { editor: Editor }>('.composer-document')!.editor;
-        await act(async () => editor.view.dispatch(editor.state.tr.delete(2, 4)));
+        const editor = editorDocument(host).editor;
+        if (operation === 'replacement') {
+          await act(async () => editor.commands.setTextSelection({ from: 2, to: 4 }));
+          await command({ name: 'insert-markdown', markdown: 'X\nY' });
+          expect(editor.state.selection).toMatchObject({ from: 6, to: 6 });
+        } else await act(async () => editor.view.dispatch(editor.state.tr.delete(2, 4)));
       }
       const state = async () => {
-        await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'ubb-history' } });
-        return postMessage.mock.calls
-          .map(([json]) => JSON.parse(json))
-          .findLast((msg) => msg.payload?.requestId === 'ubb-history')?.payload.snapshot.markdown;
+        return (await requestSnapshot('ubb-history'))?.payload.snapshot.markdown;
       };
-      expect(await state()).toBe('AB\rC\nD');
-      await send({ type: 'COMMAND', payload: { name: 'undo' } });
+      expect(await state()).toBe(expected);
+      await command({ name: 'undo' });
       expect(await state()).toBe(raw);
-      await send({ type: 'COMMAND', payload: { name: 'redo' } });
-      expect(await state()).toBe('AB\rC\nD');
+      await command({ name: 'redo' });
+      expect(await state()).toBe(expected);
     }
   );
 
   it.each(['rich', 'source'] as const)('round-trips mixed UBB through the %s clipboard', async (mode) => {
     const movie = '[movie]https://example.invalid/a.mp4[/movie]';
     const text = 'A\r\n\r' + movie + ' \t\rB\n';
-    const { host, send, postMessage } = await mountRuntime({ site: 'yaohuo', mode, markdown: '' });
+    const { host, requestSnapshot } = await mountRuntime({ site: 'yaohuo', mode, markdown: '' });
     const input = host.querySelector<HTMLElement>(mode === 'rich' ? '.composer-document' : '.cm-content')!;
     const sendClipboard = async (
       type: 'copy' | 'paste',
@@ -587,11 +711,7 @@ describe('Composer editor runtime codec', () => {
     };
     const noWrite = () => undefined;
     await sendClipboard('paste', () => text, noWrite);
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'ubb-paste' } });
-    expect(
-      postMessage.mock.calls.map(([json]) => JSON.parse(json)).findLast((msg) => msg.payload?.requestId === 'ubb-paste')
-        ?.payload.snapshot.markdown
-    ).toBe(text);
+    expect((await requestSnapshot('ubb-paste'))?.payload.snapshot.markdown).toBe(text);
     if (mode === 'source') {
       const source = EditorView.findFromDOM(host)!;
       await act(async () => {
@@ -610,21 +730,16 @@ describe('Composer editor runtime codec', () => {
       Object.defineProperty(paste, 'clipboardData', { value: { types: ['image/png'], getData: () => '' } });
       input.dispatchEvent(paste);
     });
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'image-only-paste' } });
-    expect(
-      postMessage.mock.calls
-        .map(([json]) => JSON.parse(json))
-        .findLast((msg) => msg.payload?.requestId === 'image-only-paste')?.payload.snapshot.markdown
-    ).toBe(text);
+    expect((await requestSnapshot('image-only-paste'))?.payload.snapshot.markdown).toBe(text);
   });
 
   it('copies a selected video atom as raw UBB and wraps a partial text selection', async () => {
     const movie = '[movie]https://example.invalid/a.mp4[/movie]';
-    const { host, send, postMessage, toolbarAction } = await mountRuntime({
+    const { host, requestSnapshot, toolbarAction } = await mountRuntime({
       site: 'yaohuo',
       markdown: 'AB' + movie + 'C'
     });
-    const input = host.querySelector<HTMLElement & { editor: Editor }>('.yaohuo-ubb')!;
+    const input = editorDocument(host, '.yaohuo-ubb');
     const { editor } = input;
     await act(async () => editor.commands.setNodeSelection(3));
     const copy = vi.fn();
@@ -639,22 +754,21 @@ describe('Composer editor runtime codec', () => {
     );
     expect(bold).toBeDefined();
     await act(async () => bold!.click());
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'ubb-format' } });
-    expect(
-      postMessage.mock.calls
-        .map(([json]) => JSON.parse(json))
-        .findLast((msg) => msg.payload?.requestId === 'ubb-format')?.payload.snapshot.markdown
-    ).toBe('[b]AB[/b]' + movie + 'C');
+    expect((await requestSnapshot('ubb-format'))?.payload.snapshot.markdown).toBe('[b]AB[/b]' + movie + 'C');
   });
 
   it.each(['rich', 'source'] as const)('inserts a confirmed video at the %s reply cursor', async (mode) => {
     const movie = '[movie]https://example.invalid/a.mp4[/movie]';
-    const { host, send, postMessage, toolbarAction } = await mountRuntime({ site: 'yaohuo', mode, markdown: 'AB' });
+    const { host, requestsFor, send, command, respondTo, requestSnapshot, toolbarAction } = await mountRuntime({
+      site: 'yaohuo',
+      mode,
+      markdown: 'AB'
+    });
     if (mode === 'rich') {
-      const editor = host.querySelector<HTMLElement & { editor: Editor }>('.yaohuo-ubb')!.editor;
+      const editor = editorDocument(host, '.yaohuo-ubb').editor;
       await act(async () => editor.commands.setTextSelection(2));
     } else {
-      const view = EditorView.findFromDOM(host.querySelector('.cm-editor')!)!;
+      const view = sourceView(host);
       await act(async () => view.dispatch({ selection: { anchor: 1 } }));
     }
     await toolbarAction('upload-video');
@@ -663,66 +777,48 @@ describe('Composer editor runtime codec', () => {
     );
     expect(upload).toBeDefined();
     await act(async () => upload!.click());
-    const request = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(raw))
-      .findLast((msg) => msg.payload?.action === 'upload-video');
+    const request = requestsFor('upload-video').at(-1);
     expect(request).toBeDefined();
+    expect(request.payload.data).toEqual({ uploadId: expect.any(String) });
     await activateToolbarUpload(send, request);
     const uploadId = request.payload.data.uploadId;
-    await send({
-      type: 'COMMAND',
-      payload: {
-        name: 'upload-feedback',
-        documentEpoch: 0,
-        uploadId,
-        label: '已发送 20%',
-        fraction: 0.2,
-        cancelable: true
-      }
+    await command({
+      name: 'upload-feedback',
+      documentEpoch: 0,
+      uploadId,
+      label: '已发送 20%',
+      fraction: 0.2,
+      cancelable: true
     });
     expect(host.querySelector('progress')?.value).toBe(0.2);
     expect(host.querySelector('.composer-image-upload button')?.textContent).toBe('取消上传');
     const cancel = host.querySelector('.composer-image-upload button');
-    await send({
-      type: 'COMMAND',
-      payload: {
-        name: 'upload-feedback',
-        documentEpoch: 0,
-        uploadId,
-        label: '等待服务器响应…',
-        fraction: 1,
-        cancelable: true
-      }
+    await command({
+      name: 'upload-feedback',
+      documentEpoch: 0,
+      uploadId,
+      label: '等待服务器响应…',
+      fraction: 1,
+      cancelable: true
     });
     expect(host.querySelector('.composer-image-upload button')).toBe(cancel);
     expect(host.querySelector('.composer-image-upload [role="status"]')?.textContent).toBe('等待服务器响应…');
-    await send({
-      type: 'COMMAND',
-      payload: {
-        name: 'upload-feedback',
-        documentEpoch: 0,
-        uploadId: 'previous',
-        label: '已发送 10%',
-        fraction: 0.1,
-        cancelable: true
-      }
+    await command({
+      name: 'upload-feedback',
+      documentEpoch: 0,
+      uploadId: 'previous',
+      label: '已发送 10%',
+      fraction: 0.1,
+      cancelable: true
     });
     expect(host.querySelector('progress')?.value).toBe(1);
-    await send({
-      type: 'COMMAND',
-      payload: { name: 'host-action-result', requestId: request.payload.requestId, result: { markdown: movie } }
-    });
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'ubb-upload' } });
-    expect(
-      postMessage.mock.calls
-        .map(([json]) => JSON.parse(json))
-        .findLast((msg) => msg.payload?.requestId === 'ubb-upload')?.payload.snapshot.markdown
-    ).toBe('A' + movie + 'B');
+    await respondTo(request, { result: { markdown: movie } });
+    expect((await requestSnapshot('ubb-upload'))?.payload.snapshot.markdown).toBe('A' + movie + 'B');
     expect(host.querySelector('.composer-image-upload')).toBeNull();
   });
 
   it.each(['rich', 'source'] as const)('keeps %s reply text visible while the Yaohuo tools are open', async (mode) => {
-    const { host, toolbarAction, postMessage } = await mountRuntime({ site: 'yaohuo', mode, markdown: '保留正文' });
+    const { host, posted, toolbarAction } = await mountRuntime({ site: 'yaohuo', mode, markdown: '保留正文' });
     const editor = host.querySelector(mode === 'rich' ? '.editor-pane' : '.source-pane')!;
     for (const action of ['yaohuo-face', 'emoji', 'upload-image', 'upload-video', 'mention', 'format'] as const) {
       await toolbarAction(action);
@@ -734,9 +830,7 @@ describe('Composer editor runtime codec', () => {
       expect(panel.parentElement?.hasAttribute('data-expanded')).toBe(false);
       const expressions = action === 'yaohuo-face' || action === 'emoji';
       expect(panel.parentElement?.hasAttribute('data-floating-expressions')).toBe(expressions);
-      const notification = postMessage.mock.calls
-        .map(([raw]) => JSON.parse(raw))
-        .findLast((entry) => entry.type === 'PANEL_CHANGED');
+      const notification = posted().findLast((entry) => entry.type === 'PANEL_CHANGED');
       expect(notification?.payload).toEqual({
         documentEpoch: 0,
         open: true,
@@ -768,8 +862,8 @@ describe('Composer editor runtime codec', () => {
     },
     { tool: '音频', address: 'https://example.invalid/a.mp3', markup: '[audio]https://example.invalid/a.mp3[/audio]' }
   ])('inserts the Yaohuo $tool from the floating reply form', async ({ tool, address, markup }) => {
-    const { host, send, postMessage, toolbarAction } = await mountRuntime({ site: 'yaohuo', markdown: 'AB' });
-    const editor = host.querySelector<HTMLElement & { editor: Editor }>('.yaohuo-ubb')!.editor;
+    const { host, replyFor, send, toolbarAction } = await mountRuntime({ site: 'yaohuo', markdown: 'AB' });
+    const editor = editorDocument(host, '.yaohuo-ubb').editor;
     await act(async () => editor.commands.setTextSelection(2));
     await toolbarAction('format');
     const panel = host.querySelector('.builder-panel')!;
@@ -783,21 +877,14 @@ describe('Composer editor runtime codec', () => {
     expect(form.querySelector('[role="alert"]')?.textContent).toBe(
       tool === '链接' ? '请输入有效的链接地址' : '请输入有效的音频地址'
     );
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, address);
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    });
+    await act(async () => setInputValue(input!, address));
     expect(form.querySelector('[role="alert"]')).toBeNull();
     await act(async () => button.click());
     expect(input.value).toBe(address);
     await act(async () => form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
     await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'yaohuo-floating-link' } });
     expect(host.querySelector('.builder-panel')).toBeNull();
-    expect(
-      postMessage.mock.calls
-        .map(([raw]) => JSON.parse(raw))
-        .findLast((entry) => entry.payload?.requestId === 'yaohuo-floating-link')?.payload.snapshot.markdown
-    ).toBe('A' + markup + 'B');
+    expect(replyFor('yaohuo-floating-link')?.payload.snapshot.markdown).toBe('A' + markup + 'B');
   });
 
   it('starts another Yaohuo link tool without the previous address or error', async () => {
@@ -806,10 +893,7 @@ describe('Composer editor runtime codec', () => {
     const buttons = [...host.querySelectorAll<HTMLButtonElement>('.yaohuo-panel-actions button')];
     await act(async () => buttons.find((item) => item.textContent === '链接')!.click());
     const previous = host.querySelector<HTMLInputElement>('[aria-label="链接地址"]')!;
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(previous, '旧地址');
-      previous.dispatchEvent(new Event('input', { bubbles: true }));
-    });
+    await act(async () => setInputValue(previous!, '旧地址'));
     await act(async () => previous.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
     await act(async () => buttons.find((item) => item.textContent === '音频')!.click());
     expect(host.querySelector<HTMLInputElement>('[aria-label="音频地址"]')!.value).toBe('');
@@ -833,12 +917,12 @@ describe('Composer editor runtime codec', () => {
     'keeps a selected UBB atom when inserting Yaohuo $tool and shows a field-specific error',
     async ({ tool, value, markup, error }) => {
       const movie = '[movie]https://example.invalid/a.mp4[/movie]';
-      const { host, send, postMessage, toolbarAction } = await mountRuntime({
+      const { host, requestSnapshot, toolbarAction } = await mountRuntime({
         site: 'yaohuo',
         intentKind: 'create-topic',
         markdown: movie
       });
-      const editor = host.querySelector<HTMLElement & { editor: Editor }>('.yaohuo-ubb')!.editor;
+      const editor = editorDocument(host, '.yaohuo-ubb').editor;
       await act(async () => editor.commands.setNodeSelection(1));
       await toolbarAction('format');
       const panel = host.querySelector('.builder-panel')!;
@@ -850,17 +934,9 @@ describe('Composer editor runtime codec', () => {
       const input = form.querySelector<HTMLInputElement>('input')!;
       await act(async () => form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
       expect(form.querySelector('[role="alert"]')?.textContent).toBe(error);
-      await act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-      });
+      await act(async () => setInputValue(input!, value));
       await act(async () => form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
-      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'yaohuo-tool-beside-atom' } });
-      expect(
-        postMessage.mock.calls
-          .map(([raw]) => JSON.parse(raw))
-          .findLast((entry) => entry.payload?.requestId === 'yaohuo-tool-beside-atom')?.payload.snapshot.markdown
-      ).toBe(movie + markup);
+      expect((await requestSnapshot('yaohuo-tool-beside-atom'))?.payload.snapshot.markdown).toBe(movie + markup);
     }
   );
 
@@ -869,55 +945,51 @@ describe('Composer editor runtime codec', () => {
       (['rich', 'source'] as const).map((mode) => ({ site, mode }))
     )
   )('cancels a $site $mode reply upload once without adding upload feedback to the draft', async ({ site, mode }) => {
-    const { host, send, postMessage } = await mountRuntime({ site, mode, markdown: '原草稿' });
-    const uploadId = 'cancel-local-upload';
-    await send({ type: 'COMMAND', payload: { name: 'begin-image-upload', documentEpoch: 0, uploadId } });
-    await send({
-      type: 'COMMAND',
-      payload: { name: 'upload-feedback', label: '正在上传…', documentEpoch: 0, uploadId, cancelable: true }
+    const { host, replyFor, requestsFor, send, command, respondTo } = await mountRuntime({
+      site,
+      mode,
+      markdown: '原草稿'
     });
+    const uploadId = 'cancel-local-upload';
+    await command({ name: 'begin-image-upload', documentEpoch: 0, uploadId });
+    await command({ name: 'upload-feedback', label: '正在上传…', documentEpoch: 0, uploadId, cancelable: true });
     const button = host.querySelector<HTMLButtonElement>('.composer-inline-upload button:not([hidden])')!;
     await act(async () => {
       button.click();
       button.click();
     });
-    const cancels = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(raw))
-      .filter((entry) => entry.payload?.action === 'cancel-upload');
+    const cancels = requestsFor('cancel-upload');
     expect(cancels).toHaveLength(1);
     expect(cancels[0].payload.data).toEqual({ uploadId });
     expect(button.disabled).toBe(true);
-    await send({ type: 'COMMAND', payload: { name: 'host-action-result', requestId: cancels[0].payload.requestId } });
-    await send({ type: 'COMMAND', payload: { name: 'finish-image-upload', documentEpoch: 0, uploadId } });
+    await respondTo(cancels[0]);
+    await command({ name: 'finish-image-upload', documentEpoch: 0, uploadId });
     await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'cancel-upload-snapshot' } });
     expect(host.querySelector('.composer-image-upload')).toBeNull();
-    expect(
-      postMessage.mock.calls
-        .map(([raw]) => JSON.parse(raw))
-        .findLast((entry) => entry.payload?.requestId === 'cancel-upload-snapshot')?.payload.snapshot.markdown
-    ).toBe('原草稿');
+    expect(replyFor('cancel-upload-snapshot')?.payload.snapshot.markdown).toBe('原草稿');
   });
 
   it('updates the complete rich link around a caret', async () => {
     const { host, toolbarAction } = await mountRuntime({ markdown: '[abcdef](https://old.example/)' });
-    const editor = host.querySelector<HTMLElement & { editor: Editor }>('.composer-document')!.editor;
+    const editor = editorDocument(host).editor;
     await act(async () => editor.commands.setTextSelection(4));
     await toolbarAction('link');
     const panel = host.querySelector<HTMLElement>('[aria-label="链接设置"]')!;
     const input = panel.querySelector<HTMLInputElement>('input[type="url"]')!;
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'https://new.example/');
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    });
-    await act(async () => panel.querySelector<HTMLButtonElement>('[aria-label="应用链接"]')!.click());
+    await act(async () => setInputValue(input!, 'https://new.example/'));
+    await clickButton(panel, '[aria-label="应用链接"]');
     expect(editor.getMarkdown()).toBe('[abcdef](https://new.example/)');
   });
   it('announces the first edit before scheduling an edit-topic autosave', async () => {
-    const { host, postMessage } = await mountRuntime({ intentKind: 'edit-topic', mode: 'source', markdown: '原文' });
-    const source = EditorView.findFromDOM(host.querySelector('.cm-editor')!)!;
+    const { host, postMessage, posted } = await mountRuntime({
+      intentKind: 'edit-topic',
+      mode: 'source',
+      markdown: '原文'
+    });
+    const source = sourceView(host);
     postMessage.mockClear();
     await act(async () => source.dispatch({ changes: { from: 2, insert: '修改' } }));
-    const messages = postMessage.mock.calls.map(([raw]) => JSON.parse(String(raw)));
+    const messages = posted();
     expect(messages).toContainEqual(
       expect.objectContaining({ type: 'STATE_CHANGED', payload: expect.objectContaining({ revision: 1 }) })
     );
@@ -926,7 +998,7 @@ describe('Composer editor runtime codec', () => {
 
   it('keeps a single GFM header when inserting a row before it', async () => {
     const { host } = await mountRuntime({ markdown: '| 姓名 |\n| --- |\n| 小明 |' });
-    const editor = host.querySelector<HTMLElement & { editor: Editor }>('.composer-document')!.editor;
+    const editor = editorDocument(host).editor;
     await act(async () => {
       editor.commands.setTextSelection(4);
       editor.commands.addRowBefore();
@@ -946,21 +1018,14 @@ describe('Composer editor runtime codec', () => {
   });
 
   it.each(['details', 'poll'] as const)('inserts a source %s block between independent paragraphs', async (kind) => {
-    const { host, toolbarAction, postMessage, send } = await mountRuntime({ mode: 'source', markdown: '前后' });
-    const view = EditorView.findFromDOM(host.querySelector('.cm-editor')!)!;
+    const { host, requestsFor, respondTo, toolbarAction } = await mountRuntime({ mode: 'source', markdown: '前后' });
+    const view = sourceView(host);
     await act(async () => view.dispatch({ selection: { anchor: 1 } }));
     await toolbarAction(kind === 'details' ? 'private' : 'poll');
     if (kind === 'poll') {
-      const request = postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .findLast((event) => event.payload?.action === 'load-linuxdo-poll-capabilities');
-      await send({
-        type: 'COMMAND',
-        payload: {
-          name: 'host-action-result',
-          requestId: request.payload.requestId,
-          result: { groups: [], canUseStaffResults: false, canCreate: true, defaultPublic: false }
-        }
+      const request = requestsFor('load-linuxdo-poll-capabilities').at(-1);
+      await respondTo(request, {
+        result: { groups: [], canUseStaffResults: false, canCreate: true, defaultPublic: false }
       });
     }
     const panel = host.querySelector<HTMLElement>('[role="dialog"]')!;
@@ -975,30 +1040,27 @@ describe('Composer editor runtime codec', () => {
   });
 
   it('reports a toolbar upload bridge failure while snapshots keep working', async () => {
-    const { postMessage, send, toolbarAction } = await mountRuntime({ markdown: '保留草稿' });
+    const { posted, send, respondTo, toolbarAction } = await mountRuntime({ markdown: '保留草稿' });
     const alert = vi.spyOn(window, 'alert').mockImplementation(() => undefined);
     await toolbarAction('upload-image');
-    const messages = () => postMessage.mock.calls.map(([raw]) => JSON.parse(String(raw)));
-    const request = messages().findLast((event) => event.payload?.action === 'upload-image');
-    await send({
-      type: 'COMMAND',
-      payload: { name: 'host-action-result', requestId: request.payload.requestId, error: '无法选择图片' }
-    });
+
+    const request = posted().findLast((event) => event.payload?.action === 'upload-image');
+    await respondTo(request, { error: '无法选择图片' });
     await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'after-upload' } });
     expect(alert).not.toHaveBeenCalled();
-    expect(messages()).toContainEqual(
+    expect(posted()).toContainEqual(
       expect.objectContaining({ type: 'ERROR', payload: expect.objectContaining({ message: '无法选择图片' }) })
     );
-    expect(messages().findLast((event) => event.payload?.requestId === 'after-upload').payload.snapshot.markdown).toBe(
+    expect(posted().findLast((event) => event.payload?.requestId === 'after-upload').payload.snapshot.markdown).toBe(
       '保留草稿'
     );
   });
 
   it('preserves an explicit public poll setting when capabilities arrive', async () => {
-    const { host, postMessage, send, toolbarAction } = await mountRuntime();
+    const { host, requestsFor, respondTo, toolbarAction } = await mountRuntime();
     await toolbarAction('poll');
     const panel = host.querySelector<HTMLElement>('[aria-label="LinuxDo 投票"]')!;
-    await act(async () => panel.querySelector<HTMLButtonElement>('[aria-label="展开高级设置"]')!.click());
+    await clickButton(panel, '[aria-label="展开高级设置"]');
     const visibility = [...panel.querySelectorAll('label')]
       .find((label) => label.textContent?.includes('投票公开性'))!
       .querySelector('select')!;
@@ -1008,16 +1070,9 @@ describe('Composer editor runtime codec', () => {
       visibility.dispatchEvent(new Event('change', { bubbles: true }));
     });
     expect(visibility.value).toBe('true');
-    const request = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast((event) => event.payload?.action === 'load-linuxdo-poll-capabilities');
-    await send({
-      type: 'COMMAND',
-      payload: {
-        name: 'host-action-result',
-        requestId: request.payload.requestId,
-        result: { groups: [], canUseStaffResults: false, canCreate: true, defaultPublic: false }
-      }
+    const request = requestsFor('load-linuxdo-poll-capabilities').at(-1);
+    await respondTo(request, {
+      result: { groups: [], canUseStaffResults: false, canCreate: true, defaultPublic: false }
     });
     expect(visibility.value).toBe('true');
   });
@@ -1030,16 +1085,16 @@ describe('Composer editor runtime codec', () => {
       multiple: false,
       isPublic: true
     });
-    const { postMessage, send } = await mountRuntime({
+    const { posted, send } = await mountRuntime({
       site: 'nodeseek',
       mode,
       markdown: nodeSeekPendingPollToken(poll.localId),
       pendingNodeSeekPolls: [poll]
     });
-    const messages = () => postMessage.mock.calls.map(([raw]) => JSON.parse(String(raw)));
+
     await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'poll-only' } });
-    expect(messages().findLast((e) => e.type === 'SNAPSHOT').payload.snapshot.isEmpty).toBe(true);
-    expect(messages().findLast((e) => e.type === 'STATE_CHANGED').payload.isEmpty).toBe(true);
+    expect(posted().findLast((e) => e.type === 'SNAPSHOT').payload.snapshot.isEmpty).toBe(true);
+    expect(posted().findLast((e) => e.type === 'STATE_CHANGED').payload.isEmpty).toBe(true);
   });
 
   it('rejects an image insertion inside a protected source poll and accepts one at its boundary', async () => {
@@ -1051,13 +1106,13 @@ describe('Composer editor runtime codec', () => {
       isPublic: true
     });
     const token = nodeSeekPendingPollToken(poll.localId);
-    const { host, send, postMessage } = await mountRuntime({
+    const { host, posted, command } = await mountRuntime({
       site: 'nodeseek',
       mode: 'source',
       markdown: token,
       pendingNodeSeekPolls: [poll]
     });
-    const view = EditorView.findFromDOM(host.querySelector('.cm-editor')!)!;
+    const view = sourceView(host);
     const image = '![图片](https://example.test/a.png)';
     for (const [pos, accepted] of [
       [4, false],
@@ -1065,11 +1120,9 @@ describe('Composer editor runtime codec', () => {
     ] as const) {
       await act(async () => view.dispatch({ selection: { anchor: pos } }));
       const upload = { uploadId: 'pick-' + pos, documentEpoch: 0 };
-      await send({ type: 'COMMAND', payload: { name: 'begin-image-upload', ...upload } });
-      await send({ type: 'COMMAND', payload: { name: 'finish-image-upload', ...upload, markdown: image } });
-      const result = postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .findLast((e) => e.type === 'UPLOAD_COMMAND_RESULT');
+      await command({ name: 'begin-image-upload', ...upload });
+      await command({ name: 'finish-image-upload', ...upload, markdown: image });
+      const result = posted().findLast((e) => e.type === 'UPLOAD_COMMAND_RESULT');
       expect(result.payload.accepted).toBe(accepted);
       expect(view.state.doc.toString()).toBe(accepted ? token + image : token);
     }
@@ -1078,15 +1131,13 @@ describe('Composer editor runtime codec', () => {
   it.each(['rich', 'source'] as const)(
     'hands the last queued DOM edit to a closing %s draft before its observer callback',
     async (mode) => {
-      const { host, postMessage } = await mountRuntime({ mode, markdown: '草稿', documentEpoch: 7 });
+      const { host, replyFor } = await mountRuntime({ mode, markdown: '草稿', documentEpoch: 7 });
       const text = host.querySelector(mode === 'rich' ? '.composer-document p' : '.cm-line')!.firstChild as Text;
       const request = { type: 'REQUEST_SNAPSHOT', payload: { requestId: 'closing-edit', closeDocumentEpoch: 7 } };
       await act(async () => {
         text.appendData('，新输入𠮷');
         window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(request) }));
-        const reply = postMessage.mock.calls
-          .map(([raw]) => JSON.parse(raw))
-          .findLast((message) => message.payload?.requestId === 'closing-edit');
+        const reply = replyFor('closing-edit');
         expect(reply).toMatchObject({
           type: 'SNAPSHOT',
           payload: { documentEpoch: 7, snapshot: { markdown: '草稿，新输入𠮷', revision: 1, mode } }
@@ -1098,10 +1149,9 @@ describe('Composer editor runtime codec', () => {
   it.each(['rich', 'source'] as const)(
     'hands off a closing %s snapshot when composition commits in its own epoch',
     async (mode) => {
-      const { host, postMessage, send } = await mountRuntime({ mode, markdown: '草稿', documentEpoch: 7 });
+      const { host, replyFor, send } = await mountRuntime({ mode, markdown: '草稿', documentEpoch: 7 });
       const input = host.querySelector<HTMLElement>(mode === 'rich' ? '.composer-document' : '.cm-content')!;
-      const reply = (id: string) =>
-        postMessage.mock.calls.map(([raw]) => JSON.parse(raw)).findLast((message) => message.payload?.requestId === id);
+      const reply = (id: string) => replyFor(id);
       const close = (requestId: string, closeDocumentEpoch: number) =>
         send({ type: 'REQUEST_SNAPSHOT', payload: { requestId, closeDocumentEpoch } });
       await act(async () => {
@@ -1135,9 +1185,9 @@ describe('Composer editor runtime codec', () => {
     }
   );
   it('answers a close request before the first INIT', async () => {
-    const { send, postMessage } = await mountRuntime({ initialize: false });
+    const { posted, send } = await mountRuntime({ initialize: false });
     await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'early-close', closeDocumentEpoch: 1 } });
-    expect(postMessage.mock.calls.map(([raw]) => JSON.parse(raw))).toContainEqual({
+    expect(posted()).toContainEqual({
       type: 'ERROR',
       payload: expect.objectContaining({
         requestId: 'early-close',
@@ -1152,32 +1202,26 @@ describe('Composer editor runtime codec', () => {
   ] as const)(
     'starts a new source undo history for replacement %s content',
     async (intentKind, original, from, replacement) => {
-      const { host, send } = await mountRuntime({ documentEpoch: 1, intentKind, mode: 'source', markdown: original });
+      const { host, send, command } = await mountRuntime({
+        documentEpoch: 1,
+        intentKind,
+        mode: 'source',
+        markdown: original
+      });
       const view = EditorView.findFromDOM(host)!;
       view.dispatch({ changes: { from, to: original.length } });
-      await send({
-        type: 'INIT',
-        payload: {
-          documentEpoch: 2,
-          site: 'linuxdo',
-          intentKind,
-          mode: 'source',
-          markdown: replacement,
-          pendingNodeSeekPolls: [],
-          theme: TEST_THEME
-        }
-      });
-      await send({ type: 'COMMAND', payload: { name: 'undo' } });
+      await send(initMessage({ documentEpoch: 2, intentKind, mode: 'source', markdown: replacement }));
+      await command({ name: 'undo' });
       expect(EditorView.findFromDOM(host)?.state.doc.toString()).toBe(replacement);
       const next = EditorView.findFromDOM(host)!;
       next.dispatch({ changes: { from: next.state.doc.length, insert: '新增' } });
-      await send({ type: 'COMMAND', payload: { name: 'undo' } });
+      await command({ name: 'undo' });
       expect(next.state.doc.toString()).toBe(replacement);
     }
   );
 
   it('hands off the first and last rich-text character while its placeholder follows the document', async () => {
-    const { host, postMessage } = await mountRuntime({ markdown: '', documentEpoch: 7 });
+    const { host, replyFor } = await mountRuntime({ markdown: '', documentEpoch: 7 });
     const input = host.querySelector<HTMLElement>('.composer-document')!;
     expect(input.dataset.empty).toBe('true');
     for (const [revision, markdown] of [
@@ -1191,9 +1235,7 @@ describe('Composer editor runtime codec', () => {
         const requestId = 'placeholder-' + revision;
         const request = { type: 'REQUEST_SNAPSHOT', payload: { requestId, closeDocumentEpoch: 7 } };
         window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(request) }));
-        const reply = postMessage.mock.calls
-          .map(([raw]) => JSON.parse(raw))
-          .findLast((message) => message.payload?.requestId === requestId);
+        const reply = replyFor(requestId);
         expect(reply).toMatchObject({
           type: 'SNAPSHOT',
           payload: { snapshot: { markdown, revision, isEmpty: !markdown } }
@@ -1223,17 +1265,17 @@ describe('Composer editor runtime codec', () => {
   });
 
   it('mounts the local gesture fixture through the same Markdown command as the device runner', async () => {
-    const { host, send } = await mountRuntime({ mode: 'rich', markdown: '正文' });
+    const { host, command } = await mountRuntime({ mode: 'rich', markdown: '正文' });
     const image =
       'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/RTc9bQAAAABJRU5ErkJggg==';
-    await send({ type: 'COMMAND', payload: { name: 'insert-markdown', markdown: `![wz-proof-image](${image})` } });
+    await command({ name: 'insert-markdown', markdown: `![wz-proof-image](${image})` });
     expect(host.querySelector('.ProseMirror .composer-image img[alt="wz-proof-image"]')?.getAttribute('src')).toBe(
       image
     );
   });
 
   it('updates the receive tool for the current member and ignores a stale document message', async () => {
-    const { host, postMessage, send, toolbarAction } = await mountRuntime({
+    const { host, posted, send, toolbarAction } = await mountRuntime({
       site: 'nodeseek',
       mode: 'source',
       documentEpoch: 7,
@@ -1253,15 +1295,12 @@ describe('Composer editor runtime codec', () => {
     await send({ type: 'SET_NODESEEK_MEMBER', payload: { documentEpoch: 7, memberId: null } });
     expect(members()).toContain('账号待确认');
     await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'member-change' } });
-    expect(
-      postMessage.mock.calls.map(([raw]) => JSON.parse(raw)).findLast((entry) => entry.type === 'SNAPSHOT')?.payload
-        .snapshot.markdown
-    ).toBe('账号切换时保留');
+    expect(posted().findLast((entry) => entry.type === 'SNAPSHOT')?.payload.snapshot.markdown).toBe('账号切换时保留');
   });
 
   it('preserves nested task items and checked states in editable Markdown', async () => {
     const { host } = await mountRuntime({ site: 'nodeseek', markdown: '- [ ] parent\n  - [x] child' });
-    const editor = host.querySelector<HTMLElement & { editor: Editor }>('.composer-document')!.editor;
+    const editor = editorDocument(host).editor;
     const list = editor.state.doc.firstChild!;
     const parent = list.firstChild!;
     const child = parent.lastChild!.firstChild!;
@@ -1289,7 +1328,7 @@ describe('Composer editor runtime codec', () => {
     ].join('\n');
     const { host, send } = await mountRuntime({ mode: 'source', markdown });
     await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
-    const editor = host.querySelector<HTMLElement & { editor: Editor }>('.composer-document')!.editor;
+    const editor = editorDocument(host).editor;
     const doc = editor.state.doc;
     expect(doc.child(0).type.name).toBe('orderedList');
     expect(doc.child(0).attrs).toMatchObject({ type: 'i', start: 4 });
@@ -1299,17 +1338,41 @@ describe('Composer editor runtime codec', () => {
     expect(doc.child(2).attrs).toMatchObject({ type: 'A', start: 27 });
   });
 
-  it('switches an edited long source draft without splitting every remaining paragraph into lines', async () => {
+  it('keeps a block that interrupts a paragraph intact across blank lines when leaving source mode', async () => {
+    const details = '[details=标题]首段\n\n第二段[/details]';
+    const { host, send } = await mountRuntime({
+      mode: 'source',
+      markdown: ['前一段', '第一行\n第二行' + details + '后文', '[^注]: 内容', '结尾'].join('\n\n')
+    });
+    await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
+    const editor = editorDocument(host).editor;
+    const nodes = editor.getJSON().content!;
+    expect(nodes.map((node) => node.type)).toEqual([
+      'paragraph',
+      'paragraph',
+      'forumPrivateBlock',
+      'paragraph',
+      'linuxdoFootnoteDefinition',
+      'paragraph'
+    ]);
+    expect(nodes[2]?.attrs?.raw).toBe(details);
+    expect(nodes[3]?.content).toEqual([{ type: 'text', text: '后文' }]);
+    expect(nodes[4]?.attrs?.label).toBe('注');
+  });
+
+  it('switches an edited long source draft without searching or splitting the entire tail per paragraph', async () => {
     const paragraphs = Array.from({ length: 128 }, (_, n) =>
       `段落 ${n} ${'普通正文 Mixed İ 😀 '.repeat(18)}`.trimEnd()
     );
     const markdown = paragraphs.join('\n\n');
     const lastParagraph = paragraphs[paragraphs.length - 1];
     const { host, send } = await mountRuntime({ site: 'nodeseek', mode: 'source', markdown, waitForFrame: false });
-    const source = EditorView.findFromDOM(host.querySelector('.cm-editor')!)!;
+    const source = sourceView(host);
     await act(async () => source.dispatch({ changes: { from: 0, insert: '新增' } }));
     const split = vi.spyOn(String.prototype, 'split');
+    const search = vi.spyOn(String.prototype, 'search');
     let splitCharacters = 0;
+    let searchCharacters = 0;
     try {
       await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
       for (const [i, args] of split.mock.calls.entries()) {
@@ -1317,31 +1380,34 @@ describe('Composer editor runtime codec', () => {
         const text = String(split.mock.contexts[i]);
         if (separator === '\n' && args[1] === undefined && text.includes(lastParagraph)) splitCharacters += text.length;
       }
+      for (const input of search.mock.contexts) {
+        const text = String(input);
+        if (text.includes(lastParagraph)) searchCharacters += text.length;
+      }
     } finally {
+      search.mockRestore();
       split.mockRestore();
     }
-    const editor = host.querySelector<HTMLElement & { editor: Editor }>('.composer-document')!.editor;
+    const editor = editorDocument(host).editor;
     expect(editor.getMarkdown()).toBe(`新增${markdown}`);
     expect(splitCharacters).toBeLessThan(markdown.length * 12);
+    expect(searchCharacters).toBeLessThan(markdown.length * 12);
   });
 
   it.each(['linuxdo', 'nodeseek'] as const)(
     'serializes each unchanged %s rich document once while keeping snapshots current',
     async (site) => {
-      const { host, send, postMessage } = await mountRuntime({
+      const { host, send, command, requestSnapshot } = await mountRuntime({
         site,
         markdown: '**保留正文**\n\n![图](https://example.com/image.png)',
         documentEpoch: 7,
         waitForFrame: false
       });
-      const editor = host.querySelector<HTMLElement & { editor: Editor }>('.composer-document')!.editor;
+      const editor = editorDocument(host).editor;
       const serialize = vi.spyOn(editor, 'getMarkdown');
       const counts: number[] = [];
       const snapshot = async (requestId: string, documentEpoch = 7) => {
-        await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId } });
-        const message = postMessage.mock.calls
-          .map(([raw]) => JSON.parse(String(raw)))
-          .findLast((entry) => entry.payload?.requestId === requestId);
+        const message = await requestSnapshot(requestId);
         expect(message).toMatchObject({ type: 'SNAPSHOT', payload: { requestId, documentEpoch } });
         return message.payload.snapshot;
       };
@@ -1350,9 +1416,9 @@ describe('Composer editor runtime codec', () => {
       expect(await snapshot('repeated')).toEqual(initial);
       const document = editor.state.doc;
       await act(async () => editor.commands.setTextSelection({ from: 1, to: 3 }));
-      await send({ type: 'COMMAND', payload: { name: 'begin-image-upload', documentEpoch: 7, uploadId: 'cached' } });
+      await command({ name: 'begin-image-upload', documentEpoch: 7, uploadId: 'cached' });
       expect(await snapshot('upload-anchor')).toEqual(initial);
-      await send({ type: 'COMMAND', payload: { name: 'finish-image-upload', documentEpoch: 7, uploadId: 'cached' } });
+      await command({ name: 'finish-image-upload', documentEpoch: 7, uploadId: 'cached' });
       expect(await snapshot('upload-canceled')).toEqual(initial);
       expect(editor.state.doc).toBe(document);
       counts.push(serialize.mock.calls.length);
@@ -1362,32 +1428,21 @@ describe('Composer editor runtime codec', () => {
       expect(edited).toMatchObject({ revision: 1, markdown: expect.stringContaining('新增') });
       expect(await snapshot('edited-repeated')).toEqual(edited);
       counts.push(serialize.mock.calls.length);
-      await send({ type: 'COMMAND', payload: { name: 'undo' } });
+      await command({ name: 'undo' });
       expect((await snapshot('undo')).markdown).toBe(initial.markdown);
       counts.push(serialize.mock.calls.length);
-      await send({ type: 'COMMAND', payload: { name: 'redo' } });
+      await command({ name: 'redo' });
       expect((await snapshot('redo')).markdown).toBe(edited.markdown);
       counts.push(serialize.mock.calls.length);
 
-      await send({
-        type: 'INIT',
-        payload: {
-          documentEpoch: 8,
-          site,
-          intentKind: 'reply',
-          markdown: '替换文档',
-          pendingNodeSeekPolls: [],
-          mode: 'rich',
-          theme: TEST_THEME
-        }
-      });
+      await send(initMessage({ documentEpoch: 8, site, markdown: '替换文档' }));
       expect(await snapshot('initialized', 8)).toMatchObject({ revision: 0, markdown: '替换文档' });
       counts.push(serialize.mock.calls.length);
       await act(async () => editor.commands.setContent('同修订替换', { contentType: 'markdown', emitUpdate: false }));
       expect(await snapshot('programmatic', 8)).toMatchObject({ revision: 0, markdown: '同修订替换' });
       counts.push(serialize.mock.calls.length);
       await send({ type: 'SET_MODE', payload: { mode: 'source' } });
-      const source = EditorView.findFromDOM(host.querySelector('.cm-editor')!)!;
+      const source = sourceView(host);
       await act(async () => source.dispatch({ changes: { from: source.state.doc.length, insert: '源码新增' } }));
       expect(await snapshot('source', 8)).toMatchObject({ revision: 1, markdown: '同修订替换源码新增' });
       await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
@@ -1411,8 +1466,8 @@ describe('Composer editor runtime codec', () => {
       '# 标题',
       '| 名称 | 数量 |\n| --- | --- |\n| 原文 | 2 |'
     ].join('\n\n');
-    const { host, send } = await mountRuntime({ markdown });
-    const editor = (host.querySelector('.composer-document') as HTMLElement & { editor: Editor }).editor;
+    const { host, command } = await mountRuntime({ markdown });
+    const editor = editorDocument(host).editor;
     const plugins = pluginFactory.mock.results
       .flatMap((result) => (result.type === 'return' ? result.value : []))
       .filter((plugin) => editor.state.plugins.includes(plugin) && plugin.spec.appendTransaction);
@@ -1457,43 +1512,26 @@ describe('Composer editor runtime codec', () => {
       scan.mockRestore();
     }
     expect(editor.getMarkdown()).toBe(beforeMarkdown.replace('开头正文', '开新增头正文'));
-    await send({ type: 'COMMAND', payload: { name: 'undo' } });
+    await command({ name: 'undo' });
     expect(editor.getJSON()).toEqual(before);
     expect(editor.getMarkdown()).toBe(beforeMarkdown);
     expect({ wholeDocumentPasses, visitedNodes }).toEqual({ wholeDocumentPasses: 0, visitedNodes: 0 });
   });
 
   it('blocks rich text mutations during settlement and unlocks on a replacement document', async () => {
-    const { host, send, postMessage } = await mountRuntime({ markdown: '已发送', documentEpoch: 3 });
+    const { host, send, command, requestSnapshot } = await mountRuntime({ markdown: '已发送', documentEpoch: 3 });
     await send({
       type: 'REQUEST_SNAPSHOT',
       payload: { requestId: 'settle', submission: { documentEpoch: 3 } }
     });
     expect(host.querySelector('.ProseMirror')?.getAttribute('contenteditable')).toBe('false');
-    await send({ type: 'COMMAND', payload: { name: 'insert-markdown', markdown: '迟到写入' } });
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'locked' } });
-    const reply = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast((reply) => reply.payload.requestId === 'locked');
+    await command({ name: 'insert-markdown', markdown: '迟到写入' });
+    const reply = await requestSnapshot('locked');
     expect(reply.payload.snapshot).toMatchObject({ revision: 0, markdown: '已发送' });
-    await send({
-      type: 'INIT',
-      payload: {
-        documentEpoch: 4,
-        site: 'linuxdo',
-        intentKind: 'reply',
-        markdown: '',
-        pendingNodeSeekPolls: [],
-        mode: 'rich',
-        theme: TEST_THEME
-      }
-    });
+    await send(initMessage({ documentEpoch: 4 }));
     expect(host.querySelector('.ProseMirror')?.getAttribute('contenteditable')).toBe('true');
-    await send({ type: 'COMMAND', payload: { name: 'insert-markdown', markdown: '新文档' } });
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'replacement' } });
-    const replacement = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast((reply) => reply.payload.requestId === 'replacement');
+    await command({ name: 'insert-markdown', markdown: '新文档' });
+    const replacement = await requestSnapshot('replacement');
     expect(replacement.payload.snapshot.markdown).toBe('新文档');
   });
 
@@ -1502,8 +1540,8 @@ describe('Composer editor runtime codec', () => {
     async (site) => {
       let markdown = `## 标题\n\n${'普通正文，保留 Markdown 格式。\n'.repeat(128)}`;
       if (site === 'nodeseek') markdown += `\n${nodeSeekPendingPollToken('source_guard')}`;
-      const { host, send, postMessage } = await mountRuntime({ site, mode: 'source', markdown });
-      const source = EditorView.findFromDOM(host.querySelector('.cm-editor')!)!;
+      const { host, requestSnapshot } = await mountRuntime({ site, mode: 'source', markdown });
+      const source = sourceView(host);
       let wholeDocumentReads = 0;
       for (const inserted of ['甲', '乙', '丙']) {
         const from = Math.floor(markdown.length / 2);
@@ -1516,10 +1554,7 @@ describe('Composer editor runtime codec', () => {
         }
         markdown = markdown.slice(0, from) + inserted + markdown.slice(from);
       }
-      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'ordinary-source-edits' } });
-      const reply = postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .findLast((message) => message.payload?.requestId === 'ordinary-source-edits');
+      const reply = await requestSnapshot('ordinary-source-edits');
       expect(reply.payload.snapshot).toMatchObject({ markdown, mode: 'source', revision: 3 });
       expect(wholeDocumentReads).toBe(0);
     }
@@ -1530,8 +1565,8 @@ describe('Composer editor runtime codec', () => {
     async (token) => {
       const prefix = '## 标题\n\n开头\n\n';
       let markdown = `${prefix}${token}\n\n结尾`;
-      const { host, send, postMessage } = await mountRuntime({ site: 'nodeseek', mode: 'source', markdown });
-      const source = EditorView.findFromDOM(host.querySelector('.cm-editor')!)!;
+      const { host, requestSnapshot } = await mountRuntime({ site: 'nodeseek', mode: 'source', markdown });
+      const source = sourceView(host);
       const dispatch = async (from: number, to: number, insert = '') => {
         await act(async () => source.dispatch({ changes: { from, to, insert } }));
       };
@@ -1554,10 +1589,7 @@ describe('Composer editor runtime codec', () => {
       markdown = markdown.slice(0, firstToken) + markdown.slice(firstToken + token.length);
       await dispatch(markdown.indexOf(token), markdown.indexOf(token) + token.length, '普通替换正文');
       markdown = markdown.replace(token, '普通替换正文');
-      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'protected-source-edits' } });
-      const reply = postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .findLast((message) => message.payload?.requestId === 'protected-source-edits');
+      const reply = await requestSnapshot('protected-source-edits');
       expect(reply.payload.snapshot.markdown).toBe(markdown);
     }
   );
@@ -1571,26 +1603,23 @@ describe('Composer editor runtime codec', () => {
     ]
   ] as const)('preserves source protection for %s', async (_label, initial, protectedToken) => {
     let markdown = `## 标题\n\n${initial}`;
-    const { host, send, postMessage } = await mountRuntime({ site: 'nodeseek', mode: 'source', markdown });
-    const source = EditorView.findFromDOM(host.querySelector('.cm-editor')!)!;
+    const { host, requestSnapshot } = await mountRuntime({ site: 'nodeseek', mode: 'source', markdown });
+    const source = sourceView(host);
     await act(async () => source.dispatch({ changes: { from: 0, insert: '前缀\n' } }));
     markdown = `前缀\n${markdown}`;
     const inside = markdown.lastIndexOf('source_guard');
     await act(async () => source.dispatch({ changes: { from: inside, to: inside + 1 } }));
     if (!protectedToken) markdown = markdown.slice(0, inside) + markdown.slice(inside + 1);
     expect(source.state.doc.toString()).toBe(markdown);
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'unusual-source-poll' } });
-    const reply = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast((message) => message.payload?.requestId === 'unusual-source-poll');
+    const reply = await requestSnapshot('unusual-source-poll');
     expect(reply.payload.snapshot.markdown).toBe(markdown);
   });
 
   it('protects a poll formed by disjoint source changes and releases two removed poll ranges', async () => {
     const local = nodeSeekPendingPollToken('source_guard');
     let markdown = `nsapp://vote?\nid=12345\n\n普通正文\n\n${local}`;
-    const { host, send, postMessage } = await mountRuntime({ site: 'nodeseek', mode: 'source', markdown });
-    const source = EditorView.findFromDOM(host.querySelector('.cm-editor')!)!;
+    const { host, requestSnapshot } = await mountRuntime({ site: 'nodeseek', mode: 'source', markdown });
+    const source = sourceView(host);
     const newline = markdown.indexOf('\n');
     const ordinary = markdown.indexOf('普通正文');
     await act(async () =>
@@ -1621,29 +1650,26 @@ describe('Composer editor runtime codec', () => {
     markdown = markdown.replace(remote, '前文').replace(local, '后文');
     await act(async () => source.dispatch({ changes: { from: 1, to: 2, insert: '言' } }));
     markdown = `前言${markdown.slice(2)}`;
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'disjoint-source-edits' } });
-    const reply = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast((message) => message.payload?.requestId === 'disjoint-source-edits');
+    const reply = await requestSnapshot('disjoint-source-edits');
     expect(reply.payload.snapshot.markdown).toBe(markdown);
   });
 
   it('returns a request error for oversized source text and recovers after editing', async () => {
-    const { host, send, postMessage } = await mountRuntime({
+    const { host, posted, send } = await mountRuntime({
       mode: 'source',
       intentKind: 'edit-reply',
       markdown: '正文',
       documentEpoch: 7
     });
-    const source = EditorView.findFromDOM(host.querySelector('.cm-editor')!)!;
+    const source = sourceView(host);
     await act(async () => {
       source.dispatch({
         changes: { from: 0, to: source.state.doc.length, insert: 'a'.repeat(MAX_COMPOSER_MARKDOWN_LENGTH + 1) }
       });
     });
     await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'oversized' } });
-    const replies = () => postMessage.mock.calls.map(([raw]) => JSON.parse(String(raw)));
-    const error = replies().findLast((reply) => reply.payload.requestId === 'oversized');
+
+    const error = posted().findLast((reply) => reply.payload.requestId === 'oversized');
     expect(error.type).toBe('ERROR');
     expect(error).toEqual({
       type: 'ERROR',
@@ -1652,11 +1678,9 @@ describe('Composer editor runtime codec', () => {
     expect(composerEditorMessageSchema.safeParse(error).success).toBe(true);
     expect(source.state.doc.length).toBe(MAX_COMPOSER_MARKDOWN_LENGTH + 1);
     await send({ type: 'REQUEST_EDIT_RECOVERY', payload: { requestId: 'stale-edit', documentEpoch: 6 } });
-    expect(replies().filter((reply) => reply.type === 'EDIT_RECOVERY')).toHaveLength(0);
+    expect(posted().filter((reply) => reply.type === 'EDIT_RECOVERY')).toHaveLength(0);
     await send({ type: 'REQUEST_EDIT_RECOVERY', payload: { requestId: 'edit-copy', documentEpoch: 7 } });
-    const parts = replies().filter(
-      (reply) => reply.type === 'EDIT_RECOVERY' && reply.payload.requestId === 'edit-copy'
-    );
+    const parts = posted().filter((reply) => reply.type === 'EDIT_RECOVERY' && reply.payload.requestId === 'edit-copy');
     expect(parts.map((part) => part.payload.text).join('').length).toBe(MAX_COMPOSER_MARKDOWN_LENGTH + 1);
     expect(parts.map((part) => part.payload.text).join('') === source.state.doc.toString()).toBe(true);
     expect(parts.every((part) => composerEditorMessageSchema.safeParse(part).success)).toBe(true);
@@ -1664,7 +1688,7 @@ describe('Composer editor runtime codec', () => {
       source.dispatch({ changes: { from: 0, to: source.state.doc.length, insert: '修正后的正文' } });
     });
     await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'recovered' } });
-    const recovered = replies().findLast((reply) => reply.payload.requestId === 'recovered');
+    const recovered = posted().findLast((reply) => reply.payload.requestId === 'recovered');
     expect(composerEditorMessageSchema.safeParse(recovered).success).toBe(true);
     expect(recovered.payload.snapshot.markdown).toBe('修正后的正文');
   });
@@ -1679,7 +1703,7 @@ describe('Composer editor runtime codec', () => {
         options: ['A', 'B']
       })
     );
-    const { host, send, postMessage, toolbarAction } = await mountRuntime({
+    const { host, posted, send, requestSnapshot, toolbarAction } = await mountRuntime({
       site: 'nodeseek',
       mode: 'source',
       markdown: pendingNodeSeekPolls.map((poll) => nodeSeekPendingPollToken(poll.localId)).join('\n\n'),
@@ -1689,19 +1713,14 @@ describe('Composer editor runtime codec', () => {
     await toolbarAction('poll');
     const title = host.querySelector<HTMLInputElement>('[aria-label="NodeSeek 投票"] input[aria-label="投票标题"]');
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(title, '新增投票');
-      title?.dispatchEvent(new Event('input', { bubbles: true }));
+      setInputValue(title!, '新增投票');
       host.querySelector<HTMLButtonElement>('[aria-label="NodeSeek 投票"] .primary')?.click();
     });
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'too-many-polls' } });
-    const error = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast((reply) => reply.payload.requestId === 'too-many-polls');
+    const error = await requestSnapshot('too-many-polls');
     expect(error.type).toBe('ERROR');
     expect(error.payload).toMatchObject({ code: 'too-many-polls', message: '本地投票超过允许数量' });
     await send({ type: 'REQUEST_EDIT_RECOVERY', payload: { requestId: 'poll-copy', documentEpoch: 0 } });
-    const recoveredPolls = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
+    const recoveredPolls = posted()
       .filter((reply) => reply.type === 'EDIT_RECOVERY' && reply.payload.requestId === 'poll-copy')
       .map((reply) => reply.payload.text)
       .join('');
@@ -1709,7 +1728,7 @@ describe('Composer editor runtime codec', () => {
     expect(recoveredPolls).toContain('投票 19');
     expect(composerEditorMessageSchema.safeParse(error).success).toBe(true);
     expect(
-      EditorView.findFromDOM(host.querySelector('.cm-editor')!)!
+      sourceView(host)
         .state.doc.toString()
         .match(/wz:nodeseek-poll:/g)
     ).toHaveLength(21);
@@ -1717,11 +1736,8 @@ describe('Composer editor runtime codec', () => {
 
   it('bounds missing poll diagnostics without rejecting or truncating the draft snapshot', async () => {
     const markdown = Array.from({ length: 101 }, (_, i) => nodeSeekPendingPollToken(`missing_${i}`)).join('\n');
-    const { send, postMessage } = await mountRuntime({ site: 'nodeseek', mode: 'source', markdown });
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'many-errors' } });
-    const reply = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast((reply) => reply.payload.requestId === 'many-errors');
+    const { requestSnapshot } = await mountRuntime({ site: 'nodeseek', mode: 'source', markdown });
+    const reply = await requestSnapshot('many-errors');
     expect(composerEditorMessageSchema.safeParse(reply).success).toBe(true);
     expect(reply.payload.snapshot.markdown.trim()).toBe(markdown.trim());
     expect(reply.payload.snapshot.validationIssues).toHaveLength(100);
@@ -1736,37 +1752,32 @@ describe('Composer editor runtime codec', () => {
       options: ['A', 'B']
     });
     const markdown = Array.from({ length: 21 }, () => nodeSeekPendingPollToken(poll.localId)).join('\n\n');
-    const { send, postMessage } = await mountRuntime({
+    const { requestSnapshot } = await mountRuntime({
       site: 'nodeseek',
       mode,
       markdown,
       pendingNodeSeekPolls: [poll]
     });
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'repeated-polls' } });
-    const reply = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast((reply) => reply.payload.requestId === 'repeated-polls');
+    const reply = await requestSnapshot('repeated-polls');
     expect(composerEditorMessageSchema.safeParse(reply).success).toBe(true);
     expect(reply.payload.snapshot.pendingNodeSeekPolls).toEqual([poll]);
     expect(reply.payload.snapshot.markdown.trim()).toBe(markdown.trim());
   });
 
   it('locks the captured revision of the matching document during submission settlement', async () => {
-    const { host, send, postMessage } = await mountRuntime({
+    const { host, replyFor, send } = await mountRuntime({
       mode: 'source',
       markdown: '已发送',
       documentEpoch: 7,
       waitForFrame: false
     });
-    const source = EditorView.findFromDOM(host.querySelector('.cm-editor')!)!;
+    const source = sourceView(host);
     await act(async () => source.dispatch({ changes: { from: source.state.doc.length, insert: '后续输入' } }));
     await send({
       type: 'REQUEST_SNAPSHOT',
       payload: { requestId: 'old', submission: { documentEpoch: 6 } }
     });
-    const old = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast((reply) => reply.payload.requestId === 'old');
+    const old = replyFor('old');
     expect(old.payload.snapshot).toMatchObject({ revision: 1, markdown: '已发送后续输入' });
     await act(async () => source.dispatch({ changes: { from: source.state.doc.length, insert: '仍可输入' } }));
     expect(source.state.doc.toString()).toBe('已发送后续输入仍可输入');
@@ -1774,9 +1785,7 @@ describe('Composer editor runtime codec', () => {
       type: 'REQUEST_SNAPSHOT',
       payload: { requestId: 'current', submission: { documentEpoch: 7 } }
     });
-    const current = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast((reply) => reply.payload.requestId === 'current');
+    const current = replyFor('current');
     expect(current.payload.snapshot.revision).toBe(2);
     await act(async () => source.dispatch({ changes: { from: source.state.doc.length, insert: '结算期间' } }));
     expect(source.state.doc.toString()).toBe('已发送后续输入仍可输入');
@@ -1791,7 +1800,7 @@ describe('Composer editor runtime codec', () => {
       (['close', 'read-only'] as const).map((reason) => ({ mode, reason }))
     )
   )('keeps the new $mode focus when $reason and reopening occur before the next frame', async ({ mode, reason }) => {
-    const { host, send } = await mountRuntime({ mode, markdown: '保留正文', waitForFrame: false });
+    const { host, send, command } = await mountRuntime({ mode, markdown: '保留正文', waitForFrame: false });
     const input = host.querySelector<HTMLElement>(mode === 'rich' ? '.ProseMirror' : '.cm-content')!;
     await act(async () => input.focus());
     expect(document.activeElement).toBe(input);
@@ -1801,12 +1810,12 @@ describe('Composer editor runtime codec', () => {
       return frames.length;
     });
     try {
-      if (reason === 'close') await send({ type: 'COMMAND', payload: { name: 'blur' } });
+      if (reason === 'close') await command({ name: 'blur' });
       else {
         await send({ type: 'SET_READ_ONLY', payload: { readOnly: true } });
         await send({ type: 'SET_READ_ONLY', payload: { readOnly: false } });
       }
-      await send({ type: 'COMMAND', payload: { name: 'focus' } });
+      await command({ name: 'focus' });
       await act(async () => frames.splice(0).forEach((callback) => callback(performance.now())));
     } finally {
       requestFrame.mockRestore();
@@ -1848,7 +1857,7 @@ describe('Composer editor runtime codec', () => {
       };
 
       await switchMode('source');
-      const source = EditorView.findFromDOM(host.querySelector('.cm-editor')!)!;
+      const source = sourceView(host);
       const input = source.contentDOM;
       expect(input.getAttribute('aria-label')).toBe(`${label}源码编辑器`);
       expect(input.getAttribute('role')).toBe('textbox');
@@ -1862,18 +1871,7 @@ describe('Composer editor runtime codec', () => {
       expect(richInput.closest('.editor-pane')?.getAttribute('aria-hidden')).not.toBe('true');
       expect(input.closest('.source-pane')?.getAttribute('aria-hidden')).toBe('true');
 
-      await send({
-        type: 'INIT',
-        payload: {
-          documentEpoch: 1,
-          site,
-          intentKind: nextIntentKind,
-          markdown: '',
-          pendingNodeSeekPolls: [],
-          mode: 'source',
-          theme: TEST_THEME
-        }
-      });
+      await send(initMessage({ documentEpoch: 1, site, intentKind: nextIntentKind, mode: 'source' }));
       expect(EditorView.findFromDOM(host.querySelector('.cm-editor')!)).toBe(source);
       expect(source.contentDOM).toBe(input);
       expect(input.getAttribute('aria-label')).toBe(`${nextLabel}源码编辑器`);
@@ -1889,7 +1887,7 @@ describe('Composer editor runtime codec', () => {
   it.each(['rich', 'source'] as const)(
     'awaits prepare-panel before blurring or opening the %s link form',
     async (mode) => {
-      const { host, send, postMessage } = await mountRuntime({
+      const { host, postMessage, posted, requestsFor, command, respondTo } = await mountRuntime({
         documentEpoch: 7,
         mode,
         markdown: '保留选区'
@@ -1898,20 +1896,19 @@ describe('Composer editor runtime codec', () => {
       await act(async () => input.focus());
       const blur = vi.spyOn(input, 'blur');
       postMessage.mockClear();
-      await send({ type: 'COMMAND', payload: { name: 'toolbar-action', documentEpoch: 7, action: 'link' } });
+      await command({ name: 'toolbar-action', documentEpoch: 7, action: 'link' });
       expect(blur).not.toHaveBeenCalled();
       expect(document.activeElement).toBe(input);
       expect(host.querySelector('[aria-label="链接设置"]')).toBeNull();
-      const request = postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .findLast((event) => event.payload?.action === 'prepare-panel');
-      expect(request?.payload.data).toEqual({ documentEpoch: 7 });
-      const events = () => postMessage.mock.calls.map(([raw]) => JSON.parse(String(raw)));
-      const ownership = events().findIndex((event) => event.type === 'PANEL_CHANGED' && event.payload.open);
+      const request = requestsFor('prepare-panel').at(-1);
+      expect(request?.payload.documentEpoch).toBe(7);
+      expect(request?.payload.data).toBeUndefined();
+
+      const ownership = posted().findIndex((event) => event.type === 'PANEL_CHANGED' && event.payload.open);
       expect(ownership).toBeGreaterThanOrEqual(0);
-      expect(ownership).toBeLessThan(events().findIndex((event) => event.payload?.action === 'prepare-panel'));
-      expect(events()[ownership].payload).toEqual({ documentEpoch: 7, open: true });
-      await send({ type: 'COMMAND', payload: { name: 'host-action-result', requestId: request.payload.requestId } });
+      expect(ownership).toBeLessThan(posted().findIndex((event) => event.payload?.action === 'prepare-panel'));
+      expect(posted()[ownership].payload).toEqual({ documentEpoch: 7, open: true });
+      await respondTo(request);
       await act(async () => {
         await new Promise(requestAnimationFrame);
       });
@@ -1919,17 +1916,17 @@ describe('Composer editor runtime codec', () => {
       expect(host.querySelector('[aria-label="链接设置"]')).not.toBeNull();
       expect(input.textContent).toBe('保留选区');
       expect(
-        events()
+        posted()
           .filter((event) => event.type === 'PANEL_CHANGED')
           .every((event) => event.payload.open)
       ).toBe(true);
-      await send({ type: 'COMMAND', payload: { name: 'blur' } });
-      expect(events().findLast((event) => event.type === 'PANEL_CHANGED').payload.open).toBe(false);
+      await command({ name: 'blur' });
+      expect(posted().findLast((event) => event.type === 'PANEL_CHANGED').payload.open).toBe(false);
     }
   );
 
   it('opens the link form when the host acknowledges a panel request during dispatch', async () => {
-    const { host, send, postMessage } = await mountRuntime({ documentEpoch: 7, markdown: '保留选区' });
+    const { host, postMessage, command } = await mountRuntime({ documentEpoch: 7, markdown: '保留选区' });
     postMessage.mockImplementation((raw) => {
       const message = composerEditorMessageSchema.parse(JSON.parse(raw));
       if (message.type !== 'REQUEST_HOST_ACTION' || message.payload.action !== 'prepare-panel') return;
@@ -1942,145 +1939,91 @@ describe('Composer editor runtime codec', () => {
         })
       );
     });
-    await send({ type: 'COMMAND', payload: { name: 'toolbar-action', documentEpoch: 7, action: 'link' } });
+    await command({ name: 'toolbar-action', documentEpoch: 7, action: 'link' });
     expect(host.querySelector('[aria-label="链接设置"]')).not.toBeNull();
   });
 
   it.each(['blur', 'read-only', 'mode', 'init', 'destroy', 'reject'] as const)(
     'discards prepare-panel acknowledgement after %s invalidates its owner',
     async (reason) => {
-      const { host, send, postMessage } = await mountRuntime({
+      const { host, posted, requestsFor, send, command, respondTo } = await mountRuntime({
         documentEpoch: 7,
         markdown: '原草稿'
       });
-      await send({ type: 'COMMAND', payload: { name: 'toolbar-action', documentEpoch: 7, action: 'link' } });
-      const request = postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .findLast((event) => event.payload?.action === 'prepare-panel');
+      await command({ name: 'toolbar-action', documentEpoch: 7, action: 'link' });
+      const request = requestsFor('prepare-panel').at(-1);
       expect(request).toBeDefined();
-      const panelOpen = () =>
-        postMessage.mock.calls
-          .map(([raw]) => JSON.parse(String(raw)))
-          .findLast((event) => event.type === 'PANEL_CHANGED').payload.open;
+      const panelOpen = () => posted().findLast((event) => event.type === 'PANEL_CHANGED').payload.open;
       expect(panelOpen()).toBe(true);
-      if (reason === 'blur') await send({ type: 'COMMAND', payload: { name: 'blur' } });
+      if (reason === 'blur') await command({ name: 'blur' });
       else if (reason === 'read-only') {
         await send({ type: 'SET_READ_ONLY', payload: { readOnly: true } });
         await send({ type: 'SET_READ_ONLY', payload: { readOnly: false } });
       } else if (reason === 'mode') await send({ type: 'SET_MODE', payload: { mode: 'source' } });
       else if (reason === 'destroy') await send({ type: 'DESTROY' });
-      else if (reason === 'reject')
-        await send({
-          type: 'COMMAND',
-          payload: { name: 'host-action-result', requestId: request.payload.requestId, error: 'keyboard unavailable' }
-        });
-      else
-        await send({
-          type: 'INIT',
-          payload: {
-            site: 'linuxdo',
-            intentKind: 'reply',
-            documentEpoch: 8,
-            markdown: '新草稿',
-            mode: 'rich',
-            pendingNodeSeekPolls: [],
-            theme: TEST_THEME
-          }
-        });
+      else if (reason === 'reject') await respondTo(request, { error: 'keyboard unavailable' });
+      else await send(initMessage({ documentEpoch: 8, markdown: '新草稿' }));
       expect(panelOpen()).toBe(false);
-      await send({ type: 'COMMAND', payload: { name: 'host-action-result', requestId: request.payload.requestId } });
+      await respondTo(request);
       expect(host.querySelector('[aria-label="链接设置"]')).toBeNull();
       expect(panelOpen()).toBe(false);
     }
   );
 
   it('keeps prepare-panel shared by the native toolbar and the HTML format builder', async () => {
-    const { host, send, postMessage } = await mountRuntime({
+    const { host, requestsFor, command, respondTo } = await mountRuntime({
       documentEpoch: 7,
       intentKind: 'create-topic'
     });
-    const requests = () =>
-      postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .filter((event) => event.payload?.action === 'prepare-panel');
-    await send({ type: 'COMMAND', payload: { name: 'toolbar-action', documentEpoch: 7, action: 'format' } });
+    const requests = () => requestsFor('prepare-panel');
+    await command({ name: 'toolbar-action', documentEpoch: 7, action: 'format' });
     expect(requests()).toHaveLength(1);
-    await send({
-      type: 'COMMAND',
-      payload: { name: 'host-action-result', requestId: requests()[0].payload.requestId }
-    });
-    await act(async () => {
-      host.querySelector<HTMLButtonElement>('[aria-label="文字格式"] button[aria-label="链接"]')!.click();
-    });
+    await respondTo(requests()[0]);
+    await clickButton(host, '[aria-label="文字格式"] button[aria-label="链接"]');
     expect(requests()).toHaveLength(2);
     expect(host.querySelector('[aria-label="链接设置"]')).toBeNull();
     expect(host.querySelector('[aria-label="文字格式"]')).not.toBeNull();
-    await send({
-      type: 'COMMAND',
-      payload: { name: 'host-action-result', requestId: requests()[1].payload.requestId }
-    });
+    await respondTo(requests()[1]);
     expect(host.querySelector('[aria-label="链接设置"]')).not.toBeNull();
   });
 
   it('does not reopen a link after its HTML builder is closed during prepare-panel', async () => {
-    const { host, send, postMessage } = await mountRuntime({
+    const { host, requestsFor, command, respondTo } = await mountRuntime({
       documentEpoch: 7,
       intentKind: 'create-topic'
     });
-    const requests = () =>
-      postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .filter((event) => event.payload?.action === 'prepare-panel');
-    await send({ type: 'COMMAND', payload: { name: 'toolbar-action', documentEpoch: 7, action: 'format' } });
-    await send({
-      type: 'COMMAND',
-      payload: { name: 'host-action-result', requestId: requests()[0].payload.requestId }
-    });
-    await act(async () => {
-      host.querySelector<HTMLButtonElement>('[aria-label="文字格式"] button[aria-label="链接"]')!.click();
-    });
+    const requests = () => requestsFor('prepare-panel');
+    await command({ name: 'toolbar-action', documentEpoch: 7, action: 'format' });
+    await respondTo(requests()[0]);
+    await clickButton(host, '[aria-label="文字格式"] button[aria-label="链接"]');
     expect(requests()).toHaveLength(2);
-    await act(async () => {
-      host.querySelector<HTMLButtonElement>('[aria-label="文字格式"] button[aria-label="关闭"]')!.click();
-    });
-    await send({
-      type: 'COMMAND',
-      payload: { name: 'host-action-result', requestId: requests()[1].payload.requestId }
-    });
+    await clickButton(host, '[aria-label="文字格式"] button[aria-label="关闭"]');
+    await respondTo(requests()[1]);
     expect(host.querySelector('[role="dialog"]')).toBeNull();
   });
 
   it('does not reopen a tool after opening preview during prepare-panel', async () => {
-    const { host, send, postMessage } = await mountRuntime({
+    const { host, requestsFor, command, respondTo } = await mountRuntime({
       documentEpoch: 7,
       intentKind: 'create-topic'
     });
-    const requests = () =>
-      postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .filter((event) => event.payload?.action === 'prepare-panel');
-    await send({ type: 'COMMAND', payload: { name: 'toolbar-action', documentEpoch: 7, action: 'more' } });
-    await send({
-      type: 'COMMAND',
-      payload: { name: 'host-action-result', requestId: requests()[0].payload.requestId }
-    });
-    await send({ type: 'COMMAND', payload: { name: 'toolbar-action', documentEpoch: 7, action: 'format' } });
+    const requests = () => requestsFor('prepare-panel');
+    await command({ name: 'toolbar-action', documentEpoch: 7, action: 'more' });
+    await respondTo(requests()[0]);
+    await command({ name: 'toolbar-action', documentEpoch: 7, action: 'format' });
     expect(requests()).toHaveLength(2);
     await act(async () => {
       [...host.querySelectorAll<HTMLButtonElement>('[aria-label="更多编辑工具"] button')]
         .find((button) => button.textContent === '预览')!
         .click();
     });
-    await send({
-      type: 'COMMAND',
-      payload: { name: 'host-action-result', requestId: requests()[1].payload.requestId }
-    });
+    await respondTo(requests()[1]);
     expect(host.querySelector('[role="dialog"]')).toBeNull();
   });
 
   it('updates undo and redo while the topic tools stay open', async () => {
     const { host, toolbarAction } = await mountRuntime({ intentKind: 'create-topic', markdown: 'draft' });
-    const editor = host.querySelector<HTMLElement & { editor: Editor }>('.composer-document')!.editor;
+    const editor = editorDocument(host).editor;
     await act(async () => editor.commands.insertContent('added'));
     const edited = editor.getMarkdown();
     expect(edited).not.toBe('draft');
@@ -2109,7 +2052,7 @@ describe('Composer editor runtime codec', () => {
     'closes the $site expression panel when the $mode body receives focus and preserves its cache',
     async ({ site, mode }) => {
       for (const intentKind of ['reply', 'private-message'] as const) {
-        const { host, toolbarAction, postMessage } = await mountRuntime({
+        const { host, posted, toolbarAction } = await mountRuntime({
           site,
           mode,
           intentKind,
@@ -2126,22 +2069,17 @@ describe('Composer editor runtime codec', () => {
         expect(
           getComputedStyle(host.querySelector(mode === 'rich' ? '.editor-pane' : '.source-pane')!).visibility
         ).toBe('hidden');
-        expect(
-          postMessage.mock.calls
-            .map(([raw]) => JSON.parse(String(raw)))
-            .findLast((event) => event.type === 'PANEL_CHANGED').payload
-        ).toMatchObject({ open: true, layout: 'expression' });
+        expect(posted().findLast((event) => event.type === 'PANEL_CHANGED').payload).toMatchObject({
+          open: true,
+          layout: 'expression'
+        });
         body.scrollTop = 120;
         await act(async () => image.dispatchEvent(new Event('load')));
         const input = host.querySelector<HTMLElement>(mode === 'rich' ? '.ProseMirror' : '.cm-content')!;
         await act(async () => input.focus());
         expect(document.activeElement).toBe(input);
         expect(panel.hidden).toBe(true);
-        expect(
-          postMessage.mock.calls
-            .map(([raw]) => JSON.parse(String(raw)))
-            .findLast((event) => event.type === 'PANEL_CHANGED').payload.open
-        ).toBe(false);
+        expect(posted().findLast((event) => event.type === 'PANEL_CHANGED').payload.open).toBe(false);
         await toolbarAction('emoji');
         expect(host.querySelector('[data-expression-cache]')).toBe(panel);
         expect(panel.querySelector('.expression-grid:not([hidden]) img')).toBe(image);
@@ -2153,7 +2091,7 @@ describe('Composer editor runtime codec', () => {
   it.each(['reply', 'create-topic', 'edit-topic'] as const)(
     'uses the native accessory without duplicating the %s bottom toolbar',
     async (intentKind) => {
-      const { host, send, postMessage } = await mountRuntime({
+      const { host, requestsFor, command, respondTo } = await mountRuntime({
         intentKind,
         documentEpoch: 7,
         markdown: '正文'
@@ -2161,22 +2099,18 @@ describe('Composer editor runtime codec', () => {
       expect(host.querySelector('.runtime > .toolbar-stack, .runtime > .topic-toolbar')).toBeNull();
       expect(host.querySelector('.ProseMirror')?.textContent).toBe('正文');
       if (intentKind === 'reply') return;
-      await send({ type: 'COMMAND', payload: { name: 'toolbar-action', documentEpoch: 7, action: 'format' } });
-      const request = postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .findLast((event) => event.payload?.action === 'prepare-panel');
-      await send({ type: 'COMMAND', payload: { name: 'host-action-result', requestId: request.payload.requestId } });
+      await command({ name: 'toolbar-action', documentEpoch: 7, action: 'format' });
+      const request = requestsFor('prepare-panel').at(-1);
+      await respondTo(request);
       expect(host.querySelector('[role="dialog"][aria-label="文字格式"] .toolbar-stack')).not.toBeNull();
     }
   );
 
   it('applies native formatting to the rich selection and only reports changed toolbar state', async () => {
-    const { host, send, postMessage } = await mountRuntime({ documentEpoch: 7, markdown: '甲乙丙' });
-    const editor = (host.querySelector('.composer-document') as HTMLElement & { editor: Editor }).editor;
-    const action = (action: string) =>
-      send({ type: 'COMMAND', payload: { name: 'toolbar-action', documentEpoch: 7, action } });
-    const states = () =>
-      postMessage.mock.calls.map(([raw]) => JSON.parse(String(raw))).filter((event) => event.type === 'TOOLBAR_STATE');
+    const { host, postMessage, posted, command } = await mountRuntime({ documentEpoch: 7, markdown: '甲乙丙' });
+    const editor = editorDocument(host).editor;
+    const action = (action: ComposerToolbarAction) => command({ name: 'toolbar-action', documentEpoch: 7, action });
+    const states = () => posted().filter((event) => event.type === 'TOOLBAR_STATE');
     await act(async () => editor.commands.setTextSelection({ from: 2, to: 3 }));
     await action('bold');
     expect(editor.getMarkdown()).toBe('甲**乙**丙');
@@ -2203,7 +2137,7 @@ describe('Composer editor runtime codec', () => {
       markdown: '**甲**乙\n\n后段',
       waitForFrame: false
     });
-    const editor = host.querySelector<HTMLElement & { editor: Editor }>('.composer-document')!.editor;
+    const editor = editorDocument(host).editor;
     const document = editor.state.doc;
     const active = vi.spyOn(editor, 'isActive');
     const counts: Record<string, number>[] = [];
@@ -2241,15 +2175,41 @@ describe('Composer editor runtime codec', () => {
     }
   });
 
+  it.each([
+    { action: 'italic', before: '', after: '', inserted: '*甲😊\n乙*' },
+    { action: 'quote', before: '', after: '\n', inserted: '\n\n> 甲😊\n> 乙\n' },
+    { action: 'ordered-list', before: '\n', after: '\n\n', inserted: '\n1. 甲😊\n2. 乙' },
+    { action: 'divider', before: '\n\n', after: '', inserted: '---\n\n' }
+  ] as const)('formats $action without copying the surrounding draft', async ({ action, before, after, inserted }) => {
+    const left = '前文'.repeat(1024) + before;
+    const right = after + '后文'.repeat(1024);
+    const selected = '甲😊\n乙';
+    const markdown = left + selected + right;
+    const { host, toolbarAction, command } = await mountRuntime({ mode: 'source', markdown });
+    const source = sourceView(host);
+    await act(async () => source.dispatch({ selection: { anchor: left.length, head: left.length + selected.length } }));
+    const reads = vi.spyOn(source.state, 'sliceDoc');
+    await toolbarAction(action);
+    const units = reads.mock.results.reduce(
+      (sum, result) => sum + (result.type === 'return' ? result.value.length : 0),
+      0
+    );
+    expect(units).toBeLessThanOrEqual(selected.length + 4);
+    expect(source.state.doc.toString()).toBe(left + inserted + right);
+    expect(source.state.selection.main.empty).toBe(true);
+    expect(source.state.selection.main.anchor).toBe(left.length + inserted.length);
+    await command({ name: 'undo' });
+    expect(source.state.doc.toString()).toBe(markdown);
+  });
+
   it('uses existing source format and form handlers for native toolbar commands', async () => {
-    const { host, send, postMessage } = await mountRuntime({
+    const { host, posted, requestsFor, command, respondTo } = await mountRuntime({
       documentEpoch: 7,
       mode: 'source',
       markdown: '甲乙丙'
     });
-    const source = EditorView.findFromDOM(host.querySelector('.cm-editor')!)!;
-    const action = (action: string) =>
-      send({ type: 'COMMAND', payload: { name: 'toolbar-action', documentEpoch: 7, action } });
+    const source = sourceView(host);
+    const action = (action: ComposerToolbarAction) => command({ name: 'toolbar-action', documentEpoch: 7, action });
     await act(async () => source.dispatch({ selection: { anchor: 1, head: 2 } }));
     await action('bold');
     expect(source.state.doc.toString()).toBe('甲**乙**丙');
@@ -2257,21 +2217,17 @@ describe('Composer editor runtime codec', () => {
     await action('heading-2');
     expect(source.state.doc.toString()).toBe('## 甲**乙**丙');
     await action('link');
-    const request = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast((event) => event.payload?.action === 'prepare-panel');
-    await send({ type: 'COMMAND', payload: { name: 'host-action-result', requestId: request.payload.requestId } });
+    const request = requestsFor('prepare-panel').at(-1);
+    await respondTo(request);
     expect(host.querySelector('[role="dialog"][aria-label="链接设置"]')).not.toBeNull();
-    const states = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .filter((event) => event.type === 'TOOLBAR_STATE');
+    const states = posted().filter((event) => event.type === 'TOOLBAR_STATE');
     expect(states.at(-1)?.payload.state).toMatchObject({ mode: 'source', bold: false, heading: 0, builder: 'link' });
   });
 
   it.each(['rich', 'source'] as const)(
     'keeps the %s native image action on the existing upload handoff',
     async (mode) => {
-      const { host, send, postMessage } = await mountRuntime({
+      const { host, posted, send, respondTo } = await mountRuntime({
         documentEpoch: 7,
         mode,
         markdown: '保留正文'
@@ -2290,61 +2246,55 @@ describe('Composer editor runtime codec', () => {
           document.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) }));
         await new Promise(requestAnimationFrame);
       });
-      const messages = () => postMessage.mock.calls.map(([raw]) => JSON.parse(String(raw)));
-      const requests = messages().filter(
+
+      const requests = posted().filter(
         (event) => event.type === 'REQUEST_HOST_ACTION' && event.payload.action === 'upload-image'
       );
       expect(requests).toHaveLength(1);
-      const uploadIndex = messages().findIndex(
+      const uploadIndex = posted().findIndex(
         (event) => event.type === 'REQUEST_HOST_ACTION' && event.payload.requestId === requests[0].payload.requestId
       );
-      const snapshotIndex = messages().findIndex((event) => event.payload?.requestId === 'submit-after-image');
+      const snapshotIndex = posted().findIndex((event) => event.payload?.requestId === 'submit-after-image');
       expect(snapshotIndex).toBeGreaterThan(uploadIndex);
       expect(uploadIndex).toBeGreaterThanOrEqual(0);
-      expect(messages()[snapshotIndex]).toMatchObject({
+      expect(posted()[snapshotIndex]).toMatchObject({
         type: 'SNAPSHOT',
         payload: { documentEpoch: 7, snapshot: { markdown: '保留正文', validationIssues: [] } }
       });
       expect(body).toBe(document.activeElement);
       expect(body.getAttribute('virtualkeyboardpolicy')).toBe('manual');
       expect(host.querySelector('.composer-image-upload, .source-image-upload')).toBeNull();
-      expect(messages().findLast((event) => event.type === 'TOOLBAR_STATE')?.payload.state.imageBusy).toBe(true);
+      expect(posted().findLast((event) => event.type === 'TOOLBAR_STATE')?.payload.state.imageBusy).toBe(true);
       await activateToolbarUpload(send, requests[0]);
       expect(document.activeElement).not.toBe(body);
-      expect(messages().findLast((event) => event.type === 'UPLOAD_COMMAND_RESULT')?.payload.accepted).toBe(true);
-      await send({
-        type: 'COMMAND',
-        payload: { name: 'host-action-result', requestId: requests[0].payload.requestId }
-      });
-      expect(messages().findLast((event) => event.type === 'TOOLBAR_STATE')?.payload.state.imageBusy).toBe(false);
+      expect(posted().findLast((event) => event.type === 'UPLOAD_COMMAND_RESULT')?.payload.accepted).toBe(true);
+      await respondTo(requests[0]);
+      expect(posted().findLast((event) => event.type === 'TOOLBAR_STATE')?.payload.state.imageBusy).toBe(false);
       expect(body.textContent).toContain('保留正文');
     }
   );
 
   it('rejects stale, read-only and unsupported native toolbar actions', async () => {
-    const { host, send, postMessage } = await mountRuntime({
+    const { host, postMessage, posted, send, command } = await mountRuntime({
       documentEpoch: 7,
       site: 'nodeseek',
       intentKind: 'private-message',
       markdown: '正文'
     });
-    const editor = (host.querySelector('.composer-document') as HTMLElement & { editor: Editor }).editor;
-    const action = (action: string, documentEpoch = 7) =>
-      send({ type: 'COMMAND', payload: { name: 'toolbar-action', documentEpoch, action } });
+    const editor = editorDocument(host).editor;
+    const action = (action: ComposerToolbarAction, documentEpoch = 7) =>
+      command({ name: 'toolbar-action', documentEpoch, action });
     await act(async () => editor.commands.setTextSelection({ from: 1, to: 3 }));
     await action('bold', 6);
-    for (const name of ['underline', 'poll', 'stardust', 'private', 'templates', 'format', 'more']) await action(name);
+    for (const name of ['underline', 'poll', 'stardust', 'private', 'templates', 'format', 'more'] as const)
+      await action(name);
     expect(host.querySelector('[role="dialog"]')).toBeNull();
     expect(editor.getMarkdown()).toBe('正文');
     await send({ type: 'SET_READ_ONLY', payload: { readOnly: true } });
-    for (const name of ['bold', 'emoji', 'upload-image', 'focus-editor']) await action(name);
+    for (const name of ['bold', 'emoji', 'upload-image', 'focus-editor'] as const) await action(name);
     expect(editor.getMarkdown()).toBe('正文');
     expect(host.querySelector('[role="dialog"]')).toBeNull();
-    expect(
-      postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .filter((event) => event.type === 'REQUEST_HOST_ACTION')
-    ).toHaveLength(0);
+    expect(posted().filter((event) => event.type === 'REQUEST_HOST_ACTION')).toHaveLength(0);
     await send({ type: 'DESTROY' });
     postMessage.mockClear();
     await action('upload-image');
@@ -2354,26 +2304,17 @@ describe('Composer editor runtime codec', () => {
   it.each(['rich', 'source'] as const)(
     'announces returning to the %s body before closing tools without changing the draft',
     async (mode) => {
-      const { host, postMessage, send, toolbarAction, finishPanelHandoff } = await mountRuntime({
-        intentKind: 'create-topic',
-        mode,
-        markdown: '保留正文'
-      });
-      const body = host.querySelector(mode === 'rich' ? '.ProseMirror' : '.cm-content')!;
-      const click = async (label: string) => {
-        if (label === '文字格式') return toolbarAction('format');
-        if (label === '输入正文') return toolbarAction('focus-editor');
-        const since = postMessage.mock.calls.length;
-        await act(async () => {
-          host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!.click();
-          await new Promise(requestAnimationFrame);
+      const { host, postMessage, posted, command, requestSnapshot, toolbarAction, clickPanelButton } =
+        await mountRuntime({
+          intentKind: 'create-topic',
+          mode,
+          markdown: '保留正文'
         });
-        await finishPanelHandoff(since);
-      };
-      await click('文字格式');
+      const body = host.querySelector(mode === 'rich' ? '.ProseMirror' : '.cm-content')!;
+      await toolbarAction('format');
       postMessage.mockClear();
-      await click('输入正文');
-      const events = postMessage.mock.calls.map(([raw]) => JSON.parse(String(raw)));
+      await toolbarAction('focus-editor');
+      const events = posted();
       const focusIntent = events.findIndex((event) => event.type === 'RETURN_TO_EDITOR');
       const close = events.findIndex((event) => event.type === 'PANEL_CHANGED' && !event.payload.open);
       expect(focusIntent).toBeGreaterThanOrEqual(0);
@@ -2381,27 +2322,19 @@ describe('Composer editor runtime codec', () => {
       expect(close).toBeGreaterThan(focusIntent);
       expect(document.activeElement).toBe(body);
       expect(host.querySelector(mode === 'rich' ? '.ProseMirror' : '.cm-content')).toBe(body);
-      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'body-return' } });
-      expect(
-        postMessage.mock.calls
-          .map(([raw]) => JSON.parse(String(raw)))
-          .findLast((event) => event.payload?.requestId === 'body-return')
-          .payload.snapshot.markdown.trim()
-      ).toBe('保留正文');
+      expect((await requestSnapshot('body-return')).payload.snapshot.markdown.trim()).toBe('保留正文');
 
-      await click('文字格式');
+      await toolbarAction('format');
       postMessage.mockClear();
-      await send({ type: 'COMMAND', payload: { name: 'blur' } });
-      expect(postMessage.mock.calls.map(([raw]) => JSON.parse(String(raw)).type)).not.toContain('RETURN_TO_EDITOR');
-      await click('文字格式');
-      await click('链接');
+      await command({ name: 'blur' });
+      expect(posted().map((message) => message.type)).not.toContain('RETURN_TO_EDITOR');
+      await toolbarAction('format');
+      await clickPanelButton(host.querySelector<HTMLButtonElement>('button[aria-label="链接"]')!);
       postMessage.mockClear();
-      await act(async () =>
-        host.querySelector<HTMLButtonElement>('[role="dialog"] button[aria-label="关闭"]')!.click()
-      );
-      expect(postMessage.mock.calls.map(([raw]) => JSON.parse(String(raw)).type)).not.toContain('RETURN_TO_EDITOR');
-      await click('输入正文');
-      expect(postMessage.mock.calls.map(([raw]) => JSON.parse(String(raw)).type)).toContain('RETURN_TO_EDITOR');
+      await clickButton(host, '[role="dialog"] button[aria-label="关闭"]');
+      expect(posted().map((message) => message.type)).not.toContain('RETURN_TO_EDITOR');
+      await toolbarAction('focus-editor');
+      expect(posted().map((message) => message.type)).toContain('RETURN_TO_EDITOR');
     }
   );
 
@@ -2416,20 +2349,7 @@ describe('Composer editor runtime codec', () => {
     await toolbarAction('link');
     expect(getComputedStyle(pane).visibility).toBe('hidden');
 
-    const focusBody = body.focus.bind(body);
-    const visibilityAtFocus: string[] = [];
-    const focus = vi.spyOn(body, 'focus').mockImplementation((options) => {
-      visibilityAtFocus.push(getComputedStyle(pane).visibility);
-      focusBody(options);
-    });
-    try {
-      await toolbarAction('focus-editor');
-      expect(visibilityAtFocus).toContain('visible');
-      expect(visibilityAtFocus).not.toContain('hidden');
-      expect(document.activeElement).toBe(body);
-    } finally {
-      focus.mockRestore();
-    }
+    await expectVisibleBodyFocus(body, pane, () => toolbarAction('focus-editor'));
   });
 
   describe.each(['source', 'rich'] as const)('%s expanded editor forms', (mode) => {
@@ -2438,7 +2358,7 @@ describe('Composer editor runtime codec', () => {
       { site: 'nodeseek', action: 'stardust', title: 'Stardust 收款卡片', marker: 'nsapp://stardust-receive?' },
       { site: 'linuxdo', action: 'poll', title: 'LinuxDo 投票', marker: '[poll' }
     ] as const)('focuses the visible body after saving $title', async ({ site, action, title, marker }) => {
-      const { host, postMessage, send, toolbarAction } = await mountRuntime({
+      const { host, postMessage, posted, send, respondTo, toolbarAction } = await mountRuntime({
         site,
         mode,
         intentKind: 'create-topic',
@@ -2447,61 +2367,44 @@ describe('Composer editor runtime codec', () => {
       });
       await toolbarAction(action);
       if (site === 'linuxdo') {
-        const request = postMessage.mock.calls
-          .map(([raw]) => composerEditorMessageSchema.parse(JSON.parse(String(raw))))
+        const request = posted()
+          .map((message) => composerEditorMessageSchema.parse(message))
           .findLast(
             (entry) => entry.type === 'REQUEST_HOST_ACTION' && entry.payload.action === 'load-linuxdo-poll-capabilities'
           );
         if (!request || request.type !== 'REQUEST_HOST_ACTION') throw new Error('Missing poll capabilities request');
-        await send({
-          type: 'COMMAND',
-          payload: {
-            name: 'host-action-result',
-            requestId: request.payload.requestId,
-            result: {
-              groups: [],
-              canUseStaffResults: false,
-              maxOptions: 10,
-              defaultPublic: false,
-              canCreate: true,
-              minTrust: 1
-            }
+        await respondTo(request, {
+          result: {
+            groups: [],
+            canUseStaffResults: false,
+            maxOptions: 10,
+            defaultPublic: false,
+            canCreate: true,
+            minTrust: 1
           }
         });
       }
       const panel = host.querySelector<HTMLElement>(`[role="dialog"][aria-label="${title}"]`)!;
       const pollTitle = panel.querySelector<HTMLInputElement>('input[aria-label="投票标题"]');
       if (pollTitle && site === 'nodeseek') {
-        await act(async () => {
-          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(pollTitle, '验收投票');
-          pollTitle.dispatchEvent(new Event('input', { bubbles: true }));
-        });
+        await act(async () => setInputValue(pollTitle, '验收投票'));
       }
 
       const pane = host.querySelector<HTMLElement>(mode === 'rich' ? '.editor-pane' : '.source-pane')!;
       const body = pane.querySelector<HTMLElement>(mode === 'rich' ? '.ProseMirror' : '.cm-content')!;
       expect(getComputedStyle(pane).visibility).toBe('hidden');
       vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Android');
-      const focusBody = body.focus.bind(body);
-      const visibilityAtFocus: string[] = [];
-      vi.spyOn(body, 'focus').mockImplementation((options) => {
-        visibilityAtFocus.push(getComputedStyle(pane).visibility);
-        focusBody(options);
-      });
       postMessage.mockClear();
-      await act(async () => {
-        panel.querySelector<HTMLButtonElement>('button.primary')!.click();
-        await new Promise(requestAnimationFrame);
-      });
+      await expectVisibleBodyFocus(body, pane, () =>
+        act(async () => {
+          panel.querySelector<HTMLButtonElement>('button.primary')!.click();
+          await new Promise(requestAnimationFrame);
+        })
+      );
 
-      expect(visibilityAtFocus).toContain('visible');
-      expect(visibilityAtFocus).not.toContain('hidden');
-      expect(document.activeElement).toBe(body);
       expect(panel.isConnected).toBe(false);
       await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'saved-form' } });
-      const messages = postMessage.mock.calls.map(([raw]) =>
-        composerEditorMessageSchema.parse(JSON.parse(String(raw)))
-      );
+      const messages = posted().map((message) => composerEditorMessageSchema.parse(message));
       const focusIntent = messages.findIndex((entry) => entry.type === 'RETURN_TO_EDITOR');
       const closed = messages.findIndex((entry) => entry.type === 'PANEL_CHANGED' && !entry.payload.open);
       expect(focusIntent).toBeGreaterThanOrEqual(0);
@@ -2520,7 +2423,7 @@ describe('Composer editor runtime codec', () => {
 
   it('shows the source editor before focusing a Markdown error from an open form', async () => {
     const markdown = '正文\n\n[poll';
-    const { host, send, postMessage, toolbarAction } = await mountRuntime({
+    const { host, posted, send, toolbarAction } = await mountRuntime({
       mode: 'source',
       markdown,
       intentKind: 'create-topic',
@@ -2530,23 +2433,11 @@ describe('Composer editor runtime codec', () => {
     const pane = host.querySelector<HTMLElement>('.source-pane')!;
     const body = pane.querySelector<HTMLElement>('.cm-content')!;
     expect(getComputedStyle(pane).visibility).toBe('hidden');
-    const focusBody = body.focus.bind(body);
-    const visibilityAtFocus: string[] = [];
-    vi.spyOn(body, 'focus').mockImplementation((options) => {
-      visibilityAtFocus.push(getComputedStyle(pane).visibility);
-      focusBody(options);
-    });
-
-    await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
-    expect(visibilityAtFocus).toContain('visible');
-    expect(visibilityAtFocus).not.toContain('hidden');
-    expect(document.activeElement).toBe(body);
-    const source = EditorView.findFromDOM(pane.querySelector('.cm-editor')!)!;
+    await expectVisibleBodyFocus(body, pane, () => send({ type: 'SET_MODE', payload: { mode: 'rich' } }));
+    const source = sourceView(pane);
     expect(source.state.selection.main.from).toBe(markdown.indexOf('[poll'));
     expect(source.state.doc.toString()).toBe(markdown);
-    expect(
-      postMessage.mock.calls.map(([raw]) => composerEditorMessageSchema.parse(JSON.parse(String(raw))))
-    ).toContainEqual(
+    expect(posted().map((message) => composerEditorMessageSchema.parse(message))).toContainEqual(
       expect.objectContaining({ type: 'ERROR', payload: expect.objectContaining({ code: 'markdown-invalid' }) })
     );
   });
@@ -2568,7 +2459,7 @@ describe('Composer editor runtime codec', () => {
         expect(image.getAttribute('src')).toBeTruthy();
         expect(image.getAttribute('loading')).toBe('lazy');
         expect(panel.querySelectorAll('.expression-grid[hidden] img[src]')).toHaveLength(0);
-        await act(async () => panel.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!.click());
+        await clickButton(panel, 'button[aria-label="关闭"]');
         await toolbarAction('emoji');
         expect(panel.querySelector('.expression-grid:not([hidden]) img')).toBe(image);
         await act(async () => root.unmount());
@@ -2579,68 +2470,71 @@ describe('Composer editor runtime codec', () => {
   it.each(['rich', 'source'] as const)(
     'keeps the %s selection through the topic format panel and mode switch',
     async (mode) => {
-      const { host, postMessage, send, toolbarAction, finishPanelHandoff } = await mountRuntime({
+      const { host, posted, requestSnapshot, respondTo, toolbarAction, clickPanelButton } = await mountRuntime({
         intentKind: 'create-topic',
         mode,
         markdown: '甲乙丙'
       });
-      const click = async (label: string) => {
-        if (label === '文字格式') return toolbarAction('format');
-        if (label === '更多编辑工具') return toolbarAction('more');
-        const since = postMessage.mock.calls.length;
+      const click = (label: string) => {
         const button = [...host.querySelectorAll<HTMLButtonElement>('button')].find(
           (item) => item.getAttribute('aria-label') === label || item.textContent === label
         );
         expect(button).toBeTruthy();
-        await act(async () => {
-          button!.click();
-          await new Promise(requestAnimationFrame);
-        });
-        await finishPanelHandoff(since);
+        return clickPanelButton(button!);
       };
-      const editor = (host.querySelector('.composer-document') as HTMLElement & { editor: Editor }).editor;
+      const editor = editorDocument(host).editor;
       await act(async () => {
         if (mode === 'rich') editor.commands.setTextSelection({ from: 2, to: 3 });
-        else EditorView.findFromDOM(host.querySelector('.cm-editor')!)!.dispatch({ selection: { anchor: 1, head: 2 } });
+        else sourceView(host).dispatch({ selection: { anchor: 1, head: 2 } });
       });
       expect(host.querySelector('button[aria-label="粗体"]')).toBeNull();
-      await click('文字格式');
+      await toolbarAction('format');
       expect(host.querySelector('[role="dialog"][aria-label="文字格式"]')?.getAttribute('aria-modal')).toBeNull();
-      expect(postMessage.mock.calls.map(([raw]) => JSON.parse(String(raw)))).toContainEqual({
+      expect(posted()).toContainEqual({
         type: 'PANEL_CHANGED',
         payload: { documentEpoch: 0, open: true }
       });
       await click('粗体');
-      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'formatted-topic' } });
-      const messages = () => postMessage.mock.calls.map(([raw]) => JSON.parse(String(raw)));
-      expect(
-        messages()
-          .findLast((event) => event.payload?.requestId === 'formatted-topic')
-          .payload.snapshot.markdown.trim()
-      ).toBe('甲**乙**丙');
+      expect((await requestSnapshot('formatted-topic')).payload.snapshot.markdown.trim()).toBe('甲**乙**丙');
       expect(host.querySelector('[role="dialog"][aria-label="文字格式"]')).not.toBeNull();
       expect(document.activeElement?.closest('.ProseMirror, .cm-content')).toBeNull();
-      await click('更多编辑工具');
+      await toolbarAction('more');
       await click(mode === 'rich' ? '切换到源码' : '切换到富文本');
-      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'switched-topic' } });
-      expect(
-        messages().findLast((event) => event.payload?.requestId === 'switched-topic').payload.snapshot
-      ).toMatchObject({
+      expect((await requestSnapshot('switched-topic')).payload.snapshot).toMatchObject({
         mode: mode === 'rich' ? 'source' : 'rich',
         markdown: expect.stringContaining('甲**乙**丙')
       });
-      await click('更多编辑工具');
+      await toolbarAction('more');
       expect(host.textContent).not.toContain('帖子选项');
       expect(host.textContent).not.toContain('附件与草稿');
       await click('预览');
-      const request = messages().findLast((event) => event.type === 'REQUEST_HOST_ACTION');
+      const request = posted().findLast((event) => event.type === 'REQUEST_HOST_ACTION');
       expect(request.payload.action).toBe('preview-topic');
-      await send({
-        type: 'COMMAND',
-        payload: { name: 'host-action-result', requestId: request.payload.requestId, result: {} }
-      });
+      await respondTo(request, { result: {} });
     }
   );
+  it('keeps composer button feedback immediate on hover and press', async () => {
+    const { host, toolbarAction } = await mountRuntime({ runtimeStyle: true, site: 'nodeseek' });
+    await toolbarAction('link');
+    const button = host.querySelector<HTMLButtonElement>('[aria-label="链接设置"] button[aria-label="关闭"]')!;
+    const style = document.querySelector<HTMLStyleElement>('[data-editor-runtime-test-style]')!;
+    // jsdom does not activate :active on pointer events. Expose both states as attributes on this test's buttons.
+    style.textContent = style.textContent.replace(/:(hover|active)\b/g, '[data-$1]');
+    const appearance = () => {
+      const css = getComputedStyle(button);
+      return [css.color, css.backgroundColor, css.borderColor, css.opacity, css.boxShadow, css.transform];
+    };
+    const idle = appearance();
+    for (const state of ['hover', 'active']) {
+      button.setAttribute('data-' + state, '');
+      expect(appearance()).toEqual(idle);
+      const css = getComputedStyle(button);
+      expect(css.transition || css.transitionDuration).toMatch(/^(none|0s)$/);
+      expect(css.animation || css.animationName).toBe('none');
+      button.removeAttribute('data-' + state);
+    }
+  });
+
   it('opens a single expanded link form without an HTML reply toolbar', async () => {
     const { host, toolbarAction } = await mountRuntime({ runtimeStyle: true, site: 'nodeseek' });
     expect(host.querySelector('.runtime > .toolbar-stack')).toBeNull();
@@ -2664,7 +2558,7 @@ describe('Composer editor runtime codec', () => {
   it.each(['rich', 'source'] as const)(
     'restores the local initial document without waiting for a host message in %s mode',
     async (mode) => {
-      const { host, postMessage, send, toolbarState } = await mountRuntime({
+      const { host, posted, requestsFor, send, command, requestSnapshot, toolbarState } = await mountRuntime({
         initialDocument: true,
         markdown: '本机草稿末字',
         documentEpoch: 7,
@@ -2672,7 +2566,7 @@ describe('Composer editor runtime codec', () => {
         onReady:
           mode === 'source'
             ? (host) => {
-                const source = EditorView.findFromDOM(host.querySelector('.cm-editor')!)!;
+                const source = sourceView(host);
                 source.dispatch({
                   changes: { from: source.state.doc.length, insert: '新输入' },
                   selection: { anchor: 2 }
@@ -2691,43 +2585,29 @@ describe('Composer editor runtime codec', () => {
         strict: true
       });
       const markdown = mode === 'source' ? '本机草稿末字新输入' : '本机草稿末字';
-      const types = () => postMessage.mock.calls.map(([raw]) => JSON.parse(raw).type);
+      const types = () => posted().map((message) => message.type);
       expect(types()).toContain('READY');
       expect(host.querySelector('.ProseMirror')?.textContent).toBe(mode === 'rich' ? '本机草稿末字' : '');
       expect(document.getElementById('composer-initial-document')).toBeNull();
       if (mode === 'source') {
-        const source = EditorView.findFromDOM(host.querySelector('.cm-editor')!)!;
+        const source = sourceView(host);
         expect(source.state.doc.toString()).toBe(markdown);
         expect(source.state.selection.main.anchor).toBe(2);
         expect(source.contentDOM.getAttribute('virtualkeyboardpolicy')).toBeNull();
         expect(toolbarState().imageBusy).toBe(false);
-        const request = postMessage.mock.calls
-          .map(([raw]) => JSON.parse(String(raw)))
-          .findLast((message) => message.payload?.action === 'upload-image');
-        await send({
-          type: 'COMMAND',
-          payload: {
-            name: 'finish-image-upload',
-            documentEpoch: 7,
-            uploadId: request.payload.data.uploadId,
-            markdown: '不应进入正文的旧上传'
-          }
+        const request = requestsFor('upload-image').at(-1);
+        await command({
+          name: 'finish-image-upload',
+          documentEpoch: 7,
+          uploadId: request.payload.data.uploadId,
+          markdown: '不应进入正文的旧上传'
         });
-        expect(
-          postMessage.mock.calls
-            .map(([raw]) => JSON.parse(String(raw)))
-            .findLast((message) => message.type === 'UPLOAD_COMMAND_RESULT')?.payload.accepted
-        ).toBe(false);
+        expect(posted().findLast((message) => message.type === 'UPLOAD_COMMAND_RESULT')?.payload.accepted).toBe(false);
       }
       await send({ type: 'SET_MODE', payload: { mode: 'source' } });
       expect(host.querySelector('.source-pane')?.classList.contains('active')).toBe(true);
       expect(host.querySelector('.cm-content')?.textContent).toBe(markdown);
-      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'strict-initial-document' } });
-      expect(
-        postMessage.mock.calls
-          .map(([raw]) => JSON.parse(String(raw)))
-          .findLast((message) => message.payload?.requestId === 'strict-initial-document')
-      ).toEqual({
+      expect(await requestSnapshot('strict-initial-document')).toEqual({
         type: 'SNAPSHOT',
         payload: {
           documentEpoch: 7,
@@ -2744,9 +2624,9 @@ describe('Composer editor runtime codec', () => {
       });
       expect(types().filter((type: string) => type === 'READY')).toHaveLength(1);
       if (mode === 'source') {
-        await send({ type: 'COMMAND', payload: { name: 'undo' } });
+        await command({ name: 'undo' });
         expect(host.querySelector('.cm-content')?.textContent).toBe('本机草稿末字');
-        await send({ type: 'COMMAND', payload: { name: 'redo' } });
+        await command({ name: 'redo' });
         expect(host.querySelector('.cm-content')?.textContent).toBe(markdown);
       }
     }
@@ -2762,7 +2642,7 @@ describe('Composer editor runtime codec', () => {
         '[普通链接](https://example.com/readme)',
         '[不是|attachment标记](https://example.com/other)'
       ].join('\n\n');
-      const { host, send, postMessage } = await mountRuntime({ site, mode, markdown });
+      const { host, posted, send } = await mountRuntime({ site, mode, markdown });
       await send({ type: 'SET_READ_ONLY', payload: { readOnly: true } });
       const links = host.querySelectorAll('.composer-document a');
       expect(links[0]?.textContent).toBe(site === 'linuxdo' ? '报告.txt' : '报告.txt|attachment');
@@ -2778,7 +2658,7 @@ describe('Composer editor runtime codec', () => {
       expect(host.querySelector('.cm-content')?.textContent).toContain('|attachment');
       await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
       await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'attachment-roundtrip' } });
-      const messages = postMessage.mock.calls.map(([raw]) => JSON.parse(String(raw)));
+      const messages = posted();
       expect(
         messages
           .findLast((event) => event.payload?.requestId === 'attachment-roundtrip')
@@ -2792,18 +2672,7 @@ describe('Composer editor runtime codec', () => {
     const markdown = '[文件.txt|attachment](https://example.com/file.txt)';
     const { host, send } = await mountRuntime({ markdown });
     expect(host.querySelector('.composer-document a')?.textContent).toBe('文件.txt');
-    await send({
-      type: 'INIT',
-      payload: {
-        documentEpoch: 1,
-        site: 'nodeseek',
-        intentKind: 'create-topic',
-        markdown,
-        pendingNodeSeekPolls: [],
-        mode: 'rich',
-        theme: TEST_THEME
-      }
-    });
+    await send(initMessage({ documentEpoch: 1, site: 'nodeseek', intentKind: 'create-topic', markdown }));
     expect(host.querySelector('.composer-document a')?.textContent).toBe('文件.txt|attachment');
     expect(host.querySelector('.composer-attachment')).toBeNull();
   });
@@ -2811,42 +2680,33 @@ describe('Composer editor runtime codec', () => {
   it.each(['rich', 'source'] as const)(
     'rejects a native upload while %s is read-only instead of acknowledging an absent placeholder',
     async (mode) => {
-      const { host, send, postMessage } = await mountRuntime({ mode, markdown: '保留' });
+      const { host, posted, send, command } = await mountRuntime({ mode, markdown: '保留' });
       await send({ type: 'SET_READ_ONLY', payload: { readOnly: true } });
-      await send({
-        type: 'COMMAND',
-        payload: { name: 'begin-image-upload', documentEpoch: 0, uploadId: 'preview-upload' }
-      });
+      await command({ name: 'begin-image-upload', documentEpoch: 0, uploadId: 'preview-upload' });
       expect(host.querySelector('.composer-image-upload')).toBeNull();
-      expect(
-        postMessage.mock.calls
-          .map(([raw]) => JSON.parse(String(raw)))
-          .findLast((event) => event.type === 'UPLOAD_COMMAND_RESULT').payload
-      ).toEqual({ command: 'begin-image-upload', documentEpoch: 0, uploadId: 'preview-upload', accepted: false });
-      await send({ type: 'SET_READ_ONLY', payload: { readOnly: false } });
-      await send({
-        type: 'COMMAND',
-        payload: { name: 'begin-image-upload', documentEpoch: 0, uploadId: 'editing-upload' }
+      expect(posted().findLast((event) => event.type === 'UPLOAD_COMMAND_RESULT').payload).toEqual({
+        command: 'begin-image-upload',
+        documentEpoch: 0,
+        uploadId: 'preview-upload',
+        accepted: false
       });
+      await send({ type: 'SET_READ_ONLY', payload: { readOnly: false } });
+      await command({ name: 'begin-image-upload', documentEpoch: 0, uploadId: 'editing-upload' });
       expect(host.querySelector('.composer-image-upload')).not.toBeNull();
-      expect(
-        postMessage.mock.calls
-          .map(([raw]) => JSON.parse(String(raw)))
-          .findLast((event) => event.type === 'UPLOAD_COMMAND_RESULT').payload.accepted
-      ).toBe(true);
+      expect(posted().findLast((event) => event.type === 'UPLOAD_COMMAND_RESULT').payload.accepted).toBe(true);
     }
   );
   it.each(['rich', 'source'] as const)(
     'settles native image uploads at the mapped %s selection without focusing',
     async (mode) => {
-      const { host, send, postMessage } = await mountRuntime({ mode, markdown: '原文' });
+      const { host, send, command, requestSnapshot } = await mountRuntime({ mode, markdown: '原文' });
       const input = host.querySelector<HTMLElement>(mode === 'rich' ? '.composer-document' : '.cm-content')!;
-      await send({ type: 'COMMAND', payload: { name: 'begin-image-upload', uploadId: 'native-1', documentEpoch: 0 } });
+      await command({ name: 'begin-image-upload', uploadId: 'native-1', documentEpoch: 0 });
       expect(host.querySelector('.composer-image-upload')).not.toBeNull();
       // Typing at an empty upload anchor must be retained, not swallowed by the late image.
-      await send({ type: 'COMMAND', payload: { name: 'insert-markdown', markdown: '新增' } });
-      await send({ type: 'COMMAND', payload: { name: 'blur' } });
-      const editor = (host.querySelector('.composer-document') as HTMLElement & { editor: Editor }).editor;
+      await command({ name: 'insert-markdown', markdown: '新增' });
+      await command({ name: 'blur' });
+      const editor = editorDocument(host).editor;
       const transactions: boolean[] = [];
       const visibleImageFrames: boolean[] = [];
       editor.on('transaction', ({ transaction }) => {
@@ -2854,14 +2714,11 @@ describe('Composer editor runtime codec', () => {
         if (mode === 'rich')
           visibleImageFrames.push(Boolean(host.querySelector('.composer-image-upload, .composer-image')));
       });
-      await send({
-        type: 'COMMAND',
-        payload: {
-          name: 'finish-image-upload',
-          uploadId: 'native-1',
-          documentEpoch: 0,
-          markdown: '![图](https://example.com/a.png)'
-        }
+      await command({
+        name: 'finish-image-upload',
+        uploadId: 'native-1',
+        documentEpoch: 0,
+        markdown: '![图](https://example.com/a.png)'
       });
       expect(host.querySelector('.composer-image-upload')).toBeNull();
       expect(document.activeElement).not.toBe(input);
@@ -2870,48 +2727,29 @@ describe('Composer editor runtime codec', () => {
         expect(visibleImageFrames.length).toBeGreaterThan(0);
         expect(visibleImageFrames).not.toContain(false);
       }
-      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'native-upload' } });
-      const snapshot = postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .findLast((event) => event.payload?.requestId === 'native-upload').payload.snapshot;
+      const snapshot = (await requestSnapshot('native-upload')).payload.snapshot;
       expect(snapshot.markdown).toContain('新增');
       expect(snapshot.markdown).toContain('原文');
       expect(snapshot.markdown).toContain('![图](https://example.com/a.png)');
-      await send({ type: 'COMMAND', payload: { name: 'begin-image-upload', uploadId: 'stale', documentEpoch: 0 } });
-      await send({
-        type: 'INIT',
-        payload: {
-          documentEpoch: 1,
-          site: 'linuxdo',
-          intentKind: 'create-topic',
-          markdown: '新草稿',
-          mode,
-          pendingNodeSeekPolls: [],
-          theme: TEST_THEME
-        }
-      });
-      await send({
-        type: 'COMMAND',
-        payload: { name: 'finish-image-upload', uploadId: 'stale', documentEpoch: 0, markdown: '错误图片' }
-      });
-      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'new-draft' } });
-      expect(
-        postMessage.mock.calls
-          .map(([raw]) => JSON.parse(String(raw)))
-          .findLast((event) => event.payload?.requestId === 'new-draft')
-          .payload.snapshot.markdown.trim()
-      ).toBe('新草稿');
+      await command({ name: 'begin-image-upload', uploadId: 'stale', documentEpoch: 0 });
+      await send(initMessage({ documentEpoch: 1, intentKind: 'create-topic', markdown: '新草稿', mode }));
+      await command({ name: 'finish-image-upload', uploadId: 'stale', documentEpoch: 0, markdown: '错误图片' });
+      expect((await requestSnapshot('new-draft')).payload.snapshot.markdown.trim()).toBe('新草稿');
       expect(host.querySelector('.composer-image-upload')).toBeNull();
     }
   );
   it.each(['rich', 'source'] as const)(
     'holds the %s keyboard policy without changing content or selection before upload activation',
     async (mode) => {
-      const { host, send, postMessage, toolbarAction } = await mountRuntime({ mode, markdown: '前文后文' });
+      const { host, postMessage, posted, requestsFor, command, respondTo, requestSnapshot, toolbarAction } =
+        await mountRuntime({
+          mode,
+          markdown: '前文后文'
+        });
       const input = host.querySelector<HTMLElement>(mode === 'rich' ? '.composer-document' : '.cm-content')!;
-      const editor = (host.querySelector('.composer-document') as HTMLElement & { editor: Editor }).editor;
-      const source = () => EditorView.findFromDOM(host.querySelector('.cm-editor')!)!;
-      await send({ type: 'COMMAND', payload: { name: 'focus' } });
+      const editor = editorDocument(host).editor;
+      const source = () => sourceView(host);
+      await command({ name: 'focus' });
       await act(async () => {
         if (mode === 'rich') editor.commands.setTextSelection(3);
         else source().dispatch({ selection: { anchor: 2 } });
@@ -2954,16 +2792,14 @@ describe('Composer editor runtime codec', () => {
         observer.disconnect();
         selectionWrites.forEach((write) => write.mockRestore());
       }
-      const request = postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .findLast((event) => event.payload?.action === 'upload-image');
+      const request = requestsFor('upload-image').at(-1);
       const uploadId = request.payload.data.uploadId;
       for (const candidate of [
         { uploadId: 'another-upload', documentEpoch: 0 },
         { uploadId, documentEpoch: 99 }
       ]) {
-        await send({ type: 'COMMAND', payload: { name: 'begin-image-upload', ...candidate } });
-        expect(postMessage.mock.calls.map(([raw]) => JSON.parse(String(raw))).at(-1).payload.accepted).toBe(false);
+        await command({ name: 'begin-image-upload', ...candidate });
+        expect(posted().at(-1).payload.accepted).toBe(false);
         expect(document.activeElement).toBe(input);
         expect(input.getAttribute('virtualkeyboardpolicy')).toBe('manual');
         expect(host.querySelector('.composer-image-upload')).toBeNull();
@@ -2992,23 +2828,13 @@ describe('Composer editor runtime codec', () => {
           policyAtAck = input.getAttribute('virtualkeyboardpolicy');
         }
       });
-      await send({ type: 'COMMAND', payload: { name: 'begin-image-upload', uploadId, documentEpoch: 0 } });
+      await command({ name: 'begin-image-upload', uploadId, documentEpoch: 0 });
       expect(focusedAtAck).toBe(false);
       expect(policyAtBlur).toBe('manual');
       expect(policyAtAck).toBeNull();
       expect(host.querySelector('.composer-image-upload [role="status"]')?.textContent).toBe('准备上传…');
-      await send({
-        type: 'COMMAND',
-        payload: {
-          name: 'host-action-result',
-          requestId: request.payload.requestId,
-          result: { markdown: '![图](https://example.com/a.png)' }
-        }
-      });
-      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'mapped-handoff' } });
-      const snapshot = postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .findLast((event) => event.payload?.requestId === 'mapped-handoff').payload.snapshot;
+      await respondTo(request, { result: { markdown: '![图](https://example.com/a.png)' } });
+      const snapshot = (await requestSnapshot('mapped-handoff')).payload.snapshot;
       expect(snapshot.markdown.replace(/\s/g, '')).toBe('前文新增![图](https://example.com/a.png)后文');
       expect(host.querySelector('.composer-image-upload')).toBeNull();
     }
@@ -3017,26 +2843,22 @@ describe('Composer editor runtime codec', () => {
     'cancels an unactivated %s upload without changing input and rejects its late activation',
     async (mode) => {
       vi.spyOn(window, 'alert').mockImplementation(() => undefined);
-      const { host, postMessage, send, toolbarAction, toolbarState } = await mountRuntime({
-        mode,
-        markdown: '保留正文'
-      });
+      const { host, posted, requestsFor, send, command, respondTo, requestSnapshot, toolbarAction, toolbarState } =
+        await mountRuntime({
+          mode,
+          markdown: '保留正文'
+        });
       const input = host.querySelector<HTMLElement>(mode === 'rich' ? '.composer-document' : '.cm-content')!;
-      await send({ type: 'COMMAND', payload: { name: 'focus' } });
+      await command({ name: 'focus' });
       input.setAttribute('virtualkeyboardpolicy', 'auto');
       const before = input.innerHTML;
       const begin = async () => {
         await toolbarAction('upload-image');
-        return postMessage.mock.calls
-          .map(([raw]) => JSON.parse(String(raw)))
-          .findLast((event) => event.payload?.action === 'upload-image');
+        return requestsFor('upload-image').at(-1);
       };
       const first = await begin();
       expect(input.getAttribute('virtualkeyboardpolicy')).toBe('manual');
-      await send({
-        type: 'COMMAND',
-        payload: { name: 'host-action-result', requestId: first.payload.requestId, error: '键盘交接取消' }
-      });
+      await respondTo(first, { error: '键盘交接取消' });
       expect(input.innerHTML).toBe(before);
       expect(document.activeElement).toBe(input);
       expect(input.getAttribute('virtualkeyboardpolicy')).toBe('auto');
@@ -3046,75 +2868,45 @@ describe('Composer editor runtime codec', () => {
       expect(input.getAttribute('virtualkeyboardpolicy')).toBe('manual');
       expect(next.payload.data.uploadId).not.toBe(first.payload.data.uploadId);
       await activateToolbarUpload(send, first);
-      expect(
-        postMessage.mock.calls
-          .map(([raw]) => JSON.parse(String(raw)))
-          .findLast((event) => event.type === 'UPLOAD_COMMAND_RESULT').payload.accepted
-      ).toBe(false);
+      expect(posted().findLast((event) => event.type === 'UPLOAD_COMMAND_RESULT').payload.accepted).toBe(false);
       expect(document.activeElement).toBe(input);
       expect(input.getAttribute('virtualkeyboardpolicy')).toBe('manual');
       expect(host.querySelector('.composer-image-upload')).toBeNull();
       await activateToolbarUpload(send, next);
       expect(input.getAttribute('virtualkeyboardpolicy')).toBe('auto');
-      await send({ type: 'COMMAND', payload: { name: 'host-action-result', requestId: next.payload.requestId } });
+      await respondTo(next);
       expect(host.querySelector('.composer-image-upload')).toBeNull();
       expect(toolbarState().imageBusy).toBe(false);
-      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'cancel-retry' } });
-      expect(
-        postMessage.mock.calls
-          .map(([raw]) => JSON.parse(String(raw)))
-          .findLast((event) => event.payload?.requestId === 'cancel-retry')
-          .payload.snapshot.markdown.trim()
-      ).toBe('保留正文');
+      expect((await requestSnapshot('cancel-retry')).payload.snapshot.markdown.trim()).toBe('保留正文');
     }
   );
   it.each(['linuxdo', 'nodeseek'] as const)(
     'inserts a new %s topic image between the chosen paragraphs',
     async (site) => {
       const markdown = '前文\n\n后文';
-      const { host, send, postMessage, toolbarAction, toolbarState } = await mountRuntime({ site, markdown });
-      expect(toolbarState().imageBusy).toBe(false);
-      await send({
-        type: 'INIT',
-        payload: {
-          site,
-          intentKind: 'create-topic',
-          markdown,
-          pendingNodeSeekPolls: [],
-          mode: 'rich',
-          nodeSeekMemberId: '54874',
-          theme: TEST_THEME
-        }
+      const { host, requestsFor, send, respondTo, requestSnapshot, toolbarAction, toolbarState } = await mountRuntime({
+        site,
+        markdown
       });
+      expect(toolbarState().imageBusy).toBe(false);
+      await send(initMessage({ site, intentKind: 'create-topic', markdown, nodeSeekMemberId: '54874' }));
       expect(host.querySelector('.runtime > .toolbar-stack, .runtime > .topic-toolbar')).toBeNull();
-      const dom = host.querySelector<HTMLElement>('.composer-document')!;
-      const editor = (dom as HTMLElement & { editor: Editor }).editor;
+      const dom = editorDocument(host);
+      const { editor } = dom;
       await act(async () => editor.commands.setTextSelection(3));
       await toolbarAction('upload-image');
       expect(host.querySelector('.composer-image-upload')).toBeNull();
       expect(editor.getMarkdown().trim()).toBe(markdown);
-      const request = postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .findLast((event) => event.payload?.action === 'upload-image');
+      const request = requestsFor('upload-image').at(-1);
       expect(request).toBeDefined();
       await activateToolbarUpload(send, request);
       expect(host.querySelector('.composer-image-upload [role="status"]')?.textContent).toBe('上传中…');
       // Moving the cursor while the native picker is active must not move its insertion anchor.
       await act(async () => editor.commands.setTextSelection(editor.state.doc.content.size - 1));
-      await send({
-        type: 'COMMAND',
-        payload: {
-          name: 'host-action-result',
-          requestId: request.payload.requestId,
-          result: { markdown: '![图片](https://example.com/image.png)' }
-        }
-      });
+      await respondTo(request, { result: { markdown: '![图片](https://example.com/image.png)' } });
       expect(host.querySelector('.composer-image-upload')).toBeNull();
       expect(document.activeElement).not.toBe(dom);
-      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'topic-image' } });
-      const snapshot = postMessage.mock.calls
-        .map(([raw]) => JSON.parse(raw))
-        .findLast((event) => event.payload?.requestId === 'topic-image');
+      const snapshot = await requestSnapshot('topic-image');
       expect(snapshot.payload.snapshot.markdown.replace(/\n{3,}/g, '\n\n').trim()).toBe(
         '前文\n\n![图片](https://example.com/image.png)\n\n后文'
       );
@@ -3124,24 +2916,22 @@ describe('Composer editor runtime codec', () => {
   it.each(['rich', 'source'] as const)(
     'previews %s without changing the draft mode or allowing edits',
     async (mode) => {
-      const { host, postMessage, send } = await mountRuntime({ markdown: '**保留草稿**', mode });
-      await send({ type: 'COMMAND', payload: { name: 'insert-markdown', markdown: '新增' } });
+      const { host, replyFor, send, command } = await mountRuntime({ markdown: '**保留草稿**', mode });
+      await command({ name: 'insert-markdown', markdown: '新增' });
       await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'before-preview' } });
-      const snapshot = (id: string) =>
-        postMessage.mock.calls.map(([raw]) => JSON.parse(raw)).findLast((event) => event.payload?.requestId === id)
-          .payload.snapshot;
+      const snapshot = (id: string) => replyFor(id).payload.snapshot;
       const before = snapshot('before-preview');
       await send({ type: 'SET_READ_ONLY', payload: { readOnly: true } });
       expect(host.querySelector('.editor-pane.active')).not.toBeNull();
       expect(host.querySelector('.tiptap')?.getAttribute('contenteditable')).toBe('false');
       expect(host.querySelector('button[aria-label="投票"]')).toBeNull();
-      await send({ type: 'COMMAND', payload: { name: 'insert-markdown', markdown: '不应插入' } });
-      await send({ type: 'COMMAND', payload: { name: 'undo' } });
+      await command({ name: 'insert-markdown', markdown: '不应插入' });
+      await command({ name: 'undo' });
       await send({ type: 'SET_MODE', payload: { mode: mode === 'rich' ? 'source' : 'rich' } });
       await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'preview' } });
       expect(snapshot('preview')).toEqual(before);
       await send({ type: 'SET_READ_ONLY', payload: { readOnly: false } });
-      await send({ type: 'COMMAND', payload: { name: 'undo' } });
+      await command({ name: 'undo' });
       await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'after-preview' } });
       expect(snapshot('after-preview').mode).toBe(mode);
       expect(snapshot('after-preview').markdown.trim()).toBe('**保留草稿**');
@@ -3149,8 +2939,8 @@ describe('Composer editor runtime codec', () => {
   );
   it('keeps a selected image non-draggable when ProseMirror tries to enable dragging again', async () => {
     const { host } = await mountRuntime({ markdown: '![图片](https://example.com/image.png)', mode: 'rich' });
-    const document = host.querySelector<HTMLElement>('.composer-document')!;
-    const editor = (document as HTMLElement & { editor: Editor }).editor;
+    const document = editorDocument(host);
+    const { editor } = document;
     await act(async () => editor.commands.setNodeSelection(0));
     const image = host.querySelector<HTMLElement>('.composer-image.ProseMirror-selectednode')!;
 
@@ -3175,8 +2965,8 @@ describe('Composer editor runtime codec', () => {
         await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
         await send({ type: 'SET_MODE', payload: { mode: 'source' } });
       }
-      const document = host.querySelector<HTMLElement>('.composer-document')!;
-      const editor = (document as HTMLElement & { editor: Editor }).editor;
+      const document = editorDocument(host);
+      const { editor } = document;
       await act(async () => editor.commands.setNodeSelection(0));
       const selectedImage = () => host.querySelector<HTMLElement>('.composer-image.ProseMirror-selectednode')!;
       expect(getComputedStyle(selectedImage()).outline).toContain('2px');
@@ -3199,71 +2989,37 @@ describe('Composer editor runtime codec', () => {
     'keeps a replacement %s document unchanged when an old upload completes (activated: %s)',
     async (mode, activated) => {
       const alert = vi.spyOn(window, 'alert').mockImplementation(() => undefined);
-      const { host, postMessage, send, toolbarAction, toolbarState } = await mountRuntime({ mode, markdown: '旧草稿' });
+      const { host, requestsFor, send, command, respondTo, requestSnapshot, toolbarAction, toolbarState } =
+        await mountRuntime({
+          mode,
+          markdown: '旧草稿'
+        });
       const input = host.querySelector<HTMLElement>(mode === 'rich' ? '.composer-document' : '.cm-content')!;
-      await send({ type: 'COMMAND', payload: { name: 'focus' } });
+      await command({ name: 'focus' });
       await toolbarAction('upload-image');
       expect(input.getAttribute('virtualkeyboardpolicy')).toBe('manual');
-      const request = postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .findLast((message) => message.payload?.action === 'upload-image');
+      const request = requestsFor('upload-image').at(-1);
       if (activated) await activateToolbarUpload(send, request);
-      await send({
-        type: 'INIT',
-        payload: {
-          documentEpoch: 1,
-          site: 'linuxdo',
-          intentKind: 'reply',
-          markdown: '新文档必须完整保留',
-          pendingNodeSeekPolls: [],
-          mode,
-          theme: TEST_THEME
-        }
-      });
+      await send(initMessage({ documentEpoch: 1, markdown: '新文档必须完整保留', mode }));
       expect(input.getAttribute('virtualkeyboardpolicy')).toBeNull();
       expect(alert).not.toHaveBeenCalled();
       expect(toolbarState().imageBusy).toBe(false);
       await toolbarAction('upload-image');
       expect(input.getAttribute('virtualkeyboardpolicy')).toBe('manual');
-      const currentRequest = postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .findLast((message) => message.payload?.action === 'upload-image');
+      const currentRequest = requestsFor('upload-image').at(-1);
       expect(currentRequest.payload.requestId).not.toBe(request.payload.requestId);
-      await send({
-        type: 'COMMAND',
-        payload: {
-          name: 'host-action-result',
-          requestId: request.payload.requestId,
-          result: { markdown: '![旧图片](https://example.com/old.png)' }
-        }
-      });
+      await respondTo(request, { result: { markdown: '![旧图片](https://example.com/old.png)' } });
       expect(input.getAttribute('virtualkeyboardpolicy')).toBe('manual');
-      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'replacement-after-upload' } });
-      const snapshot = postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .findLast((message) => message.payload?.requestId === 'replacement-after-upload').payload.snapshot;
+      const snapshot = (await requestSnapshot('replacement-after-upload')).payload.snapshot;
       expect(snapshot.markdown.trim()).toBe('新文档必须完整保留');
       expect(toolbarState().imageBusy).toBe(true);
-      await send({
-        type: 'COMMAND',
-        payload: { name: 'host-action-result', requestId: request.payload.requestId, error: '旧上传失败' }
-      });
+      await respondTo(request, { error: '旧上传失败' });
       expect(alert).not.toHaveBeenCalled();
       expect(input.getAttribute('virtualkeyboardpolicy')).toBe('manual');
       await activateToolbarUpload(send, currentRequest);
       expect(input.getAttribute('virtualkeyboardpolicy')).toBeNull();
-      await send({
-        type: 'COMMAND',
-        payload: {
-          name: 'host-action-result',
-          requestId: currentRequest.payload.requestId,
-          result: { markdown: '![新图片](https://example.com/new.png)' }
-        }
-      });
-      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'current-after-upload' } });
-      const currentSnapshot = postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .findLast((message) => message.payload?.requestId === 'current-after-upload').payload.snapshot;
+      await respondTo(currentRequest, { result: { markdown: '![新图片](https://example.com/new.png)' } });
+      const currentSnapshot = (await requestSnapshot('current-after-upload')).payload.snapshot;
       expect(currentSnapshot.markdown).toContain('新文档必须完整保留');
       expect(currentSnapshot.markdown).toContain('![新图片](https://example.com/new.png)');
       expect(currentSnapshot.markdown).not.toContain('旧图片');
@@ -3277,10 +3033,13 @@ describe('Composer editor runtime codec', () => {
     ['rich', 'unmount'],
     ['source', 'unmount']
   ] as const)('restores the %s input policy when pending upload ends by %s', async (mode, cleanup) => {
-    const { host, root, send, toolbarAction, postMessage } = await mountRuntime({ mode, markdown: '保留正文' });
+    const { host, root, postMessage, posted, send, command, toolbarAction } = await mountRuntime({
+      mode,
+      markdown: '保留正文'
+    });
     const input = host.querySelector<HTMLElement>(mode === 'rich' ? '.composer-document' : '.cm-content')!;
     input.setAttribute('virtualkeyboardpolicy', 'auto');
-    await send({ type: 'COMMAND', payload: { name: 'focus' } });
+    await command({ name: 'focus' });
     await toolbarAction('upload-image');
     expect(input.getAttribute('virtualkeyboardpolicy')).toBe('manual');
     if (cleanup === 'destroy') await send({ type: 'DESTROY' });
@@ -3289,10 +3048,10 @@ describe('Composer editor runtime codec', () => {
       const clear = vi.spyOn(window, 'clearTimeout');
       await act(async () => {
         if (mode === 'rich') {
-          const editor = host.querySelector<HTMLElement & { editor: Editor }>('.composer-document')!.editor;
+          const editor = editorDocument(host).editor;
           editor.view.dispatch(editor.state.tr.insertText('待保存输入', 1));
         } else {
-          const view = EditorView.findFromDOM(host.querySelector('.cm-editor')!)!;
+          const view = sourceView(host);
           view.dispatch({ changes: { from: view.state.doc.length, insert: '待保存输入' } });
         }
       });
@@ -3305,63 +3064,37 @@ describe('Composer editor runtime codec', () => {
       pendingTimers.forEach((timer) => expect(clear).toHaveBeenCalledWith(timer));
       const since = postMessage.mock.calls.length;
       await act(async () => new Promise((resolve) => window.setTimeout(resolve, 650)));
-      expect(
-        postMessage.mock.calls
-          .slice(since)
-          .map(([raw]) => JSON.parse(String(raw)))
-          .filter((event) => event.type === 'SNAPSHOT' || event.type === 'STATE_CHANGED')
-      ).toEqual([]);
+      expect(posted(since).filter((event) => event.type === 'SNAPSHOT' || event.type === 'STATE_CHANGED')).toEqual([]);
     }
     expect(input.getAttribute('virtualkeyboardpolicy')).toBe('auto');
   });
 
   it('keeps replacement template loading independent of cancelled document requests', async () => {
-    const { host, postMessage, send, toolbarAction } = await mountRuntime();
+    const { host, posted, requestsFor, send, command, toolbarAction } = await mountRuntime();
     vi.spyOn(Date, 'now').mockReturnValue(1000);
     vi.spyOn(Math, 'random').mockReturnValue(0.5);
     const openTemplates = async () => {
       await toolbarAction('templates');
-      return postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .findLast((entry) => entry.payload?.action === 'load-linuxdo-templates').payload.requestId;
+      return requestsFor('load-linuxdo-templates').at(-1).payload.requestId;
     };
     const oldRequest = await openTemplates();
-    await send({
-      type: 'INIT',
-      payload: {
-        documentEpoch: 1,
-        site: 'linuxdo',
-        intentKind: 'reply',
-        markdown: '',
-        pendingNodeSeekPolls: [],
-        mode: 'rich',
-        theme: TEST_THEME
-      }
-    });
+    await send(initMessage({ documentEpoch: 1 }));
     const currentRequest = await openTemplates();
     expect(currentRequest).not.toBe(oldRequest);
-    const templateRequests = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(raw))
-      .filter(({ payload }) => payload.action === 'load-linuxdo-templates');
+    const templateRequests = posted().filter(({ payload }) => payload.action === 'load-linuxdo-templates');
     expect(templateRequests.map(({ payload }) => payload.documentEpoch)).toEqual([0, 1]);
-    await send({
-      type: 'COMMAND',
-      payload: {
-        name: 'host-action-result',
-        requestId: oldRequest,
-        result: { templates: [{ id: 'old', title: '旧模板', content: '旧正文' }] }
-      }
+    await command({
+      name: 'host-action-result',
+      requestId: oldRequest,
+      result: { templates: [{ id: 'old', title: '旧模板', content: '旧正文' }] }
     });
     expect(host.textContent).not.toContain('旧模板');
     expect(host.textContent).toContain('正在读取模板…');
     expect(host.querySelector('.error')).toBeNull();
-    await send({
-      type: 'COMMAND',
-      payload: {
-        name: 'host-action-result',
-        requestId: currentRequest,
-        result: { templates: [{ id: 'new', title: '新模板', content: '新正文' }] }
-      }
+    await command({
+      name: 'host-action-result',
+      requestId: currentRequest,
+      result: { templates: [{ id: 'new', title: '新模板', content: '新正文' }] }
     });
     expect(host.textContent).toContain('新模板');
     expect(host.textContent).not.toContain('正在读取模板…');
@@ -3376,9 +3109,13 @@ describe('Composer editor runtime codec', () => {
     )
   )('keeps $mode focus until host handoff and input closed on $outcome', async ({ mode, outcome }) => {
     vi.spyOn(window, 'alert').mockImplementation(() => undefined);
-    const { host, send, postMessage, toolbarAction, toolbarState } = await mountRuntime({ mode, markdown: '保留草稿' });
+    const { host, postMessage, requestsFor, send, command, respondTo, requestSnapshot, toolbarAction, toolbarState } =
+      await mountRuntime({
+        mode,
+        markdown: '保留草稿'
+      });
     const input = host.querySelector<HTMLElement>(mode === 'rich' ? '.composer-document' : '.cm-content')!;
-    await send({ type: 'COMMAND', payload: { name: 'focus' } });
+    await command({ name: 'focus' });
     expect(document.activeElement).toBe(input);
     const blur = vi.spyOn(input, 'blur');
     let focusedAtRequest = false;
@@ -3389,9 +3126,7 @@ describe('Composer editor runtime codec', () => {
       }
     });
     await toolbarAction('upload-image');
-    const request = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast((message) => message.payload?.action === 'upload-image');
+    const request = requestsFor('upload-image').at(-1);
     expect(focusedAtRequest).toBe(true);
     expect(document.activeElement).toBe(input);
     expect(blur).not.toHaveBeenCalled();
@@ -3400,56 +3135,34 @@ describe('Composer editor runtime codec', () => {
     expect(host.querySelector('.composer-image-upload [role="status"]')?.textContent).toBe('准备上传…');
     expect(blur).toHaveBeenCalledTimes(1);
     expect(document.activeElement).not.toBe(input);
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'pending-image' } });
-    expect(
-      postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .findLast((message) => message.payload?.requestId === 'pending-image')
-        .payload.snapshot.markdown.trim()
-    ).toBe('保留草稿');
+    expect((await requestSnapshot('pending-image')).payload.snapshot.markdown.trim()).toBe('保留草稿');
     if (outcome === 'insertion-failure') {
       const editor = (input as HTMLElement & { editor: Editor }).editor;
       vi.spyOn(editor, 'chain').mockImplementationOnce(() => {
         throw new Error('插入失败');
       });
     }
-    await send({
-      type: 'COMMAND',
-      payload: {
-        name: 'host-action-result',
-        requestId: request.payload.requestId,
-        ...(outcome === 'success' || outcome === 'insertion-failure'
-          ? { result: { markdown: '![测试](https://example.com/image.png)' } }
-          : outcome === 'failure'
-            ? { error: '上传失败' }
-            : {})
-      }
-    });
+    await respondTo(
+      request,
+      outcome === 'success' || outcome === 'insertion-failure'
+        ? { result: { markdown: '![测试](https://example.com/image.png)' } }
+        : outcome === 'failure'
+          ? { error: '上传失败' }
+          : {}
+    );
     expect(document.activeElement).not.toBe(input);
     expect(host.querySelector('.composer-image-upload')).toBeNull();
     expect(toolbarState().imageBusy).toBe(false);
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'after-picker' } });
-    const snapshot = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast((message) => message.payload?.requestId === 'after-picker').payload.snapshot;
+    const snapshot = (await requestSnapshot('after-picker')).payload.snapshot;
     expect(snapshot.markdown).toContain('保留草稿');
     expect(snapshot.markdown.includes('https://example.com/image.png')).toBe(outcome === 'success');
   });
 
   it('resolves newly inserted uploads but fails closed for malformed or foreign-site short URLs', async () => {
-    const { host, send, postMessage } = await mountRuntime();
-    await send({ type: 'COMMAND', payload: { name: 'insert-markdown', markdown: '![new](upload://aB12.webp)' } });
-    const lookup = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(raw))
-      .findLast((event) => event.payload?.action === 'resolve-linuxdo-upload');
-    await send({
-      type: 'COMMAND',
-      payload: {
-        name: 'host-action-result',
-        requestId: lookup.payload.requestId,
-        result: { url: 'https://cdn.example.com/aB12.webp' }
-      }
-    });
+    const { host, requestsFor, command, respondTo } = await mountRuntime();
+    await command({ name: 'insert-markdown', markdown: '![new](upload://aB12.webp)' });
+    const lookup = requestsFor('resolve-linuxdo-upload').at(-1);
+    await respondTo(lookup, { result: { url: 'https://cdn.example.com/aB12.webp' } });
     expect(host.querySelector<HTMLImageElement>('.composer-image img')!.src).toBe('https://cdn.example.com/aB12.webp');
     for (const [site, markdown] of [
       ['linuxdo', '![bad](upload://../secret.png)'],
@@ -3464,95 +3177,49 @@ describe('Composer editor runtime codec', () => {
   it('previews Discourse uploads over HTTPS without rewriting draft Markdown', async () => {
     const url = 'upload://abc123.png';
     const markdown = `![photo](${url})`;
-    const { host, postMessage, send } = await mountRuntime({ markdown });
+    const { host, requestsFor, send, respondTo, requestSnapshot } = await mountRuntime({ markdown });
     const preview = () => host.querySelector<HTMLImageElement>('.composer-image img')!;
-    const failedLookup = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(raw))
-      .findLast((event) => event.payload?.action === 'resolve-linuxdo-upload');
-    await send({
-      type: 'COMMAND',
-      payload: { name: 'host-action-result', requestId: failedLookup.payload.requestId, error: 'lookup unavailable' }
-    });
+    const failedLookup = requestsFor('resolve-linuxdo-upload').at(-1);
+    await respondTo(failedLookup, { error: 'lookup unavailable' });
     expect(host.querySelector('.composer-image-feedback')!.textContent).toContain('图片加载失败');
-    await act(async () => host.querySelector<HTMLButtonElement>('.composer-image-feedback')!.click());
-    const lookup = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(raw))
-      .findLast((event) => event.payload?.action === 'resolve-linuxdo-upload');
+    await clickButton(host, '.composer-image-feedback');
+    const lookup = requestsFor('resolve-linuxdo-upload').at(-1);
     expect(lookup.payload.requestId).not.toBe(failedLookup.payload.requestId);
-    await send({
-      type: 'COMMAND',
-      payload: {
-        name: 'host-action-result',
-        requestId: lookup.payload.requestId,
-        result: { url: 'https://cdn.example.com/abc123.png' }
-      }
-    });
+    await respondTo(lookup, { result: { url: 'https://cdn.example.com/abc123.png' } });
     expect(preview().src).toBe('https://cdn.example.com/abc123.png');
     await act(async () => preview().dispatchEvent(new Event('error')));
-    await act(async () => host.querySelector<HTMLButtonElement>('.composer-image-feedback')!.click());
+    await clickButton(host, '.composer-image-feedback');
     expect(preview().src).toBe('https://cdn.example.com/abc123.png');
     const loadedPreview = preview();
     await send({ type: 'SET_MODE', payload: { mode: 'source' } });
     await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
     expect(preview()).toBe(loadedPreview);
     expect(preview().src).toBe('https://cdn.example.com/abc123.png');
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'upload-preview' } });
-    const snapshot = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(raw))
-      .findLast((event) => event.payload?.requestId === 'upload-preview').payload.snapshot;
+    const snapshot = (await requestSnapshot('upload-preview')).payload.snapshot;
     expect(snapshot.markdown.trim()).toBe(markdown);
   });
 
   it('restarts identical upload previews for the replacement document', async () => {
     const markdown = '![photo](upload://abc123.png)';
-    const { host, postMessage, send } = await mountRuntime({ markdown });
-    const requests = () =>
-      postMessage.mock.calls
-        .map(([raw]) => JSON.parse(raw))
-        .filter((event) => event.payload?.action === 'resolve-linuxdo-upload');
+    const { host, postMessage, posted, requestsFor, send, respondTo, requestSnapshot } = await mountRuntime({
+      markdown
+    });
+    const requests = () => requestsFor('resolve-linuxdo-upload');
     const oldRequest = requests().at(-1);
     const initialMessageCount = postMessage.mock.calls.length;
-    await send({
-      type: 'INIT',
-      payload: {
-        documentEpoch: 1,
-        site: 'linuxdo',
-        intentKind: 'reply',
-        markdown,
-        pendingNodeSeekPolls: [],
-        mode: 'rich',
-        theme: TEST_THEME
-      }
-    });
+    await send(initMessage({ documentEpoch: 1, markdown }));
     expect(requests()).toHaveLength(2);
-    const replacementMessages = postMessage.mock.calls.slice(initialMessageCount).map(([raw]) => JSON.parse(raw));
+    const replacementMessages = posted(initialMessageCount);
     expect(replacementMessages.filter((message) => message.type === 'SNAPSHOT')).toEqual([]);
     expect(
       replacementMessages.filter((message) => message.type === 'STATE_CHANGED').map((message) => message.payload)
     ).toEqual([expect.objectContaining({ documentEpoch: 1, revision: 0, isEmpty: false })]);
-    await send({
-      type: 'COMMAND',
-      payload: {
-        name: 'host-action-result',
-        requestId: oldRequest.payload.requestId,
-        result: { url: 'https://cdn.example.com/old.png' }
-      }
-    });
+    await respondTo(oldRequest, { result: { url: 'https://cdn.example.com/old.png' } });
     expect(host.querySelector<HTMLImageElement>('.composer-image img')!.hasAttribute('src')).toBe(false);
-    await send({
-      type: 'COMMAND',
-      payload: {
-        name: 'host-action-result',
-        requestId: requests().at(-1).payload.requestId,
-        result: { url: 'https://cdn.example.com/new.png' }
-      }
-    });
+    await respondTo(requests().at(-1), { result: { url: 'https://cdn.example.com/new.png' } });
     expect(host.querySelector<HTMLImageElement>('.composer-image img')!.src).toBe('https://cdn.example.com/new.png');
     expect(host.querySelector('.composer-image-feedback')!.textContent).not.toContain('图片加载失败');
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'replacement-preview' } });
-    const snapshot = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(raw))
-      .findLast((message) => message.payload?.requestId === 'replacement-preview').payload.snapshot;
+    const snapshot = (await requestSnapshot('replacement-preview')).payload.snapshot;
     expect(snapshot).toMatchObject({ revision: 0, isEmpty: false });
     expect(snapshot.markdown.trim()).toBe(markdown);
   });
@@ -3563,38 +3230,20 @@ describe('Composer editor runtime codec', () => {
     ['nodeseek', 'source'],
     ['linuxdo', 'source']
   ] as const)('clears the submitted %s %s document before the next reply', async (site, mode) => {
-    const { host, postMessage, send } = await mountRuntime({ site, mode, markdown: '已发送正文' });
-    await send({ type: 'COMMAND', payload: { name: 'insert-markdown', markdown: '补充内容' } });
-    await send({
-      type: 'INIT',
-      payload: {
-        documentEpoch: 7,
-        site,
-        intentKind: 'reply',
-        markdown: '',
-        pendingNodeSeekPolls: [],
-        mode,
-        discourseEmoji: [],
-        theme: TEST_THEME
-      }
-    });
+    const { host, posted, send, command, requestSnapshot } = await mountRuntime({ site, mode, markdown: '已发送正文' });
+    await command({ name: 'insert-markdown', markdown: '补充内容' });
+    await send(initMessage({ documentEpoch: 7, site, mode, discourseEmoji: [] }));
     expect(host.querySelector('.ProseMirror')?.textContent).toBe('');
     expect(host.querySelector('.cm-content')?.textContent || '').toBe('');
-    expect(
-      postMessage.mock.calls.map(([raw]) => JSON.parse(raw)).findLast((event) => event.type === 'READY').payload
-        .documentEpoch
-    ).toBe(7);
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'next-reply' } });
-    const snapshot = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(raw))
-      .findLast((event) => event.payload?.requestId === 'next-reply').payload.snapshot;
+    expect(posted().findLast((event) => event.type === 'READY').payload.documentEpoch).toBe(7);
+    const snapshot = (await requestSnapshot('next-reply')).payload.snapshot;
     expect(snapshot).toMatchObject({ markdown: '', isEmpty: true, pendingNodeSeekPolls: [] });
   });
 
   it('reports trusted input without treating programmatic editor updates as activity', async () => {
     const add = vi.spyOn(document, 'addEventListener');
     const remove = vi.spyOn(document, 'removeEventListener');
-    const { postMessage, send, root } = await mountRuntime();
+    const { root, posted, send } = await mountRuntime();
     try {
       const registered = add.mock.calls.find(
         ([event, , options]) =>
@@ -3604,11 +3253,11 @@ describe('Composer editor runtime codec', () => {
       const input = registered![1] as (event: Event) => void;
       await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'passive-read' } });
       input({ isTrusted: false } as Event);
-      expect(postMessage.mock.calls.map(([raw]) => JSON.parse(raw).type)).not.toContain('USER_INTERACTION');
+      expect(posted().map((message) => message.type)).not.toContain('USER_INTERACTION');
       input({ isTrusted: true } as Event);
-      expect(
-        postMessage.mock.calls.map(([raw]) => JSON.parse(raw)).filter((event) => event.type === 'USER_INTERACTION')
-      ).toEqual([{ type: 'USER_INTERACTION', payload: {} }]);
+      expect(posted().filter((event) => event.type === 'USER_INTERACTION')).toEqual([
+        { type: 'USER_INTERACTION', payload: {} }
+      ]);
       await act(async () => root.unmount());
       mountedRuntimes
         .splice(
@@ -3622,31 +3271,13 @@ describe('Composer editor runtime codec', () => {
       remove.mockRestore();
     }
   });
-  const resizeCallbacks = new Map<Element, () => void>();
-  beforeEach(() => {
-    resizeCallbacks.clear();
-    vi.stubGlobal(
-      'ResizeObserver',
-      class {
-        constructor(private callback: () => void) {}
-        observe(target: Element) {
-          resizeCallbacks.set(target, this.callback);
-        }
-        disconnect() {
-          resizeCallbacks.forEach((callback, target) => {
-            if (callback === this.callback) resizeCallbacks.delete(target);
-          });
-        }
-      }
-    );
-  });
   it.each(['nodeseek', 'linuxdo'] as const)(
     'keeps pending and failed %s reply images visible and retries without changing the document',
     async (site) => {
       const markdown = '![长图](https://example.com/long.png "原图标题")';
       const { host, send } = await mountRuntime({ site, markdown, runtimeStyle: true });
-      const dom = host.querySelector<HTMLElement>('.composer-document')!;
-      const editor = (dom as HTMLElement & { editor: Editor }).editor;
+      const dom = editorDocument(host);
+      const { editor } = dom;
       const original = editor.getMarkdown();
       const feedback = dom.querySelector<HTMLButtonElement>('.composer-image-feedback');
       const wrapper = dom.querySelector<HTMLElement>('.composer-image')!;
@@ -3688,8 +3319,8 @@ describe('Composer editor runtime codec', () => {
     async (status) => {
       const markdown = '![图片](https://example.com/image.png)\n\n保留文字';
       const { host } = await mountRuntime({ markdown });
-      const dom = host.querySelector<HTMLElement>('.composer-document')!;
-      const editor = (dom as HTMLElement & { editor: Editor }).editor;
+      const dom = editorDocument(host);
+      const { editor } = dom;
       if (status !== 'pending') await act(async () => dom.querySelector('img')!.dispatchEvent(new Event(status)));
       for (const inputType of ['deleteContentBackward', 'deleteContentForward']) {
         await act(async () => editor.commands.setNodeSelection(0));
@@ -3716,8 +3347,8 @@ describe('Composer editor runtime codec', () => {
       const { host } = await mountRuntime({
         markdown: '![前图](https://example.com/one.png)\n\n文字\n\n![后图](https://example.com/two.png)'
       });
-      const dom = host.querySelector<HTMLElement>('.composer-document')!;
-      const editor = (dom as HTMLElement & { editor: Editor }).editor;
+      const dom = editorDocument(host);
+      const { editor } = dom;
       await act(async () => editor.commands.setTextSelection(inputType === 'deleteContentBackward' ? 2 : 4));
       editor.view.focus();
       const blur = vi.spyOn(dom, 'blur');
@@ -3740,8 +3371,8 @@ describe('Composer editor runtime codec', () => {
   it.each(['replace', 'read-only'])('cancels queued image deletion when the document changes to %s', async (change) => {
     const markdown = '![图片](https://example.com/image.png)';
     const { host } = await mountRuntime({ markdown });
-    const dom = host.querySelector<HTMLElement>('.composer-document')!;
-    const editor = (dom as HTMLElement & { editor: Editor }).editor;
+    const dom = editorDocument(host);
+    const { editor } = dom;
     await act(async () => {
       editor.commands.setNodeSelection(0);
       dom.dispatchEvent(
@@ -3761,24 +3392,18 @@ describe('Composer editor runtime codec', () => {
   it('keeps mixed text and consecutive images valid after source conversion and another upload', async () => {
     const markdown =
       '前文\n![第一张](https://example.com/one.png)\n后文\n\n![第二张](https://example.com/two.png)\n![第三张](https://example.com/three.png)';
-    const { host, send, postMessage, toolbarAction, toolbarState } = await mountRuntime({ markdown, mode: 'source' });
+    const { host, requestsFor, send, respondTo, toolbarAction, toolbarState } = await mountRuntime({
+      markdown,
+      mode: 'source'
+    });
     await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
-    const editor = (host.querySelector('.composer-document') as HTMLElement & { editor: Editor }).editor;
+    const editor = editorDocument(host).editor;
     expect(() => editor.state.doc.check()).not.toThrow();
     await act(async () => editor.commands.setTextSelection(editor.state.doc.content.size - 1));
     await toolbarAction('upload-image');
-    const request = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast((event) => event.payload?.action === 'upload-image');
+    const request = requestsFor('upload-image').at(-1);
     await activateToolbarUpload(send, request);
-    await send({
-      type: 'COMMAND',
-      payload: {
-        name: 'host-action-result',
-        requestId: request.payload.requestId,
-        result: { markdown: '![第四张](https://example.com/four.png)' }
-      }
-    });
+    await respondTo(request, { result: { markdown: '![第四张](https://example.com/four.png)' } });
     expect(() => editor.state.doc.check()).not.toThrow();
     expect(host.querySelectorAll('.composer-image')).toHaveLength(4);
     expect(toolbarState().imageBusy).toBe(false);
@@ -3788,9 +3413,9 @@ describe('Composer editor runtime codec', () => {
 
   it('turns an image gap into one text paragraph and preserves images through undo and mode switches', async () => {
     const markdown = '![第一张](https://example.com/one.png)\n\n![第二张](https://example.com/two.png)';
-    const { host, send } = await mountRuntime({ markdown });
-    const dom = host.querySelector<HTMLElement>('.composer-document')!;
-    const editor = (dom as HTMLElement & { editor: Editor }).editor;
+    const { host, send, command } = await mountRuntime({ markdown });
+    const dom = editorDocument(host);
+    const { editor } = dom;
     await act(async () =>
       editor.view.dispatch(editor.state.tr.setSelection(new GapCursor(editor.state.doc.resolve(1))))
     );
@@ -3798,9 +3423,9 @@ describe('Composer editor runtime codec', () => {
     expect(editor.getJSON().content?.map((node) => node.type)).toEqual(['image', 'paragraph', 'image', 'paragraph']);
     const withTextGap = editor.getMarkdown();
     expect(withTextGap.replace(/\n{3,}/g, '\n\n').trim()).toBe(markdown);
-    await send({ type: 'COMMAND', payload: { name: 'insert-markdown', markdown: '两图之间' } });
+    await command({ name: 'insert-markdown', markdown: '两图之间' });
     expect(dom.children[1]?.textContent).toBe('两图之间');
-    await send({ type: 'COMMAND', payload: { name: 'undo' } });
+    await command({ name: 'undo' });
     expect(editor.getMarkdown()).toBe(withTextGap);
     expect(dom.querySelectorAll('img')).toHaveLength(2);
     await send({ type: 'SET_MODE', payload: { mode: 'source' } });
@@ -3811,24 +3436,17 @@ describe('Composer editor runtime codec', () => {
   });
 
   it.each(['nodeseek', 'linuxdo'] as const)('places typing after uploaded %s images', async (site) => {
-    const { host, send, postMessage, toolbarAction } = await mountRuntime({ site });
+    const { host, posted, command, respondTo, toolbarAction } = await mountRuntime({ site });
     await toolbarAction('upload-image');
-    const request = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast((entry: { type: string }) => entry.type === 'REQUEST_HOST_ACTION');
-    await send({
-      type: 'COMMAND',
-      payload: {
-        name: 'host-action-result',
-        requestId: request.payload.requestId,
-        result: { markdown: '![第一张](https://example.com/one.png)\n\n![第二张](https://example.com/two.png)' }
-      }
+    const request = posted().findLast((entry: { type: string }) => entry.type === 'REQUEST_HOST_ACTION');
+    await respondTo(request, {
+      result: { markdown: '![第一张](https://example.com/one.png)\n\n![第二张](https://example.com/two.png)' }
     });
-    const dom = host.querySelector<HTMLElement>('.composer-document')!;
-    const editor = (dom as HTMLElement & { editor: Editor }).editor;
+    const dom = editorDocument(host);
+    const { editor } = dom;
     expect(editor.state.selection.$from.parent.type.name).toBe('paragraph');
     expect(editor.state.selection.$from.nodeBefore).toBeNull();
-    await send({ type: 'COMMAND', payload: { name: 'focus' } });
+    await command({ name: 'focus' });
     const scrolls = vi.fn();
     editor.on('transaction', ({ transaction }) => {
       if (transaction.scrolledIntoView) scrolls();
@@ -3840,7 +3458,7 @@ describe('Composer editor runtime codec', () => {
     dom.dispatchEvent(new Event('pointerdown'));
     await act(async () => resizeCallbacks.get(dom)?.());
     expect(scrolls).toHaveBeenCalledTimes(2);
-    await send({ type: 'COMMAND', payload: { name: 'insert-markdown', markdown: '图片下方继续输入' } });
+    await command({ name: 'insert-markdown', markdown: '图片下方继续输入' });
     expect(editor.getJSON().content?.map((node) => node.type)).toEqual(['image', 'image', 'paragraph']);
     expect(dom.lastElementChild?.textContent).toBe('图片下方继续输入');
   });
@@ -3848,25 +3466,16 @@ describe('Composer editor runtime codec', () => {
   it.each([false, true])(
     'keeps typing after an uploaded image before existing content (replace first: %s)',
     async (replaceFirst) => {
-      const { host, send, postMessage, toolbarAction } = await mountRuntime({
+      const { host, posted, command, respondTo, toolbarAction } = await mountRuntime({
         markdown: `${replaceFirst ? '![替换图片](https://example.com/replace.png)' : '前文'}\n\n![原有图片](https://example.com/old.png)`
       });
-      const dom = host.querySelector<HTMLElement>('.composer-document')!;
-      const editor = (dom as HTMLElement & { editor: Editor }).editor;
+      const dom = editorDocument(host);
+      const { editor } = dom;
       await act(async () => (replaceFirst ? editor.commands.setNodeSelection(0) : editor.commands.setTextSelection(3)));
       await toolbarAction('upload-image');
-      const request = postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .findLast((entry: { type: string }) => entry.type === 'REQUEST_HOST_ACTION');
-      await send({
-        type: 'COMMAND',
-        payload: {
-          name: 'host-action-result',
-          requestId: request.payload.requestId,
-          result: { markdown: '![上传图片](https://example.com/new.png)' }
-        }
-      });
-      await send({ type: 'COMMAND', payload: { name: 'insert-markdown', markdown: '继续输入' } });
+      const request = posted().findLast((entry: { type: string }) => entry.type === 'REQUEST_HOST_ACTION');
+      await respondTo(request, { result: { markdown: '![上传图片](https://example.com/new.png)' } });
+      await command({ name: 'insert-markdown', markdown: '继续输入' });
       const nodes = editor.getJSON().content!;
       const newImageIndex = nodes.findIndex((node) => node.attrs?.src === 'https://example.com/new.png');
       expect(editor.state.doc.child(newImageIndex + 1).textContent).toBe('继续输入');
@@ -3963,7 +3572,7 @@ describe('Composer editor runtime codec', () => {
     'keeps the $site $mode expression panel and focus for consecutive insertions until explicitly closed',
     async ({ site, mode }) => {
       for (const intentKind of ['reply', 'create-topic', 'private-message'] as const) {
-        const { host, send, postMessage, toolbarAction } = await mountRuntime({
+        const { host, posted, requestSnapshot, toolbarAction } = await mountRuntime({
           site,
           mode,
           intentKind,
@@ -3979,8 +3588,7 @@ describe('Composer editor runtime codec', () => {
         if (search) {
           await act(async () => {
             search.focus();
-            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(search, 'smi');
-            search.dispatchEvent(new Event('input', { bubbles: true }));
+            setInputValue(search!, 'smi');
           });
         }
         const focus = document.activeElement;
@@ -3997,18 +3605,12 @@ describe('Composer editor runtime codec', () => {
           expect(document.activeElement).toBe(focus);
           expect(body.scrollTop).toBe(120);
           if (search) expect(search.value).toBe('smi');
-          expect(
-            postMessage.mock.calls
-              .map(([raw]) => JSON.parse(String(raw)))
-              .findLast((event) => event.type === 'PANEL_CHANGED').payload
-          ).toMatchObject({ open: true, layout: 'expression' });
+          expect(posted().findLast((event) => event.type === 'PANEL_CHANGED').payload).toMatchObject({
+            open: true,
+            layout: 'expression'
+          });
         }
-        await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'consecutive-expressions' } });
-        expect(
-          postMessage.mock.calls
-            .map(([raw]) => JSON.parse(String(raw)))
-            .findLast((event) => event.payload?.requestId === 'consecutive-expressions').payload.snapshot.markdown
-        ).toBe(
+        expect((await requestSnapshot('consecutive-expressions')).payload.snapshot.markdown).toBe(
           site === 'linuxdo'
             ? ':smile::smirk:'
             : NODESEEK_STICKER_CATEGORIES[0]!.items
@@ -4016,7 +3618,7 @@ describe('Composer editor runtime codec', () => {
                 .map((item) => item.code)
                 .join('')
         );
-        await act(async () => panel.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!.click());
+        await clickButton(panel, 'button[aria-label="关闭"]');
         expect(panel.hidden).toBe(true);
         await toolbarAction('emoji');
         expect(buttons.map((button) => button.querySelector('img'))).toEqual(images);
@@ -4028,7 +3630,7 @@ describe('Composer editor runtime codec', () => {
   it.each(['nodeseek', 'linuxdo'] as const)(
     'recovers failed %s expressions without inserting or replacing successful images',
     async (site) => {
-      const { host, send, postMessage, toolbarAction } = await mountRuntime({
+      const { host, requestSnapshot, toolbarAction } = await mountRuntime({
         site,
         markdown: 'draft',
         discourseEmoji: [
@@ -4061,17 +3663,12 @@ describe('Composer editor runtime codec', () => {
       expect(retried).not.toBe(failed);
       expect(retried.getAttribute('src')).toBe(failed.getAttribute('src'));
       expect(panel.hidden).toBe(false);
-      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'retry-does-not-insert' } });
-      expect(
-        postMessage.mock.calls
-          .map(([raw]) => JSON.parse(String(raw)))
-          .findLast((event) => event.payload?.requestId === 'retry-does-not-insert').payload.snapshot.markdown
-      ).toBe('draft');
+      expect((await requestSnapshot('retry-does-not-insert')).payload.snapshot.markdown).toBe('draft');
       await act(async () => {
         failed.dispatchEvent(new Event('error'));
         retried.dispatchEvent(new Event('error'));
       });
-      await act(async () => panel.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!.click());
+      await clickButton(panel, 'button[aria-label="关闭"]');
       await open();
       const reopened = failedButton.querySelector('img')!;
       expect(reopened).not.toBe(retried);
@@ -4095,7 +3692,7 @@ describe('Composer editor runtime codec', () => {
   ])(
     'automatically retries visible $site $category expression images with backoff until they load',
     async ({ site, category, images }) => {
-      const { host, send, postMessage, toolbarAction } = await mountRuntime({
+      const { host, requestSnapshot, toolbarAction } = await mountRuntime({
         site,
         markdown: 'draft',
         waitForFrame: false,
@@ -4140,12 +3737,7 @@ describe('Composer editor runtime codec', () => {
         expect(panel.hidden).toBe(false);
         expect(button.querySelector('img')).toBe(next);
       }
-      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'automatic-retry-does-not-insert' } });
-      expect(
-        postMessage.mock.calls
-          .map(([raw]) => JSON.parse(String(raw)))
-          .findLast((event) => event.payload?.requestId === 'automatic-retry-does-not-insert').payload.snapshot.markdown
-      ).toBe('draft');
+      expect((await requestSnapshot('automatic-retry-does-not-insert')).payload.snapshot.markdown).toBe('draft');
       const loaded = button.querySelector('img')!;
       const recovered = failedButtons.map((item) => item.querySelector('img')!);
       await act(async () => recovered.forEach((image) => image.dispatchEvent(new Event('load'))));
@@ -4165,7 +3757,7 @@ describe('Composer editor runtime codec', () => {
   it.each(['nodeseek', 'linuxdo'] as const)(
     'cancels queued %s expression retries when the panel closes or the composer becomes inactive',
     async (site) => {
-      const { host, send, toolbarAction, root } = await mountRuntime({
+      const { host, root, send, command, toolbarAction } = await mountRuntime({
         site,
         waitForFrame: false,
         discourseEmoji: [{ name: 'first', url: 'https://linux.do/first.png' }]
@@ -4176,8 +3768,8 @@ describe('Composer editor runtime codec', () => {
       const button = panel.querySelector<HTMLButtonElement>('.expression-grid:not([hidden]) button')!;
       const image = () => button.querySelector('img')!;
       for (const close of [
-        () => act(async () => panel.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!.click()),
-        () => send({ type: 'COMMAND', payload: { name: 'blur' } }),
+        () => clickButton(panel, 'button[aria-label="关闭"]'),
+        () => command({ name: 'blur' }),
         () => send({ type: 'SET_READ_ONLY', payload: { readOnly: true } })
       ]) {
         const pending = image();
@@ -4259,50 +3851,26 @@ describe('Composer editor runtime codec', () => {
     expect(button.querySelector('img')).not.toBe(retry);
   });
 
-  const editors: Editor[] = [];
-  afterEach(async () => {
-    // Finish the previous interaction's queued frame while its editor is still mounted.
-    await act(async () => new Promise(requestAnimationFrame));
-    editors.splice(0).forEach((editor) => editor.destroy());
-    for (const { host, root } of mountedRuntimes.splice(0)) {
-      if (!host.isConnected) continue;
-      await act(async () => root.unmount());
-      host.remove();
-    }
-    delete window.ReactNativeWebView;
-    vi.restoreAllMocks();
-    vi.useRealTimers();
-    vi.unstubAllGlobals();
-    document.querySelectorAll('style[data-tiptap-style]').forEach((node) => node.remove());
-    document.querySelectorAll('[data-editor-runtime-test-style]').forEach((node) => node.remove());
-  });
-
   it.each(['rich', 'source'] as const)(
     'revalidates identical %s Markdown after account and pending-poll state changes',
     async (mode) => {
       const markdown =
         '`literal`\n\n<!-- wz:nodeseek-poll:local1234 -->\n\nnsapp://stardust-receive?member_id=123&ref_id=100&diff=5&description=test&onetime=true';
-      const { send, postMessage } = await mountRuntime({
+      const { send, requestSnapshot } = await mountRuntime({
         markdown,
         mode,
         site: 'nodeseek',
         nodeSeekMemberId: '123'
       });
       const snapshot = async (requestId: string) => {
-        await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId } });
-        return postMessage.mock.calls
-          .map(([raw]) => JSON.parse(String(raw)))
-          .findLast((entry) => entry.payload?.requestId === requestId).payload.snapshot.validationIssues;
+        return (await requestSnapshot(requestId)).payload.snapshot.validationIssues;
       };
       expect(await snapshot('missing-sidecar')).toEqual([expect.objectContaining({ code: 'missing-poll-sidecar' })]);
-      await send({
-        type: 'INIT',
-        payload: {
+      await send(
+        initMessage({
           site: 'nodeseek',
-          intentKind: 'reply',
           markdown,
           mode,
-          theme: TEST_THEME,
           nodeSeekMemberId: '456',
           pendingNodeSeekPolls: [
             {
@@ -4314,8 +3882,8 @@ describe('Composer editor runtime codec', () => {
               options: ['A', 'B']
             }
           ]
-        }
-      });
+        })
+      );
       expect(await snapshot('changed-account')).toEqual([
         expect.objectContaining({ code: 'stardust-receiver-mismatch' })
       ]);
@@ -4330,24 +3898,19 @@ describe('Composer editor runtime codec', () => {
     ['İ [DeTaIlS]broken', 2, 'linuxdo-details'],
     ['İİ [PoLl]broken', 3, 'linuxdo-poll']
   ])('keeps UTF-16 error positions in %s', async (markdown, from, code) => {
-    const { send, postMessage } = await mountRuntime({ markdown: String(markdown), mode: 'source' });
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'unicode-offset' } });
-    const snapshot = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast((entry) => entry.payload?.requestId === 'unicode-offset');
+    const { requestSnapshot } = await mountRuntime({ markdown: String(markdown), mode: 'source' });
+    const snapshot = await requestSnapshot('unicode-offset');
     expect(snapshot.payload.snapshot.validationIssues).toContainEqual(expect.objectContaining({ code, from }));
   });
 
   it.each(['[details]broken', '`[details]code`\n\n[details]broken'])(
     'reuses a complete code-range result for repeated snapshots of %s',
     async (markdown) => {
-      const { send, postMessage } = await mountRuntime({ markdown, mode: 'source' });
+      const { posted, send } = await mountRuntime({ markdown, mode: 'source' });
       const parser = vi.spyOn(Object.getPrototypeOf(markdownLanguage().language.parser), 'parse');
       for (const requestId of ['first-check', 'second-check'])
         await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId } });
-      const snapshots = postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .filter((entry) => /^(first|second)-check$/.test(entry.payload?.requestId || ''));
+      const snapshots = posted().filter((entry) => /^(first|second)-check$/.test(entry.payload?.requestId || ''));
       expect(snapshots).toHaveLength(2);
       expect(snapshots[1].payload.snapshot.validationIssues).toEqual(snapshots[0].payload.snapshot.validationIssues);
       expect(parser.mock.calls.filter(([input]) => input === markdown)).toHaveLength(markdown.includes('`') ? 1 : 0);
@@ -4359,13 +3922,7 @@ describe('Composer editor runtime codec', () => {
     ['[details]İ[/details]\nNEXT', '[details]İ[/details]', 'NEXT'],
     ['İ\n\n[details]x[/details]', '[details]x[/details]', 'İ']
   ])('keeps Unicode private blocks and adjacent editable text intact in %s', (markdown, raw, adjacent) => {
-    const editor = new Editor({
-      extensions: composerEditorExtensions(),
-      content: markdown,
-      contentType: 'markdown',
-      injectCSS: false
-    });
-    editors.push(editor);
+    const editor = createMarkdownEditor(markdown);
     const nodes = editor.getJSON().content || [];
     expect(nodes.find((node) => node.type === 'forumPrivateBlock')?.attrs?.raw.trimEnd()).toBe(raw);
     expect(
@@ -4452,13 +4009,7 @@ describe('Composer editor runtime codec', () => {
       '',
       '正文后'
     ].join('\n');
-    const editor = new Editor({
-      extensions: composerEditorExtensions(),
-      content: markdown,
-      contentType: 'markdown',
-      injectCSS: false
-    });
-    editors.push(editor);
+    const editor = createMarkdownEditor(markdown);
 
     const output = editor.getMarkdown();
     expect(output).toMatch(/\| 名称\s+\| 数量\s+\|/);
@@ -4478,13 +4029,7 @@ describe('Composer editor runtime codec', () => {
     expect(output.indexOf('正文前')).toBeLessThan(output.indexOf('[poll'));
     expect(output.indexOf('[poll')).toBeLessThan(output.indexOf('正文后'));
 
-    const reparsed = new Editor({
-      extensions: composerEditorExtensions(),
-      content: output,
-      contentType: 'markdown',
-      injectCSS: false
-    });
-    editors.push(reparsed);
+    const reparsed = createMarkdownEditor(output);
     expect(reparsed.getJSON()).toEqual(editor.getJSON());
   });
 
@@ -4495,41 +4040,30 @@ describe('Composer editor runtime codec', () => {
     ['ordinary links', '[details](https://example.test/) [poll results](#a) [spoiler-free](#b)'],
     ['unit spans', '<table><tr><td rowspan="1" colspan=\'1\'>A</td><th colspan=1>B</th></tr></table>']
   ])('keeps private syntax inert inside %s', async (_name, markdown) => {
-    const { postMessage, send } = await mountRuntime({ markdown, mode: 'source' });
+    const { requestSnapshot } = await mountRuntime({ markdown, mode: 'source' });
 
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'code-validation' } });
-    const snapshot = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast(
-        (entry: { type: string; payload?: { requestId?: string } }) =>
-          entry.type === 'SNAPSHOT' && entry.payload?.requestId === 'code-validation'
-      );
+    const snapshot = await requestSnapshot('code-validation', 'SNAPSHOT');
 
     expect(snapshot.payload.snapshot.validationIssues).toEqual([]);
   });
 
   it('preserves mixed-case validation offsets after repeated closed blocks', async () => {
     const prefix = '[DeTaIlS=x]body[/DETAILS]\n'.repeat(500) + '`[POLL`\n\n';
-    const { postMessage, send } = await mountRuntime({ mode: 'source' });
-    await send({ type: 'COMMAND', payload: { name: 'insert-markdown', markdown: prefix + '[SpOiLeR' } });
+    const { posted, send, command } = await mountRuntime({ mode: 'source' });
+    await command({ name: 'insert-markdown', markdown: prefix + '[SpOiLeR' });
     await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'large-validation' } });
-    const snapshot = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast((entry) => entry.type === 'SNAPSHOT');
+    const snapshot = posted().findLast((entry) => entry.type === 'SNAPSHOT');
     expect(snapshot.payload.snapshot.validationIssues).toEqual([
       { code: 'linuxdo-spoiler', message: '[spoiler 缺少 [/spoiler]', from: prefix.length, to: prefix.length + 8 }
     ]);
   });
 
   it.each(['colspan="2"', 'rowspan=3'])('reports a real merged cell in a source snapshot (%s)', async (attribute) => {
-    const { postMessage, send } = await mountRuntime({
+    const { requestSnapshot } = await mountRuntime({
       markdown: `<table><tr><td ${attribute}>正文</td></tr></table>`,
       mode: 'source'
     });
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'merged-validation' } });
-    const snapshot = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast((entry) => entry.type === 'SNAPSHOT' && entry.payload?.requestId === 'merged-validation');
+    const snapshot = await requestSnapshot('merged-validation', 'SNAPSHOT');
     expect(snapshot.payload.snapshot.validationIssues).toContainEqual(
       expect.objectContaining({ code: 'merged-table' })
     );
@@ -4538,15 +4072,9 @@ describe('Composer editor runtime codec', () => {
   it('keeps a legacy Stardust card readable but blocks publishing its invalid Ref', async () => {
     const markdown =
       'nsapp://stardust-receive?member_id=54874&ref_id=1&description=Pay+with+Stardust&diff=1&onetime=false';
-    const { postMessage, send } = await mountRuntime({ markdown, mode: 'source', site: 'nodeseek' });
+    const { requestSnapshot } = await mountRuntime({ markdown, mode: 'source', site: 'nodeseek' });
 
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'legacy-stardust-ref' } });
-    const snapshot = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast(
-        (entry: { type: string; payload?: { requestId?: string } }) =>
-          entry.type === 'SNAPSHOT' && entry.payload?.requestId === 'legacy-stardust-ref'
-      );
+    const snapshot = await requestSnapshot('legacy-stardust-ref', 'SNAPSHOT');
 
     expect(snapshot.payload.snapshot.markdown).toContain('ref_id=1');
     expect(snapshot.payload.snapshot.validationIssues).toContainEqual(
@@ -4555,114 +4083,68 @@ describe('Composer editor runtime codec', () => {
   });
 
   it('maps a pending source upload and rejects a mode switch without losing edits', async () => {
-    const { postMessage, send, toolbarAction } = await mountRuntime({ markdown: '保留正文', mode: 'source' });
+    const { posted, send, command, respondTo, requestSnapshot, toolbarAction } = await mountRuntime({
+      markdown: '保留正文',
+      mode: 'source'
+    });
 
     await toolbarAction('upload-image');
-    const uploadRequest = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast(
-        (entry: { type: string; payload?: { action?: string } }) =>
-          entry.type === 'REQUEST_HOST_ACTION' && entry.payload?.action === 'upload-image'
-      );
-    await send({ type: 'COMMAND', payload: { name: 'insert-markdown', markdown: '用户输入' } });
+    const uploadRequest = posted().findLast(
+      (entry: { type: string; payload?: { action?: string } }) =>
+        entry.type === 'REQUEST_HOST_ACTION' && entry.payload?.action === 'upload-image'
+    );
+    await command({ name: 'insert-markdown', markdown: '用户输入' });
     await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
     await activateToolbarUpload(send, uploadRequest);
-    await send({
-      type: 'COMMAND',
-      payload: {
-        name: 'host-action-result',
-        requestId: uploadRequest.payload.requestId,
-        result: { markdown: '![上传图片](https://example.com/image.png)' }
-      }
-    });
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'source-upload' } });
-    const snapshot = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast(
-        (entry: { type: string; payload?: { requestId?: string } }) =>
-          entry.type === 'SNAPSHOT' && entry.payload?.requestId === 'source-upload'
-      );
+    await respondTo(uploadRequest, { result: { markdown: '![上传图片](https://example.com/image.png)' } });
+    const snapshot = await requestSnapshot('source-upload', 'SNAPSHOT');
 
     expect(snapshot.payload.snapshot).toMatchObject({ mode: 'source' });
     expect(snapshot.payload.snapshot.markdown).toContain('用户输入');
     expect(snapshot.payload.snapshot.markdown).toContain('![上传图片](https://example.com/image.png)');
     expect(
-      postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .find(
-          (entry: { type: string; payload?: { code?: string } }) =>
-            entry.type === 'ERROR' && entry.payload?.code === 'image-upload-pending'
-        )
+      posted().find(
+        (entry: { type: string; payload?: { code?: string } }) =>
+          entry.type === 'ERROR' && entry.payload?.code === 'image-upload-pending'
+      )
     ).toBeDefined();
   });
 
   it('inserts a LinuxDo template before its usage counter settles', async () => {
-    const { host, postMessage, send, toolbarAction } = await mountRuntime({ markdown: '已有正文' });
+    const { host, posted, respondTo, requestSnapshot, toolbarAction } = await mountRuntime({ markdown: '已有正文' });
 
     await toolbarAction('templates');
-    const loadRequest = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast(
-        (entry: { type: string; payload?: { action?: string } }) =>
-          entry.type === 'REQUEST_HOST_ACTION' && entry.payload?.action === 'load-linuxdo-templates'
-      );
-    await send({
-      type: 'COMMAND',
-      payload: {
-        name: 'host-action-result',
-        requestId: loadRequest.payload.requestId,
-        result: { templates: [{ id: 'template-1', title: '测试模板', content: '模板正文' }] }
-      }
+    const loadRequest = posted().findLast(
+      (entry: { type: string; payload?: { action?: string } }) =>
+        entry.type === 'REQUEST_HOST_ACTION' && entry.payload?.action === 'load-linuxdo-templates'
+    );
+    await respondTo(loadRequest, {
+      result: { templates: [{ id: 'template-1', title: '测试模板', content: '模板正文' }] }
     });
     await act(async () =>
       host.querySelector<HTMLButtonElement>('[aria-label="动态模板"] .template-list button')?.click()
     );
-    const usageRequest = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast(
-        (entry: { type: string; payload?: { action?: string } }) =>
-          entry.type === 'REQUEST_HOST_ACTION' && entry.payload?.action === 'use-linuxdo-template'
-      );
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'template-before-usage' } });
-    const beforeUsage = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast(
-        (entry: { type: string; payload?: { requestId?: string } }) =>
-          entry.type === 'SNAPSHOT' && entry.payload?.requestId === 'template-before-usage'
-      );
+    const usageRequest = posted().findLast(
+      (entry: { type: string; payload?: { action?: string } }) =>
+        entry.type === 'REQUEST_HOST_ACTION' && entry.payload?.action === 'use-linuxdo-template'
+    );
+    const beforeUsage = await requestSnapshot('template-before-usage', 'SNAPSHOT');
 
     expect(beforeUsage.payload.snapshot.markdown).toContain('模板正文');
-    await send({
-      type: 'COMMAND',
-      payload: { name: 'host-action-result', requestId: usageRequest.payload.requestId, error: '计数失败' }
-    });
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'template-after-failure' } });
-    const afterFailure = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast(
-        (entry: { type: string; payload?: { requestId?: string } }) =>
-          entry.type === 'SNAPSHOT' && entry.payload?.requestId === 'template-after-failure'
-      );
+    await respondTo(usageRequest, { error: '计数失败' });
+    const afterFailure = await requestSnapshot('template-after-failure', 'SNAPSHOT');
     expect(afterFailure.payload.snapshot.markdown).toContain('模板正文');
     expect(
-      postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .find(
-          (entry: { type: string; payload?: { code?: string } }) =>
-            entry.type === 'ERROR' && entry.payload?.code === 'template-usage-failed'
-        )
+      posted().find(
+        (entry: { type: string; payload?: { code?: string } }) =>
+          entry.type === 'ERROR' && entry.payload?.code === 'template-usage-failed'
+      )
     ).toBeDefined();
   });
 
   it('keeps a line-leading LinuxDo date in its dedicated inline node', () => {
     const raw = '[date=2026-08-26 time=12:00:00 timezone="Asia/Shanghai"]';
-    const editor = new Editor({
-      extensions: composerEditorExtensions(),
-      content: raw,
-      contentType: 'markdown',
-      injectCSS: false
-    });
-    editors.push(editor);
+    const editor = createMarkdownEditor(raw);
 
     expect(editor.getJSON().content?.[0]?.content?.[0]?.type).toBe('linuxdoDate');
     const rendered = document.createElement('div');
@@ -4672,13 +4154,7 @@ describe('Composer editor runtime codec', () => {
   });
 
   it('keeps expression previews out of the Markdown document', () => {
-    const editor = new Editor({
-      extensions: composerEditorExtensions(),
-      content: ':wink:',
-      contentType: 'markdown',
-      injectCSS: false
-    });
-    editors.push(editor);
+    const editor = createMarkdownEditor(':wink:');
 
     expect(editor.getJSON().content?.[0]?.content?.[0]).toEqual({
       type: 'forumExpression',
@@ -4740,20 +4216,19 @@ describe('Composer editor runtime codec', () => {
   });
 
   it('keeps source-inserted NodeSeek atoms after a terminal table across mode changes', async () => {
-    const { host, postMessage, send, toolbarAction } = await mountRuntime({ mode: 'source', site: 'nodeseek' });
-    await send({
-      type: 'COMMAND',
-      payload: {
-        name: 'insert-markdown',
-        markdown: '| 验收项 | 结果 |\n| --- | --- |\n| 表格 | 通过 |'
-      }
+    const { host, send, command, requestSnapshot, toolbarAction } = await mountRuntime({
+      mode: 'source',
+      site: 'nodeseek'
+    });
+    await command({
+      name: 'insert-markdown',
+      markdown: '| 验收项 | 结果 |\n| --- | --- |\n| 表格 | 通过 |'
     });
 
     await toolbarAction('poll');
     const pollTitle = host.querySelector<HTMLInputElement>('[aria-label="NodeSeek 投票"] input[aria-label="投票标题"]');
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(pollTitle, '设备验收投票');
-      pollTitle?.dispatchEvent(new Event('input', { bubbles: true }));
+      setInputValue(pollTitle!, '设备验收投票');
       host.querySelector<HTMLButtonElement>('[aria-label="NodeSeek 投票"] .primary')?.click();
     });
     await toolbarAction('stardust');
@@ -4763,20 +4238,14 @@ describe('Composer editor runtime codec', () => {
     expect(host.querySelector('[data-composer-node="pending-nodeseek-poll"]')).not.toBeNull();
     expect(host.querySelector('[data-composer-node="nodeseek-stardust"]')).not.toBeNull();
     await send({ type: 'SET_MODE', payload: { mode: 'source' } });
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'source-node-atoms' } });
-    const snapshot = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast(
-        (entry: { type: string; payload?: { requestId?: string } }) =>
-          entry.type === 'SNAPSHOT' && entry.payload?.requestId === 'source-node-atoms'
-      );
+    const snapshot = await requestSnapshot('source-node-atoms', 'SNAPSHOT');
     expect(snapshot.payload.snapshot.markdown).toMatch(/\| 表格\s+\| 通过\s+\|\n{2,}<!-- wz:nodeseek-poll:/);
     expect(snapshot.payload.snapshot.markdown).toContain('\n\nnsapp://stardust-receive?');
   });
 
   it('keeps a writable paragraph after a terminal table across mode changes', async () => {
     const markdown = '| 表头 1 | 表头 2 |\n| --- | ---: |\n| 内容 1 | 内容 2 |';
-    const { host, postMessage, send } = await mountRuntime({ markdown, site: 'nodeseek' });
+    const { host, send, requestSnapshot } = await mountRuntime({ markdown, site: 'nodeseek' });
     const editor = host.querySelector<HTMLElement>('.composer-document')!;
 
     expect(editor.lastElementChild?.tagName).toBe('P');
@@ -4786,31 +4255,16 @@ describe('Composer editor runtime codec', () => {
     await act(async () => new Promise(requestAnimationFrame));
     expect(editor.lastElementChild?.tagName).toBe('P');
 
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'terminal-table' } });
-    const snapshot = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast(
-        (entry: { type: string; payload?: { requestId?: string } }) =>
-          entry.type === 'SNAPSHOT' && entry.payload?.requestId === 'terminal-table'
-      );
+    const snapshot = await requestSnapshot('terminal-table', 'SNAPSHOT');
     expect(snapshot.payload.snapshot.markdown).toContain('| 表头 1 | 表头 2 |');
     expect(snapshot.payload.snapshot.markdown).toContain('| 内容 1 | 内容 2 |');
   });
 
   it('keeps rich document synchronization out of the user undo history', async () => {
     const markdown = '| 表头 |\n| --- |\n| 内容 |';
-    const { postMessage, send } = await mountRuntime({ markdown, site: 'nodeseek' });
-    const latestState = () =>
-      postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .findLast((entry: { type: string }) => entry.type === 'STATE_CHANGED');
-    const snapshot = (requestId: string) =>
-      postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .findLast(
-          (entry: { type: string; payload?: { requestId?: string } }) =>
-            entry.type === 'SNAPSHOT' && entry.payload?.requestId === requestId
-        ).payload.snapshot.markdown as string;
+    const { posted, replyFor, send, command } = await mountRuntime({ markdown, site: 'nodeseek' });
+    const latestState = () => posted().findLast((entry: { type: string }) => entry.type === 'STATE_CHANGED');
+    const snapshot = (requestId: string) => replyFor(requestId, 'SNAPSHOT').payload.snapshot.markdown as string;
 
     expect(latestState().payload.canUndo).toBe(false);
     await send({ type: 'SET_MODE', payload: { mode: 'source' } });
@@ -4818,27 +4272,21 @@ describe('Composer editor runtime codec', () => {
     await act(async () => new Promise(requestAnimationFrame));
     expect(latestState().payload.canUndo).toBe(false);
 
-    await send({ type: 'COMMAND', payload: { name: 'undo' } });
+    await command({ name: 'undo' });
     await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'rich-sync-undo' } });
     expect(snapshot('rich-sync-undo')).toMatch(/\|\s*内容\s*\|/);
 
-    await send({ type: 'COMMAND', payload: { name: 'insert-markdown', markdown: '用户输入' } });
+    await command({ name: 'insert-markdown', markdown: '用户输入' });
     await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'rich-user-input' } });
     expect(snapshot('rich-user-input')).toContain('用户输入');
-    await send({ type: 'COMMAND', payload: { name: 'undo' } });
+    await command({ name: 'undo' });
     await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'rich-user-undo' } });
     expect(snapshot('rich-user-undo')).not.toContain('用户输入');
     expect(snapshot('rich-user-undo')).toMatch(/\|\s*内容\s*\|/);
   });
 
   it('keeps the first remaining row as the mandatory GFM header', () => {
-    const editor = new Editor({
-      extensions: composerEditorExtensions(),
-      content: '| Header A | Header B |\n| --- | --- |\n| Body A | Body B |',
-      contentType: 'markdown',
-      injectCSS: false
-    });
-    editors.push(editor);
+    const editor = createMarkdownEditor('| Header A | Header B |\n| --- | --- |\n| Body A | Body B |');
 
     editor.commands.setTextSelection(3);
     editor.commands.deleteRow();
@@ -4847,13 +4295,7 @@ describe('Composer editor runtime codec', () => {
   });
 
   it('normalizes tables after multi-step changes and an appended prefix while preserving undo and redo', () => {
-    const editor = new Editor({
-      extensions: composerEditorExtensions(),
-      content: '# 原标题\n\n原正文',
-      contentType: 'markdown',
-      injectCSS: false
-    });
-    editors.push(editor);
+    const editor = createMarkdownEditor('# 原标题\n\n原正文');
     const before = editor.getJSON();
     editor.registerPlugin(
       new Plugin({
@@ -4910,7 +4352,7 @@ describe('Composer editor runtime codec', () => {
 
   it('normalizes pasted and replacement HTML table headers without losing headings or body text', async () => {
     const { host } = await mountRuntime({ markdown: '# 原标题\n\n正文' });
-    const editor = (host.querySelector('.composer-document') as HTMLElement & { editor: Editor }).editor;
+    const editor = editorDocument(host).editor;
     const table = '<table><tbody><tr><td>首行</td></tr><tr><td>次行</td></tr></tbody></table>';
     const tableHeaderTypes = () => {
       const types: string[] = [];
@@ -4940,13 +4382,7 @@ describe('Composer editor runtime codec', () => {
   });
 
   it('applies alignment to the complete GFM column', () => {
-    const editor = new Editor({
-      extensions: composerEditorExtensions(),
-      content: '| H1 | H2 | H3 |\n| --- | --- | --- |\n| A1 | A2 | A3 |\n| B1 | B2 | B3 |',
-      contentType: 'markdown',
-      injectCSS: false
-    });
-    editors.push(editor);
+    const editor = createMarkdownEditor('| H1 | H2 | H3 |\n| --- | --- | --- |\n| A1 | A2 | A3 |\n| B1 | B2 | B3 |');
     let thirdColumnPosition = 0;
     editor.state.doc.descendants((node, position) => {
       if (node.isText && node.text === 'B3') thirdColumnPosition = position;
@@ -4981,7 +4417,7 @@ describe('Composer editor runtime codec', () => {
   });
 
   it('runs NodeSeek business tools from native toolbar commands', async () => {
-    const { host, postMessage, send, toolbarAction, toolbarState } = await mountRuntime({
+    const { host, send, command, requestSnapshot, toolbarAction, toolbarState } = await mountRuntime({
       runtimeStyle: true,
       site: 'nodeseek',
       theme: { ...TEST_THEME, fontScale: 1.3 }
@@ -5022,16 +4458,14 @@ describe('Composer editor runtime codec', () => {
     const linkInput = linkPopover?.querySelector<HTMLInputElement>('input[type="url"]');
     linkInput?.focus();
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(linkInput, 'not-a-url');
-      linkInput?.dispatchEvent(new Event('input', { bubbles: true }));
+      setInputValue(linkInput!, 'not-a-url');
       linkPopover?.querySelector<HTMLButtonElement>('button[aria-label="应用链接"]')?.click();
     });
     expect(linkPopover?.querySelector('.error')?.textContent).toBe('请输入完整的 http/https 链接');
     expect(linkInput?.getAttribute('aria-invalid')).toBe('true');
     expect(linkPopover?.querySelector('[role="alert"]')?.id).toBe(linkInput?.getAttribute('aria-describedby'));
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(linkInput, 'https://example.com');
-      linkInput?.dispatchEvent(new Event('input', { bubbles: true }));
+      setInputValue(linkInput!, 'https://example.com');
       linkPopover?.querySelector<HTMLButtonElement>('button[aria-label="应用链接"]')?.click();
       await new Promise(requestAnimationFrame);
     });
@@ -5042,15 +4476,15 @@ describe('Composer editor runtime codec', () => {
     await toolbarAction('ordered-list');
     expect(host.querySelector('ol')).not.toBeNull();
     expect(document.activeElement).toBe(editable);
-    await send({ type: 'COMMAND', payload: { name: 'undo' } });
+    await command({ name: 'undo' });
     expect(host.querySelector('ol')).toBeNull();
-    await send({ type: 'COMMAND', payload: { name: 'redo' } });
+    await command({ name: 'redo' });
     expect(host.querySelector('ol')).not.toBeNull();
     expect(host.querySelector('a[href="https://example.com"]')).not.toBeNull();
 
     editable.focus();
     expect(document.activeElement).toBe(editable);
-    await send({ type: 'COMMAND', payload: { name: 'blur' } });
+    await command({ name: 'blur' });
     expect(document.activeElement).not.toBe(editable);
 
     await toolbarAction('emoji');
@@ -5101,10 +4535,7 @@ describe('Composer editor runtime codec', () => {
       .find((label) => label.textContent?.includes('Ref ID'))
       ?.querySelector<HTMLInputElement>('input');
     expect(refInput?.value).toBe('50000100');
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(refInput, '123456');
-      refInput?.dispatchEvent(new Event('input', { bubbles: true }));
-    });
+    await act(async () => setInputValue(refInput!, '123456'));
     await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Stardust 收款卡片"] .primary')?.click());
     vi.stubGlobal('URL', originalURL);
     const stardustCard = host.querySelector<HTMLElement>('[data-composer-node="nodeseek-stardust"]');
@@ -5134,13 +4565,7 @@ describe('Composer editor runtime codec', () => {
     await act(async () =>
       host.querySelector<HTMLButtonElement>('[aria-label="Stardust 收款卡片"] button[aria-label="关闭"]')?.click()
     );
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'node-capabilities' } });
-    const snapshot = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast(
-        (entry: { type: string; payload?: { requestId?: string } }) =>
-          entry.type === 'SNAPSHOT' && entry.payload?.requestId === 'node-capabilities'
-      );
+    const snapshot = await requestSnapshot('node-capabilities', 'SNAPSHOT');
     expect(snapshot.payload.snapshot.markdown).toContain(':ac01:');
     expect(snapshot.payload.snapshot.markdown).toContain(
       'nsapp://stardust-receive?member_id=54874&ref_id=123456&description=Pay+with+Stardust&diff=1&onetime=false'
@@ -5165,24 +4590,12 @@ describe('Composer editor runtime codec', () => {
     expect(sourceContent.textContent).toContain(':ac02:');
 
     await toolbarAction('ordered-list');
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'source-list' } });
-    const sourceListSnapshot = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast(
-        (entry: { type: string; payload?: { requestId?: string } }) =>
-          entry.type === 'SNAPSHOT' && entry.payload?.requestId === 'source-list'
-      );
+    const sourceListSnapshot = await requestSnapshot('source-list', 'SNAPSHOT');
     expect(sourceListSnapshot.payload.snapshot.markdown).toMatch(/:ac02:\n\n1\. 列表项\n\n/);
     expect(document.activeElement).toBe(sourceContent);
 
     await toolbarAction('table');
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'source-gfm-table' } });
-    const sourceTableSnapshot = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast(
-        (entry: { type: string; payload?: { requestId?: string } }) =>
-          entry.type === 'SNAPSHOT' && entry.payload?.requestId === 'source-gfm-table'
-      );
+    const sourceTableSnapshot = await requestSnapshot('source-gfm-table', 'SNAPSHOT');
     expect(sourceTableSnapshot.payload.snapshot.markdown).toMatch(/\n\n\| 表头 1 \| 表头 2 \|/);
     await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
     expect(host.querySelector('table')).not.toBeNull();
@@ -5218,8 +4631,8 @@ describe('Composer editor runtime codec', () => {
   it('reuses the emoji lookup for rich previews and honors a new catalog', async () => {
     const first = { name: 'smile', url: 'https://linux.do/first.png' };
     const duplicate = { name: first.name, url: 'https://linux.do/second.png' };
-    const { host, send } = await mountRuntime({ markdown: ':smile:', discourseEmoji: [first, duplicate] });
-    const editor = host.querySelector<HTMLElement & { editor: Editor }>('.composer-document')!.editor;
+    const { host, command } = await mountRuntime({ markdown: ':smile:', discourseEmoji: [first, duplicate] });
+    const editor = editorDocument(host).editor;
     const storage: unknown = Reflect.get(editor.storage, 'forumExpression');
     if (!storage || typeof storage !== 'object' || !('config' in storage)) {
       throw new Error('Expected the mounted expression extension');
@@ -5241,27 +4654,23 @@ describe('Composer editor runtime codec', () => {
     expect(currentImages().map((image) => image.src)).toEqual([first.url, first.url]);
     expect(scanCatalog).not.toHaveBeenCalled();
 
-    await send({ type: 'COMMAND', payload: { name: 'set-discourse-emoji', discourseEmoji: [duplicate] } });
+    await command({ name: 'set-discourse-emoji', discourseEmoji: [duplicate] });
     expect(currentImages().map((image) => image.src)).toEqual([duplicate.url, duplicate.url]);
   });
 
   it('takes a linux.do snapshot without walking the document for NodeSeek polls', async () => {
     const markdown = '普通段落';
-    const { host, postMessage, send } = await mountRuntime({ markdown });
-    const editor = host.querySelector<HTMLElement & { editor: Editor }>('.composer-document')!.editor;
+    const { host, requestSnapshot } = await mountRuntime({ markdown });
+    const editor = editorDocument(host).editor;
     const walkDocument = vi.spyOn(editor.state.doc, 'descendants');
 
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'linuxdo-no-poll-traversal' } });
-
-    const message = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast((event) => event.type === 'SNAPSHOT' && event.payload.requestId === 'linuxdo-no-poll-traversal');
+    const message = await requestSnapshot('linuxdo-no-poll-traversal', 'SNAPSHOT');
     expect(message?.payload.snapshot).toMatchObject({ markdown, pendingNodeSeekPolls: [] });
     expect(walkDocument).not.toHaveBeenCalled();
   });
 
   it('keeps table commands contextual and the document strict GFM', async () => {
-    const { host, postMessage, send, toolbarAction, toolbarState } = await mountRuntime({
+    const { host, replyFor, send, toolbarAction, toolbarState } = await mountRuntime({
       nodeSeekMemberId: null,
       runtimeStyle: true,
       site: 'nodeseek'
@@ -5343,12 +4752,7 @@ describe('Composer editor runtime codec', () => {
         })
       );
     });
-    const snapshot = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast(
-        (entry: { type: string; payload?: { requestId?: string } }) =>
-          entry.type === 'SNAPSHOT' && entry.payload?.requestId === 'gfm-table'
-      );
+    const snapshot = replyFor('gfm-table', 'SNAPSHOT');
     expect(snapshot.payload.snapshot.markdown).toContain(':---:');
 
     await send({ type: 'SET_MODE', payload: { mode: 'source' } });
@@ -5356,37 +4760,14 @@ describe('Composer editor runtime codec', () => {
     await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
     expect(document.querySelector('[role="toolbar"][aria-label="表格操作"]')).not.toBeNull();
 
-    await send({
-      type: 'INIT',
-      payload: {
-        site: 'nodeseek',
-        intentKind: 'reply',
-        markdown: '',
-        pendingNodeSeekPolls: [],
-        mode: 'rich',
-        discourseEmoji: [],
-        theme: {
-          dark: false,
-          ink: '#111111',
-          muted: '#666666',
-          surface: '#ffffff',
-          surface2: '#f5f5f5',
-          line: '#dddddd',
-          primary: '#1267d6',
-          primarySoft: '#e8f2ff',
-          danger: '#b3261e',
-          fontScale: 1,
-          uiFontScale: 1
-        }
-      }
-    });
+    await send(initMessage({ site: 'nodeseek', discourseEmoji: [] }));
     expect(document.querySelector('[role="toolbar"][aria-label="表格操作"]')).toBeNull();
     expect(toolbarState().table).toBe(false);
     expect(host.querySelector('table')).toBeNull();
   });
 
   it('runs LinuxDo business tools from native toolbar commands', async () => {
-    const { host, postMessage, send, toolbarAction } = await mountRuntime({
+    const { host, command, requestSnapshot, toolbarAction } = await mountRuntime({
       markdown: 'draft :grinning_face:',
       runtimeStyle: true,
       theme: { ...TEST_THEME, fontScale: 1.3 }
@@ -5394,12 +4775,9 @@ describe('Composer editor runtime codec', () => {
     const existingExpression = host.querySelector<HTMLElement>('[data-composer-node="forum-expression"]');
     expect(existingExpression?.querySelector('img')).toBeNull();
 
-    await send({
-      type: 'COMMAND',
-      payload: {
-        name: 'set-discourse-emoji',
-        discourseEmoji: [{ name: 'grinning_face', url: 'https://linux.do/images/emoji/grinning-face.png' }]
-      }
+    await command({
+      name: 'set-discourse-emoji',
+      discourseEmoji: [{ name: 'grinning_face', url: 'https://linux.do/images/emoji/grinning-face.png' }]
     });
     expect(host.querySelector('[data-composer-node="forum-expression"]')).toBe(existingExpression);
     expect(existingExpression?.querySelector('img')?.getAttribute('src')).toBe(
@@ -5440,13 +4818,7 @@ describe('Composer editor runtime codec', () => {
     });
     expect(host.querySelector('table')).toBeNull();
 
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'linuxdo-capabilities' } });
-    const snapshot = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast(
-        (entry: { type: string; payload?: { requestId?: string } }) =>
-          entry.type === 'SNAPSHOT' && entry.payload?.requestId === 'linuxdo-capabilities'
-      );
+    const snapshot = await requestSnapshot('linuxdo-capabilities', 'SNAPSHOT');
     expect(snapshot.payload.snapshot.markdown).toContain(':grinning_face:');
 
     await toolbarAction('private');
@@ -5463,7 +4835,7 @@ describe('Composer editor runtime codec', () => {
   });
 
   it('keeps adjacent private blocks and returns insertion to trailing text', async () => {
-    const { host, postMessage, send, toolbarAction } = await mountRuntime();
+    const { host, command, requestSnapshot, toolbarAction } = await mountRuntime();
 
     await toolbarAction('private');
     await act(async () =>
@@ -5477,15 +4849,8 @@ describe('Composer editor runtime codec', () => {
         .find((button) => button.textContent === 'Spoiler')
         ?.click()
     );
-    await send({ type: 'COMMAND', payload: { name: 'insert-markdown', markdown: '尾部文字' } });
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'private-blocks' } });
-
-    const snapshot = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast(
-        (entry: { type: string; payload?: { requestId?: string } }) =>
-          entry.type === 'SNAPSHOT' && entry.payload?.requestId === 'private-blocks'
-      );
+    await command({ name: 'insert-markdown', markdown: '尾部文字' });
+    const snapshot = await requestSnapshot('private-blocks', 'SNAPSHOT');
     expect(snapshot.payload.snapshot.markdown).toContain('[details="详情"]');
     expect(snapshot.payload.snapshot.markdown).toContain('[spoiler]');
     expect(snapshot.payload.snapshot.markdown).toContain('尾部文字');
@@ -5493,59 +4858,40 @@ describe('Composer editor runtime codec', () => {
   });
 
   it('excludes rich-to-source synchronization from CodeMirror undo', async () => {
-    const { postMessage, send } = await mountRuntime({ markdown: '保留正文' });
+    const { send, command, requestSnapshot } = await mountRuntime({ markdown: '保留正文' });
 
     await send({ type: 'SET_MODE', payload: { mode: 'source' } });
-    await send({ type: 'COMMAND', payload: { name: 'undo' } });
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'source-undo' } });
-    const snapshot = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast(
-        (entry: { type: string; payload?: { requestId?: string } }) =>
-          entry.type === 'SNAPSHOT' && entry.payload?.requestId === 'source-undo'
-      );
+    await command({ name: 'undo' });
+    const snapshot = await requestSnapshot('source-undo', 'SNAPSHOT');
     expect(snapshot.payload.snapshot.markdown).toBe('保留正文');
 
-    await send({ type: 'COMMAND', payload: { name: 'insert-markdown', markdown: '新增' } });
-    await send({ type: 'COMMAND', payload: { name: 'undo' } });
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'source-user-undo' } });
-    const userUndoSnapshot = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast(
-        (entry: { type: string; payload?: { requestId?: string } }) =>
-          entry.type === 'SNAPSHOT' && entry.payload?.requestId === 'source-user-undo'
-      );
+    await command({ name: 'insert-markdown', markdown: '新增' });
+    await command({ name: 'undo' });
+    const userUndoSnapshot = await requestSnapshot('source-user-undo', 'SNAPSHOT');
     expect(userUndoSnapshot.payload.snapshot.markdown).toBe('保留正文');
   });
 
   it('loads the searchable LinuxDo group chooser and derives a truthful poll card', async () => {
-    const { host, postMessage, send, toolbarAction } = await mountRuntime();
+    const { host, posted, send, respondTo, requestSnapshot, toolbarAction } = await mountRuntime();
 
     await toolbarAction('poll');
-    const request = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast(
-        (entry: { type: string; payload?: { action?: string } }) =>
-          entry.type === 'REQUEST_HOST_ACTION' && entry.payload?.action === 'load-linuxdo-poll-capabilities'
-      );
+    const request = posted().findLast(
+      (entry: { type: string; payload?: { action?: string } }) =>
+        entry.type === 'REQUEST_HOST_ACTION' && entry.payload?.action === 'load-linuxdo-poll-capabilities'
+    );
     expect(request).toBeDefined();
-    await send({
-      type: 'COMMAND',
-      payload: {
-        name: 'host-action-result',
-        requestId: request.payload.requestId,
-        result: {
-          groups: [
-            { id: 10, name: 'staff', displayName: '管理人员' },
-            { id: 11, name: 'trust_level_1', displayName: '信任级别 1' },
-            { id: 12, name: 'designers', displayName: '设计团队' }
-          ],
-          canUseStaffResults: false,
-          maxOptions: 2,
-          defaultPublic: true,
-          canCreate: true,
-          minTrust: 1
-        }
+    await respondTo(request, {
+      result: {
+        groups: [
+          { id: 10, name: 'staff', displayName: '管理人员' },
+          { id: 11, name: 'trust_level_1', displayName: '信任级别 1' },
+          { id: 12, name: 'designers', displayName: '设计团队' }
+        ],
+        canUseStaffResults: false,
+        maxOptions: 2,
+        defaultPublic: true,
+        canCreate: true,
+        minTrust: 1
       }
     });
 
@@ -5558,10 +4904,7 @@ describe('Composer editor runtime codec', () => {
     await act(async () => groupTrigger?.click());
     const search = document.querySelector<HTMLInputElement>('input[aria-label="搜索允许用户组"]');
     expect(search).not.toBeNull();
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(search, '信任');
-      search?.dispatchEvent(new Event('input', { bubbles: true }));
-    });
+    await act(async () => setInputValue(search!, '信任'));
     const groupOption = document.querySelector<HTMLButtonElement>('button[aria-label="选择用户组 信任级别 1"]');
     expect(groupOption).not.toBeNull();
     expect(groupOption?.textContent).toContain('信任级别 1');
@@ -5576,19 +4919,12 @@ describe('Composer editor runtime codec', () => {
 
     const title = builder.querySelector<HTMLInputElement>('input[aria-label="投票标题"]');
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(title, '真实标题');
-      title?.dispatchEvent(new Event('input', { bubbles: true }));
+      setInputValue(title!, '真实标题');
       builder.querySelector<HTMLButtonElement>('.primary')?.click();
       await new Promise(requestAnimationFrame);
     });
     expect(host.querySelector('[data-composer-node="forum-private-block"]')?.textContent).toContain('真实标题');
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'linuxdo-poll' } });
-    const snapshot = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast(
-        (entry: { type: string; payload?: { requestId?: string } }) =>
-          entry.type === 'SNAPSHOT' && entry.payload?.requestId === 'linuxdo-poll'
-      );
+    const snapshot = await requestSnapshot('linuxdo-poll', 'SNAPSHOT');
     expect(snapshot.payload.snapshot.markdown).toContain('groups=trust_level_1');
     expect(snapshot.payload.snapshot.markdown).toContain('public=true');
     await send({ type: 'SET_MODE', payload: { mode: 'source' } });
@@ -5596,49 +4932,37 @@ describe('Composer editor runtime codec', () => {
     expect(host.querySelector('[data-composer-node="forum-private-block"]')?.textContent).toContain('真实标题');
     await toolbarAction('poll');
     expect(
-      postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .filter(
-          (entry: { type: string; payload?: { action?: string } }) =>
-            entry.type === 'REQUEST_HOST_ACTION' && entry.payload?.action === 'load-linuxdo-poll-capabilities'
-        )
+      posted().filter(
+        (entry: { type: string; payload?: { action?: string } }) =>
+          entry.type === 'REQUEST_HOST_ACTION' && entry.payload?.action === 'load-linuxdo-poll-capabilities'
+      )
     ).toHaveLength(2);
   });
 
   it('retries a failed LinuxDo group load through the current host request', async () => {
-    const { host, postMessage, send, toolbarAction } = await mountRuntime();
+    const { host, posted, respondTo, toolbarAction } = await mountRuntime();
     const groupRequests = () =>
-      postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .filter(
-          (entry: { type: string; payload?: { action?: string } }) =>
-            entry.type === 'REQUEST_HOST_ACTION' && entry.payload?.action === 'load-linuxdo-poll-capabilities'
-        );
+      posted().filter(
+        (entry: { type: string; payload?: { action?: string } }) =>
+          entry.type === 'REQUEST_HOST_ACTION' && entry.payload?.action === 'load-linuxdo-poll-capabilities'
+      );
     await toolbarAction('poll');
     const [firstRequest] = groupRequests();
-    await send({
-      type: 'COMMAND',
-      payload: { name: 'host-action-result', requestId: firstRequest.payload.requestId, error: '读取失败' }
-    });
+    await respondTo(firstRequest, { error: '读取失败' });
     await act(async () =>
       host.querySelector<HTMLButtonElement>('[aria-label="LinuxDo 投票"] .inline-retry button')?.click()
     );
     const requests = groupRequests();
     expect(requests).toHaveLength(2);
     expect(requests[1].payload.requestId).not.toBe(firstRequest.payload.requestId);
-    await send({
-      type: 'COMMAND',
-      payload: {
-        name: 'host-action-result',
-        requestId: requests[1].payload.requestId,
-        result: {
-          groups: [{ id: 12, name: 'designers', displayName: '设计团队' }],
-          canUseStaffResults: false,
-          maxOptions: 2,
-          defaultPublic: true,
-          canCreate: true,
-          minTrust: 1
-        }
+    await respondTo(requests[1], {
+      result: {
+        groups: [{ id: 12, name: 'designers', displayName: '设计团队' }],
+        canUseStaffResults: false,
+        maxOptions: 2,
+        defaultPublic: true,
+        canCreate: true,
+        minTrust: 1
       }
     });
     const builder = host.querySelector<HTMLElement>('[role="dialog"][aria-label="LinuxDo 投票"]')!;
@@ -5651,36 +4975,40 @@ describe('Composer editor runtime codec', () => {
     expect(groupTrigger.textContent).toContain('设计团队');
   });
 
-  it('asks the host for current poll rules when reopening and permits editing an existing poll', async () => {
-    const markdown = '[poll type=regular results=always public=true]\n# Existing\n* Alpha\n* Beta\n[/poll]';
-    const { host, postMessage, send, toolbarAction } = await mountRuntime({ markdown });
+  it('asks the host for current poll rules when reopening and preserves restricted settings on existing polls', async () => {
+    const markdown =
+      '[poll type=regular results=staff_only chartType=pie public=true]\n# Existing\n* Alpha\n* Beta\n[/poll]';
+    const { host, posted, send, respondTo, toolbarAction } = await mountRuntime({ markdown });
     const groupRequests = () =>
-      postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .filter(
-          (entry) => entry.type === 'REQUEST_HOST_ACTION' && entry.payload?.action === 'load-linuxdo-poll-capabilities'
-        );
+      posted().filter(
+        (entry) => entry.type === 'REQUEST_HOST_ACTION' && entry.payload?.action === 'load-linuxdo-poll-capabilities'
+      );
     const answer = async (canCreate: boolean, defaultPublic: boolean) =>
-      send({
-        type: 'COMMAND',
-        payload: {
-          name: 'host-action-result',
-          requestId: groupRequests().at(-1).payload.requestId,
-          result: { groups: [], canUseStaffResults: false, canCreate, defaultPublic }
-        }
+      respondTo(groupRequests().at(-1), {
+        result: { groups: [], canUseStaffResults: false, canCreate, defaultPublic }
       });
     await toolbarAction('poll');
     await answer(true, false);
     await send({ type: 'SET_MODE', payload: { mode: 'source' } });
     await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
-    const document = host.querySelector<HTMLElement>('.composer-document') as HTMLElement & { editor: Editor };
-    await act(async () => document.editor.commands.setNodeSelection(0));
+    const composer = host.querySelector<HTMLElement>('.composer-document') as HTMLElement & { editor: Editor };
+    await act(async () => composer.editor.commands.setNodeSelection(0));
     await toolbarAction('poll');
     expect(groupRequests()).toHaveLength(2);
     await answer(false, false);
     const panel = host.querySelector<HTMLElement>('[role="dialog"][aria-label="LinuxDo 投票"]')!;
     expect(panel.querySelector<HTMLButtonElement>('.primary')?.disabled).toBe(false);
     expect(panel.querySelector<HTMLSelectElement>('select')?.value).toBe('true');
+    const results = panel.querySelector<HTMLButtonElement>('button[aria-label="结果显示"]')!;
+    expect(results.textContent).toContain('仅 Staff');
+    await act(async () => results.click());
+    expect(document.querySelector('button[aria-label="始终可见"]')).not.toBeNull();
+    expect(document.querySelector('button[aria-label="仅 Staff"]')).toBeNull();
+    await act(async () => results.click());
+    const chart = panel.querySelector<HTMLButtonElement>('button[aria-label="图表"]')!;
+    expect(chart.textContent).toContain('饼图');
+    await act(async () => chart.click());
+    await clickButton(document, 'button[aria-label="柱状图"]');
     await act(async () => {
       panel.querySelector<HTMLButtonElement>('.primary')?.click();
       await new Promise(requestAnimationFrame);
@@ -5688,6 +5016,9 @@ describe('Composer editor runtime codec', () => {
     const blocks = host.querySelectorAll('[data-composer-node="forum-private-block"]');
     expect(blocks).toHaveLength(1);
     expect(blocks[0]?.textContent).toContain('Existing');
+    const updated = composer.editor.state.doc.firstChild?.attrs.raw;
+    expect(updated).toContain('results=staff_only');
+    expect(updated).toContain('chartType=bar');
     expect(host.querySelector('[role="dialog"][aria-label="LinuxDo 投票"]')).toBeNull();
   });
 
@@ -5719,10 +5050,7 @@ describe('Composer editor runtime codec', () => {
     expect(panel.querySelector<HTMLImageElement>('button[aria-label="emoji 000"] img')).toBe(firstImage);
 
     const search = panel.querySelector<HTMLInputElement>('input[aria-label="搜索 Emoji"]')!;
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(search, 'emoji_249');
-      search.dispatchEvent(new Event('input', { bubbles: true }));
-    });
+    await act(async () => setInputValue(search!, 'emoji_249'));
     expect(panel.querySelector('button[aria-label="emoji 249"]')).not.toBeNull();
   });
 
@@ -5731,33 +5059,29 @@ describe('Composer editor runtime codec', () => {
     { order: 'old-first', outcome: 'failure' },
     { order: 'new-first', outcome: 'success' }
   ] as const)('keeps the latest template request owned when $outcome settles $order', async ({ order, outcome }) => {
-    const { host, postMessage, send, toolbarAction } = await mountRuntime();
+    const { host, posted, respondTo, toolbarAction } = await mountRuntime();
     const requests = () =>
-      postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .filter((event) => event.type === 'REQUEST_HOST_ACTION' && event.payload.action === 'load-linuxdo-templates');
+      posted().filter(
+        (event) => event.type === 'REQUEST_HOST_ACTION' && event.payload.action === 'load-linuxdo-templates'
+      );
     await toolbarAction('templates');
     await toolbarAction('templates');
     expect(requests()).toHaveLength(2);
     const respond = (index: number, old = false) =>
-      send({
-        type: 'COMMAND',
-        payload: {
-          name: 'host-action-result',
-          requestId: requests()[index].payload.requestId,
-          ...(old && outcome === 'failure'
-            ? { error: '较早读取失败' }
-            : {
-                result: {
-                  templates: [
-                    old
-                      ? { id: 'old', title: '早一轮模板', content: '旧正文' }
-                      : { id: 'new', title: '最新模板', content: '新正文' }
-                  ]
-                }
-              })
-        }
-      });
+      respondTo(
+        requests()[index],
+        old && outcome === 'failure'
+          ? { error: '较早读取失败' }
+          : {
+              result: {
+                templates: [
+                  old
+                    ? { id: 'old', title: '早一轮模板', content: '旧正文' }
+                    : { id: 'new', title: '最新模板', content: '新正文' }
+                ]
+              }
+            }
+      );
     if (order === 'new-first') {
       await respond(1);
       expect(host.textContent).toContain('最新模板');
@@ -5779,9 +5103,13 @@ describe('Composer editor runtime codec', () => {
   it.each(['source', 'rich'] as const)(
     'keeps a failed %s document out of new-epoch snapshots and recovers only after explicit INIT',
     async (mode) => {
-      const { host, postMessage, send } = await mountRuntime({ mode, markdown: '原文档正文', documentEpoch: 1 });
-      const source = mode === 'source' ? EditorView.findFromDOM(host.querySelector('.cm-editor')!)! : null;
-      const editor = host.querySelector<HTMLElement & { editor: Editor }>('.composer-document')!.editor;
+      const { host, postMessage, posted, send, requestSnapshot } = await mountRuntime({
+        mode,
+        markdown: '原文档正文',
+        documentEpoch: 1
+      });
+      const source = mode === 'source' ? sourceView(host) : null;
+      const editor = editorDocument(host).editor;
       if (source)
         await act(async () => source.dispatch({ changes: { from: source.state.doc.length, insert: '待保存编辑' } }));
       else await act(async () => editor.view.dispatch(editor.state.tr.insertText('待保存编辑', 2)));
@@ -5801,18 +5129,7 @@ describe('Composer editor runtime codec', () => {
         restore = () => failure.mockRestore();
       }
       try {
-        await send({
-          type: 'INIT',
-          payload: {
-            documentEpoch: 2,
-            site: 'linuxdo',
-            intentKind: 'reply',
-            markdown: '新文档正文',
-            pendingNodeSeekPolls: [],
-            mode,
-            theme: TEST_THEME
-          }
-        });
+        await send(initMessage({ documentEpoch: 2, markdown: '新文档正文', mode }));
       } finally {
         restore();
       }
@@ -5827,42 +5144,29 @@ describe('Composer editor runtime codec', () => {
       expect.soft(source ? source.state.doc.toString() : editor.getMarkdown()).toBe(inactiveMarkdown);
       await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'inactive-document' } });
       await act(async () => new Promise((resolve) => window.setTimeout(resolve, 650)));
-      const afterFailure = postMessage.mock.calls.slice(since).map(([raw]) => JSON.parse(String(raw)));
+      const afterFailure = posted(since);
       expect.soft(afterFailure.filter((event) => event.type === 'SNAPSHOT')).toEqual([]);
       expect.soft(afterFailure.filter((event) => event.type === 'READY')).toHaveLength(0);
-      await send({
-        type: 'INIT',
-        payload: {
-          documentEpoch: 3,
-          site: 'linuxdo',
-          intentKind: 'reply',
-          markdown: '显式重试新正文',
-          pendingNodeSeekPolls: [],
-          mode,
-          theme: TEST_THEME
-        }
-      });
-      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'recovered-document' } });
-      const recovered = postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .findLast((event) => event.payload?.requestId === 'recovered-document');
+      await send(initMessage({ documentEpoch: 3, markdown: '显式重试新正文', mode }));
+      const recovered = await requestSnapshot('recovered-document');
       expect(recovered.payload.documentEpoch).toBe(3);
       expect(recovered.payload.snapshot).toMatchObject({ markdown: '显式重试新正文', revision: 0 });
       if (source)
         await act(async () => source.dispatch({ changes: { from: source.state.doc.length, insert: '后续输入' } }));
       else await act(async () => editor.view.dispatch(editor.state.tr.insertText('后续输入', 2)));
-      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'after-recovery-edit' } });
-      const edited = postMessage.mock.calls
-        .map(([raw]) => JSON.parse(String(raw)))
-        .findLast((event) => event.payload?.requestId === 'after-recovery-edit');
+      const edited = await requestSnapshot('after-recovery-edit');
       expect(edited.payload.snapshot.revision).toBe(1);
       expect(edited.payload.snapshot.markdown).toContain('后续输入');
     }
   );
 
   it('retires a pending old-document autosnapshot before a replacement becomes ready', async () => {
-    const { host, send, postMessage } = await mountRuntime({ mode: 'source', markdown: '原正文', documentEpoch: 1 });
-    const source = EditorView.findFromDOM(host.querySelector('.cm-editor')!)!;
+    const { host, postMessage, posted, send } = await mountRuntime({
+      mode: 'source',
+      markdown: '原正文',
+      documentEpoch: 1
+    });
+    const source = sourceView(host);
     const schedule = vi.spyOn(window, 'setTimeout');
     const clear = vi.spyOn(window, 'clearTimeout');
     await act(async () => source.dispatch({ changes: { from: source.state.doc.length, insert: '旧输入' } }));
@@ -5871,18 +5175,7 @@ describe('Composer editor runtime codec', () => {
       expect(index).toBeGreaterThanOrEqual(0);
       return { handle: schedule.mock.results[index]!.value, callback: schedule.mock.calls[index]![0] };
     });
-    await send({
-      type: 'INIT',
-      payload: {
-        documentEpoch: 2,
-        site: 'linuxdo',
-        intentKind: 'reply',
-        markdown: '替换正文',
-        pendingNodeSeekPolls: [],
-        mode: 'source',
-        theme: TEST_THEME
-      }
-    });
+    await send(initMessage({ documentEpoch: 2, markdown: '替换正文', mode: 'source' }));
     pendingTimers.forEach(({ handle }) => expect(clear).toHaveBeenCalledWith(handle));
     const since = postMessage.mock.calls.length;
     await act(async () => {
@@ -5893,33 +5186,25 @@ describe('Composer editor runtime codec', () => {
       });
     });
     await act(async () => new Promise((resolve) => window.setTimeout(resolve, 650)));
-    const inherited = postMessage.mock.calls.slice(since).map(([raw]) => JSON.parse(String(raw)));
+    const inherited = posted(since);
     expect(inherited.filter((event) => event.type === 'SNAPSHOT' || event.type === 'STATE_CHANGED')).toEqual([]);
     await act(async () => source.dispatch({ changes: { from: source.state.doc.length, insert: '新输入' } }));
     await act(async () => new Promise((resolve) => window.setTimeout(resolve, 650)));
-    const current = postMessage.mock.calls
-      .slice(since)
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast((event) => event.type === 'SNAPSHOT');
+    const current = posted(since).findLast((event) => event.type === 'SNAPSHOT');
     expect(current.payload).toMatchObject({ documentEpoch: 2, snapshot: { markdown: '替换正文新输入', revision: 1 } });
   });
 
   it('settles a template bridge dispatch failure through the existing request error path', async () => {
-    const { host, postMessage, send, toolbarAction } = await mountRuntime();
+    const { host, postMessage, requestsFor, command, respondTo, toolbarAction } = await mountRuntime();
     await toolbarAction('templates');
-    const request = postMessage.mock.calls
-      .map(([raw]) => JSON.parse(String(raw)))
-      .findLast((event) => event.payload?.action === 'load-linuxdo-templates');
-    await send({
-      type: 'COMMAND',
-      payload: { name: 'host-action-result', requestId: request.payload.requestId, result: { templates: [] } }
-    });
+    const request = requestsFor('load-linuxdo-templates').at(-1);
+    await respondTo(request, { result: { templates: [] } });
     postMessage.mockImplementation((raw) => {
       const message = JSON.parse(String(raw));
       if (message.type === 'REQUEST_HOST_ACTION' && message.payload.action === 'load-linuxdo-templates')
         throw new Error('模板桥接不可用');
     });
-    await send({ type: 'COMMAND', payload: { name: 'toolbar-action', documentEpoch: 0, action: 'templates' } });
+    await command({ name: 'toolbar-action', documentEpoch: 0, action: 'templates' });
     expect(host.querySelector('.error')?.textContent).toBe('模板桥接不可用');
     expect(host.textContent).not.toContain('正在读取模板…');
   });

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { TopicCreationContext, TopicDraft, TopicTagSearchResult } from '@/domain/forum/topicComposer';
 import { errorMessage } from '@/platform/network/errors';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
@@ -27,8 +27,12 @@ export function useTopicTagSearch({
   query: string;
   search: (query: string, signal: AbortSignal) => Promise<TopicTagSearchResult | undefined>;
 }) {
-  const scope = JSON.stringify([draft?.id, draft?.identityKey, draft?.categoryId, query]);
-  const selection = JSON.stringify(draft?.source === 'linuxdo' ? draft.tags : []);
+  const scope = useMemo(
+    () => JSON.stringify([draft?.id, draft?.identityKey, draft?.categoryId, query]),
+    [draft?.id, draft?.identityKey, draft?.categoryId, query]
+  );
+  const tags = draft?.source === 'linuxdo' ? draft.tags : undefined;
+  const selection = useMemo(() => JSON.stringify(tags ?? []), [tags]);
   const currentSelection = useCommittedRef(selection);
   const [state, setState] = useState<TagSearchObservation>({ phase: 'empty' });
   const current = state.phase !== 'empty' && state.context === context && state.scope === scope;

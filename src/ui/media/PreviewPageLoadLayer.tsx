@@ -4,30 +4,25 @@ import { Platform, StyleSheet, type ImageURISource } from 'react-native';
 import { Image as ExpoImage, type ImageLoadEventData, type ImageProgressEventData } from 'expo-image';
 
 import { compatibleImageRequestIdentity, type CompatibleSvgArtifact } from '@/platform/media/compatibleImageSources';
+import type { ImagePreviewItem } from '@/platform/media/imagePreviewCatalog';
 import { useImageLoadDiagnostics } from '@/platform/media/imageLoadDiagnostics';
 import { type PreviewBitmapDecodeTarget, withPreviewBitmapDecodeTarget } from '@/platform/media/previewBitmapBudget';
 
 export function PreviewPageLoadLayer({
   active,
-  activeAnimatedArtifact,
-  animatedSvgPosterReady,
-  animatedSvgZoomSuspended,
+  showSvgDocument,
+  showContinuityPoster,
   cacheSvgInHardwareLayer,
   displaySource,
-  displayUri,
+  item,
   decodeTarget,
   index,
   knownArtifact,
   mediaSessionIdentity,
-  originalUri,
   originalSource,
-  readySvgViewIdentity,
+  requestIdentity,
   retryVersion,
   sourceIdentity,
-  svgViewIdentity,
-  showDisplayUnderlay,
-  onAnimatedPosterDisplay,
-  onAnimatedPosterError,
   onDisplay,
   onError,
   onLoad,
@@ -37,114 +32,68 @@ export function PreviewPageLoadLayer({
   onProgress
 }: {
   active: boolean;
-  activeAnimatedArtifact: CompatibleSvgArtifact | null;
-  animatedSvgPosterReady: boolean;
-  animatedSvgZoomSuspended: boolean;
+  showSvgDocument: boolean;
+  showContinuityPoster: boolean;
   cacheSvgInHardwareLayer: boolean;
-  displaySource: ImageURISource;
-  displayUri: string;
+  displaySource: ImageURISource | null;
+  item: ImagePreviewItem;
   decodeTarget: PreviewBitmapDecodeTarget;
   index: number;
   knownArtifact: CompatibleSvgArtifact | null;
   mediaSessionIdentity: string;
-  originalUri: string;
   originalSource: ImageURISource;
-  readySvgViewIdentity: string;
+  requestIdentity: string;
   retryVersion: number;
   sourceIdentity: string;
-  svgViewIdentity: string;
-  showDisplayUnderlay: boolean;
-  onAnimatedPosterDisplay: () => void;
-  onAnimatedPosterError: () => void;
   onDisplay: () => void;
   onError: (diagnosticSource: ImageURISource) => void;
   onLoad: (event: ImageLoadEventData) => void;
   onLoadStart: () => void;
   onPosterDisplay: () => void;
-  onPosterError: () => void;
+  onPosterError: (artifact: CompatibleSvgArtifact) => void;
   onProgress: (event: ImageProgressEventData) => void;
 }) {
-  const boundedAnimatedPosterSource = useMemo(
+  const source = knownArtifact?.posterSource ?? originalSource;
+  const boundedSource = useMemo(() => withPreviewBitmapDecodeTarget(source, decodeTarget), [source, decodeTarget]);
+  const diagnostic = useImageLoadDiagnostics(boundedSource, retryVersion, 'glide', true, item.originalUri);
+  const underlay = useMemo(
     () =>
-      activeAnimatedArtifact ? withPreviewBitmapDecodeTarget(activeAnimatedArtifact.posterSource, decodeTarget) : null,
-    [activeAnimatedArtifact, decodeTarget]
-  );
-  const boundedKnownPosterSource = useMemo(
-    () => (knownArtifact ? withPreviewBitmapDecodeTarget(knownArtifact.posterSource, decodeTarget) : null),
-    [decodeTarget, knownArtifact]
-  );
-  const boundedDisplaySource = useMemo(
-    () => withPreviewBitmapDecodeTarget(displaySource, decodeTarget),
+      displaySource && {
+        source: withPreviewBitmapDecodeTarget(displaySource, decodeTarget),
+        identity: compatibleImageRequestIdentity(displaySource)
+      },
     [decodeTarget, displaySource]
   );
-  const boundedOriginalSource = useMemo(
-    () => withPreviewBitmapDecodeTarget(originalSource, decodeTarget),
-    [decodeTarget, originalSource]
-  );
-  const displaySourceIdentity = useMemo(() => compatibleImageRequestIdentity(displaySource), [displaySource]);
-  const originalSourceIdentity = useMemo(() => compatibleImageRequestIdentity(originalSource), [originalSource]);
-  const displayUnderlayVisible = showDisplayUnderlay && displayUri !== originalUri;
-  const diagnostic = useImageLoadDiagnostics(
-    boundedAnimatedPosterSource || boundedKnownPosterSource || boundedOriginalSource,
-    retryVersion,
-    'glide',
-    true,
-    originalUri
-  );
-
-  if (activeAnimatedArtifact) {
-    return (
-      <ExpoImage
-        allowDownscaling
-        key="continuity-poster"
-        testID={
-          animatedSvgZoomSuspended || readySvgViewIdentity !== svgViewIdentity
-            ? `preview-continuity-${index}`
-            : undefined
-        }
-        cachePolicy={activeAnimatedArtifact.noStore ? 'none' : 'disk'}
-        contentFit="contain"
-        pointerEvents="none"
-        priority="high"
-        recyclingKey={`${mediaSessionIdentity}:${sourceIdentity}:${activeAnimatedArtifact.posterRevision}:continuity`}
-        source={boundedAnimatedPosterSource!}
-        style={[
-          StyleSheet.absoluteFill,
-          readySvgViewIdentity === svgViewIdentity && (!animatedSvgZoomSuspended || !animatedSvgPosterReady)
-            ? styles.hiddenMedia
-            : null
-        ]}
-        onDisplay={() => {
-          diagnostic.displayed();
-          onAnimatedPosterDisplay();
-        }}
-        onError={(error) => {
-          diagnostic.failed(error);
-          onAnimatedPosterError();
-        }}
-      />
-    );
-  }
 
   if (knownArtifact) {
+    const animated = active && knownArtifact.animated;
+    const testID = animated
+      ? showContinuityPoster
+        ? `preview-continuity-${index}`
+        : undefined
+      : `preview-svg-poster-${index}`;
+    const posterKey = `${mediaSessionIdentity}:${sourceIdentity}:${knownArtifact.posterRevision}`;
     return (
       <ExpoImage
-        key="static-poster"
+        key={animated ? 'continuity-poster' : 'static-poster'}
         allowDownscaling
-        testID={`preview-svg-poster-${index}`}
+        testID={testID}
         cachePolicy={knownArtifact.noStore ? 'none' : 'disk'}
         contentFit="contain"
+        pointerEvents={animated ? 'none' : undefined}
         priority={active ? 'high' : 'low'}
-        recyclingKey={`${mediaSessionIdentity}:${sourceIdentity}:${knownArtifact.posterRevision}:poster`}
-        source={boundedKnownPosterSource!}
-        style={StyleSheet.absoluteFill}
+        recyclingKey={`${posterKey}:${animated ? 'continuity' : 'poster'}`}
+        source={boundedSource}
+        style={
+          animated ? [StyleSheet.absoluteFill, showSvgDocument ? styles.hiddenMedia : null] : StyleSheet.absoluteFill
+        }
         onDisplay={() => {
           diagnostic.displayed();
           onPosterDisplay();
         }}
         onError={(error) => {
           diagnostic.failed(error);
-          onPosterError();
+          onPosterError(knownArtifact);
         }}
       />
     );
@@ -156,28 +105,28 @@ export function PreviewPageLoadLayer({
         allowDownscaling
         key="display-underlay"
         cacheSvgInHardwareLayer={Platform.OS === 'android' ? cacheSvgInHardwareLayer : undefined}
-        testID={displayUnderlayVisible ? `preview-display-underlay-${index}` : `preview-hidden-underlay-owner-${index}`}
-        cachePolicy={isLinuxDoPacketCover(displayUri) ? 'none' : 'disk'}
+        testID={underlay ? `preview-display-underlay-${index}` : `preview-hidden-underlay-owner-${index}`}
+        cachePolicy={isLinuxDoPacketCover(item.displayUri) ? 'none' : 'disk'}
         contentFit="contain"
         pointerEvents="none"
-        priority={displayUnderlayVisible && active ? 'high' : 'low'}
+        priority={underlay && active ? 'high' : 'low'}
         recyclingKey={
-          displayUnderlayVisible
-            ? `${displaySourceIdentity}:${retryVersion}:display-underlay`
+          underlay
+            ? `${underlay.identity}:${retryVersion}:display-underlay`
             : `${mediaSessionIdentity}:empty:display-underlay`
         }
-        source={displayUnderlayVisible ? boundedDisplaySource : null}
-        style={[StyleSheet.absoluteFill, displayUnderlayVisible ? null : styles.hiddenMedia]}
+        source={underlay?.source ?? null}
+        style={[StyleSheet.absoluteFill, underlay ? null : styles.hiddenMedia]}
       />
       <ExpoImage
         allowDownscaling
         key="native-raster"
         cacheSvgInHardwareLayer={Platform.OS === 'android' ? cacheSvgInHardwareLayer : undefined}
         testID={`preview-image-${index}`}
-        cachePolicy={isLinuxDoPacketCover(originalUri) ? 'none' : 'disk'}
+        cachePolicy={isLinuxDoPacketCover(item.originalUri) ? 'none' : 'disk'}
         contentFit="contain"
         priority={active ? 'high' : 'low'}
-        recyclingKey={`${originalSourceIdentity}:${retryVersion}:native`}
+        recyclingKey={`${requestIdentity}:${retryVersion}:native`}
         source={diagnostic.source}
         style={StyleSheet.absoluteFill}
         onDisplay={() => {

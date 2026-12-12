@@ -13,7 +13,7 @@ import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { createAppQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
-import { projectTestAccountSessions, testAccountUser } from '../../helpers/accountSessions';
+import { authenticatedReadPlan, projectTestAccountSessions, testAccountUser } from '../../helpers/accountSessions';
 import { fireEvent, render, waitFor } from '../render';
 
 jest.mock('@/features/more/MoreRouteRuntime', () => ({
@@ -40,14 +40,7 @@ function createRuntime(userId = '42', enabledSessionSources: SessionSite[] = ['l
       nextPage: null
     });
   const gateway: LinuxDoCreditGateway = {
-    getReadPlan: (source, operation) => ({
-      source,
-      operation,
-      state: 'ready',
-      lane: 'authenticated',
-      transport: 'managed-session',
-      cacheScope: 'authenticated:0'
-    }),
+    getReadPlan: authenticatedReadPlan(),
     getLinuxDoCreditAccount,
     getLinuxDoCreditTransactions
   };

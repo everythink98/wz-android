@@ -1,4 +1,4 @@
-import { createSqliteExecutor } from './sqliteExecutor';
+import { createSqliteExecutor, requireSqliteTables, SQLITE_PRAGMAS, sqliteUserVersion } from './sqliteExecutor';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { openDatabaseAsync, type SQLiteDatabase } from 'expo-sqlite';
 import {
@@ -31,7 +31,7 @@ import {
   readReaderMeta,
   readReaderPage,
   readReaderSnapshot,
-  readReaderSnapshotWithRows,
+  readVerifiedSnapshot,
   READER_DATABASE_VERSION,
   removePrivateReaderRecords,
   validatePrivateReaderCleanupInput,
@@ -53,24 +53,18 @@ async function connect() {
   assertUsable();
   const db = await openDatabaseAsync(DATABASE_NAME, { useNewConnection: true });
   try {
-    await db.execAsync(
-      'PRAGMA busy_timeout = 3000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;'
-    );
-    const version = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
-    const userVersion = version?.user_version ?? 0;
+    await db.execAsync(`${SQLITE_PRAGMAS} PRAGMA secure_delete = ON;`);
+    const userVersion = await sqliteUserVersion(db);
     if (userVersion > READER_DATABASE_VERSION) throw new Error('本机资料版本较新，未修改原资料。');
     if (!userVersion) {
       await db.execAsync(readerSchema);
       return { db, userVersion: READER_DATABASE_VERSION };
     }
-    const tables = await db.getAllAsync<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table'");
-    if (
-      ['reader_meta', 'reader_counts', 'reader_records', 'reader_deleted'].some(
-        (name) => !tables.some((table) => table.name === name)
-      )
-    ) {
-      throw new Error('本机数据库不完整，未回退或重置资料。');
-    }
+    await requireSqliteTables(
+      db,
+      ['reader_meta', 'reader_counts', 'reader_records', 'reader_deleted'],
+      '本机数据库不完整，未回退或重置资料。'
+    );
     return { db, userVersion };
   } catch (error) {
     return closeAfterFailure(db, error);
@@ -159,11 +153,6 @@ async function cleanupLegacy(db: SQLiteDatabase) {
     });
     assertUsable();
   }
-}
-
-async function readVerifiedSnapshot(db: SQLiteDatabase) {
-  await readReaderBootstrap(db);
-  return readReaderSnapshotWithRows(db);
 }
 
 async function truncateReaderWal(db: SQLiteDatabase) {
@@ -385,11 +374,14 @@ async function mergeBackup(
     const scrubVersion = userVersion < READER_DATABASE_VERSION || pendingPrivateKeys?.size ? userVersion : undefined;
     // Keep the old privacy markers until this same transaction can commit the merged records.
     const cleanedKeys = meta && scrubVersion !== undefined ? await removeKnownPrivateRows(db, pendingPrivateKeys) : [];
-    const stored = meta && (cold || parsed.kind !== 'settings') ? await readVerifiedSnapshot(db) : undefined;
+    // A scrub can change the byte count. Only reuse the preflight row in an untouched transaction.
+    const unchangedMeta = scrubVersion === undefined && meta ? meta : undefined;
+    const stored =
+      meta && (cold || parsed.kind !== 'settings') ? await readVerifiedSnapshot(db, unchangedMeta) : undefined;
     const current = stored?.data ?? cold?.legacy?.data;
     if (meta && parsed.kind === 'settings') {
       const settings = { ...(current?.settings ?? parseStoredReaderSettings(meta.settings)), ...parsed.settings };
-      const writer = await ReaderTransaction.open(db);
+      const writer = await ReaderTransaction.open(db, unchangedMeta);
       writer.setSettings(settings);
       await writer.finish();
       return { state: await readReaderBootstrap(db), merged: { settings }, scrubVersion, cleanedKeys };
@@ -398,7 +390,9 @@ async function mergeBackup(
     const knownLocalKeys = new Set(stored?.privateTopicKeys ?? cold?.legacy?.privateTopicKeys);
     for (const key of cleanedKeys) knownLocalKeys.add(key);
     const merged = mergeReaderData(current, parsed, knownLocalKeys);
-    const writer = meta ? await ReaderTransaction.open(db) : await ReaderTransaction.initialize(db, merged.settings);
+    const writer = meta
+      ? await ReaderTransaction.open(db, unchangedMeta)
+      : await ReaderTransaction.initialize(db, merged.settings);
     if (stored) await writer.writeSnapshot(merged, stored.rows);
     else await writer.seed(merged);
     await writer.finish(meta ? undefined : utf8ByteLength(JSON.stringify(current)));

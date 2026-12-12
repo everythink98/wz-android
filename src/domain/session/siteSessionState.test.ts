@@ -393,71 +393,31 @@ describe('site session state', () => {
     ).not.toContain('sidyaohuo');
   });
 
-  it('does not describe expired or verification-required NodeSeek sessions as saved', () => {
-    const viewModels = projectTestAccountSessions(
-      createSiteSessionStates({
-        nodeseek: {
-          site: 'nodeseek',
-          status: 'expired',
-          cookieSummary: ['session'],
-          isVerifying: false,
-          lastError: 'NodeSeek 登录已失效'
+  it.each<[string, Omit<SiteSessionState, 'site' | 'isVerifying'> | undefined, number | null]>([
+    ['expired', { status: 'expired', cookieSummary: ['session'], lastError: 'NodeSeek 登录已失效' }, null],
+    ['verification required', { status: 'verification-required', cookieSummary: [], lastError: '需要验证' }, null],
+    ['initial', undefined, null],
+    [
+      'confirmed login',
+      {
+        status: 'logged-in',
+        cookieSummary: ['session'],
+        currentUser: {
+          source: 'nodeseek',
+          id: '48872',
+          username: '当前账号',
+          url: 'https://www.nodeseek.com/space/48872'
         }
-      })
-    );
-
-    expect(nodeSeekUserIdForSession(viewModels.nodeseek)).toBeNull();
-    expect(
-      nodeSeekUserIdForSession(
-        projectTestAccountSessions(
-          createSiteSessionStates({
-            nodeseek: {
-              site: 'nodeseek',
-              status: 'verification-required',
-              cookieSummary: [],
-              isVerifying: false,
-              lastError: '需要验证'
-            }
-          })
-        ).nodeseek
-      )
-    ).toBeNull();
-    expect(nodeSeekUserIdForSession(projectTestAccountSessions(createSiteSessionStates()).nodeseek)).toBeNull();
-  });
-
-  it('returns only the confirmed NodeSeek profile id as the session identity', () => {
-    const view = projectTestAccountSessions(
-      createSiteSessionStates({
-        nodeseek: {
-          site: 'nodeseek',
-          status: 'logged-in',
-          cookieSummary: ['session'],
-          isVerifying: false,
-          currentUser: {
-            source: 'nodeseek',
-            id: '48872',
-            username: '当前账号',
-            url: 'https://www.nodeseek.com/space/48872'
-          }
-        }
-      })
-    ).nodeseek;
-
-    expect(nodeSeekUserIdForSession(view)).toBe(48872);
-    expect(
-      nodeSeekUserIdForSession(
-        projectTestAccountSessions(
-          createSiteSessionStates({
-            nodeseek: {
-              site: 'nodeseek',
-              status: 'logged-in',
-              cookieSummary: ['session'],
-              isVerifying: false
-            }
-          })
-        ).nodeseek
-      )
-    ).toBeNull();
+      },
+      48872
+    ],
+    ['login without a profile', { status: 'logged-in', cookieSummary: ['session'] }, null]
+  ])('uses only a confirmed NodeSeek profile ID for the session identity (%s)', (_, observation, expectedId) => {
+    const states = observation
+      ? createSiteSessionStates({ nodeseek: { site: 'nodeseek', isVerifying: false, ...observation } })
+      : createSiteSessionStates();
+    const view = projectTestAccountSessions(states).nodeseek;
+    expect(nodeSeekUserIdForSession(view)).toBe(expectedId);
   });
 
   it('moves observed login, verification status, expiry, and clearing through one reducer', () => {

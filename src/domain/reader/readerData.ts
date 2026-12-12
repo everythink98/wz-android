@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { parseForumUserLink } from '@/domain/forum/links';
+import { dateTime } from '@/domain/forum/presentation';
 import { shouldUseFallbackAccessRequirement, yaohuoProfileName } from '@/domain/forum/userNavigation';
 import { accessRequirementFromPlainText } from '@/domain/forum/accessRequirements';
 import { isRecord } from '@/domain/forum/html';
@@ -96,7 +97,7 @@ const sourceSchema = z.enum(sourceValues as [Source, ...Source[]]);
 const storedStringSchema = z.string().max(MAX_READER_STRING_LENGTH);
 const requiredStoredStringSchema = storedStringSchema.min(1);
 const storedTitleSchema = requiredStoredStringSchema.refine((title) => Boolean(title.trim()));
-const dateStringSchema = storedStringSchema.refine((value) => dateValue(value) > 0);
+const dateStringSchema = storedStringSchema.refine((value) => dateTime(value) > 0);
 // Source publication times may be unknown; local operation times must remain valid.
 const topicDateSchema = z.union([dateStringSchema, z.literal('')]);
 const topicShapeSchema = z
@@ -124,6 +125,11 @@ const topicRecordSchema = z
     savedAt: dateStringSchema
   })
   .loose();
+// Only migration needs strict publication dates. Imports normalize them once in topicSummary.
+const importedTopicRecordSchema = topicRecordSchema.extend({
+  topic: topicShapeSchema.omit({ createdAt: true, lastReplyAt: true })
+});
+const topicIdentitySchema = topicShapeSchema.pick({ source: true, id: true });
 const followedUserRecordSchema = z
   .object({
     user: userProfileShapeSchema,
@@ -213,7 +219,7 @@ function cleanOptionalNonNegativeInteger(value: unknown) {
 
 function cleanOptionalTopicDate(value: unknown) {
   const date = cleanOptionalString(value);
-  return date && dateValue(date) > 0 ? date : undefined;
+  return date && dateTime(date) > 0 ? date : undefined;
 }
 
 function sanitizePortableUrl(value: unknown, source?: Source) {
@@ -426,7 +432,7 @@ function repairStoredTopicTitle(
   record: Record<string, unknown> & { topic: Record<string, unknown> },
   counterpart: unknown
 ) {
-  const identity = topicShapeSchema.pick({ source: true, id: true }).safeParse(record.topic);
+  const identity = topicIdentitySchema.safeParse(record.topic);
   if (!identity.success || key !== topicKey(identity.data)) throw new Error('本机主题记录无法完整迁移，未修改原资料。');
   const known = topicRecordSchema.safeParse(counterpart);
   const topic = known.success && !isPrivateTopicRecord(known.data) ? known.data.topic : undefined;
@@ -445,18 +451,14 @@ export function userSummary(
   const derivedPostCount = topicCount !== undefined && replyCount !== undefined ? topicCount + replyCount : undefined;
   const postCount =
     user.source === 'yaohuo' ? derivedPostCount : (cleanUserStat(user.source, user.postCount) ?? derivedPostCount);
-  const topics = Array.isArray(user.topics)
-    ? user.topics
-        .filter((topic) => isTopic(topic) && !isPrivateTopic(topic, privateKeys))
-        .map(topicSummary)
-        .filter(hasPortableUrl)
-        .map((topic) =>
-          user.source === 'yaohuo' && !yaohuoProfileName(topic.author)
-            ? { ...topic, author: displayName || username || id }
-            : topic
-        )
-        .slice(0, 50)
-    : [];
+  const topics: Topic[] = [];
+  for (const topic of Array.isArray(user.topics) ? user.topics : []) {
+    if (!isTopic(topic) || isPrivateTopic(topic, privateKeys)) continue;
+    const summary = topicSummary(topic);
+    if (topics.length >= 50 || !hasPortableUrl(summary)) continue;
+    if (user.source === 'yaohuo' && !yaohuoProfileName(summary.author)) summary.author = displayName || username || id;
+    topics.push(summary);
+  }
   return {
     source: user.source,
     id,
@@ -539,6 +541,7 @@ function normalizeRecordMap(
   privateKeys?: ReadonlySet<string>
 ): Record<string, TopicRecord> {
   const records = recordMap(value, mode);
+  const schema = mode === 'migration' ? topicRecordSchema : importedTopicRecordSchema;
   const next: Record<string, TopicRecord> = {};
   for (const [key, raw] of Object.entries(records)) {
     if (key === '__proto__') {
@@ -556,18 +559,7 @@ function normalizeRecordMap(
       mode !== 'sanitize' && hasMissingStoredTopicTitle(raw)
         ? repairStoredTopicTitle(key, raw, counterparts[key])
         : raw;
-    const parsed = topicRecordSchema.safeParse(
-      mode !== 'migration' && isRecord(record) && isRecord(record.topic)
-        ? {
-            ...record,
-            topic: {
-              ...record.topic,
-              createdAt: cleanOptionalTopicDate(record.topic.createdAt) ?? '',
-              lastReplyAt: cleanOptionalTopicDate(record.topic.lastReplyAt)
-            }
-          }
-        : record
-    );
+    const parsed = schema.safeParse(record);
     if (!parsed.success) {
       if (mode !== 'sanitize') throw new Error('本机主题记录无法完整迁移，未修改原资料。');
       continue;
@@ -594,13 +586,10 @@ function normalizeRecordMap(
 }
 
 function limitRecordMap<T>(records: Record<string, T>, limit: number, getTime: (record: T) => string | undefined) {
-  return Object.fromEntries(
-    Object.entries(records)
-      .map(([key, record]) => ({ key, record, time: dateValue(getTime(record)) }))
-      .sort((left, right) => right.time - left.time)
-      .slice(0, limit)
-      .map(({ key, record }) => [key, record])
-  );
+  const ranked = Object.entries(records).map((entry) => ({ entry, time: dateTime(getTime(entry[1])) }));
+  ranked.sort((left, right) => right.time - left.time);
+  if (ranked.length > limit) ranked.length = limit;
+  return Object.fromEntries(ranked.map(({ entry }) => entry));
 }
 
 function normalizeFollowedUsers(
@@ -640,7 +629,7 @@ function normalizeDeletedRecordMap(value: unknown, mode: ReaderDecodeMode, priva
       continue;
     }
     if (privateKeys?.has(key)) continue;
-    if (!key || typeof deletedAt !== 'string' || dateValue(deletedAt) <= 0) {
+    if (!key || typeof deletedAt !== 'string' || dateTime(deletedAt) <= 0) {
       if (mode !== 'sanitize') throw new Error('本机删除标记无法完整迁移，未修改原资料。');
     } else {
       next.push([key, deletedAt]);
@@ -789,11 +778,6 @@ export function validateStoredReaderRecords(
     : Object.values(normalizeRecordMap(records, 'migration', counterparts));
 }
 
-function dateValue(value: string | undefined) {
-  const time = value ? Date.parse(value) : 0;
-  return Number.isFinite(time) ? time : 0;
-}
-
 function mergeTimedMap<T>(
   local: Record<string, T>,
   remote: Record<string, T>,
@@ -804,7 +788,7 @@ function mergeTimedMap<T>(
   for (const [key, remoteRecord] of Object.entries(remote)) {
     const localRecord = merged[key];
     if (!localRecord) merged[key] = remoteRecord;
-    else if (dateValue(getTime(remoteRecord)) > dateValue(getTime(localRecord))) {
+    else if (dateTime(getTime(remoteRecord)) > dateTime(getTime(localRecord))) {
       merged[key] = mergeFields?.(remoteRecord, localRecord) ?? remoteRecord;
     } else if (mergeFields) merged[key] = mergeFields(localRecord, remoteRecord);
   }
@@ -814,7 +798,7 @@ function mergeTimedMap<T>(
 function mergeDeletedMap(local: Record<string, string>, remote: Record<string, string>) {
   const merged = { ...local };
   for (const [key, remoteDeletedAt] of Object.entries(remote)) {
-    if (dateValue(remoteDeletedAt) > dateValue(merged[key])) {
+    if (dateTime(remoteDeletedAt) > dateTime(merged[key])) {
       merged[key] = remoteDeletedAt;
     }
   }
@@ -837,7 +821,7 @@ function mergeTimedMapWithDeleted<T>(
     delete deleted[key];
   }
   for (const [key, record] of Object.entries(records)) {
-    if (dateValue(deleted[key]) >= dateValue(getTime(record))) {
+    if (dateTime(deleted[key]) >= dateTime(getTime(record))) {
       delete records[key];
     } else {
       delete deleted[key];
@@ -859,24 +843,18 @@ export function mergeReaderData(
     visitCount: preferred.visitCount ?? fallback.visitCount,
     topic: topicSummaryForStorage(preferred.topic, fallback.topic)
   });
-  const favorites = mergeTimedMapWithDeleted(
-    local.favorites,
-    remote.favorites,
-    local.deletedRecords.favorites,
-    remote.deletedRecords.favorites,
-    (record) => record.savedAt,
-    mergeTopic,
-    privateKeys
-  );
-  const history = mergeTimedMapWithDeleted(
-    local.history,
-    remote.history,
-    local.deletedRecords.history,
-    remote.deletedRecords.history,
-    (record) => record.savedAt,
-    mergeTopic,
-    privateKeys
-  );
+  const mergeTopics = (kind: 'favorites' | 'history') =>
+    mergeTimedMapWithDeleted(
+      local[kind],
+      remote[kind],
+      local.deletedRecords[kind],
+      remote.deletedRecords[kind],
+      (record) => record.savedAt,
+      mergeTopic,
+      privateKeys
+    );
+  const favorites = mergeTopics('favorites');
+  const history = mergeTopics('history');
   const followedUsers = mergeTimedMapWithDeleted(
     local.followedUsers,
     remote.followedUsers,

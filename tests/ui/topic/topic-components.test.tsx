@@ -10,7 +10,7 @@ import { RenderHTMLConfigProvider } from 'react-native-render-html';
 import { useHtmlRenderingController } from '@/features/topic/rendering/useHtmlRenderingController';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { ReplyComposerSheet } from '@/features/topic/components/ReplyComposerSheet';
-import { ReplyItem } from '@/features/topic/components/ReplyItem';
+import { MemoizedReplyItem, ReplyItem } from '@/features/topic/components/ReplyItem';
 import { prepareLinuxDoContent } from '@/sources/linuxdo/parser';
 import * as TopicSelection from '@/features/topic/selection/TopicSelectionSurface';
 import { TopicBodyQuoteCard } from '@/features/topic/components/TopicBodyQuoteCard';
@@ -21,7 +21,7 @@ import { createStardustPayments } from '@/features/topic/actions/stardustPayment
 import type { TopicActionsController } from '@/features/topic/actions/useTopicActionsController';
 import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
-import { createTestStyles as createStyles } from '../styleFixture';
+import { createTopicStyles } from '@/features/topic/styles';
 import {
   buildVirtualizedReplyItems as buildVirtualizedReplyItemsFromPlan,
   getReplyKey,
@@ -228,7 +228,7 @@ jest.mock('expo-clipboard', () => ({ setStringAsync: jest.fn(() => Promise.resol
 
 const readerData = createEmptyReaderData();
 const theme = createTheme(readerData.settings);
-const styles = createStyles(theme, readerData.settings, 800);
+const styles = createTopicStyles(theme, resolveReaderStyleSettings(readerData.settings));
 
 function buildVirtualizedReplyItems(options: Parameters<typeof buildVirtualizedReplyItemsFromPlan>[0]) {
   const source = options.source;
@@ -311,8 +311,8 @@ function pollProps(overrides: Partial<ComponentProps<typeof TopicPolls>> = {}): 
   };
 }
 
-function replyProps(overrides: Partial<ComponentProps<typeof ReplyItem>> = {}): ComponentProps<typeof ReplyItem> {
-  const reply: Reply = {
+function exampleReply(): Reply {
+  return {
     author: 'alice',
     commentId: 22,
     contentHtml: '<p>正文内容</p>',
@@ -330,79 +330,111 @@ function replyProps(overrides: Partial<ComponentProps<typeof ReplyItem>> = {}): 
     likeCount: 4,
     dislikeCount: 1
   };
+}
+
+type ReplyProps = ComponentProps<typeof ReplyItem>;
+type FullReplyRow = Extract<ReplyProps['row'], { type: 'reply' }>;
+type ReplyFixture = Partial<
+  ReplyProps['display'] &
+    Pick<FullReplyRow, 'bodyContent' | 'reply' | 'replyFloor'> &
+    Pick<ReplyProps, 'row' | 'isTerminal'>
+> & {
+  actions?: Partial<ReplyProps['actions']>;
+  quotes?: Partial<ReplyProps['quotes']>;
+};
+
+const ignoreAction = () => undefined;
+
+function replyProps({
+  reply = exampleReply(),
+  replyFloor = 2,
+  bodyContent,
+  row = { type: 'reply', key: getReplyKey(reply), reply, replyFloor, bodyContent },
+  actions,
+  quotes,
+  isTerminal,
+  ...display
+}: ReplyFixture = {}): ReplyProps {
   return {
-    actionBusy: false,
-    decisionFor: allowReplyTargetActions,
-    contentWidth: 720,
-    expandedQuotes: {},
-    loadedQuotedReplies: {},
-    loadingQuotedFloors: {},
-    onDeleteReply: jest.fn(),
-    onEditReply: jest.fn(),
-    onInteract: jest.fn(),
-    onLocateReply: jest.fn(),
-    onOpenTopic: jest.fn(),
-    onOpenUser: jest.fn(),
-    onReplyToFloor: jest.fn(),
-    onTogglePollSelection: jest.fn(),
-    onToggleReplyQuote: jest.fn(),
-    onVotePoll: jest.fn(),
-    pollSelections: {},
-    query: '',
-    repliesByFloor: new Map(),
-    reply,
-    replyFloor: 2,
-    source: 'nodeseek',
-    styles,
-    theme,
-    topicAuthor: 'alice',
-    topicBaseUrl: 'https://www.nodeseek.com/post-1-1',
-    topicId: 'topic-1',
-    topicStateKey: 'nodeseek:topic-1',
-    ...overrides
+    row,
+    isTerminal,
+    display: {
+      contentWidth: 720,
+      query: '',
+      source: 'nodeseek',
+      topicBaseUrl: 'https://www.nodeseek.com/post-1-1',
+      topicId: 'topic-1',
+      topicAuthor: 'alice',
+      topicStateKey: 'nodeseek:topic-1',
+      styles,
+      theme,
+      ...display
+    },
+    actions: {
+      actionBusy: false,
+      decisionFor: allowReplyTargetActions,
+      onDeleteReply: ignoreAction,
+      onEditReply: ignoreAction,
+      onInteract: ignoreAction,
+      onLocateReply: ignoreAction,
+      onOpenTopic: ignoreAction,
+      onOpenUser: ignoreAction,
+      onReplyToFloor: ignoreAction,
+      onTogglePollSelection: ignoreAction,
+      onToggleReplyQuote: ignoreAction,
+      onVotePoll: ignoreAction,
+      ...actions
+    },
+    quotes: {
+      expandedQuotes: {},
+      loadedQuotedReplies: {},
+      loadingQuotedFloors: {},
+      repliesByFloor: new Map(),
+      ...quotes
+    },
+    pollSelections: {}
   };
 }
 
-type RenderableReplyListItem = Extract<TopicReplyListItem, { reply: Reply }>;
+function singleReplyRow(reply: Reply, source: Source) {
+  const rows = buildVirtualizedReplyItems({
+    expandedQuotes: {},
+    loadedQuotedReplies: {},
+    loadingQuotedFloors: {},
+    replies: [reply],
+    repliesByFloor: new Map(),
+    source,
+    topicId: 'topic-1'
+  });
+  if (rows.length !== 1 || rows[0].type !== 'reply') throw new Error('Expected a single-cell reply.');
+  return rows[0];
+}
 
 function VirtualizedReplyRows({
   contentVisible,
   props
 }: {
   contentVisible?: (row: CompiledForumContentRow) => boolean;
-  props: ComponentProps<typeof ReplyItem>;
+  props: ReplyProps;
 }) {
   const items = buildVirtualizedReplyItems({
-    expandedQuotes: props.expandedQuotes,
-    loadedQuotedReplies: props.loadedQuotedReplies,
-    loadingQuotedFloors: props.loadingQuotedFloors,
-    replies: [props.reply],
-    repliesByFloor: props.repliesByFloor,
-    source: props.source,
-    topicId: props.topicId
-  })
-    .filter((item): item is RenderableReplyListItem => 'reply' in item)
-    .filter((item) => item.type !== 'replyContent' || !contentVisible || contentVisible(item.content));
+    ...props.quotes,
+    replies: [props.row.reply],
+    source: props.display.source,
+    topicId: props.display.topicId
+  }).filter((item) => item.type !== 'replyContent' || !contentVisible || contentVisible(item.content));
   return (
     <>
       {items.map((item) => (
-        <ReplyItem
-          {...props}
-          bodyContent={item.type === 'reply' ? item.bodyContent : undefined}
-          key={item.key}
-          reply={item.reply}
-          replyFloor={item.replyFloor}
-          section={item.type === 'reply' ? undefined : item}
-          signatureContent={item.type === 'reply' ? item.signatureContent : undefined}
-        />
+        <ReplyItem {...props} key={item.key} row={item} />
       ))}
     </>
   );
 }
 
 function VirtualizedTerminalReplyRows({ props }: { props: ComponentProps<typeof ReplyItem> }) {
-  const store = useTopicSplitDisclosureStore(props.topicStateKey);
-  const scopeKey = `reply:${getReplyKey(props.reply)}:body`;
+  const store = useTopicSplitDisclosureStore(props.display.topicStateKey);
+  const scopeKey = `reply:${getReplyKey(props.row.reply)}:body`;
   return (
     <TopicSplitDisclosureProvider value={store}>
       <VirtualizedReplyRows contentVisible={(row) => topicSemanticRowVisible(row, scopeKey, store)} props={props} />
@@ -440,7 +472,7 @@ describe('Topic real child components', () => {
       { role: 'reply', topicId: '42' }
     );
     const reply = {
-      ...replyProps().reply,
+      ...exampleReply(),
       contentHtml: body.preparedContent.contentHtml,
       preparedContent: body.preparedContent,
       quotedPosts: body.quotedPosts
@@ -455,8 +487,10 @@ describe('Topic real child components', () => {
       reply,
       source: 'linuxdo',
       topicId: '42',
-      expandedQuotes: { 'reply:comment:22:linuxdo:42:1:occurrence-1': true },
-      repliesByFloor: new Map([[1, original]])
+      quotes: {
+        expandedQuotes: { 'reply:comment:22:linuxdo:42:1:occurrence-1': true },
+        repliesByFloor: new Map([[1, original]])
+      }
     });
     const view = await render(mode === 'card' ? <ReplyItem {...props} /> : <VirtualizedReplyRows props={props} />);
     const copy = jest.mocked(Clipboard.setStringAsync);
@@ -486,7 +520,7 @@ describe('Topic real child components', () => {
   it('completes a held copy on the same reply after its rendered content updates', async () => {
     const copy = jest.mocked(Clipboard.setStringAsync);
     copy.mockClear();
-    const reply = { ...replyProps().reply, quotedPosts: [], replyTarget: undefined };
+    const reply = { ...exampleReply(), quotedPosts: [], replyTarget: undefined };
     const tree = (body: string) => (
       <ReplyItem {...replyProps({ reply: { ...reply, contentHtml: body }, bodyContent: compiledRichText(body) })} />
     );
@@ -502,18 +536,20 @@ describe('Topic real child components', () => {
     const copy = jest.mocked(Clipboard.setStringAsync);
     copy.mockClear();
     const props = replyProps({
-      reply: { ...replyProps().reply, contentHtml: '<p>正文内容</p><pre>分段代码</pre>' },
-      expandedQuotes: { 'reply:comment:22:nodeseek:topic-1:1': true },
-      loadedQuotedReplies: {
-        'nodeseek:topic-1:1': prepareReplyContent(
-          {
-            author: 'quoted-user',
-            contentHtml: '<p>被引用内容</p>',
-            createdAt: '2026-07-14T00:00:00.000Z',
-            floor: 1
-          },
-          'nodeseek'
-        )
+      reply: { ...exampleReply(), contentHtml: '<p>正文内容</p><pre>分段代码</pre>' },
+      quotes: {
+        expandedQuotes: { 'reply:comment:22:nodeseek:topic-1:1': true },
+        loadedQuotedReplies: {
+          'nodeseek:topic-1:1': prepareReplyContent(
+            {
+              author: 'quoted-user',
+              contentHtml: '<p>被引用内容</p>',
+              createdAt: '2026-07-14T00:00:00.000Z',
+              floor: 1
+            },
+            'nodeseek'
+          )
+        }
       }
     });
     const view = await render(<VirtualizedReplyRows props={props} />);
@@ -535,18 +571,27 @@ describe('Topic real child components', () => {
     const props = replyProps({
       bodyContent: compiledRichText('<p>original reply body</p>'),
       reply: {
-        ...replyProps().reply,
+        ...exampleReply(),
         contentHtml: '<p>original reply body</p>',
         quotedPosts: [],
         replyTarget: undefined
       }
     });
-    const nextReply = { ...props.reply, commentId: 23, floor: 3, contentHtml: '<p>rebound reply body</p>' };
+    const nextReply = { ...props.row.reply, commentId: 23, floor: 3, contentHtml: '<p>rebound reply body</p>' };
     const view = await render(<ReplyItem {...props} />);
     try {
       await fireEvent(view.getByTestId('html-source'), 'pressIn');
       await view.rerender(
-        <ReplyItem {...props} bodyContent={compiledRichText(nextReply.contentHtml)} reply={nextReply} replyFloor={3} />
+        <ReplyItem
+          {...props}
+          row={{
+            type: 'reply',
+            key: getReplyKey(nextReply),
+            bodyContent: compiledRichText(nextReply.contentHtml),
+            reply: nextReply,
+            replyFloor: 3
+          }}
+        />
       );
       expect(view.queryByText('original reply body')).toBeNull();
       expect(view.getByText('rebound reply body')).toBeTruthy();
@@ -577,7 +622,7 @@ describe('Topic real child components', () => {
         '<pre><code>reply &amp;lt;r&amp;gt;\n&am<span>p;#32;</span></code></pre>';
       const view = await render(
         <ReplyItem
-          {...replyProps({ reply: { ...replyProps().reply, contentHtml: html }, bodyContent: compiledRichText(html) })}
+          {...replyProps({ reply: { ...exampleReply(), contentHtml: html }, bodyContent: compiledRichText(html) })}
         />
       );
 
@@ -1487,12 +1532,8 @@ describe('Topic real child components', () => {
       floor: 1
     };
     const props = replyProps({
-      loadedQuotedReplies: { 'nodeseek:topic-1:1': quotedReply },
-      onInteract,
-      onLocateReply,
-      onOpenUser,
-      onReplyToFloor,
-      onToggleReplyQuote
+      quotes: { loadedQuotedReplies: { 'nodeseek:topic-1:1': quotedReply } },
+      actions: { onInteract, onLocateReply, onOpenUser, onReplyToFloor, onToggleReplyQuote }
     });
     const view = await render(<VirtualizedReplyRows props={props} />);
 
@@ -1507,7 +1548,12 @@ describe('Topic real child components', () => {
     });
 
     await view.rerender(
-      <VirtualizedReplyRows props={{ ...props, expandedQuotes: { 'reply:comment:22:nodeseek:topic-1:1': true } }} />
+      <VirtualizedReplyRows
+        props={{
+          ...props,
+          quotes: { ...props.quotes, expandedQuotes: { 'reply:comment:22:nodeseek:topic-1:1': true } }
+        }}
+      />
     );
     expect(view.getByText('被引用内容')).toBeTruthy();
     await fireEvent.press(view.getByText('引用 #1'));
@@ -1525,7 +1571,7 @@ describe('Topic real child components', () => {
     await fireEvent.press(view.getByLabelText('点赞'));
     await fireEvent.press(view.getByLabelText('加鸡腿'));
     await fireEvent.press(view.getByLabelText('反对'));
-    expect(onReplyToFloor).toHaveBeenCalledWith(expect.objectContaining({ ...props.reply }));
+    expect(onReplyToFloor).toHaveBeenCalledWith(expect.objectContaining({ ...props.row.reply }));
     expect(onInteract.mock.calls).toEqual([
       ['upvote', 22],
       ['like', 22],
@@ -1533,9 +1579,65 @@ describe('Topic real child components', () => {
     ]);
   });
 
+  it('updates the copied excerpts without redrawing the action row and honors a replaced callback', async () => {
+    const decisionFor = jest.fn(allowReplyTargetActions);
+    const quoted = prepareReplyContent({ author: 'quoted', createdAt: '', contentHtml: '<p>Original</p>' }, 'nodeseek');
+    const props = replyProps({
+      quotes: { loadedQuotedReplies: { 'nodeseek:topic-1:1': quoted } },
+      actions: { decisionFor, onReplyToFloor: jest.fn() }
+    });
+    const { reply, replyFloor } = props.row;
+    const rows = [
+      {
+        type: 'replyContent',
+        key: 'body',
+        reply,
+        replyFloor,
+        content: compiledRichText(reply.contentHtml),
+        first: true,
+        last: true
+      },
+      { type: 'replyEnd', key: 'actions', reply, replyFloor }
+    ] as const;
+    const tree = (expanded: boolean, actions = props.actions) => (
+      <>
+        {rows.map((section) => (
+          <MemoizedReplyItem
+            {...props}
+            key={section.key}
+            row={section}
+            quotes={{ ...props.quotes, expandedQuotes: { 'reply:comment:22:nodeseek:topic-1:1': expanded } }}
+            actions={actions}
+          />
+        ))}
+      </>
+    );
+    const view = await render(tree(false));
+    const copy = jest.mocked(Clipboard.setStringAsync);
+    const copyBody = async () => {
+      const body = view.getByTestId('html-source');
+      await fireEvent(body, 'pressIn');
+      await finishReplyLongPress(body);
+    };
+    await copyBody();
+    expect(copy).toHaveBeenLastCalledWith('正文内容');
+    expect(decisionFor).toHaveBeenCalled();
+    decisionFor.mockClear();
+    await view.rerender(tree(true));
+    await copyBody();
+    expect(copy).toHaveBeenLastCalledWith('Original\n正文内容');
+    expect(decisionFor).not.toHaveBeenCalled();
+
+    const replacement = jest.fn();
+    await view.rerender(tree(true, { ...props.actions, onReplyToFloor: replacement }));
+    await fireEvent.press(view.getByLabelText('回复'));
+    expect(replacement).toHaveBeenCalledWith(reply);
+    expect(props.actions.onReplyToFloor).not.toHaveBeenCalled();
+  });
+
   it('renders one virtualized reply-content row with row-local search highlighting', async () => {
     const reply: Reply = {
-      ...replyProps().reply,
+      ...exampleReply(),
       contentHtml: '<p>whole reply must not render here</p>',
       quotedPosts: [],
       signatureHtml: '<p>signature must not render here</p>'
@@ -1549,7 +1651,7 @@ describe('Topic real child components', () => {
       first: true,
       last: false
     };
-    const view = await render(<ReplyItem {...replyProps({ query: 'needle', reply, section })} />);
+    const view = await render(<ReplyItem {...replyProps({ query: 'needle', row: section })} />);
 
     const htmlSources = view.getAllByTestId('html-source');
     expect(htmlSources).toHaveLength(1);
@@ -1561,7 +1663,7 @@ describe('Topic real child components', () => {
 
   it('keeps reply target in reply-start and virtualized body out of reply-end', async () => {
     const reply: Reply = {
-      ...replyProps().reply,
+      ...exampleReply(),
       contentHtml: '<p>virtualized reply body</p>',
       quotedPosts: [],
       signatureHtml: '<p>virtualized reply signature</p>'
@@ -1570,11 +1672,9 @@ describe('Topic real child components', () => {
       type: 'replyEnd',
       key: 'comment:22:body',
       reply,
-      replyFloor: 2,
-      bodyVirtualized: true,
-      signatureVirtualized: true
+      replyFloor: 2
     };
-    const view = await render(<ReplyItem {...replyProps({ reply, section: endSection })} />);
+    const view = await render(<ReplyItem {...replyProps({ row: endSection })} />);
 
     expect(view.queryByText('virtualized reply body')).toBeNull();
     expect(view.queryByText('virtualized reply signature')).toBeNull();
@@ -1587,15 +1687,13 @@ describe('Topic real child components', () => {
       reply,
       replyFloor: 2
     };
-    await view.rerender(<ReplyItem {...replyProps({ reply, section: startSection })} />);
+    await view.rerender(<ReplyItem {...replyProps({ row: startSection })} />);
 
     expect(view.getByText('@bob')).toBeTruthy();
     expect(view.queryByLabelText('回复')).toBeNull();
 
     const unquoted = { ...reply, replyTarget: undefined };
-    await view.rerender(
-      <ReplyItem {...replyProps({ reply: unquoted, section: { ...startSection, reply: unquoted } })} />
-    );
+    await view.rerender(<ReplyItem {...replyProps({ row: { ...startSection, reply: unquoted } })} />);
     expect(view.queryByTestId('reply-content-area')).toBeNull();
   });
 
@@ -1610,13 +1708,12 @@ describe('Topic real child components', () => {
       acceptLabel: '我已知晓此更新内容',
       revokeLabel: '等我再仔细阅读一番'
     };
-    const reply: Reply = { ...replyProps().reply, policy, quotedPosts: [] };
+    const reply: Reply = { ...exampleReply(), policy, quotedPosts: [] };
     const onSetPolicyAcceptance = jest.fn();
     const props = replyProps({
       reply,
       source: 'linuxdo',
-      onSetPolicyAcceptance,
-      decisionFor: () => ({ allowed: true, reason: 'allowed' })
+      actions: { onSetPolicyAcceptance, decisionFor: () => ({ allowed: true, reason: 'allowed' }) }
     });
     const view = await render(<VirtualizedReplyRows props={props} />);
     expect(view.getAllByText('阅读确认')).toHaveLength(1);
@@ -1641,7 +1738,7 @@ describe('Topic real child components', () => {
     ).join('');
     const props = replyProps({
       reply: {
-        ...replyProps().reply,
+        ...exampleReply(),
         contentHtml: `<pre>${codeLines}</pre>`,
         quotedPosts: []
       }
@@ -1658,7 +1755,7 @@ describe('Topic real child components', () => {
   it('carries terminal tabs through reply modeling, filtering, and real row rendering', async () => {
     const props = replyProps({
       reply: {
-        ...replyProps().reply,
+        ...exampleReply(),
         contentHtml:
           '<forum-terminal-report>' +
           '<forum-terminal-tab title="Overview"><div class="forum-terminal-code">overview result</div></forum-terminal-tab>' +
@@ -1681,7 +1778,7 @@ describe('Topic real child components', () => {
 
   it('renders a virtualized signature as its own reply row', async () => {
     const reply: Reply = {
-      ...replyProps().reply,
+      ...exampleReply(),
       contentHtml: '<p>body must stay in its own row</p>',
       quotedPosts: [],
       signatureHtml: '<p>whole signature must not render here</p>'
@@ -1695,7 +1792,7 @@ describe('Topic real child components', () => {
       first: true,
       last: false
     };
-    const view = await render(<ReplyItem {...replyProps({ reply, section })} />);
+    const view = await render(<ReplyItem {...replyProps({ row: section })} />);
 
     const htmlSources = view.getAllByTestId('html-source');
     expect(htmlSources).toHaveLength(1);
@@ -1705,14 +1802,14 @@ describe('Topic real child components', () => {
     expect(view.queryByLabelText('回复')).toBeNull();
   });
 
-  it('applies the same continuation boundary to reply, quote, and signature rows', async () => {
+  it('keeps continuation spacing for all rows and highlights only reply and quote HTML', async () => {
     const reply: Reply = {
-      ...replyProps().reply,
+      ...exampleReply(),
       contentHtml: '<p>whole reply stays outside this row</p>',
       quotedPosts: [],
       signatureHtml: '<p>whole signature stays outside this row</p>'
     };
-    const sections: TopicReplyListItem[] = [
+    const sections = [
       {
         type: 'replyContent',
         key: 'comment:22:body:middle',
@@ -1744,21 +1841,15 @@ describe('Topic real child components', () => {
         first: false,
         last: false
       }
-    ];
+    ] satisfies TopicReplyListItem[];
 
     for (const section of sections) {
-      const view = await render(
-        <ReplyItem
-          {...replyProps({
-            reply,
-            section: section as Extract<
-              TopicReplyListItem,
-              { type: 'replyContent' | 'replyQuoteContent' | 'replySignatureContent' }
-            >
-          })}
-        />
+      const view = await render(<ReplyItem {...replyProps({ query: 'middle', row: section })} />);
+      const { accessibilityHint, style } = view.getByTestId('html-source').props;
+      expect(accessibilityHint).toContain(
+        section.type === 'replySignatureContent' ? 'signature middle' : '<mark>middle</mark>'
       );
-      expect(StyleSheet.flatten(view.getByTestId('html-source').props.style)).toMatchObject({
+      expect(StyleSheet.flatten(style)).toMatchObject({
         marginBottom: 0,
         marginTop: 0
       });
@@ -1768,7 +1859,7 @@ describe('Topic real child components', () => {
 
   it('preserves a reply poll when its body is virtualized into direct rows', async () => {
     const reply: Reply = {
-      ...replyProps().reply,
+      ...exampleReply(),
       contentHtml: '<p>body lives in another row</p>',
       polls: [multiplePoll],
       quotedPosts: []
@@ -1787,12 +1878,23 @@ describe('Topic real child components', () => {
       first: false,
       last: true
     };
-    const view = await render(<ReplyItem {...replyProps({ reply, section, source: 'linuxdo' })} />);
+    const onTogglePollSelection = jest.fn();
+    const props = replyProps({ row: section, source: 'linuxdo', actions: { onTogglePollSelection } });
+    const view = await render(<MemoizedReplyItem {...props} />);
 
     expect(view.getByText('选择两个答案')).toBeTruthy();
     expect(view.getByText('选项甲')).toBeTruthy();
     expect(view.queryByText('body lives in another row')).toBeNull();
     expect(view.queryByLabelText('回复')).toBeNull();
+    await fireEvent.press(view.getByText('选项甲'));
+    expect(onTogglePollSelection).toHaveBeenCalledWith('reply-2-poll-1', multiplePoll, 'a');
+    await view.rerender(
+      <MemoizedReplyItem
+        {...props}
+        pollSelections={{ 'reply-2-poll-1': { baseline: pollSelectionBaseline(multiplePoll), choices: ['a'] } }}
+      />
+    );
+    expect(view.getAllByRole('checkbox').map((box) => box.props.accessibilityState.checked)).toEqual([true, false]);
   });
 
   it('removes the divider after the confirmed terminal reply', async () => {
@@ -1804,7 +1906,7 @@ describe('Topic real child components', () => {
 
   it('removes the divider after a terminal system event', async () => {
     const reply: Reply = {
-      ...replyProps().reply,
+      ...exampleReply(),
       actionCode: 'closed.enabled',
       contentHtml: '',
       systemAction: true
@@ -1863,13 +1965,15 @@ describe('Topic real child components', () => {
           <TopicContentBlock contentWidth={720} row={compiledRichText(topic.contentHtml, 'opening')} />
           <VirtualizedReplyRows
             props={replyProps({
-              expandedQuotes: { 'reply:comment:22:nodeseek:832584:1': true },
-              loadedQuotedReplies: { 'nodeseek:832584:1': quotedReply },
-              onOpenUser,
               reply,
               source: 'nodeseek',
               topicBaseUrl: topic.url,
-              topicId: topic.id
+              topicId: topic.id,
+              quotes: {
+                expandedQuotes: { 'reply:comment:22:nodeseek:832584:1': true },
+                loadedQuotedReplies: { 'nodeseek:832584:1': quotedReply }
+              },
+              actions: { onOpenUser }
             })}
           />
         </RenderHTMLConfigProvider>
@@ -1946,12 +2050,11 @@ describe('Topic real child components', () => {
     const props = replyProps({
       source: 'linuxdo',
       topicId: '2885866',
-      onOpenTopic,
-      onLocateReply,
       reply: {
-        ...replyProps().reply,
+        ...exampleReply(),
         quotedPosts: [{ reference: { source: 'linuxdo', topicId: '2686247', postNumber: 6 } }]
-      }
+      },
+      actions: { onOpenTopic, onLocateReply }
     });
     const view = await render(<VirtualizedReplyRows props={props} />);
     await fireEvent.press(view.getByText('引用 #6'));
@@ -1973,7 +2076,7 @@ describe('Topic real child components', () => {
     };
     const wrongLocalReply = { ...quotedReply, contentHtml: '<p>当前主题同楼层错误内容</p>' };
     const reply: Reply = {
-      ...replyProps().reply,
+      ...exampleReply(),
       quotedPosts: [
         {
           reference: { source: 'linuxdo', topicId: '2679944', postNumber: 1 },
@@ -1985,16 +2088,17 @@ describe('Topic real child components', () => {
       ]
     };
     const props = replyProps({
-      loadedQuotedReplies: {
-        'linuxdo:2679944:1': quotedReply
-      },
-      onOpenTopic,
-      onToggleReplyQuote,
-      repliesByFloor: new Map([[1, wrongLocalReply]]),
       reply,
       source: 'linuxdo',
       topicBaseUrl: 'https://linux.do/t/topic/2685882',
-      topicId: '2685882'
+      topicId: '2685882',
+      quotes: {
+        loadedQuotedReplies: {
+          'linuxdo:2679944:1': quotedReply
+        },
+        repliesByFloor: new Map([[1, wrongLocalReply]])
+      },
+      actions: { onOpenTopic, onToggleReplyQuote }
     });
     const view = await render(<VirtualizedReplyRows props={props} />);
 
@@ -2020,7 +2124,12 @@ describe('Topic real child components', () => {
     });
 
     await view.rerender(
-      <VirtualizedReplyRows props={{ ...props, expandedQuotes: { 'reply:comment:22:linuxdo:2679944:1': true } }} />
+      <VirtualizedReplyRows
+        props={{
+          ...props,
+          quotes: { ...props.quotes, expandedQuotes: { 'reply:comment:22:linuxdo:2679944:1': true } }
+        }}
+      />
     );
     expect(view.queryByText('引用简介')).toBeNull();
     expect(view.getByText('完整帖子正文')).toBeTruthy();
@@ -2033,7 +2142,7 @@ describe('Topic real child components', () => {
     const title = '一个很长的引用主题标题，用来确认窄屏下不会挤压头像、作者名和展开按钮';
     const reference = { source: 'linuxdo' as const, topicId: '342888', postNumber: 1 };
     const reply: Reply = {
-      ...replyProps().reply,
+      ...exampleReply(),
       quotedPosts: [
         {
           reference,
@@ -2056,14 +2165,16 @@ describe('Topic real child components', () => {
     const loadedQuotedReplies = { 'linuxdo:342888:1': quotedReply };
     const props = replyProps({
       contentWidth: 360,
-      loadedQuotedReplies,
-      onToggleReplyQuote,
       reply,
       source: 'linuxdo',
       topicBaseUrl: 'https://linux.do/t/topic/2685882',
-      topicId: '2685882'
+      topicId: '2685882',
+      quotes: { loadedQuotedReplies },
+      actions: { onToggleReplyQuote }
     });
-    const view = await render(<VirtualizedReplyRows props={{ ...props, loadedQuotedReplies: {} }} />);
+    const view = await render(
+      <VirtualizedReplyRows props={{ ...props, quotes: { ...props.quotes, loadedQuotedReplies: {} } }} />
+    );
     let quote = within(view.getByTestId('reply-quote-2-342888-1'));
 
     expect(quote.getAllByLabelText('avatar source linuxdo')).toHaveLength(1);
@@ -2087,8 +2198,11 @@ describe('Topic real child components', () => {
       <VirtualizedReplyRows
         props={{
           ...props,
-          expandedQuotes: { 'reply:comment:22:linuxdo:342888:1': true },
-          loadedQuotedReplies
+          quotes: {
+            ...props.quotes,
+            expandedQuotes: { 'reply:comment:22:linuxdo:342888:1': true },
+            loadedQuotedReplies
+          }
         }}
       />
     );
@@ -2114,7 +2228,7 @@ describe('Topic real child components', () => {
       floor: 1
     };
     const reply: Reply = {
-      ...replyProps().reply,
+      ...exampleReply(),
       quotedPosts: [
         {
           reference: { source: 'linuxdo', topicId: '2685882', postNumber: 1 },
@@ -2125,12 +2239,14 @@ describe('Topic real child components', () => {
     const view = await render(
       <ReplyItem
         {...replyProps({
-          expandedQuotes: { 'reply:comment:22:linuxdo:2685882:1': true },
-          repliesByFloor: new Map([[1, wrongLocalReply]]),
           reply,
           source: 'nodeseek',
           topicBaseUrl: 'https://www.nodeseek.com/post-2685882-1',
-          topicId: '2685882'
+          topicId: '2685882',
+          quotes: {
+            expandedQuotes: { 'reply:comment:22:linuxdo:2685882:1': true },
+            repliesByFloor: new Map([[1, wrongLocalReply]])
+          }
         })}
       />
     );
@@ -2143,7 +2259,7 @@ describe('Topic real child components', () => {
   it('shows a display-only quoted author without creating a navigable username', async () => {
     const onOpenUser = jest.fn();
     const reply: Reply = {
-      ...replyProps().reply,
+      ...exampleReply(),
       quotedPosts: [
         {
           reference: { source: 'linuxdo', topicId: 'topic-1', postNumber: 1 },
@@ -2151,7 +2267,7 @@ describe('Topic real child components', () => {
         }
       ]
     };
-    const view = await render(<ReplyItem {...replyProps({ onOpenUser, reply, source: 'linuxdo' })} />);
+    const view = await render(<ReplyItem {...replyProps({ reply, source: 'linuxdo', actions: { onOpenUser } })} />);
 
     expect(view.getByText('Alice Display')).toBeTruthy();
     await fireEvent.press(view.getByText('Alice Display'));
@@ -2161,10 +2277,10 @@ describe('Topic real child components', () => {
   it('shows a reply target display name without guessing a Discourse username', async () => {
     const onOpenUser = jest.fn();
     const reply: Reply = {
-      ...replyProps().reply,
+      ...exampleReply(),
       replyTarget: { author: { name: 'Alice Display' } }
     };
-    const view = await render(<ReplyItem {...replyProps({ onOpenUser, reply, source: 'linuxdo' })} />);
+    const view = await render(<ReplyItem {...replyProps({ reply, source: 'linuxdo', actions: { onOpenUser } })} />);
 
     expect(view.getByText('@Alice Display')).toBeTruthy();
     await fireEvent.press(view.getByText('@Alice Display'));
@@ -2174,19 +2290,31 @@ describe('Topic real child components', () => {
   it('shows the referenced commenter’s nickname and opens the account named by the reply', async () => {
     const onOpenUser = jest.fn();
     const target: Reply = { author: '山月', authorId: 'bob', floor: 1, createdAt: '', contentHtml: '<p>楼上</p>' };
-    const props = replyProps({ onOpenUser, source: 'linuxdo', repliesByFloor: new Map([[1, target]]) });
+    const props = replyProps({
+      source: 'linuxdo',
+      quotes: { repliesByFloor: new Map([[1, target]]) },
+      actions: { onOpenUser }
+    });
     const view = await render(<ReplyItem {...props} />);
     await fireEvent.press(view.getByText('@山月'));
     expect(onOpenUser).toHaveBeenCalledWith(expect.objectContaining({ username: 'bob', displayName: '山月' }));
 
-    await view.rerender(<ReplyItem {...props} repliesByFloor={new Map()} />);
+    await view.rerender(<ReplyItem {...props} quotes={{ ...props.quotes, repliesByFloor: new Map() }} />);
     expect(view.getByText('@bob')).toBeTruthy();
     await view.rerender(
-      <ReplyItem {...props} repliesByFloor={new Map()} loadedQuotedReplies={{ 'linuxdo:topic-1:1': target }} />
+      <ReplyItem
+        {...props}
+        quotes={{ ...props.quotes, repliesByFloor: new Map(), loadedQuotedReplies: { 'linuxdo:topic-1:1': target } }}
+      />
     );
     expect(view.getByText('@山月')).toBeTruthy();
 
-    await view.rerender(<ReplyItem {...props} repliesByFloor={new Map([[1, { ...target, authorId: 'other' }]])} />);
+    await view.rerender(
+      <ReplyItem
+        {...props}
+        quotes={{ ...props.quotes, repliesByFloor: new Map([[1, { ...target, authorId: 'other' }]]) }}
+      />
+    );
     await fireEvent.press(view.getByText('@bob'));
     expect(onOpenUser).toHaveBeenLastCalledWith(expect.objectContaining({ username: 'bob', displayName: 'bob' }));
   });
@@ -2195,7 +2323,7 @@ describe('Topic real child components', () => {
     const onOpenUser = jest.fn();
     const onLocateReply = jest.fn();
     const reply: Reply = {
-      ...replyProps().reply,
+      ...exampleReply(),
       floor: 90,
       replyTarget: {
         floor: 88,
@@ -2207,7 +2335,7 @@ describe('Topic real child components', () => {
       }
     };
     const view = await render(
-      <ReplyItem {...replyProps({ onLocateReply, onOpenUser, reply, replyFloor: 90, source: 'yaohuo' })} />
+      <ReplyItem {...replyProps({ reply, replyFloor: 90, source: 'yaohuo', actions: { onLocateReply, onOpenUser } })} />
     );
 
     await fireEvent.press(view.getByText('@流金岁月'));
@@ -2220,24 +2348,25 @@ describe('Topic real child components', () => {
     await view.rerender(
       <ReplyItem
         {...replyProps({
-          onLocateReply,
-          onOpenUser,
           reply: { ...reply, replyTarget: { floor: 30 } },
           replyFloor: 90,
-          repliesByFloor: new Map([
-            [
-              30,
-              {
-                author: '补全用户',
-                authorId: '7',
-                authorUrl: 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=7',
-                contentHtml: '<p>目标</p>',
-                createdAt: '2026-08-05T00:00:00.000Z',
-                floor: 30
-              }
-            ]
-          ]),
-          source: 'yaohuo'
+          source: 'yaohuo',
+          quotes: {
+            repliesByFloor: new Map([
+              [
+                30,
+                {
+                  author: '补全用户',
+                  authorId: '7',
+                  authorUrl: 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=7',
+                  contentHtml: '<p>目标</p>',
+                  createdAt: '2026-08-05T00:00:00.000Z',
+                  floor: 30
+                }
+              ]
+            ])
+          },
+          actions: { onLocateReply, onOpenUser }
         })}
       />
     );
@@ -2249,32 +2378,13 @@ describe('Topic real child components', () => {
   it('renders an accepted linux.do reply as the solved answer without replacing normal reply behavior', async () => {
     const source = 'linuxdo' as const;
     const reply: Reply = {
-      ...replyProps().reply,
+      ...exampleReply(),
       acceptedAnswer: true,
       contentHtml: '<p>答案正文</p>',
       quotedPosts: [],
       replyTarget: undefined
     };
-    const [planned] = buildVirtualizedReplyItems({
-      expandedQuotes: {},
-      loadedQuotedReplies: {},
-      loadingQuotedFloors: {},
-      replies: [reply],
-      repliesByFloor: new Map(),
-      source,
-      topicId: 'topic-1'
-    });
-    if (planned?.type !== 'reply') throw new Error('Expected a single-cell accepted reply.');
-    const view = await render(
-      <ReplyItem
-        {...replyProps({
-          bodyContent: planned.bodyContent,
-          reply,
-          signatureContent: planned.signatureContent,
-          source
-        })}
-      />
-    );
+    const view = await render(<ReplyItem {...replyProps({ row: singleReplyRow(reply, source), source })} />);
 
     expect(view.getByLabelText('已采纳的解决方案')).toBeTruthy();
     expect(view.getByText('已解决')).toBeTruthy();
@@ -2293,7 +2403,7 @@ describe('Topic real child components', () => {
     'renders a %s system post as the compact “%s” event',
     async (source, actionCode, expectedAction) => {
       const reply: Reply = {
-        ...replyProps().reply,
+        ...exampleReply(),
         actionCode,
         author: 'CyrilXu',
         authorLevelLabel: 'Lv1',
@@ -2331,7 +2441,7 @@ describe('Topic real child components', () => {
     'renders the unknown %s system action body %j as %s',
     async (source, contentHtml, expectedAction) => {
       const reply: Reply = {
-        ...replyProps().reply,
+        ...exampleReply(),
         actionCode: 'topic.mystery',
         contentHtml,
         quotedPosts: [],
@@ -2442,13 +2552,15 @@ describe('Topic real child components', () => {
     const onDeleteReply = jest.fn();
     const onEditReply = jest.fn();
     const writableReply: Reply = {
-      ...replyProps().reply,
+      ...exampleReply(),
       canDelete: true,
       canEdit: true,
       canLike: true
     };
     const view = await render(
-      <ReplyItem {...replyProps({ onDeleteReply, onEditReply, reply: writableReply, source: 'linuxdo' })} />
+      <ReplyItem
+        {...replyProps({ reply: writableReply, source: 'linuxdo', actions: { onDeleteReply, onEditReply } })}
+      />
     );
 
     expect(view.getByLabelText('编辑回复')).toBeTruthy();
@@ -2465,18 +2577,20 @@ describe('Topic real child components', () => {
   });
 
   it('shows other NodeSeek interactions after liking a reply in a locked topic', async () => {
-    const reply = { ...replyProps().reply, liked: true };
+    const reply = { ...exampleReply(), liked: true };
     const view = await render(
       <ReplyItem
         {...replyProps({
           source: 'nodeseek',
           reply,
-          decisionFor: ({ action, interaction }) =>
-            action === 'like'
-              ? interaction === 'like'
-                ? { allowed: false, reason: 'already-complete' }
-                : { allowed: true, reason: 'allowed' }
-              : { allowed: false, reason: 'unsupported' }
+          actions: {
+            decisionFor: ({ action, interaction }) =>
+              action === 'like'
+                ? interaction === 'like'
+                  ? { allowed: false, reason: 'already-complete' }
+                  : { allowed: true, reason: 'allowed' }
+                : { allowed: false, reason: 'unsupported' }
+          }
         })}
       />
     );
@@ -2489,8 +2603,10 @@ describe('Topic real child components', () => {
       <ReplyItem
         {...replyProps({
           source: 'nodeseek',
-          decisionFor: ({ action }) =>
-            action === 'reply' ? { allowed: true, reason: 'allowed' } : { allowed: false, reason: 'unsupported' }
+          actions: {
+            decisionFor: ({ action }) =>
+              action === 'reply' ? { allowed: true, reason: 'allowed' } : { allowed: false, reason: 'unsupported' }
+          }
         })}
       />
     );
@@ -2504,8 +2620,10 @@ describe('Topic real child components', () => {
       <ReplyItem
         {...replyProps({
           source: 'yaohuo',
-          decisionFor: ({ action }) =>
-            action === 'delete' ? { allowed: true, reason: 'allowed' } : { allowed: false, reason: 'unsupported' }
+          actions: {
+            decisionFor: ({ action }) =>
+              action === 'delete' ? { allowed: true, reason: 'allowed' } : { allowed: false, reason: 'unsupported' }
+          }
         })}
       />
     );
@@ -2515,7 +2633,7 @@ describe('Topic real child components', () => {
 
   it('keeps signature, reactions, and available actions independent', async () => {
     const fullReply: Reply = {
-      ...replyProps().reply,
+      ...exampleReply(),
       canLike: true,
       liked: true,
       quotedPosts: [],
@@ -2523,25 +2641,13 @@ describe('Topic real child components', () => {
       replyTarget: undefined,
       signatureHtml: '<p>签名内容</p>'
     };
-    const [planned] = buildVirtualizedReplyItems({
-      expandedQuotes: {},
-      loadedQuotedReplies: {},
-      loadingQuotedFloors: {},
-      replies: [fullReply],
-      repliesByFloor: new Map(),
-      source: 'linuxdo',
-      topicId: 'topic-1'
-    });
-    if (planned?.type !== 'reply') throw new Error('Expected a single-cell signed reply.');
     const view = await render(
       <ReplyItem
         {...replyProps({
-          bodyContent: planned.bodyContent,
+          row: singleReplyRow(fullReply, 'linuxdo'),
           discourseEmojiUrls: {
             heart: 'https://linux.do/images/emoji/twitter/heart.png?v=15'
           },
-          reply: fullReply,
-          signatureContent: planned.signatureContent,
           source: 'linuxdo'
         })}
       />
@@ -2555,7 +2661,6 @@ describe('Topic real child components', () => {
     await view.rerender(
       <ReplyItem
         {...replyProps({
-          decisionFor: denyAllActions,
           reply: {
             ...fullReply,
             canLike: false,
@@ -2563,7 +2668,8 @@ describe('Topic real child components', () => {
             reactionSummary: undefined,
             signatureHtml: undefined
           },
-          source: 'v2ex'
+          source: 'v2ex',
+          actions: { decisionFor: denyAllActions }
         })}
       />
     );
@@ -2575,7 +2681,7 @@ describe('Topic real child components', () => {
 
   it('separates linux.do reply permission from per-post interaction permissions', async () => {
     const writableReply: Reply = {
-      ...replyProps().reply,
+      ...exampleReply(),
       canDelete: true,
       canEdit: true,
       canLike: true,
@@ -2584,11 +2690,7 @@ describe('Topic real child components', () => {
     };
     const view = await render(
       <VirtualizedReplyRows
-        props={replyProps({
-          decisionFor: allowInteractionsOnly,
-          reply: writableReply,
-          source: 'linuxdo'
-        })}
+        props={replyProps({ reply: writableReply, source: 'linuxdo', actions: { decisionFor: allowInteractionsOnly } })}
       />
     );
 
@@ -2603,7 +2705,7 @@ describe('Topic real child components', () => {
 
   it('shows linux.do reply reaction images without write authorization', async () => {
     const reply: Reply = {
-      ...replyProps().reply,
+      ...exampleReply(),
       reactionSummary: [
         { id: 'heart', count: 2 },
         { id: '+1', count: 1 }
@@ -2612,13 +2714,13 @@ describe('Topic real child components', () => {
     const view = await render(
       <ReplyItem
         {...replyProps({
-          decisionFor: denyAllActions,
           discourseEmojiUrls: {
             heart: 'https://linux.do/images/emoji/twitter/heart.png?v=15',
             '+1': 'https://linux.do/images/emoji/twitter/+1.png?v=15'
           },
           reply,
-          source: 'linuxdo'
+          source: 'linuxdo',
+          actions: { decisionFor: denyAllActions }
         })}
       />
     );

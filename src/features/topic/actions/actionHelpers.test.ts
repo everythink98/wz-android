@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyEditedReplyContent } from '@/sources/replyContent';
+import { createEditedReplyUpdater } from '@/sources/replyContent';
 import {
   matchesReplyRefreshTarget,
   markCurrentNodeSeekOwnRepliesUnlikable,
@@ -165,14 +165,13 @@ describe('topic action controller helpers', () => {
       }
     ];
 
-    const updated = applyEditedReplyContent(
-      replies,
+    const updated = createEditedReplyUpdater(
       {
         commentId: 9,
         contentMarkdown: '新回复 **重点**'
       },
       'nodeseek'
-    );
+    )(replies);
 
     expect(updated[0]).toMatchObject({
       author: '凡想世界',
@@ -197,7 +196,11 @@ describe('topic action controller helpers', () => {
       createdAt: '2026-09-20T00:00:00.000Z',
       polls: ['3199', '3200'].map((id) => ({ id, title: `Poll ${id}`, options: [{ id: '1', label: 'A' }] }))
     };
-    const [updated] = applyEditedReplyContent([reply], { commentId: 9, contentMarkdown }, 'nodeseek');
+    const update = createEditedReplyUpdater({ commentId: 9, contentMarkdown }, 'nodeseek');
+    const [updated] = update([reply]);
+    const otherPoll = { id: '3200', title: 'Other window', voted: true, options: [] };
+    const [other] = update([{ ...reply, polls: [otherPoll] }]);
+    expect(other.polls).toEqual(ids.includes('3200') ? [otherPoll] : []);
     const plan = requirePreparedForumContent(updated.preparedContent, updated.contentHtml, {
       polls: updated.polls,
       role: 'reply',
@@ -222,25 +225,26 @@ describe('topic action controller helpers', () => {
     ];
 
     expect(
-      applyEditedReplyContent(
-        replies,
+      createEditedReplyUpdater(
         {
           commentId: 9,
           contentMarkdown: 'https://linux.do/t/42'
         },
         'linuxdo'
-      )
+      )(replies)
     ).toBe(replies);
   });
 
   it('retains the exact NodeSeek edit and its indented code block in the immediate cache', () => {
     const original = { author: 'alice', commentId: 9, contentHtml: '<p>旧稿</p>', createdAt: '' };
     const markdown = '    code()  \n';
-    const [edited] = applyEditedReplyContent([original], { commentId: 9, contentMarkdown: markdown }, 'nodeseek');
+    const [edited] = createEditedReplyUpdater({ commentId: 9, contentMarkdown: markdown }, 'nodeseek')([original]);
     expect(edited.contentMarkdown).toBe(markdown);
     expect(edited.contentHtml).toContain('<pre>');
     expect(edited.preparedContent?.contentHtml).toBe(edited.contentHtml);
-    expect(applyEditedReplyContent([original], { commentId: 9, contentMarkdown: ' \n' }, 'nodeseek')[0]).toBe(original);
+    expect(createEditedReplyUpdater({ commentId: 9, contentMarkdown: ' \n' }, 'nodeseek')([original])[0]).toBe(
+      original
+    );
   });
 
   it('does not override refreshed edited replies that already came back from the source', () => {

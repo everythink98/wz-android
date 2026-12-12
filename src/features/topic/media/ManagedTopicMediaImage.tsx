@@ -39,11 +39,7 @@ export function ManagedTopicMediaImage({
   );
   const requestIdentity = useMemo(() => compatibleImageRequestIdentity(source), [source]);
   const lease = useTopicBodyMediaLease({ enabled: Boolean(source.uri), kind, requestIdentity });
-  const attemptedSource = useMemo(() => {
-    void lease.attemptId;
-    return { ...source };
-  }, [lease.attemptId, source]);
-  const diagnostic = useImageLoadDiagnostics(attemptedSource, lease.attemptId, 'glide', lease.admitted);
+  const diagnostic = useImageLoadDiagnostics(source, lease.attemptId, 'glide', lease.admitted);
   if (!source.uri || !lease.admitted) {
     return <View pointerEvents="none" style={style} />;
   }

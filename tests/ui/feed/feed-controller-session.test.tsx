@@ -1,3 +1,4 @@
+import { lastTopicPage } from '../../helpers/topicPage';
 import { afterEach } from '@jest/globals';
 import { act, render, renderHook as renderNativeHook, waitFor } from '@testing-library/react-native';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -9,7 +10,7 @@ import * as linuxDoLoginInitialization from '@/platform/network/linuxDoLoginInit
 import type { SiteSessionState } from '@/domain/session/siteSessionState';
 import { useForumCatalogRuntime } from '@/app/useForumCatalogRuntime';
 import { createEmptyReaderData, topicKey } from '@/domain/reader/readerData';
-import { canonicalEnabledSourcesKey, projectContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
+import { projectContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { createDiscourseReadingRuntime, discourseReadingQueryKey } from '@/platform/query/discourseReadingRuntime';
 import { readingResumeAnchor } from '@/domain/forum/discourseReading';
@@ -30,7 +31,9 @@ function renderHook<Result>(callback: () => Result) {
   return renderNativeHook(callback, { wrapper: QueryTestWrapper });
 }
 
-const defaultEnabledSourcesKey = canonicalEnabledSourcesKey(createEmptyReaderData().settings.contentSources);
+const defaultEnabledSourcesKey = projectContentSourcePreferences(
+  createEmptyReaderData().settings.contentSources
+).enabledSourcesKey;
 
 type FeedRuntimeOptions = Omit<
   Parameters<typeof useFeedController>[0],
@@ -81,8 +84,51 @@ function aggregateReadPlanScope(
   ).cacheScope;
 }
 
-function useFeedRuntime({ catalogActive, deferSecondaryCatalogs, ...options }: FeedRuntimeOptions) {
-  const sourceProjection = projectContentSourcePreferences(options.readerData.settings.contentSources);
+function feedTopic<S extends 'nodeseek' | 'linuxdo' | 'v2ex'>(
+  source: S,
+  id: string,
+  title: string,
+  details: Partial<Pick<Topic, 'author' | 'createdAt' | 'lastReplyAt'>> = {}
+) {
+  const url =
+    source === 'nodeseek'
+      ? `https://www.nodeseek.com/post-${id}-1`
+      : source === 'v2ex'
+        ? `https://www.v2ex.com/t/${id}`
+        : `https://linux.do/t/${id}`;
+  return { source, id, title, url, author: 'alice', createdAt: '2026-07-20T00:00:00.000Z', replyCount: 0, ...details };
+}
+
+function feedGateway({
+  getCategories = jest.fn(async () => ({ items: [], errors: {} })),
+  getFeed = jest.fn(async () => lastTopicPage([]))
+}: {
+  getFeed?: (
+    request: Parameters<ReadGateway['getFeed']>[0] & { signal: AbortSignal },
+    context?: Parameters<ReadGateway['getFeed']>[1]
+  ) => Promise<FeedResponse>;
+  getCategories?: (
+    request: { source: Source; signal: AbortSignal },
+    context?: Parameters<ReadGateway['getCategories']>[1]
+  ) => Promise<{ items: Category[]; errors?: SourceErrors }>;
+} = {}) {
+  return { getCategories, getFeed } as ReadGateway;
+}
+
+function useFeedRuntime({
+  catalogActive,
+  deferSecondaryCatalogs,
+  active = true,
+  linuxDoVerificationActive = false,
+  readerData = createEmptyReaderData(),
+  readerDataLoaded = true,
+  notify = jest.fn(),
+  showLinuxDoVerification = jest.fn(),
+  showNodeSeekVerification = jest.fn(),
+  showYaohuoLogin = jest.fn(),
+  ...options
+}: Partial<FeedRuntimeOptions> & Pick<FeedRuntimeOptions, 'readGateway'>) {
+  const sourceProjection = projectContentSourcePreferences(readerData.settings.contentSources);
   const enabledSources = new Set(sourceProjection.enabledSources);
   const readGateway = {
     ...options.readGateway,
@@ -97,7 +143,7 @@ function useFeedRuntime({ catalogActive, deferSecondaryCatalogs, ...options }: F
       )
   } as ReadGateway;
   const catalog = useForumCatalogRuntime({
-    active: (catalogActive ?? options.active) && !options.linuxDoVerificationActive,
+    active: (catalogActive ?? active) && !linuxDoVerificationActive,
     deferSecondary: deferSecondaryCatalogs,
     enabledFeedSources: sourceProjection.enabledSources,
     readGateway,
@@ -105,8 +151,16 @@ function useFeedRuntime({ catalogActive, deferSecondaryCatalogs, ...options }: F
   });
   return useFeedController({
     ...options,
+    active,
+    readerData,
+    readerDataLoaded,
+    notify,
+    linuxDoVerificationActive,
+    showLinuxDoVerification,
+    showNodeSeekVerification,
+    showYaohuoLogin,
     enabledSources: sourceProjection.enabledSources,
-    enabledSourcesKey: canonicalEnabledSourcesKey(options.readerData.settings.contentSources),
+    enabledSourcesKey: sourceProjection.enabledSourcesKey,
     readGateway,
     catalogCategories: catalog.categories
   });
@@ -133,18 +187,10 @@ describe('Feed controller sessions', () => {
     async (operation) => {
       const enabledSources: Source[] = ['nodeseek'];
       const readerData = readerDataWithEnabledSources(enabledSources);
-      const firstTopic: Topic = {
-        source: 'nodeseek',
-        id: '1',
-        title: '第一条主题',
-        url: 'https://www.nodeseek.com/post-1-1',
-        author: 'alice',
-        createdAt: '2026-07-20T00:00:00.000Z',
-        replyCount: 0
-      };
+      const firstTopic: Topic = feedTopic('nodeseek', '1', '第一条主题');
       const secondTopic = { ...firstTopic, id: '2', url: 'https://www.nodeseek.com/post-2-1' };
       const expectedCategory: Category = { source: 'nodeseek', id: 'tech', name: '技术' };
-      const empty = { items: [], errors: {}, hasMore: false, nextPage: null };
+      const empty = lastTopicPage([]);
       const errors: SourceErrors = {
         nodeseek: { kind: 'verification-required', message: 'NodeSeek 需要验证' }
       };
@@ -272,28 +318,18 @@ describe('Feed controller sessions', () => {
   );
 
   it('shows a loading state during a retry after a cached empty feed failed to refresh', async () => {
-    const empty: FeedResponse = { items: [], errors: {}, hasMore: false, nextPage: null };
+    const empty: FeedResponse = lastTopicPage([]);
     const next = Promise.withResolvers<FeedResponse>();
     const getFeed = jest
       .fn<Promise<FeedResponse>, Parameters<ReadGateway['getFeed']>>()
       .mockResolvedValueOnce(empty)
       .mockRejectedValueOnce(new Error('更新失败'))
       .mockImplementationOnce(() => next.promise);
-    const readGateway = {
-      getFeed,
-      getCategories: jest.fn(async () => ({ items: [], errors: {} }))
-    } as unknown as ReadGateway;
+    const readGateway = feedGateway({ getFeed });
     const readerData = readerDataWithEnabledSources(['v2ex']);
     const hook = await renderHook(() =>
       useFeedRuntime({
-        active: true,
-        linuxDoVerificationActive: false,
         readerData,
-        readerDataLoaded: true,
-        notify: jest.fn(),
-        showLinuxDoVerification: jest.fn(),
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn(),
         readGateway
       })
     );
@@ -321,22 +357,13 @@ describe('Feed controller sessions', () => {
   it('keeps a local reading filter pending until reader history is available', async () => {
     let readerDataLoaded = false;
     const getFeed = jest.fn(async (): Promise<FeedResponse> => ({ items: [], errors: {}, hasMore: false }));
-    const readGateway = {
-      getFeed,
-      getCategories: jest.fn(async () => ({ items: [], errors: {} }))
-    } as unknown as ReadGateway;
+    const readGateway = feedGateway({ getFeed });
     const readerData = readerDataWithEnabledSources(['v2ex']);
     const hook = await renderHook(() =>
       useFeedRuntime({
-        active: true,
-        linuxDoVerificationActive: false,
-        notify: jest.fn(),
         readerData,
         readerDataLoaded,
-        readGateway,
-        showLinuxDoVerification: jest.fn(),
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn()
+        readGateway
       })
     );
     await waitFor(() => expect(hook.result.current.feedOutcomeKind).toBe('empty'));
@@ -362,22 +389,13 @@ describe('Feed controller sessions', () => {
     const getFeed = jest.fn(async ({ page }: Parameters<ReadGateway['getFeed']>[0]): Promise<FeedResponse> => {
       return { items: [], errors: {}, hasMore: page === 1, nextPage: page === 1 ? 2 : null };
     });
-    const readGateway = {
-      getFeed,
-      getCategories: jest.fn(async () => ({ items: [], errors: {} }))
-    } as unknown as ReadGateway;
+    const readGateway = feedGateway({ getFeed });
     const readerData = createEmptyReaderData();
     const hook = await renderHook(() =>
       useFeedRuntime({
         active,
-        linuxDoVerificationActive: false,
-        notify: jest.fn(),
         readerData,
-        readerDataLoaded: true,
-        readGateway,
-        showLinuxDoVerification: jest.fn(),
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn()
+        readGateway
       })
     );
     await waitFor(() => expect(hook.result.current.activeFeedState.hasMore).toBe(true));
@@ -441,7 +459,7 @@ describe('Feed controller sessions', () => {
       useFeedController({
         active: true,
         enabledSources,
-        enabledSourcesKey: canonicalEnabledSourcesKey(readerData.settings.contentSources),
+        enabledSourcesKey: projectContentSourcePreferences(readerData.settings.contentSources).enabledSourcesKey,
         catalogCategories: [],
         linuxDoVerificationActive: false,
         notify,
@@ -541,7 +559,7 @@ describe('Feed controller sessions', () => {
       return useFeedController({
         active: true,
         enabledSources,
-        enabledSourcesKey: canonicalEnabledSourcesKey(readerData.settings.contentSources),
+        enabledSourcesKey: projectContentSourcePreferences(readerData.settings.contentSources).enabledSourcesKey,
         catalogCategories: [],
         sessionEpochs,
         linuxDoVerificationActive: false,
@@ -575,18 +593,7 @@ describe('Feed controller sessions', () => {
     const hook = await renderHook(() =>
       useFeedRuntime({
         deferSecondaryCatalogs,
-        linuxDoVerificationActive: false,
-        notify: jest.fn(),
-        readerData: createEmptyReaderData(),
-        readerDataLoaded: true,
-        active: true,
-        showLinuxDoVerification: jest.fn(),
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn(),
-        readGateway: {
-          getCategories,
-          getFeed: jest.fn(async () => ({ items: [], errors: {}, hasMore: false, nextPage: null }))
-        } as unknown as ReadGateway
+        readGateway: feedGateway({ getCategories })
       })
     );
     await waitFor(() => expect(getCategories).toHaveBeenCalledTimes(1));
@@ -638,14 +645,7 @@ describe('Feed controller sessions', () => {
       });
       const hook = await renderHook(() =>
         useFeedRuntime({
-          active: true,
           readerData,
-          readerDataLoaded: true,
-          linuxDoVerificationActive: false,
-          notify: jest.fn(),
-          showLinuxDoVerification: jest.fn(),
-          showNodeSeekVerification: jest.fn(),
-          showYaohuoLogin: jest.fn(),
           readGateway: gateway
         })
       );
@@ -714,7 +714,7 @@ describe('Feed controller sessions', () => {
         readerData,
         readerDataLoaded: true,
         enabledSources,
-        enabledSourcesKey: canonicalEnabledSourcesKey(readerData.settings.contentSources),
+        enabledSourcesKey: projectContentSourcePreferences(readerData.settings.contentSources).enabledSourcesKey,
         catalogCategories: [],
         sessionEpochs,
         linuxDoVerificationActive: false,
@@ -760,23 +760,12 @@ describe('Feed controller sessions', () => {
     'keeps the refresh indicator active from the pull callback until %s settles',
     async (outcome) => {
       type FeedResult = Awaited<ReturnType<ReadGateway['getFeed']>>;
-      const response: FeedResult = { items: [], errors: {}, hasMore: false, nextPage: null };
+      const response: FeedResult = lastTopicPage([]);
       const pending = Promise.withResolvers<FeedResult>();
       const getFeed = jest.fn(async () => response);
       const hook = await renderHook(() =>
         useFeedRuntime({
-          linuxDoVerificationActive: false,
-          notify: jest.fn(),
-          readerData: createEmptyReaderData(),
-          readerDataLoaded: true,
-          active: true,
-          showLinuxDoVerification: jest.fn(),
-          showNodeSeekVerification: jest.fn(),
-          showYaohuoLogin: jest.fn(),
-          readGateway: {
-            getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-            getFeed
-          } as unknown as ReadGateway
+          readGateway: feedGateway({ getFeed })
         })
       );
       await waitFor(() => expect(hook.result.current.feedBusy).toBe(false));
@@ -810,15 +799,9 @@ describe('Feed controller sessions', () => {
   );
 
   it('keeps the current Feed loading until the runtime recovery replay succeeds', async () => {
-    const topic: Topic = {
-      source: 'v2ex',
-      id: 'runtime-recovered',
-      title: '重建后的列表',
-      author: 'alice',
-      url: 'https://www.v2ex.com/t/runtime-recovered',
-      createdAt: '2026-08-14T00:00:00.000Z',
-      replyCount: 0
-    };
+    const topic: Topic = feedTopic('v2ex', 'runtime-recovered', '重建后的列表', {
+      createdAt: '2026-08-14T00:00:00.000Z'
+    });
     const recoveredFeed = Promise.withResolvers<{
       items: Topic[];
       errors: Record<string, never>;
@@ -826,23 +809,14 @@ describe('Feed controller sessions', () => {
       nextPage: null;
     }>();
     const getFeed = jest.fn(async ({ source }: { source: string }) =>
-      source === 'v2ex' ? recoveredFeed.promise : { items: [], errors: {}, hasMore: false as const, nextPage: null }
+      source === 'v2ex' ? recoveredFeed.promise : lastTopicPage([])
     );
     const notify = jest.fn();
     const hook = await renderHook(() =>
       useFeedRuntime({
-        linuxDoVerificationActive: false,
         notify,
         readerData: readerDataWithEnabledSources(['v2ex']),
-        readerDataLoaded: true,
-        active: true,
-        showLinuxDoVerification: jest.fn(),
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn(),
-        readGateway: {
-          getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-          getFeed
-        } as unknown as ReadGateway
+        readGateway: feedGateway({ getFeed })
       })
     );
 
@@ -854,7 +828,7 @@ describe('Feed controller sessions', () => {
     expect(hook.result.current.feedOutcomeKind).toBeUndefined();
 
     await act(async () => {
-      recoveredFeed.resolve({ items: [topic], errors: {}, hasMore: false, nextPage: null });
+      recoveredFeed.resolve(lastTopicPage([topic]));
       await recoveredFeed.promise;
     });
 
@@ -872,23 +846,14 @@ describe('Feed controller sessions', () => {
       nextPage: null;
     }>();
     const getFeed = jest.fn(async ({ source }: { source: string }) =>
-      source === 'v2ex' ? failedFeed.promise : { items: [], errors: {}, hasMore: false as const, nextPage: null }
+      source === 'v2ex' ? failedFeed.promise : lastTopicPage([])
     );
     const notify = jest.fn();
     const hook = await renderHook(() =>
       useFeedRuntime({
-        linuxDoVerificationActive: false,
         notify,
         readerData: readerDataWithEnabledSources(['v2ex']),
-        readerDataLoaded: true,
-        active: true,
-        showLinuxDoVerification: jest.fn(),
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn(),
-        readGateway: {
-          getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-          getFeed
-        } as unknown as ReadGateway
+        readGateway: feedGateway({ getFeed })
       })
     );
 
@@ -906,15 +871,7 @@ describe('Feed controller sessions', () => {
   });
 
   it('does not pause public Feed or Categories while identity reconciliation is pending', async () => {
-    const topic: Topic = {
-      source: 'linuxdo',
-      id: 'public-topic',
-      title: '公开主题',
-      author: 'alice',
-      url: 'https://linux.do/t/public-topic',
-      createdAt: '2026-08-10T00:00:00.000Z',
-      replyCount: 0
-    };
+    const topic: Topic = feedTopic('linuxdo', 'public-topic', '公开主题', { createdAt: '2026-08-10T00:00:00.000Z' });
     const getCategories = jest.fn(
       async (
         _request: Parameters<ReadGateway['getCategories']>[0],
@@ -925,25 +882,14 @@ describe('Feed controller sessions', () => {
       })
     );
     const getFeed = jest.fn(
-      async (_request: Parameters<ReadGateway['getFeed']>[0], _context?: Parameters<ReadGateway['getFeed']>[1]) => ({
-        items: [topic],
-        errors: {},
-        hasMore: false,
-        nextPage: null
-      })
+      async (_request: Parameters<ReadGateway['getFeed']>[0], _context?: Parameters<ReadGateway['getFeed']>[1]) =>
+        lastTopicPage([topic])
     );
     const hook = await renderHook(() =>
       useFeedRuntime({
-        active: true,
         identityBarriers: ['linuxdo'],
-        linuxDoVerificationActive: false,
-        notify: jest.fn(),
         readerData: readerDataWithEnabledSources(['linuxdo']),
-        readerDataLoaded: true,
-        readGateway: { getCategories, getFeed } as unknown as ReadGateway,
-        showLinuxDoVerification: jest.fn(),
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn()
+        readGateway: feedGateway({ getCategories, getFeed })
       })
     );
 
@@ -975,21 +921,11 @@ describe('Feed controller sessions', () => {
         return deferred.promise;
       }
     );
-    const readGateway = {
-      getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed
-    } as unknown as ReadGateway;
+    const readGateway = feedGateway({ getFeed });
     let readerData = readerDataWithEnabledSources(['v2ex', 'nodeseek']);
     const hook = await renderHook(() =>
       useFeedRuntime({
-        linuxDoVerificationActive: false,
-        notify: jest.fn(),
         readerData,
-        readerDataLoaded: true,
-        active: true,
-        showLinuxDoVerification: jest.fn(),
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn(),
         readGateway
       })
     );
@@ -1006,31 +942,13 @@ describe('Feed controller sessions', () => {
   });
 
   it('exposes no warm Feed data when all sources are disabled', async () => {
-    const topic: Topic = {
-      source: 'v2ex',
-      id: 'enabled-topic',
-      title: '启用来源主题',
-      author: 'alice',
-      url: 'https://www.v2ex.com/t/enabled-topic',
-      createdAt: '2026-08-10T00:00:00.000Z',
-      replyCount: 0
-    };
-    const getFeed = jest.fn(async () => ({ items: [topic], errors: {}, hasMore: false, nextPage: null }));
-    const readGateway = {
-      getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed
-    } as unknown as ReadGateway;
+    const topic: Topic = feedTopic('v2ex', 'enabled-topic', '启用来源主题', { createdAt: '2026-08-10T00:00:00.000Z' });
+    const getFeed = jest.fn(async () => lastTopicPage([topic]));
+    const readGateway = feedGateway({ getFeed });
     let readerData = readerDataWithEnabledSources(['v2ex', 'nodeseek']);
     const hook = await renderHook(() =>
       useFeedRuntime({
-        linuxDoVerificationActive: false,
-        notify: jest.fn(),
         readerData,
-        readerDataLoaded: true,
-        active: true,
-        showLinuxDoVerification: jest.fn(),
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn(),
         readGateway
       })
     );
@@ -1062,24 +980,15 @@ describe('Feed controller sessions', () => {
       hasMore: true,
       nextPage: 2
     }));
-    const readGateway = {
-      getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed
-    } as unknown as ReadGateway;
+    const readGateway = feedGateway({ getFeed });
     const notify = jest.fn();
     const cancelQueries = jest.spyOn(appQueryClient, 'cancelQueries');
     const removeQueries = jest.spyOn(appQueryClient, 'removeQueries');
     let readerData = readerDataWithEnabledSources(['v2ex', 'nodeseek']);
     const hook = await renderHook(() =>
       useFeedRuntime({
-        linuxDoVerificationActive: false,
         notify,
         readerData,
-        readerDataLoaded: true,
-        active: true,
-        showLinuxDoVerification: jest.fn(),
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn(),
         readGateway
       })
     );
@@ -1148,27 +1057,17 @@ describe('Feed controller sessions', () => {
       requests.push({ deferred, signal });
       return deferred.promise;
     });
-    const readGateway = {
-      getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed
-    } as unknown as ReadGateway;
+    const readGateway = feedGateway({ getFeed });
     const notify = jest.fn();
     const hook = await renderHook(() =>
       useFeedRuntime({
-        linuxDoVerificationActive: false,
         notify,
-        readerData: createEmptyReaderData(),
-        readerDataLoaded: true,
-        active: true,
-        showLinuxDoVerification: jest.fn(),
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn(),
         readGateway
       })
     );
     await waitFor(() => expect(requests).toHaveLength(1));
-    const response = (id: string): FeedResult => ({
-      items: [
+    const response = (id: string): FeedResult =>
+      lastTopicPage([
         {
           source: 'v2ex',
           id,
@@ -1178,11 +1077,7 @@ describe('Feed controller sessions', () => {
           createdAt: '2026-08-05T00:00:00.000Z',
           replyCount: 0
         }
-      ],
-      errors: {},
-      hasMore: false,
-      nextPage: null
-    });
+      ]);
     let staleRefresh: Promise<void> | undefined;
     if (withCache) {
       await act(async () => {
@@ -1224,39 +1119,22 @@ describe('Feed controller sessions', () => {
         message: 'V2EX 暂时不可用'
       }
     };
-    const readGateway = {
-      getCategories: jest.fn(async () => ({ items: [], errors: {} })),
+    const readGateway = feedGateway({
       getFeed: jest.fn(async () => ({
-        items: [
-          {
-            source: 'linuxdo' as const,
-            id: 'partial-page-topic',
-            title: '可用来源主题',
-            author: 'alice',
-            url: 'https://linux.do/t/partial-page-topic',
-            createdAt: '2026-07-26T00:00:00.000Z',
-            replyCount: 0
-          }
-        ],
+        items: [feedTopic('linuxdo', 'partial-page-topic', '可用来源主题', { createdAt: '2026-07-26T00:00:00.000Z' })],
         errors: partialErrors,
         hasMore: false,
         nextPage: null
       }))
-    } as unknown as ReadGateway;
+    });
     const notify = jest.fn();
     let active = true;
     let identityBarriers: SessionSource[] = [];
     const hook = await renderHook(() =>
       useFeedRuntime({
         identityBarriers,
-        linuxDoVerificationActive: false,
         notify,
-        readerData: createEmptyReaderData(),
-        readerDataLoaded: true,
         active,
-        showLinuxDoVerification: jest.fn(),
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn(),
         readGateway
       })
     );
@@ -1283,7 +1161,7 @@ describe('Feed controller sessions', () => {
       expect(notify).toHaveBeenCalledTimes(1);
     } finally {
       await act(async () => {
-        next.resolve({ items: [], errors: {}, hasMore: false, nextPage: null });
+        next.resolve(lastTopicPage([]));
       });
     }
   });
@@ -1301,19 +1179,13 @@ describe('Feed controller sessions', () => {
       const showNodeSeekVerification = jest.fn<void, [message?: string]>();
       const showYaohuoLogin = jest.fn<void, [message?: string]>();
       const notify = jest.fn();
-      const readGateway = {
-        getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-        getFeed
-      } as unknown as ReadGateway;
+      const readGateway = feedGateway({ getFeed });
       let sessionEpochs = initialForumSessionEpochs;
       let active = true;
       const hook = await renderHook(() =>
         useFeedRuntime({
           sessionEpochs,
-          linuxDoVerificationActive: false,
           notify,
-          readerData: createEmptyReaderData(),
-          readerDataLoaded: true,
           active,
           showLinuxDoVerification,
           showNodeSeekVerification,
@@ -1355,7 +1227,7 @@ describe('Feed controller sessions', () => {
         createdAt: '2026-07-26T00:00:00.000Z',
         replyCount: 0
       }));
-      getFeed.mockResolvedValueOnce({ items: restoredTopics, errors: {}, hasMore: false, nextPage: null });
+      getFeed.mockResolvedValueOnce(lastTopicPage(restoredTopics));
       active = true;
       await act(async () => hook.rerender({}));
       await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual(restoredTopics));
@@ -1391,21 +1263,11 @@ describe('Feed controller sessions', () => {
       feedSignals.push(signal);
       return pendingFeed.promise;
     });
-    const readGateway = {
-      getCategories,
-      getFeed
-    } as unknown as ReadGateway;
+    const readGateway = feedGateway({ getCategories, getFeed });
     let linuxDoVerificationActive = false;
     const hook = await renderHook(() =>
       useFeedRuntime({
         linuxDoVerificationActive,
-        notify: jest.fn(),
-        readerData: createEmptyReaderData(),
-        readerDataLoaded: true,
-        active: true,
-        showLinuxDoVerification: jest.fn(),
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn(),
         readGateway
       })
     );
@@ -1426,42 +1288,24 @@ describe('Feed controller sessions', () => {
     expect(getFeed).toHaveBeenCalledTimes(1);
 
     await act(async () => {
-      pendingFeed.resolve({ items: [], errors: {}, hasMore: false, nextPage: null });
+      pendingFeed.resolve(lastTopicPage([]));
       await pendingFeed.promise;
     });
   });
 
   it('starts aggregate public lanes without waiting for account bootstrap', async () => {
-    const topic: Topic = {
-      source: 'v2ex',
-      id: 'public-bootstrap',
-      title: '公开启动主题',
-      author: 'alice',
-      url: 'https://www.v2ex.com/t/public-bootstrap',
-      createdAt: '2026-08-10T00:00:00.000Z',
-      replyCount: 0
-    };
+    const topic: Topic = feedTopic('v2ex', 'public-bootstrap', '公开启动主题', {
+      createdAt: '2026-08-10T00:00:00.000Z'
+    });
     const getCategories = jest.fn(async () => ({ items: [], errors: {} }));
     const getFeed = jest.fn(
-      async (_request: Parameters<ReadGateway['getFeed']>[0], _context?: Parameters<ReadGateway['getFeed']>[1]) => ({
-        items: [topic],
-        errors: {},
-        hasMore: false,
-        nextPage: null
-      })
+      async (_request: Parameters<ReadGateway['getFeed']>[0], _context?: Parameters<ReadGateway['getFeed']>[1]) =>
+        lastTopicPage([topic])
     );
     const hook = await renderHook(() =>
       useFeedRuntime({
         identityBarriers: sessionSources,
-        linuxDoVerificationActive: false,
-        notify: jest.fn(),
-        readerData: createEmptyReaderData(),
-        readerDataLoaded: true,
-        active: true,
-        showLinuxDoVerification: jest.fn(),
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn(),
-        readGateway: { getCategories, getFeed } as unknown as ReadGateway
+        readGateway: feedGateway({ getCategories, getFeed })
       })
     );
 
@@ -1494,7 +1338,7 @@ describe('Feed controller sessions', () => {
         _context?: Parameters<ReadGateway['getFeed']>[1]
       ) => {
         if (source !== 'v2ex') {
-          return { items: [], errors: {}, hasMore: false as const, nextPage: null };
+          return lastTopicPage([]);
         }
         return page === 1
           ? {
@@ -1504,32 +1348,16 @@ describe('Feed controller sessions', () => {
               nextCursor: 'v2ex-next',
               nextPage: 2 as const
             }
-          : {
-              items: [topics[1]],
-              errors: {},
-              hasMore: false as const,
-              nextPage: null
-            };
+          : lastTopicPage([topics[1]]);
       }
     );
-    const readGateway = {
-      getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed
-    } as unknown as ReadGateway;
+    const readGateway = feedGateway({ getFeed });
     let identityBarriers: SessionSource[] = [];
     let sessionEpochs: ForumSessionEpochs = initialForumSessionEpochs;
     const hook = await renderHook(() =>
       useFeedRuntime({
         identityBarriers,
         sessionEpochs,
-        linuxDoVerificationActive: false,
-        notify: jest.fn(),
-        readerData: createEmptyReaderData(),
-        readerDataLoaded: true,
-        active: true,
-        showLinuxDoVerification: jest.fn(),
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn(),
         readGateway
       })
     );
@@ -1561,15 +1389,9 @@ describe('Feed controller sessions', () => {
   });
 
   it('makes a saved authenticated recovery stale when the public plan takes ownership', async () => {
-    const topic = {
-      source: 'v2ex' as const,
-      id: 'saved-recovery-topic',
-      title: '旧恢复命令不可越过新事务',
-      author: 'alice',
-      url: 'https://www.v2ex.com/t/saved-recovery-topic',
-      createdAt: '2026-07-27T00:00:00.000Z',
-      replyCount: 0
-    };
+    const topic = feedTopic('v2ex', 'saved-recovery-topic', '旧恢复命令不可越过新事务', {
+      createdAt: '2026-07-27T00:00:00.000Z'
+    });
     const verificationError = {
       linuxdo: {
         kind: 'verification-required' as const,
@@ -1583,7 +1405,7 @@ describe('Feed controller sessions', () => {
         _context?: Parameters<ReadGateway['getFeed']>[1]
       ) => {
         if (source !== 'linuxdo') {
-          return { items: [], errors: {}, hasMore: false as const, nextPage: null };
+          return lastTopicPage([]);
         }
         return page === 1
           ? {
@@ -1603,22 +1425,12 @@ describe('Feed controller sessions', () => {
       }
     );
     const showLinuxDoVerification = jest.fn<void, [message?: string, recovery?: ReadRecovery]>();
-    const readGateway = {
-      getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed
-    } as unknown as ReadGateway;
+    const readGateway = feedGateway({ getFeed });
     let identityBarriers: SessionSource[] = [];
     const hook = await renderHook(() =>
       useFeedRuntime({
         identityBarriers,
-        linuxDoVerificationActive: false,
-        notify: jest.fn(),
-        readerData: createEmptyReaderData(),
-        readerDataLoaded: true,
-        active: true,
         showLinuxDoVerification,
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn(),
         readGateway
       })
     );
@@ -1663,29 +1475,15 @@ describe('Feed controller sessions', () => {
       });
     });
     const getFeed = jest.fn(
-      async (_options: Parameters<ReadGateway['getFeed']>[0], _context?: Parameters<ReadGateway['getFeed']>[1]) => ({
-        items: [],
-        errors: {},
-        hasMore: false,
-        nextPage: null
-      })
+      async (_options: Parameters<ReadGateway['getFeed']>[0], _context?: Parameters<ReadGateway['getFeed']>[1]) =>
+        lastTopicPage([])
     );
-    const readGateway = {
-      getCategories,
-      getFeed
-    } as unknown as ReadGateway;
+    const readGateway = feedGateway({ getCategories, getFeed });
     let catalogActive = true;
     const hook = await renderHook(() =>
       useFeedRuntime({
-        linuxDoVerificationActive: false,
-        notify: jest.fn(),
-        readerData: createEmptyReaderData(),
-        readerDataLoaded: true,
         active: false,
         catalogActive,
-        showLinuxDoVerification: jest.fn(),
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn(),
         readGateway
       })
     );
@@ -1711,22 +1509,13 @@ describe('Feed controller sessions', () => {
       });
     });
     const showNodeSeekVerification = jest.fn<void, [message?: string]>();
-    const readGateway = {
-      getCategories,
-      getFeed: jest.fn(async () => ({ items: [], errors: {}, hasMore: false, nextPage: null }))
-    } as unknown as ReadGateway;
+    const readGateway = feedGateway({ getCategories });
     let active = true;
     const hook = await renderHook(() =>
       useFeedRuntime({
-        linuxDoVerificationActive: false,
-        notify: jest.fn(),
-        readerData: createEmptyReaderData(),
-        readerDataLoaded: true,
         active,
         catalogActive: true,
-        showLinuxDoVerification: jest.fn(),
         showNodeSeekVerification,
-        showYaohuoLogin: jest.fn(),
         readGateway
       })
     );
@@ -1752,7 +1541,7 @@ describe('Feed controller sessions', () => {
     const category: Category = { source: 'yaohuo', id: 'life', name: '生活' };
     const getFeed = jest.fn(async ({ source }: { source: string }) => {
       if (source !== 'yaohuo') {
-        return { items: [], errors: {}, hasMore: false, nextPage: null };
+        return lastTopicPage([]);
       }
       const identityPending = identityBarriers.includes('yaohuo');
       throw Object.assign(new Error(identityPending ? '正在核对妖火登录状态' : '请先登录该内容源'), {
@@ -1764,21 +1553,14 @@ describe('Feed controller sessions', () => {
       useFeedRuntime({
         anonymousSources: ['yaohuo'],
         identityBarriers,
-        linuxDoVerificationActive: false,
-        notify: jest.fn(),
-        readerData: createEmptyReaderData(),
-        readerDataLoaded: true,
-        active: true,
-        showLinuxDoVerification: jest.fn(),
-        showNodeSeekVerification: jest.fn(),
         showYaohuoLogin,
-        readGateway: {
+        readGateway: feedGateway({
           getCategories: jest.fn(async ({ source }: { source: Source }) => ({
             items: source === 'yaohuo' ? [category] : [],
             errors: {}
           })),
           getFeed
-        } as unknown as ReadGateway
+        })
       })
     );
 
@@ -1822,15 +1604,7 @@ describe('Feed controller sessions', () => {
   });
 
   it('keeps an unrelated source request and categories intact when another credential session changes', async () => {
-    const v2exTopic = {
-      source: 'v2ex' as const,
-      id: 'v2ex-current',
-      title: 'V2EX 当前请求',
-      author: 'alice',
-      url: 'https://www.v2ex.com/t/v2ex-current',
-      createdAt: '2026-07-20T00:00:00.000Z',
-      replyCount: 0
-    };
+    const v2exTopic = feedTopic('v2ex', 'v2ex-current', 'V2EX 当前请求');
     const v2exFeed = Promise.withResolvers<{
       items: (typeof v2exTopic)[];
       errors: Record<string, never>;
@@ -1842,12 +1616,9 @@ describe('Feed controller sessions', () => {
       errors: {}
     }));
     const getFeed = jest.fn(async ({ source }: { source: string }) =>
-      source === 'v2ex' ? v2exFeed.promise : { items: [], errors: {}, hasMore: false, nextPage: null }
+      source === 'v2ex' ? v2exFeed.promise : lastTopicPage([])
     );
-    const readGateway = {
-      getCategories,
-      getFeed
-    } as unknown as ReadGateway;
+    const readGateway = feedGateway({ getCategories, getFeed });
     const readerData = createEmptyReaderData();
     const notify = jest.fn();
     const showLinuxDoVerification = jest.fn();
@@ -1855,11 +1626,8 @@ describe('Feed controller sessions', () => {
     const showYaohuoLogin = jest.fn();
     const hook = await renderHook(() =>
       useFeedRuntime({
-        linuxDoVerificationActive: false,
         notify,
         readerData,
-        readerDataLoaded: true,
-        active: true,
         showLinuxDoVerification,
         showNodeSeekVerification,
         showYaohuoLogin,
@@ -1883,39 +1651,25 @@ describe('Feed controller sessions', () => {
     expect(hook.result.current.feedBusy).toBe(true);
 
     await act(async () => {
-      v2exFeed.resolve({ items: [v2exTopic], errors: {}, hasMore: false, nextPage: null });
+      v2exFeed.resolve(lastTopicPage([v2exTopic]));
       await v2exFeed.promise;
     });
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([v2exTopic]));
   });
 
   it('reloads the active source and aggregate presentation after a credential session changes', async () => {
-    const oldTopic = {
-      source: 'nodeseek' as const,
-      id: 'old',
-      title: '旧账号主题',
-      author: 'old-user',
-      url: 'https://www.nodeseek.com/post-old-1',
-      createdAt: '2026-07-20T00:00:00.000Z',
-      replyCount: 0
-    };
+    const oldTopic = feedTopic('nodeseek', 'old', '旧账号主题', { author: 'old-user' });
     const newTopic = { ...oldTopic, id: 'new', title: '新账号主题', author: 'new-user' };
     let nodeSeekReads = 0;
-    const readGateway = {
-      getCategories: jest.fn(async () => ({ items: [], errors: {} })),
+    const readGateway = feedGateway({
       getFeed: jest.fn(async ({ source }: { source: string }) => {
         if (source !== 'nodeseek') {
-          return { items: [], errors: {}, hasMore: false, nextPage: null };
+          return lastTopicPage([]);
         }
         nodeSeekReads += 1;
-        return {
-          items: [nodeSeekReads === 1 ? oldTopic : newTopic],
-          errors: {},
-          hasMore: false,
-          nextPage: null
-        };
+        return lastTopicPage([nodeSeekReads === 1 ? oldTopic : newTopic]);
       })
-    } as unknown as ReadGateway;
+    });
     const notify = jest.fn();
     const readerData = createEmptyReaderData();
     const showLinuxDoVerification = jest.fn();
@@ -1925,11 +1679,8 @@ describe('Feed controller sessions', () => {
     const hook = await renderHook(() =>
       useFeedRuntime({
         sessionEpochs,
-        linuxDoVerificationActive: false,
         notify,
         readerData,
-        readerDataLoaded: true,
-        active: true,
         showLinuxDoVerification,
         showNodeSeekVerification,
         showYaohuoLogin,
@@ -1951,15 +1702,7 @@ describe('Feed controller sessions', () => {
   });
 
   it('never exposes a warm private feed before this runtime confirms its source identity', async () => {
-    const oldPrivateTopic = {
-      source: 'nodeseek' as const,
-      id: 'previous-runtime-private',
-      title: '上次运行的私有主题',
-      author: 'alice',
-      url: 'https://www.nodeseek.com/post-previous-runtime-private-1',
-      createdAt: '2026-07-20T00:00:00.000Z',
-      replyCount: 0
-    };
+    const oldPrivateTopic = feedTopic('nodeseek', 'previous-runtime-private', '上次运行的私有主题');
     const safeTopic = {
       ...oldPrivateTopic,
       source: 'v2ex' as const,
@@ -1973,10 +1716,7 @@ describe('Feed controller sessions', () => {
       hasMore: false;
       nextPage: null;
     }>();
-    const readGateway = {
-      getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed: jest.fn(async () => safeRead.promise)
-    } as unknown as ReadGateway;
+    const readGateway = feedGateway({ getFeed: jest.fn(async () => safeRead.promise) });
     appQueryClient.clear();
     appQueryClient.setQueryData(
       forumQueryKeys.feed({
@@ -2003,14 +1743,6 @@ describe('Feed controller sessions', () => {
       () => {
         const controller = useFeedRuntime({
           identityBarriers: sessionSources,
-          linuxDoVerificationActive: false,
-          notify: jest.fn(),
-          readerData: createEmptyReaderData(),
-          readerDataLoaded: true,
-          active: true,
-          showLinuxDoVerification: jest.fn(),
-          showNodeSeekVerification: jest.fn(),
-          showYaohuoLogin: jest.fn(),
           readGateway
         });
         renderedKeys.push(controller.activeFeedState.items.map(topicKey));
@@ -2023,22 +1755,16 @@ describe('Feed controller sessions', () => {
     expect(renderedKeys.some((keys) => keys.includes(topicKey(oldPrivateTopic)))).toBe(false);
 
     await act(async () => {
-      safeRead.resolve({ items: [safeTopic], errors: {}, hasMore: false, nextPage: null });
+      safeRead.resolve(lastTopicPage([safeTopic]));
       await safeRead.promise;
     });
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([safeTopic]));
   });
 
   it('discards target Feed caches and requests fresh data on every activation', async () => {
-    const cachedTopic: Topic = {
-      source: 'v2ex',
-      id: 'cached-v2ex',
-      title: '不应回显的 V2EX 缓存',
-      author: 'alice',
-      url: 'https://www.v2ex.com/t/cached-v2ex',
-      createdAt: '2026-07-30T00:00:00.000Z',
-      replyCount: 0
-    };
+    const cachedTopic: Topic = feedTopic('v2ex', 'cached-v2ex', '不应回显的 V2EX 缓存', {
+      createdAt: '2026-07-30T00:00:00.000Z'
+    });
     const cachedLatestTopic = { ...cachedTopic, id: 'cached-v2ex-latest', title: '不应保留的最新缓存' };
     const firstFreshTopic = { ...cachedTopic, id: 'fresh-v2ex-1', title: '第一次新请求' };
     const secondFreshTopic = { ...cachedTopic, id: 'fresh-v2ex-2', title: '第二次新请求' };
@@ -2060,7 +1786,7 @@ describe('Feed controller sessions', () => {
         v2exReadCount += 1;
         return v2exReadCount === 1 ? firstV2exRead.promise : secondV2exRead.promise;
       }
-      return { items: [], errors: {}, hasMore: false, nextPage: null };
+      return lastTopicPage([]);
     });
     const cachedFeed = (items: Topic[]) => ({
       pages: [{ items, errors: {}, hasMore: false, nextPage: null, page: 1 }],
@@ -2098,21 +1824,10 @@ describe('Feed controller sessions', () => {
     appQueryClient.setQueryData(defaultV2exKey, cachedFeed([cachedTopic]));
     appQueryClient.setQueryData(latestV2exKey, cachedFeed([cachedLatestTopic]));
     appQueryClient.setQueryData(categoryV2exKey, cachedFeed([cachedLatestTopic]));
-    const readGateway = {
-      getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed
-    } as unknown as ReadGateway;
+    const readGateway = feedGateway({ getFeed });
     const hook = await renderNativeHook(
       () =>
         useFeedRuntime({
-          linuxDoVerificationActive: false,
-          notify: jest.fn(),
-          readerData: createEmptyReaderData(),
-          readerDataLoaded: true,
-          active: true,
-          showLinuxDoVerification: jest.fn(),
-          showNodeSeekVerification: jest.fn(),
-          showYaohuoLogin: jest.fn(),
           readGateway
         }),
       { wrapper: QueryTestWrapper }
@@ -2132,7 +1847,7 @@ describe('Feed controller sessions', () => {
     expect(appQueryClient.getQueryData(categoryV2exKey)).toBeUndefined();
 
     await act(async () => {
-      firstV2exRead.resolve({ items: [firstFreshTopic], errors: {}, hasMore: false, nextPage: null });
+      firstV2exRead.resolve(lastTopicPage([firstFreshTopic]));
       await firstV2exRead.promise;
     });
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([firstFreshTopic]));
@@ -2155,7 +1870,7 @@ describe('Feed controller sessions', () => {
     expect(hook.result.current.activeFeedState.items).toEqual([]);
 
     await act(async () => {
-      secondV2exRead.resolve({ items: [secondFreshTopic], errors: {}, hasMore: false, nextPage: null });
+      secondV2exRead.resolve(lastTopicPage([secondFreshTopic]));
       await secondV2exRead.promise;
     });
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([secondFreshTopic]));
@@ -2175,21 +1890,10 @@ describe('Feed controller sessions', () => {
         errors: {}
       }
     );
-    const readGateway = {
-      getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed: jest.fn(async () => ({ items: [], errors: {}, hasMore: false, nextPage: null }))
-    } as unknown as ReadGateway;
+    const readGateway = feedGateway();
     const hook = await renderNativeHook(
       () =>
         useFeedRuntime({
-          linuxDoVerificationActive: false,
-          notify: jest.fn(),
-          readerData: createEmptyReaderData(),
-          readerDataLoaded: true,
-          active: true,
-          showLinuxDoVerification: jest.fn(),
-          showNodeSeekVerification: jest.fn(),
-          showYaohuoLogin: jest.fn(),
           readGateway
         }),
       { wrapper: QueryTestWrapper }
@@ -2202,15 +1906,9 @@ describe('Feed controller sessions', () => {
   });
 
   it('requests every selected source and keeps late results route-bound', async () => {
-    const cachedTopic: Topic = {
-      source: 'v2ex',
-      id: 'cached-selected',
-      title: '不得复用的温缓存目标',
-      author: 'alice',
-      url: 'https://www.v2ex.com/t/cached-selected',
-      createdAt: '2026-07-30T00:00:00.000Z',
-      replyCount: 0
-    };
+    const cachedTopic: Topic = feedTopic('v2ex', 'cached-selected', '不得复用的温缓存目标', {
+      createdAt: '2026-07-30T00:00:00.000Z'
+    });
     const lateTopic: Topic = {
       ...cachedTopic,
       source: 'nodeseek',
@@ -2241,12 +1939,9 @@ describe('Feed controller sessions', () => {
     const getFeed = jest.fn(async ({ source }: Parameters<ReadGateway['getFeed']>[0]) => {
       if (source === 'v2ex') {
         v2exReadCount += 1;
-        return {
-          items: [{ ...cachedTopic, id: `fresh-v2ex-${v2exReadCount}`, title: `V2EX 新请求 ${v2exReadCount}` }],
-          errors: {},
-          hasMore: false,
-          nextPage: null
-        };
+        return lastTopicPage([
+          { ...cachedTopic, id: `fresh-v2ex-${v2exReadCount}`, title: `V2EX 新请求 ${v2exReadCount}` }
+        ]);
       }
       if (source === 'nodeseek') {
         return lateRead.promise;
@@ -2279,21 +1974,10 @@ describe('Feed controller sessions', () => {
       }),
       cachedFeed([cachedTopic])
     );
-    const readGateway = {
-      getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed
-    } as unknown as ReadGateway;
+    const readGateway = feedGateway({ getFeed });
     const hook = await renderNativeHook(
       () =>
         useFeedRuntime({
-          linuxDoVerificationActive: false,
-          notify: jest.fn(),
-          readerData: createEmptyReaderData(),
-          readerDataLoaded: true,
-          active: true,
-          showLinuxDoVerification: jest.fn(),
-          showNodeSeekVerification: jest.fn(),
-          showYaohuoLogin: jest.fn(),
           readGateway
         }),
       { wrapper: QueryTestWrapper }
@@ -2328,7 +2012,7 @@ describe('Feed controller sessions', () => {
     await act(async () => {
       nodeSeekControls.setCategory('daily');
       nodeSeekControls.setFilter('replyTime');
-      lateRead.resolve({ items: [lateTopic], errors: {}, hasMore: false, nextPage: null });
+      lateRead.resolve(lastTopicPage([lateTopic]));
       await lateRead.promise;
     });
     expect(hook.result.current.feedSource).toBe('linuxdo');
@@ -2337,7 +2021,7 @@ describe('Feed controller sessions', () => {
     expect(hook.result.current.activeFeedState.items).not.toContainEqual(lateTopic);
 
     await act(async () => {
-      finalRead.resolve({ items: [finalTopic], errors: {}, hasMore: false, nextPage: null });
+      finalRead.resolve(lastTopicPage([finalTopic]));
       await finalRead.promise;
     });
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([finalTopic]));
@@ -2350,27 +2034,12 @@ describe('Feed controller sessions', () => {
   });
 
   it('isolates switched public Feed and category reads from authenticated caches', async () => {
-    const oldPrivateTopic = {
-      source: 'nodeseek' as const,
-      id: 'previous-runtime-single-source',
-      title: '上次运行的单站私有主题',
-      author: 'alice',
-      url: 'https://www.nodeseek.com/post-previous-runtime-single-source-1',
-      createdAt: '2026-07-20T00:00:00.000Z',
-      replyCount: 0
-    };
+    const oldPrivateTopic = feedTopic('nodeseek', 'previous-runtime-single-source', '上次运行的单站私有主题');
     const getFeed = jest.fn(
-      async (_options: Parameters<ReadGateway['getFeed']>[0], _context?: Parameters<ReadGateway['getFeed']>[1]) => ({
-        items: [],
-        errors: {},
-        hasMore: false,
-        nextPage: null
-      })
+      async (_options: Parameters<ReadGateway['getFeed']>[0], _context?: Parameters<ReadGateway['getFeed']>[1]) =>
+        lastTopicPage([])
     );
-    const readGateway = {
-      getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed
-    } as unknown as ReadGateway;
+    const readGateway = feedGateway({ getFeed });
     appQueryClient.clear();
     appQueryClient.setQueryData(
       forumQueryKeys.feed({
@@ -2404,14 +2073,6 @@ describe('Feed controller sessions', () => {
       () =>
         useFeedRuntime({
           identityBarriers,
-          linuxDoVerificationActive: false,
-          notify: jest.fn(),
-          readerData: createEmptyReaderData(),
-          readerDataLoaded: true,
-          active: true,
-          showLinuxDoVerification: jest.fn(),
-          showNodeSeekVerification: jest.fn(),
-          showYaohuoLogin: jest.fn(),
           readGateway
         }),
       { wrapper: QueryTestWrapper }
@@ -2474,22 +2135,13 @@ describe('Feed controller sessions', () => {
       .catch(() => undefined);
     const notify = jest.fn();
     const showNodeSeekVerification = jest.fn();
-    const readGateway = {
-      getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed: jest.fn(async () => ({ items: [], errors: {}, hasMore: false, nextPage: null }))
-    } as unknown as ReadGateway;
+    const readGateway = feedGateway();
     const hook = await renderNativeHook(
       () =>
         useFeedRuntime({
           identityBarriers: ['nodeseek'],
-          linuxDoVerificationActive: false,
           notify,
-          readerData: createEmptyReaderData(),
-          readerDataLoaded: true,
-          active: true,
-          showLinuxDoVerification: jest.fn(),
           showNodeSeekVerification,
-          showYaohuoLogin: jest.fn(),
           readGateway
         }),
       { wrapper: QueryTestWrapper }
@@ -2507,15 +2159,7 @@ describe('Feed controller sessions', () => {
   });
 
   it('aborts an in-flight aggregate plan before a narrower plan takes ownership', async () => {
-    const safeTopic = {
-      source: 'v2ex' as const,
-      id: 'in-flight-bootstrap-safe',
-      title: '启动中的公开主题',
-      author: 'alice',
-      url: 'https://www.v2ex.com/t/in-flight-bootstrap-safe',
-      createdAt: '2026-07-20T00:00:00.000Z',
-      replyCount: 0
-    };
+    const safeTopic = feedTopic('v2ex', 'in-flight-bootstrap-safe', '启动中的公开主题');
     const safeRead = Promise.withResolvers<{
       items: (typeof safeTopic)[];
       errors: Record<string, never>;
@@ -2530,8 +2174,7 @@ describe('Feed controller sessions', () => {
     }>();
     const firstAbort = jest.fn();
     let feedReadCount = 0;
-    const readGateway = {
-      getCategories: jest.fn(async () => ({ items: [], errors: {} })),
+    const readGateway = feedGateway({
       getFeed: jest.fn(async ({ signal }: { signal?: AbortSignal }) => {
         feedReadCount += 1;
         if (feedReadCount === 1) {
@@ -2540,19 +2183,11 @@ describe('Feed controller sessions', () => {
         }
         return nextRead.promise;
       })
-    } as unknown as ReadGateway;
+    });
     let identityBarriers: SessionSource[] = ['nodeseek', 'linuxdo'];
     const hook = await renderHook(() =>
       useFeedRuntime({
         identityBarriers,
-        linuxDoVerificationActive: false,
-        notify: jest.fn(),
-        readerData: createEmptyReaderData(),
-        readerDataLoaded: true,
-        active: true,
-        showLinuxDoVerification: jest.fn(),
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn(),
         readGateway
       })
     );
@@ -2565,28 +2200,22 @@ describe('Feed controller sessions', () => {
     expect(readGateway.getFeed).toHaveBeenCalledTimes(2);
 
     await act(async () => {
-      safeRead.resolve({ items: [safeTopic], errors: {}, hasMore: false, nextPage: null });
+      safeRead.resolve(lastTopicPage([safeTopic]));
       await safeRead.promise;
     });
     expect(hook.result.current.activeFeedState.items).toEqual([]);
 
     await act(async () => {
-      nextRead.resolve({ items: [safeTopic], errors: {}, hasMore: false, nextPage: null });
+      nextRead.resolve(lastTopicPage([safeTopic]));
       await nextRead.promise;
     });
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([safeTopic]));
   });
 
   it('does not roll back to older warm aggregate lists when the last startup barrier clears', async () => {
-    const oldSafeTopic = {
-      source: 'v2ex' as const,
-      id: 'warm-safe-old',
-      title: '上次运行的公开主题',
-      author: 'alice',
-      url: 'https://www.v2ex.com/t/warm-safe-old',
-      createdAt: '2026-07-19T00:00:00.000Z',
-      replyCount: 0
-    };
+    const oldSafeTopic = feedTopic('v2ex', 'warm-safe-old', '上次运行的公开主题', {
+      createdAt: '2026-07-19T00:00:00.000Z'
+    });
     const safeTopic = {
       ...oldSafeTopic,
       id: 'bootstrap-safe-new',
@@ -2614,7 +2243,7 @@ describe('Feed controller sessions', () => {
       errors: Record<string, never>;
     }>();
     let feedReadCount = 0;
-    const readGateway = {
+    const readGateway = feedGateway({
       getCategories: jest.fn(
         async ({ source }: { source: Source }, context?: Parameters<ReadGateway['getCategories']>[1]) => {
           if (source === 'v2ex') return { items: [safeCategory], errors: {} };
@@ -2625,11 +2254,9 @@ describe('Feed controller sessions', () => {
       ),
       getFeed: jest.fn(async () => {
         feedReadCount += 1;
-        return feedReadCount === 1
-          ? { items: [safeTopic], errors: {}, hasMore: false as const, nextPage: null }
-          : fullRead.promise;
+        return feedReadCount === 1 ? lastTopicPage([safeTopic]) : fullRead.promise;
       })
-    } as unknown as ReadGateway;
+    });
     appQueryClient.clear();
     appQueryClient.setQueryData(
       forumQueryKeys.feed({
@@ -2666,14 +2293,6 @@ describe('Feed controller sessions', () => {
         const controller = useFeedRuntime({
           identityBarriers,
           sessionEpochs,
-          linuxDoVerificationActive: false,
-          notify: jest.fn(),
-          readerData: createEmptyReaderData(),
-          readerDataLoaded: true,
-          active: true,
-          showLinuxDoVerification: jest.fn(),
-          showNodeSeekVerification: jest.fn(),
-          showYaohuoLogin: jest.fn(),
           readGateway
         });
         renderedKeys.push(controller.activeFeedState.items.map(topicKey));
@@ -2696,7 +2315,7 @@ describe('Feed controller sessions', () => {
     expect(renderedKeys.slice(firstSafeFrame)).not.toContainEqual([topicKey(oldSafeTopic)]);
 
     await act(async () => {
-      fullRead.resolve({ items: [fullTopic], errors: {}, hasMore: false, nextPage: null });
+      fullRead.resolve(lastTopicPage([fullTopic]));
       fullCategoriesRead.resolve({ items: [fullCategory], errors: {} });
       await Promise.all([fullRead.promise, fullCategoriesRead.promise]);
     });
@@ -2707,15 +2326,7 @@ describe('Feed controller sessions', () => {
   it.each(['success', 'failure'] as const)(
     'keeps the safe list through a %s after the last startup barrier clears',
     async (outcome) => {
-      const safeTopic = {
-        source: 'v2ex' as const,
-        id: 'bootstrap-safe',
-        title: '启动期公开主题',
-        author: 'alice',
-        url: 'https://www.v2ex.com/t/bootstrap-safe',
-        createdAt: '2026-07-20T00:00:00.000Z',
-        replyCount: 0
-      };
+      const safeTopic = feedTopic('v2ex', 'bootstrap-safe', '启动期公开主题');
       const fullTopic = {
         ...safeTopic,
         source: 'nodeseek' as const,
@@ -2739,28 +2350,19 @@ describe('Feed controller sessions', () => {
         nextPage: null;
       }>();
       let readCount = 0;
-      const readGateway = {
-        getCategories: jest.fn(async () => ({ items: [], errors: {} })),
+      const readGateway = feedGateway({
         getFeed: jest.fn(async () => {
           readCount += 1;
           return readCount === 1
             ? { items: retainedTopics, errors: {}, hasMore: true as const, nextPage: 2 }
             : fullRead.promise;
         })
-      } as unknown as ReadGateway;
+      });
       let identityBarriers: SessionSource[] = ['nodeseek'];
       const renderedKeys: string[][] = [];
       const hook = await renderHook(() => {
         const controller = useFeedRuntime({
           identityBarriers,
-          linuxDoVerificationActive: false,
-          notify: jest.fn(),
-          readerData: createEmptyReaderData(),
-          readerDataLoaded: true,
-          active: true,
-          showLinuxDoVerification: jest.fn(),
-          showNodeSeekVerification: jest.fn(),
-          showYaohuoLogin: jest.fn(),
           readGateway
         });
         renderedKeys.push(controller.activeFeedState.items.map(topicKey));
@@ -2781,7 +2383,7 @@ describe('Feed controller sessions', () => {
       expect(renderedKeys.slice(firstSafeFrame)).not.toContainEqual([]);
 
       await act(async () => {
-        if (outcome === 'success') fullRead.resolve({ items: [fullTopic], errors: {}, hasMore: false, nextPage: null });
+        if (outcome === 'success') fullRead.resolve(lastTopicPage([fullTopic]));
         else fullRead.reject(new Error('replacement failed'));
         await fullRead.promise.catch(() => undefined);
       });
@@ -2810,25 +2412,16 @@ describe('Feed controller sessions', () => {
       nextPage: null;
     }>();
     let readCount = 0;
-    const readGateway = {
-      getCategories: jest.fn(async () => ({ items: [], errors: {} })),
+    const readGateway = feedGateway({
       getFeed: jest.fn(async () => {
         readCount += 1;
-        return readCount === 1 ? { items: [], errors: {}, hasMore: false as const, nextPage: null } : fullRead.promise;
+        return readCount === 1 ? lastTopicPage([]) : fullRead.promise;
       })
-    } as unknown as ReadGateway;
+    });
     let identityBarriers: SessionSource[] = ['nodeseek'];
     const hook = await renderHook(() =>
       useFeedRuntime({
         identityBarriers,
-        linuxDoVerificationActive: false,
-        notify: jest.fn(),
-        readerData: createEmptyReaderData(),
-        readerDataLoaded: true,
-        active: true,
-        showLinuxDoVerification: jest.fn(),
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn(),
         readGateway
       })
     );
@@ -2840,7 +2433,7 @@ describe('Feed controller sessions', () => {
     expect(hook.result.current.feedBusy).toBe(true);
 
     await act(async () => {
-      fullRead.resolve({ items: [], errors: {}, hasMore: false, nextPage: null });
+      fullRead.resolve(lastTopicPage([]));
       await fullRead.promise;
     });
   });
@@ -2858,7 +2451,7 @@ describe('Feed controller sessions', () => {
       errors: Record<string, never>;
     }>();
     let nodeSeekReads = 0;
-    const readGateway = {
+    const readGateway = feedGateway({
       getCategories: jest.fn(
         async ({ source }: { source: Source }, context?: Parameters<ReadGateway['getCategories']>[1]) => {
           if (source === 'v2ex') return { items: [safeCategory], errors: {} };
@@ -2869,9 +2462,8 @@ describe('Feed controller sessions', () => {
           if (nodeSeekReads === 1) return { items: [], errors: {} };
           return nodeSeekReads === 2 ? fullRead.promise : changedEpochRead.promise;
         }
-      ),
-      getFeed: jest.fn(async () => ({ items: [], errors: {}, hasMore: false, nextPage: null }))
-    } as unknown as ReadGateway;
+      )
+    });
     let identityBarriers: SessionSource[] = ['nodeseek'];
     let sessionEpochs = initialForumSessionEpochs;
     const renderedCategoryKeys: string[][] = [];
@@ -2879,14 +2471,6 @@ describe('Feed controller sessions', () => {
       const controller = useFeedRuntime({
         identityBarriers,
         sessionEpochs,
-        linuxDoVerificationActive: false,
-        notify: jest.fn(),
-        readerData: createEmptyReaderData(),
-        readerDataLoaded: true,
-        active: true,
-        showLinuxDoVerification: jest.fn(),
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn(),
         readGateway
       });
       renderedCategoryKeys.push(controller.categories.map((category) => `${category.source}:${category.id}`));
@@ -2952,21 +2536,10 @@ describe('Feed controller sessions', () => {
         errors: {}
       };
     });
-    const readGateway = {
-      getCategories,
-      getFeed: jest.fn(async () => ({ items: [], errors: {}, hasMore: false, nextPage: null }))
-    } as unknown as ReadGateway;
+    const readGateway = feedGateway({ getCategories });
     const hook = await renderHook(() =>
       useFeedRuntime({
         sessionEpochs,
-        linuxDoVerificationActive: false,
-        notify: jest.fn(),
-        readerData: createEmptyReaderData(),
-        readerDataLoaded: true,
-        active: true,
-        showLinuxDoVerification: jest.fn(),
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn(),
         readGateway
       })
     );
@@ -2999,15 +2572,7 @@ describe('Feed controller sessions', () => {
   });
 
   it('removes old-plan aggregate data across an epoch change', async () => {
-    const oldTopic = {
-      source: 'nodeseek' as const,
-      id: 'old-account',
-      title: '旧账号聚合主题',
-      author: 'alice',
-      url: 'https://www.nodeseek.com/post-old-account-1',
-      createdAt: '2026-07-20T00:00:00.000Z',
-      replyCount: 0
-    };
+    const oldTopic = feedTopic('nodeseek', 'old-account', '旧账号聚合主题');
     const newTopic = {
       ...oldTopic,
       source: 'v2ex' as const,
@@ -3041,16 +2606,15 @@ describe('Feed controller sessions', () => {
       nextPage: null;
     }>();
     let readCount = 0;
-    const readGateway = {
-      getCategories: jest.fn(async () => ({ items: [], errors: {} })),
+    const readGateway = feedGateway({
       getFeed: jest.fn(async () => {
         readCount += 1;
         if (readCount === 1) {
-          return { items: [oldTopic], errors: {}, hasMore: false, nextPage: null };
+          return lastTopicPage([oldTopic]);
         }
         return readCount === 2 ? dirtyRead.promise : newEpochRead.promise;
       })
-    } as unknown as ReadGateway;
+    });
     let identityBarriers: SessionSource[] = [];
     let sessionEpochs = initialForumSessionEpochs;
     const notify = jest.fn();
@@ -3058,14 +2622,7 @@ describe('Feed controller sessions', () => {
       const controller = useFeedRuntime({
         identityBarriers,
         sessionEpochs,
-        linuxDoVerificationActive: false,
         notify,
-        readerData: createEmptyReaderData(),
-        readerDataLoaded: true,
-        active: true,
-        showLinuxDoVerification: jest.fn(),
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn(),
         readGateway
       });
       return controller;
@@ -3109,22 +2666,14 @@ describe('Feed controller sessions', () => {
     expect(notify).not.toHaveBeenCalled();
 
     await act(async () => {
-      newEpochRead.resolve({ items: [newTopic], errors: {}, hasMore: false, nextPage: null });
+      newEpochRead.resolve(lastTopicPage([newTopic]));
       await newEpochRead.promise;
     });
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([newTopic]));
   });
 
   it('keeps public aggregate pages while dropping a changed private source', async () => {
-    const changedTopic = {
-      source: 'nodeseek' as const,
-      id: 'direct-epoch-private',
-      title: '旧账号主题',
-      author: 'alice',
-      url: 'https://www.nodeseek.com/post-direct-epoch-private-1',
-      createdAt: '2026-07-20T00:00:00.000Z',
-      replyCount: 0
-    };
+    const changedTopic = feedTopic('nodeseek', 'direct-epoch-private', '旧账号主题');
     const firstSafeTopic = {
       ...changedTopic,
       source: 'v2ex' as const,
@@ -3173,7 +2722,7 @@ describe('Feed controller sessions', () => {
               nextCursor: 'direct-old-cursor',
               nextPage: 2 as const
             }
-          : { items: [secondSafeTopic], errors: {}, hasMore: false as const, nextPage: null };
+          : lastTopicPage([secondSafeTopic]);
       }
       if (page !== 1) {
         return newEpochSecondRead.promise;
@@ -3188,23 +2737,14 @@ describe('Feed controller sessions', () => {
       }
       return newEpochFirstRead.promise;
     });
-    const readGateway = {
-      getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed
-    } as unknown as ReadGateway;
+    const readGateway = feedGateway({ getFeed });
     const notify = jest.fn();
     let settleCanceledRefreshInLayout = false;
     const hook = await renderHook(() => {
       const controller = useFeedRuntime({
         sessionEpochs,
-        linuxDoVerificationActive: false,
         notify,
-        readerData: createEmptyReaderData(),
-        readerDataLoaded: true,
         active,
-        showLinuxDoVerification: jest.fn(),
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn(),
         readGateway
       });
       useLayoutEffect(() => {
@@ -3304,12 +2844,7 @@ describe('Feed controller sessions', () => {
       getFeed.mock.calls.slice(changedEpochCallStart).some(([request]) => request.cursor === 'direct-old-cursor')
     ).toBe(false);
     await act(async () => {
-      newEpochSecondRead.resolve({
-        items: [secondSafeTopic],
-        errors: {},
-        hasMore: false,
-        nextPage: null
-      });
+      newEpochSecondRead.resolve(lastTopicPage([secondSafeTopic]));
       await newEpochSecondRead.promise;
       await loadMore;
     });
@@ -3317,15 +2852,7 @@ describe('Feed controller sessions', () => {
   });
 
   it('removes authenticated aggregate pages when sources enter public plans', async () => {
-    const changedTopic = {
-      source: 'nodeseek' as const,
-      id: 'changed-pending-source',
-      title: '即将换号的来源',
-      author: 'alice',
-      url: 'https://www.nodeseek.com/post-changed-pending-source-1',
-      createdAt: '2026-07-20T00:00:00.000Z',
-      replyCount: 0
-    };
+    const changedTopic = feedTopic('nodeseek', 'changed-pending-source', '即将换号的来源');
     const retainedTopic = {
       ...changedTopic,
       source: 'linuxdo' as const,
@@ -3378,29 +2905,18 @@ describe('Feed controller sessions', () => {
               nextCursor: 'old-account-cursor',
               nextPage: 2 as const
             }
-          : { items: [secondSafeTopic], errors: {}, hasMore: false as const, nextPage: null };
+          : lastTopicPage([secondSafeTopic]);
       }
       if (phase === 'barrier') {
         return barrierRead.promise;
       }
       return page === 1 ? changedEpochFirstRead.promise : changedEpochSecondRead.promise;
     });
-    const readGateway = {
-      getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed
-    } as unknown as ReadGateway;
+    const readGateway = feedGateway({ getFeed });
     const hook = await renderHook(() =>
       useFeedRuntime({
         identityBarriers,
         sessionEpochs,
-        linuxDoVerificationActive: false,
-        notify: jest.fn(),
-        readerData: createEmptyReaderData(),
-        readerDataLoaded: true,
-        active: true,
-        showLinuxDoVerification: jest.fn(),
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn(),
         readGateway
       })
     );
@@ -3425,7 +2941,7 @@ describe('Feed controller sessions', () => {
     await hook.rerender({});
     await waitFor(() => expect(readGateway.getFeed).toHaveBeenCalledTimes(3));
     await act(async () => {
-      barrierRead.resolve({ items: [safeTopic], errors: {}, hasMore: false, nextPage: null });
+      barrierRead.resolve(lastTopicPage([safeTopic]));
       await barrierRead.promise;
     });
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([safeTopic]));
@@ -3470,12 +2986,7 @@ describe('Feed controller sessions', () => {
     expect(hook.result.current.activeFeedState.items).toEqual([safeTopic]);
 
     await act(async () => {
-      changedEpochSecondRead.resolve({
-        items: [secondSafeTopic],
-        errors: {},
-        hasMore: false,
-        nextPage: null
-      });
+      changedEpochSecondRead.resolve(lastTopicPage([secondSafeTopic]));
       await changedEpochSecondRead.promise;
       await changedEpochLoad;
     });
@@ -3484,37 +2995,18 @@ describe('Feed controller sessions', () => {
 
   it('keeps only public aggregate pages while an authenticated plan is unavailable', async () => {
     const firstPage = [
-      {
-        source: 'nodeseek' as const,
-        id: 'barrier-private-first',
-        title: '第一页先出现的待对账主题',
+      feedTopic('nodeseek', 'barrier-private-first', '第一页先出现的待对账主题', {
         author: 'bob',
-        url: 'https://www.nodeseek.com/post-barrier-private-first-1',
         createdAt: '2026-07-19T00:00:00.000Z',
-        lastReplyAt: '2026-07-19T00:00:00.000Z',
-        replyCount: 0
-      },
-      {
-        source: 'v2ex' as const,
-        id: 'barrier-public-second',
-        title: '第一页公开主题',
-        author: 'alice',
-        url: 'https://www.v2ex.com/t/barrier-public-second',
-        createdAt: '2026-07-20T00:00:00.000Z',
-        lastReplyAt: '2026-07-20T00:00:00.000Z',
-        replyCount: 0
-      }
+        lastReplyAt: '2026-07-19T00:00:00.000Z'
+      }),
+      feedTopic('v2ex', 'barrier-public-second', '第一页公开主题', { lastReplyAt: '2026-07-20T00:00:00.000Z' })
     ];
-    const secondPageTopic = {
-      source: 'nodeseek' as const,
-      id: 'barrier-private-third',
-      title: '第二页高活跃待对账主题',
+    const secondPageTopic = feedTopic('nodeseek', 'barrier-private-third', '第二页高活跃待对账主题', {
       author: 'carol',
-      url: 'https://www.nodeseek.com/post-barrier-private-third-1',
       createdAt: '2026-07-18T00:00:00.000Z',
-      lastReplyAt: '2026-07-27T00:00:00.000Z',
-      replyCount: 0
-    };
+      lastReplyAt: '2026-07-27T00:00:00.000Z'
+    });
     const secondPageSafeTopic = {
       ...secondPageTopic,
       source: 'v2ex' as const,
@@ -3543,8 +3035,7 @@ describe('Feed controller sessions', () => {
     let identityBarriers: SessionSource[] = [];
     let sessionEpochs = initialForumSessionEpochs;
     let barrierCycleStarted = false;
-    const readGateway = {
-      getCategories: jest.fn(async () => ({ items: [], errors: {} })),
+    const readGateway = feedGateway({
       getFeed: jest.fn(async ({ page = 1 }: { page?: number }) => {
         if (identityBarriers.length) {
           barrierCycleStarted = true;
@@ -3555,21 +3046,13 @@ describe('Feed controller sessions', () => {
         }
         return page === 1
           ? { items: firstPage, errors: {}, hasMore: true, nextPage: 2 }
-          : { items: [secondPageSafeTopic, secondPageTopic], errors: {}, hasMore: false, nextPage: null };
+          : lastTopicPage([secondPageSafeTopic, secondPageTopic]);
       })
-    } as unknown as ReadGateway;
+    });
     const hook = await renderHook(() =>
       useFeedRuntime({
         identityBarriers,
         sessionEpochs,
-        linuxDoVerificationActive: false,
-        notify: jest.fn(),
-        readerData: createEmptyReaderData(),
-        readerDataLoaded: true,
-        active: true,
-        showLinuxDoVerification: jest.fn(),
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn(),
         readGateway
       })
     );
@@ -3590,7 +3073,7 @@ describe('Feed controller sessions', () => {
     );
 
     await act(async () => {
-      barrierRead.resolve({ items: [firstPage[1]], errors: {}, hasMore: false, nextPage: null });
+      barrierRead.resolve(lastTopicPage([firstPage[1]]));
       await barrierRead.promise;
     });
     await waitFor(() => expect(hook.result.current.activeFeedState.refreshing).toBe(false));
@@ -3623,12 +3106,7 @@ describe('Feed controller sessions', () => {
     expect(hook.result.current.activeFeedState.items.map(topicKey)).toEqual(firstPage.map(topicKey));
 
     await act(async () => {
-      releaseSecondRead.resolve({
-        items: [secondPageSafeTopic, secondPageTopic],
-        errors: {},
-        hasMore: false,
-        nextPage: null
-      });
+      releaseSecondRead.resolve(lastTopicPage([secondPageSafeTopic, secondPageTopic]));
       await releaseSecondRead.promise;
       await releasedLoad;
     });
@@ -3637,28 +3115,13 @@ describe('Feed controller sessions', () => {
 
   it('keeps a pending public single-source Feed available', async () => {
     const getFeed = jest.fn(
-      async (_options: Parameters<ReadGateway['getFeed']>[0], _context?: Parameters<ReadGateway['getFeed']>[1]) => ({
-        items: [],
-        errors: {},
-        hasMore: false,
-        nextPage: null
-      })
+      async (_options: Parameters<ReadGateway['getFeed']>[0], _context?: Parameters<ReadGateway['getFeed']>[1]) =>
+        lastTopicPage([])
     );
-    const readGateway = {
-      getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed
-    } as unknown as ReadGateway;
+    const readGateway = feedGateway({ getFeed });
     const hook = await renderHook(() =>
       useFeedRuntime({
         identityBarriers: ['nodeseek'],
-        linuxDoVerificationActive: false,
-        notify: jest.fn(),
-        readerData: createEmptyReaderData(),
-        readerDataLoaded: true,
-        active: true,
-        showLinuxDoVerification: jest.fn(),
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn(),
         readGateway
       })
     );
@@ -3682,15 +3145,7 @@ describe('Feed controller sessions', () => {
   });
 
   it('preserves the loaded feed page while verification resumes pagination', async () => {
-    const firstTopic = {
-      source: 'linuxdo' as const,
-      id: 'first',
-      title: '第一页主题',
-      author: 'alice',
-      url: 'https://linux.do/t/first',
-      createdAt: '2026-07-20T00:00:00.000Z',
-      replyCount: 0
-    };
+    const firstTopic = feedTopic('linuxdo', 'first', '第一页主题');
     const secondTopic = {
       ...firstTopic,
       id: 'second',
@@ -3698,11 +3153,10 @@ describe('Feed controller sessions', () => {
       url: 'https://linux.do/t/second'
     };
     let pageTwoAttempts = 0;
-    const readGateway = {
-      getCategories: jest.fn(async () => ({ items: [], errors: {} })),
+    const readGateway = feedGateway({
       getFeed: jest.fn(async ({ source, page = 1 }: { source: string; page?: number }) => {
         if (source !== 'linuxdo') {
-          return { items: [], errors: {}, hasMore: false, nextPage: null };
+          return lastTopicPage([]);
         }
         if (page === 1) {
           return { items: [firstTopic], errors: {}, hasMore: true, nextPage: 2, nextCursor: 'page-2' };
@@ -3721,9 +3175,9 @@ describe('Feed controller sessions', () => {
               hasMore: false,
               nextPage: null
             }
-          : { items: [secondTopic], errors: {}, hasMore: false, nextPage: null };
+          : lastTopicPage([secondTopic]);
       })
-    } as unknown as ReadGateway;
+    });
     const readerData = createEmptyReaderData();
     const notify = jest.fn();
     const showLinuxDoVerification = jest.fn();
@@ -3731,11 +3185,8 @@ describe('Feed controller sessions', () => {
     const showYaohuoLogin = jest.fn();
     const hook = await renderHook(() =>
       useFeedRuntime({
-        linuxDoVerificationActive: false,
         notify,
         readerData,
-        readerDataLoaded: true,
-        active: true,
         showLinuxDoVerification,
         showNodeSeekVerification,
         showYaohuoLogin,
@@ -3771,11 +3222,10 @@ describe('Feed controller sessions', () => {
 
   it('reports an ordinary feed recovery failure instead of another verification result', async () => {
     let linuxAttempts = 0;
-    const readGateway = {
-      getCategories: jest.fn(async () => ({ items: [], errors: {} })),
+    const readGateway = feedGateway({
       getFeed: jest.fn(async ({ source }: { source: string }) => {
         if (source !== 'linuxdo') {
-          return { items: [], errors: {}, hasMore: false, nextPage: null };
+          return lastTopicPage([]);
         }
         linuxAttempts += 1;
         if (linuxAttempts <= 2) {
@@ -3794,18 +3244,11 @@ describe('Feed controller sessions', () => {
         }
         throw new Error('恢复后网络失败');
       })
-    } as unknown as ReadGateway;
+    });
     const showLinuxDoVerification = jest.fn();
     const hook = await renderHook(() =>
       useFeedRuntime({
-        linuxDoVerificationActive: false,
-        notify: jest.fn(),
-        readerData: createEmptyReaderData(),
-        readerDataLoaded: true,
-        active: true,
         showLinuxDoVerification,
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn(),
         readGateway
       })
     );
@@ -3826,15 +3269,9 @@ describe('Feed controller sessions', () => {
   });
 
   it('resumes aggregate verification without changing or recursively reopening the Feed', async () => {
-    const v2exTopic = {
-      source: 'v2ex' as const,
-      id: 'aggregate-v2ex',
-      title: '其他来源先正常显示',
-      author: 'alice',
-      url: 'https://www.v2ex.com/t/aggregate-v2ex',
-      createdAt: '2026-08-17T00:00:00.000Z',
-      replyCount: 0
-    };
+    const v2exTopic = feedTopic('v2ex', 'aggregate-v2ex', '其他来源先正常显示', {
+      createdAt: '2026-08-17T00:00:00.000Z'
+    });
     const linuxDoTopic = {
       ...v2exTopic,
       source: 'linuxdo' as const,
@@ -3860,25 +3297,16 @@ describe('Feed controller sessions', () => {
               hasMore: false,
               nextPage: null
             }
-          : { items: [v2exTopic, linuxDoTopic], errors: {}, hasMore: false, nextPage: null };
+          : lastTopicPage([v2exTopic, linuxDoTopic]);
       }
     );
     const notify = jest.fn();
     const showLinuxDoVerification = jest.fn<void, [message?: string, recovery?: ReadRecovery]>();
     const hook = await renderHook(() =>
       useFeedRuntime({
-        linuxDoVerificationActive: false,
         notify,
-        readerData: createEmptyReaderData(),
-        readerDataLoaded: true,
-        active: true,
         showLinuxDoVerification,
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn(),
-        readGateway: {
-          getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-          getFeed
-        } as unknown as ReadGateway
+        readGateway: feedGateway({ getFeed })
       })
     );
 
@@ -3927,19 +3355,11 @@ describe('Feed controller sessions', () => {
   });
 
   it('preserves loaded pages on a failed first-page refresh and replaces them on recovery', async () => {
-    const firstTopic = {
-      source: 'linuxdo' as const,
-      id: 'first',
-      title: '第一页主题',
-      author: 'alice',
-      url: 'https://linux.do/t/first',
-      createdAt: '2026-07-20T00:00:00.000Z',
-      replyCount: 0
-    };
+    const firstTopic = feedTopic('linuxdo', 'first', '第一页主题');
     const secondTopic = { ...firstTopic, id: 'second', title: '第二页主题', url: 'https://linux.do/t/second' };
     let requestCount = 0;
     const getFeed = jest.fn(async ({ source, page = 1 }: { source: string; page?: number }) => {
-      if (source !== 'linuxdo') return { items: [], errors: {}, hasMore: false, nextPage: null };
+      if (source !== 'linuxdo') return lastTopicPage([]);
       requestCount += 1;
       if (requestCount === 3) {
         return {
@@ -3957,28 +3377,13 @@ describe('Feed controller sessions', () => {
       }
       if (page === 1) return { items: [firstTopic], errors: {}, hasMore: true, nextPage: 2 };
       if (page === 2) return { items: [secondTopic], errors: {}, hasMore: true, nextPage: 3 };
-      return {
-        items: [{ ...secondTopic, id: 'third', title: '不应跳到第三页' }],
-        errors: {},
-        hasMore: false,
-        nextPage: null
-      };
+      return lastTopicPage([{ ...secondTopic, id: 'third', title: '不应跳到第三页' }]);
     });
-    const readGateway = {
-      getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-      getFeed
-    } as unknown as ReadGateway;
+    const readGateway = feedGateway({ getFeed });
     const showLinuxDoVerification = jest.fn();
     const hook = await renderHook(() =>
       useFeedRuntime({
-        linuxDoVerificationActive: false,
-        notify: jest.fn(),
-        readerData: createEmptyReaderData(),
-        readerDataLoaded: true,
-        active: true,
         showLinuxDoVerification,
-        showNodeSeekVerification: jest.fn(),
-        showYaohuoLogin: jest.fn(),
         readGateway
       })
     );
@@ -4047,27 +3452,18 @@ describe('Feed controller sessions', () => {
         lastReplyAt: '2026-07-27T00:00:00.000Z',
         replyCount: 0
       };
-      const readGateway = {
-        getCategories: jest.fn(async () => ({ items: [], errors: {} })),
+      const readGateway = feedGateway({
         getFeed: jest.fn(async ({ source, page = 1 }: { source: string; page?: number }) => {
           if (source !== feedSource) {
-            return { items: [], errors: {}, hasMore: false, nextPage: null };
+            return lastTopicPage([]);
           }
           return page === 1
             ? { items: firstPage, errors: {}, hasMore: true, nextPage: 2 }
-            : { items: [nextPageTopic], errors: {}, hasMore: false, nextPage: null };
+            : lastTopicPage([nextPageTopic]);
         })
-      } as unknown as ReadGateway;
+      });
       const hook = await renderHook(() =>
         useFeedRuntime({
-          linuxDoVerificationActive: false,
-          notify: jest.fn(),
-          readerData: createEmptyReaderData(),
-          readerDataLoaded: true,
-          active: true,
-          showLinuxDoVerification: jest.fn(),
-          showNodeSeekVerification: jest.fn(),
-          showYaohuoLogin: jest.fn(),
           readGateway
         })
       );
@@ -4093,14 +3489,13 @@ describe('Feed controller sessions', () => {
   );
 
   it('reports a single-source category error instead of treating it as an empty category list', async () => {
-    const readGateway = {
+    const readGateway = feedGateway({
       getCategories: jest.fn(async ({ source }: { source: string }) =>
         source !== 'v2ex'
           ? { items: [], errors: {} }
           : { items: [], errors: { v2ex: { kind: 'ordinary' as const, message: '分类读取失败' } } }
-      ),
-      getFeed: jest.fn(async () => ({ items: [], errors: {}, hasMore: false, nextPage: null }))
-    } as unknown as ReadGateway;
+      )
+    });
     const notify = jest.fn();
     const readerData = createEmptyReaderData();
     const showLinuxDoVerification = jest.fn();
@@ -4108,11 +3503,8 @@ describe('Feed controller sessions', () => {
     const showYaohuoLogin = jest.fn();
     const hook = await renderHook(() =>
       useFeedRuntime({
-        linuxDoVerificationActive: false,
         notify,
         readerData,
-        readerDataLoaded: true,
-        active: true,
         showLinuxDoVerification,
         showNodeSeekVerification,
         showYaohuoLogin,
@@ -4142,21 +3534,13 @@ describe('Feed controller sessions', () => {
   });
 
   it('preserves a single-source list when refresh returns a source error', async () => {
-    const firstTopic = {
-      source: 'v2ex' as const,
-      id: 'first',
-      title: '刷新前主题',
-      author: 'alice',
-      url: 'https://www.v2ex.com/t/first',
-      createdAt: '2026-07-19T00:00:00.000Z',
-      replyCount: 0
-    };
+    const firstTopic = feedTopic('v2ex', 'first', '刷新前主题', { createdAt: '2026-07-19T00:00:00.000Z' });
     let v2exRequestCount = 0;
-    const readGateway = {
+    const readGateway = feedGateway({
       getCategories: jest.fn(async () => ({ items: [] })),
       getFeed: jest.fn(async ({ source }: { source: string }) => {
         if (source !== 'v2ex') {
-          return { items: [], errors: {}, hasMore: false, nextPage: null };
+          return lastTopicPage([]);
         }
         v2exRequestCount += 1;
         return v2exRequestCount === 1
@@ -4168,7 +3552,7 @@ describe('Feed controller sessions', () => {
               nextPage: null
             };
       })
-    } as unknown as ReadGateway;
+    });
     const notify = jest.fn();
     const readerData = createEmptyReaderData();
     const showLinuxDoVerification = jest.fn();
@@ -4176,11 +3560,8 @@ describe('Feed controller sessions', () => {
     const showYaohuoLogin = jest.fn();
     const hook = await renderHook(() =>
       useFeedRuntime({
-        linuxDoVerificationActive: false,
         notify,
         readerData,
-        readerDataLoaded: true,
-        active: true,
         showLinuxDoVerification,
         showNodeSeekVerification,
         showYaohuoLogin,
@@ -4204,15 +3585,7 @@ describe('Feed controller sessions', () => {
   it.each(['source-error', 'parse-empty'] as const)(
     'does not append partial aggregate load-more results after %s',
     async (failure) => {
-      const firstTopic = {
-        source: 'v2ex' as const,
-        id: 'first',
-        title: '首屏主题',
-        author: 'alice',
-        url: 'https://www.v2ex.com/t/first',
-        createdAt: '2026-07-19T00:00:00.000Z',
-        replyCount: 0
-      };
+      const firstTopic = feedTopic('v2ex', 'first', '首屏主题', { createdAt: '2026-07-19T00:00:00.000Z' });
       const partialTopic = {
         ...firstTopic,
         source: 'linuxdo' as const,
@@ -4237,14 +3610,14 @@ describe('Feed controller sessions', () => {
               isParseEmpty: true
             })
           : partialPage;
-      const readGateway = {
+      const readGateway = feedGateway({
         getCategories: jest.fn(async () => ({ items: [{ source: 'v2ex' as const, id: 'v2ex', name: 'V2EX' }] })),
         getFeed: jest.fn(async ({ page = 1 }: { page?: number }) =>
           page === 1
             ? { items: [firstTopic], errors: {}, hasMore: true, nextPage: 2, nextCursor: 'page-2' }
             : secondPage
         )
-      } as unknown as ReadGateway;
+      });
       const readerData = createEmptyReaderData();
       const notify = jest.fn();
       const showLinuxDoVerification = jest.fn();
@@ -4252,11 +3625,8 @@ describe('Feed controller sessions', () => {
       const showYaohuoLogin = jest.fn();
       const hook = await renderHook(() =>
         useFeedRuntime({
-          linuxDoVerificationActive: false,
           notify,
           readerData,
-          readerDataLoaded: true,
-          active: true,
           showLinuxDoVerification,
           showNodeSeekVerification,
           showYaohuoLogin,
@@ -4337,7 +3707,7 @@ describe('Feed controller sessions', () => {
         useFeedController({
           active: true,
           enabledSources,
-          enabledSourcesKey: canonicalEnabledSourcesKey(readerData.settings.contentSources),
+          enabledSourcesKey: projectContentSourcePreferences(readerData.settings.contentSources).enabledSourcesKey,
           catalogCategories: [],
           linuxDoVerificationActive: false,
           notify: jest.fn(),
@@ -4467,7 +3837,7 @@ describe('Feed controller sessions', () => {
       useFeedController({
         active: true,
         enabledSources,
-        enabledSourcesKey: canonicalEnabledSourcesKey(readerData.settings.contentSources),
+        enabledSourcesKey: projectContentSourcePreferences(readerData.settings.contentSources).enabledSourcesKey,
         catalogCategories: [],
         sessionEpochs,
         linuxDoVerificationActive: false,
@@ -4551,7 +3921,7 @@ describe('Feed controller sessions', () => {
       keepCache = false
     ) => {
       const [nt, sh, noop] = [jest.fn(), jest.fn<void, [m?: string, r?: ReadRecovery]>(), jest.fn()];
-      const gw = { getCategories: jest.fn(async () => ({ items: [], errors: {} })), getFeed } as unknown as ReadGateway;
+      const gw = feedGateway({ getFeed });
       const o = { active: true, linuxDoVerificationActive: false, readerDataLoaded: true, readGateway: gw };
       const cb = { notify: nt, showLinuxDoVerification: sh, showNodeSeekVerification: noop, showYaohuoLogin: noop };
       const run = () => useFeedRuntime({ ...o, ...cb, readerData: createEmptyReaderData(), ...env });
@@ -4914,7 +4284,7 @@ describe('Feed controller sessions', () => {
         if (ph === 'empty') return pg([v1], { validSources: ['v2ex'] });
         return pg([v1, ld1], { validSources: srcs });
       });
-      const gw = { getCategories: jest.fn(async () => ({ items: [], errors: {} })), getFeed } as unknown as ReadGateway;
+      const gw = feedGateway({ getFeed });
       const notify = jest.fn();
       const noop = jest.fn();
       const readerData = readerDataWithEnabledSources(srcs);
@@ -4962,11 +4332,9 @@ describe('Feed controller sessions', () => {
             updateNodeSeekSession: noop
           });
           const feed = useFeedRuntime({
-            active: true,
             linuxDoVerificationActive: panelVisible,
             notify,
             readerData,
-            readerDataLoaded: true,
             readGateway: gw,
             showLinuxDoVerification: verification.showLinuxDoVerification,
             showNodeSeekVerification: noop,
@@ -5082,10 +4450,7 @@ describe('Feed controller sessions', () => {
             ? pg([v1], { ...more(2), errors: ldErr, validSources: ['v2ex'] })
             : pg([v1, ld1], { validSources: srcs });
         });
-        const gw = {
-          getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-          getFeed
-        } as unknown as ReadGateway;
+        const gw = feedGateway({ getFeed });
         const notify = jest.fn();
         const noop = jest.fn();
         const readerData = readerDataWithEnabledSources(srcs);
@@ -5119,7 +4484,6 @@ describe('Feed controller sessions', () => {
             linuxDoVerificationActive: panelVisible,
             notify,
             readerData,
-            readerDataLoaded: true,
             readGateway: gw,
             sessionEpochs: epochs,
             showLinuxDoVerification: showVerification,
@@ -5417,10 +4781,7 @@ describe('Feed controller sessions', () => {
             ? pg([], { ...more(2), errors: ldErr, validSources: [] })
             : pg([v2, ld2], { ...more(3), validSources: srcs });
         });
-        const p2Gw = {
-          getCategories: jest.fn(async () => ({ items: [], errors: {} })),
-          getFeed: p2GetFeed
-        } as unknown as ReadGateway;
+        const p2Gw = feedGateway({ getFeed: p2GetFeed });
         const p2FeedBox: { current: ReturnType<typeof useFeedRuntime> | null } = { current: null };
         const p2StateBox: {
           current: {
@@ -5448,7 +4809,6 @@ describe('Feed controller sessions', () => {
             linuxDoVerificationActive: panelVisible,
             notify: p2Notify,
             readerData: p2ReaderData,
-            readerDataLoaded: true,
             readGateway: p2Gw,
             sessionEpochs: initialForumSessionEpochs,
             showLinuxDoVerification: showVerification,

@@ -5,6 +5,37 @@ import type { Fetcher } from '@/platform/network/request';
 import { withHtmlDecodedInputBudget, withHtmlWorkBudget } from '../../../tests/helpers/htmlWorkBudget';
 
 describe('NodeSeek reader', () => {
+  it.each([
+    { replyCount: 1, pager: false, expected: '2025-02-02T00:00:00.000Z' },
+    { replyCount: 1, pager: true, expected: undefined },
+    { replyCount: 2, pager: false, expected: undefined },
+    { replyCount: undefined, pager: false, expected: undefined }
+  ])(
+    'uses the last reply without a page count only for a complete thread ($replyCount, pager $pager)',
+    async ({ replyCount, pager, expected }) => {
+      const { getNodeSeekTopic } = await import('./reader');
+      const comments = [
+        {
+          commentId: 1,
+          floorIndex: 0,
+          poster: { name: 'op' },
+          markdown: 'Opening',
+          createdDate: '2025-02-01T00:00:00Z'
+        },
+        { commentId: 2, floorIndex: 1, poster: { name: 'bob' }, markdown: 'Reply', createdDate: '2025-02-02T00:00:00Z' }
+      ];
+      const payload = Buffer.from(
+        JSON.stringify({ postData: { postId: 52, postPage: 1, title: 'Topic', replyCount, comments } })
+      ).toString('base64');
+      const next = pager ? '<div class="nsk-pager"><a href="/post-52-2" rel="next">2</a></div>' : '';
+      const result = await getNodeSeekTopic('52', {
+        fetcher: async () => new Response('<script>' + payload + '</script>' + next)
+      });
+      expect(result.lastReplyAt).toBe(expected);
+      expect(result.replyHasMore).toBe(pager);
+    }
+  );
+
   it('pauses before the ninth target page and continues the same comment without rereading prior pages', async () => {
     const { getNodeSeekReplies } = await import('./reader');
     const read: number[] = [];

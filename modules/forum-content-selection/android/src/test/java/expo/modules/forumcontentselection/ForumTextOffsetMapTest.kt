@@ -6,6 +6,20 @@ import org.junit.Test
 
 class ForumTextOffsetMapTest {
   @Test
+  fun `plain text keeps UTF-16 offsets and clamps both ends without replacement spans`() {
+    val text = "首\uD83D\uDE00尾"
+    val mapping = requireNotNull(ForumTextOffsetMap.create(text, emptyList()))
+    assertEquals(text, mapping.logicalText)
+    for (offset in -1..text.length + 1) {
+      val clamped = offset.coerceIn(0, text.length)
+      assertEquals(clamped, mapping.layoutToLogical(offset))
+      assertEquals(clamped, mapping.logicalToLayoutBefore(offset))
+      assertEquals(clamped, mapping.logicalToLayoutAfter(offset))
+      assertNull(mapping.removedRangeAt(offset))
+    }
+  }
+
+  @Test
   fun `removes inline replacement characters without changing surrounding UTF-16 offsets`() {
     val layoutText = "A0\uD83D\uDE00B"
     val mapping = requireNotNull(

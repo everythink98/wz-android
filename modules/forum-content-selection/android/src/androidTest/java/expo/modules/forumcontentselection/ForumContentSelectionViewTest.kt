@@ -71,6 +71,17 @@ import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.roundToInt
 
+private fun Layout.legacyLineBottomWithoutSpacing(line: Int): Int {
+  if (line == lineCount - 1) return getLineBottom(line)
+  val multiplier = spacingMultiplier
+  if (multiplier == 0f) return getLineBottom(line)
+  val spacedHeight = getLineDescent(line) - getLineAscent(line)
+  val extra = ((spacedHeight * (multiplier - 1f) + spacingAdd) / multiplier).let {
+    if (it >= 0f) (it + 0.5f).toInt() else -(-it + 0.5f).toInt()
+  }
+  return getLineBottom(line) - extra
+}
+
 class ForumSelectionTestActivity : Activity() {
   val startedActivitiesForTest = mutableListOf<Intent>()
   var startActivityFailureForTest: RuntimeException? = null
@@ -117,7 +128,7 @@ class ForumContentSelectionViewTest {
             )
             val prop = JavaOnlyMap.of("rows", JavaOnlyArray.of(row)).getDynamic("rows")
             try {
-              rowsProp.set(prop, fixture.surface)
+              rowsProp.set(prop, fixture.surface, fixture.surface.appContext)
             } finally {
               prop.recycle()
             }

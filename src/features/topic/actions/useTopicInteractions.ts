@@ -1,6 +1,6 @@
 import { canToggleDiscourseLike } from '@/domain/forum/discourseReactions';
 import { isRecord } from '@/domain/forum/html';
-import type { TopicDetail } from '@/domain/forum/models';
+import type { Topic, TopicDetail } from '@/domain/forum/models';
 import { isDiscourseSource } from '@/domain/forum/sourceCatalog';
 import {
   applyBookmarkToTopic,
@@ -21,7 +21,7 @@ import { type NodeSeekTopicAction, nodeSeekTopicActions, yaohuoTopicActions } fr
 import { discourseLikeReceipt, discoursePostFields, nodeSeekInteractionReceipt } from '@/sources/topicInteractions';
 import { type QueryKey, useQueryClient } from '@tanstack/react-query';
 import { useCallback } from 'react';
-import { isNodeSeekActionTopic, siteBookmarkActionKey, siteBookmarkNeedsRead } from './actionHelpers';
+import { siteBookmarkActionKey, siteBookmarkNeedsRead } from './actionHelpers';
 import { nodeSeekInteractionCheckKey, nodeSeekInteractionChecks } from './nodeSeekInteractionChecks';
 import { type TopicWriteDelivery, HandledMutationError, writeDeliveryOutcome } from './topicActionDelivery';
 import type { TopicWriteContext } from './useTopicSiteRequests';
@@ -32,10 +32,10 @@ function toggleBookmarkOptimistically(
   queryClient: ReturnType<typeof useQueryClient>,
   detailKey: QueryKey,
   bookmarked: boolean,
-  detail: TopicDetail
+  topic: Pick<TopicDetail, 'bookmarkId'>
 ) {
-  updateBookmarkCache(queryClient, detailKey, !bookmarked, bookmarked ? undefined : detail.bookmarkId);
-  return () => updateBookmarkCache(queryClient, detailKey, bookmarked, detail.bookmarkId);
+  updateBookmarkCache(queryClient, detailKey, !bookmarked, bookmarked ? undefined : topic.bookmarkId);
+  return () => updateBookmarkCache(queryClient, detailKey, bookmarked, topic.bookmarkId);
 }
 
 function updateBookmarkCache(
@@ -68,7 +68,7 @@ export function useTopicInteractions({
   actionTopic
 }: TopicWriteContext) {
   const updateInteraction = useCallback(
-    (actionTopic: TopicDetail, patch: Parameters<typeof applyInteractionToTopic>[1]) => {
+    (actionTopic: Topic, patch: Parameters<typeof applyInteractionToTopic>[1]) => {
       const { detailKey, replyKeys } = cacheKeys(actionTopic);
       const apply = (nextPatch: Parameters<typeof applyInteractionToTopic>[1]) => {
         queryClient.setQueryData<TopicDetail>(
@@ -146,7 +146,8 @@ export function useTopicInteractions({
         finishDiagnosticTrace(trace, 'blocked', { reason: 'not_ready' });
         return;
       }
-      const target = [topicDetail, ...topicReplies].find((item) => item?.commentId === commentId);
+      const target =
+        topicDetail?.commentId === commentId ? topicDetail : topicReplies.find((item) => item?.commentId === commentId);
       if (isDiscourseSource(actionTopic.source)) {
         const actionKey = topicActionStateKey({ topicKey: topicKey(actionTopic), targetId: commentId, action: 'like' });
         const checking = needsActionCheck(actionKey);
@@ -162,7 +163,7 @@ export function useTopicInteractions({
           mode: desired ? ('add' as const) : ('remove' as const),
           reactionId: 'heart'
         };
-        await executeMutation(actionTopic as TopicDetail, {
+        await executeMutation(actionTopic, {
           actionKey,
           busy: false,
           decision: {
@@ -174,7 +175,7 @@ export function useTopicInteractions({
             targetPresent: Boolean(commentId)
           },
           trace,
-          applyOptimistic: checking ? undefined : () => updateInteraction(actionTopic as TopicDetail, patch),
+          applyOptimistic: checking ? undefined : () => updateInteraction(actionTopic, patch),
 
           task: async (ticket) => {
             if (checking) {
@@ -190,7 +191,7 @@ export function useTopicInteractions({
               return {
                 applyResult: () => {
                   setUnknownAction(actionKey, false);
-                  updateInteraction(actionTopic as TopicDetail, {
+                  updateInteraction(actionTopic, {
                     ...patch,
                     confirmed: { active: post.liked, count: post.likeCount }
                   });
@@ -219,7 +220,7 @@ export function useTopicInteractions({
             return {
               applyResult: () => {
                 void updateInteraction(
-                  actionTopic as TopicDetail,
+                  actionTopic,
                   count === undefined
                     ? patch
                     : {
@@ -234,7 +235,7 @@ export function useTopicInteractions({
         });
         return;
       }
-      if (!isNodeSeekActionTopic(actionTopic)) {
+      if (actionTopic.source !== 'nodeseek') {
         finishDiagnosticTrace(trace, 'blocked', { source: actionTopic.source, reason: 'unsupported' });
         return;
       }
@@ -242,7 +243,7 @@ export function useTopicInteractions({
       const patch = { commentId, type, mode: 'add' as const };
       const [activeField, countField] = nodeSeekInteractionFields[type];
       const checking = needsActionCheck(actionKey);
-      await executeMutation(actionTopic as TopicDetail, {
+      await executeMutation(actionTopic, {
         actionKey,
         busy: false,
         decision: {
@@ -258,9 +259,9 @@ export function useTopicInteractions({
         applyOptimistic: checking
           ? undefined
           : () => {
-              updateInteraction(actionTopic as TopicDetail, patch);
+              updateInteraction(actionTopic, patch);
               return () =>
-                updateInteraction(actionTopic as TopicDetail, {
+                updateInteraction(actionTopic, {
                   ...patch,
                   confirmed: { active: target?.[activeField], count: target?.[countField] }
                 });
@@ -273,11 +274,11 @@ export function useTopicInteractions({
             request: nodeSeekTopicActions.interact({ type, commentId, active: false }),
             trace,
             ticket,
-            verifyOperation: commentId === (actionTopic as TopicDetail).commentId ? 'topic' : 'replies',
+            verifyOperation: commentId === actionTopic.commentId ? 'topic' : 'replies',
             verify: async ({ identityKey, sessionEpoch }) => {
               const nodeSeekVerification = { identityKey, sessionEpoch, commentId };
               const fresh =
-                commentId === (actionTopic as TopicDetail).commentId
+                commentId === actionTopic.commentId
                   ? await readGateway.getTopic({ source: 'nodeseek', id: actionTopic.id, nodeSeekVerification })
                   : (
                       await readGateway.getReplies({
@@ -297,7 +298,7 @@ export function useTopicInteractions({
           });
           return {
             applyResult: () => {
-              void updateInteraction(actionTopic as TopicDetail, { ...patch, confirmed });
+              void updateInteraction(actionTopic, { ...patch, confirmed });
             },
             successMessage: checked
               ? '已核对原站状态'
@@ -326,12 +327,12 @@ export function useTopicInteractions({
   );
   const collectOnNodeSeekSite = useCallback(async () => {
     const trace = beginDiagnosticTrace('topic', 'collection', actionTopic ? { source: actionTopic.source } : {});
-    if (!isNodeSeekActionTopic(actionTopic)) {
+    if (actionTopic?.source !== 'nodeseek') {
       finishDiagnosticTrace(trace, 'blocked', { reason: 'unsupported' });
       return;
     }
-    const actionDetail = actionTopic as TopicDetail;
-    const collected = Boolean(actionDetail.collected);
+
+    const collected = Boolean(actionTopic.collected);
     const patch = (detailKey: QueryKey, update: Parameters<typeof applyNodeSeekCollectionToTopic>[1]) => {
       queryClient.setQueryData<TopicDetail>(
         detailKey,
@@ -340,7 +341,7 @@ export function useTopicInteractions({
     };
     const actionKey = siteBookmarkActionKey(actionTopic);
     const checking = needsActionCheck(actionKey);
-    await executeMutation(actionDetail, {
+    await executeMutation(actionTopic, {
       actionKey,
       busy: false,
       decision: { action: 'bookmark' },
@@ -349,7 +350,7 @@ export function useTopicInteractions({
         ? undefined
         : ({ detailKey }) => {
             patch(detailKey, { collected: !collected });
-            return () => patch(detailKey, { collected: actionDetail.collected, count: actionDetail.collectionCount });
+            return () => patch(detailKey, { collected: actionTopic.collected, count: actionTopic.collectionCount });
           },
       task: async (ticket) => {
         const { confirmed, checked } = await settleNodeSeekInteraction({
@@ -388,23 +389,23 @@ export function useTopicInteractions({
         finishDiagnosticTrace(trace, 'blocked', { reason: 'unsupported' });
         return;
       }
-      const actionDetail = actionTopic as TopicDetail;
-      const bookmarked = Boolean(actionDetail.bookmarked);
+
+      const bookmarked = Boolean(actionTopic.bookmarked);
       const actionKey = siteBookmarkActionKey(actionTopic);
-      const checking = siteBookmarkNeedsRead(actionDetail) || needsActionCheck(actionKey);
-      if (source === 'yaohuo' && bookmarked && !actionDetail.bookmarkId) {
+      const checking = siteBookmarkNeedsRead(actionTopic) || needsActionCheck(actionKey);
+      if (source === 'yaohuo' && bookmarked && !actionTopic.bookmarkId) {
         notify('当前收藏记录不完整，请刷新主题后再试。');
         finishDiagnosticTrace(trace, 'blocked', { source, reason: 'not_ready' });
         return;
       }
-      await executeMutation(actionDetail, {
+      await executeMutation(actionTopic, {
         actionKey,
         busy: false,
-        decision: { action: 'bookmark', targetPresent: checking || !bookmarked || Boolean(actionDetail.bookmarkId) },
+        decision: { action: 'bookmark', targetPresent: checking || !bookmarked || Boolean(actionTopic.bookmarkId) },
         trace,
         applyOptimistic: checking
           ? undefined
-          : ({ detailKey }) => toggleBookmarkOptimistically(queryClient, detailKey, bookmarked, actionDetail),
+          : ({ detailKey }) => toggleBookmarkOptimistically(queryClient, detailKey, bookmarked, actionTopic),
         task: async (ticket) => {
           if (checking) {
             if (source === 'linuxdo') {
@@ -437,8 +438,8 @@ export function useTopicInteractions({
             const delivery: TopicWriteDelivery = { dispatchState: { mayHaveSent: false } };
             try {
               const receipt = await runYaohuoRequest(
-                bookmarked && actionDetail.bookmarkId
-                  ? yaohuoTopicActions.removeFavorite({ favoriteId: actionDetail.bookmarkId })
+                bookmarked && actionTopic.bookmarkId
+                  ? yaohuoTopicActions.removeFavorite({ favoriteId: actionTopic.bookmarkId })
                   : yaohuoTopicActions.favorite({ topicId: actionTopic.id, classId: categoryId ?? '' }),
                 trace,
                 ticket,
@@ -462,7 +463,7 @@ export function useTopicInteractions({
                 targetId: actionTopic.id,
                 targetType: 'Topic',
                 active: !bookmarked,
-                bookmarkId: actionDetail.bookmarkId
+                bookmarkId: actionTopic.bookmarkId
               },
               trace,
               ticket,

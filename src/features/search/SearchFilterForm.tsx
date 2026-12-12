@@ -3,7 +3,9 @@ import { Pressable, Text, View } from 'react-native';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import { ChevronDown, ChevronUp } from 'lucide-react-native';
 import type { Category } from '@/domain/forum/models';
+import { formatLocalDate } from '@/domain/forum/presentation';
 import {
+  discourseSearchRanges,
   discourseSearchStatusItems,
   discourseVisitedItems,
   isDiscourseSearchFilter,
@@ -66,10 +68,7 @@ export function hasAdvancedSearchFilters(filter: SourceSearchFilter) {
       filter.visited.length ||
       filter.status ||
       filter.date.trim() ||
-      filter.minPosts !== null ||
-      filter.maxPosts !== null ||
-      filter.minViews !== null ||
-      filter.maxViews !== null ||
+      discourseSearchRanges.some(({ fields: [min, max] }) => filter[min] !== null || filter[max] !== null) ||
       filter.expertResponse)
   );
 }
@@ -305,22 +304,17 @@ export function SearchFilterForm({
             clear={draftFilter.date ? { label: '清除精确日期', onPress: () => updateDraft({ date: '' }) } : undefined}
             onPress={() => openPage('date')}
           />
-          <FilterFieldRow
-            {...appearance}
-            field="帖子数范围"
-            label="设置帖子数范围"
-            value={rangeLabel(draftFilter.minPosts, draftFilter.maxPosts)}
-            active={draftFilter.minPosts !== null || draftFilter.maxPosts !== null}
-            onPress={() => openPage('posts')}
-          />
-          <FilterFieldRow
-            {...appearance}
-            field="浏览量范围"
-            label="设置浏览量范围"
-            value={rangeLabel(draftFilter.minViews, draftFilter.maxViews)}
-            active={draftFilter.minViews !== null || draftFilter.maxViews !== null}
-            onPress={() => openPage('views')}
-          />
+          {discourseSearchRanges.map(({ kind, fields: [min, max] }) => (
+            <FilterFieldRow
+              {...appearance}
+              key={kind}
+              field={filterPageTitles[kind]}
+              label={`设置${filterPageTitles[kind]}`}
+              value={rangeLabel(draftFilter[min], draftFilter[max])}
+              active={draftFilter[min] !== null || draftFilter[max] !== null}
+              onPress={() => openPage(kind)}
+            />
+          ))}
           <FilterOptionRow
             {...appearance}
             checked={draftFilter.expertResponse}
@@ -421,6 +415,30 @@ export function SearchFilterChoices({
   }
   if (!isDiscourseSearchFilter(draftFilter)) return null;
 
+  const range = discourseSearchRanges.find(({ kind }) => kind === page);
+  if (range) {
+    return range.fields.map((field, index) => {
+      const bound = index === 0 ? '最小值' : '最大值';
+      const value = draftFilter[field];
+      return (
+        <FilterTextField
+          key={field}
+          {...appearance}
+          field={bound}
+          id={`search-filter-input-${field}`}
+          label={`${range.name}${bound}`}
+          error={error?.field === field ? error.message : undefined}
+          placeholder="不限"
+          keyboardType="number-pad"
+          value={value === null ? '' : String(value)}
+          onChange={(input) => {
+            if (/^\d*$/.test(input)) updateDraft({ [field]: input ? Number(input) : null });
+          }}
+        />
+      );
+    });
+  }
+
   switch (page) {
     case 'visited':
       return discourseVisitedItems.map(({ label, value }) => (
@@ -449,28 +467,6 @@ export function SearchFilterChoices({
           {...appearance}
           draftFilter={draftFilter}
           error={error?.field === 'date' ? error.message : undefined}
-          updateDraft={updateDraft}
-        />
-      );
-    case 'posts':
-      return (
-        <NumericRangeFields
-          {...appearance}
-          name="帖子数"
-          kind="posts"
-          draftFilter={draftFilter}
-          error={error}
-          updateDraft={updateDraft}
-        />
-      );
-    case 'views':
-      return (
-        <NumericRangeFields
-          {...appearance}
-          name="浏览量"
-          kind="views"
-          draftFilter={draftFilter}
-          error={error}
           updateDraft={updateDraft}
         />
       );
@@ -520,55 +516,10 @@ function ExactDateFields({
           onDismiss={() => setPickerVisible(false)}
           onValueChange={(_event, value) => {
             setPickerVisible(false);
-            updateDraft({ date: localSearchDate(value), timeRange: 'all' });
+            updateDraft({ date: formatLocalDate(value), timeRange: 'all' });
           }}
         />
       ) : null}
     </>
   );
-}
-
-function NumericRangeFields({
-  draftFilter,
-  error,
-  styles,
-  theme,
-  kind,
-  name,
-  updateDraft
-}: DraftControls & {
-  draftFilter: DiscourseSearchFilter;
-  error: DiscourseSearchFilterError | null;
-  kind: 'posts' | 'views';
-  name: string;
-}) {
-  const fields = kind === 'posts' ? (['minPosts', 'maxPosts'] as const) : (['minViews', 'maxViews'] as const);
-  return fields.map((field, index) => {
-    const bound = index === 0 ? '最小值' : '最大值';
-    const value = draftFilter[field];
-    return (
-      <FilterTextField
-        key={field}
-        styles={styles}
-        theme={theme}
-        field={bound}
-        id={`search-filter-input-${field}`}
-        label={`${name}${bound}`}
-        error={error?.field === field ? error.message : undefined}
-        placeholder="不限"
-        keyboardType="number-pad"
-        value={value === null ? '' : String(value)}
-        onChange={(input) => {
-          if (/^\d*$/.test(input)) updateDraft({ [field]: input ? Number(input) : null });
-        }}
-      />
-    );
-  });
-}
-
-function localSearchDate(date: Date) {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, '0');
-  const day = String(date.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
 }

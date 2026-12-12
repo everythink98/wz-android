@@ -9,6 +9,7 @@ import {
 import type { TopicPoll, TopicPollOption } from '@/domain/forum/models';
 import { FORUM_NODESEEK_POLL_TAG } from '@/domain/forum/contentTags';
 import type { HTMLElement, Node } from 'node-html-parser';
+import { replaceNodeSeekMarkers } from './markerMarkup';
 import { optionalBoolean, optionalInteger, optionalNonNegativeInteger } from './protocol';
 import { NODESEEK_STARDUST_PLACEHOLDER_TAG } from './stardustMarkup';
 
@@ -300,75 +301,33 @@ export function normalizeNodeSeekPollPlaceholderNodes(root: HTMLElement, pollIds
   if (deduplicatedContainers.size) collapsePollMarkerContainers(root, placeholderIds, deduplicatedContainers);
 }
 
-function normalizeVoteTextNode(child: Node, pollIds: ReadonlySet<string>, discoveredIds: Set<string>) {
-  const text = child.text;
-  const discovered = [...text.matchAll(/nsapp:\/\/vote\?id=(\d+)/gi)];
-  discovered.forEach((match) => discoveredIds.add(match[1]));
-  const matches = discovered.filter((match) => pollIds.has(match[1]));
-  if (!matches.length) return null;
-  let cursor = 0;
-  const replacementHtml = matches
-    .map((match) => {
-      const start = match.index;
-      const prefix = escapeHtmlText(text.slice(cursor, start));
-      cursor = start + match[0].length;
-      return `${prefix}${nodeSeekPollPlaceholderHtml(match[1])}`;
-    })
-    .join('');
-  return parseHtml(`${replacementHtml}${escapeHtmlText(text.slice(cursor))}`).childNodes;
-}
-
 export function normalizeNodeSeekVoteMarkers(root: HTMLElement, pollIds: Iterable<string>) {
   const loadedIds = new Set([...pollIds].filter((id) => /^\d+$/.test(id)));
   const discoveredIds = new Set<string>();
-  const pending = [{ element: root, index: 0, replacements: new Map<Node, Node[]>() }];
-  while (pending.length) {
-    const frame = pending.at(-1)!;
-    const { element } = frame;
-    if (frame.index === 0) {
-      const tag = String(element.rawTagName || '').toLowerCase();
-      if (tag === 'pre' || tag === 'code') {
-        pending.pop();
-        continue;
+  replaceNodeSeekMarkers(
+    root,
+    (anchor) => {
+      const text = forumNodeText(anchor).trim();
+      const id = text.match(/^nsapp:\/\/vote\?id=(\d+)$/i)?.[1];
+      if (!id) return;
+      discoveredIds.add(id);
+      return loadedIds.has(id) ? nodeSeekPollPlaceholderHtml(id) : escapeHtmlText(text);
+    },
+    (node) => {
+      const text = node.text;
+      const pattern = /nsapp:\/\/vote\?id=(\d+)/gi;
+      let html = '';
+      let cursor = 0;
+      for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
+        const id = match[1];
+        discoveredIds.add(id);
+        if (!loadedIds.has(id)) continue;
+        html += escapeHtmlText(text.slice(cursor, match.index)) + nodeSeekPollPlaceholderHtml(id);
+        cursor = pattern.lastIndex;
       }
-      if (tag === 'a') {
-        const text = forumNodeText(element).trim();
-        const id = text.match(/^nsapp:\/\/vote\?id=(\d+)$/i)?.[1];
-        if (id) {
-          discoveredIds.add(id);
-          const replacement = parseHtml(
-            loadedIds.has(id) ? nodeSeekPollPlaceholderHtml(id) : escapeHtmlText(text)
-          ).childNodes;
-          const parent = pending.at(-2);
-          if (parent) parent.replacements.set(element, replacement);
-          else element.replaceWith(...replacement);
-        }
-        pending.pop();
-        continue;
-      }
+      if (cursor) return html + escapeHtmlText(text.slice(cursor));
     }
-    if (frame.index >= element.childNodes.length) {
-      if (frame.replacements.size) {
-        element.childNodes = element.childNodes.flatMap((child) => {
-          const replacement = frame.replacements.get(child);
-          if (!replacement) return [child];
-          if (child.nodeType === 1) child.parentNode = null;
-          for (const node of replacement) node.parentNode = element;
-          return replacement;
-        });
-      }
-      pending.pop();
-      continue;
-    }
-    const index = frame.index++;
-    const child = element.childNodes[index];
-    if (child?.nodeType === 1)
-      pending.push({ element: child as HTMLElement, index: 0, replacements: new Map<Node, Node[]>() });
-    else if (child?.nodeType === 3) {
-      const replacement = normalizeVoteTextNode(child, loadedIds, discoveredIds);
-      if (replacement) frame.replacements.set(child, replacement);
-    }
-  }
+  );
   if (loadedIds.size) normalizeNodeSeekPollPlaceholderNodes(root, loadedIds);
   return [...discoveredIds];
 }

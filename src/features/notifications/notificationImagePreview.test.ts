@@ -36,6 +36,23 @@ const detail: NotificationDetail = {
 };
 
 describe('notification image preview descriptors', () => {
+  it('keeps mixed-case photo and sticker tags in order among text-only messages', () => {
+    const messages = [
+      '<p>只有文字</p>',
+      '<IMG src="/photo.png">',
+      '<p><a href="/t/201">继续讨论</a></p>',
+      '<Forum-Sticker src="/sticker.png"></Forum-Sticker>'
+    ].map((contentHtml, index) => ({ id: String(index), author: 'Bob', createdAt: null, contentHtml }));
+    const descriptors = notificationImagePreviewDescriptors(
+      { ...detail, contentHtml: '消息记录', messages },
+      'https://linux.do/t/201'
+    );
+    expect(descriptors.map(({ source }) => source)).toEqual([
+      'https://linux.do/photo.png',
+      'https://linux.do/sticker.png'
+    ]);
+  });
+
   it('keeps distinct accessible names on both pages of a message gallery', () => {
     const images = '<img src="/one.png" alt="第一张说明"><img src="/two.png" alt="第二张说明">';
     const descriptors = notificationImagePreviewDescriptors(

@@ -197,19 +197,10 @@ jest.mock('react-native-worklets', () => ({
   scheduleOnRN: (callback: (...args: unknown[]) => unknown, ...args: unknown[]) => callback(...args)
 }));
 
-jest.mock('react-native-render-html', () => {
-  const nativeHtml = jest.requireActual<typeof import('react-native-render-html')>('react-native-render-html');
-  return {
-    ...nativeHtml,
-    useContentWidth: () => 320,
-    RenderHTMLSource(props: React.ComponentProps<typeof nativeHtml.RenderHTMLSource>) {
-      const engine = nativeHtml.useAmbientTRenderEngine();
-      return typeof engine?.buildTTree === 'function'
-        ? require('react').createElement(nativeHtml.RenderHTMLSource, props)
-        : null;
-    }
-  };
-});
+jest.mock('react-native-render-html', () => ({
+  ...jest.requireActual<typeof import('react-native-render-html')>('react-native-render-html'),
+  useContentWidth: () => 320
+}));
 
 type TestNode = {
   attributes: Record<string, string>;
@@ -289,17 +280,17 @@ function CompiledContentFixture({
   source?: 'linuxdo' | 'nodeseek';
 }) {
   const store = useTopicSplitDisclosureStore();
-  const rows = compileForumContent({ html, role: 'opening', source }).rows;
+  const blocks = compileForumContent({ html, role: 'opening', source })
+    .rows.filter((row) => topicSemanticRowVisible(row, 'opening', store))
+    .filter((row) => row.type !== 'poll' && row.type !== 'quote')
+    .map((row) => <TopicContentBlock key={row.keySuffix} contentWidth={320} row={row} selectable={selectable} />);
   return (
     <TopicSplitDisclosureProvider value={store}>
       <TopicTableScrollProvider>
         <TopicSplitDisclosureScope scopeKey="opening">
-          {rows
-            .filter((row) => topicSemanticRowVisible(row, 'opening', store))
-            .filter((row) => row.type !== 'poll' && row.type !== 'quote')
-            .map((row) => (
-              <TopicContentBlock key={row.keySuffix} contentWidth={320} row={row} selectable={selectable} />
-            ))}
+          <TRenderEngineProvider>
+            <RenderHTMLConfigProvider>{blocks}</RenderHTMLConfigProvider>
+          </TRenderEngineProvider>
         </TopicSplitDisclosureScope>
       </TopicTableScrollProvider>
     </TopicSplitDisclosureProvider>
@@ -310,6 +301,7 @@ describe('native topic structured rendering', () => {
   it('keeps generated list markers out of the selectable text-owner fingerprint', async () => {
     const screen = await render(<CompiledContentFixture html="<ul><li>正文</li></ul>" />);
 
+    expect(screen.getByText('正文')).toBeTruthy();
     expect(screen.getByText('•').props.selectable).not.toBe(true);
   });
 
@@ -386,6 +378,9 @@ describe('native topic structured rendering', () => {
       [[cell('td', { id: 'two-a' }), cell('td', { id: 'two-b' })], [cell('td', { colspan: '2', id: 'two-wide' })]],
       { id: 'two' }
     );
+    const wide = cell('th', { id: 'inferred-wide', colspan: '3' });
+    wide.children.push(table([[cell('td', { colspan: '80' })]]));
+    const inferred = table([[wide, cell('td', { id: 'inferred-end' })]], { id: 'inferred' });
 
     const screen = await render(
       <TopicTableScrollProvider>
@@ -395,6 +390,7 @@ describe('native topic structured rendering', () => {
             semanticId: 'three'
           })}
           {semanticBoundary(<Table {...rendererProps(twoColumns, TableDefault)} />, { columns: 2, semanticId: 'two' })}
+          <Table {...rendererProps(inferred, TableDefault)} />
         </TopicSplitDisclosureScope>
       </TopicTableScrollProvider>
     );
@@ -406,6 +402,12 @@ describe('native topic structured rendering', () => {
     });
     expect(StyleSheet.flatten(screen.getByTestId('cell-two-a').props.style)).toMatchObject({ width: 160 });
     expect(StyleSheet.flatten(screen.getByTestId('cell-two-wide').props.style)).toMatchObject({ width: 320 });
+    expect(StyleSheet.flatten(screen.getByTestId('table-inferred').props.style)).toMatchObject({ width: 384 });
+    expect(StyleSheet.flatten(screen.getByTestId('cell-inferred-wide').props.style)).toMatchObject({ width: 288 });
+    expect(StyleSheet.flatten(screen.getByTestId('cell-inferred-end').props.style)).toMatchObject({
+      borderBottomWidth: 0,
+      width: 96
+    });
   });
 
   it('keeps media inside an equally sized table cell', async () => {
@@ -517,13 +519,14 @@ describe('native topic structured rendering', () => {
       </View>
     );
 
-    const screen = await render(
+    const fixture = (columns: number) => (
       <TopicTableScrollProvider>
         <TopicSplitDisclosureScope scopeKey="opening">
-          {semanticBoundary(<Table {...rendererProps(source, TableDefault)} />, { columns: 80 })}
+          {semanticBoundary(<Table {...rendererProps(source, TableDefault)} />, { columns })}
         </TopicSplitDisclosureScope>
       </TopicTableScrollProvider>
     );
+    const screen = await render(fixture(80));
 
     expect(StyleSheet.flatten(screen.getByTestId('bounded-table').props.style)).toMatchObject({ width: 80 * 120 });
     expect(StyleSheet.flatten(screen.getByTestId('first-cell').props.style)).toMatchObject({ width: 79 * 120 });
@@ -532,6 +535,9 @@ describe('native topic structured rendering', () => {
       accessibilityHint: '横向滑动查看更多',
       scrollEnabled: false
     });
+    await screen.rerender(fixture(3));
+    expect(StyleSheet.flatten(screen.getByTestId('first-cell').props.style)).toMatchObject({ width: 240 });
+    expect(StyleSheet.flatten(screen.getByTestId('last-cell').props.style)).toMatchObject({ width: 120 });
   });
 
   it('gives table overflow one thresholded horizontal pan and a passive scroll owner', async () => {

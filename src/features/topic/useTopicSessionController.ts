@@ -14,7 +14,7 @@ import { createReplySearchCache, filterRepliesByQuery } from './model/replySearc
 import type { ReplyEditTarget, ReplyFilter, ReplyTarget } from './model/types';
 import { filterRepliesWithImages } from './model/topicDerivedData';
 import type { Reply, ReplyOrder, Source, Topic, TopicDetail } from '@/domain/forum/models';
-import { userFromReply, userFromTopic } from '@/domain/forum/userNavigation';
+import { nodeSeekAuthorId, userFromReply, userFromTopic } from '@/domain/forum/userNavigation';
 import type { ComposerSnapshot, PendingNodeSeekPoll } from '@/domain/forum/structuredComposer';
 import { replyEditRecoveryText } from '@/domain/forum/structuredComposer';
 import type { YaohuoReplyFile } from '@/sources/composerGateway';
@@ -156,7 +156,8 @@ export function filterTopicSessionReplies({
     } else if (topicDetail) {
       const ownerId = source === 'nodeseek' ? userFromTopic(topicDetail)?.id : topicDetail.authorId?.trim();
       replies = replies.filter((reply) => {
-        const replyId = source === 'nodeseek' ? userFromReply(reply, source)?.id : reply.authorId?.trim();
+        const replyId =
+          source === 'nodeseek' ? nodeSeekAuthorId(reply.authorId, reply.authorUrl) : reply.authorId?.trim();
         return ownerId && replyId
           ? ownerId === replyId
           : Boolean(topicDetail.author) && reply.author === topicDetail.author;

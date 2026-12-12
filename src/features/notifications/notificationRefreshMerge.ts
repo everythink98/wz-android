@@ -5,6 +5,7 @@ import type { createNotificationListReads, NotificationListReadTicket } from './
 import {
   compatibleNotificationRefreshPrefix,
   retainNotificationSourceChains,
+  type NotificationListData,
   type NotificationListPage,
   type NotificationPageParam
 } from './notificationPagination';
@@ -27,7 +28,7 @@ export function mergeRefreshedNotificationPages(
 ) {
   const refreshed = incoming as InfiniteData<NotificationRefreshPage, NotificationPageParam>;
   if (!refreshed.pages.some((page) => page[refreshPage])) return replaceEqualDeep(previous, incoming);
-  const cached = previous as InfiniteData<NotificationListPage, NotificationPageParam> | undefined;
+  const cached = previous as NotificationListData | undefined;
   const retained = new Map<NotificationSource, number>();
   const failures = new Map<
     NotificationSource,

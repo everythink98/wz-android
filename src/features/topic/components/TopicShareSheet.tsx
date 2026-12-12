@@ -1,6 +1,16 @@
 import { ActivityIndicator } from 'react-native-paper';
 import { isLinuxDoPacketCover } from '@/domain/forum/linuxDoPacket';
-import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  createContext,
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState
+} from 'react';
 import {
   AccessibilityInfo,
   Modal,
@@ -58,8 +68,7 @@ import { createHtmlCustomElementModels } from '../rendering/htmlElementModels';
 import { prepareTopicShareContent } from '../topicShareContent';
 import { shareTopicImageFile } from '../shareTopicImageFile';
 
-type ImageProgress = {
-  completed: ReadonlySet<number>;
+type ShareImageOptions = {
   decodeSize: { maxWidth: number; maxHeight: number };
   mediaContext: ForumMediaRequestContext;
   nodeSeekUserAgent?: string;
@@ -69,7 +78,7 @@ type ImageProgress = {
   width: number;
 };
 
-const ImageProgressContext = createContext<ImageProgress | null>(null);
+const ShareImagesContext = createContext<{ limit: number; options: ShareImageOptions } | null>(null);
 const tableModels = {
   table: defaultHTMLElementModels.table.extend({ getUADerivedStyleFromAttributes: () => ({}) }),
   th: defaultHTMLElementModels.th.extend({ getUADerivedStyleFromAttributes: () => ({}) }),
@@ -81,7 +90,7 @@ const MAX_SHARE_IMAGE_WIDTH = 1440;
 // The preview retains every drawable for capture. At four bytes per pixel this budgets 192 MiB across them.
 const MAX_SHARE_DECODE_PIXELS = 48 * 1024 * 1024;
 
-function shareImageDecodeSize(imageCount: number): ImageProgress['decodeSize'] {
+function shareImageDecodeSize(imageCount: number): ShareImageOptions['decodeSize'] {
   const pixelsPerImage = Math.max(1, Math.floor(MAX_SHARE_DECODE_PIXELS / Math.max(1, imageCount)));
   const maxWidth = Math.min(MAX_SHARE_IMAGE_WIDTH, Math.floor(Math.sqrt(pixelsPerImage)));
   return { maxWidth, maxHeight: Math.min(MAX_SHARE_IMAGE_HEIGHT, Math.floor(pixelsPerImage / maxWidth)) };
@@ -92,7 +101,7 @@ type ShareImageAsset = { image: ImageRef | ImageURISource; dimensions?: { width:
 async function decodeShareImage(
   source: ImageURISource & { uri: string },
   declaredSvg: boolean,
-  decodeSize: ImageProgress['decodeSize'],
+  decodeSize: ShareImageOptions['decodeSize'],
   signal: AbortSignal
 ): Promise<ShareImageAsset> {
   let artifact = cachedCompatibleSvgArtifact(source);
@@ -134,33 +143,46 @@ async function decodeShareImage(
 }
 
 function ShareImage({ tnode }: { tnode: TNode }) {
-  const progress = useContext(ImageProgressContext);
+  const images = useContext(ShareImagesContext);
+  const index = Number(tnode.attributes['data-share-image-index']);
+  const eligible = images !== null && index < images.limit;
+  const [enabled, setEnabled] = useState(false);
+  // Redisplay can move the limit backwards. Keep each admitted image until this preview unmounts.
+  useEffect(() => {
+    if (eligible) setEnabled(true);
+  }, [eligible]);
+  if (!images) return null;
+  return <ShareImageContent enabled={enabled} index={index} options={images.options} tnode={tnode} />;
+}
+
+const ShareImageContent = memo(function ShareImageContent({
+  enabled,
+  index,
+  options,
+  tnode
+}: {
+  enabled: boolean;
+  index: number;
+  options: ShareImageOptions;
+  tnode: TNode;
+}) {
+  const { decodeSize, mediaContext, nodeSeekUserAgent, onComplete, onError, onStart } = options;
   const contentWidth = useForumContentWidth();
   const [asset, setAsset] = useState<ShareImageAsset | null>(null);
   const observed = useRef({ loaded: false, displayed: false });
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [containerWidth, setContainerWidth] = useState(0);
-  const [enabled, setEnabled] = useState(false);
-  const index = Number(tnode.attributes['data-share-image-index']);
   const uri = tnode.attributes.src;
   const declaredSvg =
     tnode.attributes['data-share-svg'] === 'true' || /\.svg(?:[?#]|$)/i.test(uri) || isLinuxDoPacketCover(uri);
   const referrerPolicy = normalizeMediaReferrerPolicy(tnode.attributes.referrerpolicy);
-  const mediaContext = progress?.mediaContext;
-  const decodeSize = progress?.decodeSize;
-  const nodeSeekUserAgent = progress?.nodeSeekUserAgent;
-  const onStart = progress?.onStart;
-  const onError = progress?.onError;
-  useEffect(() => {
-    if (progress && index < progress.completed.size + 4) setEnabled(true);
-  }, [index, progress]);
   useEffect(() => {
     if (!enabled || !mediaContext || !decodeSize) return;
     const controller = new AbortController();
     let decoded: ImageRef | undefined;
     observed.current = { loaded: false, displayed: false };
     setAsset(null);
-    onStart?.(index);
+    onStart(index);
     void decodeShareImage(
       { uri, ...imageSourceFromUrl(uri, { mediaContext, nodeSeekUserAgent, referrerPolicy }) },
       declaredSvg,
@@ -175,7 +197,7 @@ function ShareImage({ tnode }: { tnode: TNode }) {
         }
       },
       () => {
-        if (!controller.signal.aborted) onError?.();
+        if (!controller.signal.aborted) onError();
       }
     );
     return () => {
@@ -183,19 +205,18 @@ function ShareImage({ tnode }: { tnode: TNode }) {
       decoded?.release();
     };
   }, [declaredSvg, decodeSize, enabled, index, mediaContext, nodeSeekUserAgent, onError, onStart, referrerPolicy, uri]);
-  if (!progress) return null;
   const heightLimit = Math.min(Number(tnode.attributes['data-share-height']) || Infinity, MAX_SHARE_IMAGE_HEIGHT);
   const aspect = size.width ? size.height / size.width : 0;
   const decodedToBudget =
     !asset?.dimensions &&
-    ((progress.decodeSize.maxWidth < MAX_SHARE_IMAGE_WIDTH && size.width >= progress.decodeSize.maxWidth - 1) ||
-      (progress.decodeSize.maxHeight < MAX_SHARE_IMAGE_HEIGHT && size.height >= progress.decodeSize.maxHeight - 1));
+    ((decodeSize.maxWidth < MAX_SHARE_IMAGE_WIDTH && size.width >= decodeSize.maxWidth - 1) ||
+      (decodeSize.maxHeight < MAX_SHARE_IMAGE_HEIGHT && size.height >= decodeSize.maxHeight - 1));
   // A raster resized by the decoder still fills its allotted column using the original aspect ratio.
   const layoutWidth = Number(tnode.attributes['data-share-width']) || (decodedToBudget ? 0 : size.width);
   const width = Math.min(
     containerWidth || contentWidth,
     contentWidth,
-    layoutWidth || progress.width,
+    layoutWidth || options.width,
     aspect > 0 ? heightLimit / aspect : Infinity
   );
   const height = aspect > 0 ? Math.min(width * aspect, heightLimit) : 120;
@@ -213,7 +234,7 @@ function ShareImage({ tnode }: { tnode: TNode }) {
       onLoadStart={() => {
         // A native relayout can redisplay the same decoded image without reporting its dimensions again.
         observed.current.displayed = false;
-        progress.onStart(index);
+        onStart(index);
       }}
       onLoad={({ source }) => {
         if (!asset) return;
@@ -224,19 +245,19 @@ function ShareImage({ tnode }: { tnode: TNode }) {
           source.width <= 0 ||
           source.height <= 0
         ) {
-          progress.onError();
+          onError();
           return;
         }
         setSize(dimensions);
         observed.current.loaded = true;
-        if (observed.current.displayed) progress.onComplete(index);
+        if (observed.current.displayed) onComplete(index);
       }}
       onDisplay={() => {
         if (!asset) return;
         observed.current.displayed = true;
-        if (observed.current.loaded) progress.onComplete(index);
+        if (observed.current.loaded) onComplete(index);
       }}
-      onError={progress.onError}
+      onError={onError}
     />
   );
   if (inline) return renderedImage;
@@ -248,7 +269,7 @@ function ShareImage({ tnode }: { tnode: TNode }) {
       {renderedImage}
     </View>
   );
-}
+});
 
 const ShareTableCell: CustomBlockRenderer = ({ TDefaultRenderer, ...props }) => {
   const [width, setWidth] = useState(0);
@@ -385,7 +406,7 @@ export function TopicShareSheet({
   const [saved, setSaved] = useState(false);
   const [topBarHeight, setTopBarHeight] = useState(0);
   const [attempt, setAttempt] = useState(0);
-  const [completed, setCompleted] = useState<ReadonlySet<number>>(new Set());
+  const [completed, setCompleted] = useState<ReadonlySet<number>>(() => new Set());
   const [height, setHeight] = useState(0);
   const [imageProblem, setImageProblem] = useState<'failed' | 'timeout' | null>(null);
   const [shareError, setShareError] = useState('');
@@ -402,7 +423,7 @@ export function TopicShareSheet({
   const onImageComplete = useCallback(
     (index: number) => {
       if (!capture.acceptsPreview(attempt)) return;
-      setCompleted((current) => (current.has(index) ? current : new Set([...current, index])));
+      setCompleted((current) => (current.has(index) ? current : new Set(current).add(index)));
     },
     [attempt, capture]
   );
@@ -422,9 +443,8 @@ export function TopicShareSheet({
   const onImageError = useCallback(() => {
     if (capture.acceptsPreview(attempt)) setImageProblem('failed');
   }, [attempt, capture]);
-  const progress = useMemo(
+  const imageOptions = useMemo(
     () => ({
-      completed,
       decodeSize,
       mediaContext,
       nodeSeekUserAgent,
@@ -433,8 +453,9 @@ export function TopicShareSheet({
       onError: onImageError,
       width: contentWidth
     }),
-    [completed, contentWidth, decodeSize, mediaContext, nodeSeekUserAgent, onImageComplete, onImageError, onImageStart]
+    [contentWidth, decodeSize, mediaContext, nodeSeekUserAgent, onImageComplete, onImageError, onImageStart]
   );
+  const images = useMemo(() => ({ limit: completed.size + 4, options: imageOptions }), [completed.size, imageOptions]);
   useLayoutEffect(() => {
     capture.mount();
     return () => capture.close();
@@ -584,7 +605,7 @@ export function TopicShareSheet({
                   <Text style={styles.date}>
                     {[topic.author, topic.createdAt && formatDateTime(topic.createdAt)].filter(Boolean).join(' · ')}
                   </Text>
-                  <ImageProgressContext.Provider value={progress}>
+                  <ShareImagesContext.Provider value={images}>
                     <RenderHTML
                       {...forumHtmlFonts}
                       contentWidth={contentWidth}
@@ -600,7 +621,7 @@ export function TopicShareSheet({
                       defaultTextProps={defaultTextProps}
                       renderersProps={renderersProps}
                     />
-                  </ImageProgressContext.Provider>
+                  </ShareImagesContext.Provider>
                   <View style={styles.footer}>
                     <Text style={styles.source}>阅读原帖</Text>
                     <Text style={styles.link}>{topic.url}</Text>

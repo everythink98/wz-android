@@ -14,6 +14,10 @@ internal fun matchForumReplacementRanges(
   replacementRanges: List<ForumRemovedTextRange>,
   expectedLogicalText: String
 ): ForumReplacementRangeMatch {
+  if (replacementRanges.isEmpty()) {
+    return if (layoutText == expectedLogicalText) ForumReplacementRangeMatch.Unique(emptyList())
+    else ForumReplacementRangeMatch.NoMatch
+  }
   val ranges = replacementRanges.distinct().sortedBy { it.start }
   if (ranges.size > MAX_REPLACEMENT_RANGES) return ForumReplacementRangeMatch.NoMatch
   var previousEnd = 0
@@ -24,69 +28,49 @@ internal fun matchForumReplacementRanges(
     previousEnd = range.end
   }
 
-  var states = mapOf(0 to ReplacementMatchCandidate(1, emptyList()))
+  // All paths at the same logical offset have the same possible continuations.
+  // After two paths meet they can never yield a unique match.
+  var states: Map<Int, MatchPath> = mapOf(0 to MatchPath.KeptAll)
   var layoutCursor = 0
-  ranges.forEach { range ->
-    states = consumeRequiredText(
-      states,
-      layoutText.substring(layoutCursor, range.start),
-      expectedLogicalText
-    )
-    if (states.isEmpty()) return ForumReplacementRangeMatch.NoMatch
-
-    val spanText = layoutText.substring(range.start, range.end)
-    val next = mutableMapOf<Int, ReplacementMatchCandidate>()
-    states.forEach { (expectedOffset, candidate) ->
-      if (expectedLogicalText.regionMatches(expectedOffset, spanText, 0, spanText.length)) {
-        next.mergeCandidate(expectedOffset + spanText.length, candidate)
+  for (range in ranges) {
+    val required = range.start - layoutCursor
+    val spanLength = range.end - range.start
+    val next = mutableMapOf<Int, MatchPath>()
+    for ((offset, path) in states) {
+      if (!expectedLogicalText.regionMatches(offset, layoutText, layoutCursor, required)) continue
+      val spanOffset = offset + required
+      if (expectedLogicalText.regionMatches(spanOffset, layoutText, range.start, spanLength)) {
+        next.addPath(spanOffset + spanLength, path)
       }
-      next.mergeCandidate(
-        expectedOffset,
-        candidate.copy(removedRanges = candidate.removedRanges + range)
-      )
+      next.addPath(spanOffset, if (path === MatchPath.Ambiguous) path else MatchPath.Removed(range, path))
     }
+    if (next.isEmpty() || next.size > MAX_REPLACEMENT_STATES) return ForumReplacementRangeMatch.NoMatch
     states = next
-    if (states.size > MAX_REPLACEMENT_STATES) return ForumReplacementRangeMatch.NoMatch
     layoutCursor = range.end
   }
 
-  states = consumeRequiredText(states, layoutText.substring(layoutCursor), expectedLogicalText)
-  val result = states[expectedLogicalText.length] ?: return ForumReplacementRangeMatch.NoMatch
-  return if (result.pathCount == 1) {
-    ForumReplacementRangeMatch.Unique(result.removedRanges)
-  } else {
-    ForumReplacementRangeMatch.Ambiguous
+  val tailLength = layoutText.length - layoutCursor
+  val tailOffset = expectedLogicalText.length - tailLength
+  var path = states[tailOffset] ?: return ForumReplacementRangeMatch.NoMatch
+  if (!expectedLogicalText.regionMatches(tailOffset, layoutText, layoutCursor, tailLength)) {
+    return ForumReplacementRangeMatch.NoMatch
   }
+  if (path === MatchPath.Ambiguous) return ForumReplacementRangeMatch.Ambiguous
+  val removed = mutableListOf<ForumRemovedTextRange>()
+  while (path is MatchPath.Removed) {
+    removed.add(path.range)
+    path = path.previous
+  }
+  removed.reverse()
+  return ForumReplacementRangeMatch.Unique(removed)
 }
 
-private data class ReplacementMatchCandidate(
-  val pathCount: Int,
-  val removedRanges: List<ForumRemovedTextRange>
-)
-
-private fun consumeRequiredText(
-  states: Map<Int, ReplacementMatchCandidate>,
-  required: String,
-  expected: String
-): Map<Int, ReplacementMatchCandidate> = buildMap {
-  states.forEach { (expectedOffset, candidate) ->
-    if (expected.regionMatches(expectedOffset, required, 0, required.length)) {
-      mergeCandidate(expectedOffset + required.length, candidate)
-    }
-  }
+private sealed interface MatchPath {
+  data object KeptAll : MatchPath
+  data object Ambiguous : MatchPath
+  class Removed(val range: ForumRemovedTextRange, val previous: MatchPath) : MatchPath
 }
 
-private fun MutableMap<Int, ReplacementMatchCandidate>.mergeCandidate(
-  expectedOffset: Int,
-  candidate: ReplacementMatchCandidate
-) {
-  val existing = this[expectedOffset]
-  this[expectedOffset] = if (existing == null) {
-    candidate
-  } else {
-    ReplacementMatchCandidate(
-      pathCount = minOf(2, existing.pathCount + candidate.pathCount),
-      removedRanges = existing.removedRanges
-    )
-  }
+private fun MutableMap<Int, MatchPath>.addPath(offset: Int, path: MatchPath) {
+  this[offset] = if (containsKey(offset)) MatchPath.Ambiguous else path
 }

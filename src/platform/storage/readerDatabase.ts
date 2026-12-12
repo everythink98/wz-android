@@ -25,7 +25,6 @@ import {
 import { MAX_BACKUP_JSON_BYTES, utf8ByteLength } from '@/domain/reader/readerBackup';
 import {
   applyReaderSettings,
-  createEmptyReaderState,
   readerCollections,
   readerCommandTargetsPrivateTopic,
   type ReaderChange,
@@ -45,10 +44,17 @@ interface ReaderMeta {
 }
 type RecordRow = { kind: ReaderCollection; key: string; value: string; time: number; ordinal: number; bytes: number };
 type CountRow = { kind: ReaderCollection; records: number; deleted: number };
+type MutableReaderMembership = Record<ReaderCollection, Record<string, true>>;
 type PayloadRow = Pick<RecordRow, 'kind' | 'key' | 'value'>;
 type SnapshotRow = PayloadRow & Pick<RecordRow, 'ordinal'>;
 type SnapshotRows = { records: SnapshotRow[]; deleted: SnapshotRow[] };
 type CleanupRow = PayloadRow & Pick<RecordRow, 'bytes'>;
+type PriorRow = Pick<RecordRow, 'key' | 'value' | 'ordinal' | 'bytes'>;
+type DeletionRow = Pick<RecordRow, 'key' | 'bytes'> & {
+  markerValue: string | null;
+  markerOrdinal: number | null;
+  markerBytes: number | null;
+};
 interface PrivateReaderCleanup {
   privateKeys: string[];
   followedUpdates: Omit<CleanupRow, 'kind'>[];
@@ -91,7 +97,10 @@ export function parseStoredReaderSettings(json: string) {
 }
 
 function decodeRecordRows(rows: Pick<RecordRow, 'key' | 'value'>[]): Record<string, unknown> {
-  return Object.fromEntries(rows.map(({ key, value }) => [key, JSON.parse(value)]));
+  // Reserved keys must remain visible to validation without mutating a prototype.
+  const records: Record<string, unknown> = Object.create(null);
+  for (const { key, value } of rows) records[key] = JSON.parse(value);
+  return records;
 }
 
 function readerRecordIndex(record: StoredReaderRecord) {
@@ -103,10 +112,45 @@ function readerRecordIndex(record: StoredReaderRecord) {
 }
 
 function readerRowBytes(key: string, value: string) {
-  return utf8ByteLength(JSON.stringify(key)) + 1 + utf8ByteLength(value);
+  return utf8ByteLength(`${JSON.stringify(key)}:${value}`);
 }
 
+function snapshotPrefixOrdinals(keys: string[], prior: ReadonlyMap<string, SnapshotRow>, upperBound: number) {
+  // Only the prefix ending at the last retained row has existing order constraints.
+  // Walk backwards to fit inserted rows before their old neighbours.
+  let end = prior.size ? keys.length : 0;
+  while (end > 0 && !prior.has(keys[end - 1]!)) end--;
+  const ordinals = new Array<number>(end);
+  for (let index = end - 1; index >= 0; index--) {
+    upperBound = Math.min(upperBound - 1, prior.get(keys[index]!)?.ordinal ?? Infinity);
+    ordinals[index] = upperBound;
+  }
+  return ordinals;
+}
+
+const insertColumns = {
+  records: ['kind', 'key', 'value', 'source', 'categoryKey', 'categoryLabel', 'time', 'ordinal', 'bytes'],
+  deleted: ['kind', 'key', 'value', 'time', 'ordinal', 'bytes']
+};
+
+function readerInsertSql(table: keyof SnapshotRows, rows: number, conflict: 'reject' | 'keep-order' | 'restore-order') {
+  const columns = insertColumns[table];
+  const row = `(${columns.map(() => '?').join(',')})`;
+  const values = Array<string>(rows).fill(row).join(',');
+  const insert = `INSERT INTO reader_${table}(${columns.join(',')}) VALUES ${values}`;
+  if (conflict === 'reject') return insert;
+  const updated = columns.slice(2).filter((name) => name !== 'ordinal' || conflict === 'restore-order');
+  return `${insert} ON CONFLICT(kind,key) DO UPDATE SET ${updated.map((name) => `${name}=excluded.${name}`).join(',')}`;
+}
+
+const upsertRecord = readerInsertSql('records', 1, 'keep-order');
 const topicCollectionRows = `kind IN ('history', 'favorites')`;
+
+// Keep the same binding budget as 50 complete nine-column records, even for key-only queries.
+const maxReaderParameters = 450;
+function* readerBatches<T>(items: readonly T[], size: number) {
+  for (let offset = 0; offset < items.length; offset += size) yield items.slice(offset, offset + size);
+}
 
 // An empty collection adds no commas. Each nonempty collection adds one fewer comma than its row count.
 const readerBytesWithoutSettings = utf8ByteLength(JSON.stringify({ ...createEmptyReaderData(), settings: {} })) - 2;
@@ -119,8 +163,7 @@ export async function removePrivateReaderRecords(
   { privateKeys, followedUpdates }: PrivateReaderCleanup
 ) {
   if (!privateKeys.length && !followedUpdates.length) return;
-  for (let offset = 0; offset < privateKeys.length; offset += 50) {
-    const keys = privateKeys.slice(offset, offset + 50);
+  for (const keys of readerBatches(privateKeys, maxReaderParameters)) {
     const where = `${topicCollectionRows} AND key IN (${keys.map(() => '?').join(',')})`;
     await sql.runAsync(`DELETE FROM reader_deleted WHERE ${where}`, keys);
     await sql.runAsync(`DELETE FROM reader_records WHERE ${where}`, keys);
@@ -130,19 +173,24 @@ export async function removePrivateReaderRecords(
       records = (SELECT COUNT(*) FROM reader_records WHERE kind = reader_counts.kind),
       deleted = (SELECT COUNT(*) FROM reader_deleted WHERE kind = reader_counts.kind)`);
   }
-  for (const { key, value, bytes } of followedUpdates) {
+  // The validated followed-user map contributes at most one replacement per key.
+  for (const batch of readerBatches(followedUpdates, Math.floor(maxReaderParameters / 3))) {
     await sql.runAsync(
-      "UPDATE reader_records SET value=?, bytes=? WHERE kind='followedUsers' AND key=?",
-      value,
-      bytes,
-      key
+      `WITH updates(key,value,bytes) AS (VALUES ${batch.map(() => '(?,?,?)').join(',')})
+       UPDATE reader_records SET value=updates.value, bytes=updates.bytes
+       FROM updates WHERE kind='followedUsers' AND reader_records.key=updates.key`,
+      batch.flatMap(({ key, value, bytes }) => [key, value, bytes])
     );
   }
   await sql.runAsync(`UPDATE reader_meta SET bytes = ${readerBytesExpression} WHERE id = 1`);
 }
 
 async function validateReaderCleanupAccounting(sql: ReaderSql) {
-  const { settings } = await readReaderBootstrap(sql);
+  const { settings, counts } = await readReaderHeader(sql);
+  const totals = await sql.getAllAsync<Pick<CountRow, 'kind' | 'records'>>(
+    'SELECT kind, COUNT(*) AS records FROM reader_records GROUP BY kind'
+  );
+  verifyRecordCounts(counts, totals);
   const accounting = await sql.getFirstAsync<{ valid: number }>(
     `SELECT bytes = ${readerBytesExpression} AND NOT EXISTS (
       SELECT 1 FROM reader_counts
@@ -162,12 +210,12 @@ export async function validatePrivateReaderCleanupInput(
   const settings = await validateReaderCleanupAccounting(sql);
   const records = await sql.getAllAsync<CleanupRow>('SELECT kind, key, value, bytes FROM reader_records');
   const deleted = await sql.getAllAsync<CleanupRow>('SELECT kind, key, value, bytes FROM reader_deleted');
-  const rows = [...records, ...deleted];
-  if (rows.some((row) => row.key === '__proto__')) {
+  const groups = [records, deleted];
+  if (groups.some((rows) => rows.some((row) => row.key === '__proto__'))) {
     throw new Error('本机资料记录或删除标记包含保留键，未修改原资料。');
   }
   // The logical total has been checked against the registered bytes. Verify those against raw storage before decoding.
-  if (rows.some((row) => readerRowBytes(row.key, row.value) !== row.bytes)) {
+  if (groups.some((rows) => rows.some((row) => readerRowBytes(row.key, row.value) !== row.bytes))) {
     throw new Error('本机资料记录字节数核对失败，未修改原资料。');
   }
   const raw = decodeReaderSnapshot(settings, records, deleted);
@@ -204,12 +252,17 @@ export async function verifyPrivateReaderCleanup(sql: ReaderSql, knownPrivateKey
 }
 
 function decodeReaderCollections(rows: PayloadRow[]): Record<ReaderCollection, Record<string, unknown>> {
-  const decode = (kind: ReaderCollection) => decodeRecordRows(rows.filter((row) => row.kind === kind));
-  return { favorites: decode('favorites'), history: decode('history'), followedUsers: decode('followedUsers') };
+  const groups: Record<ReaderCollection, PayloadRow[]> = { favorites: [], history: [], followedUsers: [] };
+  for (const row of rows) groups[row.kind].push(row);
+  return {
+    favorites: decodeRecordRows(groups.favorites),
+    history: decodeRecordRows(groups.history),
+    followedUsers: decodeRecordRows(groups.followedUsers)
+  };
 }
 
 function decodeReaderSnapshot(settings: ReaderSettings, records: PayloadRow[], deleted: PayloadRow[]) {
-  if ([...records, ...deleted].some((row) => !readerCollections.includes(row.kind))) {
+  if ([records, deleted].some((rows) => rows.some((row) => !readerCollections.includes(row.kind)))) {
     throw new Error('本机资料集合无法识别，未修改原资料。');
   }
   return {
@@ -220,13 +273,11 @@ function decodeReaderSnapshot(settings: ReaderSettings, records: PayloadRow[], d
   };
 }
 
-export async function readReaderSnapshotWithRows(sql: ReaderSql) {
-  const meta = await readReaderMeta(sql);
-  if (!meta) throw new Error('本机资料尚未完成迁移。');
-  const settings = parseStoredReaderSettings(meta.settings);
+async function readSnapshot(sql: ReaderSql, settings: ReaderSettings, counts?: ReaderState['counts']) {
   const records = await sql.getAllAsync<SnapshotRow>(
     'SELECT kind, key, value, ordinal FROM reader_records ORDER BY ordinal'
   );
+  if (counts) verifyRecordCounts(counts, records);
   const deleted = await sql.getAllAsync<SnapshotRow>(
     'SELECT kind, key, value, ordinal FROM reader_deleted ORDER BY ordinal'
   );
@@ -237,36 +288,57 @@ export async function readReaderSnapshotWithRows(sql: ReaderSql) {
 }
 
 export async function readReaderSnapshot(sql: ReaderSql): Promise<ReaderData> {
-  return (await readReaderSnapshotWithRows(sql)).data;
+  const meta = await readReaderMeta(sql);
+  if (!meta) throw new Error('本机资料尚未完成迁移。');
+  const snapshot = await readSnapshot(sql, parseStoredReaderSettings(meta.settings));
+  return snapshot.data;
 }
 
-export async function readReaderBootstrap(sql: ReaderSql): Promise<ReaderState> {
-  const meta = await readReaderMeta(sql);
+async function readReaderHeader(sql: ReaderSql, current?: ReaderMeta) {
+  const meta = current ?? (await readReaderMeta(sql));
   if (!meta || !['ready', 'cleanup_pending'].includes(meta.status)) throw new Error('本机资料状态不完整，未重置。');
-  const state = createEmptyReaderState();
-  state.settings = parseStoredReaderSettings(meta.settings);
-  const counts = await sql.getAllAsync<CountRow>('SELECT kind, records FROM reader_counts');
+  const settings = parseStoredReaderSettings(meta.settings);
+  const rows = await sql.getAllAsync<Pick<CountRow, 'kind' | 'records'>>('SELECT kind, records FROM reader_counts');
   if (
-    counts.length !== readerCollections.length ||
-    readerCollections.some((kind) => !counts.some((row) => row.kind === kind))
+    rows.length !== readerCollections.length ||
+    readerCollections.some((kind) => !rows.some((row) => row.kind === kind))
   ) {
     throw new Error('本机资料计数不完整，未重置。');
   }
-  for (const row of counts) {
-    state.counts[row.kind] = row.records;
-  }
-  // Payloads are deliberately absent from the normal startup query.
+  const counts = { favorites: 0, history: 0, followedUsers: 0 };
+  for (const row of rows) counts[row.kind] = row.records;
+  return { settings, counts };
+}
+
+function verifyRecordCounts(
+  counts: ReaderState['counts'],
+  rows: Pick<RecordRow, 'kind' | 'key'>[] | Pick<CountRow, 'kind' | 'records'>[],
+  membership?: MutableReaderMembership
+) {
   const actual = { favorites: 0, history: 0, followedUsers: 0 };
-  for (const row of await sql.getAllAsync<{ kind: ReaderCollection; key: string }>(
-    'SELECT kind, key FROM reader_records'
-  )) {
-    if (!readerCollections.includes(row.kind)) throw new Error('本机资料集合无法识别，未重置。');
-    (state[row.kind] as Record<string, unknown>)[row.key] = true;
-    actual[row.kind]++;
+  for (const row of rows) {
+    if (!Object.hasOwn(actual, row.kind)) throw new Error('本机资料集合无法识别，未重置。');
+    if ('key' in row) {
+      actual[row.kind]++;
+      if (membership) membership[row.kind][row.key] = true;
+    } else actual[row.kind] = row.records;
   }
-  if (readerCollections.some((kind) => actual[kind] !== state.counts[kind]))
+  if (readerCollections.some((kind) => actual[kind] !== counts[kind]))
     throw new Error('本机资料数量核对失败，未重置。');
-  return state;
+}
+
+export async function readVerifiedSnapshot(sql: ReaderSql, current?: ReaderMeta) {
+  const { settings, counts } = await readReaderHeader(sql, current);
+  return readSnapshot(sql, settings, counts);
+}
+
+export async function readReaderBootstrap(sql: ReaderSql): Promise<ReaderState> {
+  const { settings, counts } = await readReaderHeader(sql);
+  const membership: MutableReaderMembership = { favorites: {}, history: {}, followedUsers: {} };
+  // Payloads are deliberately absent from the normal startup query.
+  const rows = await sql.getAllAsync<Pick<RecordRow, 'kind' | 'key'>>('SELECT kind, key FROM reader_records');
+  verifyRecordCounts(counts, rows, membership);
+  return { ...membership, settings, counts };
 }
 
 export interface ReaderPage {
@@ -299,28 +371,38 @@ export async function readReaderCategories(
 }
 
 export async function readReaderPage(sql: ReaderSql, request: ReaderPageRequest): Promise<ReaderPage> {
-  if (!request.sources.length) return { records: [] };
-  const allSources = sourceValues.every((source) => request.sources.includes(source));
-  const where = ['kind = ?'];
-  const params: (string | number)[] = [request.collection];
-  if (!allSources) {
-    where.push(`source IN (${request.sources.map(() => '?').join(',')})`);
-    params.push(...request.sources);
+  const sources = request.source === 'all' ? request.sources : request.sources.filter((s) => s === request.source);
+  if (!sources.length) return { records: [] };
+  const params: Record<string, string | number> = { $kind: request.collection };
+  let select = 'SELECT value, time, ordinal, key FROM reader_records WHERE kind = $kind';
+  if (!sourceValues.every((source) => sources.includes(source))) {
+    const names = sources.map((source, index) => {
+      const name = `$source${index}`;
+      params[name] = source;
+      return name;
+    });
+    select += ` AND source IN (${names.join(',')})`;
   }
-  if (request.source !== 'all') {
-    where.push('source = ?');
-    params.push(request.source);
-  }
+  // Seek each index separately. A legacy label can also match the category key of the same row.
+  let branches = [select];
   if (request.collection !== 'followedUsers' && request.category !== 'all') {
-    where.push('(categoryKey = ? OR categoryLabel = ?)');
-    params.push(request.category, request.category);
+    params.$category = request.category;
+    branches = [
+      `${select} AND categoryKey = $category`,
+      `${select} AND categoryLabel = $category AND categoryKey <> $category`
+    ];
   }
-  const select = `SELECT value, time, ordinal, key FROM reader_records WHERE ${where.join(' AND ')}`;
-  // Disjoint ranges let SQLite seek both branches in the existing order index.
-  const query = request.after ? `${select} AND time = ? AND ordinal > ? UNION ALL ${select} AND time < ?` : select;
+  if (request.after) {
+    params.$time = request.after.time;
+    params.$ordinal = request.after.ordinal;
+    branches = branches.flatMap((query) => [
+      `${query} AND time = $time AND ordinal > $ordinal`,
+      `${query} AND time < $time`
+    ]);
+  }
   const rows = await sql.getAllAsync<Pick<RecordRow, 'value' | 'time' | 'ordinal' | 'key'>>(
-    `${query} ORDER BY time DESC, ordinal ASC LIMIT 51`,
-    request.after ? [...params, request.after.time, request.after.ordinal, ...params, request.after.time] : params
+    `${branches.join(' UNION ALL ')} ORDER BY time DESC, ordinal ASC LIMIT 51`,
+    params
   );
   const page = rows.slice(0, 50);
   const last = page[page.length - 1];
@@ -341,30 +423,44 @@ export async function readReaderPage(sql: ReaderSql, request: ReaderPageRequest)
   };
 }
 
+function visitRecord(
+  command: Extract<ReaderCommand, { type: 'visit' }>,
+  previous: TopicRecord | undefined,
+  saved: TopicRecord | undefined
+): TopicRecord {
+  const topic = topicSummaryForStorage(command.topic, previous?.topic, saved?.topic);
+  const known =
+    previous?.topic && !previous.topic.isSummaryPlaceholder ? previous.topic : (saved?.topic ?? previous?.topic);
+  return {
+    ...previous,
+    topic: topic.isSummaryPlaceholder && known ? topicSummaryForStorage(known, topic) : topic,
+    savedAt: command.at,
+    visitCount: (previous?.visitCount || 0) + 1
+  };
+}
+
 // One transaction owns both record changes and their byte/count deltas.
 export class ReaderTransaction {
   readonly change: ReaderChange = { membership: [], counts: {}, changed: [] };
   private readonly changed = new Set<ReaderCollection>();
   private readonly membership = new Map<string, ReaderChange['membership'][number]>();
   private readonly dirtyCounts = new Set<ReaderCollection>();
-  private readonly original: ReaderMeta;
+  private readonly meta: ReaderMeta;
+  private readonly counts: Record<ReaderCollection, CountRow>;
   private constructor(
-    private sql: ReaderSql,
-    private meta: ReaderMeta,
-    private counts: Record<ReaderCollection, CountRow>
+    private readonly sql: ReaderSql,
+    private readonly original: ReaderMeta,
+    rows: CountRow[]
   ) {
-    this.original = { ...meta };
+    this.meta = { ...original };
+    this.counts = Object.fromEntries(rows.map((row) => [row.kind, row])) as Record<ReaderCollection, CountRow>;
   }
 
-  static async open(sql: ReaderSql) {
-    const meta = await readReaderMeta(sql);
+  static async open(sql: ReaderSql, current?: ReaderMeta) {
+    const meta = current ?? (await readReaderMeta(sql));
     if (!meta) throw new Error('本机资料尚未完成迁移。');
     const rows = await sql.getAllAsync<CountRow>('SELECT kind, records, deleted FROM reader_counts');
-    return new ReaderTransaction(
-      sql,
-      meta,
-      Object.fromEntries(rows.map((row) => [row.kind, row])) as Record<ReaderCollection, CountRow>
-    );
+    return new ReaderTransaction(sql, meta, rows);
   }
 
   static async initialize(sql: ReaderSql, settings: ReaderSettings) {
@@ -385,195 +481,189 @@ export class ReaderTransaction {
     this.membership.set(`${kind}/${key}`, { collection: kind, key, present });
   }
 
-  private async row(kind: ReaderCollection, key: string) {
-    return this.sql.getFirstAsync<RecordRow>('SELECT * FROM reader_records WHERE kind = ? AND key = ?', kind, key);
+  // Updating a topic can use both summaries. Only the target collection can lose a deletion marker.
+  private async readForWrite(key: string, target: ReaderCollection | 'topic-summary') {
+    const records = target === 'followedUsers' ? "kind = 'followedUsers'" : topicCollectionRows;
+    const restore = target !== 'topic-summary';
+    const marker = restore
+      ? "UNION ALL SELECT 'deleted', key, value, ordinal, bytes FROM reader_deleted WHERE kind = ? AND key = ?"
+      : '';
+    type Kind = ReaderCollection | 'deleted';
+    const rows = await this.sql.getAllAsync<PriorRow & { kind: Kind }>(
+      `SELECT kind, key, value, ordinal, bytes FROM reader_records WHERE ${records} AND key = ? ${marker}`,
+      restore ? [key, target, key] : [key]
+    );
+    const prior: Partial<Record<Kind, PriorRow>> = {};
+    for (const row of rows) prior[row.kind] = row;
+    return prior;
   }
 
-  private async put(kind: ReaderCollection, key: string, value: StoredReaderRecord, old: RecordRow | null) {
+  private accountWrite(kind: ReaderCollection, column: keyof SnapshotRows, bytes: number, oldBytes?: number | null) {
+    this.meta.bytes += bytes - (oldBytes ?? 0);
+    if (oldBytes !== undefined && oldBytes !== null) return;
+    // Only the first entry in a collection has no preceding comma in the JSON backup.
+    if (this.counts[kind][column] > 0) this.meta.bytes++;
+    this.counts[kind][column]++;
+    this.dirtyCounts.add(kind);
+  }
+
+  private async put(kind: ReaderCollection, key: string, value: StoredReaderRecord, old?: PriorRow) {
     const json = JSON.stringify(value);
     if (old?.value === json) return;
     const bytes = readerRowBytes(key, json);
-    this.meta.bytes += bytes - (old?.bytes || 0) + (!old && this.counts[kind].records > 0 ? 1 : 0);
-    if (!old) {
-      this.counts[kind].records++;
-      this.dirtyCounts.add(kind);
-    }
+    this.accountWrite(kind, 'records', bytes, old?.bytes);
     const ordinal = old?.ordinal ?? this.meta.nextOrdinal++;
-    await this.sql.runAsync(
-      `INSERT INTO reader_records(kind,key,value,source,categoryKey,categoryLabel,time,ordinal,bytes)
-      VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(kind,key) DO UPDATE SET
-      value=excluded.value,source=excluded.source,categoryKey=excluded.categoryKey,categoryLabel=excluded.categoryLabel,time=excluded.time,bytes=excluded.bytes`,
-      kind,
-      key,
-      json,
-      ...readerRecordIndex(value),
-      ordinal,
-      bytes
-    );
+    await this.sql.runAsync(upsertRecord, kind, key, json, ...readerRecordIndex(value), ordinal, bytes);
     this.mark(kind, key, true);
   }
 
-  private async removeDeletionMarker(kind: ReaderCollection, key: string) {
-    const row = await this.sql.getFirstAsync<Pick<RecordRow, 'key' | 'bytes'>>(
-      'SELECT key, bytes FROM reader_deleted WHERE kind = ? AND key = ?',
-      kind,
-      key
-    );
-    if (row) await this.removeRows(kind, [row], true);
+  private async removeRows(
+    kind: ReaderCollection,
+    rows: Pick<RecordRow, 'key' | 'bytes'>[],
+    target: 'records' | 'deleted' | 'all-records'
+  ) {
+    const column = target === 'deleted' ? 'deleted' : 'records';
+    for (const row of rows) {
+      this.meta.bytes -= row.bytes + (this.counts[kind][column] > 1 ? 1 : 0);
+      this.counts[kind][column]--;
+      if (column === 'records') this.mark(kind, row.key, false);
+    }
+    this.dirtyCounts.add(kind);
+    if (target === 'all-records') {
+      await this.sql.runAsync('DELETE FROM reader_records WHERE kind = ?', kind);
+      return;
+    }
+    await this.deleteKeys(kind, column, rows);
   }
 
-  private async removeRows(kind: ReaderCollection, rows: Pick<RecordRow, 'key' | 'bytes'>[], deleted = false) {
-    const column = deleted ? 'deleted' : 'records';
-    for (let offset = 0; offset < rows.length; offset += 50) {
-      const batch = rows.slice(offset, offset + 50);
-      for (const row of batch) {
-        this.meta.bytes -= row.bytes + (this.counts[kind][column] > 1 ? 1 : 0);
-        this.counts[kind][column]--;
-        if (!deleted) this.mark(kind, row.key, false);
-      }
-      this.dirtyCounts.add(kind);
+  private async deleteKeys(kind: ReaderCollection, column: keyof SnapshotRows, rows: { key: string }[]) {
+    for (const batch of readerBatches(rows, maxReaderParameters - 1)) {
+      const keys = batch.map((row) => row.key);
       await this.sql.runAsync(
-        `DELETE FROM ${deleted ? 'reader_deleted' : 'reader_records'} WHERE kind = ? AND key IN (${batch.map(() => '?').join(',')})`,
-        [kind, ...batch.map((row) => row.key)]
+        `DELETE FROM reader_${column} WHERE kind = ? AND key IN (${keys.map(() => '?').join(',')})`,
+        [kind, ...keys]
       );
     }
   }
 
-  private async trim(kind: ReaderCollection, limit: number, deleted = false) {
-    const excess = this.counts[kind][deleted ? 'deleted' : 'records'] - limit;
+  private async trim(kind: ReaderCollection, column: keyof SnapshotRows, limit: number) {
+    const excess = this.counts[kind][column] - limit;
     if (excess <= 0) return;
     const rows = await this.sql.getAllAsync<Pick<RecordRow, 'key' | 'bytes'>>(
-      `SELECT key, bytes FROM ${deleted ? 'reader_deleted' : 'reader_records'} WHERE kind = ? ORDER BY time ASC, ordinal DESC LIMIT ?`,
+      `SELECT key, bytes FROM reader_${column} WHERE kind = ? ORDER BY time ASC, ordinal DESC LIMIT ?`,
       kind,
       excess
     );
-    await this.removeRows(kind, rows, deleted);
+    await this.removeRows(kind, rows, column);
   }
 
-  private async deleteRecords(kind: ReaderCollection, keys: string[], at: string) {
-    let removed = false;
-    const json = JSON.stringify(at);
-    for (let offset = 0; offset < keys.length; offset += 50) {
-      const batch = keys.slice(offset, offset + 50);
-      const placeholders = batch.map(() => '?').join(',');
-      const records = await this.sql.getAllAsync<Pick<RecordRow, 'key' | 'bytes'>>(
-        `SELECT key, bytes FROM reader_records WHERE kind = ? AND key IN (${placeholders})`,
+  private async rowsToDelete(kind: ReaderCollection, keys: readonly string[] | 'all') {
+    const select = `SELECT r.key, r.bytes, d.value AS markerValue, d.ordinal AS markerOrdinal, d.bytes AS markerBytes
+      FROM reader_records r LEFT JOIN reader_deleted d ON d.kind = r.kind AND d.key = r.key
+      WHERE r.kind = ?`;
+    if (keys === 'all') return this.sql.getAllAsync<DeletionRow>(`${select} ORDER BY r.key`, kind);
+    const unique = [...new Set(keys)];
+    const rows: DeletionRow[] = [];
+    for (const batch of readerBatches(unique, maxReaderParameters - 1)) {
+      const records = await this.sql.getAllAsync<DeletionRow>(
+        `${select} AND r.key IN (${batch.map(() => '?').join(',')})`,
         [kind, ...batch]
       );
-      if (!records.length) continue;
+      // Tied deletion times use command order, independent of the index order returned by SQLite.
       const byKey = new Map(records.map((row) => [row.key, row]));
-      // Keep command order: tied deletion times retain the original ordinal window.
-      const rows = batch.flatMap((key) => (byKey.has(key) ? [byKey.get(key)!] : []));
-      const oldDeleted = new Map(
-        (
-          await this.sql.getAllAsync<RecordRow>(
-            `SELECT key, value, ordinal, bytes FROM reader_deleted WHERE kind = ? AND key IN (${placeholders})`,
-            [kind, ...batch]
-          )
-        ).map((row) => [row.key, row])
-      );
-      await this.removeRows(kind, rows);
-      removed = true;
-      const params: (string | number)[] = [];
-      for (const row of rows) {
-        const old = oldDeleted.get(row.key);
-        if (old?.value === json) continue;
-        const bytes = readerRowBytes(row.key, json);
-        this.meta.bytes += bytes - (old?.bytes || 0) + (!old && this.counts[kind].deleted > 0 ? 1 : 0);
-        if (!old) this.counts[kind].deleted++;
-        params.push(kind, row.key, json, Date.parse(at), old?.ordinal ?? this.meta.nextOrdinal++, bytes);
-      }
-      if (params.length) {
-        await this.sql.runAsync(
-          `INSERT INTO reader_deleted(kind,key,value,time,ordinal,bytes) VALUES ${Array.from({ length: params.length / 6 }, () => '(?,?,?,?,?,?)').join(',')}
-          ON CONFLICT(kind,key) DO UPDATE SET value=excluded.value,time=excluded.time,bytes=excluded.bytes`,
-          params
-        );
+      for (const key of batch) {
+        const row = byKey.get(key);
+        if (row) rows.push(row);
       }
     }
-    if (removed) await this.trim(kind, MAX_DELETED_RECORDS, true);
+    return rows;
+  }
+
+  private async deleteRecords(kind: ReaderCollection, keys: readonly string[] | 'all', at: string) {
+    const rows = await this.rowsToDelete(kind, keys);
+    if (!rows.length) return;
+    await this.removeRows(kind, rows, keys === 'all' ? 'all-records' : 'records');
+    const json = JSON.stringify(at);
+    const time = Date.parse(at);
+    let appended = 0;
+    const width = insertColumns.deleted.length;
+    for (const batch of readerBatches(rows, Math.floor(maxReaderParameters / width))) {
+      const params: (string | number)[] = [];
+      for (const row of batch) {
+        if (row.markerValue === json) continue;
+        const ordinal = row.markerOrdinal ?? this.meta.nextOrdinal++;
+        // All new markers tie on time. Later ones still consume their ordinal but cannot survive trim.
+        if (row.markerOrdinal === null) {
+          appended++;
+          if (appended > MAX_DELETED_RECORDS) continue;
+        }
+        const bytes = readerRowBytes(row.key, json);
+        this.accountWrite(kind, 'deleted', bytes, row.markerBytes);
+        params.push(kind, row.key, json, time, ordinal, bytes);
+      }
+      if (params.length) {
+        await this.sql.runAsync(readerInsertSql('deleted', params.length / width, 'keep-order'), params);
+      }
+    }
+    await this.trim(kind, 'deleted', MAX_DELETED_RECORDS);
+  }
+
+  private async updateTopic(command: Extract<ReaderCommand, { type: 'visit' | 'topic-summary' }>) {
+    if (command.type === 'topic-summary' && command.topic.isSummaryPlaceholder) return;
+    const key = topicKey(command.topic);
+    const { history, favorites, deleted } = await this.readForWrite(
+      key,
+      command.type === 'visit' ? 'history' : 'topic-summary'
+    );
+    const previous: TopicRecord | undefined = history ? JSON.parse(history.value) : undefined;
+    const saved: TopicRecord | undefined = favorites ? JSON.parse(favorites.value) : undefined;
+    const historyLimit = Math.max(MAX_HISTORY_RECORDS, this.counts.history.records);
+    if (command.type === 'visit') {
+      const record = visitRecord(command, previous, saved);
+      await this.put('history', key, record, history);
+      if (deleted) await this.removeRows('history', [deleted], 'deleted');
+    } else if (history && previous) {
+      const topic = topicSummaryForStorage(command.topic, previous.topic, saved?.topic);
+      await this.put('history', key, { ...previous, topic }, history);
+    }
+    if (favorites && saved && command.topic.isSummaryPlaceholder !== true) {
+      const topic = topicSummaryForStorage(command.topic, saved.topic, previous?.topic);
+      await this.put('favorites', key, { ...saved, topic }, favorites);
+    }
+    if (command.type === 'visit') await this.trim('history', 'records', historyLimit);
   }
 
   async apply(command: ReaderCommand) {
     if (readerCommandTargetsPrivateTopic(command)) return;
-    if (command.type === 'topic-summary') {
-      if (command.topic.isSummaryPlaceholder) return;
-      const key = topicKey(command.topic);
-      const history = await this.row('history', key);
-      const favorite = await this.row('favorites', key);
-      if (history || favorite) {
-        const previous: TopicRecord | undefined = history ? JSON.parse(history.value) : undefined;
-        const saved: TopicRecord | undefined = favorite ? JSON.parse(favorite.value) : undefined;
-        if (history && previous) {
-          const topic = topicSummaryForStorage(command.topic, previous.topic, saved?.topic);
-          await this.put('history', key, { ...previous, topic }, history);
+    switch (command.type) {
+      case 'topic-summary':
+      case 'visit':
+        return this.updateTopic(command);
+      case 'settings':
+        this.setSettings(applyReaderSettings(parseStoredReaderSettings(this.meta.settings), command.patch));
+        return;
+      case 'delete':
+        return this.deleteRecords(command.collection, command.keys, command.at);
+      case 'clear-history':
+        return this.deleteRecords('history', 'all', command.at);
+      case 'favorite':
+      case 'follow': {
+        const kind = command.type === 'favorite' ? 'favorites' : 'followedUsers';
+        const key = command.type === 'favorite' ? topicKey(command.topic) : userKey(command.user);
+        if (!command.enabled) return this.deleteRecords(kind, [key], command.at);
+        const prior = await this.readForWrite(key, kind);
+        if (!prior[kind]) {
+          if (command.type === 'favorite') {
+            const previous: TopicRecord | undefined = prior.history ? JSON.parse(prior.history.value) : undefined;
+            const topic = topicSummaryForStorage(command.topic, previous?.topic);
+            await this.put(kind, key, { topic, savedAt: command.at });
+          } else {
+            await this.put(kind, key, { user: userSummary(command.user), followedAt: command.at });
+          }
         }
-        if (favorite && saved) {
-          const topic = topicSummaryForStorage(command.topic, saved.topic, previous?.topic);
-          await this.put('favorites', key, { ...saved, topic }, favorite);
-        }
+        if (prior.deleted) await this.removeRows(kind, [prior.deleted], 'deleted');
       }
-      return;
     }
-    if (command.type === 'settings') {
-      this.setSettings(applyReaderSettings(parseStoredReaderSettings(this.meta.settings), command.patch));
-      return;
-    }
-    if (command.type === 'visit') {
-      const key = topicKey(command.topic);
-      const existing = await this.row('history', key);
-      const previous: TopicRecord | undefined = existing ? JSON.parse(existing.value) : undefined;
-      const favorite = await this.row('favorites', key);
-      const savedFavorite: TopicRecord | undefined = favorite ? JSON.parse(favorite.value) : undefined;
-      const topic = topicSummaryForStorage(command.topic, previous?.topic, savedFavorite?.topic);
-      const previousTopic = previous?.topic;
-      const knownTopic =
-        previousTopic && !previousTopic.isSummaryPlaceholder ? previousTopic : (savedFavorite?.topic ?? previousTopic);
-      const visitTopic = topic.isSummaryPlaceholder && knownTopic ? topicSummaryForStorage(knownTopic, topic) : topic;
-      const limit = Math.max(MAX_HISTORY_RECORDS, this.counts.history.records);
-      await this.put(
-        'history',
-        key,
-        {
-          ...previous,
-          topic: visitTopic,
-          savedAt: command.at,
-          visitCount: (previous?.visitCount || 0) + 1
-        },
-        existing
-      );
-      await this.removeDeletionMarker('history', key);
-      if (favorite && savedFavorite && !topic.isSummaryPlaceholder) {
-        const favoriteTopic = topicSummaryForStorage(command.topic, savedFavorite.topic, previousTopic);
-        await this.put('favorites', key, { ...savedFavorite, topic: favoriteTopic }, favorite);
-      }
-      await this.trim('history', limit);
-      return;
-    }
-    if (command.type === 'favorite' || command.type === 'follow') {
-      const kind = command.type === 'favorite' ? 'favorites' : 'followedUsers';
-      const key = command.type === 'favorite' ? topicKey(command.topic) : userKey(command.user);
-      if (!command.enabled) return this.deleteRecords(kind, [key], command.at);
-      if (!(await this.row(kind, key))) {
-        if (command.type === 'favorite') {
-          const history = await this.row('history', key);
-          const previous: TopicRecord | undefined = history ? JSON.parse(history.value) : undefined;
-          const topic = topicSummaryForStorage(command.topic, previous?.topic);
-          await this.put(kind, key, { topic, savedAt: command.at }, null);
-        } else {
-          await this.put(kind, key, { user: userSummary(command.user), followedAt: command.at }, null);
-        }
-      }
-      return this.removeDeletionMarker(kind, key);
-    }
-    const kind = command.type === 'clear-history' ? 'history' : command.collection;
-    const keys =
-      command.type === 'clear-history'
-        ? (await this.sql.getAllAsync<{ key: string }>('SELECT key FROM reader_records WHERE kind = ?', kind)).map(
-            (row) => row.key
-          )
-        : [...new Set(command.keys)];
-    await this.deleteRecords(kind, keys, command.at);
   }
 
   setSettings(settings: ReaderSettings) {
@@ -600,12 +690,13 @@ export class ReaderTransaction {
 
   async writeSnapshot(snapshot: ReaderData, stored: SnapshotRows) {
     this.setSettings(snapshot.settings);
+    let bytes = readerBytesWithoutSettings + utf8ByteLength(this.meta.settings);
     for (const kind of readerCollections) {
       for (const column of ['records', 'deleted'] as const) {
-        await this.writeSnapshotCollection(kind, column, snapshot, stored);
+        bytes += await this.writeSnapshotCollection(kind, column, snapshot, stored);
       }
     }
-    this.meta.bytes = utf8ByteLength(JSON.stringify(snapshot));
+    this.meta.bytes = bytes;
   }
 
   private async writeSnapshotCollection(
@@ -614,47 +705,32 @@ export class ReaderTransaction {
     snapshot: ReaderData,
     rows: SnapshotRows
   ) {
-    const table = column === 'records' ? 'reader_records' : 'reader_deleted';
     const values = column === 'records' ? snapshot[kind] : snapshot.deletedRecords[kind];
-    const stored = rows[column].filter((row) => row.kind === kind);
-    const removed = stored.filter((row) => !Object.hasOwn(values, row.key));
-    for (let offset = 0; offset < removed.length; offset += 50) {
-      const keys = removed.slice(offset, offset + 50).map((row) => row.key);
-      await this.sql.runAsync(`DELETE FROM ${table} WHERE kind = ? AND key IN (${keys.map(() => '?').join(',')})`, [
-        kind,
-        ...keys
-      ]);
+    const prior = new Map<string, SnapshotRow>();
+    const removed: SnapshotRow[] = [];
+    for (const row of rows[column]) {
+      if (row.kind !== kind) continue;
+      if (Object.hasOwn(values, row.key)) prior.set(row.key, row);
+      else removed.push(row);
     }
+    if (removed.length) await this.deleteKeys(kind, column, removed);
 
-    const prior = new Map(stored.map((row) => [row.key, row]));
-    const entries = Object.entries(values);
-    // Allocate appended rows after every existing ordinal. Walking back from that bound
-    // keeps stable rows in place and permits a new first row just before its old neighbour.
-    let suffix = entries.length;
-    while (suffix > 0 && !prior.has(entries[suffix - 1]![0])) suffix--;
-    this.meta.nextOrdinal += entries.length - suffix;
-    let upperBound = this.meta.nextOrdinal;
-    const ordinals = new Array<number>(entries.length);
-    for (let index = entries.length - 1; index >= 0; index--) {
-      upperBound = Math.min(upperBound - 1, prior.get(entries[index]![0])?.ordinal ?? Infinity);
-      ordinals[index] = upperBound;
-    }
-    const columns =
-      column === 'records'
-        ? ['value', 'source', 'categoryKey', 'categoryLabel', 'time', 'ordinal', 'bytes']
-        : ['value', 'time', 'ordinal', 'bytes'];
-    const placeholders = `(${['kind', 'key', ...columns].map(() => '?').join(',')})`;
-    const update = stored.length
-      ? ` ON CONFLICT(kind,key) DO UPDATE SET ${columns.map((name) => `${name}=excluded.${name}`).join(',')}`
-      : '';
+    const keys = Object.keys(values);
+    const ordinals = snapshotPrefixOrdinals(keys, prior, this.meta.nextOrdinal);
+    const width = insertColumns[column].length;
+    const batchLimit = Math.floor(maxReaderParameters / width);
+    const conflict = prior.size || removed.length ? 'restore-order' : 'reject';
     let params: (string | number)[] = [];
-    for (let index = 0; index < entries.length; index++) {
-      const [key, value] = entries[index]!;
+    let collectionBytes = Math.max(0, keys.length - 1);
+    for (let index = 0; index < keys.length; index++) {
+      const key = keys[index]!;
+      const value = values[key]!;
       const old = prior.get(key);
-      const ordinal = ordinals[index]!;
+      const ordinal = ordinals[index] ?? this.meta.nextOrdinal++;
       const json = JSON.stringify(value);
+      const bytes = readerRowBytes(key, json);
+      collectionBytes += bytes;
       if (old?.ordinal !== ordinal || old.value !== json) {
-        const bytes = readerRowBytes(key, json);
         params.push(kind, key, json);
         if (typeof value === 'string') {
           params.push(Date.parse(value), ordinal, bytes);
@@ -662,31 +738,31 @@ export class ReaderTransaction {
           params.push(...readerRecordIndex(value), ordinal, bytes);
         }
       }
-      const batchSize = params.length / (columns.length + 2);
-      if (batchSize === 50 || (index === entries.length - 1 && batchSize)) {
-        await this.sql.runAsync(
-          `INSERT INTO ${table}(kind,key,${columns.join(',')}) VALUES ${Array<string>(batchSize).fill(placeholders).join(',')}${update}`,
-          params
-        );
+      const batchSize = params.length / width;
+      if (batchSize === batchLimit || (index === keys.length - 1 && batchSize)) {
+        await this.sql.runAsync(readerInsertSql(column, batchSize, conflict), params);
         params = [];
       }
     }
-    if (this.counts[kind][column] !== entries.length) {
-      this.counts[kind][column] = entries.length;
+    if (this.counts[kind][column] !== keys.length) {
+      this.counts[kind][column] = keys.length;
       this.dirtyCounts.add(kind);
     }
+    return collectionBytes;
   }
 
   async finish(previousBytes = this.original.bytes) {
     if (this.meta.bytes > Math.max(MAX_BACKUP_JSON_BYTES, previousBytes)) {
       throw new Error('本机资料超过备份容量，请减少历史记录后重试。');
     }
-    if (JSON.stringify(this.meta) !== JSON.stringify(this.original)) {
+    const { bytes, nextOrdinal } = this.meta;
+    const settings = this.meta.settings === this.original.settings ? null : this.meta.settings;
+    if (settings !== null || bytes !== this.original.bytes || nextOrdinal !== this.original.nextOrdinal) {
       await this.sql.runAsync(
-        'UPDATE reader_meta SET settings=?,bytes=?,nextOrdinal=? WHERE id=1',
-        this.meta.settings,
-        this.meta.bytes,
-        this.meta.nextOrdinal
+        'UPDATE reader_meta SET settings=COALESCE(?,settings),bytes=?,nextOrdinal=? WHERE id=1',
+        settings,
+        bytes,
+        nextOrdinal
       );
     }
     for (const kind of this.dirtyCounts) {

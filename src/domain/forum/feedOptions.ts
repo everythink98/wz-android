@@ -1,4 +1,4 @@
-import { sourceCatalog } from './sourceCatalog';
+import { sourceCatalog, sourceValues } from './sourceCatalog';
 import type {
   Category,
   DiscourseFeedFilter,
@@ -12,7 +12,7 @@ import type {
 } from './models';
 import type { ReadingFilter } from './feed';
 
-const registeredSources = Object.keys(sourceCatalog) as Source[];
+type FeedFilterKind = (typeof sourceCatalog)[Source]['feedFilter'];
 
 export const feedReadingFilterItems = [
   { value: 'all', label: '全部' },
@@ -21,108 +21,66 @@ export const feedReadingFilterItems = [
   { value: 'favorite', label: '收藏' }
 ];
 
-export const feedDiscourseFilterItems: { value: DiscourseFeedFilter; label: string }[] = [
+type FilterItem<Value extends SourceFeedFilter> = { value: Value; label: string };
+const discourseMainFilters: FilterItem<DiscourseFeedFilter>[] = [
   { value: 'latest', label: '最新' },
-  { value: 'hot', label: '热门' },
-  { value: 'new-all', label: '新·所有' },
-  { value: 'new-topics', label: '新·话题' },
-  { value: 'new-replies', label: '新·回复' }
+  { value: 'hot', label: '热门' }
+];
+const discourseNewFilters: FilterItem<DiscourseFeedFilter>[] = [
+  { value: 'new-all', label: '所有' },
+  { value: 'new-topics', label: '话题' },
+  { value: 'new-replies', label: '回复' }
 ];
 
-const feedNodeSeekFilterItems: { value: NodeSeekFeedFilter; label: string }[] = [
+export const feedDiscourseFilterItems = [
+  ...discourseMainFilters,
+  ...discourseNewFilters.map(({ value, label }) => ({ value, label: `新·${label}` }))
+];
+
+const feedNodeSeekFilterItems: FilterItem<NodeSeekFeedFilter>[] = [
   { value: 'postTime', label: '新帖子' },
   { value: 'replyTime', label: '新评论' }
 ];
 
-const feedV2exFilterItems: { value: V2exFeedFilter; label: string }[] = [
+const feedV2exFilterItems: FilterItem<V2exFeedFilter>[] = [
   { value: 'all', label: '全部' },
   { value: 'latest', label: '最新' },
   { value: 'hot', label: '最热' }
 ];
 
-function defaultFeedFilter(source: FeedFilterSource): SourceFeedFilter {
-  switch (sourceCatalog[source].feedFilter) {
-    case 'discourse':
-      return 'latest';
-    case 'nodeseek':
-      return 'postTime';
-    case 'v2ex':
-      return 'all';
-  }
-}
+export const defaultFeedFilters: FeedFilterState = { v2ex: 'all', linuxdo: 'latest', nodeseek: 'postTime' };
 
 export function defaultFeedFilterFor(source: FeedFilterSource, category = ''): SourceFeedFilter {
-  if (sourceCatalog[source].feedFilter === 'nodeseek' && category) {
-    return 'replyTime';
-  }
-  return defaultFeedFilter(source);
+  return source === 'nodeseek' && category ? 'replyTime' : defaultFeedFilters[source];
 }
-
-export const defaultFeedFilters = Object.fromEntries(
-  registeredSources
-    .filter((source): source is FeedFilterSource => sourceCatalog[source].feedFilter !== 'none')
-    .map((source) => [source, defaultFeedFilter(source)])
-) as FeedFilterState;
 
 type FeedFilterMenuGroup = {
   title?: string;
-  items: { value: SourceFeedFilter; label: string }[];
+  items: FilterItem<SourceFeedFilter>[];
 };
 
 const discourseFilterMenuGroups: FeedFilterMenuGroup[] = [
-  {
-    items: [
-      { value: 'latest', label: '最新' },
-      { value: 'hot', label: '热门' }
-    ]
-  },
-  {
-    title: '新',
-    items: [
-      { value: 'new-all', label: '所有' },
-      { value: 'new-topics', label: '话题' },
-      { value: 'new-replies', label: '回复' }
-    ]
-  }
+  { items: discourseMainFilters },
+  { title: '新', items: discourseNewFilters }
 ];
 
-function feedFilterGroups(source: FeedFilterSource): FeedFilterMenuGroup[] {
-  switch (sourceCatalog[source].feedFilter) {
-    case 'discourse':
-      return discourseFilterMenuGroups;
-    case 'nodeseek':
-      return [{ items: feedNodeSeekFilterItems }];
-    case 'v2ex':
-      return [{ items: feedV2exFilterItems }];
-  }
-}
+const feedMenus: Record<FeedFilterKind, { items: FeedFilterMenuGroup['items']; groups: FeedFilterMenuGroup[] }> = {
+  discourse: { items: feedDiscourseFilterItems, groups: discourseFilterMenuGroups },
+  nodeseek: { items: feedNodeSeekFilterItems, groups: [{ items: feedNodeSeekFilterItems }] },
+  v2ex: { items: feedV2exFilterItems, groups: [{ items: feedV2exFilterItems }] },
+  none: { items: [], groups: [] }
+};
 
-const feedFilterMenuGroups = Object.fromEntries(
-  registeredSources
-    .filter((source): source is FeedFilterSource => sourceCatalog[source].feedFilter !== 'none')
-    .map((source) => [source, feedFilterGroups(source)])
-) as Record<FeedFilterSource, FeedFilterMenuGroup[]>;
+function feedMenu(source: FeedSource) {
+  return feedMenus[source === 'all' ? 'none' : sourceCatalog[source].feedFilter];
+}
 
 export function feedFilterMenuGroupsFor(source: FeedSource) {
-  return source !== 'all' && sourceCatalog[source].feedFilter !== 'none'
-    ? feedFilterMenuGroups[source as FeedFilterSource]
-    : [];
+  return feedMenu(source).groups;
 }
 
-export function feedFilterItems(source: FeedSource): { value: SourceFeedFilter; label: string }[] {
-  if (source === 'all') {
-    return [];
-  }
-  switch (sourceCatalog[source].feedFilter) {
-    case 'discourse':
-      return feedDiscourseFilterItems;
-    case 'nodeseek':
-      return feedNodeSeekFilterItems;
-    case 'v2ex':
-      return feedV2exFilterItems;
-    case 'none':
-      return [];
-  }
+export function feedFilterItems(source: FeedSource) {
+  return feedMenu(source).items;
 }
 
 export function feedFilterLabel(source: FeedSource, value?: SourceFeedFilter) {
@@ -150,14 +108,11 @@ export function shouldLoadCategoriesForSource(categories: Category[], source: Fe
   return source !== 'all' && !categories.some((category) => category.source === source);
 }
 
-export function feedCategoryItems(categories: Category[], source: FeedSource) {
-  if (source === 'all') {
-    return [];
+export function feedCategoriesBySource(categories: readonly Category[]) {
+  const groups = new Map<FeedSource, { value: string; label: string }[]>();
+  for (const source of sourceValues) groups.set(source, [{ value: '', label: '全部' }]);
+  for (const { source, id, name } of categories) {
+    groups.get(source)?.push({ value: id, label: name });
   }
-  return [
-    { value: '', label: '全部' },
-    ...categories
-      .filter((category) => category.source === source)
-      .map((category) => ({ value: category.id, label: category.name }))
-  ];
+  return groups;
 }

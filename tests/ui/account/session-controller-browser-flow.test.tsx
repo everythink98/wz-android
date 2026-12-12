@@ -7,15 +7,15 @@ import { NativeModules } from 'react-native';
 import type { WebView } from 'react-native-webview';
 import * as SecureStore from 'expo-secure-store';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
+import { accountQueryKeys, appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
+import { createAccountSessionSnapshot } from '@/domain/session/siteSessionState';
+import { testAccountUser } from '../../helpers/accountSessions';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { useSessionController } from '@/features/account/useSessionController';
 import { HiddenBrowserHost } from '@/features/account/HiddenBrowserHost';
 import { getCurrentUserIdentity, getTopic } from '@/sources/sourceRead';
 import { isLinuxDoCloudflareError } from '@/sources/errors';
 import { useHiddenBrowserFetchController } from '@/features/account/useHiddenBrowserFetchController';
-import { createAccountHostStyles } from '@/features/account/accountHostStyles';
-import { createEmptyReaderData } from '@/domain/reader/readerData';
-import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
 import type { ScopedSiteSessionEvent } from '@/domain/session/siteSessionState';
 import {
   getReadNetworkRuntimeSnapshot,
@@ -54,20 +54,6 @@ jest.mock('@/platform/network/networkProxy', () => ({
     mockRecoverReadNetworkRuntime(source, expectedGeneration, options)
 }));
 
-jest.mock('@/platform/storage/legacyCookieSnapshotMigration', () => ({
-  LEGACY_COOKIE_SNAPSHOT_KEYS: [
-    'nodeseek-access',
-    'nodeseek-cookie-header',
-    'linuxdo-clearance',
-    'yaohuo-cookie-header'
-  ],
-  migrateLegacyCookieSnapshots: jest.fn(async () => ({
-    linuxdo: 'retained',
-    nodeseek: 'retained',
-    yaohuo: 'retained'
-  }))
-}));
-
 function renderSessionController(
   defaultFetcher: typeof fetch,
   onSiteSessionEvent: (event: ScopedSiteSessionEvent) => void = jest.fn()
@@ -104,6 +90,32 @@ describe('session controller browser flow', () => {
     mockRecoverReadNetworkRuntime.mockReset();
     if (originalNetworkProxy) Object.defineProperty(NativeModules, 'NetworkProxyModule', originalNetworkProxy);
     else delete NativeModules.NetworkProxyModule;
+  });
+
+  it('retains the confirmed account snapshot when the forum epoch advances', async () => {
+    const hook = await renderSessionController(jest.fn(async () => new Response('{}')));
+    const accountKey = accountQueryKeys.snapshot('nodeseek');
+    const categories = forumQueryKeys.categories('nodeseek', hook.result.current.forumSessionEpochs);
+    const snapshot = {
+      ...createAccountSessionSnapshot('nodeseek'),
+      status: 'logged-in',
+      identityTrust: 'confirmed',
+      currentUser: testAccountUser('nodeseek')
+    };
+    appQueryClient.setQueryData(accountKey, snapshot);
+    appQueryClient.setQueryData(categories, []);
+    try {
+      await act(() => hook.result.current.commitAccountStatusChange('nodeseek'));
+      expect(hook.result.current.forumSessionEpochs).toEqual({
+        ...initialForumSessionEpochs,
+        nodeseek: initialForumSessionEpochs.nodeseek + 1
+      });
+      expect(appQueryClient.getQueryData(categories)).toBeUndefined();
+      expect(appQueryClient.getQueryData(accountKey)).toEqual(snapshot);
+    } finally {
+      appQueryClient.removeQueries({ queryKey: accountKey, exact: true });
+      appQueryClient.removeQueries({ queryKey: categories, exact: true });
+    }
   });
 
   it.each(['nodeseek', 'linuxdo'] as const)(
@@ -583,11 +595,9 @@ describe('session controller browser flow', () => {
           onLinuxDoHttpErrorStatus={hook.result.current.markLinuxDoBrowserFetchHttpError}
           onNodeSeekHttpErrorStatus={jest.fn()}
           onNodeSeekAccountHomeLoaded={jest.fn()}
-          state={{ linuxDo: { request, userAgent: '' }, nodeSeek: { request: null, userAgent: '' } }}
-          styles={createAccountHostStyles(
-            createTheme({ theme: 'light' }),
-            resolveReaderStyleSettings(createEmptyReaderData().settings)
-          )}
+          requests={{ linuxDo: request, nodeSeek: null }}
+          linuxDoUserAgent=""
+          nodeSeekUserAgent=""
         />
       );
       const page = view.getByTestId('hidden-browser');
@@ -636,14 +646,9 @@ describe('session controller browser flow', () => {
           onLinuxDoHttpErrorStatus={hook.result.current.markLinuxDoBrowserFetchHttpError}
           onNodeSeekHttpErrorStatus={hook.result.current.markNodeSeekBrowserFetchHttpError}
           onNodeSeekAccountHomeLoaded={hook.result.current.markNodeSeekAccountHomeLoaded}
-          state={{
-            linuxDo: { request: null, userAgent: '' },
-            nodeSeek: { request: hook.result.current.hiddenBrowserFetchRequests.nodeSeek, userAgent: '' }
-          }}
-          styles={createAccountHostStyles(
-            createTheme({ theme: 'light' }),
-            resolveReaderStyleSettings(createEmptyReaderData().settings)
-          )}
+          requests={{ linuxDo: null, nodeSeek: hook.result.current.hiddenBrowserFetchRequests.nodeSeek }}
+          linuxDoUserAgent=""
+          nodeSeekUserAgent=""
         />
       );
       const urls = ['https://www.nodeseek.com/post-11-1', 'https://www.nodeseek.com/post-12-1'];
@@ -932,15 +937,7 @@ describe('session controller browser flow', () => {
       );
 
       await act(async () => {
-        await expect(
-          hook.result.current[
-            source === 'nodeseek'
-              ? 'clearNodeSeekLoginState'
-              : source === 'linuxdo'
-                ? 'clearLinuxDoLoginState'
-                : 'clearYaohuoLoginState'
-          ]()
-        ).resolves.toBe(true);
+        await expect(hook.result.current.clearManagedLoginState(source)).resolves.toBe(true);
       });
 
       expect(clearManagedLoginCookies).toHaveBeenCalledWith(source, {
@@ -949,11 +946,13 @@ describe('session controller browser flow', () => {
       });
       expect(onSiteSessionEvent).toHaveBeenCalledWith({ site: source, type: 'cleared' });
       expect(hook.result.current.forumSessionEpochs[source]).toBe(initialForumSessionEpochs[source]);
+      const expectedKeys = {
+        nodeseek: ['nodeseek-access', 'nodeseek-cookie-header'],
+        linuxdo: ['linuxdo-clearance'],
+        yaohuo: ['yaohuo-cookie-header']
+      };
+      expect(jest.mocked(SecureStore.deleteItemAsync).mock.calls.map(([key]) => key)).toEqual(expectedKeys[source]);
       if (legacyFailure) {
-        expect(jest.mocked(SecureStore.deleteItemAsync).mock.calls).toEqual([
-          ['nodeseek-access'],
-          ['nodeseek-cookie-header']
-        ]);
         expect(onSiteSessionEvent).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'check-failed' }));
       }
     }
@@ -973,15 +972,7 @@ describe('session controller browser flow', () => {
     );
 
     await act(async () => {
-      await expect(
-        hook.result.current[
-          source === 'nodeseek'
-            ? 'clearNodeSeekLoginState'
-            : source === 'linuxdo'
-              ? 'clearLinuxDoLoginState'
-              : 'clearYaohuoLoginState'
-        ]()
-      ).rejects.toThrow('native clear failed');
+      await expect(hook.result.current.clearManagedLoginState(source)).rejects.toThrow('native clear failed');
     });
 
     expect(onSiteSessionEvent).toHaveBeenCalledWith(expect.objectContaining({ site: source, type: 'check-failed' }));
@@ -1011,7 +1002,7 @@ describe('session controller browser flow', () => {
       await waitFor(() => expect(hook.result.current.hiddenBrowserFetchRequests.nodeSeek?.url).toBe(url));
       const documentId = hook.result.current.hiddenBrowserFetchRequests.nodeSeek!.id;
       await act(async () => {
-        await hook.result.current.clearNodeSeekLoginState();
+        await hook.result.current.clearManagedLoginState('nodeseek');
       });
       await act(async () => {
         await hook.result.current.completeNodeSeekBrowserFetch({ id: documentId, url, html: '<main>fixture</main>' });
@@ -1035,16 +1026,16 @@ describe('session controller browser flow', () => {
       jest.fn(async () => new Response('{}')),
       onSiteSessionEvent
     );
-    let stale!: ReturnType<typeof hook.result.current.clearNodeSeekLoginState>;
-    let current!: ReturnType<typeof hook.result.current.clearNodeSeekLoginState>;
+    let stale!: ReturnType<typeof hook.result.current.clearManagedLoginState>;
+    let current!: ReturnType<typeof hook.result.current.clearManagedLoginState>;
 
     await act(async () => {
-      stale = hook.result.current.clearNodeSeekLoginState();
+      stale = hook.result.current.clearManagedLoginState('nodeseek');
       await Promise.resolve();
     });
     await waitFor(() => expect(clearManagedLoginCookies).toHaveBeenCalledTimes(1));
     await act(async () => {
-      current = hook.result.current.clearNodeSeekLoginState();
+      current = hook.result.current.clearManagedLoginState('nodeseek');
       firstNativeClear.resolve(true);
       await expect(stale).resolves.toBe(false);
       await expect(current).resolves.toBe(true);
@@ -1069,12 +1060,7 @@ describe('session controller browser flow', () => {
         jest.fn(async () => new Response('{}')),
         onSiteSessionEvent
       );
-      const clear =
-        source === 'nodeseek'
-          ? hook.result.current.clearNodeSeekLoginState
-          : source === 'linuxdo'
-            ? hook.result.current.clearLinuxDoLoginState
-            : hook.result.current.clearYaohuoLoginState;
+      const clear = () => hook.result.current.clearManagedLoginState(source);
       let clearing: Promise<boolean> = Promise.resolve(false);
       await act(async () => {
         clearing = clear();
@@ -1100,12 +1086,7 @@ describe('session controller browser flow', () => {
         jest.fn(async () => new Response('{}')),
         onSiteSessionEvent
       );
-      const clear =
-        source === 'nodeseek'
-          ? hook.result.current.clearNodeSeekLoginState
-          : source === 'linuxdo'
-            ? hook.result.current.clearLinuxDoLoginState
-            : hook.result.current.clearYaohuoLoginState;
+      const clear = () => hook.result.current.clearManagedLoginState(source);
       let clearing: Promise<boolean | Error> = Promise.resolve(false);
       await act(async () => {
         clearing = clear().catch((error: Error) => error);
@@ -1134,12 +1115,7 @@ describe('session controller browser flow', () => {
         jest.fn(async () => new Response('{}')),
         onSiteSessionEvent
       );
-      const clear =
-        source === 'nodeseek'
-          ? hook.result.current.clearNodeSeekLoginState
-          : source === 'linuxdo'
-            ? hook.result.current.clearLinuxDoLoginState
-            : hook.result.current.clearYaohuoLoginState;
+      const clear = () => hook.result.current.clearManagedLoginState(source);
       let clearing: Promise<boolean> = Promise.resolve(false);
       await act(async () => {
         clearing = clear();

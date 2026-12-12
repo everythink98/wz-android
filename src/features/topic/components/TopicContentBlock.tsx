@@ -18,6 +18,7 @@ import type {
   ForumContentAncestorFrame,
   ForumContentPart
 } from '@/domain/forum/topicContentSplit';
+import { highlightHtml } from '@/ui/text/highlight';
 import { ForumCallout, forumCalloutPalette } from '@/ui/content/ForumCallout';
 import { fontFamilyValue, lineHeightMultiplier, readerRadii, textSizeStyle } from '@/ui/theme/tokens';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
@@ -38,40 +39,37 @@ import { ForumContentWidthBoundary, useForumContentWidth } from '@/ui/content/Fo
 import { DisclosureChevron } from '@/ui/controls/ExpandableControls';
 import { TopicImageGallery } from './TopicImageGallery';
 import { highlightedCodeRuns, NativeTerminalReportHeader, TerminalText } from '../rendering/TerminalText';
-
-export type TopicRenderableContentRow = Exclude<CompiledForumContentRow, { type: 'poll' | 'quote' }>;
+import type { TopicRenderableContentRow } from '../model/topicOpeningPresentation';
 
 type TopicContentBlockProps = {
   contentWidth: number;
-  html?: string;
   query?: string;
   row: TopicRenderableContentRow;
   selectable?: boolean;
   trimTrailingBlockSpacing?: boolean;
 };
 
-function continuationFrameStyle(part: ForumContentPart, radius: number): ViewStyle {
-  if (part === 'only') {
-    return {
-      borderBottomLeftRadius: radius,
-      borderBottomRightRadius: radius,
-      borderBottomWidth: StyleSheet.hairlineWidth,
-      borderTopLeftRadius: radius,
-      borderTopRightRadius: radius,
-      borderTopWidth: StyleSheet.hairlineWidth
-    };
-  }
-  return {
-    borderBottomLeftRadius: part === 'last' ? radius : 0,
-    borderBottomRightRadius: part === 'last' ? radius : 0,
-    borderBottomWidth: part === 'last' ? StyleSheet.hairlineWidth : 0,
-    borderTopLeftRadius: part === 'first' ? radius : 0,
-    borderTopRightRadius: part === 'first' ? radius : 0,
-    borderTopWidth: part === 'first' ? StyleSheet.hairlineWidth : 0,
-    marginBottom: part === 'first' || part === 'middle' ? 0 : undefined,
-    marginTop: part === 'middle' || part === 'last' ? 0 : undefined
-  };
+function frameLayout(part: ForumContentPart) {
+  const first = part === 'only' || part === 'first';
+  const last = part === 'only' || part === 'last';
+  const borders = (radius: number): ViewStyle => ({
+    borderBottomLeftRadius: last ? radius : 0,
+    borderBottomRightRadius: last ? radius : 0,
+    borderBottomWidth: last ? StyleSheet.hairlineWidth : 0,
+    borderTopLeftRadius: first ? radius : 0,
+    borderTopRightRadius: first ? radius : 0,
+    borderTopWidth: first ? StyleSheet.hairlineWidth : 0,
+    ...(part === 'only' ? {} : { marginBottom: last ? undefined : 0, marginTop: first ? undefined : 0 })
+  });
+  return { first, last, code: borders(readerRadii.content), panel: borders(8) };
 }
+
+const frameLayouts = {
+  only: frameLayout('only'),
+  first: frameLayout('first'),
+  middle: frameLayout('middle'),
+  last: frameLayout('last')
+};
 
 function CodeBlock({
   contentWidth,
@@ -96,9 +94,9 @@ function CodeBlock({
   );
   const fontSize = Math.round((terminal ? 13 : 14) * settings.fontScale);
   const lineHeight = Math.round((terminal ? 19 : 21) * settings.fontScale);
+  const { first, last, code } = frameLayouts[row.part];
   const paddingHorizontal = terminal ? 14 : 12;
-  const paddingTop = row.part === 'first' || row.part === 'only' ? 12 : 0;
-  const radius = readerRadii.content;
+  const paddingTop = first ? 12 : 0;
   const copy = () => {
     if (row.copyText === undefined) return;
     void Clipboard.setStringAsync(presentation?.copyText ?? row.copyText)
@@ -111,13 +109,13 @@ function CodeBlock({
         {
           backgroundColor: terminal ? '#111827' : theme.surface2,
           borderColor: terminal ? 'rgba(255,255,255,0.16)' : theme.line,
-          borderRadius: radius,
+          borderRadius: readerRadii.content,
           borderWidth: StyleSheet.hairlineWidth,
           marginBottom: terminal ? 12 : 10,
           marginTop: terminal ? 12 : 10,
           overflow: 'hidden'
         },
-        continuationFrameStyle(row.part, radius)
+        code
       ]}
     >
       {row.copyText !== undefined ? (
@@ -156,7 +154,7 @@ function CodeBlock({
         accessibilityLabel="代码块"
         contentContainerStyle={{ minWidth: contentWidth }}
         semanticId={row.semanticId}
-        showsHorizontalScrollIndicator={row.part === 'only' || row.part === 'last'}
+        showsHorizontalScrollIndicator={last}
         testID="topic-code-scroll"
         viewportWidth={contentWidth}
       >
@@ -165,7 +163,7 @@ function CodeBlock({
             minWidth: contentWidth,
             paddingHorizontal,
             paddingTop,
-            paddingBottom: row.part === 'last' || row.part === 'only' ? 12 : 0
+            paddingBottom: last ? 12 : 0
           }}
           testID="topic-code-frame"
         >
@@ -293,11 +291,12 @@ function DisclosureHeader({
     semanticId: row.semanticId
   });
   const visualPart = row.hasBody && disclosure.expanded ? row.part : 'only';
+  const { panel } = frameLayouts[visualPart];
   if (row.calloutType) {
     return (
       <ForumCallout
         boundarySpacing={[
-          continuationFrameStyle(visualPart, 8),
+          panel,
           { marginBottom: visualPart === 'first' ? 0 : 12, paddingBottom: visualPart === 'first' ? 0 : 12 }
         ]}
         expanded={disclosure.expanded}
@@ -315,7 +314,7 @@ function DisclosureHeader({
     );
   }
   return (
-    <View style={[styles.detailsPanel, continuationFrameStyle(visualPart, 8)]}>
+    <View style={[styles.detailsPanel, panel]}>
       <Pressable
         accessibilityRole="button"
         accessibilityState={{ expanded: disclosure.expanded }}
@@ -354,6 +353,7 @@ function ContentFrame({ children, style, ...props }: ViewProps) {
 function AncestorFrame({ children, frame }: { children: ReactNode; frame: ForumContentAncestorFrame }) {
   const { settings, styles, theme } = useReaderThemeStyles(createTopicStyles);
   const contentWidth = useForumContentWidth();
+  const { first, last, panel } = frameLayouts[frame.part];
   if (frame.kind === 'terminalTab') {
     return (
       <ContentFrame
@@ -364,10 +364,10 @@ function AncestorFrame({ children, frame }: { children: ReactNode; frame: ForumC
             borderColor: theme.line,
             borderRadius: readerRadii.content,
             borderWidth: StyleSheet.hairlineWidth,
-            marginBottom: frame.part === 'last' || frame.part === 'only' ? 12 : 0,
+            marginBottom: last ? 12 : 0,
             padding: 8
           },
-          continuationFrameStyle(frame.part, 8)
+          panel
         ]}
         testID="topic-terminal-tab-panel"
       >
@@ -376,21 +376,13 @@ function AncestorFrame({ children, frame }: { children: ReactNode; frame: ForumC
     );
   }
   if (frame.kind === 'list') {
-    return (
-      <View
-        style={{
-          marginBottom: frame.part === 'last' || frame.part === 'only' ? 10 : 0,
-          marginTop: frame.part === 'first' || frame.part === 'only' ? 6 : 0
-        }}
-      >
-        {children}
-      </View>
-    );
+    return <View style={{ marginBottom: last ? 10 : 0, marginTop: first ? 6 : 0 }}>{children}</View>;
   }
   if (frame.kind === 'listItem') {
     const marker = frame.marker === undefined ? '•' : `${frame.marker}.`;
+    const markerWidth = Math.round(28 * settings.fontScale);
     return (
-      <View style={{ flexDirection: 'row', marginBottom: frame.part === 'last' || frame.part === 'only' ? 2 : 0 }}>
+      <View style={{ flexDirection: 'row', marginBottom: last ? 2 : 0 }}>
         <Text
           style={{
             color: theme.ink,
@@ -399,13 +391,13 @@ function AncestorFrame({ children, frame }: { children: ReactNode; frame: ForumC
               Math.round(16 * settings.fontScale),
               Math.round(16 * settings.fontScale * lineHeightMultiplier(settings.lineHeight))
             ),
-            width: Math.round(28 * settings.fontScale)
+            width: markerWidth
           }}
         >
-          {frame.part === 'first' || frame.part === 'only' ? marker : ''}
+          {first ? marker : ''}
         </Text>
         <View style={{ flex: 1, minWidth: 0 }}>
-          <ForumContentWidthBoundary width={Math.max(1, contentWidth - Math.round(28 * settings.fontScale))}>
+          <ForumContentWidthBoundary width={Math.max(1, contentWidth - markerWidth)}>
             {children}
           </ForumContentWidthBoundary>
         </View>
@@ -422,15 +414,15 @@ function AncestorFrame({ children, frame }: { children: ReactNode; frame: ForumC
             borderColor: palette.borderColor,
             borderRadius: readerRadii.content,
             borderWidth: StyleSheet.hairlineWidth,
-            marginBottom: frame.part === 'last' || frame.part === 'only' ? 12 : 0,
+            marginBottom: last ? 12 : 0,
             marginTop: 0,
             overflow: 'hidden',
-            paddingBottom: frame.part === 'last' || frame.part === 'only' ? 12 : 0,
+            paddingBottom: last ? 12 : 0,
             paddingLeft: 12,
             paddingRight: 12,
             paddingTop: 0
           },
-          continuationFrameStyle(frame.part, 8)
+          panel
         ]}
         testID="forum-callout-body"
       >
@@ -440,12 +432,8 @@ function AncestorFrame({ children, frame }: { children: ReactNode; frame: ForumC
   }
   if (frame.kind === 'details') {
     return (
-      <ContentFrame style={[styles.detailsPanel, continuationFrameStyle(frame.part, 8)]}>
-        <ContentFrame
-          style={[styles.detailsPanelBody, { paddingBottom: frame.part === 'last' || frame.part === 'only' ? 10 : 0 }]}
-        >
-          {children}
-        </ContentFrame>
+      <ContentFrame style={[styles.detailsPanel, panel]}>
+        <ContentFrame style={[styles.detailsPanelBody, { paddingBottom: last ? 10 : 0 }]}>{children}</ContentFrame>
       </ContentFrame>
     );
   }
@@ -454,12 +442,12 @@ function AncestorFrame({ children, frame }: { children: ReactNode; frame: ForumC
       style={{
         borderLeftColor: theme.lineStrong,
         borderLeftWidth: 2,
-        marginBottom: frame.part === 'last' || frame.part === 'only' ? 10 : 0,
-        marginTop: frame.part === 'first' || frame.part === 'only' ? 10 : 0,
-        paddingBottom: frame.part === 'last' || frame.part === 'only' ? 2 : 0,
+        marginBottom: last ? 10 : 0,
+        marginTop: first ? 10 : 0,
+        paddingBottom: last ? 2 : 0,
         paddingLeft: 12,
         paddingRight: 4,
-        paddingTop: frame.part === 'first' || frame.part === 'only' ? 2 : 0
+        paddingTop: first ? 2 : 0
       }}
       testID="topic-blockquote-frame"
     >
@@ -469,7 +457,7 @@ function AncestorFrame({ children, frame }: { children: ReactNode; frame: ForumC
 }
 
 function wrapAncestorFrames(children: ReactNode, frames: readonly ForumContentAncestorFrame[]) {
-  return [...frames].reverse().reduce<ReactNode>(
+  return frames.reduceRight<ReactNode>(
     (content, frame) => (
       <AncestorFrame key={`${frame.kind}:${frame.semanticId}`} frame={frame}>
         {content}
@@ -480,7 +468,6 @@ function wrapAncestorFrames(children: ReactNode, frames: readonly ForumContentAn
 }
 
 function ContentLeaf({
-  html,
   query = '',
   row,
   selectable,
@@ -489,32 +476,28 @@ function ContentLeaf({
   const contentWidth = useForumContentWidth();
   const topicSelectionActive = useTopicSelectionRowActive();
   const textSelectable = selectable ?? !topicSelectionActive;
-  const source = useMemo(() => ({ html: html ?? ('html' in row ? row.html : '') }), [html, row]);
-  let content: ReactNode;
+  const markup = 'html' in row ? row.html : '';
+  const html = useMemo(() => (markup && query ? highlightHtml(markup, query) : markup), [markup, query]);
+  const source = useMemo(() => ({ html }), [html]);
   if (row.type === 'codeBlock') {
-    content = <CodeBlock contentWidth={contentWidth} query={query} row={row} selectable={textSelectable} />;
-  } else if (row.type === 'imageGallery') {
-    content = <TopicImageGallery contentWidth={contentWidth} row={row} />;
-  } else if (row.type === 'disclosureHeader') {
-    content = <DisclosureHeader row={row} selectable={textSelectable} />;
-  } else if (row.type === 'terminalReportHeader') {
-    content = <TerminalReportHeader row={row} />;
-  } else {
-    const rendered = (
-      <TopicContentPresentationProvider continuation={row.part} trimTrailing={trimTrailingBlockSpacing}>
-        <RenderHTMLSource contentWidth={contentWidth} source={source} />
-      </TopicContentPresentationProvider>
-    );
-    content =
-      row.type === 'table' ? (
-        <TopicTableSemanticBoundary columns={row.columns} part={row.part} semanticId={row.semanticId}>
-          {rendered}
-        </TopicTableSemanticBoundary>
-      ) : (
-        <TopicTableRowKeyContext.Provider value={row.keySuffix}>{rendered}</TopicTableRowKeyContext.Provider>
-      );
+    return <CodeBlock contentWidth={contentWidth} query={query} row={row} selectable={textSelectable} />;
   }
-  return <>{content}</>;
+  if (row.type === 'imageGallery') return <TopicImageGallery contentWidth={contentWidth} row={row} />;
+  if (row.type === 'disclosureHeader') return <DisclosureHeader row={row} selectable={textSelectable} />;
+  if (row.type === 'terminalReportHeader') return <TerminalReportHeader row={row} />;
+
+  const rendered = (
+    <TopicContentPresentationProvider continuation={row.part} trimTrailing={trimTrailingBlockSpacing}>
+      <RenderHTMLSource contentWidth={contentWidth} source={source} />
+    </TopicContentPresentationProvider>
+  );
+  return row.type === 'table' ? (
+    <TopicTableSemanticBoundary columns={row.columns} part={row.part} semanticId={row.semanticId}>
+      {rendered}
+    </TopicTableSemanticBoundary>
+  ) : (
+    <TopicTableRowKeyContext.Provider value={row.keySuffix}>{rendered}</TopicTableRowKeyContext.Provider>
+  );
 }
 
 export function TopicContentBlock({ contentWidth, ...props }: TopicContentBlockProps) {

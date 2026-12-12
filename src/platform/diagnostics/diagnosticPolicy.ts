@@ -559,10 +559,39 @@ const mediaFailureValues = closedValues(
   'unknown'
 );
 
+const egressCheckpoints = closedValues(
+  'check',
+  'close',
+  'navigation',
+  'refresh',
+  'background',
+  'webview-error',
+  'unmount'
+);
+const probeFailures = closedValues(
+  'none',
+  'document-mismatch',
+  'bridge-unavailable',
+  'redirect',
+  'oversize',
+  'trace-format',
+  'transport',
+  'body-read',
+  'http-status',
+  'deadline',
+  'canceled'
+);
+const probeResults = closedValues('success', 'http-error', 'network-error', 'invalid-response', 'timeout', 'canceled');
+const probeProtocols = closedValues('http/1.0', 'http/1.1', 'h2', 'h3', 'unknown');
+const probeAddressFamilies = closedValues('ipv4', 'ipv6', 'unknown');
+const transitionStates = closedValues(...screenValues, ...sessionStateValues);
+const requestPriorities = closedValues('background', 'foreground', 'write');
+const navigationHosts = closedValues('www.google.com', 'consent.google.com', 'accounts.google.com');
+
 const categoricalFieldValues = {
   egressProbeState: closedValues('not-started', 'pending', 'completed'),
-  egressCheckpoint: closedValues('check', 'close', 'navigation', 'refresh', 'background', 'webview-error', 'unmount'),
-  probeCancelReason: closedValues('check', 'close', 'navigation', 'refresh', 'background', 'webview-error', 'unmount'),
+  egressCheckpoint: egressCheckpoints,
+  probeCancelReason: egressCheckpoints,
   pageStatus: closedValues('logged-in', 'logged-out', 'unknown'),
   verificationPage: closedValues('challenge', 'alternate', 'alternate-login', 'forum', 'login', 'other'),
   verificationAction: closedValues(
@@ -596,38 +625,14 @@ const categoricalFieldValues = {
     'skipped-probe-stopped',
     'skipped-stale-callback'
   ),
-  probeNativeFailure: closedValues(
-    'none',
-    'document-mismatch',
-    'bridge-unavailable',
-    'redirect',
-    'oversize',
-    'trace-format',
-    'transport',
-    'body-read',
-    'http-status',
-    'deadline',
-    'canceled'
-  ),
-  probeWebViewFailure: closedValues(
-    'none',
-    'document-mismatch',
-    'bridge-unavailable',
-    'redirect',
-    'oversize',
-    'trace-format',
-    'transport',
-    'body-read',
-    'http-status',
-    'deadline',
-    'canceled'
-  ),
-  probeNativeResult: closedValues('success', 'http-error', 'network-error', 'invalid-response', 'timeout', 'canceled'),
-  probeWebViewResult: closedValues('success', 'http-error', 'network-error', 'invalid-response', 'timeout', 'canceled'),
-  probeNativeProtocol: closedValues('http/1.0', 'http/1.1', 'h2', 'h3', 'unknown'),
-  probeWebViewProtocol: closedValues('http/1.0', 'http/1.1', 'h2', 'h3', 'unknown'),
-  probeNativeAddressFamily: closedValues('ipv4', 'ipv6', 'unknown'),
-  probeWebViewAddressFamily: closedValues('ipv4', 'ipv6', 'unknown'),
+  probeNativeFailure: probeFailures,
+  probeWebViewFailure: probeFailures,
+  probeNativeResult: probeResults,
+  probeWebViewResult: probeResults,
+  probeNativeProtocol: probeProtocols,
+  probeWebViewProtocol: probeProtocols,
+  probeNativeAddressFamily: probeAddressFamilies,
+  probeWebViewAddressFamily: probeAddressFamilies,
   exceptionKind: closedValues(
     'fetch-wrapper',
     'fetch-request-canceled',
@@ -647,10 +652,10 @@ const categoricalFieldValues = {
   variant: parserVariantValues,
   channel: closedValues('data', 'direct', 'managed', 'native', 'remote', 'unsupported', 'webview'),
   state: stateValues,
-  previousState: closedValues(...screenValues, ...sessionStateValues),
-  nextState: closedValues(...screenValues, ...sessionStateValues),
+  previousState: transitionStates,
+  nextState: transitionStates,
   owner: closedValues('account', 'account-overview', 'feed', 'search', 'topic', 'user', 'write'),
-  priority: closedValues('background', 'foreground', 'write'),
+  priority: requestPriorities,
   store: closedValues(
     'android-webview',
     'cookie-manager',
@@ -689,7 +694,7 @@ const categoricalFieldValues = {
     'yaohuo-login'
   ),
   mode: closedValues('add', 'after-submit', 'manual', 'open', 'refresh', 'remove', 'silent', 'rich', 'source'),
-  flow: closedValues('background', 'foreground', 'write'),
+  flow: requestPriorities,
   requestType: requestTypeValues,
   credentialSource: closedValues('nodeimage', 'none', 'secure-store', 'managed-cookie-jar'),
   cookieBarrierReason: closedValues(
@@ -1007,34 +1012,6 @@ const reservedFieldKeys = new Set([
   'durationMs'
 ]);
 
-export function linkDiagnosticRefs(kind: string, rawValues: readonly unknown[]) {
-  const safeKind = kind === 'topic' || kind === 'user' || kind === 'cursor' || kind === 'media' ? kind : 'ref';
-  const values = [
-    ...new Set(
-      rawValues.filter(
-        (raw): raw is string | number | boolean | null =>
-          raw === null || ['string', 'number', 'boolean'].includes(typeof raw)
-      )
-    )
-  ];
-  if (values.length === 0) {
-    return `${safeKind}-0`;
-  }
-  const cache = referenceCache(safeKind);
-  const refs = cache.raw;
-  let linkedRef = '';
-  for (const value of values) {
-    linkedRef = readReferenceMapping(refs, value) || '';
-    if (linkedRef) {
-      break;
-    }
-  }
-  linkedRef ||= `${safeKind}-${++cache.sequence}`;
-  values.forEach((value) => rememberReferenceMapping(refs, value, linkedRef));
-  rememberIssuedReference(cache.issued, linkedRef);
-  return linkedRef;
-}
-
 export function safeExceptionKind(error: unknown): DiagnosticFields['exceptionKind'] {
   if (!(error instanceof Error)) return 'unknown';
   if (error.message.startsWith('fetch failed: ')) return 'fetch-wrapper';
@@ -1110,36 +1087,38 @@ export function normalizeDiagnosticReason(error: unknown): DiagnosticReason {
 }
 
 export function sanitizeErrorStack(stack: string, errorName: string) {
-  const frames = stack
-    .split(/\r?\n/)
-    .filter((line) => /^\s*at\s+/.test(line) && !/\(address at InternalBytecode\.js:\d+:\d+\)/.test(line))
-    .slice(0, 24)
-    .map((line) => {
-      const location = line.match(/:(\d{1,9}):(\d{1,9})\)?\s*$/);
-      const address = /\(address at /.test(line) ? 'address at ' : '';
-      return location ? `    at [frame] (${address}[bundle]:${location[1]}:${location[2]})` : '    at [frame]';
-    });
-  return [safeErrorName(errorName), ...frames].join('\n');
+  const frames: string[] = [safeErrorName(errorName)];
+  for (const line of stack.split(/\r?\n/)) {
+    if (!/^\s*at\s+/.test(line) || /\(address at InternalBytecode\.js:\d+:\d+\)/.test(line)) continue;
+    const location = line.match(/:(\d{1,9}):(\d{1,9})\)?\s*$/);
+    const address = line.includes('(address at ') ? 'address at ' : '';
+    frames.push(location ? `    at [frame] (${address}[bundle]:${location[1]}:${location[2]})` : '    at [frame]');
+    if (frames.length === 25) break;
+  }
+  return frames.join('\n');
 }
 
 export function safeFields(fields: Readonly<Record<string, unknown>>) {
   const safe: Record<string, DiagnosticScalar> = {};
   let count = 0;
   for (const [key, value] of Object.entries(fields)) {
-    if (count >= 24 || reservedFieldKeys.has(key)) continue;
-    if (typeof value === 'string' && (specialStringFieldKeys.has(key) || Object.hasOwn(categoricalFieldValues, key))) {
-      safe[key] = safeStringField(key, value);
-      count += 1;
+    if (count >= 24) break;
+    if (reservedFieldKeys.has(key)) continue;
+    if (typeof value === 'string') {
+      const filtered = safeStringField(key, value);
+      if (filtered === undefined) continue;
+      safe[key] = filtered;
     } else if (typeof value === 'number' && Number.isFinite(value) && numberFieldKeys.has(key)) {
       safe[key] = value;
-      count += 1;
     } else if (
       typeof value === 'boolean' &&
       /^(?:has|is|can|did|was|should|server|local|refresh|save|message|fresh|native|apiKey|markup)[A-Z]/.test(key)
     ) {
       safe[key] = value;
-      count += 1;
+    } else {
+      continue;
     }
+    count++;
   }
   return safe;
 }
@@ -1149,7 +1128,7 @@ const RAW_REFERENCE_LIMIT = 4_096;
 const ISSUED_REFERENCE_LIMIT = 8_192;
 
 type DiagnosticReferenceCache = {
-  readonly raw: Map<string | number | boolean | null, string>;
+  readonly raw: Map<DiagnosticScalar, string>;
   readonly issued: Set<string>;
   sequence: number;
 };
@@ -1165,23 +1144,7 @@ function referenceCache(kind: string) {
   return cache;
 }
 
-function readReferenceMapping(
-  refs: Map<string | number | boolean | null, string>,
-  value: string | number | boolean | null
-) {
-  const reference = refs.get(value);
-  if (reference) {
-    refs.delete(value);
-    refs.set(value, reference);
-  }
-  return reference;
-}
-
-function rememberReferenceMapping(
-  refs: Map<string | number | boolean | null, string>,
-  value: string | number | boolean | null,
-  reference: string
-) {
+function rememberReferenceMapping(refs: Map<DiagnosticScalar, string>, value: DiagnosticScalar, reference: string) {
   refs.delete(value);
   refs.set(value, reference);
   if (refs.size > RAW_REFERENCE_LIMIT) {
@@ -1197,29 +1160,55 @@ function rememberIssuedReference(issued: Set<string>, reference: string) {
   }
 }
 
+function referenceKind(kind: string) {
+  return kind === 'topic' || kind === 'user' || kind === 'cursor' || kind === 'media' ? kind : 'ref';
+}
+
+function isReferenceValue(value: unknown): value is DiagnosticScalar {
+  return value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean';
+}
+
 export function diagnosticRef(kind: string, raw: unknown) {
-  const safeKind = kind === 'topic' || kind === 'user' || kind === 'cursor' || kind === 'media' ? kind : 'ref';
-  if (raw !== null && !['string', 'number', 'boolean'].includes(typeof raw)) {
-    return `${safeKind}-0`;
-  }
-  const value = raw as string | number | boolean | null;
+  const safeKind = referenceKind(kind);
+  if (!isReferenceValue(raw)) return `${safeKind}-0`;
   const cache = referenceCache(safeKind);
-  const refs = cache.raw;
-  const current = readReferenceMapping(refs, value);
-  if (current) {
-    rememberIssuedReference(cache.issued, current);
-    return current;
+  const reference = cache.raw.get(raw) ?? `${safeKind}-${++cache.sequence}`;
+  rememberReferenceMapping(cache.raw, raw, reference);
+  rememberIssuedReference(cache.issued, reference);
+  return reference;
+}
+
+export function linkDiagnosticRefs(kind: string, rawValues: readonly unknown[]) {
+  const safeKind = referenceKind(kind);
+  const values = new Set<DiagnosticScalar>();
+  for (const raw of rawValues) if (isReferenceValue(raw)) values.add(raw);
+  if (!values.size) return `${safeKind}-0`;
+
+  const cache = referenceCache(safeKind);
+  let reference: string | undefined;
+  for (const value of values) {
+    reference = cache.raw.get(value);
+    if (reference) {
+      // Keep the chosen alias live while inserting earlier aliases into a full cache.
+      rememberReferenceMapping(cache.raw, value, reference);
+      break;
+    }
   }
-  const next = `${safeKind}-${++cache.sequence}`;
-  rememberReferenceMapping(refs, value, next);
-  rememberIssuedReference(cache.issued, next);
-  return next;
+  reference ??= `${safeKind}-${++cache.sequence}`;
+  for (const value of values) rememberReferenceMapping(cache.raw, value, reference);
+  rememberIssuedReference(cache.issued, reference);
+  return reference;
 }
 
 function safeStringField(key: string, value: string) {
+  if (!specialStringFieldKeys.has(key)) {
+    if (!Object.hasOwn(categoricalFieldValues, key)) return undefined;
+    const allowed = categoricalFieldValues[key as keyof typeof categoricalFieldValues];
+    if (allowed.has(value)) return value;
+    return key === 'imageFailure' || key === 'mediaFailure' ? 'unknown' : 'redacted';
+  }
   if (key === 'cfRay') return /^[a-f0-9]{16,32}-[A-Z]{3}$/i.test(value) ? value : 'redacted';
   if (key === 'userAgentHash') return /^[a-f0-9]{8}$/.test(value) ? value : 'redacted';
-  if (key === 'imageFailure' || key === 'mediaFailure') return mediaFailureValues.has(value) ? value : 'unknown';
   if (key === 'endpoint') return endpointClass(value);
   if (key === 'method') return safeMethod(value);
   if (key === 'contentType') return safeContentType(value) || 'unknown';
@@ -1235,7 +1224,7 @@ function safeStringField(key: string, value: string) {
   if (key === 'parentTraceId' || key === 'egressProbeTraceId')
     return /^trace-[1-9][0-9]{0,9}$/.test(value) ? value : 'redacted';
   if (key === 'navigationHost') {
-    return closedValues('www.google.com', 'consent.google.com', 'accounts.google.com').has(value) ? value : 'redacted';
+    return navigationHosts.has(value) ? value : 'redacted';
   }
   if (key === 'navigationPath') {
     return /^\/[a-z0-9._~/-]{0,127}$/i.test(value) && !value.includes('//') ? value : 'redacted';
@@ -1246,8 +1235,7 @@ function safeStringField(key: string, value: string) {
       ? value
       : 'redacted';
   }
-  const values = (categoricalFieldValues as Readonly<Record<string, ReadonlySet<string>>>)[key];
-  return values?.has(value) ? value : 'redacted';
+  return 'redacted';
 }
 
 function safeErrorName(value: string) {
@@ -1255,12 +1243,14 @@ function safeErrorName(value: string) {
 }
 
 function safeStack(value: string) {
-  const lines = value.split('\n');
+  if (value.length > 2_048) return 'redacted';
+  const lines = value.split('\n', 26);
   if (
-    value.length > 2_048 ||
     !errorNameValues.has(lines[0] || '') ||
     lines.length > 25 ||
-    lines.slice(1).some((line) => !/^    at \[frame\](?: \((?:address at )?\[bundle\]:\d{1,9}:\d{1,9}\))?$/.test(line))
+    lines.some(
+      (line, index) => index > 0 && !/^    at \[frame\](?: \((?:address at )?\[bundle\]:\d{1,9}:\d{1,9}\))?$/.test(line)
+    )
   ) {
     return 'redacted';
   }
@@ -1288,6 +1278,8 @@ function endpointTypeFromPath(pathname: string, method?: string) {
 }
 
 export function endpointClass(value: string, method?: string) {
+  if (endpointValues.has(value)) return value;
+  if (value.startsWith('/')) return endpointTypeFromPath(value.split(/[?#]/, 1)[0], method);
   try {
     const url = new URL(value);
     const host = url.hostname.toLowerCase();
@@ -1307,7 +1299,6 @@ export function endpointClass(value: string, method?: string) {
     }
     return 'external';
   } catch {
-    if (value.startsWith('/')) return endpointTypeFromPath(value.split(/[?#]/, 1)[0], method);
     const classified = value.trim().toLowerCase();
     return endpointValues.has(classified) ? classified : 'unknown';
   }

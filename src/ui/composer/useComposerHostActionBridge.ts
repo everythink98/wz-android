@@ -2,6 +2,7 @@ import { useCallback, useRef, type RefObject } from 'react';
 import { readRecentYaohuoEmoji, rememberYaohuoEmoji } from '@/platform/storage/composerPreferences';
 import { normalizeYaohuoEmoji, type YaohuoEmoji, type YaohuoMention } from '@/domain/forum/yaohuoUbbDocument';
 import type { LinuxDoPollCapabilities } from '@/domain/forum/linuxDoPoll';
+import type { LinuxDoTemplate } from '@/domain/forum/topicComposer';
 import type { ComposerIntent } from '@/domain/forum/structuredComposer';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { YAOHUO_FACE_ITEMS } from './expressionCatalogs';
@@ -11,11 +12,14 @@ import {
   type ComposerHostMessage
 } from './structuredComposerBridge';
 
-export type ComposerHostServices = {
+export type LinuxDoComposerServices = {
   onLoadLinuxDoPollCapabilities?: () => Promise<LinuxDoPollCapabilities>;
   onResolveLinuxDoUpload?: (shortUrl: string) => Promise<string>;
-  onLoadLinuxDoTemplates?: () => Promise<{ id: string; title: string; content: string }[]>;
+  onLoadLinuxDoTemplates?: () => Promise<LinuxDoTemplate[]>;
   onUseLinuxDoTemplate?: (id: string) => Promise<void>;
+};
+
+export type ComposerHostServices = LinuxDoComposerServices & {
   onLoadYaohuoEmoji?: (category: string, signal?: AbortSignal) => Promise<YaohuoEmoji[]>;
   onLoadYaohuoMentions?: (query: string, signal?: AbortSignal) => Promise<YaohuoMention[]>;
   onSelectYaohuoFace?: (face: string) => void;
@@ -37,13 +41,12 @@ export function useComposerHostActionBridge(
     (request: ComposerHostActionRequest) => {
       const service = services.current;
       const { action, data } = request;
-      const legacyEpoch =
-        action === 'prepare-panel' || action === 'upload-image' || action === 'upload-video'
-          ? (data as { documentEpoch?: unknown } | undefined)?.documentEpoch
-          : undefined;
-      const epoch = request.documentEpoch ?? legacyEpoch ?? 0;
+      const requiresEpoch = action === 'prepare-panel' || action === 'upload-image' || action === 'upload-video';
+      const legacyEpoch = requiresEpoch ? (data as { documentEpoch?: unknown } | undefined)?.documentEpoch : undefined;
+      const requestedEpoch = request.documentEpoch ?? legacyEpoch;
+      const epoch = service.document.epoch;
+      if ((requestedEpoch ?? 0) !== epoch || !service.mountedRef.current) return;
       const current = () => epoch === service.document.epoch && service.mountedRef.current;
-      if (!current()) return;
       const localEmoji = action === 'load-yaohuo-emoji' && data === 'recent';
       const read =
         !localEmoji && (action === 'load-yaohuo-emoji' || action === 'load-yaohuo-mentions')
@@ -53,24 +56,29 @@ export function useComposerHostActionBridge(
         cancelPanelRead();
         panelRead.current = read;
       }
+      const reply = (result?: unknown, error?: string) => {
+        if (!current()) return;
+        if (read?.signal.aborted) {
+          result = undefined;
+          error = '面板已关闭';
+        }
+        service.send({
+          type: 'COMMAND',
+          payload: {
+            name: 'host-action-result',
+            requestId: request.requestId,
+            ...(result === undefined ? {} : { result }),
+            ...(error ? { error: error.slice(0, MAX_COMPOSER_ACTION_ERROR_LENGTH) } : {})
+          }
+        });
+      };
+      if (requiresEpoch && (requestedEpoch == null || (legacyEpoch !== undefined && legacyEpoch !== epoch))) {
+        reply(undefined, '编辑文档已变化，请重新打开工具');
+        return;
+      }
       return {
         epoch,
-        reply(result?: unknown, error?: string) {
-          if (!current()) return;
-          if (read?.signal.aborted) {
-            result = undefined;
-            error = '面板已关闭';
-          }
-          service.send({
-            type: 'COMMAND',
-            payload: {
-              name: 'host-action-result',
-              requestId: request.requestId,
-              ...(result === undefined ? {} : { result }),
-              ...(error ? { error: error.slice(0, MAX_COMPOSER_ACTION_ERROR_LENGTH) } : {})
-            }
-          });
-        },
+        reply,
         finish() {
           if (read && panelRead.current === read) panelRead.current = null;
         },

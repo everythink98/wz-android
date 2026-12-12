@@ -5,7 +5,7 @@ import { Alert, AppState } from 'react-native';
 import { Buffer } from 'node:buffer';
 import type { DatabaseSync } from 'node:sqlite';
 import * as DocumentPicker from 'expo-document-picker';
-import { projectTestAccountSessions, testAccountUser } from '../../helpers/accountSessions';
+import { authenticatedReadPlan, projectTestAccountSessions, testAccountUser } from '../../helpers/accountSessions';
 import { createSiteSessionStates, siteSessionIdentityKey } from '@/domain/session/siteSessionState';
 import {
   emptyTopicDraft,
@@ -161,14 +161,7 @@ function runtimeFor(id = '123', fetcher?: Fetcher): TopicComposerRouteRuntimeVal
     isWritableSessionTicketCurrent: () => true,
     ensureNodeImageApiKey: async () => 'fixture-key',
     getUserAgent: () => 'fixture',
-    getReadPlan: (source, operation) => ({
-      source,
-      operation,
-      state: 'ready',
-      lane: 'authenticated',
-      transport: 'managed-session',
-      cacheScope: 'authenticated:0'
-    }),
+    getReadPlan: authenticatedReadPlan(),
     getTopic: async () => {
       throw new Error('No cached topic in this fixture');
     },
@@ -194,6 +187,22 @@ function storedDraft(id = 'draft-one'): TopicDraft {
     title: '保留的标题',
     body: '保留的正文',
     categoryId: 'tech'
+  };
+}
+function storedPollDraft(id: string): TopicDraft {
+  return {
+    ...storedDraft(id),
+    body: '原始 *Markdown* 正文\n\n<!-- wz:nodeseek-poll:poll_keep -->',
+    pendingNodeSeekPolls: [
+      {
+        localId: 'poll_keep',
+        fingerprint: 'fp-keep',
+        title: '保留的投票',
+        multiple: false,
+        isPublic: true,
+        options: ['选项一', '选项二']
+      }
+    ]
   };
 }
 function attachment(draft: TopicDraft, id = 'file-one'): TopicDraftAttachment {
@@ -363,21 +372,43 @@ describe('topic draft lifecycle', () => {
     }
   });
 
+  it('ignores a replayed poll but saves changed options with the same Markdown placeholder', async () => {
+    const saved = storedPollDraft('draft-poll');
+    const hook = await setup(saved);
+    try {
+      const poll = saved.pendingNodeSeekPolls[0]!;
+      const update = (revision: number, options: string[]) =>
+        act(() =>
+          hook.result.current.acceptSnapshot(
+            {
+              ...snapshot(saved.body),
+              revision,
+              pendingNodeSeekPolls: [{ ...poll, options }]
+            },
+            saved.id
+          )
+        );
+      await update(1, [...poll.options]);
+      expect(hook.result.current.draft?.revision).toBe(saved.revision);
+      const edited = ['选项一', '修改的选项'];
+      await update(2, edited);
+      await act(async () => {
+        await hook.result.current.flush();
+      });
+      expect(await loadTopicDraft(saved.source, saved.identityKey)).toMatchObject({
+        revision: saved.revision + 1,
+        body: saved.body,
+        pendingNodeSeekPolls: [{ ...poll, options: edited }]
+      });
+    } finally {
+      await hook.unmount();
+    }
+  });
+
   it('persists a mode-only switch on a reopened saved new-topic draft while preserving body, polls, attachments and conflict detection', async () => {
-    const saved = storedDraft('draft-mode-only');
+    const saved = storedPollDraft('draft-mode-only');
     saved.revision = 3;
     saved.mode = 'rich';
-    saved.body = '原始 *Markdown* 正文\n\n<!-- wz:nodeseek-poll:poll_keep -->';
-    saved.pendingNodeSeekPolls = [
-      {
-        localId: 'poll_keep',
-        fingerprint: 'fp-keep',
-        title: '保留的投票',
-        multiple: false,
-        isPublic: true,
-        options: ['选项一', '选项二']
-      }
-    ];
     saved.attachments = [attachment(saved, 'file-keep')];
 
     const hook = await setup(saved);

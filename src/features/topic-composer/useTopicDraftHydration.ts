@@ -1,5 +1,5 @@
-import { topicDraftInputSnapshot } from '@/domain/forum/topicDraftSchema';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { captureTopicDraftInput } from '@/domain/forum/topicDraftSchema';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   applyTopicEditReceipt,
   draftFromTopicEdit,
@@ -17,6 +17,7 @@ import { verifyTopicDraftAttachments } from '@/platform/media/topicDraftAttachme
 import { errorMessage } from '@/platform/network/errors';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { isUnresolvedSubmission, restoredSubmission, sameDraftItems } from './topicDraftState';
 import type { TopicDraftBodySource } from './useTopicDraftPersistence';
 
 type Scope = { source: TopicCreationSource | null; identityKey: string; target: string; editTopicId?: string };
@@ -44,24 +45,15 @@ function isUntouchedEdit(draft: TopicDraft | null, attempt: TopicSubmissionAttem
   );
 }
 
-type RestoredTopicDraft =
-  | {
-      stored: null;
-      draft: null;
-      attempt: null;
-      editing: null;
-      bodySource: null;
-      untouchedEditBaseline: null;
-    }
-  | {
-      stored: TopicDraft | null;
-      draft: TopicDraft;
-      attempt: TopicSubmissionAttempt | null;
-      editing: TopicEditContext | null;
-      bodySource: TopicDraftBodySource;
-      untouchedEditBaseline: TopicDraft | null;
-      verifiedNow?: boolean;
-    };
+type RestoredTopicDraft = {
+  stored: TopicDraft | null;
+  draft: TopicDraft;
+  attempt: TopicSubmissionAttempt | null;
+  editing: TopicEditContext | null;
+  bodySource: TopicDraftBodySource;
+  untouchedEditBaseline: TopicDraft | null;
+  verifiedNow: boolean;
+};
 
 export function useTopicDraftHydration(input: {
   scope: Scope;
@@ -82,13 +74,17 @@ export function useTopicDraftHydration(input: {
   };
   reportVerificationError(cause: unknown): void;
   started(): void;
-  restored(value: RestoredTopicDraft): void;
+  restored(value: RestoredTopicDraft | null): void;
   failed(cause: unknown): void;
 }) {
   const inputRef = useCommittedRef(input);
-  const key = JSON.stringify(input.scope);
+  const { source, identityKey, target, editTopicId } = input.scope;
+  const key = useMemo(
+    () => JSON.stringify({ source, identityKey, target, editTopicId }),
+    [source, identityKey, target, editTopicId]
+  );
   const keyRef = useCommittedRef(key);
-  const [snapshot, setSnapshot] = useState<State>({ phase: 'waiting', key: '', request: {} });
+  const [snapshot, setSnapshot] = useState<State>(() => ({ phase: 'waiting', key: '', request: {} }));
   const current = useRef(snapshot);
   const publish = useCallback((value: State) => {
     current.current = value;
@@ -186,14 +182,7 @@ export function useTopicDraftHydration(input: {
       if (previous?.source === source) await inputRef.current.flush();
       if (!owns()) return;
       if (!identityKey || identityKey.endsWith(':anonymous')) {
-        inputRef.current.restored({
-          stored: null,
-          draft: null,
-          attempt: null,
-          editing: null,
-          bodySource: null,
-          untouchedEditBaseline: null
-        });
+        inputRef.current.restored(null);
         if (owns()) publish({ phase: 'ready', key, request });
         return;
       }
@@ -203,12 +192,12 @@ export function useTopicDraftHydration(input: {
       const verified = request.verifiedEdit;
       const verifiedContext =
         verified?.key === run.key && verified.sessionEpoch === inputRef.current.sessionEpoch ? verified.context : null;
-      const unresolvedBeforeRead = attempt?.status === 'sending' || attempt?.status === 'unknown';
-      if (editTopicId && (!stored || (isUntouchedEdit(stored, attempt) && !unresolvedBeforeRead))) {
+      let untouched = isUntouchedEdit(stored, attempt);
+      if (editTopicId && (!stored || (untouched && !isUnresolvedSubmission(attempt)))) {
         if (verifiedContext) {
           editing = verifiedContext;
         } else {
-          const startingInput = stored && topicDraftInputSnapshot(stored);
+          const matchesInput = stored && captureTopicDraftInput(stored);
           const startingAttempt = attempt;
           const result = await inputRef.current
             .readEditContext(source, identityKey, editTopicId, run.controller.signal)
@@ -219,12 +208,13 @@ export function useTopicDraftHydration(input: {
           if (!owns()) return;
           ({ stored, attempt } = await readTopicDraftAndAttempt(source, identityKey, target));
           if (!owns()) return;
+          untouched = isUntouchedEdit(stored, attempt);
           if (result.kind === 'failed') {
             if (!stored) throw result.cause;
           } else if (
             !stored ||
-            (isUntouchedEdit(stored, attempt) &&
-              topicDraftInputSnapshot(stored) === startingInput &&
+            (untouched &&
+              matchesInput?.(stored) &&
               startingAttempt?.id === attempt?.id &&
               startingAttempt?.status === attempt?.status)
           ) {
@@ -232,42 +222,21 @@ export function useTopicDraftHydration(input: {
           }
         }
       }
-      const unresolvedAttempt = attempt?.status === 'sending' || attempt?.status === 'unknown';
-      const draftAttempt = stored && attempt?.draftId === stored.id ? attempt : null;
-      let bodySource: TopicDraftBodySource;
-      let restored: TopicDraft;
-      if (editing) {
-        bodySource = 'remote';
-        restored = draftFromTopicEdit(editing, stored);
-      } else if (stored) {
-        bodySource = 'local';
-        restored = stored;
-      } else {
-        bodySource = 'fresh';
-        restored = emptyTopicDraft(source, identityKey);
-      }
-      restored = await verifyTopicDraftAttachments(restored);
+      const bodySource = editing ? 'remote' : stored ? 'local' : 'fresh';
+      const draft = editing ? draftFromTopicEdit(editing, stored) : (stored ?? emptyTopicDraft(source, identityKey));
+      let restored = await verifyTopicDraftAttachments(draft);
       if (!owns()) return;
-      if (draftAttempt) restored = applyTopicEditReceipt(restored, draftAttempt);
-      if (stored && JSON.stringify(restored.attachments) !== JSON.stringify(stored.attachments))
+      if (stored && attempt?.draftId === stored.id) restored = applyTopicEditReceipt(restored, attempt);
+      if (stored && !sameDraftItems(restored.attachments, stored.attachments))
         restored = { ...restored, revision: stored.revision + 1, updatedAt: Date.now() };
       if (!owns()) return;
-      const restoredAttempt = !attempt
-        ? null
-        : unresolvedAttempt
-          ? attempt
-          : attempt.draftId === restored.id && (attempt.status !== 'saved' || attempt.revision === restored.revision)
-            ? attempt
-            : null;
-      const untouchedEditBaseline =
-        stored && isUntouchedEdit(stored, attempt) && restored.revision === stored.revision ? stored : null;
       inputRef.current.restored({
         stored,
         draft: restored,
-        attempt: restoredAttempt,
+        attempt: restoredSubmission(restored, attempt),
         editing,
         bodySource,
-        untouchedEditBaseline,
+        untouchedEditBaseline: stored && untouched && restored.revision === stored.revision ? stored : null,
         verifiedNow: editing !== null && editing === verifiedContext
       });
       if (!owns()) return;

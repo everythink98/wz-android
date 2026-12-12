@@ -96,6 +96,7 @@ jest.mock('@/app/useAppLifecycleRuntime', () => ({
     const ReactModule = require('react') as typeof React;
     const value = {
       appActive: true,
+      initialAuthDeepLinkSettled: true,
       getCurrentScreen: jest.fn(() => mockScreen),
       getPublishedRecoveryRoute: jest.fn(),
       height: 800,

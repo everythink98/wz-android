@@ -137,7 +137,7 @@ export function ContentSourcesPanel({
   const onChangeRef = useCommittedRef(onChange);
   const hostSourcesRef = useRef(preferences.map(({ source }) => source));
   const hostSources = hostSourcesRef.current;
-  const rowLayoutsRef = useRef(new Map<Source, RowLayout>());
+  const [rowLayouts] = useState(() => new Map<Source, RowLayout>());
   const dragGenerationRef = useRef(0);
   const gestureGeneration = useSharedValue(0);
   const rowCenters = useSharedValue<number[]>([]);
@@ -152,12 +152,12 @@ export function ContentSourcesPanel({
   const updateCenters = useCallback(
     (order: readonly Source[]) => {
       const centers = order.map((source) => {
-        const layout = rowLayoutsRef.current.get(source);
+        const layout = rowLayouts.get(source);
         return layout ? layout.y + layout.height / 2 : Number.NaN;
       });
       rowCenters.value = hasValidRowCenters(centers, order.length) ? centers : [];
     },
-    [rowCenters]
+    [rowCenters, rowLayouts]
   );
 
   const resetDrag = useCallback(() => {
@@ -375,9 +375,9 @@ export function ContentSourcesPanel({
               key={preference.source}
               onLayout={({ nativeEvent }) => {
                 const { height, y } = nativeEvent.layout;
-                const previous = rowLayoutsRef.current.get(source);
+                const previous = rowLayouts.get(source);
                 if (previous?.height === height && previous.y === y) return;
-                rowLayoutsRef.current.set(source, { height, y });
+                rowLayouts.set(source, { height, y });
                 updateCenters(visibleHostSources);
               }}
               preferenceIdentity={preferenceIdentity}

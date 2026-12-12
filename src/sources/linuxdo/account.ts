@@ -38,7 +38,6 @@ import {
 import {
   LIST_PAGE_SIZE,
   categoryMapForTopics,
-  categoryMapFromData,
   fetchLinuxDoJson,
   linuxDoErrorText,
   linuxDoLevelLabel,
@@ -187,7 +186,7 @@ export async function getLinuxDoUserTopics(
   if (!isRecord(data.topic_list) || !Array.isArray(data.topic_list.topics))
     throw new Error('linux.do 主题列表响应不完整');
   const rawTopics = data.topic_list.topics;
-  const categories = await categoryMapForTopics(data, rawTopics, categoryMapFromData(data), options);
+  const categories = await categoryMapForTopics(data, rawTopics, options);
   const topics = sortTopicsByCreatedAt(
     rawTopics
       .map((raw) => normalizeTopic(raw, categories, { username: profile.username, name: profile.displayName }))
@@ -237,7 +236,7 @@ export async function getLinuxDoUserReplies(
   );
   if (!Array.isArray(data.user_actions)) throw new Error('linux.do 回复列表响应不完整');
   const raw = data.user_actions.slice(0, LIST_PAGE_SIZE);
-  const categories = await categoryMapForTopics(data, raw, categoryMapFromData(data), options);
+  const categories = await categoryMapForTopics(data, raw, options);
   const replies = raw
     .map((action) => normalizeUserActionReply(action, categories, profile))
     .filter((reply): reply is UserReplyActivity => reply !== null);

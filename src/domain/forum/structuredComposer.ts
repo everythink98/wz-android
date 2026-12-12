@@ -26,7 +26,6 @@ export type ComposerIntent =
       site: ComposerSite;
       topicId: string;
       commentId: string;
-      sourceMarkdown: string;
     }
   | {
       kind: 'private-message';
@@ -90,9 +89,10 @@ type ParsedNodeSeekStardustReceive = NodeSeekStardustReceive & {
   rawMarker: string;
 };
 
-const NODESEEK_PENDING_POLL_PREFIX = '<!-- wz:nodeseek-poll:';
-const NODESEEK_PENDING_POLL_SUFFIX = ' -->';
-const NODESEEK_STARDUST_PREFIX = 'nsapp://stardust-receive?';
+export const NODESEEK_PENDING_POLL_PREFIX = '<!-- wz:nodeseek-poll:';
+export const NODESEEK_PENDING_POLL_SUFFIX = ' -->';
+export const NODESEEK_REMOTE_POLL_PREFIX = 'nsapp://vote?id=';
+export const NODESEEK_STARDUST_PREFIX = 'nsapp://stardust-receive?';
 const NODESEEK_STARDUST_MIN_REF_ID = 100;
 
 function cleanLocalId(value: unknown) {
@@ -139,20 +139,31 @@ export function nodeSeekPendingPollTokenRanges(markdown: string) {
   return ranges;
 }
 
-export function nodeSeekRemotePollMarkerRanges(markdown: string) {
-  const prefix = 'nsapp://vote?id=';
-  const ranges: { from: number; to: number; pollId: string }[] = [];
-  let cursor = 0;
-  while (cursor < markdown.length) {
-    const from = markdown.indexOf(prefix, cursor);
-    if (from < 0) break;
-    let to = from + prefix.length;
-    while (to < markdown.length && /\d/.test(markdown[to]!)) to += 1;
-    const pollId = markdown.slice(from + prefix.length, to);
-    if (pollId) ranges.push({ from, to, pollId });
-    cursor = Math.max(to, from + prefix.length);
+function markerRanges<T extends { to: number }>(
+  text: string,
+  prefix: string,
+  read: (text: string, from: number) => T | undefined
+) {
+  const ranges: T[] = [];
+  let from = text.indexOf(prefix);
+  while (from !== -1) {
+    const range = read(text, from);
+    if (range) ranges.push(range);
+    from = text.indexOf(prefix, range?.to ?? from + prefix.length);
   }
   return ranges;
+}
+
+export function nodeSeekRemotePollAt(text: string, from = 0) {
+  if (!text.startsWith(NODESEEK_REMOTE_POLL_PREFIX, from)) return;
+  const digits = /\d+/y;
+  digits.lastIndex = from + NODESEEK_REMOTE_POLL_PREFIX.length;
+  const pollId = digits.exec(text)?.[0];
+  if (pollId) return { from, to: digits.lastIndex, pollId };
+}
+
+export function nodeSeekRemotePollMarkerRanges(markdown: string) {
+  return markerRanges(markdown, NODESEEK_REMOTE_POLL_PREFIX, nodeSeekRemotePollAt);
 }
 
 export function composerMarkdownIsEmpty(markdown: string) {
@@ -271,19 +282,17 @@ export function serializeNodeSeekStardustReceive(value: NodeSeekStardustReceive)
   return `${NODESEEK_STARDUST_PREFIX}${params.toString()}`;
 }
 
+export function nodeSeekStardustAt(text: string, from = 0) {
+  if (!text.startsWith(NODESEEK_STARDUST_PREFIX, from)) return;
+  const delimiter = /[\s<>"']/gu;
+  delimiter.lastIndex = from + NODESEEK_STARDUST_PREFIX.length;
+  const to = delimiter.exec(text)?.index ?? text.length;
+  const rawMarker = text.slice(from, to);
+  return { from, to, rawMarker, receive: parseNodeSeekStardustReceive(rawMarker) };
+}
+
 export function nodeSeekStardustMarkerRanges(markdown: string) {
-  const ranges: { from: number; to: number; receive: ParsedNodeSeekStardustReceive | null; rawMarker: string }[] = [];
-  let cursor = 0;
-  while (cursor < markdown.length) {
-    const from = markdown.indexOf(NODESEEK_STARDUST_PREFIX, cursor);
-    if (from < 0) break;
-    let to = from + NODESEEK_STARDUST_PREFIX.length;
-    while (to < markdown.length && !/[\s<>"']/u.test(markdown[to]!)) to += 1;
-    const rawMarker = markdown.slice(from, to);
-    ranges.push({ from, to, rawMarker, receive: parseNodeSeekStardustReceive(rawMarker) });
-    cursor = to;
-  }
-  return ranges;
+  return markerRanges(markdown, NODESEEK_STARDUST_PREFIX, nodeSeekStardustAt);
 }
 
 export function firstNodeSeekStardustIssue(markdown: string, memberId: string | undefined) {
@@ -302,7 +311,7 @@ export function firstNodeSeekStardustIssue(markdown: string, memberId: string | 
 
 export function replacePendingNodeSeekPollToken(markdown: string, localId: string, remoteId: string) {
   if (!/^\d+$/.test(remoteId)) throw new Error('NodeSeek 投票 id 不正确');
-  return markdown.split(nodeSeekPendingPollToken(localId)).join(`nsapp://vote?id=${remoteId}`);
+  return markdown.split(nodeSeekPendingPollToken(localId)).join(`${NODESEEK_REMOTE_POLL_PREFIX}${remoteId}`);
 }
 
 export function nodeSeekStardustReceiveFromAttributes(attributes: Record<string, string>) {

@@ -1,16 +1,6 @@
 import { usePrivateMessageViewport } from './usePrivateMessageViewport';
 import { useStartupPageLayout } from '@/ui/navigation/startupPageLayout';
-import {
-  memo,
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ComponentProps,
-  type Ref
-} from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
 import {
   Image,
   PixelRatio,
@@ -35,13 +25,7 @@ import { sourceCatalog, type NotificationSource } from '@/domain/forum/sourceCat
 import { parseForumTopicDestination } from '@/domain/forum/links';
 import type { TopicLocationTarget, Topic, UserReference } from '@/domain/forum/models';
 import type { ForumNotification, NotificationDetail } from '@/domain/notifications/models';
-import type {
-  ComposerSnapshot,
-  ComposerSubmissionSettlement,
-  PendingNodeSeekPoll
-} from '@/domain/forum/structuredComposer';
 import { recordUserInteraction } from '@/platform/network/userPresence';
-import type { DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
 import { Avatar } from '@/ui/avatar/Avatar';
 import { AppButton, FloatingIconButton } from '@/ui/controls/ButtonControls';
 import { LoadingState } from '@/ui/controls/FeedbackStates';
@@ -49,12 +33,8 @@ import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { readerRadii, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
 import { formatNotificationTime, notificationActionText, notificationTimeText } from './notificationPresentation';
 import { createNotificationStyles } from './styles';
-import { MessageReplyComposerSheet } from './MessageReplyComposerSheet';
-import type { UploadProgressEvent } from '@/platform/network/request';
+import { MessageReplyComposerSheet, type MessageReplyProps } from './MessageReplyComposerSheet';
 import { createComposerDismissal } from '@/ui/sheets/composerDismissal';
-import type { ComposerCloseRequest } from '@/ui/sheets/useComposerDismissal';
-import type { LinuxDoTemplate } from '@/domain/forum/topicComposer';
-import type { LinuxDoPollCapabilities } from '@/domain/forum/linuxDoPoll';
 import {
   INLINE_FORUM_IMAGE_TAG,
   isInlineForumImage,
@@ -417,7 +397,6 @@ export function NotificationDetailScreen({
   retryLabel = '重试',
   contentWidth,
   detail,
-  discourseEmojiUrls,
   error,
   loading,
   markMessage,
@@ -425,20 +404,7 @@ export function NotificationDetailScreen({
   onRetryMark,
   onPrivateVisiblePosts,
   privateReadActive = true,
-  nodeSeekMemberId,
-  replyBusy = false,
-  replyUploading = false,
-  replyUploadProgress,
-  onCancelReplyUpload,
-  replyCloseRequestRef,
   pendingReplyTarget,
-  replySessionEpoch,
-  replyContent = '',
-  replyPendingNodeSeekPolls = [],
-  replyError,
-  replyStatus,
-  pendingReplyImageMarkup,
-  replyVisible = false,
   historyBusy = false,
   historyError,
   onLoadEarlierMessages,
@@ -456,20 +422,9 @@ export function NotificationDetailScreen({
   onOpenActor,
   onSetPolicyAcceptance,
   onOpenReply = () => undefined,
-  onBackAfterReplyClose,
-  onReplyClose = () => undefined,
-  onReplyContentChange = () => undefined,
-  onReplySnapshot,
   onRetry,
-  onSubmitReply = () => undefined,
-  onLoadLinuxDoPollCapabilities,
-  onResolveLinuxDoUpload,
-  onLoadLinuxDoTemplates,
-  onUseLinuxDoTemplate,
-  onUploadReplyImage,
-  onInsertPendingReplyImage,
-  onDismissPendingReplyImage
-}: {
+  ...reply
+}: MessageReplyProps & {
   actorUser?: UserReference;
   actorInHeader?: boolean;
   canOpenTopic?: boolean;
@@ -477,7 +432,6 @@ export function NotificationDetailScreen({
   retryLabel?: string;
   contentWidth: number;
   detail?: NotificationDetail;
-  discourseEmojiUrls?: DiscourseEmojiUrlMap;
   error?: string;
   loading: boolean;
   markMessage?: string;
@@ -485,12 +439,6 @@ export function NotificationDetailScreen({
   onRetryMark?: () => void;
   onPrivateVisiblePosts?: (floors: readonly number[]) => void;
   privateReadActive?: boolean;
-  nodeSeekMemberId?: string;
-  replyBusy?: boolean;
-  replyUploading?: boolean;
-  replyUploadProgress?: UploadProgressEvent;
-  onCancelReplyUpload?: () => void;
-  replyCloseRequestRef?: Ref<ComposerCloseRequest>;
   pendingReplyTarget?: {
     id: string;
     source: ForumNotification['source'];
@@ -498,13 +446,6 @@ export function NotificationDetailScreen({
     disabledReason: string;
     maxLength?: number;
   };
-  replySessionEpoch?: number;
-  replyContent?: string;
-  replyPendingNodeSeekPolls?: PendingNodeSeekPoll[];
-  replyError?: string;
-  replyStatus?: string;
-  pendingReplyImageMarkup?: string | null;
-  replyVisible?: boolean;
   historyBusy?: boolean;
   historyError?: string;
   onLoadEarlierMessages?: () => void;
@@ -522,20 +463,17 @@ export function NotificationDetailScreen({
   onOpenActor?: (user: UserReference) => void;
   onSetPolicyAcceptance?: (accepted: boolean) => void;
   onOpenReply?: () => void;
-  onBackAfterReplyClose?: () => void;
-  onReplyClose?: () => void;
-  onReplyContentChange?: (content: string) => void;
-  onReplySnapshot?: (snapshot: ComposerSnapshot) => void;
   onRetry: () => void;
-  onSubmitReply?: (snapshot?: ComposerSnapshot, settleSubmission?: ComposerSubmissionSettlement) => unknown;
-  onLoadLinuxDoPollCapabilities?: () => Promise<LinuxDoPollCapabilities>;
-  onResolveLinuxDoUpload?: (shortUrl: string) => Promise<string>;
-  onLoadLinuxDoTemplates?: () => Promise<LinuxDoTemplate[]>;
-  onUseLinuxDoTemplate?: (id: string) => Promise<void>;
-  onUploadReplyImage?: (selection?: { start: number; end: number }) => unknown;
-  onInsertPendingReplyImage?: (selection?: { start: number; end: number }) => unknown;
-  onDismissPendingReplyImage?: () => void;
 }) {
+  const {
+    replyBusy = false,
+    replyUploading,
+    replySessionEpoch,
+    replyContent = '',
+    replyVisible,
+    replyError,
+    replyStatus
+  } = reply;
   const [replyDismissal] = useState(createComposerDismissal);
   const onPageLayout = useStartupPageLayout();
   const { styles, theme } = useReaderThemeStyles(createNotificationStyles);
@@ -555,17 +493,17 @@ export function NotificationDetailScreen({
   const [imagePreview, setImagePreview] = useState<{ scope: string; gallery: ImagePreviewList } | null>(null);
   const automaticScrollAllowed = routeActive && imagePreview?.scope !== previewScope;
   const automaticScrollAllowedRef = useCommittedRef(automaticScrollAllowed);
+  const imageDescriptors = useMemo(
+    () => notificationImagePreviewDescriptors(detail, documentUrl),
+    [detail, documentUrl]
+  );
   const imageCatalog = useMemo(
     () =>
       projectImagePreviewCatalog(
-        prepareImagePreviewCatalog(
-          notificationImagePreviewDescriptors(detail, documentUrl),
-          contentWidth,
-          PixelRatio.get()
-        ),
+        prepareImagePreviewCatalog(imageDescriptors, contentWidth, PixelRatio.get()),
         mediaContext
       ),
-    [contentWidth, detail, documentUrl, mediaContext]
+    [contentWidth, imageDescriptors, mediaContext]
   );
   const openImagePreview: OpenImagePreview = useLatestCallback<Parameters<OpenImagePreview>, void>(
     (url, displaySize, _poster, referrerPolicy, original) => {
@@ -715,55 +653,17 @@ export function NotificationDetailScreen({
   const composerTarget = detail
     ? detail.reply && { ...detail.reply, id: detail.notification.id, source: detail.notification.source }
     : pendingReplyTarget;
+  const yaohuoMessage = composerTarget?.source === 'yaohuo' && composerTarget.format === 'plain-text';
   const composerSheet = composerTarget ? (
     <MessageReplyComposerSheet
+      {...reply}
       key="message-composer"
-      editorEpoch={replySessionEpoch}
-      busy={replyBusy}
-      uploadingImage={replyUploading}
-      uploadProgress={replyUploadProgress}
-      onCancelUpload={onCancelReplyUpload}
-      closeRequestRef={replyCloseRequestRef}
-      content={replyContent}
-      conversationId={composerTarget.id}
+      target={composerTarget}
       dismissal={replyDismissal}
-      disabledReason={composerTarget.disabledReason}
-      discourseEmojiUrls={discourseEmojiUrls}
-      error={replyError}
-      format={composerTarget.format}
-      maxLength={composerTarget.maxLength}
-      nodeSeekMemberId={nodeSeekMemberId}
-      pendingNodeSeekPolls={replyPendingNodeSeekPolls}
       routeActive={routeActive}
-      source={composerTarget.source}
-      status={replyStatus}
-      pendingImageMarkup={pendingReplyImageMarkup}
-      visible={replyVisible}
-      onBackAfterClose={onBackAfterReplyClose}
-      onChangeContent={onReplyContentChange}
-      onClose={onReplyClose}
-      onSnapshot={onReplySnapshot}
-      onSubmit={onSubmitReply}
-      onLoadLinuxDoPollCapabilities={onLoadLinuxDoPollCapabilities}
-      onResolveLinuxDoUpload={onResolveLinuxDoUpload}
-      onLoadLinuxDoTemplates={onLoadLinuxDoTemplates}
-      onUseLinuxDoTemplate={onUseLinuxDoTemplate}
-      onUploadImage={
-        composerTarget.format === 'markdown' ||
-        (composerTarget.source === 'yaohuo' && composerTarget.format === 'plain-text')
-          ? onUploadReplyImage
-          : undefined
-      }
-      onInsertPendingImage={
-        composerTarget.source === 'yaohuo' && composerTarget.format === 'plain-text'
-          ? onInsertPendingReplyImage
-          : undefined
-      }
-      onDismissPendingImage={
-        composerTarget.source === 'yaohuo' && composerTarget.format === 'plain-text'
-          ? onDismissPendingReplyImage
-          : undefined
-      }
+      onUploadReplyImage={composerTarget.format === 'markdown' || yaohuoMessage ? reply.onUploadReplyImage : undefined}
+      onInsertPendingReplyImage={yaohuoMessage ? reply.onInsertPendingReplyImage : undefined}
+      onDismissPendingReplyImage={yaohuoMessage ? reply.onDismissPendingReplyImage : undefined}
     />
   ) : null;
   if (loading && !detail) {
@@ -812,6 +712,33 @@ export function NotificationDetailScreen({
       : item.kind === 'system'
         ? '系统通知由原站提供为只读。'
         : '原站没有为这条通知提供可回复的会话或主题。';
+  const replyDisabled = replyBusy || Boolean(detail.reply?.disabledReason);
+  const historyDisabled = historyBusy || !routeActive;
+  const historyButton = (label: string, onPress: () => void) => (
+    <AppButton
+      compact
+      variant="ghost"
+      loading={historyBusy}
+      label={historyBusy ? '加载中' : label}
+      accessibilityLabel={label}
+      disabled={historyDisabled}
+      onPress={onPress}
+    />
+  );
+  const historyRecovery = historyError ? (
+    <>
+      <Text style={styles.errorText}>{historyError}</Text>
+      {onResetMessageHistory ? (
+        <AppButton
+          compact
+          variant="ghost"
+          label="重新读取会话"
+          disabled={historyDisabled}
+          onPress={onResetMessageHistory}
+        />
+      ) : null}
+    </>
+  ) : null;
   const hasDraft = Boolean(replyContent.trim());
   return (
     <View style={styles.screen} onLayout={onPageLayout}>
@@ -935,35 +862,14 @@ export function NotificationDetailScreen({
             {conversation && detail.messageHistory ? (
               <View style={styles.conversationHistory} accessibilityLiveRegion="polite">
                 {detail.messageHistory.olderCursor && onLoadEarlierMessages ? (
-                  <AppButton
-                    compact
-                    variant="ghost"
-                    loading={historyBusy}
-                    label={historyBusy ? '加载中' : '加载更早消息'}
-                    accessibilityLabel="加载更早消息"
-                    disabled={historyBusy || !routeActive}
-                    onPress={() => {
-                      conversationAutoScroll.userScrolled();
-                      onLoadEarlierMessages();
-                    }}
-                  />
+                  historyButton('加载更早消息', () => {
+                    conversationAutoScroll.userScrolled();
+                    onLoadEarlierMessages();
+                  })
                 ) : detail.messageHistory.olderCursor === null && !anchoredHistory && !historyError ? (
                   <Text style={styles.conversationNotice}>已到最早消息</Text>
                 ) : null}
-                {historyError && !anchoredHistory ? (
-                  <>
-                    <Text style={styles.errorText}>{historyError}</Text>
-                    {onResetMessageHistory ? (
-                      <AppButton
-                        compact
-                        variant="ghost"
-                        label="重新读取会话"
-                        disabled={historyBusy || !routeActive}
-                        onPress={onResetMessageHistory}
-                      />
-                    ) : null}
-                  </>
-                ) : null}
+                {!anchoredHistory ? historyRecovery : null}
               </View>
             ) : null}
           </View>
@@ -976,17 +882,7 @@ export function NotificationDetailScreen({
                   <Text style={styles.noticeText}>{readOnlyText}</Text>
                 </View>
               ) : null}
-              {newerCursor && onLoadLaterMessages ? (
-                <AppButton
-                  compact
-                  variant="ghost"
-                  loading={historyBusy}
-                  label={historyBusy ? '加载中' : '加载更新消息'}
-                  accessibilityLabel="加载更新消息"
-                  disabled={historyBusy || !routeActive}
-                  onPress={onLoadLaterMessages}
-                />
-              ) : null}
+              {newerCursor && onLoadLaterMessages ? historyButton('加载更新消息', onLoadLaterMessages) : null}
             </>
           ) : (
             <>
@@ -1030,18 +926,9 @@ export function NotificationDetailScreen({
           </View>
         ) : null}
       </View>
-      {anchoredHistory && historyError ? (
+      {anchoredHistory && historyRecovery ? (
         <View style={styles.detailRecovery} accessibilityLiveRegion="polite">
-          <Text style={styles.errorText}>{historyError}</Text>
-          {onResetMessageHistory ? (
-            <AppButton
-              compact
-              variant="ghost"
-              label="重新读取会话"
-              disabled={historyBusy || !routeActive}
-              onPress={onResetMessageHistory}
-            />
-          ) : null}
+          {historyRecovery}
         </View>
       ) : null}
       {error ? (
@@ -1078,9 +965,9 @@ export function NotificationDetailScreen({
                     ? '发私信'
                     : '回复私信'
             }
-            accessibilityState={{ disabled: replyBusy || Boolean(detail.reply.disabledReason) }}
-            disabled={replyBusy || Boolean(detail.reply.disabledReason)}
-            style={[styles.replyLauncher, (replyBusy || Boolean(detail.reply?.disabledReason)) && styles.disabled]}
+            accessibilityState={{ disabled: replyDisabled }}
+            disabled={replyDisabled}
+            style={[styles.replyLauncher, replyDisabled && styles.disabled]}
             onPress={() => replyDismissal.open(true, onOpenReply)}
           >
             <View style={styles.replyLauncherBody}>

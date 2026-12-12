@@ -1,7 +1,7 @@
 import { NavigationContext } from '@react-navigation/native';
 import Slider from '@react-native-community/slider';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Dimensions, Pressable, ScrollView, Text, View, type ViewStyle, type ViewInstance } from 'react-native';
 import { useSafeAreaInsets, type EdgeInsets } from 'react-native-safe-area-context';
 import { ActivityIndicator, Divider, ProgressBar } from 'react-native-paper';
@@ -57,6 +57,7 @@ type AppearanceSettings = Pick<
 
 type Option<Value extends string> = { value: Value; label: string };
 type FontOption = Option<ReaderFontFamily> & { edition?: string; download?: DownloadableReaderFont };
+type SelectFont = (target: ReaderFontTarget, option?: FontOption) => void;
 type FontAnchor = { x: number; y: number; width: number; height: number };
 type FontFailure = { family?: LocalReaderFontFamily; message: string };
 
@@ -71,10 +72,49 @@ const spacingOptions = [
   { value: 'loose', label: '宽松' }
 ] as const;
 
+type ChoiceKey = 'theme' | 'lineHeight' | 'listDensity' | 'contentWidth';
+type UpdateSettings = (patch: Partial<ReaderSettings>) => void;
+
+const choiceSettings = {
+  theme: { title: '主题', items: themeOptions },
+  listDensity: { title: '列表密度', items: spacingOptions },
+  lineHeight: { title: '行距', items: spacingOptions },
+  contentWidth: {
+    title: '正文宽度',
+    items: [
+      { value: 'narrow', label: '窄' },
+      { value: 'standard', label: '标准' },
+      { value: 'wide', label: '宽' }
+    ]
+  }
+} satisfies { [Key in ChoiceKey]: { title: string; items: readonly Option<AppearanceSettings[Key]>[] } };
+
+function buildFontMenu(importedFonts: readonly LocalReaderFont[] = []) {
+  const officialFamilies = new Set<LocalReaderFontFamily>();
+  const localFamilies = new Set(importedFonts.map((font) => font.family));
+  const fontOptions: FontOption[] = [
+    { value: 'app', label: BUILT_IN_READER_FONT_NAME, edition: BUILT_IN_READER_FONT_EDITION },
+    { value: 'system', label: '跟随系统' }
+  ];
+  for (const font of downloadableReaderFonts) {
+    officialFamilies.add(font.family);
+    fontOptions.push({
+      value: font.family,
+      label: font.name,
+      edition: font.edition,
+      download: localFamilies.has(font.family) ? undefined : font
+    });
+  }
+  for (const font of importedFonts) {
+    if (!officialFamilies.has(font.family)) fontOptions.push({ value: font.family, label: font.name });
+  }
+  return { fontOptions, localFamilies, officialFamilies };
+}
+
 export function AppearancePanel({
   settings,
   readingOnly = false,
-  showSettingsPanel,
+  showSettingsPanel: active,
   styles,
   theme,
   onUpdateSettings
@@ -84,37 +124,7 @@ export function AppearancePanel({
   showSettingsPanel: boolean;
   styles: MoreScreenStyles;
   theme: ReaderTheme;
-  onUpdateSettings: (patch: Partial<ReaderSettings>) => void;
-}) {
-  return (
-    <View style={styles.stack}>
-      {/* Keep measured content and native controls mounted; the parent owns visibility. */}
-      <SettingsPanel
-        active={showSettingsPanel}
-        readingOnly={readingOnly}
-        settings={settings}
-        styles={styles}
-        theme={theme}
-        onUpdateSettings={onUpdateSettings}
-      />
-    </View>
-  );
-}
-
-function SettingsPanel({
-  active,
-  readingOnly,
-  settings,
-  styles,
-  theme,
-  onUpdateSettings
-}: {
-  active: boolean;
-  readingOnly: boolean;
-  settings: AppearanceSettings;
-  styles: MoreScreenStyles;
-  theme: ReaderTheme;
-  onUpdateSettings: (patch: Partial<ReaderSettings>) => void;
+  onUpdateSettings: UpdateSettings;
 }) {
   const [menu, setMenu] = useState<{ target: ReaderFontTarget; anchor: FontAnchor } | null>(null);
   const [selectionTarget, setSelectionTarget] = useState<ReaderFontTarget | null>(null);
@@ -123,23 +133,9 @@ function SettingsPanel({
   const selectionOwner = useRef<AbortController | null>(null);
   const navigation = useContext(NavigationContext);
   const client = useQueryClient();
-  const { data: importedFonts = [] } = useQuery({ ...localReaderFontCatalog, enabled: active });
+  const { data: importedFonts } = useQuery({ ...localReaderFontCatalog, enabled: active });
   const { data: downloadState } = useQuery(readerFontDownload);
-  const localFamilies = new Set(importedFonts.map((font) => font.family));
-  const officialFamilies = new Set(downloadableReaderFonts.map((font) => font.family));
-  const fontOptions: FontOption[] = [
-    { value: 'app', label: BUILT_IN_READER_FONT_NAME, edition: BUILT_IN_READER_FONT_EDITION },
-    { value: 'system', label: '跟随系统' },
-    ...downloadableReaderFonts.map((font) => ({
-      value: font.family,
-      label: font.name,
-      edition: font.edition,
-      download: localFamilies.has(font.family) ? undefined : font
-    })),
-    ...importedFonts
-      .filter((font) => !officialFamilies.has(font.family))
-      .map((font) => ({ value: font.family, label: font.name }))
-  ];
+  const { fontOptions, localFamilies, officialFamilies } = useMemo(() => buildFontMenu(importedFonts), [importedFonts]);
 
   useLayoutEffect(() => {
     const acquireOwner = () => {
@@ -169,16 +165,24 @@ function SettingsPanel({
     };
   }, [active, navigation]);
 
-  const update = (patch: Partial<ReaderSettings>) => {
-    if (selectionOwner.current) onUpdateSettings(patch);
-  };
-  const setFont = (target: ReaderFontTarget, family: ReaderFontFamily) => {
-    setFontError((error) => (error?.target === target ? null : error));
-    if (downloadState?.status === 'failed' && downloadState.target === target) {
-      client.setQueryData(readerFontDownload.queryKey, (current) => (current === downloadState ? null : current));
-    }
-    update(target === 'interface' ? { uiFontFamily: family } : { fontFamily: family });
-  };
+  const update = useCallback<UpdateSettings>(
+    (patch) => {
+      if (selectionOwner.current) onUpdateSettings(patch);
+    },
+    [onUpdateSettings]
+  );
+  // A progress update should only change the row displaying that download.
+  const failedDownload = downloadState?.status === 'failed' ? downloadState : undefined;
+  const setFont = useCallback(
+    (target: ReaderFontTarget, family: ReaderFontFamily) => {
+      setFontError((error) => (error?.target === target ? null : error));
+      if (failedDownload?.target === target) {
+        client.setQueryData(readerFontDownload.queryKey, (current) => (current === failedDownload ? null : current));
+      }
+      update(target === 'interface' ? { uiFontFamily: family } : { fontFamily: family });
+    },
+    [client, failedDownload, update]
+  );
   const openFontMenu = (target: ReaderFontTarget, trigger: ViewInstance) => {
     const cycle = selectionOwner.current?.signal;
     if (!cycle || cycle.aborted) return;
@@ -188,65 +192,81 @@ function SettingsPanel({
       }
     });
   };
-  const applyLocalFont = async (target: ReaderFontTarget, choice?: LocalReaderFontFamily | DownloadableReaderFont) => {
-    const cycle = selectionOwner.current?.signal;
-    if (!cycle || cycle.aborted || pending.current) return;
-    const existing = typeof choice === 'string' ? choice : undefined;
-    const download = typeof choice === 'object' ? choice : undefined;
-    pending.current = true;
-    setSelectionTarget(target);
-    setFontError(null);
-    try {
-      let imported: LocalReaderFont | null = null;
-      if (download) {
-        const installed = await installReaderFont(client, download, target);
-        if (installed && !cycle.aborted) setFont(target, installed.family);
-        return;
-      } else if (!existing) {
-        imported = await pickLocalReaderFont();
-      }
-      const family = existing ?? imported?.family;
-      if (!family) return;
-      if (imported) {
-        await rememberInstalledReaderFont(client, imported);
-      } else {
-        const registration = localReaderFontRegistration(family);
-        if (
-          !client.getQueryData(registration.queryKey) &&
-          !(await client.fetchQuery({ ...registration, staleTime: 0 }))
-        ) {
-          throw new Error(
-            officialFamilies.has(family) ? '无法使用这份字体，请重新安装。' : '无法使用这份字体，请重新导入。'
-          );
+  const applyLocalFont = useCallback(
+    async (target: ReaderFontTarget, choice?: LocalReaderFontFamily | DownloadableReaderFont) => {
+      const cycle = selectionOwner.current?.signal;
+      if (!cycle || cycle.aborted || pending.current) return;
+      const existing = typeof choice === 'string' ? choice : undefined;
+      const download = typeof choice === 'object' ? choice : undefined;
+      pending.current = true;
+      setSelectionTarget(target);
+      setFontError(null);
+      try {
+        let imported: LocalReaderFont | null = null;
+        if (download) {
+          const installed = await installReaderFont(client, download, target);
+          if (installed && !cycle.aborted) setFont(target, installed.family);
+          return;
+        } else if (!existing) {
+          imported = await pickLocalReaderFont();
         }
+        const family = existing ?? imported?.family;
+        if (!family) return;
+        if (imported) {
+          await rememberInstalledReaderFont(client, imported);
+        } else {
+          const registration = localReaderFontRegistration(family);
+          if (
+            !client.getQueryData(registration.queryKey) &&
+            !(await client.fetchQuery({ ...registration, staleTime: 0 }))
+          ) {
+            throw new Error(
+              officialFamilies.has(family) ? '无法使用这份字体，请重新安装。' : '无法使用这份字体，请重新导入。'
+            );
+          }
+        }
+        if (!cycle.aborted) setFont(target, family);
+      } catch (error) {
+        if (!cycle.aborted) setFontError({ target, message: errorMessage(error) });
+      } finally {
+        pending.current = false;
+        setSelectionTarget(null);
       }
-      if (!cycle.aborted) setFont(target, family);
-    } catch (error) {
-      if (!cycle.aborted) setFontError({ target, message: errorMessage(error) });
-    } finally {
-      pending.current = false;
-      setSelectionTarget(null);
-    }
-  };
-  const renderFontControl = (target: ReaderFontTarget) => {
-    const interfaceFont = target === 'interface';
+    },
+    [client, officialFamilies, setFont]
+  );
+  const closeFontMenu = useCallback((target: ReaderFontTarget) => {
+    setMenu((current) => (current?.target === target ? null : current));
+  }, []);
+  const selectFont = useCallback<SelectFont>(
+    (target, option) => {
+      if (!option?.download) closeFontMenu(target);
+      if (!option) {
+        void applyLocalFont(target);
+        return;
+      }
+      if (pending.current) return;
+      if (isLocalReaderFontFamily(option.value)) void applyLocalFont(target, option.download ?? option.value);
+      else setFont(target, option.value);
+    },
+    [applyLocalFont, closeFontMenu, setFont]
+  );
+
+  const renderFontSettings = (target: ReaderFontTarget) => {
     const anchor = active && menu?.target === target ? menu.anchor : undefined;
     const selecting = selectionTarget === target;
     const download = downloadState?.status === 'running' && downloadState.target === target ? downloadState : undefined;
     const downloadFailed =
-      downloadState?.status === 'failed' && downloadState.target === target && !localFamilies.has(downloadState.family)
-        ? downloadState
-        : undefined;
+      failedDownload?.target === target && !localFamilies.has(failedDownload.family) ? failedDownload : undefined;
     const localFailure = fontError?.target === target ? fontError : undefined;
     const failure = localFailure ?? downloadFailed;
     return (
       <>
         <FontDropdown
           active={active}
-          title={interfaceFont ? '界面字体' : '阅读字体'}
-          testID={`appearance-${target}-font-dropdown`}
+          target={target}
           items={fontOptions}
-          value={interfaceFont ? settings.uiFontFamily : settings.fontFamily}
+          value={target === 'interface' ? settings.uiFontFamily : settings.fontFamily}
           anchor={anchor}
           selecting={selecting}
           download={download}
@@ -256,180 +276,93 @@ function SettingsPanel({
           styles={styles}
           theme={theme}
           onOpen={(trigger) => openFontMenu(target, trigger)}
-          onClose={() => setMenu((current) => (current?.target === target ? null : current))}
-          onAddFont={() => {
-            void applyLocalFont(target);
-          }}
-          onChange={(option) => {
-            if (pending.current) return;
-            if (isLocalReaderFontFamily(option.value)) void applyLocalFont(target, option.download ?? option.value);
-            else setFont(target, option.value);
-          }}
+          onClose={() => closeFontMenu(target)}
+          onSelect={selectFont}
         />
         {failure && (!anchor || localFailure) ? (
           <Text accessibilityRole="alert" style={styles.appearanceError}>
             {failure.message}
           </Text>
         ) : null}
+        <FontScaleSetting
+          active={active}
+          kind={target}
+          value={target === 'interface' ? (settings.uiFontScale ?? 1) : settings.fontScale}
+          styles={styles}
+          theme={theme}
+          onUpdate={update}
+        />
       </>
     );
   };
+  const renderChoice = (setting: ChoiceKey) => (
+    <ChoiceSetting setting={setting} active={active} value={settings[setting]} styles={styles} onUpdate={update} />
+  );
+
+  // The parent owns visibility. Keep native controls mounted while the panel is hidden.
   return (
-    <View style={styles.appearanceSettings}>
-      {readingOnly ? null : (
-        <>
-          <ThemeSetting
-            active={active}
-            styles={styles}
-            value={settings.theme}
-            onChange={(theme) => update({ theme })}
-          />
-          <View style={styles.appearanceGroup}>
-            <Text accessibilityRole="header" style={styles.appearanceGroupLabel}>
-              界面
-            </Text>
-            {renderFontControl('interface')}
-            <FontScaleSetting
-              active={active}
-              kind="interface"
-              value={settings.uiFontScale ?? 1}
-              styles={styles}
-              theme={theme}
-              onChange={(uiFontScale) => update({ uiFontScale })}
-            />
-            <SegmentedSetting
-              active={active}
-              styles={styles}
-              title="列表密度"
-              items={spacingOptions}
-              value={settings.listDensity}
-              onChange={(listDensity) => update({ listDensity })}
-            />
-            <View style={styles.appearanceChoiceRow}>
-              <Text style={styles.appearanceSettingLabel}>显示未读圆点</Text>
-              <AppSwitch
-                testID="appearance-unread-dot-switch"
-                accessibilityRole="switch"
-                accessibilityLabel="显示未读圆点"
-                disabled={!active}
-                style={styles.appearanceSwitch}
-                value={settings.showUnreadDot}
-                onValueChange={(showUnreadDot) => update({ showUnreadDot })}
-              />
-            </View>
-          </View>
-        </>
-      )}
-      <View style={readingOnly ? undefined : styles.appearanceGroup}>
+    <View style={styles.stack}>
+      <View style={styles.appearanceSettings}>
         {readingOnly ? null : (
-          <Text accessibilityRole="header" style={styles.appearanceGroupLabel}>
-            阅读
-          </Text>
-        )}
-        {renderFontControl('reading')}
-        <FontScaleSetting
-          active={active}
-          kind="reading"
-          value={settings.fontScale}
-          styles={styles}
-          theme={theme}
-          onChange={(fontScale) => update({ fontScale })}
-        />
-        <SegmentedSetting
-          active={active}
-          styles={styles}
-          title="行距"
-          items={spacingOptions}
-          value={settings.lineHeight}
-          onChange={(lineHeight) => update({ lineHeight })}
-        />
-        <SegmentedSetting
-          active={active}
-          styles={styles}
-          title="正文宽度"
-          items={[
-            { value: 'narrow', label: '窄' },
-            { value: 'standard', label: '标准' },
-            { value: 'wide', label: '宽' }
-          ]}
-          value={settings.contentWidth}
-          onChange={(contentWidth) => update({ contentWidth })}
-        />
-      </View>
-    </View>
-  );
-}
-
-function ThemeSetting({
-  active,
-  styles,
-  value,
-  onChange
-}: {
-  active: boolean;
-  styles: MoreScreenStyles;
-  value: ReaderSettings['theme'];
-  onChange: (value: ReaderSettings['theme']) => void;
-}) {
-  return (
-    <View style={[styles.appearanceChoiceRow, styles.appearanceInlineRow]}>
-      <Text style={styles.appearanceSettingLabel}>主题</Text>
-      <View style={styles.appearanceThemeChoices}>
-        {themeOptions.map(({ value: mode, label, preview }) => {
-          const checked = value === mode;
-          return (
-            <Pressable
-              key={mode}
-              accessibilityRole="radio"
-              accessibilityLabel={`主题，${label}`}
-              accessibilityState={{ checked }}
-              disabled={!active}
-              style={styles.appearanceThemeOption}
-              onPress={() => {
-                if (!checked) onChange(mode);
-              }}
-            >
-              <View
-                style={[
-                  styles.appearanceThemeSwatch,
-                  { backgroundColor: preview.surface },
-                  checked && styles.appearanceThemeSwatchSelected
-                ]}
-              >
-                {checked ? <Check size={16} color={preview.ink} accessible={false} /> : null}
-              </View>
-              <Text style={[styles.appearanceOptionLabel, checked && styles.appearanceOptionLabelSelected]}>
-                {label}
+          <>
+            {renderChoice('theme')}
+            <View style={styles.appearanceGroup}>
+              <Text accessibilityRole="header" style={styles.appearanceGroupLabel}>
+                界面
               </Text>
-            </Pressable>
-          );
-        })}
+              {renderFontSettings('interface')}
+              {renderChoice('listDensity')}
+              <View style={styles.appearanceChoiceRow}>
+                <Text style={styles.appearanceSettingLabel}>显示未读圆点</Text>
+                <AppSwitch
+                  testID="appearance-unread-dot-switch"
+                  accessibilityRole="switch"
+                  accessibilityLabel="显示未读圆点"
+                  disabled={!active}
+                  style={styles.appearanceSwitch}
+                  value={settings.showUnreadDot}
+                  onValueChange={(showUnreadDot) => update({ showUnreadDot })}
+                />
+              </View>
+            </View>
+          </>
+        )}
+        <View style={readingOnly ? undefined : styles.appearanceGroup}>
+          {readingOnly ? null : (
+            <Text accessibilityRole="header" style={styles.appearanceGroupLabel}>
+              阅读
+            </Text>
+          )}
+          {renderFontSettings('reading')}
+          {renderChoice('lineHeight')}
+          {renderChoice('contentWidth')}
+        </View>
       </View>
     </View>
   );
 }
 
-function SegmentedSetting<Value extends string>({
+const ChoiceSetting = memo(function ChoiceSetting({
   active,
-  items,
-  styles,
-  title,
+  setting,
   value,
-  onChange
+  styles,
+  onUpdate
 }: {
   active: boolean;
-  items: readonly Option<Value>[];
+  setting: ChoiceKey;
+  value: AppearanceSettings[ChoiceKey];
   styles: MoreScreenStyles;
-  title: string;
-  value: Value;
-  onChange: (value: Value) => void;
+  onUpdate: UpdateSettings;
 }) {
+  const { title, items } = choiceSettings[setting];
   return (
     <View style={[styles.appearanceChoiceRow, styles.appearanceInlineRow]}>
       <Text style={styles.appearanceSettingLabel}>{title}</Text>
-      <View style={styles.appearanceSegments}>
+      <View style={setting === 'theme' ? styles.appearanceThemeChoices : styles.appearanceSegments}>
         {items.map((item) => {
           const checked = value === item.value;
+          const preview = 'preview' in item ? item.preview : null;
           return (
             <Pressable
               key={item.value}
@@ -437,11 +370,26 @@ function SegmentedSetting<Value extends string>({
               accessibilityLabel={`${title}，${item.label}`}
               accessibilityState={{ checked }}
               disabled={!active}
-              style={[styles.appearanceSegment, checked && styles.appearanceSegmentSelected]}
+              style={
+                preview
+                  ? styles.appearanceThemeOption
+                  : [styles.appearanceSegment, checked && styles.appearanceSegmentSelected]
+              }
               onPress={() => {
-                if (!checked) onChange(item.value);
+                if (!checked) onUpdate({ [setting]: item.value });
               }}
             >
+              {preview ? (
+                <View
+                  style={[
+                    styles.appearanceThemeSwatch,
+                    { backgroundColor: preview.surface },
+                    checked && styles.appearanceThemeSwatchSelected
+                  ]}
+                >
+                  {checked ? <Check size={16} color={preview.ink} accessible={false} /> : null}
+                </View>
+              ) : null}
               <Text style={[styles.appearanceOptionLabel, checked && styles.appearanceOptionLabelSelected]}>
                 {item.label}
               </Text>
@@ -451,7 +399,7 @@ function SegmentedSetting<Value extends string>({
       </View>
     </View>
   );
-}
+});
 
 function FontDropdown({
   active,
@@ -463,12 +411,10 @@ function FontDropdown({
   disabled,
   items,
   styles,
-  testID,
+  target,
   theme,
-  title,
   value,
-  onAddFont,
-  onChange,
+  onSelect,
   onClose,
   onOpen
 }: {
@@ -481,19 +427,19 @@ function FontDropdown({
   disabled: boolean;
   items: readonly FontOption[];
   styles: MoreScreenStyles;
-  testID: string;
+  target: ReaderFontTarget;
   theme: ReaderTheme;
-  title: string;
   value: ReaderFontFamily;
-  onAddFont: () => void;
-  onChange: (option: FontOption) => void;
+  onSelect: SelectFont;
   onClose: () => void;
   onOpen: (trigger: ViewInstance) => void;
 }) {
   const trigger = useRef<ViewInstance>(null);
   const insets = useSafeAreaInsets();
+  const title = target === 'interface' ? '界面字体' : '阅读字体';
+  const testID = `appearance-${target}-font-dropdown`;
   const busy = selecting || Boolean(download);
-  const selected = items.find((item) => item.value === value && !item.download);
+  const selected = useMemo(() => items.find((item) => item.value === value && !item.download), [items, value]);
   const selectedLabel = selected?.label ?? `${BUILT_IN_READER_FONT_NAME}（所选字体不可用）`;
   const current = busy && !anchor ? (download ? fontProgressLabel(download.progress) : '正在载入字体…') : selectedLabel;
   return (
@@ -547,10 +493,8 @@ function FontDropdown({
                 error={failure?.family === item.value ? failure.message : undefined}
                 styles={styles}
                 theme={theme}
-                onPress={() => {
-                  if (!item.download) onClose();
-                  onChange(item);
-                }}
+                target={target}
+                onSelect={onSelect}
               />
             ))}
             <Divider />
@@ -564,10 +508,7 @@ function FontDropdown({
                 styles.appearanceFontOptionLine,
                 selecting && styles.appearanceFontFieldDisabled
               ]}
-              onPress={() => {
-                onClose();
-                onAddFont();
-              }}
+              onPress={() => onSelect(target)}
             >
               <FilePlus2 size={16} color={theme.muted} accessible={false} />
               <Text style={styles.appearanceSettingLabel}>新增字体…</Text>
@@ -610,24 +551,26 @@ function fontProgressLabel(progress: ReaderFontDownloadProgress) {
   }
 }
 
-function FontMenuRow({
+const FontMenuRow = memo(function FontMenuRow({
   item,
+  target,
   selected,
   disabled,
   progress,
   error,
   styles,
   theme,
-  onPress
+  onSelect
 }: {
   item: FontOption;
+  target: ReaderFontTarget;
   selected: boolean;
   disabled: boolean;
   progress?: ReaderFontDownloadProgress;
   error?: string;
   styles: MoreScreenStyles;
   theme: ReaderTheme;
-  onPress: () => void;
+  onSelect: SelectFont;
 }) {
   const action = progress ? fontProgressLabel(progress) : error ? '重试' : item.download ? '安装' : undefined;
   return (
@@ -643,7 +586,7 @@ function FontMenuRow({
         selected && styles.appearanceFontOptionSelected,
         disabled && !progress && styles.appearanceFontFieldDisabled
       ]}
-      onPress={onPress}
+      onPress={() => onSelect(target, item)}
     >
       <View style={styles.appearanceFontOptionLine}>
         <View style={styles.appearanceFontTitles}>
@@ -683,22 +626,22 @@ function FontMenuRow({
       ) : null}
     </Pressable>
   );
-}
+});
 
-function FontScaleSetting({
+const FontScaleSetting = memo(function FontScaleSetting({
   active,
   kind,
   styles,
   theme,
   value,
-  onChange
+  onUpdate
 }: {
   active: boolean;
   kind: 'interface' | 'reading';
   styles: MoreScreenStyles;
   theme: ReaderTheme;
   value: number;
-  onChange: (value: number) => void;
+  onUpdate: UpdateSettings;
 }) {
   const [draftValue, setDraftValue] = useState(value);
   const percent = Math.round(draftValue * 100);
@@ -712,7 +655,7 @@ function FontScaleSetting({
     if (!active) return;
     const normalized = normalizeFontScale(nextValue);
     setDraftValue(normalized);
-    onChange(normalized);
+    onUpdate(kind === 'interface' ? { uiFontScale: normalized } : { fontScale: normalized });
   };
   const setStep = (direction: -1 | 1) => {
     commit(draftValue + direction * FONT_SCALE_STEP);
@@ -760,4 +703,4 @@ function FontScaleSetting({
       </View>
     </View>
   );
-}
+});

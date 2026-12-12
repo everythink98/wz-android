@@ -1,3 +1,4 @@
+import { authenticatedReadPlan } from '../../helpers/accountSessions';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook, waitFor } from '@testing-library/react-native';
 import { focusManager, onlineManager, type InfiniteData } from '@tanstack/react-query';
@@ -53,14 +54,7 @@ async function controller(
 ) {
   const getAttendance = jest.fn(async ({ userId }: { userId: string }) => board(userId));
   const gateway: NodeSeekCreditsGateway & Pick<ReadGateway, 'getNodeSeekAttendanceBoard'> = {
-    getReadPlan: (source, operation) => ({
-      source,
-      operation,
-      state: 'ready',
-      lane: 'authenticated',
-      transport: 'managed-session',
-      cacheScope: 'authenticated:0'
-    }),
+    getReadPlan: authenticatedReadPlan(),
     getNodeSeekCredits: getCredits,
     getNodeSeekStardustCredits: getStardust,
     getNodeSeekAttendanceBoard: getAttendance
@@ -97,7 +91,7 @@ describe('NodeSeek chicken-leg ledger', () => {
       <NodeSeekCreditsScreen
         {...hook.result.current}
         hasMore={false}
-        summary={summarizeCredits({ entries, hasMore: false, loaded: true })}
+        summary={summarizeCredits({ pages: [{ entries }], hasMore: false })}
       />
     );
     expect(view.queryByText('记录待补齐')).toBeNull();
@@ -626,7 +620,7 @@ describe('NodeSeek chicken-leg ledger', () => {
       refresh: jest.fn(async () => undefined)
     };
     const view = await render(
-      <NodeSeekCreditsScreen {...common} summary={summarizeCredits({ entries: [], loaded: false, hasMore: false })} />
+      <NodeSeekCreditsScreen {...common} summary={summarizeCredits({ pages: undefined, hasMore: false })} />
     );
     expect(view.getByTestId('credits-today-summary').props.children).toBe('待补齐');
     expect(view.queryByText('收入 0 · 支出 0 · 净变化 0')).toBeNull();
@@ -635,7 +629,7 @@ describe('NodeSeek chicken-leg ledger', () => {
         {...common}
         loaded
         hasMore
-        summary={summarizeCredits({ entries: [entry(5), entry(1, 1)], loaded: true, hasMore: true })}
+        summary={summarizeCredits({ pages: [{ entries: [entry(5), entry(1, 1)] }], hasMore: true })}
       />
     );
     expect(view.getByText('当日记录待补齐')).toBeTruthy();

@@ -4,7 +4,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { QueryClient } from '@tanstack/react-query';
 import { createDiscourseReadingRuntime } from '@/platform/query/discourseReadingRuntime';
 import { createLinuxDoReadingSender } from '@/sources/readingDelivery';
-import { getLinuxDoReadingBatch } from './reading';
+import { collectLinuxDoReading, getLinuxDoReadingBatch } from './reading';
+import { recordLinuxDoFeedReading } from './feedReadingEvidence';
 import { browserFetchIntentFromInit } from '@/platform/network/browserFetchIntent';
 import { prepareRequestToSend, type Fetcher } from '@/platform/network/request';
 import { fetchLinuxDoJson } from './reader';
@@ -40,6 +41,30 @@ function setupReadingRuntime(fetcher: Fetcher) {
   });
   return { runtime, advance };
 }
+
+describe('LinuxDo feed reading observations', () => {
+  it('keeps trusted progress but only backfills selected public rows using one selection per response', () => {
+    const getSelectedFeedTopicIds = vi.fn(() => new Set(['2', '3', '4']));
+    const context = { operation: 'feed', source: 'all', scope: 'alice', state: {}, getSelectedFeedTopicIds } as const;
+    const reading = { topicId: '1', lastReadPostNumber: 7 };
+    const topic = { source: 'linuxdo', id: '1', title: '', author: '', url: '', createdAt: '', reading } as const;
+    recordLinuxDoFeedReading(topic, { last_read_post_number: 7 }, 'alice');
+    const result = {
+      items: [{ source: 'linuxdo', id: '6' }],
+      topicUpdates: [
+        topic,
+        { source: 'linuxdo', id: '2', pinned: true },
+        { source: 'linuxdo', id: '3', isPrivateMessage: true, reading: { topicId: '3', lastReadPostNumber: 8 } },
+        { source: 'linuxdo', id: '4' },
+        { source: 'linuxdo', id: '5' }
+      ]
+    };
+    const { snapshots, missing } = collectLinuxDoReading(result, context);
+    expect(snapshots).toEqual([reading]);
+    expect([...missing]).toEqual(['6', '4']);
+    expect(getSelectedFeedTopicIds).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('LinuxDo reading transport', () => {
   it('lets another active reading batch finish when the first waiter cancels during token lookup', async () => {

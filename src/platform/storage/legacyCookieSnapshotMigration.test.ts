@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { LEGACY_COOKIE_SNAPSHOT_KEYS, migrateLegacyCookieSnapshots } from './legacyCookieSnapshotMigration';
+import { migrateLegacyCookieSnapshots } from './legacyCookieSnapshotMigration';
 import { LINUXDO_USER_AGENT_STORAGE_KEY } from '@/platform/android/userAgent';
 
 vi.mock('react-native', () => ({
@@ -82,7 +82,7 @@ describe('legacy Cookie snapshot migration', () => {
       'https://www.yaohuo.me/wapindex.aspx?sid=-2'
     ]);
     expect(store.deleteItemAsync.mock.calls.map(([key]) => key).sort()).toEqual(
-      [...LEGACY_COOKIE_SNAPSHOT_KEYS].sort()
+      ['nodeseek-access', 'nodeseek-cookie-header', 'linuxdo-clearance', 'yaohuo-cookie-header'].sort()
     );
     expect(store.setItemAsync).toHaveBeenCalledWith('nodeseek-user-agent', 'Node UA');
     expect(store.setItemAsync).toHaveBeenCalledWith(LINUXDO_USER_AGENT_STORAGE_KEY, 'Linux UA');

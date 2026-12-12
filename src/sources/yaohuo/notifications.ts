@@ -28,7 +28,7 @@ import type {
 import { sanitizeContentHtmlWithRoot } from '@/domain/forum/contentSanitizer';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import { fetchWithTimeout } from '@/platform/network/request';
-import { fetchYaohuoDocument, fetchYaohuoHtml } from './reader';
+import { fetchYaohuoDocument } from './reader';
 import { markYaohuoFaceImages } from './topicParser';
 import { isYaohuoRequestUrl, YAOHUO_BASE_URL } from './protocol';
 import { readYaohuoJsonResponse } from './sessionParser';
@@ -43,13 +43,11 @@ const yaohuoNotificationCategories = [
 
 const absoluteChatTimePattern = /\d{4}[/-]\d{1,2}[/-]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?/;
 const maxUnreadScanPages = 80;
+const maxUnreadRows = 60;
 
 type ParsedNotificationMessage = NotificationMessage & { contentKey: string };
 type ChatNode = ReturnType<typeof parseHtml>;
 type YaohuoChatScope = { kind: 'system' } | { kind: 'member'; partnerId?: string; name: string; selfId: string };
-type YaohuoUnreadScan =
-  | { kind: 'reading'; cursor: number; seen: Set<number>; items: ForumNotification[]; pages: NotificationPage[] }
-  | { kind: 'complete'; items: ForumNotification[]; pages: NotificationPage[] };
 
 class YaohuoInboxPageOutOfRange extends Error {
   constructor(readonly lastPage: number) {
@@ -90,10 +88,6 @@ function parsePage(
   }
   const rows = root.querySelectorAll('.msglist-rows .msglist-row');
   const explicitEmpty = Boolean(root.querySelector('.msglist-page .msglist-empty'));
-  if (!rows.length && !explicitEmpty) throw new Error('妖火消息列表格式不正确');
-  if (rows.length && !rows.some((row) => messageId(row.getAttribute('href') || ''))) {
-    throw new Error('妖火消息列表格式不正确');
-  }
   let filteredCount = 0;
   const deliveryRows: NotificationDeliveryRow[] = [];
   const items = rows.flatMap((row) => {
@@ -136,6 +130,8 @@ function parsePage(
       } satisfies ForumNotification
     ];
   });
+  const validCount = items.length + filteredCount;
+  if (!validCount && (rows.length || !explicitEmpty)) throw new Error('妖火消息列表格式不正确');
   const hasMore = current < total;
   return annotateSourceDiagnosticSummary(
     {
@@ -143,15 +139,15 @@ function parsePage(
       cursor: hasMore ? String(current + 1) : null,
       hasMore,
       ...(deliveryRowLimit ? { deliveryRows } : {}),
-      quality: notificationPageQuality(rows.length, items.length + filteredCount)
+      quality: notificationPageQuality(rows.length, validCount)
     },
     {
       parserVariant: 'yaohuo-notifications',
       candidateCount: rows.length,
-      validCount: items.length + filteredCount,
+      validCount,
       filteredCount,
       isExpectedEmpty: explicitEmpty || rows.length === 0,
-      hasDegradation: rows.length > items.length + filteredCount
+      hasDegradation: rows.length > validCount
     }
   );
 }
@@ -321,8 +317,8 @@ async function readMessageWindow(
   const detailUrl = item.target.url;
   let scope: YaohuoChatScope = { kind: 'member', partnerId, name: item.actor.name, selfId: options.userId };
   if (item.kind === 'system') {
-    const original = await fetchYaohuoHtml(detailUrl, options.fetcher, options);
-    const page = parseHtml(original.html).querySelector('.msgview-page');
+    const { root } = await fetchYaohuoDocument(detailUrl, options.fetcher, options);
+    const page = root.querySelector('.msgview-page');
     if (!page) throw new Error('妖火会话游标不正确');
     scope = exactChatWindow(page, item, anchorId, options.userId).scope;
     if ((scope.kind === 'member' ? scope.partnerId : '0') !== partnerId) throw new Error('妖火会话游标不正确');
@@ -561,35 +557,37 @@ export const yaohuoNotificationAdapter = {
 
   async readUnreadSnapshot(options: NotificationSnapshotOptions) {
     const deliveryRows: NotificationDeliveryRow[] | undefined = options.includeDeliveryRows ? [] : undefined;
-    let scan: YaohuoUnreadScan = { kind: 'reading', cursor: 1, seen: new Set([1]), items: [], pages: [] };
-    while (scan.kind === 'reading') {
+    const pages: NotificationPage[] = [];
+    const ids = new Set<string>();
+    const visited = new Set<number>([1]);
+    let unreadRows = 0;
+    let cursor = 1;
+    for (;;) {
       const remainingRows = deliveryRows ? NOTIFICATION_DELIVERY_ROW_LIMIT - deliveryRows.length : 0;
-      const page = await readListPage(options, scan.cursor, true, 'all', remainingRows);
+      const page = await readListPage(options, cursor, true, 'all', remainingRows);
       const qualityError = notificationPageError(page.quality);
       if (qualityError) throw qualityError;
-      if (scan.items.length + page.items.length > 60) throw new Error('妖火未读数量尚未完整读取');
-      scan.pages.push(page);
-      scan.items.push(...page.items);
+      // The scan cap counts returned rows, even when two pages contain the same message ID.
+      unreadRows += page.items.length;
+      if (unreadRows > maxUnreadRows) throw new Error('妖火未读数量尚未完整读取');
+      pages.push(page);
+      for (const item of page.items) ids.add(item.id);
       if (page.deliveryRows) deliveryRows?.push(...page.deliveryRows);
-      if (page.hasMore) {
-        const next = Number(page.cursor);
-        if (!Number.isSafeInteger(next) || next < 1 || scan.seen.has(next)) throw new Error('妖火消息分页格式不正确');
-        scan.seen.add(next);
-        if (scan.items.length >= 60 || scan.pages.length >= maxUnreadScanPages)
-          throw new Error('妖火未读数量尚未完整读取');
-        scan = { ...scan, cursor: next };
-      } else {
-        scan = { kind: 'complete', items: scan.items, pages: scan.pages };
-      }
+      if (!page.hasMore) break;
+      cursor = Number(page.cursor);
+      if (!Number.isSafeInteger(cursor) || cursor < 1 || visited.has(cursor)) throw new Error('妖火消息分页格式不正确');
+      visited.add(cursor);
+      if (unreadRows >= maxUnreadRows || pages.length >= maxUnreadScanPages)
+        throw new Error('妖火未读数量尚未完整读取');
     }
     return mergeSourceDiagnosticSummaries(
       {
-        total: new Set(scan.items.map((item) => item.id)).size,
+        total: ids.size,
         checkedAt: new Date().toISOString(),
         ...(deliveryRows ? { deliveryRows } : {})
       },
       'yaohuo-notifications',
-      scan.pages
+      pages
     );
   },
 
@@ -598,11 +596,10 @@ export const yaohuoNotificationAdapter = {
       return { notification: item, title: item.title, contentText: item.preview || item.title };
     }
     const detailUrl = item.target.url;
-    const result = await fetchYaohuoHtml(detailUrl, options.fetcher, {
+    const { root } = await fetchYaohuoDocument(detailUrl, options.fetcher, {
       signal: options.signal,
       timeoutMs: options.timeoutMs
     });
-    const root = parseHtml(result.html);
     const page = root.querySelector('.msgview-page');
     if (page) {
       const id = item.target.messageId;
@@ -684,12 +681,10 @@ export const yaohuoNotificationAdapter = {
     ) {
       throw new Error('妖火私信会话标识不正确');
     }
-    let page = await fetchYaohuoHtml(item.target.url, options.fetcher, {
-      signal: options.signal,
-      timeoutMs: options.timeoutMs
-    });
+    const read = (url: string) =>
+      fetchYaohuoDocument(url, options.fetcher, { signal: options.signal, timeoutMs: options.timeoutMs });
+    const { root, page } = await read(item.target.url);
     if (messageId(page.url) !== item.target.messageId) throw new Error('妖火私信会话标识不正确');
-    const root = parseHtml(page.html);
     const window = root.querySelector('.msgview-page');
     const scope = window ? exactChatWindow(window, item, item.target.messageId, options.userId).scope : undefined;
     const sender = scope?.kind === 'member' ? scope.partnerId : detailActorId(root);
@@ -697,25 +692,24 @@ export const yaohuoNotificationAdapter = {
     const recipient = sender ?? item.actor.id;
     if (!positiveId(recipient)) throw new Error('无法核对妖火私信收件人');
     let form = messageReplyForm(root, page.url, recipient);
-    let ajax = true;
+    const ajax = Boolean(form);
+    let referer = page.url;
     if (!form) {
       const replyUrl = messageReplyLink(root, page.url, recipient);
       if (!replyUrl) throw new Error('妖火私信回复表单未找到');
-      page = await fetchYaohuoHtml(replyUrl, options.fetcher, {
-        signal: options.signal,
-        timeoutMs: options.timeoutMs
-      });
+      const reply = await read(replyUrl);
+      referer = reply.page.url;
+      const target = new URL(referer);
       if (
-        !/^\/bbs\/messagelist_add\.aspx$/i.test(new URL(page.url).pathname) ||
-        recipientValues(new URL(page.url).searchParams).some((id) => id !== recipient)
+        !/^\/bbs\/messagelist_add\.aspx$/i.test(target.pathname) ||
+        recipientValues(target.searchParams).some((id) => id !== recipient)
       )
         throw new Error('妖火私信收件人与当前会话不一致');
-      form = messageReplyForm(parseHtml(page.html), page.url, recipient);
-      ajax = false;
+      form = messageReplyForm(reply.root, referer, recipient);
     }
     if (!form) throw new Error('妖火私信回复表单未找到');
     const result = await runYaohuoAction({
-      request: buildYaohuoMessageReplyRequest({ ...form, content, ajax, referer: page.url }),
+      request: buildYaohuoMessageReplyRequest({ ...form, content, ajax, referer }),
       fetcher: options.fetcher,
       signal: options.signal,
       timeoutMs: options.timeoutMs

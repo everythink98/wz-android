@@ -108,10 +108,8 @@ export function collectSourceResults<T extends { errors?: SourceErrors }>(
   return { errors, facts, fulfilled };
 }
 
-export function dispatchSourceRead<T>(source: Source, handlers: Partial<Record<Source, () => Promise<T>>>): Promise<T> {
-  const handler = handlers[source];
-  if (!handler) throw new Error('来源不支持');
-  return handler();
+export function unsupportedSourceRead(_source: never): never {
+  throw new Error('来源不支持');
 }
 
 export function unavailableSourceRead(source: Source) {

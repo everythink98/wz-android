@@ -267,8 +267,9 @@ export function textContentFromHtml(
   const inlineSeparator = preserveInlineText ? '' : ' ';
   return transformHtmlSegments(
     String(value || ''),
-    (segment) => decodeHtmlEntities(segment),
+    decodeHtmlEntities,
     (tag) => {
+      if (!includeImageAlt && !preserveInlineText) return ' ';
       const tagMatch = tag.match(/^<(\/?)([A-Za-z][A-Za-z0-9:-]*)/);
       if (!tagMatch) return inlineSeparator;
       const closing = tagMatch[1] === '/';
@@ -285,15 +286,21 @@ export function textContentFromHtml(
     .trim();
 }
 
-export function textExcerptFromPlainText(value: unknown, maxLength = 120) {
-  const text = String(value ?? '')
-    .replace(/\s+/g, ' ')
-    .trim();
+function truncateExcerpt(text: string, maxLength: number) {
   return text.length > maxLength ? `${text.slice(0, maxLength).trim()}...` : text;
 }
 
+export function textExcerptFromPlainText(value: unknown, maxLength = 120) {
+  return truncateExcerpt(
+    String(value ?? '')
+      .replace(/\s+/g, ' ')
+      .trim(),
+    maxLength
+  );
+}
+
 export function textExcerpt(value: unknown, maxLength = 120) {
-  return textExcerptFromPlainText(textContentFromHtml(value), maxLength);
+  return truncateExcerpt(textContentFromHtml(value), maxLength);
 }
 
 const HTML_BLOCK_TEXT_ELEMENTS = {
@@ -366,6 +373,30 @@ export function parseForumContentHtml(value: unknown) {
   return parseForumDocument(value, HTML_BLOCK_TEXT_ELEMENTS, contentBlockTags);
 }
 
+// Use for selectors that test a single element during one read-only pass. The parser's
+// closest() searches the ancestor chain repeatedly and excludes the parentless root.
+export function createClosestElementLookup(selector: string) {
+  const known = new WeakMap<HTMLElement, HTMLElement | null>();
+  return (node: HTMLElement) => {
+    let match = known.get(node);
+    if (match !== undefined) return match;
+    const path: HTMLElement[] = [];
+    while (node.parentNode) {
+      path.push(node);
+      if (node.matches(selector)) {
+        match = node;
+        break;
+      }
+      node = node.parentNode;
+      match = known.get(node);
+      if (match !== undefined) break;
+    }
+    const result = match ?? null;
+    for (const visited of path) known.set(visited, result);
+    return result;
+  };
+}
+
 // Reuse the node's native parser options without copying or replacing its existing siblings.
 export function forumElementReplacementNodes(node: HTMLElement, html: string): Node[] {
   const previous = node.childNodes;
@@ -381,7 +412,6 @@ export function forumElementReplacementNodes(node: HTMLElement, html: string): N
   }
 }
 
-// A cleanup phase consumes each selected subtree, then rewrites each affected sibling array once.
 export function transformForumElements(
   root: HTMLElement,
   selected: readonly HTMLElement[],
@@ -389,12 +419,17 @@ export function transformForumElements(
 ) {
   if (!selected.length) return;
   const candidates = new Set(selected);
+  transformForumDescendants(root, (node) => (candidates.has(node) ? transform(node) : undefined));
+}
+
+// A replacement consumes its whole subtree. Apply changes after traversal, once per parent.
+export function transformForumDescendants(root: HTMLElement, transform: (node: HTMLElement) => Node[] | undefined) {
   const replacements = new Map<HTMLElement, Map<Node, Node[]>>();
   const pending: Node[] = [...root.childNodes].reverse();
   while (pending.length) {
     const node = pending.pop();
     if (!(node instanceof HTMLElement)) continue;
-    const content = candidates.has(node) ? transform(node) : undefined;
+    const content = transform(node);
     if (content !== undefined && node.parentNode) {
       const parent = node.parentNode;
       let changes = replacements.get(parent);
@@ -408,13 +443,20 @@ export function transformForumElements(
     for (let index = node.childNodes.length - 1; index >= 0; index--) pending.push(node.childNodes[index]);
   }
   for (const [parent, changes] of replacements) {
-    parent.childNodes = parent.childNodes.flatMap((node) => {
+    const children: Node[] = [];
+    parent.childNodes.forEach((node) => {
       const content = changes.get(node);
-      if (content === undefined) return [node];
+      if (content === undefined) {
+        children.push(node);
+        return;
+      }
       node.parentNode = null;
-      for (const replacement of content) replacement.parentNode = parent;
-      return content;
+      for (const replacement of content) {
+        replacement.parentNode = parent;
+        children.push(replacement);
+      }
     });
+    parent.childNodes = children;
   }
 }
 
@@ -521,6 +563,24 @@ export function elementText(element: HTMLElement | null | undefined) {
 export type ForumTextTape = { readonly text: string; readonly nonWhitespacePrefix: Uint32Array };
 export type ForumTextSegment = { readonly tape: ForumTextTape; readonly start: number; readonly end: number };
 
+function forumTextTape(text: string): ForumTextTape {
+  // Range-only readers need the decoded text but never query whitespace counts.
+  let counts: Uint32Array | undefined;
+  return {
+    text,
+    get nonWhitespacePrefix() {
+      if (counts) return counts;
+      const prefix = new Uint32Array(text.length + 1);
+      const whitespace = /\s/;
+      for (let offset = 0; offset < text.length; offset++) {
+        prefix[offset + 1] = prefix[offset] + Number(!whitespace.test(text[offset]));
+      }
+      counts = prefix;
+      return prefix;
+    }
+  };
+}
+
 // The tape is immutable for one cleanup phase, including separately queried children inserted beneath br.
 function createForumTextSnapshot(
   root: HTMLElement,
@@ -554,11 +614,7 @@ function createForumTextSnapshot(
       inheritedExclusion
     );
   }
-  const text = parts.join('');
-  const nonWhitespacePrefix = new Uint32Array(text.length + 1);
-  for (let offset = 0; offset < text.length; offset++)
-    nonWhitespacePrefix[offset + 1] = nonWhitespacePrefix[offset] + Number(!/\s/.test(text[offset]));
-  const tape: ForumTextTape = { text, nonWhitespacePrefix };
+  const tape = forumTextTape(parts.join(''));
   return {
     nodes: intervals.keys(),
     excludes: (node: HTMLElement) => excludedNodes.has(node),
@@ -600,9 +656,10 @@ export function createForumTextIndex(root: HTMLElement, excludedElements?: Reado
   return {
     range,
     hasText(node: HTMLElement) {
-      return range(node).some(
-        ({ tape, start, end }) => tape.nonWhitespacePrefix[end] > tape.nonWhitespacePrefix[start]
-      );
+      return range(node).some(({ tape, start, end }) => {
+        const counts = tape.nonWhitespacePrefix;
+        return counts[end] > counts[start];
+      });
     }
   };
 }

@@ -5,8 +5,9 @@ import { WebView } from 'react-native-webview';
 import { LoginWebViewAction, LoginWebViewModal } from '@/ui/navigation/LoginWebViewModal';
 import type { LoginNavigationRequest } from '@/domain/session/loginNavigation';
 import { linuxDoCreditAuthScript } from '@/platform/network/linuxDoCreditAuthScript';
+import { initializeRef } from '@/ui/hooks/initializeRef';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
-import type { AccountHostStyles } from '../accountHostStyles';
+import { hiddenBrowserStyles, type AccountHostStyles } from '../accountHostStyles';
 import type { useLinuxDoCreditAuthController } from '../useLinuxDoCreditAuthController';
 import { useWebViewLoadDeadline } from './useWebViewLoadDeadline';
 
@@ -125,14 +126,14 @@ export function LinuxDoCreditAuthModal({ panel, styles, webViewBlockMessage }: C
     return webViewBlockMessage ? null : (
       <View
         pointerEvents="none"
-        style={styles.hiddenBrowserWebViewHost}
+        style={hiddenBrowserStyles.host}
         accessibilityElementsHidden
         importantForAccessibility="no-hide-descendants"
       >
         <WebView
           testID="linuxdo-credit-silent-webview"
-          style={styles.hiddenBrowserWebView}
-          containerStyle={styles.hiddenBrowserWebView}
+          style={hiddenBrowserStyles.webView}
+          containerStyle={hiddenBrowserStyles.webView}
           ref={panel.webViewRef}
           source={{ uri: CREDIT_HOME_URL }}
           userAgent={document.userAgent}
@@ -156,7 +157,7 @@ export function LinuxDoCreditAuthModal({ panel, styles, webViewBlockMessage }: C
               failSilent(document.generation);
           }}
           onRenderProcessGone={() => failSilent(document.generation)}
-          renderError={() => <View style={styles.webViewErrorPlaceholder} />}
+          renderError={() => <View style={styles.webView} />}
         />
       </View>
     );
@@ -172,9 +173,9 @@ export function LinuxDoCreditAuthModal({ panel, styles, webViewBlockMessage }: C
 }
 
 function ManualCreditAuthModal({ panel, styles, webViewBlockMessage }: CreditAuthModalProps) {
-  const [snapshot, setSnapshot] = useState(() => projectCreditPage(createCreditWebViewDocumentState(0)));
   const activePage = useRef<CreditWebViewPage>(null);
-  if (!activePage.current) activePage.current = createCreditWebViewDocumentState(0);
+  initializeRef(activePage, () => createCreditWebViewDocumentState(0));
+  const [snapshot, setSnapshot] = useState(() => projectCreditPage(activePage.current));
   const mounted = panel.visible && Boolean(panel.document) && !webViewBlockMessage;
   const active = useCommittedRef(mounted);
   useLayoutEffect(
@@ -481,7 +482,7 @@ function ManualCreditAuthModal({ panel, styles, webViewBlockMessage }: CreditAut
             activePage.current = next;
             setSnapshot(projectCreditPage(next));
           }}
-          renderError={() => <View style={styles.webViewErrorPlaceholder} />}
+          renderError={() => <View style={styles.webView} />}
         />
       ) : null}
     </LoginWebViewModal>

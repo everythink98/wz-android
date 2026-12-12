@@ -126,8 +126,8 @@ export function useNetworkProxyRuntime({
   const notifyRef = useRef(notify);
   const loadPromiseRef = useRef<Promise<void>>(RESOLVED_VOID_PROMISE);
   const proxyApplyQueueRef = useRef<Promise<void>>(RESOLVED_VOID_PROMISE);
-  const networkModeQueueRef = useRef(createKeyedSerialRunner<null>('after-reaction'));
-  const proxySaveQueueRef = useRef(createKeyedSerialRunner<null>());
+  const [networkModeQueue] = useState(() => createKeyedSerialRunner<null>('after-reaction'));
+  const [proxySaveQueue] = useState(() => createKeyedSerialRunner<null>());
   const ownerRef = useRef<AbortController | null>(null);
   const bootstrapReadRef = useRef<Promise<NetworkProxyState> | null>(null);
   if (!ownerRef.current) ownerRef.current = new AbortController();
@@ -276,7 +276,7 @@ export function useNetworkProxyRuntime({
       options?: { resetInvalid?: boolean; retryActiveId?: string }
     ) => {
       const owner = requireNetworkProxyOwner(ownerRef.current);
-      const task = proxySaveQueueRef.current.run(null, async () => {
+      return proxySaveQueue.run(null, async () => {
         requireNetworkProxyOwner(owner);
         await loadPromiseRef.current;
         requireNetworkProxyOwner(owner);
@@ -329,15 +329,14 @@ export function useNetworkProxyRuntime({
           throw error;
         }
       });
-      return task;
     },
-    [setApplyState]
+    [proxySaveQueue, setApplyState]
   );
 
   const setNetworkMode = useCallback(
     (mode: NetworkMode) => {
       const owner = requireNetworkProxyOwner(ownerRef.current);
-      return networkModeQueueRef.current.run(null, async () => {
+      return networkModeQueue.run(null, async () => {
         requireNetworkProxyOwner(owner);
         const trace = beginDiagnosticTrace('proxy', 'set-mode', { isEnabled: mode !== 'system' });
         try {
@@ -376,7 +375,7 @@ export function useNetworkProxyRuntime({
         }
       });
     },
-    [applyPersistedProxyState, replaceProxyState]
+    [applyPersistedProxyState, networkModeQueue, replaceProxyState]
   );
 
   const upsertProxyProfile = useCallback(

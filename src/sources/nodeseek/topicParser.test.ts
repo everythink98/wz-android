@@ -5,6 +5,7 @@ import { ACCESS_REQUIREMENT_NOTICE_PATTERN_SOURCE } from '@/domain/forum/accessR
 import { parseNodeSeekPageDocument } from './protocol';
 import { withHtmlDecodedInputBudget, withHtmlWorkBudget } from '../../../tests/helpers/htmlWorkBudget';
 import {
+  mergeRenderedNodeSeekReplies,
   mergeRenderedNodeSeekTopic,
   normalizePostData,
   normalizeRenderedNodeSeekPollRoot,
@@ -13,6 +14,33 @@ import {
 } from './topicParser';
 
 describe('rendered nested reply rows', () => {
+  it('matches by ID before floor and never borrows Markdown from a conflicting ID', () => {
+    const row = { author: 'a', contentHtml: '<p>body</p>', createdAt: '' };
+    const merged = mergeRenderedNodeSeekReplies(
+      [
+        { ...row, floor: 1, commentId: 30 },
+        { ...row, floor: 1, commentId: 40 },
+        { ...row, floor: 1 },
+        { ...row, floor: 3, commentId: 60 },
+        row
+      ],
+      [
+        { ...row, floor: 1, commentId: 10, contentMarkdown: 'first on floor 1' },
+        { ...row, floor: 1, contentMarkdown: 'no ID' },
+        { ...row, floor: 3, commentId: 30, contentMarkdown: 'exact ID' }
+      ],
+      30
+    );
+    expect(merged.map((reply) => reply.contentMarkdown)).toEqual([
+      'exact ID',
+      'no ID',
+      'first on floor 1',
+      undefined,
+      undefined
+    ]);
+    expect(merged.map((reply) => reply.floor)).toEqual([1, 1, 1, 3, 35]);
+  });
+
   it.each(['', '<div class="loading"><br></div>'])(
     'keeps the matched embedded reply when its rendered row is still an empty shell (%s)',
     (shell) => {

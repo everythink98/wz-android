@@ -31,8 +31,7 @@ type LinuxDoLevelRequest = { epoch: number; readPlanScope: string } & (
 
 export function useAccountController({
   checkingRequestIdRef,
-  clearLinuxDoLoginState,
-  clearNodeSeekLoginState,
+  clearLoginState,
   commitNodeSeekWebViewUserAgent,
   isAccountCenterFocused,
   sessionEpochs,
@@ -51,8 +50,7 @@ export function useAccountController({
   webViewRef
 }: {
   checkingRequestIdRef: Ref<number>;
-  clearLinuxDoLoginState: () => Promise<boolean>;
-  clearNodeSeekLoginState: () => Promise<boolean>;
+  clearLoginState: (site: 'linuxdo' | 'nodeseek') => Promise<boolean>;
   commitNodeSeekWebViewUserAgent: (userAgent: string) => void;
   isAccountCenterFocused?: () => boolean;
   sessionEpochs: ForumSessionEpochs;
@@ -352,7 +350,7 @@ export function useAccountController({
 
   const clearLogin = useCallback(async () => {
     try {
-      if (!(await clearNodeSeekLoginState())) {
+      if (!(await clearLoginState('nodeseek'))) {
         return;
       }
       webViewRef.current?.reload();
@@ -360,11 +358,11 @@ export function useAccountController({
     } catch (error) {
       notify(errorMessage(error));
     }
-  }, [clearNodeSeekLoginState, notify, webViewRef]);
+  }, [clearLoginState, notify, webViewRef]);
 
   const clearLinuxDoCookie = useCallback(async () => {
     try {
-      if (!(await clearLinuxDoLoginState())) {
+      if (!(await clearLoginState('linuxdo'))) {
         return;
       }
       resetLinuxDoLevelState();
@@ -373,7 +371,7 @@ export function useAccountController({
     } catch (error) {
       notify(errorMessage(error));
     }
-  }, [clearLinuxDoLoginState, notify, resetLinuxDoLevelState, resetLinuxDoWebView]);
+  }, [clearLoginState, notify, resetLinuxDoLevelState, resetLinuxDoWebView]);
 
   const refreshLinuxDoLevel = useCallback(() => {
     if (

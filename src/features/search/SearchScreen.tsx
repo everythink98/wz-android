@@ -32,7 +32,7 @@ import {
 import { FlashList, type FlashListRef, type ListRenderItem } from '@shopify/flash-list';
 import { ChevronRight, ExternalLink, History, Search, Sparkles, X } from 'lucide-react-native';
 import type { FeedSource, SearchTopic, Source, Topic } from '@/domain/forum/models';
-import { sourceLabel } from '@/domain/forum/presentation';
+import { sourceFilterItems } from '@/domain/forum/presentation';
 import {
   buildSearchListItems,
   searchGroupEmptyText,
@@ -255,13 +255,7 @@ export const SearchScreen = memo(function SearchScreen({
   const internalListRef = useRef<FlashListRef<SearchListItem> | null>(null);
   const bottomBarHeight = useContext(BottomTabBarHeightContext) ?? 0;
   const listRef = scrollRef || internalListRef;
-  const enabledSearchSourceItems = useMemo(
-    () => [
-      { value: 'all' as const, label: '全部' },
-      ...expectedSearchSources.map((source) => ({ value: source, label: sourceLabel(source) }))
-    ],
-    [expectedSearchSources]
-  );
+  const enabledSearchSourceItems = useMemo(() => sourceFilterItems(expectedSearchSources), [expectedSearchSources]);
   const allSourcesDisabled = expectedSearchSources.length === 0;
   const visibleSearchSource =
     searchSource === 'all' || expectedSearchSources.includes(searchSource) ? searchSource : 'all';

@@ -184,15 +184,8 @@ function nodeSeekSignatureContent(signature: unknown) {
   });
 }
 
-export function extractNodeSeekVoteIds(...values: unknown[]) {
-  const ids = new Set<string>();
-  values.forEach((value) => {
-    const html = String(value || '');
-    if (!/nsapp:\/\/vote\?id=/i.test(html)) return;
-    const root = parseHtml(html);
-    normalizeNodeSeekVoteMarkers(root, []).forEach((id) => ids.add(id));
-  });
-  return [...ids];
+export function extractNodeSeekVoteIds(html: string) {
+  return /nsapp:\/\/vote\?id=/i.test(html) ? normalizeNodeSeekVoteMarkers(parseHtml(html), []) : [];
 }
 
 function nodeSeekElementHasAttribute(element: HTMLElement, name: string) {
@@ -742,18 +735,30 @@ export function mergeNodeSeekPolls(...groups: (readonly TopicPoll[] | undefined)
   return polls.length ? polls : undefined;
 }
 
+export function prepareNodeSeekReplyWithPolls(reply: Reply, polls?: TopicPoll[]) {
+  if (!polls?.length) return reply;
+  const preparedContent = prepareNodeSeekForumContent(reply.contentHtml, { polls, role: 'reply' });
+  return { ...reply, contentHtml: preparedContent.contentHtml, polls, preparedContent };
+}
+
 /** Add newly resolved links to the current bodies without replacing concurrent votes, edits or other reply fields. */
-export function fillNodeSeekReplyPolls(replies: Reply[], resolved: readonly TopicPoll[]) {
-  const byId = new Map(resolved.flatMap((poll) => (poll.id ? [[poll.id, poll] as const] : [])));
+export function fillNodeSeekReplyPolls(replies: Reply[], loaded: readonly Reply[], requestedIds: readonly string[]) {
+  const requested = new Set(requestedIds);
+  const byId = new Map<string, TopicPoll>();
+  for (const { polls } of loaded) {
+    if (!polls) continue;
+    for (const poll of polls) {
+      if (poll.id && requested.has(poll.id)) byId.set(poll.id, poll);
+    }
+  }
+  if (!byId.size) return replies.slice();
   return replies.map((reply) => {
     const missing = extractNodeSeekVoteIds(reply.contentHtml).flatMap((id) => {
       const poll = byId.get(id);
       return poll && !reply.polls?.some((known) => known.id === id) ? [poll] : [];
     });
     if (!missing.length) return reply;
-    const polls = mergeNodeSeekPolls(reply.polls, missing);
-    const preparedContent = prepareNodeSeekForumContent(reply.contentHtml, { polls, role: 'reply' });
-    return { ...reply, contentHtml: preparedContent.contentHtml, polls, preparedContent };
+    return prepareNodeSeekReplyWithPolls(reply, mergeNodeSeekPolls(reply.polls, missing));
   });
 }
 
@@ -761,87 +766,82 @@ export function normalizeReplies(
   comments: unknown[],
   {
     skipFirst,
-    start = 0,
     floorOffset = 0,
     contentOverrides = [],
     skipUnmatchedContent = false,
     lockedForEdit = false
   }: {
     skipFirst: boolean;
-    start?: number;
     floorOffset?: number;
     contentOverrides?: readonly Reply[];
     skipUnmatchedContent?: boolean;
     lockedForEdit?: boolean;
   }
-) {
-  const source = skipFirst ? comments.slice(1) : comments;
-  const overridesByCommentId = new Map(
-    contentOverrides.flatMap((reply) => (reply.commentId ? [[reply.commentId, reply] as const] : []))
-  );
-  const overridesByFloor = new Map(
-    contentOverrides.flatMap((reply) => (reply.floor ? [[reply.floor, reply] as const] : []))
-  );
-  return source
-    .slice(start)
-    .filter(isRecord)
-    .map((comment, index) => {
-      const poster = isRecord(comment.poster) ? comment.poster : {};
-      const authorId = nodeSeekEmbeddedUserId(poster);
-      const authorUrl = absoluteUrl(poster.profile, BASE_URL) || (authorId ? nodeSeekSpaceUrl(authorId) : undefined);
-      const authorLevelLabel = nodeSeekRoleLabel(poster);
-      const rawMarkdown = typeof comment.markdown === 'string' ? comment.markdown : '';
-      const contentMarkdown = nodeSeekEditableMarkdown(rawMarkdown, comment.content);
-      const floorIndex = optionalInteger(comment.floorIndex ?? comment.floor);
-      const floor = floorIndex ?? floorOffset + start + index + 1;
-      const commentId = nodeSeekPositiveId(comment.commentId);
-      const onSameFloor = overridesByFloor.get(floor);
-      const contentOverride =
-        (commentId ? overridesByCommentId.get(commentId) : undefined) ||
-        (!commentId || !onSameFloor?.commentId ? onSameFloor : undefined);
-      const renderedBody = nodeSeekReplyHasBody(contentOverride);
-      const preparedContent = renderedBody
-        ? contentOverride?.preparedContent
-        : skipUnmatchedContent && !contentOverride
-          ? undefined
-          : nodeSeekDisplayContent(comment.content, rawMarkdown);
-      const preparedSignature =
-        contentOverride?.preparedSignature ||
-        (skipUnmatchedContent && !contentOverride ? undefined : nodeSeekSignatureContent(comment.signature));
-      const contentHtml = (renderedBody ? contentOverride?.contentHtml : preparedContent?.contentHtml) || '';
-      const signatureHtml = contentOverride?.signatureHtml || preparedSignature?.contentHtml;
-      return {
-        author: String(poster.name || ''),
-        authorAvatar: absoluteUrl(poster.avatar, BASE_URL),
-        authorId: authorId || undefined,
-        authorUrl,
-        ...(authorLevelLabel ? { authorLevelLabel } : {}),
-        contentHtml,
-        ...(preparedContent ? { preparedContent } : {}),
-        ...(contentMarkdown ? { contentMarkdown } : {}),
-        createdAt: toIsoString(isRecord(comment.time) ? comment.time.createdDate : comment.createdDate),
-        floor,
-        commentId,
-        upvoteCount: optionalInteger(comment.upvoteCount),
-        likeCount: optionalInteger(comment.likeCount),
-        dislikeCount: optionalInteger(comment.dislikeCount),
-        upvoted: optionalBoolean(comment.upvoted),
-        liked: optionalBoolean(comment.liked),
-        disliked: optionalBoolean(comment.disliked),
-        ...(poster.isMe === true
-          ? { canEdit: !lockedForEdit, canLike: false }
-          : poster.isMe === false
-            ? { canEdit: false }
-            : lockedForEdit
-              ? { canEdit: false }
-              : {}),
-        isOp: poster.isOp === true || String(poster.info || '').trim() === '楼主' || undefined,
-        hot: comment.hot === true || undefined,
-        pinned: comment.pined === true || comment.pinned === true || undefined,
-        signatureHtml,
-        ...(preparedSignature ? { preparedSignature } : {})
-      };
+): Reply[] {
+  const overridesByCommentId = new Map<number, Reply>();
+  const overridesByFloor = new Map<number, Reply>();
+  for (const reply of contentOverrides) {
+    if (reply.commentId) overridesByCommentId.set(reply.commentId, reply);
+    if (reply.floor) overridesByFloor.set(reply.floor, reply);
+  }
+  const replies: Reply[] = [];
+  for (let index = skipFirst ? 1 : 0; index < comments.length; index++) {
+    const comment = comments[index];
+    if (!isRecord(comment)) continue;
+    const poster = isRecord(comment.poster) ? comment.poster : {};
+    const authorId = nodeSeekEmbeddedUserId(poster);
+    const authorUrl = absoluteUrl(poster.profile, BASE_URL) || (authorId ? nodeSeekSpaceUrl(authorId) : undefined);
+    const authorLevelLabel = nodeSeekRoleLabel(poster);
+    const rawMarkdown = typeof comment.markdown === 'string' ? comment.markdown : '';
+    const contentMarkdown = nodeSeekEditableMarkdown(rawMarkdown, comment.content);
+    const floor = optionalInteger(comment.floorIndex ?? comment.floor) ?? floorOffset + replies.length + 1;
+    const commentId = nodeSeekPositiveId(comment.commentId);
+    const onSameFloor = overridesByFloor.get(floor);
+    const contentOverride =
+      (commentId ? overridesByCommentId.get(commentId) : undefined) ||
+      (!commentId || !onSameFloor?.commentId ? onSameFloor : undefined);
+    const renderedBody = nodeSeekReplyHasBody(contentOverride);
+    const skipContent = skipUnmatchedContent && !contentOverride;
+    const preparedContent = renderedBody
+      ? contentOverride?.preparedContent
+      : skipContent
+        ? undefined
+        : nodeSeekDisplayContent(comment.content, rawMarkdown);
+    const preparedSignature =
+      contentOverride?.preparedSignature || (skipContent ? undefined : nodeSeekSignatureContent(comment.signature));
+    const contentHtml = (renderedBody ? contentOverride?.contentHtml : preparedContent?.contentHtml) || '';
+    const signatureHtml = contentOverride?.signatureHtml || preparedSignature?.contentHtml;
+    replies.push({
+      author: String(poster.name || ''),
+      authorAvatar: absoluteUrl(poster.avatar, BASE_URL),
+      authorId: authorId || undefined,
+      authorUrl,
+      ...(authorLevelLabel ? { authorLevelLabel } : {}),
+      contentHtml,
+      ...(preparedContent ? { preparedContent } : {}),
+      ...(contentMarkdown ? { contentMarkdown } : {}),
+      createdAt: toIsoString(isRecord(comment.time) ? comment.time.createdDate : comment.createdDate),
+      floor,
+      commentId,
+      upvoteCount: optionalInteger(comment.upvoteCount),
+      likeCount: optionalInteger(comment.likeCount),
+      dislikeCount: optionalInteger(comment.dislikeCount),
+      upvoted: optionalBoolean(comment.upvoted),
+      liked: optionalBoolean(comment.liked),
+      disliked: optionalBoolean(comment.disliked),
+      ...(poster.isMe === true
+        ? { canEdit: !lockedForEdit, canLike: false }
+        : poster.isMe === false || lockedForEdit
+          ? { canEdit: false }
+          : {}),
+      isOp: poster.isOp === true || String(poster.info || '').trim() === '楼主' || undefined,
+      hot: comment.hot === true || undefined,
+      pinned: comment.pined === true || comment.pinned === true || undefined,
+      signatureHtml,
+      ...(preparedSignature ? { preparedSignature } : {})
     });
+  }
+  return replies;
 }
 
 export function normalizePostData(
@@ -995,33 +995,33 @@ export function mergeRenderedNodeSeekReply(rendered: Reply, embedded?: Reply): R
   };
 }
 
-export function matchingEmbeddedNodeSeekReply(reply: Reply, embeddedReplies: Reply[]) {
-  const sameId = reply.commentId && embeddedReplies.find((item) => item.commentId === reply.commentId);
-  return (
-    sameId ||
-    embeddedReplies.find((item) =>
-      Boolean(reply.floor && item.floor === reply.floor && (!item.commentId || !reply.commentId))
-    )
-  );
-}
+export function mergeRenderedNodeSeekReplies(rendered: Reply[], embedded: Reply[], floorOffset: number) {
+  const byId = new Map<number, Reply>();
+  const byFloor = new Map<number, Reply>();
+  const withoutIdByFloor = new Map<number, Reply>();
+  // Keep the first match. A floor can bridge a missing ID but never two different IDs.
+  for (const reply of embedded) {
+    const { commentId, floor } = reply;
+    if (commentId && !byId.has(commentId)) byId.set(commentId, reply);
+    if (!floor) continue;
+    if (!byFloor.has(floor)) byFloor.set(floor, reply);
+    if (!commentId && !withoutIdByFloor.has(floor)) withoutIdByFloor.set(floor, reply);
+  }
 
-export function withNodeSeekFallbackFloors(replies: Reply[], offset: number) {
-  return replies.map((reply, index) => (reply.floor === undefined ? { ...reply, floor: offset + index + 1 } : reply));
+  return rendered.map((reply, index) => {
+    const { commentId, floor } = reply;
+    const floors = commentId ? withoutIdByFloor : byFloor;
+    const match = (commentId && byId.get(commentId)) || (floor ? floors.get(floor) : undefined);
+    const merged = mergeRenderedNodeSeekReply(reply, match);
+    return merged.floor === undefined ? { ...merged, floor: floorOffset + index + 1 } : merged;
+  });
 }
 
 export function mergeRenderedNodeSeekTopic(rendered: TopicDetail, embedded?: TopicDetail): TopicDetail {
-  const renderedReplies = rendered.replies;
-  if (!embedded) {
-    return { ...rendered, replies: withNodeSeekFallbackFloors(renderedReplies, 0) };
-  }
-  const replies = renderedReplies.length
-    ? withNodeSeekFallbackFloors(
-        renderedReplies.map((reply) =>
-          mergeRenderedNodeSeekReply(reply, matchingEmbeddedNodeSeekReply(reply, embedded.replies))
-        ),
-        0
-      )
-    : embedded.replies;
+  const replies = rendered.replies.length
+    ? mergeRenderedNodeSeekReplies(rendered.replies, embedded?.replies ?? [], 0)
+    : (embedded?.replies ?? []);
+  if (!embedded) return { ...rendered, replies };
   const useRenderedCursor = Boolean(rendered.replies.length && rendered.replyHasMore);
   const replyHasMore = useRenderedCursor || Boolean(embedded.replyHasMore);
   return {

@@ -4,6 +4,8 @@ import type { ForumNotification } from '@/domain/notifications/models';
 import {
   commitNotificationSourceRetry,
   findNotificationSourceRetryTarget,
+  notificationPageFeedback,
+  previousAggregateSourcePage,
   resolveNotificationNextPage,
   retainNotificationSourceChains,
   type NotificationListPage,
@@ -11,6 +13,85 @@ import {
 } from './notificationPagination';
 
 describe('notification pagination', () => {
+  it.each(['all', 'linuxdo'] as const)('locates a late cursor cycle in %s without rescanning earlier pages', (list) => {
+    const count = 256;
+    let reads = 0;
+    const pageParams: NotificationPageParam[] = Array.from({ length: count }, (_, index) => ({
+      get allCursors() {
+        reads++;
+        return index ? { linuxdo: String(index) } : undefined;
+      },
+      get sourceCursor() {
+        reads++;
+        return index ? String(index) : undefined;
+      }
+    }));
+    const pages: NotificationListPage[] = pageParams.map((_, index) => {
+      const next = index === count - 1 ? '7' : String(index + 1);
+      return {
+        items: [],
+        errors: {},
+        hasMore: true,
+        nextPage: list === 'all' ? { allCursors: { linuxdo: next } } : { sourceCursor: next }
+      };
+    });
+
+    const target = findNotificationSourceRetryTarget({ pages, pageParams }, list, 'linuxdo');
+    expect(target).toMatchObject({ pageIndex: count - 1, cursor: String(count - 1) });
+    expect(reads).toBeLessThanOrEqual(2 * count);
+    reads = 0;
+    const feedback = notificationPageFeedback({ pages, pageParams }, list);
+    expect(Object.keys(feedback.errors)).toEqual(['linuxdo']);
+    expect(reads).toBeLessThanOrEqual(2 * notificationSources.length * count);
+  });
+
+  it('shows the latest site error but retries a retained refresh before an earlier cursor cycle', () => {
+    const error = { kind: 'login-expired' as const, message: '请登录' };
+    const page = (cursor: string): NotificationListPage => ({
+      items: [],
+      errors: {},
+      nextPage: { allCursors: { linuxdo: cursor } },
+      hasMore: true
+    });
+    const data = {
+      pages: [
+        { ...page('A'), historyNotices: { linuxdo: '旧提示', yaohuo: '另一站提示' } },
+        page('A'),
+        {
+          ...page('B'),
+          errors: { linuxdo: error },
+          historyNotices: { linuxdo: '新提示' },
+          retryTargets: { linuxdo: { cursor: 'retry', seq: 9 } }
+        }
+      ],
+      pageParams: [{}, { allCursors: { linuxdo: 'A' } }, { allCursors: { linuxdo: 'old' } }]
+    };
+
+    expect(notificationPageFeedback(data, 'all')).toEqual({
+      errors: { linuxdo: error },
+      historyNotices: { linuxdo: '新提示', yaohuo: '另一站提示' }
+    });
+    expect(findNotificationSourceRetryTarget(data, 'all', 'linuxdo')).toMatchObject({
+      pageIndex: 2,
+      cursor: 'retry',
+      retainedFailure: { seq: 9 }
+    });
+  });
+
+  it('restores an exact aggregate page before falling back to a matching source cursor', () => {
+    const pageParams = [
+      {},
+      { allCursors: { linuxdo: 'A', yaohuo: '1' } },
+      { allCursors: { linuxdo: 'A', yaohuo: '2' } }
+    ];
+    const pages = pageParams.map(() => ({ items: [], errors: {}, nextPage: {}, hasMore: false }));
+    const data = { pages, pageParams };
+    expect(previousAggregateSourcePage(data, {}, 'linuxdo')).toBe(pages[0]);
+    expect(previousAggregateSourcePage(data, pageParams[2]!, 'linuxdo')).toBe(pages[2]);
+    expect(previousAggregateSourcePage(data, { allCursors: { linuxdo: 'A' } }, 'linuxdo')).toBe(pages[1]);
+    expect(previousAggregateSourcePage(data, { allCursors: { yaohuo: 'A' } }, 'yaohuo')).toBeUndefined();
+  });
+
   it.each([false, true])('continues a single source only with an unconsumed cursor (hasMore=%s)', (hasMore) => {
     const cursors = [undefined, 'A', 'B'];
     for (const previous of cursors) {

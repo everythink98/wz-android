@@ -28,77 +28,68 @@ const FALLBACK_ACCEPT_LANGUAGE = 'en-US,en;q=0.9';
 const DEFAULT_ACCEPT_LANGUAGE = defaultAcceptLanguage();
 const DEFAULT_REFERRER_POLICY: MediaReferrerPolicy = 'strict-origin-when-cross-origin';
 
-function cleanReferrerUrl(value: unknown) {
+function httpUrl(value: string | URL) {
+  if (!value) return null;
   try {
-    const url = new URL(String(value || '').trim());
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-      return null;
-    }
-    url.username = '';
-    url.password = '';
-    url.hash = '';
-    return url;
+    const url = typeof value === 'string' ? new URL(value.trim()) : value;
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url : null;
   } catch {
     return null;
   }
 }
 
-function referrerForParsedMediaUrls(targetUrl: URL, documentUrl: URL, policy: MediaReferrerPolicy) {
-  const sameOrigin = documentUrl.origin === targetUrl.origin;
-  const downgrade = documentUrl.protocol === 'https:' && targetUrl.protocol === 'http:';
-  const fullReferrer = documentUrl.toString();
-  const originReferrer = `${documentUrl.origin}/`;
-  switch (policy) {
-    case 'no-referrer':
-      return undefined;
-    case 'no-referrer-when-downgrade':
-      return downgrade ? undefined : fullReferrer;
-    case 'origin':
-      return originReferrer;
-    case 'origin-when-cross-origin':
-      return sameOrigin ? fullReferrer : originReferrer;
-    case 'same-origin':
-      return sameOrigin ? fullReferrer : undefined;
-    case 'strict-origin':
-      return downgrade ? undefined : originReferrer;
-    case 'strict-origin-when-cross-origin':
-      return sameOrigin ? fullReferrer : downgrade ? undefined : originReferrer;
-    case 'unsafe-url':
-      return fullReferrer;
+function referrerDocument(value: string) {
+  try {
+    const url = httpUrl(String(value || ''));
+    if (!url) return null;
+    url.username = '';
+    url.password = '';
+    url.hash = '';
+    const origin = url.origin;
+    return { origin, root: `${origin}/`, full: url.toString(), secure: url.protocol === 'https:' };
+  } catch {
+    return null;
   }
 }
 
 export function createImageRequestReferrerResolver(mediaContext: ForumMediaRequestContext | undefined) {
   const context = mediaContext?.referrer;
-  const documentUrl = context ? cleanReferrerUrl(context.documentUrl) : null;
+  const document = context && referrerDocument(context.documentUrl);
   const documentPolicy = normalizeMediaReferrerPolicy(context?.documentPolicy) || DEFAULT_REFERRER_POLICY;
   const contentSource = mediaContext?.contentSource;
   const defaultReferrer =
     !context && contentSource ? `${new URL(sourceCatalog[contentSource].baseUrl).origin}/` : undefined;
   return (url: string | URL, referrerPolicy?: MediaReferrerPolicy) => {
-    const targetUrl = typeof url === 'string' ? cleanReferrerUrl(url) : url;
-    if (!targetUrl || (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:')) return undefined;
-    if (!context) return defaultReferrer;
-    if (!documentUrl) return undefined;
-    return referrerForParsedMediaUrls(
-      targetUrl,
-      documentUrl,
-      normalizeMediaReferrerPolicy(referrerPolicy) || documentPolicy
-    );
+    if (!context) return httpUrl(url) ? defaultReferrer : undefined;
+    if (!document) return undefined;
+    const policy = normalizeMediaReferrerPolicy(referrerPolicy) || documentPolicy;
+    if (policy === 'no-referrer') return undefined;
+    // Only the sanitized document can become a Referer. The target is used for comparisons.
+    const target = httpUrl(url);
+    if (!target) return undefined;
+    const sameOrigin = document.origin === target.origin;
+    const downgrade = document.secure && target.protocol === 'http:';
+    switch (policy) {
+      case 'no-referrer-when-downgrade':
+        return downgrade ? undefined : document.full;
+      case 'origin':
+        return document.root;
+      case 'origin-when-cross-origin':
+        return sameOrigin ? document.full : document.root;
+      case 'same-origin':
+        return sameOrigin ? document.full : undefined;
+      case 'strict-origin':
+        return downgrade ? undefined : document.root;
+      case 'strict-origin-when-cross-origin':
+        return sameOrigin ? document.full : downgrade ? undefined : document.root;
+      case 'unsafe-url':
+        return document.full;
+    }
   };
 }
 
 export function isHttpOrHttpsUrl(url: unknown): boolean {
-  const clean = typeof url === 'string' ? url.trim() : '';
-  if (!clean) {
-    return false;
-  }
-  try {
-    const protocol = new URL(clean).protocol.toLowerCase();
-    return protocol === 'http:' || protocol === 'https:';
-  } catch {
-    return false;
-  }
+  return typeof url === 'string' && httpUrl(url) !== null;
 }
 
 export function normalizeImagePreviewUrl(url: string): string {
@@ -112,10 +103,8 @@ export function imageRequestHeadersForUrl(
 ): Record<string, string> | undefined {
   const clean = normalizeImagePreviewUrl(typeof url === 'string' ? url : '');
   try {
-    const parsed = new URL(clean);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return undefined;
-    }
+    const parsed = httpUrl(clean);
+    if (!parsed) return undefined;
     const headers: Record<string, string> = {
       Accept: IMAGE_ACCEPT,
       'Accept-Language': DEFAULT_ACCEPT_LANGUAGE,

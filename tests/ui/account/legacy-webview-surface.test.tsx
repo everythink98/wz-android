@@ -23,13 +23,15 @@ import { QueryTestWrapper } from '../QueryTestWrapper';
 import { seedLinuxDoAccount } from '../seedLinuxDoAccount';
 import { settleLocalIdentityRestore } from '../settleLocalIdentityRestore';
 
-type MockWebViewRecord = {
-  testID: string;
-  props: Record<string, unknown>;
-  injectJavaScript: jest.Mock<(script: string) => void>;
-};
+import { createLoginWebViewFixture } from './loginWebViewFixture';
 
-let mockMountedWebViews: Map<string, MockWebViewRecord> = new Map();
+const {
+  views: mockMountedWebViews,
+  mount: mockMountWebView,
+  emitWebViewMessage,
+  extractStage1Nonce,
+  extractStage2AttemptId
+} = createLoginWebViewFixture();
 
 jest.mock('react-native-safe-area-context', () => ({
   ...jest.requireActual<typeof import('react-native-safe-area-context')>('react-native-safe-area-context'),
@@ -57,13 +59,7 @@ jest.mock('react-native-webview', () => {
         [injectJavaScript]
       );
       ReactModule.useLayoutEffect(() => {
-        const record: MockWebViewRecord = { testID, props, injectJavaScript };
-        mockMountedWebViews.set(testID, record);
-        return () => {
-          if (mockMountedWebViews.get(testID) === record) {
-            mockMountedWebViews.delete(testID);
-          }
-        };
+        return mockMountWebView(testID, { props, injectJavaScript });
       }, [injectJavaScript, props, testID]);
       return ReactModule.createElement(NativeView, { ...props, testID });
     })
@@ -139,37 +135,6 @@ async function renderUnifiedRuntime(
   };
 }
 
-function emitWebViewMessage(testID: string, url: string, payload: Record<string, unknown>) {
-  const record = mockMountedWebViews.get(testID);
-  if (!record) {
-    throw new Error(`Expected mounted WebView "${testID}", mounted: [${[...mockMountedWebViews.keys()].join(', ')}]`);
-  }
-  const onMessage = record.props.onMessage as
-    ((event: { nativeEvent: { data: string; url: string } }) => void) | undefined;
-  if (!onMessage) {
-    throw new Error(`WebView "${testID}" has no onMessage prop`);
-  }
-  onMessage({ nativeEvent: { url, data: JSON.stringify(payload) } });
-}
-
-function extractStage1Nonce(testID: string): string {
-  const record = mockMountedWebViews.get(testID);
-  if (!record) throw new Error(`Missing Stage 1 WebView ${testID}`);
-  const html = String((record.props.source as { html?: string })?.html || '');
-  const match = /const nonce = ("[^"]+")/.exec(html);
-  if (!match) throw new Error(`Could not extract nonce from ${testID}`);
-  return JSON.parse(match[1]) as string;
-}
-
-function extractStage2AttemptId(testID = 'stage2-clean-submit-webview'): string {
-  const record = mockMountedWebViews.get(testID);
-  if (!record) throw new Error(`Missing Stage 2 WebView ${testID}`);
-  const html = String((record.props.source as { html?: string })?.html || '');
-  const match = /attemptId:\s*("[^"]+")/.exec(html);
-  if (!match) throw new Error(`Could not extract attemptId from ${testID}`);
-  return JSON.parse(match[1]) as string;
-}
-
 let secureStoreGetSpy: jest.SpiedFunction<typeof SecureStore.getItemAsync>;
 let secureStoreDeleteSpy: jest.SpiedFunction<typeof SecureStore.deleteItemAsync>;
 
@@ -177,7 +142,7 @@ beforeEach(async () => {
   await AsyncStorage.clear();
   await AsyncStorage.setItem('account-session.migration.v1', '1');
   appQueryClient.clear();
-  mockMountedWebViews = new Map();
+  mockMountedWebViews.clear();
   secureStoreGetSpy = jest.spyOn(SecureStore, 'getItemAsync').mockResolvedValue(null);
   secureStoreDeleteSpy = jest.spyOn(SecureStore, 'deleteItemAsync').mockResolvedValue(undefined);
   jest.mocked(setLinuxDoCookieResponseBarrier).mockReset().mockResolvedValue(undefined);

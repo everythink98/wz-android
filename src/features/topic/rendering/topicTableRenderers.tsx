@@ -33,7 +33,7 @@ const HORIZONTAL_INTENT_LOCK_DISTANCE = 4;
 
 type TopicTableNode = {
   attributes?: Readonly<Record<string, string | undefined>>;
-  children?: readonly unknown[];
+  children?: readonly TopicTableNode[];
   parent?: TopicTableNode | null;
   tagName?: string | null;
 };
@@ -52,7 +52,7 @@ type TopicTableSemanticIdentity = {
 };
 
 const TopicTableLayoutContext = createContext<{
-  columns: number;
+  cellSpan: (node: TopicTableNode) => number;
   terminalRow: TopicTableNode | null;
   unitWidth: number;
 } | null>(null);
@@ -80,61 +80,54 @@ function normalizedSpan(value: string | undefined, maximum: number) {
   return Math.min(Math.max(Number.parseInt(value, 10), 1), maximum);
 }
 
-function tableColumnCount(table: TopicTableNode) {
-  let maximum = 0;
-  const pending = [...(table.children || [])];
+function tableCells(row: TopicTableNode) {
+  return (row.children || []).filter((child) => {
+    const name = String(child.tagName || '').toLowerCase();
+    return name === 'td' || name === 'th';
+  });
+}
+
+function tableDimensions(table: TopicTableNode, part: ForumContentPart, plannedColumns?: number) {
+  const endsTable = part === 'only' || part === 'last';
+  let terminalRow: TopicTableNode | null = null;
+  let columns = plannedColumns || 1;
+  // Walk backwards. A planned table only needs its final row to assign the bottom border.
+  const pending = plannedColumns && !endsTable ? [] : [...(table.children || [])];
   while (pending.length) {
-    const current = pending.pop() as TopicTableNode;
+    const current = pending.pop()!;
     const tagName = String(current.tagName || '').toLowerCase();
     if (tagName === 'table') continue;
-    if (tagName === 'tr') {
-      const columns = ((current.children || []) as readonly TopicTableNode[]).reduce<number>((total, child) => {
-        const cellTagName = String(child.tagName || '').toLowerCase();
-        return cellTagName === 'td' || cellTagName === 'th'
-          ? total + normalizedSpan(child.attributes?.colspan, MAX_TABLE_COLUMNS)
-          : total;
-      }, 0);
-      maximum = Math.max(maximum, columns);
+    if (tagName !== 'tr') {
+      for (const child of current.children || []) pending.push(child);
       continue;
     }
-    pending.push(...(current.children || []));
+    if (endsTable) terminalRow ??= current;
+    if (plannedColumns) break;
+    let rowColumns = 0;
+    for (const cell of tableCells(current)) rowColumns += normalizedSpan(cell.attributes?.colspan, MAX_TABLE_COLUMNS);
+    columns = Math.max(columns, rowColumns);
+    if (columns >= MAX_TABLE_COLUMNS) break;
   }
-  return Math.min(MAX_TABLE_COLUMNS, Math.max(1, maximum));
+  return { columns: Math.min(MAX_TABLE_COLUMNS, Math.max(1, columns)), terminalRow };
 }
 
-function lastTableRow(table: TopicTableNode) {
-  let lastRow: TopicTableNode | null = null;
-  const visit = (node: TopicTableNode) => {
-    for (const child of (node.children || []) as readonly TopicTableNode[]) {
-      const tagName = String(child.tagName || '').toLowerCase();
-      if (tagName === 'table') continue;
-      if (tagName === 'tr') {
-        lastRow = child;
-        continue;
-      }
-      visit(child);
+function createCellSpanLookup(columns: number) {
+  // Compute a row once per table layout. Reserve one column per cell before distributing extras.
+  const spans = new Map<TopicTableNode, number>();
+  return (node: TopicTableNode) => {
+    const known = spans.get(node);
+    if (known !== undefined) return known;
+    const row = node.parent;
+    if (!row) return normalizedSpan(node.attributes?.colspan, columns);
+    const cells = tableCells(row);
+    let extraColumns = Math.max(0, columns - cells.length);
+    for (const cell of cells) {
+      const span = normalizedSpan(cell.attributes?.colspan, 1 + extraColumns);
+      if (cell.parent === row && !spans.has(cell)) spans.set(cell, span);
+      extraColumns -= span - 1;
     }
+    return spans.get(node) ?? normalizedSpan(node.attributes?.colspan, columns);
   };
-  visit(table);
-  return lastRow;
-}
-
-function tableCellSpan(node: TopicTableNode, columns: number) {
-  const cells = ((node.parent?.children || []) as readonly TopicTableNode[]).filter((child) => {
-    const tagName = String(child.tagName || '').toLowerCase();
-    return tagName === 'td' || tagName === 'th';
-  });
-  const cellIndex = cells.indexOf(node);
-  if (cellIndex < 0) return normalizedSpan(node.attributes?.colspan, columns);
-  let usedColumns = 0;
-  for (let index = 0; index <= cellIndex; index += 1) {
-    const remainingCells = cells.length - index - 1;
-    const availableColumns = Math.max(1, columns - usedColumns - remainingCells);
-    const span = Math.min(normalizedSpan(cells[index]?.attributes?.colspan, columns), availableColumns);
-    if (index === cellIndex) return span;
-    usedColumns += span;
-  }
-  return 1;
 }
 
 function firstFiniteStyleValue(...values: unknown[]) {
@@ -362,7 +355,7 @@ export function createTopicTableRenderers({
     const layout = useContext(TopicTableLayoutContext);
     if (!layout) return <TDefaultRenderer {...props} />;
     const node = props.tnode as TopicTableNode;
-    const width = layout.unitWidth * tableCellSpan(node, layout.columns);
+    const width = layout.unitWidth * layout.cellSpan(node);
     const cellStyle = [
       props.style,
       { flexBasis: width, flexGrow: 0, flexShrink: 0, width },
@@ -381,7 +374,7 @@ export function createTopicTableRenderers({
     const semantic = useContext(TopicTableSemanticContext);
     const part = semantic?.part || 'only';
     const tableNode = props.tnode as TopicTableNode;
-    const columns = Math.min(MAX_TABLE_COLUMNS, Math.max(1, semantic?.columns || tableColumnCount(tableNode)));
+    const { columns, terminalRow } = tableDimensions(tableNode, part, semantic?.columns);
     const safeContentWidth = Number.isFinite(contentWidth) && contentWidth > 0 ? contentWidth : minColumnWidth;
     const tableWidth = Math.max(safeContentWidth, columns * Math.max(1, minColumnWidth));
     const overflow = tableWidth > safeContentWidth + StyleSheet.hairlineWidth;
@@ -405,8 +398,8 @@ export function createTopicTableRenderers({
         >
           <TopicTableLayoutContext.Provider
             value={{
-              columns,
-              terminalRow: part === 'only' || part === 'last' ? lastTableRow(tableNode) : null,
+              cellSpan: createCellSpanLookup(columns),
+              terminalRow,
               unitWidth: tableWidth / columns
             }}
           >

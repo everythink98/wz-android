@@ -84,6 +84,30 @@ describe('route-local reply search reuse', () => {
     expect(normalize).toHaveBeenCalledTimes(replies.length);
   });
 
+  it.each([
+    { count: 4097, html: '<p>Needle</p>' },
+    { count: 3, html: '<p>Needle</p>' + 'x'.repeat(500 * 1024) }
+  ])('keeps the working set across repeated searches over $count replies exceeding the cache', ({ count, html }) => {
+    const replies = Array.from({ length: count }, (_, index) => reply(html + index, index + 1));
+    const normalize = vi.spyOn(forumText, 'stripHtml');
+    const searchCache = createReplySearchCache();
+    const search = (commentQuery: string) =>
+      filterTopicSessionReplies({
+        topicDetail: topic,
+        topicReplies: replies,
+        source: 'linuxdo',
+        commentQuery,
+        replyFilter: 'all',
+        searchCache
+      });
+
+    expect(search('needle')).toEqual(replies);
+    expect(normalize).toHaveBeenCalledTimes(count);
+    expect(search('NEEDLE 1')).toEqual(replies.filter((_, index) => String(index).includes('1')));
+    expect(search('no match')).toEqual([]);
+    expect(normalize).toHaveBeenCalledTimes(count + 2);
+  });
+
   it('invalidates changed bodies and releases removed replies without caching visibility', () => {
     const first = reply('<p>Needle</p>');
     const removed = reply('<p>VPS</p>', 2);

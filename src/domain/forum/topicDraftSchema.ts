@@ -111,14 +111,31 @@ export const topicSubmissionAttemptSchema = z
     canResumeRemovedEdit ? { ...value, canResumeRemovedDraft: true as const } : value
   );
 
+type TopicDraftInput = z.input<typeof topicDraftSchema>;
+
 // SQLite restores this same shape. Timestamps and absent legacy defaults do not change the editor input.
-export function topicDraftInputSnapshot(draft: z.input<typeof topicDraftSchema>): string {
-  return JSON.stringify(
-    topicDraftSchema.parse({
-      ...draft,
-      updatedAt: 0,
-      additionalReward: draft.additionalReward ?? '',
-      ...(draft.source === 'linuxdo' ? { onlyPostVoting: draft.onlyPostVoting ?? false } : {})
+function topicDraftInputSnapshot(draft: TopicDraftInput) {
+  const { body, edit, ...fields } = topicDraftSchema.parse({
+    ...draft,
+    updatedAt: 0,
+    additionalReward: draft.additionalReward ?? '',
+    ...(draft.source === 'linuxdo' ? { onlyPostVoting: draft.onlyPostVoting ?? false } : {})
+  });
+  // Keep both potentially long strings out of the serialized metadata.
+  return {
+    body,
+    originalBody: edit?.original.body,
+    metadata: JSON.stringify({
+      ...fields,
+      edit: edit && { ...edit, original: { ...edit.original, body: undefined } }
     })
-  );
+  };
+}
+
+export function captureTopicDraftInput(draft: TopicDraftInput) {
+  const saved = topicDraftInputSnapshot(draft);
+  return (current: TopicDraftInput) => {
+    const next = topicDraftInputSnapshot(current);
+    return saved.body === next.body && saved.originalBody === next.originalBody && saved.metadata === next.metadata;
+  };
 }

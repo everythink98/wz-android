@@ -53,7 +53,7 @@ type PlannedTopicContent = {
 
 const plannedReplyContentCache = new WeakMap<Reply, Map<string, PlannedTopicContent>>();
 
-export function isTopicAccessNotice(topic: TopicOpeningSeed) {
+export function isTopicAccessNotice(topic: Partial<Pick<TopicOpeningSeed, 'accessRequirement' | 'contentHtml'>>) {
   if (!topic.accessRequirement) return false;
   const text = textContentFromHtml(topic.contentHtml || '');
   return !text || Boolean(accessRequirementFromNoticeText(text));

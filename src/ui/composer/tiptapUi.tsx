@@ -139,59 +139,25 @@ export function EditorDropdown({
   );
 }
 
-export function EditorDropdownRadioGroup({ children }: { children: React.ReactNode }) {
-  return <div role="group">{children}</div>;
-}
-
-export function EditorDropdownRadioItem({
+export function EditorDropdownChoice({
   checked,
-  children,
   label,
+  children = label,
+  multiple = false,
   onSelect
 }: {
   checked: boolean;
-  children: React.ReactNode;
   label: string;
+  children?: React.ReactNode;
+  multiple?: boolean;
   onSelect: () => void;
 }) {
-  return (
-    <PopoverPrimitive.Close asChild>
-      <button
-        aria-checked={checked}
-        aria-label={label}
-        className="tiptap-dropdown-item"
-        role="menuitemradio"
-        type="button"
-        onClick={onSelect}
-      >
-        <span>{children}</span>
-        {checked ? (
-          <svg aria-hidden="true" className="tiptap-dropdown-indicator" fill="none" viewBox="0 0 24 24">
-            <path d="m5 12 4 4L19 6" />
-          </svg>
-        ) : null}
-      </button>
-    </PopoverPrimitive.Close>
-  );
-}
-
-export function EditorDropdownCheckboxItem({
-  checked,
-  children,
-  label,
-  onSelect
-}: {
-  checked: boolean;
-  children: React.ReactNode;
-  label: string;
-  onSelect: () => void;
-}) {
-  return (
+  const button = (
     <button
       aria-checked={checked}
       aria-label={label}
       className="tiptap-dropdown-item"
-      role="menuitemcheckbox"
+      role={multiple ? 'menuitemcheckbox' : 'menuitemradio'}
       type="button"
       onClick={onSelect}
     >
@@ -203,6 +169,7 @@ export function EditorDropdownCheckboxItem({
       ) : null}
     </button>
   );
+  return multiple ? button : <PopoverPrimitive.Close asChild>{button}</PopoverPrimitive.Close>;
 }
 
 export function EditorDropdownItem({

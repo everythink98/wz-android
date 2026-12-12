@@ -3,7 +3,6 @@ import { describe, expect, it } from 'vitest';
 import type { Source } from '@/domain/forum/sourceCatalog';
 import {
   applyContentSourceEdit,
-  canonicalEnabledSourcesKey,
   defaultContentSourcePreferences,
   normalizeContentSourcePreferences,
   projectContentSourcePreferences
@@ -106,6 +105,7 @@ describe('content source preferences', () => {
     ).toEqual({
       orderedSources: ['linuxdo', 'v2ex', 'yaohuo', 'nodeseek'],
       enabledSources: ['linuxdo', 'v2ex', 'yaohuo', 'nodeseek'],
+      enabledSourcesKey: 'nodeseek,linuxdo,v2ex,yaohuo',
       sessionSources: ['linuxdo', 'yaohuo', 'nodeseek'],
       notificationSources: ['linuxdo', 'yaohuo', 'nodeseek']
     });
@@ -119,6 +119,7 @@ describe('content source preferences', () => {
     ).toEqual({
       orderedSources: ['v2ex', 'linuxdo', 'nodeseek', 'yaohuo'],
       enabledSources: [],
+      enabledSourcesKey: '',
       sessionSources: [],
       notificationSources: []
     });
@@ -128,6 +129,7 @@ describe('content source preferences', () => {
     expect(projectContentSourcePreferences(undefined, false)).toEqual({
       orderedSources: [],
       enabledSources: [],
+      enabledSourcesKey: '',
       sessionSources: [],
       notificationSources: []
     });
@@ -142,7 +144,7 @@ describe('content source preferences', () => {
       { source: 'linuxdo', enabled: false }
     ];
 
-    expect(canonicalEnabledSourcesKey(sourceSet)).toBe('nodeseek,v2ex,yaohuo');
-    expect(canonicalEnabledSourcesKey([...sourceSet].reverse())).toBe('nodeseek,v2ex,yaohuo');
+    expect(projectContentSourcePreferences(sourceSet).enabledSourcesKey).toBe('nodeseek,v2ex,yaohuo');
+    expect(projectContentSourcePreferences([...sourceSet].reverse()).enabledSourcesKey).toBe('nodeseek,v2ex,yaohuo');
   });
 });

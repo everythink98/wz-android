@@ -18,11 +18,12 @@ import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
 import { errorMessage } from '@/platform/network/errors';
 import { RequestCanceledError, withRequestBeforeSend } from '@/platform/network/request';
+import { markQueryStale } from '@/platform/query/queryEntry';
 import { prepareForumReplySubmission } from '@/platform/query/forumReplySubmission';
-import { forumReplyWindowKeys, forumWriteReceiptKeys } from '@/platform/query/serverState';
+import { forumWriteReceiptKeys } from '@/platform/query/serverState';
 import { isLinuxDoCloudflareError } from '@/sources/errors';
 import {
-  applyEditedReplyContent,
+  createEditedReplyUpdater,
   linuxDoEditedReplyFromAction,
   loadLinuxDoReplyEditSource,
   yaohuoReplyDeleteIdentity
@@ -34,13 +35,9 @@ import { assertReplyAttachmentFiles } from '../replyAttachmentFiles';
 import {
   canEditNodeSeekReply,
   canSubmitReplyToTopic,
-  isNodeSeekActionTopic,
-  isYaohuoActionTopic,
   removeRepliesForRefresh,
-  replaceConfirmedReplyBody,
   topicEditReplyActionKey,
-  topicReplyActionKey,
-  updateConfirmedReplyCaches
+  topicReplyActionKey
 } from './actionHelpers';
 import { askTopicAction, confirmNodeSeekPollReplacement, confirmTopicAction } from './topicActionConfirmation';
 import { topicActionDecisionMessage } from './topicActionDecision';
@@ -54,9 +51,10 @@ import {
   writeDeliveryOutcome
 } from './topicActionDelivery';
 import type { TopicWriteContext } from './useTopicSiteRequests';
-import type { MutationCompletion, ReplyCache } from './topicActionRuntime';
+import type { ReplyCache } from './topicActionRuntime';
 import {
   canDeleteTopicReply,
+  planConfirmedReplyEdit,
   replyCursorFor,
   replyEditTargetIsCurrent,
   STALE_REPLY_EDIT_MESSAGE,
@@ -64,7 +62,7 @@ import {
   updateReplyCache
 } from './topicReplyWriteCache';
 
-async function runReplyChange({
+async function runReplyChange<Result>({
   queryClient,
   ticket,
   actionKey,
@@ -79,7 +77,7 @@ async function runReplyChange({
   isCurrent: () => boolean;
   canRetry?: () => boolean;
   notify: (message: string) => void;
-  send: (delivery: TopicWriteDelivery, assertCurrent: () => void) => Promise<unknown>;
+  send: (delivery: TopicWriteDelivery, assertCurrent: () => void) => Promise<Result>;
 }) {
   const { source, identityKey, sessionEpoch } = ticket;
   const receiptKey = forumWriteReceiptKeys.replyChange(source, { identityKey, sessionEpoch, actionKey });
@@ -100,8 +98,9 @@ async function runReplyChange({
   }
   const delivery: TopicWriteDelivery = { dispatchState: { mayHaveSent: false } };
   try {
-    await send(delivery, assertCurrent);
+    const result = await send(delivery, assertCurrent);
     queryClient.removeQueries({ queryKey: receiptKey, exact: true });
+    return result;
   } catch (error) {
     if (writeDeliveryOutcome(delivery, error) === 'uncertain') {
       queryClient.setQueryData(receiptKey, 'unconfirmed');
@@ -306,12 +305,12 @@ export function useTopicReplyActions({
   );
   const submitReply = useCallback(
     async (snapshot?: ComposerSnapshot, settleSubmission?: ComposerSubmissionSettlement) => {
-      const submittedContent = snapshot?.markdown ?? replyContent;
+      const content = snapshot?.markdown ?? replyContent;
       const submittedDraftRevision = topicComposer.getDraftRevision();
       const submittedNodeSeekPolls = snapshot?.pendingNodeSeekPolls || [];
       const trace = beginDiagnosticTrace('reply', replyComposerIntent.kind === 'edit' ? 'edit' : 'submit', {
         ...(actionTopic ? { source: actionTopic.source } : {}),
-        contentLength: submittedContent.length
+        contentLength: content.length
       });
       if (getReplyComposerIntent().kind === 'closed') {
         finishDiagnosticTrace(trace, 'blocked', { reason: 'not_ready' });
@@ -329,14 +328,14 @@ export function useTopicReplyActions({
         finishDiagnosticTrace(trace, 'blocked', { source: actionTopic.source, reason: 'not_ready' });
         return;
       }
-      if (!submittedContent.trim()) {
+      if (!content.trim()) {
         notify('请输入回复内容');
         finishDiagnosticTrace(trace, 'blocked', { source: actionTopic.source, reason: 'not_ready' });
         return;
       }
-      if (isNodeSeekActionTopic(actionTopic)) {
+      if (actionTopic.source === 'nodeseek') {
         const currentMemberId = String(siteSessionViewModels.nodeseek.currentUser?.id || '').trim();
-        const markerIssue = firstNodeSeekStardustIssue(submittedContent, currentMemberId);
+        const markerIssue = firstNodeSeekStardustIssue(content, currentMemberId);
         if (markerIssue) {
           notify(markerIssue);
           finishDiagnosticTrace(trace, 'blocked', { source: actionTopic.source, reason: 'permission_denied' });
@@ -346,10 +345,9 @@ export function useTopicReplyActions({
       const actionTopicKey = topicKey(actionTopic);
       const ownsConfirmation = captureConfirmation();
       let requiresLiveConfirmation = false;
-      const canConfirm = () =>
-        ownsConfirmation() &&
-        getReplyComposerIntent() === replyComposerIntent &&
-        topicComposer.getDraftRevision() === submittedDraftRevision;
+      const draftIsCurrent = () =>
+        getReplyComposerIntent() === replyComposerIntent && topicComposer.getDraftRevision() === submittedDraftRevision;
+      const canConfirm = () => ownsConfirmation() && draftIsCurrent();
       const acceptConfirmation = () => {
         if (!canConfirm()) return false;
         requiresLiveConfirmation = true;
@@ -361,6 +359,15 @@ export function useTopicReplyActions({
       };
       const confirmReplacement = async (poll: PendingNodeSeekPoll) =>
         canConfirm() && (await confirmNodeSeekPollReplacement(poll)) && acceptConfirmation();
+      const materializePolls = (ticket: WritableSessionTicket, beforeSend: () => void) =>
+        materializeNodeSeekPolls({
+          content,
+          polls: submittedNodeSeekPolls,
+          ticket,
+          trace,
+          confirmReplacement,
+          beforeSend
+        });
       const settleReply = async (ticket: WritableSessionTicket) => {
         const ownsDraft = () =>
           isWritableSessionTicketCurrent(ticket) &&
@@ -374,14 +381,14 @@ export function useTopicReplyActions({
       };
       if (replyComposerIntent.kind === 'edit') {
         const editTarget = replyComposerIntent.target;
-        if (!isNodeSeekActionTopic(actionTopic) && !isDiscourseSource(actionTopic.source)) {
+        if (actionTopic.source !== 'nodeseek' && !isDiscourseSource(actionTopic.source)) {
           notify('当前来源暂不支持编辑回复');
           finishDiagnosticTrace(trace, 'blocked', { source: actionTopic.source, reason: 'unsupported' });
           return;
         }
-        const edit = { ...editTarget, contentMarkdown: submittedContent };
+        const edit = { commentId: editTarget.commentId, floor: editTarget.floor, contentMarkdown: content };
         const actionKey = topicEditReplyActionKey(actionTopicKey, editTarget.commentId);
-        await executeMutation(actionTopic as TopicDetail, {
+        await executeMutation(actionTopic, {
           actionKey,
           busy: true,
           decision: {
@@ -392,82 +399,16 @@ export function useTopicReplyActions({
           editTarget,
           trace,
           task: async (ticket) => {
-            let sentEditContent = edit.contentMarkdown;
-            let confirmedEdit: Reply | null = null;
-            const completion: MutationCompletion = {
-              applyResult: async ({ detailKey, replyKeys, repliesReadPlanScope, quotedReplyKey, ticket }) => {
-                if (confirmedEdit) {
-                  const body = confirmedEdit;
-                  const replaceBody = (items: Reply[]) =>
-                    replaceConfirmedReplyBody(items, edit.commentId, body, edit.contentMarkdown);
-                  const windowKeys = forumReplyWindowKeys(queryClient, detailKey, repliesReadPlanScope);
-                  const containsEdit = (items: Reply[]) => items.some((reply) => reply.commentId === edit.commentId);
-                  const affected = windowKeys.filter((queryKey) =>
-                    queryClient.getQueryData<ReplyCache>(queryKey)?.pages.some((page) => containsEdit(page.items))
-                  );
-                  if (containsEdit(queryClient.getQueryData<TopicDetail>(detailKey)?.replies ?? []))
-                    affected.push(detailKey);
-                  const quoteKey = body.floor === edit.floor ? quotedReplyKey : undefined;
-                  if (quoteKey && queryClient.getQueryData<Reply>(quoteKey)?.commentId === edit.commentId)
-                    affected.push(quoteKey);
-                  // Older reads can finish after the write. Cancel the affected cached windows before publishing.
-                  await Promise.all(affected.map((queryKey) => queryClient.cancelQueries({ queryKey, exact: true })));
-                  if (!isWritableSessionTicketCurrent(ticket)) return;
-                  updateConfirmedReplyCaches(queryClient, windowKeys, replaceBody, quoteKey);
-                  queryClient.setQueryData<TopicDetail>(
-                    detailKey,
-                    (cached) => {
-                      if (!cached) return undefined;
-                      const replies = replaceBody(cached.replies);
-                      return replies === cached.replies ? undefined : { ...cached, replies };
-                    },
-                    { updatedAt: queryClient.getQueryState(detailKey)?.dataUpdatedAt }
-                  );
-                  void queryClient.invalidateQueries({ queryKey: detailKey, exact: true, refetchType: 'none' });
-                } else {
-                  replyKeys.forEach((repliesKey) => {
-                    updateReplyCache(queryClient, repliesKey, (replies) =>
-                      applyEditedReplyContent(
-                        replies,
-                        { ...edit, contentMarkdown: sentEditContent },
-                        actionTopic.source
-                      )
-                    );
-                    void queryClient.invalidateQueries({ queryKey: repliesKey, exact: true, refetchType: 'none' });
-                  });
-                }
-                await settleReply(ticket);
-              },
-              afterSuccess: async () =>
-                confirmedEdit !== null ||
-                (await refreshRepliesAfterWrite(actionTopic as TopicDetail, trace, {
-                  kind: 'edited',
-                  silent: true,
-                  target: { kind: 'comment-id', commentId: editTarget.commentId },
-                  contentMarkdown: sentEditContent
-                })),
-              successMessage: '回复已更新'
-            };
-            await runReplyChange({
+            const { confirmedEdit, sentEditContent } = await runReplyChange({
               queryClient,
               ticket,
               actionKey,
               notify,
-              isCurrent: () =>
-                getReplyComposerIntent() === replyComposerIntent &&
-                topicComposer.getDraftRevision() === submittedDraftRevision &&
-                isWritableSessionTicketCurrent(ticket),
+              isCurrent: () => draftIsCurrent() && isWritableSessionTicketCurrent(ticket),
               canRetry: canConfirm,
               send: async (replyDelivery, assertCurrent) => {
-                if (isNodeSeekActionTopic(actionTopic)) {
-                  sentEditContent = await materializeNodeSeekPolls({
-                    content: edit.contentMarkdown,
-                    polls: submittedNodeSeekPolls,
-                    ticket,
-                    trace,
-                    confirmReplacement,
-                    beforeSend: assertCurrent
-                  });
+                if (actionTopic.source === 'nodeseek') {
+                  const sentEditContent = await materializePolls(ticket, assertCurrent);
                   const result = await runNodeSeekRequest(
                     nodeSeekTopicActions.editReply({
                       commentId: edit.commentId,
@@ -479,9 +420,9 @@ export function useTopicReplyActions({
                     { beforeSend: assertCurrent, replyDelivery }
                   );
                   assertReplyChangeReceipt(nodeSeekReplyReceipt(result));
-                  return;
+                  return { confirmedEdit: null, sentEditContent };
                 }
-                const editRepliesKey = cacheKeys(actionTopic as TopicDetail, ticket).repliesKey;
+                const editRepliesKey = cacheKeys(actionTopic, ticket).repliesKey;
                 const result = await runLinuxDoRequest(
                   {
                     type: 'edit-post',
@@ -502,44 +443,74 @@ export function useTopicReplyActions({
                     }
                   }
                 );
-                confirmedEdit = linuxDoEditedReplyFromAction(result, actionTopic.id, edit.commentId);
+                return {
+                  confirmedEdit: linuxDoEditedReplyFromAction(result, actionTopic.id, edit.commentId),
+                  sentEditContent: edit.contentMarkdown
+                };
               }
             });
-            return completion;
+            return {
+              applyResult: async (keys) => {
+                const { ticket, replyKeys } = keys;
+                if (confirmedEdit) {
+                  const { affected, publish } = planConfirmedReplyEdit(queryClient, keys, edit, confirmedEdit);
+                  await Promise.all(affected.map((queryKey) => queryClient.cancelQueries({ queryKey, exact: true })));
+                  if (!isWritableSessionTicketCurrent(ticket)) return;
+                  publish();
+                } else {
+                  const update = createEditedReplyUpdater(
+                    { commentId: edit.commentId, contentMarkdown: sentEditContent },
+                    actionTopic.source
+                  );
+                  for (const repliesKey of replyKeys) {
+                    updateReplyCache(queryClient, repliesKey, update);
+                    markQueryStale(queryClient, repliesKey);
+                  }
+                }
+                await settleReply(ticket);
+              },
+              afterSuccess: async () =>
+                confirmedEdit !== null ||
+                (await refreshRepliesAfterWrite(actionTopic, trace, {
+                  kind: 'edited',
+                  silent: true,
+                  target: { kind: 'comment-id', commentId: editTarget.commentId },
+                  contentMarkdown: sentEditContent
+                })),
+              successMessage: '回复已更新'
+            };
           }
         });
         return;
       }
-      const floorTarget = replyComposerIntent.kind === 'floor' ? replyComposerIntent.target : null;
-      if (isYaohuoActionTopic(actionTopic) && floorTarget && !floorTarget.authorId) {
+      const target = replyComposerIntent.kind === 'floor' ? replyComposerIntent.target : null;
+      if (actionTopic.source === 'yaohuo' && target && !target.authorId) {
         notify('当前楼层缺少用户 id，刷新主题后再试。');
         finishDiagnosticTrace(trace, 'blocked', { source: actionTopic.source, reason: 'not_ready' });
         return;
       }
-      const content = submittedContent;
-      const face = replyFace;
-      const target = floorTarget;
-      const files = isYaohuoActionTopic(actionTopic) && !target ? replyFiles : [];
+      const files = actionTopic.source === 'yaohuo' && !target ? replyFiles : [];
       const discourseReply = isDiscourseSource(actionTopic.source);
-      await executeMutation(actionTopic as TopicDetail, {
+      await executeMutation(actionTopic, {
         actionKey: topicReplyActionKey(actionTopicKey),
         busy: true,
         decision: { action: 'reply' },
         trace,
         task: async (ticket) => {
-          const replyOptions = isYaohuoActionTopic(actionTopic)
-            ? [
-                target?.floor,
-                target?.authorId,
-                face,
-                files.map(({ name, size, mimeType }) => [name, size, mimeType]),
-                !files.length && replyNotifyAuthor === true
-              ]
-            : isNodeSeekActionTopic(actionTopic)
-              ? [target?.floor, target?.author, submittedNodeSeekPolls.map(({ fingerprint }) => fingerprint)]
-              : target
-                ? [target.floor]
-                : undefined;
+          const replyOptions =
+            actionTopic.source === 'yaohuo'
+              ? [
+                  target?.floor,
+                  target?.authorId,
+                  replyFace,
+                  files.map(({ name, size, mimeType }) => [name, size, mimeType]),
+                  !files.length && replyNotifyAuthor === true
+                ]
+              : actionTopic.source === 'nodeseek'
+                ? [target?.floor, target?.author, submittedNodeSeekPolls.map(({ fingerprint }) => fingerprint)]
+                : target
+                  ? [target.floor]
+                  : undefined;
           const submission = prepareForumReplySubmission(
             queryClient,
             ticket.source,
@@ -562,15 +533,14 @@ export function useTopicReplyActions({
           if (!settleReceipt)
             throw new HandledMutationError('回复提交状态已变化，请先核对原帖。', 'blocked', 'not_ready');
           const replyDelivery: TopicWriteDelivery = { dispatchState: { mayHaveSent: false } };
-          let sentContent = content;
           const send = async () => {
-            if (isYaohuoActionTopic(actionTopic)) {
+            if (actionTopic.source === 'yaohuo') {
               return runYaohuoRequest(
                 yaohuoTopicActions.reply({
                   topicId: actionTopic.id,
                   classId: actionTopic.categoryId,
                   content,
-                  face,
+                  face: replyFace,
                   replyFloor: target?.floor,
                   toUserId: target?.authorId,
                   notifyTopicAuthor: files.length ? undefined : replyNotifyAuthor,
@@ -612,14 +582,7 @@ export function useTopicReplyActions({
                 }
               );
             }
-            sentContent = await materializeNodeSeekPolls({
-              content,
-              polls: submittedNodeSeekPolls,
-              ticket,
-              trace,
-              confirmReplacement,
-              beforeSend
-            });
+            const sentContent = await materializePolls(ticket, beforeSend);
             return runNodeSeekRequest(
               nodeSeekTopicActions.reply({
                 postId: actionTopic.id,
@@ -635,11 +598,12 @@ export function useTopicReplyActions({
           let receipt: ReplyWriteReceipt;
           try {
             const result = await send();
-            receipt = isNodeSeekActionTopic(actionTopic)
-              ? nodeSeekReplyReceipt(result, actionTopic.id)
-              : discourseReply
-                ? discourseReplyReceipt(result, actionTopic.id)
-                : { kind: 'confirmed' };
+            receipt =
+              actionTopic.source === 'nodeseek'
+                ? nodeSeekReplyReceipt(result, actionTopic.id)
+                : discourseReply
+                  ? discourseReplyReceipt(result, actionTopic.id)
+                  : { kind: 'confirmed' };
             if (receipt.kind === 'rejected') {
               throw new HandledMutationError(receipt.message, 'failure', 'invalid_response', false, true);
             }
@@ -652,7 +616,7 @@ export function useTopicReplyActions({
               const failure = mutationFailure(error);
               if (failure.outcome === 'canceled') throw error;
               const message =
-                isYaohuoActionTopic(actionTopic) &&
+                actionTopic.source === 'yaohuo' &&
                 files.length &&
                 (failure.reason === 'login_required' || failure.reason === 'verification_required')
                   ? '妖火返回登录或访问验证页，回复可能已发送，草稿已保留。请先刷新原帖核对，避免重复回复。'
@@ -675,14 +639,11 @@ export function useTopicReplyActions({
           return {
             applyResult: async ({ detailKey, replyKeys, ticket }) => {
               if (!discourseReply) await settleReply(ticket);
-              void queryClient.invalidateQueries({ queryKey: detailKey, exact: true, refetchType: 'none' });
-              replyKeys.forEach(
-                (repliesKey) =>
-                  void queryClient.invalidateQueries({ queryKey: repliesKey, exact: true, refetchType: 'none' })
-              );
+              markQueryStale(queryClient, detailKey);
+              replyKeys.forEach((repliesKey) => markQueryStale(queryClient, repliesKey));
             },
             afterSuccess: async ({ ticket }) => {
-              const refresh = refreshRepliesAfterWrite(actionTopic as TopicDetail, trace, {
+              const refresh = refreshRepliesAfterWrite(actionTopic, trace, {
                 kind: 'created',
                 createdTarget,
                 silent: true
@@ -693,7 +654,7 @@ export function useTopicReplyActions({
               return windowResult.status === 'fulfilled' && windowResult.value;
             },
             successMessage: (refreshed) =>
-              (isNodeSeekActionTopic(actionTopic) || discourseReply) && refreshed === false
+              (actionTopic.source === 'nodeseek' || discourseReply) && refreshed === false
                 ? '回复已提交，但暂未能显示；请手动刷新，勿重复发送'
                 : '回复已提交'
           };
@@ -737,12 +698,12 @@ export function useTopicReplyActions({
         finishDiagnosticTrace(trace, 'blocked', { reason: actionTopic ? 'permission_denied' : 'not_ready' });
         return;
       }
-      if (isNodeSeekActionTopic(actionTopic)) {
+      if (actionTopic.source === 'nodeseek') {
         notify('NodeSeek 原站没有删除评论入口');
         finishDiagnosticTrace(trace, 'blocked', { source: actionTopic.source, reason: 'unsupported' });
         return;
       }
-      if (isYaohuoActionTopic(actionTopic) && !reply.deletePath) {
+      if (actionTopic.source === 'yaohuo' && !reply.deletePath) {
         notify('当前回复缺少删除链接，刷新主题后再试。');
         finishDiagnosticTrace(trace, 'blocked', { source: actionTopic.source, reason: 'not_ready' });
         return;
@@ -753,16 +714,16 @@ export function useTopicReplyActions({
         return;
       }
       const refreshTarget: ReplyRefreshTarget =
-        isYaohuoActionTopic(actionTopic) && !reply.commentId
+        actionTopic.source === 'yaohuo' && !reply.commentId
           ? { kind: 'delete-path', deletePath: reply.deletePath! }
           : { kind: 'comment-id', commentId: reply.commentId! };
       const actionKey = topicDeleteReplyActionKey(actionTopic, refreshTarget);
       const targetPosition = replyCursorFor(
-        queryClient.getQueryData<ReplyCache>(cacheKeys(actionTopic as TopicDetail).repliesKey),
+        queryClient.getQueryData<ReplyCache>(cacheKeys(actionTopic).repliesKey),
         refreshTarget
       );
       const patch = () => {
-        const { detailKey, replyKeys } = cacheKeys(actionTopic as TopicDetail);
+        const { detailKey, replyKeys } = cacheKeys(actionTopic);
         replyKeys.forEach((repliesKey) =>
           updateReplyCache(queryClient, repliesKey, (replies) => removeRepliesForRefresh(replies, refreshTarget))
         );
@@ -776,7 +737,7 @@ export function useTopicReplyActions({
             : current
         );
       };
-      await executeMutation(actionTopic as TopicDetail, {
+      await executeMutation(actionTopic, {
         actionKey,
         busy: true,
         decision: { action: 'delete', reply },
@@ -790,7 +751,7 @@ export function useTopicReplyActions({
             notify,
             isCurrent,
             send: (replyDelivery, beforeSend) =>
-              isYaohuoActionTopic(actionTopic)
+              actionTopic.source === 'yaohuo'
                 ? runYaohuoRequest(
                     yaohuoTopicActions.deleteReply({
                       deletePath: reply.deletePath || '',
@@ -814,13 +775,10 @@ export function useTopicReplyActions({
           return {
             applyResult: ({ replyKeys }) => {
               patch();
-              replyKeys.forEach(
-                (repliesKey) =>
-                  void queryClient.invalidateQueries({ queryKey: repliesKey, exact: true, refetchType: 'none' })
-              );
+              replyKeys.forEach((repliesKey) => markQueryStale(queryClient, repliesKey));
             },
             afterSuccess: () =>
-              refreshRepliesAfterWrite(actionTopic as TopicDetail, trace, {
+              refreshRepliesAfterWrite(actionTopic, trace, {
                 kind: 'deleted',
                 silent: true,
                 target: refreshTarget,

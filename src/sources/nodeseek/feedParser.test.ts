@@ -1,0 +1,45 @@
+import { expect, it } from 'vitest';
+import { withHtmlDecodedInputBudget, withHtmlWorkBudget } from '../../../tests/helpers/htmlWorkBudget';
+import { nodeSeekListRows, parseHtmlTopics, parseNodeSeekSearchTopics } from './feedParser';
+import { parseNodeSeekPageDocument } from './protocol';
+
+it('keeps legacy sibling rows in parent order and counts candidates before deduplication', () => {
+  const page = parseNodeSeekPageDocument(`
+    <aside><ul><li class="post-list-item"><a href="/post-9-1">excluded</a></li></ul></aside>
+    <ul>
+      <li><a href="/post-5-1">first</a></li>
+      <li class="post-list-item"><a href="/post-2-1">second</a></li>
+      <li class="topic-carousel-panel"><a href="/post-8-1">excluded</a></li>
+      <li class="post-list-item"><a href="/post-5-1">duplicate</a></li>
+    </ul>
+    <ol><li class="post-list-item"><a href="/post-1-1">third</a></li><li>empty</li></ol>
+  `);
+  const { candidateCount, items } = parseNodeSeekSearchTopics(page);
+  expect(candidateCount).toBe(5);
+  expect(items.map((item) => item.title)).toEqual(['first', 'second', 'third']);
+  expect(nodeSeekListRows(parseNodeSeekPageDocument('<ul></ul>'))).toBeNull();
+  expect(nodeSeekListRows(parseNodeSeekPageDocument('<ul class="post-list"></ul>'))).toEqual([]);
+});
+
+it('reads adjacent fallback links with bounded decoding and excludes only the current title from permissions', () => {
+  const links = Array.from({ length: 128 }, (_, index) => {
+    const title = index ? `Topic ${index} &amp; title` : '登录后可查看';
+    return `<a href="/post-${index + 1}-1">${title}</a>`;
+  });
+  const page = parseNodeSeekPageDocument(
+    '<section>'.repeat(96) +
+      `<main>${links.join(' ')} 回复 7</main>` +
+      '<aside><a href="/post-800-1">ignored</a></aside>' +
+      '<section><a href="/post-900-1">other</a> 回复 2</section>' +
+      '</section>'.repeat(96)
+  );
+  const { result } = withHtmlWorkBudget(
+    32_000,
+    () => withHtmlDecodedInputBudget(12_000, () => parseHtmlTopics(page)).result,
+    page.root
+  );
+  expect(result).toHaveLength(129);
+  expect(result[0].accessRequirement).toBeUndefined();
+  expect(result[1]).toMatchObject({ title: 'Topic 1 & title', replyCount: 7, accessRequirement: { type: 'login' } });
+  expect(result.at(-1)).toMatchObject({ id: '900', replyCount: 2, excerpt: 'other 回复 2' });
+});

@@ -33,6 +33,7 @@ import { LoginCaptchaSheet } from './LoginCaptchaSheet';
 import { LegacyLoginWebViewSurface } from './LegacyLoginWebViewSurface';
 import { LoginFormHeader } from './LoginFormLayout';
 import { TwoFactorStepView } from './TwoFactorStepView';
+import { hiddenBrowserStyles } from '../accountHostStyles';
 import { useLoginFormProbe } from './useLoginFormProbe';
 
 const SITE_TITLES: Record<CustomLoginSite, string> = {
@@ -93,32 +94,6 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       color: theme.muted,
       fontFamily,
       ...textSizeStyle(fontSize(12), fontSize(18))
-    },
-    webView: {
-      flex: 1,
-      backgroundColor: theme.surface
-    },
-    webViewPlaceholder: {
-      flex: 1,
-      backgroundColor: theme.surface
-    },
-    hiddenWebViewHost: {
-      position: 'absolute',
-      top: 0,
-      left: 0,
-      width: 1,
-      height: 1,
-      overflow: 'hidden',
-      opacity: 0,
-      zIndex: -1,
-      elevation: -1
-    },
-    hiddenWebView: {
-      flex: 0,
-      width: 1,
-      height: 1,
-      opacity: 0,
-      backgroundColor: 'transparent'
     }
   });
 }
@@ -324,45 +299,8 @@ export function UnifiedLoginModal({
     return (
       <CustomLoginFormView
         state={state}
-        accountValue={controller.accountValue}
-        secretValue={controller.secretValue}
-        credentialSaved={controller.credentialSaved}
-        credentialFillPending={controller.credentialFillBusy}
-        proxyEnabled={controller.proxyEnabled}
-        webViewBlockMessage={controller.webViewBlockMessage}
-        browserOtpBlockMessage={controller.browserOtpBlockMessage}
-        inlineCaptchaNonce={controller.inlineCaptchaNonce}
-        mountInlineCaptcha={controller.shouldMountInlineStage1}
-        onAccountChange={controller.onAccountChange}
-        onSecretChange={controller.onSecretChange}
-        onFillSavedCredential={controller.onFillSavedCredential}
-        onSelectYaohuoEngine={controller.onSelectYaohuoEngine}
-        onInlineCaptchaToken={(payload) => controller.onStage1Token(payload)}
-        onInlineCaptchaExpired={controller.onStage1Expired}
-        onInlineCaptchaError={(error) => controller.onStage1Error(error.message)}
-        onInlineCaptchaReset={controller.onInlineCaptchaReset}
+        form={controller}
         onInlineCaptchaMount={trackDocument('stage1', controller.inlineCaptchaNonce)}
-        onSubmit={() => {
-          Keyboard.dismiss();
-          controller.onSubmitForm();
-        }}
-        onStartBrowserOtp={controller.onStartBrowserOtp}
-        onReopenBrowserOtp={controller.onReopenBrowserOtp}
-        onSwitchBrowserOtpToGitHub={() => {
-          Keyboard.dismiss();
-          controller.onSwitchBrowserOtpToGitHub();
-        }}
-        onCancelBrowserOtpWait={controller.onCancelBrowserOtpWait}
-        onStartGitHubOAuth={() => {
-          Keyboard.dismiss();
-          controller.onOpenGitHubPathA();
-        }}
-        onOpenLegacyWebView={() => {
-          Keyboard.dismiss();
-          controller.onOpenLegacyWebView();
-        }}
-        onConfirmAmbiguousAccount={controller.onConfirmAmbiguousAccount}
-        onRetryAmbiguousAccount={controller.onRetryAmbiguousAccount}
       />
     );
   })();
@@ -501,8 +439,8 @@ export function UnifiedLoginModal({
                     retireLegacyLoginForm();
                     setWebViewError('登录页面已停止，请点击刷新重试。');
                   }}
-                  style={styles.webView}
-                  renderError={() => <View style={styles.webViewPlaceholder} />}
+                  style={styles.modalSurface}
+                  renderError={() => <View style={styles.modalSurface} />}
                 />
               </View>
             ) : null}
@@ -611,7 +549,7 @@ export function UnifiedLoginModal({
             pointerEvents={interactiveChallenge ? 'auto' : 'none'}
             accessibilityElementsHidden={!interactiveChallenge}
             importantForAccessibility={interactiveChallenge ? 'auto' : 'no-hide-descendants'}
-            style={interactiveChallenge ? [StyleSheet.absoluteFill, styles.modalSurface] : styles.hiddenWebViewHost}
+            style={interactiveChallenge ? [StyleSheet.absoluteFill, styles.modalSurface] : hiddenBrowserStyles.host}
           >
             {interactiveChallenge ? (
               <SafeAreaView edges={['top']}>
@@ -681,9 +619,9 @@ export function UnifiedLoginModal({
                 if (!sessionInitDocumentIsCurrent()) return;
                 controller.onSessionInitError('主站会话初始化页面已停止，请重试。', state.attemptId || '');
               }}
-              style={interactiveChallenge ? styles.webView : styles.hiddenWebView}
-              containerStyle={interactiveChallenge ? styles.webView : styles.hiddenWebView}
-              renderError={() => <View style={styles.webViewPlaceholder} />}
+              style={interactiveChallenge ? styles.modalSurface : hiddenBrowserStyles.webView}
+              containerStyle={interactiveChallenge ? styles.modalSurface : hiddenBrowserStyles.webView}
+              renderError={() => <View style={styles.modalSurface} />}
             />
           </View>
         ) : null}

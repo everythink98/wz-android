@@ -22,6 +22,30 @@ import { createTopicComposerStyles } from './topicComposerStyles';
 import type { useTopicComposerController } from './useTopicComposerController';
 
 type Controller = ReturnType<typeof useTopicComposerController>;
+type YaohuoDraft = Extract<TopicDraft, { source: 'yaohuo' }>;
+
+const resourceFields = [
+  ['title', '名称'],
+  ['url', '链接'],
+  ['size', '大小（选填）'],
+  ['extension', '后缀（选填）'],
+  ['description', '说明（选填）']
+] as const;
+
+const attachmentKinds: Record<TopicDraftAttachment['kind'], string> = {
+  'yaohuo-file': '随帖文件',
+  image: '图片',
+  video: '视频',
+  attachment: '附件'
+};
+const attachmentStatuses: Record<TopicDraftAttachment['status'], string> = {
+  queued: '待上传',
+  uploading: '上传中',
+  uploaded: '已上传',
+  failed: '上传失败',
+  unknown: '上传结果待核对'
+};
+
 function AttachmentThumbnail({ file }: { file: TopicDraftAttachment }) {
   const { styles, theme } = useReaderThemeStyles(createTopicComposerStyles);
   const [failed, setFailed] = useState(false);
@@ -121,7 +145,7 @@ export function YaohuoTopicOptions({
   changeDraft,
   openAttachments
 }: {
-  draft: Extract<TopicDraft, { source: 'yaohuo' }>;
+  draft: YaohuoDraft;
   kinds: readonly YaohuoTopicKind[];
   busy: boolean;
   errors: Controller['errors'];
@@ -130,8 +154,15 @@ export function YaohuoTopicOptions({
   openAttachments: () => void;
 }) {
   const { styles, theme } = useReaderThemeStyles(createTopicComposerStyles);
-  const updateYaohuo = (update: (value: Extract<TopicDraft, { source: 'yaohuo' }>) => TopicDraft) =>
+  const updateYaohuo = (update: (value: YaohuoDraft) => TopicDraft) =>
     changeDraft((value) => (value.source === 'yaohuo' ? update(value) : value));
+  const changeOptions = (update: (options: string[]) => string[]) =>
+    updateYaohuo((value) => ({
+      ...value,
+      poll: { ...value.poll, options: update(value.poll.options) }
+    }));
+  const changeResources = (update: (rows: YaohuoDraft['resources']) => YaohuoDraft['resources']) =>
+    updateYaohuo((value) => ({ ...value, resources: update(value.resources) }));
   const giftKind = draft.kind === 'gift' ? 'gift' : 'poll';
   return (
     <>
@@ -174,13 +205,7 @@ export function YaohuoTopicOptions({
                     label={`投票选项 ${index + 1}（最多 15 字）`}
                     value={option}
                     onChange={(text) =>
-                      updateYaohuo((value) => ({
-                        ...value,
-                        poll: {
-                          ...value.poll,
-                          options: value.poll.options.map((old, at) => (at === index ? text : old))
-                        }
-                      }))
+                      changeOptions((options) => options.map((old, at) => (at === index ? text : old)))
                     }
                   />
                 </View>
@@ -189,27 +214,14 @@ export function YaohuoTopicOptions({
                   iconOnly
                   label={`删除投票选项 ${index + 1}`}
                   disabled={busy || draft.poll.options.length <= 2}
-                  onPress={() =>
-                    updateYaohuo((value) => ({
-                      ...value,
-                      poll: {
-                        ...value.poll,
-                        options: value.poll.options.filter((_, at) => at !== index)
-                      }
-                    }))
-                  }
+                  onPress={() => changeOptions((options) => options.filter((_, at) => at !== index))}
                 />
               </View>
             ))}
             <AppButton
               label="添加投票选项"
               disabled={busy || draft.poll.options.length >= 9}
-              onPress={() =>
-                updateYaohuo((value) => ({
-                  ...value,
-                  poll: { ...value.poll, options: [...value.poll.options, ''] }
-                }))
-              }
+              onPress={() => changeOptions((options) => [...options, ''])}
             />
             <View style={styles.spread}>
               <Text style={styles.text}>投票派币</Text>
@@ -263,26 +275,18 @@ export function YaohuoTopicOptions({
                     iconOnly
                     label={`删除资源 ${index + 1}`}
                     disabled={busy || draft.resources.length <= 1}
-                    onPress={() =>
-                      updateYaohuo((value) => ({
-                        ...value,
-                        resources: value.resources.filter((_, at) => at !== index)
-                      }))
-                    }
+                    onPress={() => changeResources((rows) => rows.filter((_, at) => at !== index))}
                   />
                 </View>
-                {(['title', 'url', 'size', 'extension', 'description'] as const).map((key) => (
+                {resourceFields.map(([key, label]) => (
                   <Field
                     disabled={busy}
                     key={key}
-                    label={`资源 ${index + 1} ${{ title: '名称', url: '链接', size: '大小（选填）', extension: '后缀（选填）', description: '说明（选填）' }[key]}`}
+                    label={`资源 ${index + 1} ${label}`}
                     value={resource[key]}
                     multiline={key === 'description'}
                     onChange={(text) =>
-                      updateYaohuo((value) => ({
-                        ...value,
-                        resources: value.resources.map((row, at) => (at === index ? { ...row, [key]: text } : row))
-                      }))
+                      changeResources((rows) => rows.map((row, at) => (at === index ? { ...row, [key]: text } : row)))
                     }
                   />
                 ))}
@@ -292,10 +296,7 @@ export function YaohuoTopicOptions({
               label="添加资源"
               disabled={busy || draft.resources.length >= 9}
               onPress={() =>
-                updateYaohuo((value) => ({
-                  ...value,
-                  resources: [...value.resources, { title: '', url: '', size: '', extension: '', description: '' }]
-                }))
+                changeResources((rows) => [...rows, { title: '', url: '', size: '', extension: '', description: '' }])
               }
             />
           </>
@@ -353,6 +354,9 @@ export function TopicAttachmentPanel({
   const { context } = c;
   const changePanelDraft = panelAction(c.change);
   const attachmentBusy = c.attachmentPhase !== 'idle';
+  const removeDisabled = c.busy || attachmentBusy;
+  const insertDisabled = c.busy || preview || !bodyEditable;
+  const uploadDisabled = insertDisabled || attachmentBusy;
   const visibleAttachments = panel === 'images' ? imageAttachments : fileAttachments;
   const canPickFiles =
     context?.source === 'linuxdo' &&
@@ -376,7 +380,7 @@ export function TopicAttachmentPanel({
               label="添加附件"
               accessibilityLabel="选择附件"
               style={styles.mediaPicker}
-              disabled={c.busy || attachmentBusy || preview || !bodyEditable}
+              disabled={uploadDisabled}
               onPress={() => void pickAttachment('attachment')}
             />
           ) : null}
@@ -397,11 +401,10 @@ export function TopicAttachmentPanel({
       ) : null}
       {preview ? <Text style={styles.muted}>继续编辑后可添加文件或插入正文。</Text> : null}
       <UploadFeedback progress={c.attachmentProgress?.event} onCancel={c.cancelAttachmentUpload} />
-      {panel === 'attachments' && context?.source === 'linuxdo' && !canPickFiles ? (
-        <Text style={styles.muted}>当前账号和站点规则不支持普通附件。</Text>
-      ) : null}
-      {panel === 'attachments' && context?.source === 'linuxdo' && canPickFiles ? (
-        <Text style={styles.muted}>附件最多 {fileSize(context.maxAttachmentBytes)}</Text>
+      {panel === 'attachments' && context?.source === 'linuxdo' ? (
+        <Text style={styles.muted}>
+          {canPickFiles ? `附件最多 ${fileSize(context.maxAttachmentBytes)}` : '当前账号和站点规则不支持普通附件。'}
+        </Text>
       ) : null}
       {!visibleAttachments.length ? (
         <View style={styles.emptyMedia}>
@@ -427,23 +430,10 @@ export function TopicAttachmentPanel({
                   accessibilityLiveRegion="polite"
                   style={file.status === 'failed' || file.status === 'unknown' ? styles.error : styles.muted}
                 >
-                  {file.kind === 'yaohuo-file'
-                    ? '随帖文件'
-                    : file.kind === 'image'
-                      ? '图片'
-                      : file.kind === 'video'
-                        ? '视频'
-                        : '附件'}{' '}
-                  · {fileSize(file.size)} ·{' '}
+                  {attachmentKinds[file.kind]} · {fileSize(file.size)} ·{' '}
                   {file.kind === 'yaohuo-file' && file.status === 'queued'
                     ? '发布时上传'
-                    : {
-                        queued: '待上传',
-                        uploading: '上传中',
-                        uploaded: '已上传',
-                        failed: '上传失败',
-                        unknown: '上传结果待核对'
-                      }[file.status]}
+                    : attachmentStatuses[file.status]}
                 </Text>
               </View>
               {file.description && descriptionFileUri !== file.uri ? (
@@ -469,18 +459,14 @@ export function TopicAttachmentPanel({
               ) : null}
               {file.kind !== 'yaohuo-file' &&
               file.error !== UNKNOWN_UPLOAD_FILE_MISSING &&
-              !['uploaded', 'uploading'].includes(file.status) ? (
+              file.status !== 'uploaded' &&
+              file.status !== 'uploading' ? (
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={`${file.status === 'failed' ? '重试上传' : file.status === 'unknown' ? '核对后重传' : '上传并插入'} ${file.name}`}
-                  accessibilityState={{
-                    disabled: c.busy || attachmentBusy || preview || !bodyEditable
-                  }}
-                  style={[
-                    styles.attachmentAction,
-                    (c.busy || attachmentBusy || preview || !bodyEditable) && styles.disabled
-                  ]}
-                  disabled={c.busy || attachmentBusy || preview || !bodyEditable}
+                  accessibilityState={{ disabled: uploadDisabled }}
+                  style={[styles.attachmentAction, uploadDisabled && styles.disabled]}
+                  disabled={uploadDisabled}
                   onPress={panelAction(() => c.uploadFiles([file]))}
                 >
                   {file.status === 'queued' ? (
@@ -494,9 +480,9 @@ export function TopicAttachmentPanel({
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={`插入正文 ${file.name}`}
-                  accessibilityState={{ disabled: c.busy || preview || !bodyEditable }}
-                  style={[styles.attachmentAction, (c.busy || preview || !bodyEditable) && styles.disabled]}
-                  disabled={c.busy || preview || !bodyEditable}
+                  accessibilityState={{ disabled: insertDisabled }}
+                  style={[styles.attachmentAction, insertDisabled && styles.disabled]}
+                  disabled={insertDisabled}
                   onPress={() => void insertMarkup(file.markup!)}
                 >
                   <CornerDownLeft size={20} color={theme.primary} />
@@ -505,9 +491,9 @@ export function TopicAttachmentPanel({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={`移出草稿 ${file.name}`}
-                accessibilityState={{ disabled: c.busy || attachmentBusy }}
-                style={[styles.attachmentAction, (c.busy || attachmentBusy) && styles.disabled]}
-                disabled={c.busy || attachmentBusy}
+                accessibilityState={{ disabled: removeDisabled }}
+                style={[styles.attachmentAction, removeDisabled && styles.disabled]}
+                disabled={removeDisabled}
                 onPress={panelAction(() => c.removeAttachment(file))}
               >
                 <X size={20} color={theme.muted} />

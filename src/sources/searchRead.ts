@@ -4,52 +4,42 @@ import { searchYaohuoDirect } from '@/sources/yaohuo/reader';
 import { searchLinuxDo } from '@/sources/linuxdo/search';
 import type { LinuxDoReadAuth } from '@/sources/linuxdo/reader';
 import { isDiscourseSource } from '@/domain/forum/sourceCatalog';
-import {
-  parseSearchExpression,
-  positiveSearchQuery,
-  searchExpressionText,
-  type SearchExpression,
-  type SearchSort
-} from '@/domain/forum/feed';
+import type { SearchSort } from '@/domain/forum/feed';
 import {
   buildDiscourseSearchQuery,
   filterSearchResponseItems,
   isDiscourseSearchFilter,
+  parseSearchExpression,
+  type SearchExpression,
   type SourceSearchFilter
 } from '@/domain/forum/searchFilters';
-import type { Category, LinuxDoSearchContinuation, SearchResponse, SearchTopic, Source } from '@/domain/forum/models';
+import type { Category, LinuxDoSearchContinuation, SearchResponse, Source } from '@/domain/forum/models';
 import type { Fetcher } from '@/platform/network/request';
-import { copySourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
-import { dispatchSourceRead } from './readAggregation';
+import {
+  annotateSourceDiagnosticSummary,
+  copySourceDiagnosticSummary,
+  sourceDiagnosticSummary
+} from '@/platform/diagnostics/sourceDiagnosticSummary';
+import { unsupportedSourceRead } from './readAggregation';
 
-function filterExcludedSearchItems(items: SearchTopic[], expression: SearchExpression) {
-  if (!expression.exclude.length) {
-    return items;
-  }
-  return items.filter((topic) => {
-    const text = searchExpressionText(topic).toLowerCase();
-    return expression.exclude.every((term) => !text.includes(term.toLowerCase()));
-  });
-}
-
-function filterSearchItems(response: SearchResponse, query: string, filter?: SourceSearchFilter): SearchResponse {
-  const expression = parseSearchExpression(query);
-  const scopedItems = filterSearchResponseItems(response.items, filter, query);
-  return copySourceDiagnosticSummary(
-    {
-      ...response,
-      // The cursor has consumed the whole adapter page; keep every surviving item.
-      items: filterExcludedSearchItems(scopedItems, expression)
-    },
-    response
-  );
-}
-
-function requireSearchTopicTitles(response: SearchResponse) {
-  if (response.items.some((topic) => !topic.title.trim())) {
+function filterSearchItems(
+  response: SearchResponse,
+  expression: SearchExpression,
+  filter?: SourceSearchFilter
+): SearchResponse {
+  // The server cursor has consumed the whole page. Keep every surviving result.
+  const { items, missingTitleCount } = filterSearchResponseItems(response.items, filter, expression);
+  if (missingTitleCount && missingTitleCount === response.items.length) {
     throw Object.assign(new Error('搜索结果缺少标题'), { reason: 'parse_empty' });
   }
-  return response;
+  const result = { ...response, items };
+  const summary = missingTitleCount && sourceDiagnosticSummary(response);
+  if (!summary) return copySourceDiagnosticSummary(result, response);
+  return annotateSourceDiagnosticSummary(result, {
+    ...summary,
+    validCount: summary.validCount - missingTitleCount,
+    missingTitleCount: (summary.missingTitleCount ?? 0) + missingTitleCount
+  });
 }
 
 export async function searchTopics({
@@ -87,7 +77,8 @@ export async function searchTopics({
   signal?: AbortSignal;
   timeoutMs?: number;
 }): Promise<SearchResponse> {
-  const adapterQuery = positiveSearchQuery(query);
+  const expression = parseSearchExpression(query);
+  const { adapterQuery } = expression;
   if (source === 'yaohuo') {
     const response = await searchYaohuoDirect({
       query: adapterQuery,
@@ -101,45 +92,47 @@ export async function searchTopics({
       signal,
       timeoutMs
     });
-    return filterSearchItems(requireSearchTopicTitles(response), query);
+    return filterSearchItems(response, expression);
   }
-  const options = {
-    authenticated: nodeSeekAuthenticated,
-    limit,
-    page,
-    fetcher,
-    nodeSeekUserAgent,
-    signal,
-    timeoutMs
-  };
   const activeFilter = filter?.source === source ? filter : undefined;
-  const response = isDiscourseSource(source)
-    ? await searchLinuxDo(
-        activeFilter && isDiscourseSearchFilter(activeFilter)
-          ? buildDiscourseSearchQuery(adapterQuery, activeFilter, categories)
-          : adapterQuery,
-        {
-          linuxDoAccess: discourseAuth,
-          fetcher,
-          limit,
-          page,
-          continuation,
-          signal,
-          timeoutMs
-        }
-      )
-    : await dispatchSourceRead(source, {
-        nodeseek: () =>
-          searchNodeSeek(adapterQuery, {
-            ...options,
-            filter: activeFilter?.source === 'nodeseek' ? activeFilter : undefined
-          }),
-        v2ex: () =>
-          searchV2ex(adapterQuery, {
-            ...options,
-            sort: activeFilter?.source === 'v2ex' ? activeFilter.sort : sort,
-            filter: activeFilter?.source === 'v2ex' ? activeFilter : undefined
-          })
+  let response: SearchResponse;
+  if (isDiscourseSource(source)) {
+    const searchQuery =
+      activeFilter && isDiscourseSearchFilter(activeFilter)
+        ? buildDiscourseSearchQuery(adapterQuery, activeFilter, categories)
+        : adapterQuery;
+    response = await searchLinuxDo(searchQuery, {
+      linuxDoAccess: discourseAuth,
+      fetcher,
+      limit,
+      page,
+      continuation,
+      signal,
+      timeoutMs
+    });
+  } else {
+    const options = {
+      authenticated: nodeSeekAuthenticated,
+      limit,
+      page,
+      fetcher,
+      nodeSeekUserAgent,
+      signal,
+      timeoutMs
+    };
+    if (source === 'nodeseek') {
+      response = await searchNodeSeek(adapterQuery, {
+        ...options,
+        filter: activeFilter?.source === 'nodeseek' ? activeFilter : undefined
       });
-  return filterSearchItems(requireSearchTopicTitles(response), query, activeFilter);
+    } else if (source === 'v2ex') {
+      const v2exFilter = activeFilter?.source === 'v2ex' ? activeFilter : undefined;
+      response = await searchV2ex(adapterQuery, {
+        ...options,
+        sort: v2exFilter ? v2exFilter.sort : sort,
+        filter: v2exFilter
+      });
+    } else return unsupportedSourceRead(source);
+  }
+  return filterSearchItems(response, expression, activeFilter);
 }

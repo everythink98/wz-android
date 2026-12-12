@@ -1120,22 +1120,35 @@ function discourseSessionResponseParserJs() {
   };`;
 }
 
-export function buildLinuxDoCredentialSubmitScript(
-  attemptId: string,
-  account: string,
-  secret: string,
-  hcaptchaToken: string
-): string {
+// Each login step marks writeSent just before dispatch so a lost response remains distinguishable from a failed preflight.
+function loginSubmissionScript(setup: string, submit: string) {
   return `(() => {
-${stage2CommonPreamble('linuxdo', attemptId)}
-${discourseSessionResponseParserJs()}
-  const account = ${safeInjectedJson(account)};
-  const secret = ${safeInjectedJson(secret)};
-  const hcaptchaToken = ${safeInjectedJson(hcaptchaToken)};
+${setup}
   (async () => {
     let writeSent = false;
     try {
-      const csrfRes = await fetchWithTimeout('/session/csrf', {
+${submit}
+    } catch (error) {
+      post({
+        outcome: 'uncertain',
+        writeSent,
+        reason: error && error.name === 'AbortError' ? 'timeout' : 'network-error',
+        message: String((error && error.message) || '')
+      });
+    }
+  })();
+})();
+true;`;
+}
+
+const csrfChallengeMessages = {
+  login: '站点触发安全校验，请先完成验证后重新点击登录。',
+  twoFactor: '站点触发安全校验，请先完成验证后重新提交二步验证。',
+  redeem: '浏览器授权兑换前触发安全校验，请先完成验证。'
+} as const;
+
+function linuxDoCsrfJs(step: keyof typeof csrfChallengeMessages) {
+  return `      const csrfRes = await fetchWithTimeout('/session/csrf', {
         method: 'GET',
         credentials: 'include',
         headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' }
@@ -1151,13 +1164,42 @@ ${discourseSessionResponseParserJs()}
             writeSent: false,
             reason: 'cf-challenge',
             status: csrfRes.status,
-            message: '站点触发安全校验，请先完成验证后重新点击登录。'
+            message: '${csrfChallengeMessages[step]}'
           });
           return;
         }
         post({ outcome: 'uncertain', writeSent: false, reason: 'csrf-unavailable', status: csrfRes.status });
         return;
-      }
+      }`;
+}
+
+const linuxDoSessionPostJs = `      writeSent = true;
+      const sessionRes = await fetchWithTimeout('/session.json', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          Accept: 'application/json',
+          'X-CSRF-Token': csrfToken,
+          'X-Requested-With': 'XMLHttpRequest'
+        },
+        body: bodyParams.toString()
+      });
+      await handleDiscourseSessionResponse(sessionRes);`;
+
+export function buildLinuxDoCredentialSubmitScript(
+  attemptId: string,
+  account: string,
+  secret: string,
+  hcaptchaToken: string
+): string {
+  return loginSubmissionScript(
+    `${stage2CommonPreamble('linuxdo', attemptId)}
+${discourseSessionResponseParserJs()}
+  const account = ${safeInjectedJson(account)};
+  const secret = ${safeInjectedJson(secret)};
+  const hcaptchaToken = ${safeInjectedJson(hcaptchaToken)};`,
+    `${linuxDoCsrfJs('login')}
 
       const captchaBody = new URLSearchParams({ token: hcaptchaToken }).toString();
       const captchaHeaders = {
@@ -1210,30 +1252,8 @@ ${discourseSessionResponseParserJs()}
       const bodyParams = new URLSearchParams();
       bodyParams.set('login', account);
       bodyParams.set('password', secret);
-      writeSent = true;
-      const sessionRes = await fetchWithTimeout('/session.json', {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-          Accept: 'application/json',
-          'X-CSRF-Token': csrfToken,
-          'X-Requested-With': 'XMLHttpRequest'
-        },
-        body: bodyParams.toString()
-      });
-      await handleDiscourseSessionResponse(sessionRes);
-    } catch (error) {
-      post({
-        outcome: 'uncertain',
-        writeSent,
-        reason: error && error.name === 'AbortError' ? 'timeout' : 'network-error',
-        message: String((error && error.message) || '')
-      });
-    }
-  })();
-})();
-true;`;
+${linuxDoSessionPostJs}`
+  );
 }
 
 export function buildLinuxDoTwoFactorSubmitScript(
@@ -1243,69 +1263,22 @@ export function buildLinuxDoTwoFactorSubmitScript(
   secondFactorToken: string,
   secondFactorMethod: DiscourseSecondFactorMethod
 ): string {
-  return `(() => {
-${stage2CommonPreamble('linuxdo', attemptId)}
+  return loginSubmissionScript(
+    `${stage2CommonPreamble('linuxdo', attemptId)}
 ${discourseSessionResponseParserJs()}
   const account = ${safeInjectedJson(account)};
   const secret = ${safeInjectedJson(secret)};
   const secondFactorToken = ${safeInjectedJson(secondFactorToken)};
-  const secondFactorMethod = ${safeInjectedJson(String(secondFactorMethod))};
-  (async () => {
-    let writeSent = false;
-    try {
-      const csrfRes = await fetchWithTimeout('/session/csrf', {
-        method: 'GET',
-        credentials: 'include',
-        headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' }
-      });
-      const csrfText = await csrfRes.text().catch(() => '');
-      let csrfJson = null;
-      try { csrfJson = csrfText ? JSON.parse(csrfText) : null; } catch { csrfJson = null; }
-      const csrfToken = csrfJson && typeof csrfJson.csrf === 'string' ? csrfJson.csrf.trim() : '';
-      if (!csrfRes.ok || !csrfToken) {
-        if (isCloudflareChallengeBody(csrfRes, csrfText)) {
-          post({
-            outcome: 'redirect-legacy',
-            writeSent: false,
-            reason: 'cf-challenge',
-            status: csrfRes.status,
-            message: '站点触发安全校验，请先完成验证后重新提交二步验证。'
-          });
-          return;
-        }
-        post({ outcome: 'uncertain', writeSent: false, reason: 'csrf-unavailable', status: csrfRes.status });
-        return;
-      }
+  const secondFactorMethod = ${safeInjectedJson(String(secondFactorMethod))};`,
+    `${linuxDoCsrfJs('twoFactor')}
 
       const bodyParams = new URLSearchParams();
       bodyParams.set('login', account);
       bodyParams.set('password', secret);
       bodyParams.set('second_factor_token', secondFactorToken);
       bodyParams.set('second_factor_method', secondFactorMethod);
-      writeSent = true;
-      const sessionRes = await fetchWithTimeout('/session.json', {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-          Accept: 'application/json',
-          'X-CSRF-Token': csrfToken,
-          'X-Requested-With': 'XMLHttpRequest'
-        },
-        body: bodyParams.toString()
-      });
-      await handleDiscourseSessionResponse(sessionRes);
-    } catch (error) {
-      post({
-        outcome: 'uncertain',
-        writeSent,
-        reason: error && error.name === 'AbortError' ? 'timeout' : 'network-error',
-        message: String((error && error.message) || '')
-      });
-    }
-  })();
-})();
-true;`;
+${linuxDoSessionPostJs}`
+  );
 }
 
 export function buildLinuxDoOtpRedeemScript(attemptId: string, otp: string): string {
@@ -1313,35 +1286,10 @@ export function buildLinuxDoOtpRedeemScript(attemptId: string, otp: string): str
   if (!/^[0-9a-f]{16,256}$/i.test(safeOtp)) {
     throw new Error('Invalid LinuxDo OTP token format');
   }
-  return `(() => {
-${stage2CommonPreamble('linuxdo', attemptId)}
-  const otpPath = '/session/otp/' + encodeURIComponent(${safeInjectedJson(safeOtp)});
-  (async () => {
-    let writeSent = false;
-    try {
-      const csrfRes = await fetchWithTimeout('/session/csrf', {
-        method: 'GET',
-        credentials: 'include',
-        headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' }
-      });
-      const csrfText = await csrfRes.text().catch(() => '');
-      let csrfJson = null;
-      try { csrfJson = csrfText ? JSON.parse(csrfText) : null; } catch { csrfJson = null; }
-      const csrfToken = csrfJson && typeof csrfJson.csrf === 'string' ? csrfJson.csrf.trim() : '';
-      if (!csrfRes.ok || !csrfToken) {
-        if (isCloudflareChallengeBody(csrfRes, csrfText)) {
-          post({
-            outcome: 'redirect-legacy',
-            writeSent: false,
-            reason: 'cf-challenge',
-            status: csrfRes.status,
-            message: '浏览器授权兑换前触发安全校验，请先完成验证。'
-          });
-          return;
-        }
-        post({ outcome: 'uncertain', writeSent: false, reason: 'csrf-unavailable', status: csrfRes.status });
-        return;
-      }
+  return loginSubmissionScript(
+    `${stage2CommonPreamble('linuxdo', attemptId)}
+  const otpPath = '/session/otp/' + encodeURIComponent(${safeInjectedJson(safeOtp)});`,
+    `${linuxDoCsrfJs('redeem')}
 
       writeSent = true;
       const otpRes = await fetchWithTimeout(otpPath, {
@@ -1387,18 +1335,8 @@ ${stage2CommonPreamble('linuxdo', attemptId)}
         post({ outcome: 'uncertain', writeSent: true, reason: 'unexpected-html', status: otpRes.status });
         return;
       }
-      post({ outcome: 'uncertain', writeSent: true, reason: 'http-error', status: otpRes.status });
-    } catch (error) {
-      post({
-        outcome: 'uncertain',
-        writeSent,
-        reason: error && error.name === 'AbortError' ? 'timeout' : 'network-error',
-        message: String((error && error.message) || '')
-      });
-    }
-  })();
-})();
-true;`;
+      post({ outcome: 'uncertain', writeSent: true, reason: 'http-error', status: otpRes.status });`
+  );
 }
 
 function nodeSeekSignInResponseHandlerJs() {
@@ -1490,95 +1428,60 @@ function nodeSeekSignInResponseHandlerJs() {
   };`;
 }
 
+function nodeSeekSignInJs(payloadAndHeaders: string) {
+  return `      let storedSecurityToken = '';
+      try {
+        storedSecurityToken = String((window.localStorage && window.localStorage.getItem('security_token')) || '').trim();
+      } catch {}
+${payloadAndHeaders}
+      if (storedSecurityToken) headers['x-security-token'] = storedSecurityToken;
+      writeSent = true;
+      const res = await fetchWithTimeout('/api/account/signIn', {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify(payload)
+      });
+      await handleNodeSeekResponse(res);`;
+}
+
 export function buildNodeSeekCredentialSubmitScript(
   attemptId: string,
   account: string,
   secret: string,
   turnstileToken: string
 ): string {
-  return `(() => {
-${stage2CommonPreamble('nodeseek', attemptId)}
+  return loginSubmissionScript(
+    `${stage2CommonPreamble('nodeseek', attemptId)}
 ${nodeSeekSignInResponseHandlerJs()}
   const account = ${safeInjectedJson(account)};
   const secret = ${safeInjectedJson(secret)};
-  const turnstileToken = ${safeInjectedJson(turnstileToken)};
-  (async () => {
-    let writeSent = false;
-    try {
-      let storedSecurityToken = '';
-      try {
-        storedSecurityToken = String((window.localStorage && window.localStorage.getItem('security_token')) || '').trim();
-      } catch {}
-      const payload = { username: account, password: secret };
+  const turnstileToken = ${safeInjectedJson(turnstileToken)};`,
+    nodeSeekSignInJs(`      const payload = { username: account, password: secret };
       const headers = {
         'Content-Type': 'application/json',
         Accept: 'application/json',
         'x-captcha-token': turnstileToken,
         'x-captcha-source': 'turnstile'
-      };
-      if (storedSecurityToken) headers['x-security-token'] = storedSecurityToken;
-      writeSent = true;
-      const res = await fetchWithTimeout('/api/account/signIn', {
-        method: 'POST',
-        credentials: 'include',
-        headers,
-        body: JSON.stringify(payload)
-      });
-      await handleNodeSeekResponse(res);
-    } catch (error) {
-      post({
-        outcome: 'uncertain',
-        writeSent,
-        reason: error && error.name === 'AbortError' ? 'timeout' : 'network-error',
-        message: String((error && error.message) || '')
-      });
-    }
-  })();
-})();
-true;`;
+      };`)
+  );
 }
 
 export function buildNodeSeekTwoFactorSubmitScript(attemptId: string, otpSession: string, otpCode: string): string {
-  return `(() => {
-${stage2CommonPreamble('nodeseek', attemptId)}
+  return loginSubmissionScript(
+    `${stage2CommonPreamble('nodeseek', attemptId)}
 ${nodeSeekSignInResponseHandlerJs()}
   const otpSession = ${safeInjectedJson(otpSession)};
-  const otpCode = ${safeInjectedJson(otpCode)};
-  (async () => {
-    let writeSent = false;
-    try {
-      let storedSecurityToken = '';
-      try {
-        storedSecurityToken = String((window.localStorage && window.localStorage.getItem('security_token')) || '').trim();
-      } catch {}
-      const payload = {
+  const otpCode = ${safeInjectedJson(otpCode)};`,
+    nodeSeekSignInJs(`      const payload = {
         otp_code: otpCode,
         otp_session: otpSession
       };
       const headers = {
         'Content-Type': 'application/json',
         Accept: 'application/json'
-      };
-      if (storedSecurityToken) headers['x-security-token'] = storedSecurityToken;
-      writeSent = true;
-      const res = await fetchWithTimeout('/api/account/signIn', {
-        method: 'POST',
-        credentials: 'include',
-        headers,
-        body: JSON.stringify(payload)
-      });
-      await handleNodeSeekResponse(res);
-    } catch (error) {
-      post({
-        outcome: 'uncertain',
-        writeSent,
-        reason: error && error.name === 'AbortError' ? 'timeout' : 'network-error',
-        message: String((error && error.message) || '')
-      });
-    }
-  })();
-})();
-true;`;
+      };`)
+  );
 }
 
 export function buildYaohuoCredentialSubmitScript(
@@ -1624,8 +1527,8 @@ export function buildYaohuoCredentialSubmitScript(
     throw new Error(`Yaohuo engine "${engine}" does not match captcha payload provider "${captchaPayload.provider}"`);
   }
 
-  return `(() => {
-${stage2CommonPreamble('yaohuo', attemptId)}
+  return loginSubmissionScript(
+    `${stage2CommonPreamble('yaohuo', attemptId)}
   const account = ${safeInjectedJson(account)};
   const secret = ${safeInjectedJson(secret)};
   const captchaFields = ${safeInjectedJson(captchaFields)};
@@ -1665,11 +1568,8 @@ ${stage2CommonPreamble('yaohuo', attemptId)}
       return { userId: chosen.userId, username: cleanName };
     }
     return null;
-  };
-  (async () => {
-    let writeSent = false;
-    try {
-      const getRes = await fetchWithTimeout('/waplogin.aspx?siteid=1000', {
+  };`,
+    `      const getRes = await fetchWithTimeout('/waplogin.aspx?siteid=1000', {
         method: 'GET',
         credentials: 'include',
         redirect: 'follow',
@@ -1812,18 +1712,8 @@ ${stage2CommonPreamble('yaohuo', attemptId)}
         writeSent: true,
         status: postRes.status,
         reason: hasLoginForm ? 'returned-to-login-form' : 'unclassified-html'
-      });
-    } catch (error) {
-      post({
-        outcome: 'uncertain',
-        writeSent,
-        reason: error && error.name === 'AbortError' ? 'timeout' : 'network-error',
-        message: String((error && error.message) || '')
-      });
-    }
-  })();
-})();
-true;`;
+      });`
+  );
 }
 
 export function buildSiteLogoutScript(site: CustomLoginSite, attemptId: string, username: string): string {

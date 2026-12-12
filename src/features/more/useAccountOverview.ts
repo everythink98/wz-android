@@ -127,7 +127,6 @@ export function useAccountOverview({
     boardUpdatedAt: boardQuery.dataUpdatedAt,
     busy: enabled && (profileQuery.isFetching || overviewQuery.isFetching),
     error: (readPublicProfile && profileQuery.error) || overviewQuery.error,
-    updatedAt: Math.max(profileQuery.dataUpdatedAt, overviewQuery.dataUpdatedAt),
     refresh,
     retryOverview,
     retryAttendance

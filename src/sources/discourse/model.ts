@@ -22,14 +22,25 @@ import type {
   TopicPollOption
 } from '@/domain/forum/models';
 
+function parseRecords<T>(value: unknown, parse: (item: Record<string, unknown>) => T | undefined): T[] {
+  const parsed: T[] = [];
+  if (!Array.isArray(value)) return parsed;
+  for (const raw of value) {
+    if (!isRecord(raw)) continue;
+    const item = parse(raw);
+    if (item !== undefined) parsed.push(item);
+  }
+  return parsed;
+}
+
 export function discourseTagOptions(value: unknown): DiscourseTagOption[] {
   const seen = new Set<string>();
-  return (Array.isArray(value) ? value : []).filter(isRecord).flatMap((item) => {
+  return parseRecords(value, (item) => {
     const name = String(item.name || item.id || '').trim();
-    if (!name || seen.has(name)) return [];
+    if (!name || seen.has(name)) return;
     seen.add(name);
     const count = Number(item.count ?? item.topic_count);
-    return [{ name, ...(Number.isInteger(count) && count >= 0 ? { topicCount: count } : {}) }];
+    return { name, ...(Number.isInteger(count) && count >= 0 ? { topicCount: count } : {}) };
   });
 }
 
@@ -37,19 +48,17 @@ export function discourseUserOptions(
   value: unknown,
   avatarUrl: (template: unknown) => string | undefined
 ): DiscourseUserOption[] {
-  return (Array.isArray(value) ? value : []).filter(isRecord).flatMap((user) => {
+  return parseRecords(value, (user) => {
     const username = String(user.username || '').trim();
-    if (!username) return [];
+    if (!username) return;
     const avatar = avatarUrl(user.avatar_template);
     const displayName = discourseDisplayName(user);
-    return [
-      {
-        id: String(user.id || username),
-        username,
-        ...(displayName ? { displayName } : {}),
-        ...(avatar ? { avatar } : {})
-      }
-    ];
+    return {
+      id: String(user.id || username),
+      username,
+      ...(displayName ? { displayName } : {}),
+      ...(avatar ? { avatar } : {})
+    };
   });
 }
 
@@ -121,24 +130,18 @@ export function discourseStreamReplyWindow(
 }
 
 function discourseWindowDisplaySubset<T>(items: T[], postIds: unknown[], idFor: (item: T) => unknown) {
-  const ids = postIds.map(String);
-  const requested = new Set(ids);
-  const byId = new Map<string, T>();
-  if (requested.size !== ids.length) throw new Error('Discourse 回复窗口不完整');
+  // Map preserves the stream order. A null slot is requested but not yet filled.
+  const slots = new Map<string, T | null>();
+  for (const id of postIds.map(String)) slots.set(id, null);
+  if (slots.size !== postIds.length) throw new Error('Discourse 回复窗口不完整');
   for (const item of items) {
-    const rawId = idFor(item);
-    const id = rawId === undefined || rawId === null ? '' : String(rawId);
+    const id = String(idFor(item) ?? '');
     if (!id) continue;
-    if (!requested.has(id)) throw new Error('Discourse 回复窗口不完整');
-    if (byId.has(id)) throw new Error('Discourse 回复窗口不完整');
-    byId.set(id, item);
+    if (slots.get(id) !== null) throw new Error('Discourse 回复窗口不完整');
+    slots.set(id, item);
   }
-  return ids.flatMap((id) => (byId.has(id) ? [byId.get(id)!] : []));
-}
-
-function validatedDiscourseFetchedWindow<T>(items: T[], postIds: unknown[], idFor: (item: T) => unknown) {
-  const ordered = discourseWindowDisplaySubset(items, postIds, idFor);
-  if (postIds.length > 0 && ordered.length === 0) throw new Error('Discourse 回复窗口不完整');
+  const ordered: T[] = [];
+  for (const item of slots.values()) if (item !== null) ordered.push(item);
   return ordered;
 }
 
@@ -148,9 +151,11 @@ export function discourseRepliesInStreamOrder(items: Reply[], postIds: unknown[]
 }
 
 export function discourseVisiblePostIds(posts: unknown[], postIds: unknown[]) {
-  return validatedDiscourseFetchedWindow(posts, postIds, (post) => (isRecord(post) ? post.id : null))
-    .filter((post) => isRecord(post) && !post.deleted_at)
-    .map((post) => String((post as Record<string, unknown>).id));
+  const ordered = discourseWindowDisplaySubset(posts, postIds, (post) => (isRecord(post) ? post.id : null));
+  if (postIds.length && !ordered.length) throw new Error('Discourse 回复窗口不完整');
+  const visible: string[] = [];
+  for (const post of ordered) if (isRecord(post) && !post.deleted_at) visible.push(String(post.id));
+  return visible;
 }
 
 export function assertDiscourseTopicIdentity(data: unknown, id: string) {
@@ -264,10 +269,10 @@ function reactionSummary(value: unknown): ReactionSummary[] | undefined {
   if (!Array.isArray(value)) {
     return undefined;
   }
-  const reactions = value.filter(isRecord).flatMap((item): ReactionSummary[] => {
+  const reactions = parseRecords(value, (item) => {
     const id = String(item.id || '').trim();
     const count = positiveNumber(item.count);
-    return id && count ? [{ id, count }] : [];
+    return id && count ? { id, count } : undefined;
   });
   return reactions.length ? reactions : undefined;
 }
@@ -277,11 +282,9 @@ export function discourseUsersById(value: unknown) {
   if (!Array.isArray(value)) {
     return users;
   }
-  value.filter(isRecord).forEach((user) => {
-    if (user.id !== undefined && user.id !== null) {
-      users.set(String(user.id), user);
-    }
-  });
+  for (const user of value) {
+    if (isRecord(user) && user.id !== undefined && user.id !== null) users.set(String(user.id), user);
+  }
   return users;
 }
 
@@ -306,33 +309,30 @@ export function discourseCategories(
     : isRecord(data.category_list) && Array.isArray(data.category_list.categories)
       ? data.category_list.categories
       : [];
-  const records = categories.filter(isRecord);
-  const slugs = new Map(records.map((category) => [String(category.id), String(category.slug || '')]));
-  return records.flatMap((category): Category[] => {
+  const slugs = new Map<string, string>();
+  if (options.includeParentSlug) {
+    for (const category of categories) {
+      if (isRecord(category)) slugs.set(String(category.id), String(category.slug || ''));
+    }
+  }
+  return parseRecords<Category>(categories, (category) => {
     const id = String(category.id ?? '').trim();
     const name = String(category.name || '').trim();
     const slug = String(category.slug || '').trim();
-    if (!id || !name || id === '1' || slug.toLowerCase() === 'uncategorized' || name === '未分类') {
-      return [];
-    }
+    if (!id || !name || id === '1' || slug.toLowerCase() === 'uncategorized' || name === '未分类') return;
     const parentId = category.parent_category_id ? String(category.parent_category_id) : undefined;
+    const parentSlug = parentId && slugs.get(parentId);
     const topicCount = nonNegativeNumber(category.topic_count);
-    return [
-      {
-        source,
-        id,
-        name,
-        ...(slug ? { slug } : {}),
-        ...(parentId
-          ? {
-              parentId,
-              ...(options.includeParentSlug && slugs.get(parentId) ? { parentSlug: slugs.get(parentId) } : {})
-            }
-          : {}),
-        ...(topicCount === undefined ? {} : { topicCount }),
-        ...(category.read_restricted === true ? { readRestricted: true } : {})
-      }
-    ];
+    return {
+      source,
+      id,
+      name,
+      ...(slug ? { slug } : {}),
+      ...(parentId ? { parentId } : {}),
+      ...(parentSlug ? { parentSlug } : {}),
+      ...(topicCount === undefined ? {} : { topicCount }),
+      ...(category.read_restricted === true ? { readRestricted: true } : {})
+    };
   });
 }
 
@@ -345,19 +345,17 @@ function discoursePoll(
   }: { postId?: string; selectedIds: ReadonlySet<string>; includeType?: boolean }
 ): TopicPoll | undefined {
   const name = String(poll.name || '').trim();
-  const options = (Array.isArray(poll.options) ? poll.options : [])
-    .filter(isRecord)
-    .flatMap((option): TopicPollOption[] => {
-      const id = String(option.id || '').trim();
-      const label =
-        (typeof option.html === 'string' && textContentFromHtml(option.html, { includeImageAlt: true }).trim()) ||
-        String(option.label || '')
-          .replace(/\s+/g, ' ')
-          .trim();
-      if (!id || !label) return [];
-      const count = nonNegativeNumber(option.votes);
-      return [{ id, label, ...(count !== undefined ? { count } : {}), selected: selectedIds.has(id) }];
-    });
+  const options = parseRecords<TopicPollOption>(poll.options, (option) => {
+    const id = String(option.id || '').trim();
+    const label =
+      (typeof option.html === 'string' && textContentFromHtml(option.html, { includeImageAlt: true }).trim()) ||
+      String(option.label || '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    if (!id || !label) return;
+    const count = nonNegativeNumber(option.votes);
+    return { id, label, ...(count !== undefined ? { count } : {}), selected: selectedIds.has(id) };
+  });
   if (!options.length) return undefined;
   const type = String(poll.type || '').trim();
   const readonly = type === 'ranked_choice' || type === 'number';
@@ -436,14 +434,13 @@ export function discoursePolls(
   if (!isRecord(post) || !Array.isArray(post.polls)) return undefined;
   const votesByPoll = isRecord(post.polls_votes) ? post.polls_votes : {};
   const postId = positiveNumber(post.id);
-  const polls = post.polls.filter(isRecord).flatMap((poll) => {
+  const polls = parseRecords(post.polls, (poll) => {
     const name = String(poll.name || '').trim();
-    const parsed = discoursePoll(poll, {
+    return discoursePoll(poll, {
       postId: postId ? String(postId) : undefined,
       selectedIds: new Set(stringArray(name ? votesByPoll[name] : undefined)),
       includeType
     });
-    return parsed ? [parsed] : [];
   });
   return polls.length ? polls : undefined;
 }

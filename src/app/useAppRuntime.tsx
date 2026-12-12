@@ -29,7 +29,7 @@ import {
   openLinuxDoCreditRoute,
   openNotificationsRoute
 } from './appNavigation';
-import { canonicalEnabledSourcesKey, projectContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
+import { projectContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
 import { useContentSourceQueryCleanup } from './useContentSourceQueryCleanup';
 import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
 import { useDiscourseVisited } from '@/platform/query/useDiscourseVisited';
@@ -134,11 +134,10 @@ export function useAppRuntime() {
   );
   const {
     enabledSources,
+    enabledSourcesKey,
     notificationSources: enabledNotificationSources,
     sessionSources: enabledSessionSources
   } = contentSourceProjection;
-  const enabledFeedSources = enabledSources;
-  const enabledSourcesKey = settingsTrusted ? canonicalEnabledSourcesKey(readerData.settings.contentSources) : '';
   useContentSourceQueryCleanup(enabledSources, enabledSourcesKey);
 
   const accountRuntime = useAccountRuntime({
@@ -148,7 +147,7 @@ export function useAppRuntime() {
     discourseAuthRedirect: lifecycle.discourseAuthRedirect ?? null,
     enabledSources,
     fetcher: networkProxyFetcher,
-    initialAuthDeepLinkSettled: lifecycle.initialAuthDeepLinkSettled ?? true,
+    initialAuthDeepLinkSettled: lifecycle.initialAuthDeepLinkSettled,
     isAccountCenterFocused,
     loginNavigation: lifecycle.loginNavigation,
     notify,
@@ -299,7 +298,7 @@ export function useAppRuntime() {
     active:
       settingsTrusted && sessionsReady && (sharedScreen === 'feed' || sharedScreen === 'search') && !showLinuxDoPanel,
     deferSecondary: sharedScreen === 'feed' && !feedContentReady,
-    enabledFeedSources,
+    enabledFeedSources: enabledSources,
     onSettled: readerDataLoaded && sessionsReady ? onCatalogSettled : undefined,
     readGateway,
     sessionEpochs: forumSessionEpochs

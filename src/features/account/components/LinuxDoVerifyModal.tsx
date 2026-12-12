@@ -288,7 +288,7 @@ export function LinuxDoVerifyModal(props: Props) {
           onRenderProcessGone={page.webViewProps.onRenderProcessGone}
           onShouldStartLoadWithRequest={page.webViewProps.onShouldStartLoadWithRequest}
           style={styles.webView}
-          renderError={() => <View style={styles.webViewErrorPlaceholder} />}
+          renderError={() => <View style={styles.webView} />}
         />
       ) : null}
     </LoginWebViewModal>

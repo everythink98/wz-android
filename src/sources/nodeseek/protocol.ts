@@ -505,7 +505,8 @@ export function nodeSeekExplicitReplyCount(raw: Record<string, unknown>) {
 }
 
 export function nodeSeekEmbeddedPostPageCount(raw: Record<string, unknown>) {
-  return parsePositiveInteger(raw.postPageCount ?? raw.post_page_count);
+  const value = raw.postPageCount ?? raw.post_page_count;
+  return value == null ? undefined : parsePositiveInteger(value);
 }
 
 export function nodeSeekEmbeddedReplyCount(raw: Record<string, unknown>) {

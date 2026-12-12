@@ -37,7 +37,7 @@ const ABSENT_OR_HIDDEN_REASONS = new Set(['selector_not_found', 'predicate_faile
 const PANEL_CLEAR_TIMEOUT_MS = 30_000;
 const PANEL_POLL_MS = 500;
 
-export const canonicalPath = (targetPath) => {
+const canonicalPath = (targetPath) => {
   const resolved = path.resolve(targetPath);
   let physical;
   try {

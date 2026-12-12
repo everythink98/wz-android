@@ -1,4 +1,5 @@
 import { XMLParser } from 'fast-xml-parser';
+import type { HTMLElement } from 'node-html-parser';
 import type { Topic, UserDetails, UserTopicsPage, UserRepliesPage, UserReplyActivity } from '@/domain/forum/models';
 import {
   absoluteUrl,
@@ -11,16 +12,13 @@ import {
   textExcerptFromPlainText,
   toIsoString
 } from '@/domain/forum/html';
-import {
-  annotateSourceDiagnosticSummary,
-  copySourceDiagnosticSummary
-} from '@/platform/diagnostics/sourceDiagnosticSummary';
+import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import {
   V2EX_BASE_URL as BASE_URL,
   safeV2exTopicUrl as safeTopicUrl,
   v2exMemberUrl as memberUrl,
   v2exNodeIdFromHref as nodeIdFromHref,
-  v2exPageHrefFromOnclick as pageHrefFromOnclick
+  v2exPageControlHref
 } from './protocol';
 import {
   fetchJson,
@@ -40,18 +38,19 @@ const atomParser = new XMLParser({
   trimValues: true
 });
 
-function parseV2exMemberTopics(root: ReturnType<typeof parseHtml>, username: string, avatar?: string) {
+function parseV2exMemberTopics(root: HTMLElement, username: string, avatar?: string) {
+  const authorUrl = memberUrl(username);
   return root
     .querySelectorAll('.cell, .box .item')
     .map((element) => normalizeHtmlTopic(element))
-    .filter(Boolean)
+    .filter((topic) => topic !== null)
     .map((topic) => ({
       ...topic,
-      author: topic?.author || username,
+      author: topic.author || username,
       authorId: username,
-      authorAvatar: topic?.authorAvatar || avatar,
-      authorUrl: memberUrl(username)
-    })) as Topic[];
+      authorAvatar: topic.authorAvatar || avatar,
+      authorUrl
+    }));
 }
 
 function v2exMemberActivityDate(value: string | undefined) {
@@ -69,17 +68,29 @@ function v2exMemberActivityDate(value: string | undefined) {
   return toIsoString(`${date}${tail || ' 00:00:00'}`, '+08:00');
 }
 
-function v2exMemberActivityDisplayTime(
-  element: ReturnType<ReturnType<typeof parseHtml>['querySelectorAll']>[number],
-  text: string
-) {
-  const fadeTime = element
-    .querySelectorAll('.fr .fade, .fade, .ago, time')
-    .filter((node) => !node.closest('a[href*="/t/"]'))
-    .map((node) => elementText(node))
-    .find((candidate) => Boolean(candidate) && !/回复了|replied to/i.test(candidate) && !/^[›»·•]+$/.test(candidate));
-  if (fadeTime) return fadeTime;
+function insideTopicLink(node: HTMLElement) {
+  for (let current: HTMLElement | null = node; current; current = current.parentNode) {
+    if (current.rawTagName?.toLowerCase() === 'a' && current.getAttribute('href')?.includes('/t/')) return true;
+  }
+  return false;
+}
+
+function v2exMemberActivityDisplayTime(element: HTMLElement, text: string) {
+  for (const node of element.querySelectorAll('.fade, .ago, time')) {
+    if (insideTopicLink(node)) continue;
+    const time = elementText(node);
+    if (time && !/回复了|replied to/i.test(time) && !/^[›»·•]+$/.test(time)) return time;
+  }
   return text.match(/^\s*(.+?)\s*(?:回复了|replied to)/i)?.[1]?.trim() || '';
+}
+
+function v2exActivityCategory(text: string) {
+  const parts = text
+    .split('›')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const category = parts.length >= 3 ? parts[parts.length - 2] : undefined;
+  return category && !/回复了|创建的主题|replied to|created by/i.test(category) ? category : undefined;
 }
 
 function v2exActivityContentFingerprint(value: string) {
@@ -93,15 +104,12 @@ function v2exActivityContentFingerprint(value: string) {
   return primary.toString(16).padStart(8, '0') + secondary.toString(16).padStart(8, '0');
 }
 
-function nextV2exMemberPageCursor(root: ReturnType<typeof parseHtml>, page: number, activityUrl: string) {
+function nextV2exMemberPageCursor(root: HTMLElement, page: number, activityUrl: string) {
   const expected = new URL(activityUrl);
   let nextPage: number | undefined;
   for (const control of root.querySelectorAll('.ps_container a[href], input[onclick], button[onclick]')) {
     if (control.closest('.reply_content, .dock_area, .item')) continue;
-    const rawHref =
-      control.rawTagName.toLowerCase() === 'a'
-        ? control.getAttribute('href') || ''
-        : pageHrefFromOnclick(control.getAttribute('onclick'));
+    const rawHref = v2exPageControlHref(control);
     if (!rawHref) continue;
     try {
       const url = new URL(rawHref, expected);
@@ -125,89 +133,107 @@ function nextV2exMemberPageCursor(root: ReturnType<typeof parseHtml>, page: numb
   return nextPage === undefined ? null : String(nextPage);
 }
 
-function parseV2exMemberReplies(
-  root: ReturnType<typeof parseHtml>,
-  username: string,
-  avatar: string | undefined,
-  page: number
-) {
+async function readMemberPage(username: string, kind: 'topics' | 'replies', options: V2exOptions) {
+  const page = parsePositiveInteger(options.cursor) || 1;
+  const activityUrl = `${memberUrl(username)}/${kind}`;
+  const pageQuery = page > 1 ? `?p=${encodeURIComponent(String(page))}` : '';
+  const html = await fetchText(activityUrl + pageQuery, options);
+  const root = parseHtml(html);
+  return { html, root, page, nextCursor: nextV2exMemberPageCursor(root, page, activityUrl) };
+}
+
+// Keep the headers in document order. nextElementSibling rescans the parent for every row.
+function memberReplyRows(root: HTMLElement) {
+  const rows = new Map<HTMLElement, HTMLElement | undefined>();
+  const parents = new Set<HTMLElement>();
+  for (const header of root.querySelectorAll('.dock_area')) {
+    rows.set(header, undefined);
+    if (header.parentNode) parents.add(header.parentNode);
+  }
+  for (const parent of parents) {
+    const elements = parent.children;
+    for (let index = 1; index < elements.length; index++) {
+      const previous = elements[index - 1];
+      if (rows.has(previous)) rows.set(previous, elements[index]);
+    }
+  }
+  return rows;
+}
+
+export async function getV2exUserReplies(profile: UserDetails, options: V2exOptions = {}): Promise<UserRepliesPage> {
+  const { username, avatar } = profile;
+  const { root, page, nextCursor } = await readMemberPage(username, 'replies', options);
+  const authorUrl = memberUrl(username);
   const occurrences = new Map<string, number>();
-  const rows = root.querySelectorAll('.dock_area');
-  const items = rows
-    .map((element) => {
-      const topicLink = element.querySelector('a[href*="/t/"]');
-      const href = topicLink?.getAttribute('href') || '';
-      const topicId = href.match(/\/t\/(\d+)/)?.[1] || '';
-      const topicTitle = elementText(topicLink);
-      if (!topicId || !topicTitle) {
-        return null;
-      }
-      const text = elementText(element);
-      const categoryLink = element.querySelector('a[href^="/go/"]');
-      const categoryId = nodeIdFromHref(categoryLink?.getAttribute('href'));
-      const parts = text
-        .split('›')
-        .map((part) => part.trim())
-        .filter(Boolean);
-      const fallbackCategory = parts.length >= 3 ? parts[parts.length - 2] : undefined;
-      const category =
-        elementText(categoryLink) ||
-        (fallbackCategory && !/回复了|创建的主题|replied to|created by/i.test(fallbackCategory)
-          ? fallbackCategory
-          : undefined);
-      const displayTimeText = v2exMemberActivityDisplayTime(element, text);
-      const dateElement = element.querySelector('time[datetime], .ago[title], .fade[title], span[title]');
-      const createdAt =
-        v2exMemberActivityDate(dateElement?.getAttribute('datetime') || dateElement?.getAttribute('title')) ||
-        v2exMemberActivityDate(displayTimeText);
-      const topicUrl = safeTopicUrl(topicId, href.split('#')[0]);
-      const sibling = element.nextElementSibling;
-      const content = sibling?.matches('.reply_content')
-        ? sibling
-        : sibling?.matches('.inner, .cell')
-          ? sibling.querySelector('.reply_content')
-          : null;
-      const contentHtml = content?.innerHTML.trim() || '';
-      const url = safeTopicUrl(topicId, href);
-      const location = new URL(url);
-      const anchor = location.pathname === `/t/${topicId}` ? location.hash.match(/^#r_([1-9]\d*)$/)?.[1] : undefined;
-      const stableId = [
-        anchor,
-        element.getAttribute('data-reply-id'),
-        content?.getAttribute('data-reply-id'),
-        content?.getAttribute('id')?.match(/^r_(\d+)$/)?.[1]
-      ].find((value) => value && /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)));
+  const rows = memberReplyRows(root);
+  const items: UserReplyActivity[] = [];
+  for (const [element, sibling] of rows) {
+    const topicLink = element.querySelector('a[href*="/t/"]');
+    const href = topicLink?.getAttribute('href') || '';
+    const topicId = href.match(/\/t\/(\d+)/)?.[1] || '';
+    const topicTitle = elementText(topicLink);
+    if (!topicId || !topicTitle) continue;
+    const text = elementText(element);
+    const categoryLink = element.querySelector('a[href^="/go/"]');
+    const categoryId = nodeIdFromHref(categoryLink?.getAttribute('href'));
+    const category = elementText(categoryLink) || v2exActivityCategory(text);
+    const displayTimeText = v2exMemberActivityDisplayTime(element, text);
+    const dateElement = element.querySelector('time[datetime], .ago[title], .fade[title], span[title]');
+    const createdAt =
+      v2exMemberActivityDate(dateElement?.getAttribute('datetime') || dateElement?.getAttribute('title')) ||
+      v2exMemberActivityDate(displayTimeText);
+    const topicUrl = safeTopicUrl(topicId, href.split('#')[0]);
+    const content = sibling?.matches('.reply_content')
+      ? sibling
+      : sibling?.matches('.inner, .cell')
+        ? sibling.querySelector('.reply_content')
+        : null;
+    const contentHtml = content?.innerHTML.trim() || '';
+    const url = safeTopicUrl(topicId, href);
+    const location = new URL(url);
+    const anchor = location.pathname === `/t/${topicId}` ? location.hash.match(/^#r_([1-9]\d*)$/)?.[1] : undefined;
+    const stableId = [
+      anchor,
+      element.getAttribute('data-reply-id'),
+      content?.getAttribute('data-reply-id'),
+      content?.getAttribute('id')?.match(/^r_(\d+)$/)?.[1]
+    ].find((value) => value && /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)));
+    let id: string;
+    if (stableId) {
+      id = `${topicId}:reply:${stableId}`;
+    } else {
       const identity = JSON.stringify([topicId, page, createdAt, v2exActivityContentFingerprint(contentHtml)]);
       const occurrence = occurrences.get(identity) || 0;
-      if (!stableId) occurrences.set(identity, occurrence + 1);
-      const excerpt = textExcerpt(contentHtml);
-      return {
-        source: 'v2ex' as const,
-        id: stableId ? `${topicId}:reply:${stableId}` : `${identity}:${occurrence}`,
-        topicId,
-        topicTitle,
-        topicUrl,
-        url,
-        author: username,
-        authorId: username,
-        authorUrl: memberUrl(username),
-        categoryId,
-        category,
-        ...(avatar ? { authorAvatar: avatar } : {}),
-        ...(createdAt ? { createdAt } : {}),
-        ...(displayTimeText ? { displayTimeText } : {}),
-        ...(excerpt ? { excerpt } : {})
-      };
-    })
-    .filter(Boolean) as UserReplyActivity[];
+      occurrences.set(identity, occurrence + 1);
+      id = `${identity}:${occurrence}`;
+    }
+    const excerpt = textExcerpt(contentHtml);
+    items.push({
+      source: 'v2ex',
+      id,
+      topicId,
+      topicTitle,
+      topicUrl,
+      url,
+      author: username,
+      authorId: username,
+      authorUrl,
+      categoryId,
+      category,
+      ...(avatar ? { authorAvatar: avatar } : {}),
+      ...(createdAt ? { createdAt } : {}),
+      ...(displayTimeText ? { displayTimeText } : {}),
+      ...(excerpt ? { excerpt } : {})
+    });
+  }
   return annotateSourceDiagnosticSummary(
-    { items, nextCursor: nextV2exMemberPageCursor(root, page, `${memberUrl(username)}/replies`) },
+    { replies: items, hasMoreReplies: Boolean(nextCursor), nextRepliesCursor: nextCursor },
     {
       parserVariant: 'html-user-replies',
-      candidateCount: rows.length,
+      candidateCount: rows.size,
       validCount: items.length,
-      droppedCount: rows.length - items.length,
-      isExpectedEmpty: rows.length === 0
+      droppedCount: rows.size - items.length,
+      isExpectedEmpty: rows.size === 0
     }
   );
 }
@@ -260,26 +286,30 @@ function parseV2exAtomFeed(xml: string, username: string, avatar?: string) {
         excerpt: isPlainTextContent ? textExcerptFromPlainText(content) : textExcerpt(content)
       };
     })
-    .filter(Boolean) as Topic[];
+    .filter((topic) => topic !== null);
 }
 
-async function fetchV2exMemberTopics(username: string, avatar: string | undefined, options: V2exOptions, page = 1) {
-  const pageQuery = page > 1 ? `?p=${encodeURIComponent(String(page))}` : '';
-
-  const html = await fetchText(`${memberUrl(username)}/topics${pageQuery}`, options);
-  const root = parseHtml(html);
-  const items = parseV2exMemberTopics(root, username, avatar);
-  const candidateCount = Math.max(
-    (html.match(/class=["'][^"']*\bitem\b/gi) || []).length,
-    (html.match(/<a\b[^>]*href=["'][^"']*\/t\//gi) || []).length
-  );
+function memberTopicsPage(
+  profile: UserDetails,
+  items: Topic[],
+  nextCursor: string | null,
+  parserVariant: 'html-user-topics' | 'atom-user-topics',
+  candidateCount = items.length
+) {
+  const ordered =
+    parserVariant === 'atom-user-topics' || items.every((topic) => Boolean(topic.createdAt))
+      ? sortTopicsByCreatedAt(items)
+      : items;
   return annotateSourceDiagnosticSummary(
     {
-      items,
-      nextCursor: nextV2exMemberPageCursor(root, page, `${memberUrl(username)}/topics`)
+      topics: profile.levelLabel
+        ? ordered.map((topic) => ({ ...topic, authorLevelLabel: topic.authorLevelLabel || profile.levelLabel }))
+        : ordered,
+      hasMoreTopics: Boolean(nextCursor),
+      nextTopicsCursor: nextCursor
     },
     {
-      parserVariant: 'html-user-topics',
+      parserVariant,
       candidateCount,
       validCount: items.length,
       droppedCount: Math.max(0, candidateCount - items.length),
@@ -288,23 +318,11 @@ async function fetchV2exMemberTopics(username: string, avatar: string | undefine
   );
 }
 
-async function fetchV2exMemberReplies(username: string, avatar: string | undefined, options: V2exOptions, page = 1) {
-  const pageQuery = page > 1 ? `?p=${encodeURIComponent(String(page))}` : '';
-  const html = await fetchText(`${memberUrl(username)}/replies${pageQuery}`, options);
-  const root = parseHtml(html);
-  return parseV2exMemberReplies(root, username, avatar, page);
-}
-
-async function fetchV2exMemberFeedTopics(username: string, avatar: string | undefined, options: V2exOptions) {
+async function fetchV2exMemberFeedTopics(profile: UserDetails, options: V2exOptions, nextCursor: string | null) {
+  const { username, avatar } = profile;
   const xml = await fetchText(`${BASE_URL}/feed/member/${encodeURIComponent(username)}.xml`, options);
   const topics = xml ? parseV2exAtomFeed(xml, username, avatar) : [];
-  return annotateSourceDiagnosticSummary(topics, {
-    parserVariant: 'atom-user-topics',
-    candidateCount: topics.length,
-    validCount: topics.length,
-    droppedCount: 0,
-    isExpectedEmpty: topics.length === 0
-  });
+  return memberTopicsPage(profile, topics, nextCursor, 'atom-user-topics');
 }
 
 export async function getV2exUserDetails(
@@ -356,54 +374,22 @@ export async function getV2exUserDetails(
   );
 }
 
-type V2exMemberTopicRead =
-  | { kind: 'html'; result: Awaited<ReturnType<typeof fetchV2exMemberTopics>> }
-  | { kind: 'feed'; items: Topic[]; nextCursor: string | null };
-
 export async function getV2exUserTopics(profile: UserDetails, options: V2exOptions = {}): Promise<UserTopicsPage> {
-  const page = parsePositiveInteger(options.cursor) || 1;
-  let read: V2exMemberTopicRead;
+  let result;
   try {
-    read = { kind: 'html', result: await fetchV2exMemberTopics(profile.username, profile.avatar, options, page) };
+    const { username, avatar } = profile;
+    const { html, root, nextCursor } = await readMemberPage(username, 'topics', options);
+    const items = parseV2exMemberTopics(root, username, avatar);
+    const candidateCount = Math.max(
+      (html.match(/class=["'][^"']*\bitem\b/gi) || []).length,
+      (html.match(/<a\b[^>]*href=["'][^"']*\/t\//gi) || []).length
+    );
+    result = memberTopicsPage(profile, items, nextCursor, 'html-user-topics', candidateCount);
   } catch (error) {
     if (options.cursor) throw error;
-    const items = await fetchV2exMemberFeedTopics(profile.username, profile.avatar, options);
-    read = { kind: 'feed', items, nextCursor: null };
+    return fetchV2exMemberFeedTopics(profile, options, null);
   }
-  if (read.kind === 'html' && !read.result.items.length && !options.cursor) {
-    // The HTML page already proved a real empty result; an optional feed failure cannot erase that evidence.
-    try {
-      const items = await fetchV2exMemberFeedTopics(profile.username, profile.avatar, options);
-      read = { kind: 'feed', items, nextCursor: read.result.nextCursor };
-    } catch {
-      // The successful HTML state remains authoritative when this optional request fails.
-    }
-  }
-  const topics = read.kind === 'html' ? read.result.items : read.items;
-  const nextCursor = read.kind === 'html' ? read.result.nextCursor : read.nextCursor;
-  const orderedTopics =
-    read.kind === 'feed' || topics.every((topic) => Boolean(topic.createdAt)) ? sortTopicsByCreatedAt(topics) : topics;
-  return copySourceDiagnosticSummary(
-    {
-      topics: orderedTopics.map((topic) =>
-        profile.levelLabel ? { ...topic, authorLevelLabel: topic.authorLevelLabel || profile.levelLabel } : topic
-      ),
-      hasMoreTopics: Boolean(nextCursor),
-      nextTopicsCursor: nextCursor
-    },
-    read.kind === 'html' ? read.result : read.items
-  );
-}
-
-export async function getV2exUserReplies(profile: UserDetails, options: V2exOptions = {}): Promise<UserRepliesPage> {
-  const result = await fetchV2exMemberReplies(
-    profile.username,
-    profile.avatar,
-    options,
-    parsePositiveInteger(options.cursor) || 1
-  );
-  return copySourceDiagnosticSummary(
-    { replies: result.items, hasMoreReplies: Boolean(result.nextCursor), nextRepliesCursor: result.nextCursor },
-    result
-  );
+  if (options.cursor || result.topics.length) return result;
+  // An optional feed failure cannot erase a confirmed empty HTML result or its cursor.
+  return fetchV2exMemberFeedTopics(profile, options, result.nextTopicsCursor).catch(() => result);
 }

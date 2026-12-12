@@ -3,7 +3,7 @@ import { useCallback } from 'react';
 import type { TopicWriteContext } from './useTopicSiteRequests';
 
 import { isRecord } from '@/domain/forum/html';
-import type { TopicDetail, TopicPoll } from '@/domain/forum/models';
+import type { Topic, TopicDetail, TopicPoll } from '@/domain/forum/models';
 import { isDiscourseSource } from '@/domain/forum/sourceCatalog';
 import { applyPollVoteToReplies, applyPollVoteToTopic } from '@/domain/forum/topicActionState';
 import { topicKey } from '@/domain/reader/readerData';
@@ -24,14 +24,14 @@ import {
   fetchNodeSeekVoteInfo,
   isConfirmedNodeSeekAction
 } from '@/sources/topicInteractions';
-import { canVotePollOnTopic, isNodeSeekActionTopic, topicPollVoteActionKey } from './actionHelpers';
+import { canVotePollOnTopic, topicPollVoteActionKey } from './actionHelpers';
 import { confirmTopicAction } from './topicActionConfirmation';
 import { topicActionDecisionMessage } from './topicActionDecision';
 import { HandledMutationError, isRawUnauthorized, writeDeliveryOutcome } from './topicActionDelivery';
 import { updateReplyCache } from './topicReplyWriteCache';
 
 type PollResultApplication = {
-  actionTopic: TopicDetail;
+  actionTopic: Topic;
   confirmedPoll?: TopicPoll;
   optionIds: string[];
   poll: TopicPoll;
@@ -184,7 +184,7 @@ export function useTopicPollActions({
       }
       const actionKey = topicPollVoteActionKey(topicKey(actionTopic), poll);
       const submit = async (isCurrent?: () => boolean) => {
-        await executeMutation(actionTopic as TopicDetail, {
+        await executeMutation(actionTopic, {
           actionKey,
           busy: true,
           decision: { action: 'vote', poll, targetPresent: checking || optionIds.length > 0 },
@@ -192,7 +192,7 @@ export function useTopicPollActions({
           isCurrent,
           task: async (ticket) => {
             const result = await (async () => {
-              if (isNodeSeekActionTopic(actionTopic)) {
+              if (actionTopic.source === 'nodeseek') {
                 return writeNodeSeekPoll({
                   kind: 'vote',
                   poll,
@@ -248,22 +248,21 @@ export function useTopicPollActions({
             })();
             return {
               applyResult: () => {
-                const voteResult = result;
                 if (checking) setUnknownAction(actionKey, false);
                 applyPollResult({
-                  actionTopic: actionTopic as TopicDetail,
-                  confirmedPoll: voteResult.confirmedPoll,
+                  actionTopic,
+                  confirmedPoll: result.confirmedPoll,
                   optionIds,
                   poll
                 });
-                if (voteResult.refreshFailed) notify('提交成功但结果刷新失败，请手动刷新。');
+                if (result.refreshFailed) notify('提交成功但结果刷新失败，请手动刷新。');
               },
               successMessage: () => (checking ? '已核对原站投票状态' : result.refreshFailed ? '' : '投票已提交')
             };
           }
         });
       };
-      if (!isNodeSeekActionTopic(actionTopic)) {
+      if (actionTopic.source !== 'nodeseek') {
         await submit();
         return;
       }
@@ -294,11 +293,10 @@ export function useTopicPollActions({
       const trace = beginDiagnosticTrace('topic', 'manage-poll', {
         ...(actionTopic ? { source: actionTopic.source } : {})
       });
-      if (!isNodeSeekActionTopic(actionTopic) || !poll.id) {
+      if (actionTopic?.source !== 'nodeseek' || !poll.id) {
         finishDiagnosticTrace(trace, 'blocked', { reason: 'not_ready' });
         return;
       }
-      const actionDetail = actionTopic as TopicDetail;
       const pollId = poll.id;
       const initialDecision = decisionFor({ action: 'manage-poll', poll });
       if (!initialDecision.allowed) {
@@ -312,7 +310,7 @@ export function useTopicPollActions({
       }
       const isCurrent = captureConfirmation();
       const submit = async () => {
-        await executeMutation(actionDetail, {
+        await executeMutation(actionTopic, {
           actionKey: `lock:${topicPollVoteActionKey(topicKey(actionTopic), poll)}`,
           busy: true,
           decision: { action: 'manage-poll', poll },
@@ -329,14 +327,13 @@ export function useTopicPollActions({
             });
             return {
               applyResult: () => {
-                const lockResult = result;
                 applyPollResult({
-                  actionTopic: actionDetail,
-                  confirmedPoll: lockResult.confirmedPoll,
+                  actionTopic,
+                  confirmedPoll: result.confirmedPoll,
                   optionIds: [],
                   poll
                 });
-                if (lockResult.refreshFailed) notify('锁定成功但结果刷新失败，请手动刷新。');
+                if (result.refreshFailed) notify('锁定成功但结果刷新失败，请手动刷新。');
               },
               successMessage: () => (result.refreshFailed ? '' : '投票已锁定')
             };

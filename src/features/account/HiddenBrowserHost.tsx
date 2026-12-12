@@ -1,45 +1,37 @@
-import { isBrowserReadPair } from '@/sources/browserReadGateway';
-import { useCallback, useEffect, useRef, type RefObject } from 'react';
+import { memo, useCallback, useEffect, useRef, type RefObject } from 'react';
 import { View } from 'react-native';
 import { WebView, type WebViewMessageEvent, type WebViewProps } from 'react-native-webview';
 import type { WebViewHttpError } from 'react-native-webview/lib/WebViewTypes';
-import { shouldHandleBrowserHttpError } from './browserFetchQueue';
 import { linuxDoBrowserDocument, nodeSeekBrowserDocument } from '@/sources/browserDocuments';
-import type { LinuxDoBrowserFetchRequest, NodeSeekBrowserFetchRequest } from './useSessionController';
+import { isBrowserReadPair } from '@/sources/browserReadGateway';
+import { hiddenBrowserStyles } from './accountHostStyles';
+import { shouldHandleBrowserHttpError, type BrowserFetchRequestView } from './browserFetchQueue';
 
-import type { AccountHostStyles } from './accountHostStyles';
+type FailBrowserFetch = (requestId: number, message: string, options?: { skipStopLoading?: boolean }) => void;
 
-type HiddenBrowserState = {
-  linuxDo: {
-    request: LinuxDoBrowserFetchRequest | null;
-    userAgent: string;
-  };
-  nodeSeek: {
-    request: NodeSeekBrowserFetchRequest | null;
-    userAgent: string;
-  };
-};
-
-type HiddenBrowserDocumentProps = Pick<
-  WebViewProps,
-  | 'source'
-  | 'userAgent'
-  | 'injectedJavaScriptBeforeContentLoaded'
-  | 'onShouldStartLoadWithRequest'
-  | 'onMessage'
-  | 'onLoad'
-  | 'onError'
-  | 'onRenderProcessGone'
-> & {
+type HiddenBrowserDocumentProps = {
+  request: BrowserFetchRequestView;
   browserRef: RefObject<WebView | null>;
-  script: string;
-  styles: AccountHostStyles;
-  clearHttpError: () => void;
-  onHttpError: (error: WebViewHttpError) => void;
-};
+  userAgent: string;
+  fail: FailBrowserFetch;
+  onMessage: (event: WebViewMessageEvent) => void;
+} & (
+  | {
+      site: 'nodeseek';
+      onHttpErrorStatus: (requestId: number, statusCode?: number) => void;
+      onAccountHomeLoaded: (requestId: number) => void;
+    }
+  | {
+      site: 'linuxdo';
+      onHttpErrorStatus: (requestId: number, error?: WebViewHttpError) => void;
+    }
+);
 
-function HiddenBrowserDocument(props: HiddenBrowserDocumentProps) {
-  const { browserRef, script, styles } = props;
+const HiddenBrowserDocument = memo(function HiddenBrowserDocument(props: HiddenBrowserDocumentProps) {
+  const { site, browserRef, fail } = props;
+  const { id, owner, url: requestUrl } = props.request;
+  const siteName = site === 'nodeseek' ? 'NodeSeek' : 'linux.do';
+  const script = site === 'nodeseek' ? nodeSeekBrowserDocument(id, owner) : linuxDoBrowserDocument(id);
   const documentRef = useRef<WebView | null>(null);
   const frame = useRef<{
     url?: string;
@@ -53,20 +45,52 @@ function HiddenBrowserDocument(props: HiddenBrowserDocumentProps) {
     },
     [browserRef]
   );
+
+  const isAllowedUrl = (candidate: string) => isBrowserReadPair(site, candidate, requestUrl);
+  const handleHttpError = (error: WebViewHttpError) => {
+    if (!shouldHandleBrowserHttpError(requestUrl, error.url, isAllowedUrl)) return;
+    if (props.site === 'linuxdo') {
+      props.onHttpErrorStatus(id, error);
+    } else if (error.statusCode === 403 || error.statusCode === 404) {
+      props.onHttpErrorStatus(id, error.statusCode);
+    } else {
+      fail(id, `NodeSeek 页面返回错误 ${error.statusCode}`);
+    }
+  };
+  const handleLoad: WebViewProps['onLoad'] =
+    props.site === 'nodeseek'
+      ? (event) => {
+          const loadedUrl = event?.nativeEvent?.url;
+          if (
+            (owner === 'account' || owner === 'account-overview') &&
+            loadedUrl &&
+            isAllowedUrl(loadedUrl) &&
+            new URL(requestUrl).pathname === '/' &&
+            new URL(loadedUrl).pathname === '/'
+          ) {
+            props.onAccountHomeLoaded(id);
+          }
+        }
+      : undefined;
+
   return (
     <WebView
       ref={bindDocument}
-      source={props.source}
+      source={{ uri: requestUrl }}
       javaScriptEnabled
       javaScriptCanOpenWindowsAutomatically={false}
       sharedCookiesEnabled
       setSupportMultipleWindows={false}
       thirdPartyCookiesEnabled
       userAgent={props.userAgent}
-      onShouldStartLoadWithRequest={props.onShouldStartLoadWithRequest}
-      injectedJavaScriptBeforeContentLoaded={props.injectedJavaScriptBeforeContentLoaded}
-      containerStyle={styles.hiddenBrowserWebView}
-      style={styles.hiddenBrowserWebView}
+      onShouldStartLoadWithRequest={(request) => {
+        if (!request.url || isAllowedUrl(request.url)) return true;
+        fail(id, `${siteName} 页面跳转到外部地址，已停止读取`);
+        return false;
+      }}
+      injectedJavaScriptBeforeContentLoaded={site === 'nodeseek' ? script : undefined}
+      containerStyle={hiddenBrowserStyles.webView}
+      style={hiddenBrowserStyles.webView}
       onMainFrameLoadStart={({ nativeEvent }) => {
         if (!documentRef.current) return;
         const url = nativeEvent.url.split('#', 1)[0];
@@ -74,16 +98,16 @@ function HiddenBrowserDocument(props: HiddenBrowserDocumentProps) {
         const earlyError = previous.nextError;
         const firstCommitOfFailedDocument = previous.url === undefined && previous.errorUrl === url;
         frame.current = { url, errorUrl: firstCommitOfFailedDocument ? url : undefined };
-        if (!firstCommitOfFailedDocument && previous.errorUrl !== undefined) props.clearHttpError();
+        if (!firstCommitOfFailedDocument && previous.errorUrl !== undefined) props.onHttpErrorStatus(id, undefined);
         if (earlyError?.url?.split('#', 1)[0] === url) {
           frame.current.errorUrl = url;
-          props.onHttpError(earlyError);
+          handleHttpError(earlyError);
         }
       }}
       onLoadEnd={() => documentRef.current?.injectJavaScript(script)}
-      onLoad={props.onLoad}
+      onLoad={handleLoad}
       onMessage={props.onMessage}
-      onError={props.onError}
+      onError={({ nativeEvent }) => fail(id, nativeEvent.description || `${siteName} 页面加载失败`)}
       onHttpError={({ nativeEvent }) => {
         if (!documentRef.current) return;
         const url = nativeEvent.url?.split('#', 1)[0];
@@ -92,13 +116,13 @@ function HiddenBrowserDocument(props: HiddenBrowserDocumentProps) {
           return;
         }
         frame.current.errorUrl = url ?? '';
-        props.onHttpError(nativeEvent);
+        handleHttpError(nativeEvent);
       }}
-      onRenderProcessGone={props.onRenderProcessGone}
-      renderError={() => <View style={styles.hiddenBrowserWebView} />}
+      onRenderProcessGone={() => fail(id, `${siteName} 页面读取进程已停止`, { skipStopLoading: true })}
+      renderError={() => <View style={hiddenBrowserStyles.webView} />}
     />
   );
-}
+});
 
 export function HiddenBrowserHost({
   blockedMessage,
@@ -111,12 +135,13 @@ export function HiddenBrowserHost({
   onLinuxDoHttpErrorStatus,
   onNodeSeekHttpErrorStatus,
   onNodeSeekAccountHomeLoaded,
-  state,
-  styles
+  requests: { linuxDo: linuxDoRequest, nodeSeek: nodeSeekRequest },
+  linuxDoUserAgent,
+  nodeSeekUserAgent
 }: {
   blockedMessage: string;
-  failLinuxDoBrowserFetchById: (requestId: number, message: string, options?: { skipStopLoading?: boolean }) => void;
-  failNodeSeekBrowserFetchById: (requestId: number, message: string, options?: { skipStopLoading?: boolean }) => void;
+  failLinuxDoBrowserFetchById: FailBrowserFetch;
+  failNodeSeekBrowserFetchById: FailBrowserFetch;
   handleLinuxDoBrowserFetchMessage: (event: WebViewMessageEvent) => void;
   handleNodeSeekBrowserFetchMessage: (event: WebViewMessageEvent) => void;
   linuxDoBrowserWebViewRef: RefObject<WebView | null>;
@@ -124,157 +149,45 @@ export function HiddenBrowserHost({
   onLinuxDoHttpErrorStatus: (requestId: number, error?: WebViewHttpError) => void;
   onNodeSeekHttpErrorStatus: (requestId: number, statusCode?: number) => void;
   onNodeSeekAccountHomeLoaded: (requestId: number) => void;
-  state: HiddenBrowserState;
-  styles: AccountHostStyles;
+  requests: Record<'linuxDo' | 'nodeSeek', BrowserFetchRequestView | null>;
+  linuxDoUserAgent: string;
+  nodeSeekUserAgent: string;
 }) {
-  const linuxDoBrowserFetchRequest = state.linuxDo.request;
-  const nodeSeekBrowserFetchRequest = state.nodeSeek.request;
-  const nodeSeekBrowserFetchScript = nodeSeekBrowserFetchRequest
-    ? nodeSeekBrowserDocument(nodeSeekBrowserFetchRequest.id, nodeSeekBrowserFetchRequest.owner)
-    : '';
   useEffect(() => {
-    if (!blockedMessage) {
-      return;
-    }
-    if (nodeSeekBrowserFetchRequest) {
-      failNodeSeekBrowserFetchById(nodeSeekBrowserFetchRequest.id, blockedMessage);
-    }
-    if (linuxDoBrowserFetchRequest) {
-      failLinuxDoBrowserFetchById(linuxDoBrowserFetchRequest.id, blockedMessage);
-    }
-  }, [
-    blockedMessage,
-    failLinuxDoBrowserFetchById,
-    failNodeSeekBrowserFetchById,
-    linuxDoBrowserFetchRequest,
-    nodeSeekBrowserFetchRequest
-  ]);
-  const handleNodeSeekBrowserNavigation = useCallback(
-    (request: { url?: string }) => {
-      const url = request.url || '';
-      if (
-        !url ||
-        (nodeSeekBrowserFetchRequest && isBrowserReadPair('nodeseek', url, nodeSeekBrowserFetchRequest.url))
-      ) {
-        return true;
-      }
-      if (nodeSeekBrowserFetchRequest) {
-        failNodeSeekBrowserFetchById(nodeSeekBrowserFetchRequest.id, 'NodeSeek 页面跳转到外部地址，已停止读取');
-      }
-      return false;
-    },
-    [failNodeSeekBrowserFetchById, nodeSeekBrowserFetchRequest]
-  );
-  const handleLinuxDoBrowserNavigation = useCallback(
-    (request: { url?: string }) => {
-      const url = request.url || '';
-      if (!url || (linuxDoBrowserFetchRequest && isBrowserReadPair('linuxdo', url, linuxDoBrowserFetchRequest.url))) {
-        return true;
-      }
-      if (linuxDoBrowserFetchRequest) {
-        failLinuxDoBrowserFetchById(linuxDoBrowserFetchRequest.id, 'linux.do 页面跳转到外部地址，已停止读取');
-      }
-      return false;
-    },
-    [failLinuxDoBrowserFetchById, linuxDoBrowserFetchRequest]
-  );
-  const handleNodeSeekBrowserRenderProcessGone = useCallback(() => {
-    if (!nodeSeekBrowserFetchRequest) {
-      return;
-    }
-    failNodeSeekBrowserFetchById(nodeSeekBrowserFetchRequest.id, 'NodeSeek 页面读取进程已停止', {
-      skipStopLoading: true
-    });
-  }, [failNodeSeekBrowserFetchById, nodeSeekBrowserFetchRequest]);
-  const handleLinuxDoBrowserRenderProcessGone = useCallback(() => {
-    if (linuxDoBrowserFetchRequest) {
-      failLinuxDoBrowserFetchById(linuxDoBrowserFetchRequest.id, 'linux.do 页面读取进程已停止', {
-        skipStopLoading: true
-      });
-    }
-  }, [failLinuxDoBrowserFetchById, linuxDoBrowserFetchRequest]);
+    if (!blockedMessage) return;
+    if (nodeSeekRequest) failNodeSeekBrowserFetchById(nodeSeekRequest.id, blockedMessage);
+    if (linuxDoRequest) failLinuxDoBrowserFetchById(linuxDoRequest.id, blockedMessage);
+  }, [blockedMessage, failLinuxDoBrowserFetchById, failNodeSeekBrowserFetchById, linuxDoRequest, nodeSeekRequest]);
 
+  if (blockedMessage) return null;
   return (
     <>
-      {!blockedMessage && nodeSeekBrowserFetchRequest ? (
-        <View pointerEvents="none" style={styles.hiddenBrowserWebViewHost}>
+      {nodeSeekRequest ? (
+        <View pointerEvents="none" style={hiddenBrowserStyles.host}>
           <HiddenBrowserDocument
-            key={nodeSeekBrowserFetchRequest.id}
+            key={nodeSeekRequest.id}
+            site="nodeseek"
+            request={nodeSeekRequest}
             browserRef={nodeSeekBrowserWebViewRef}
-            script={nodeSeekBrowserFetchScript}
-            styles={styles}
-            source={{ uri: nodeSeekBrowserFetchRequest.url }}
-            userAgent={nodeSeekBrowserFetchRequest.userAgent || state.nodeSeek.userAgent}
-            onShouldStartLoadWithRequest={handleNodeSeekBrowserNavigation}
-            injectedJavaScriptBeforeContentLoaded={nodeSeekBrowserFetchScript}
-            clearHttpError={() => onNodeSeekHttpErrorStatus(nodeSeekBrowserFetchRequest.id, undefined)}
+            userAgent={nodeSeekRequest.userAgent || nodeSeekUserAgent}
+            fail={failNodeSeekBrowserFetchById}
             onMessage={handleNodeSeekBrowserFetchMessage}
-            onLoad={(event) => {
-              const loadedUrl = event?.nativeEvent?.url;
-              const { id, owner, url } = nodeSeekBrowserFetchRequest;
-              if (
-                (owner === 'account' || owner === 'account-overview') &&
-                loadedUrl &&
-                isBrowserReadPair('nodeseek', loadedUrl, url) &&
-                new URL(url).pathname === '/' &&
-                new URL(loadedUrl).pathname === '/'
-              ) {
-                onNodeSeekAccountHomeLoaded(id);
-              }
-            }}
-            onError={(event) => {
-              failNodeSeekBrowserFetchById(
-                nodeSeekBrowserFetchRequest.id,
-                event.nativeEvent.description || 'NodeSeek 页面加载失败'
-              );
-            }}
-            onHttpError={(error) => {
-              if (
-                !shouldHandleBrowserHttpError(nodeSeekBrowserFetchRequest.url, error.url, (url) =>
-                  isBrowserReadPair('nodeseek', url, nodeSeekBrowserFetchRequest.url)
-                )
-              ) {
-                return;
-              }
-              if (error.statusCode === 403 || error.statusCode === 404) {
-                onNodeSeekHttpErrorStatus(nodeSeekBrowserFetchRequest.id, error.statusCode);
-                return;
-              }
-              failNodeSeekBrowserFetchById(nodeSeekBrowserFetchRequest.id, `NodeSeek 页面返回错误 ${error.statusCode}`);
-            }}
-            onRenderProcessGone={handleNodeSeekBrowserRenderProcessGone}
+            onHttpErrorStatus={onNodeSeekHttpErrorStatus}
+            onAccountHomeLoaded={onNodeSeekAccountHomeLoaded}
           />
         </View>
       ) : null}
-      {!blockedMessage && linuxDoBrowserFetchRequest ? (
-        <View pointerEvents="none" style={styles.hiddenBrowserWebViewHost}>
+      {linuxDoRequest ? (
+        <View pointerEvents="none" style={hiddenBrowserStyles.host}>
           <HiddenBrowserDocument
-            key={linuxDoBrowserFetchRequest.id}
+            key={linuxDoRequest.id}
+            site="linuxdo"
+            request={linuxDoRequest}
             browserRef={linuxDoBrowserWebViewRef}
-            script={linuxDoBrowserDocument(linuxDoBrowserFetchRequest.id)}
-            styles={styles}
-            source={{ uri: linuxDoBrowserFetchRequest.url }}
-            userAgent={linuxDoBrowserFetchRequest.userAgent || state.linuxDo.userAgent}
-            onShouldStartLoadWithRequest={handleLinuxDoBrowserNavigation}
-            clearHttpError={() => onLinuxDoHttpErrorStatus(linuxDoBrowserFetchRequest.id, undefined)}
+            userAgent={linuxDoRequest.userAgent || linuxDoUserAgent}
+            fail={failLinuxDoBrowserFetchById}
             onMessage={handleLinuxDoBrowserFetchMessage}
-            onError={(event) => {
-              failLinuxDoBrowserFetchById(
-                linuxDoBrowserFetchRequest.id,
-                event.nativeEvent.description || 'linux.do 页面加载失败'
-              );
-            }}
-            onHttpError={(error) => {
-              if (
-                !shouldHandleBrowserHttpError(linuxDoBrowserFetchRequest.url, error.url, (url) =>
-                  isBrowserReadPair('linuxdo', url, linuxDoBrowserFetchRequest.url)
-                )
-              ) {
-                return;
-              }
-              onLinuxDoHttpErrorStatus(linuxDoBrowserFetchRequest.id, error);
-            }}
-            onRenderProcessGone={handleLinuxDoBrowserRenderProcessGone}
+            onHttpErrorStatus={onLinuxDoHttpErrorStatus}
           />
         </View>
       ) : null}

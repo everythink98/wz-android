@@ -1,12 +1,19 @@
-import { useQueryClient, type QueryKey } from '@tanstack/react-query';
-import type { Source, Reply, Topic } from '@/domain/forum/models';
+import type { QueryClient, QueryKey } from '@tanstack/react-query';
+import type { Source, Reply, Topic, TopicDetail } from '@/domain/forum/models';
 import type { ReplyRefreshTarget, ReplyEditSnapshot, ReplyEditTarget } from '../model/types';
 import { topicKey } from '@/domain/reader/readerData';
 import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
-import { linuxDoPrivateConversationTarget } from '@/platform/query/serverState';
-import { matchesReplyRefreshTarget, canEditNodeSeekReply } from './actionHelpers';
+import { markQueryStale } from '@/platform/query/queryEntry';
+import { forumReplyWindowKeys, linuxDoPrivateConversationTarget } from '@/platform/query/serverState';
+import {
+  canEditNodeSeekReply,
+  mapReplyPages,
+  matchesReplyRefreshTarget,
+  replaceConfirmedReplyBody,
+  updateConfirmedReplyCaches
+} from './actionHelpers';
 import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
-import type { ReplyCache } from './topicActionRuntime';
+import type { ActionCacheKeys, ReplyCache } from './topicActionRuntime';
 
 export const STALE_REPLY_EDIT_MESSAGE = '回复内容或编辑权限已变化。草稿已保留，请复制需要的内容后重新打开编辑。';
 
@@ -70,19 +77,42 @@ export function replyEditTargetIsCurrent(
   return Boolean(matchingReply);
 }
 
-export function updateReplyCache(
-  queryClient: ReturnType<typeof useQueryClient>,
-  queryKey: QueryKey,
-  update: (replies: Reply[]) => Reply[]
+export function planConfirmedReplyEdit(
+  queryClient: QueryClient,
+  { detailKey, repliesReadPlanScope, quotedReplyKey }: ActionCacheKeys,
+  edit: Pick<ReplyEditTarget, 'commentId' | 'floor' | 'contentMarkdown'>,
+  body: Reply
 ) {
-  queryClient.setQueryData<ReplyCache>(queryKey, (current) =>
-    current
-      ? {
-          ...current,
-          pages: current.pages.map((page) => ({ ...page, items: update(page.items) }))
-        }
-      : current
+  const replaceBody = (items: Reply[]) => replaceConfirmedReplyBody(items, edit.commentId, body, edit.contentMarkdown);
+  const windowKeys = forumReplyWindowKeys(queryClient, detailKey, repliesReadPlanScope);
+  const containsEdit = (items: Reply[]) => items.some((reply) => reply.commentId === edit.commentId);
+  const affected = windowKeys.filter((queryKey) =>
+    queryClient.getQueryData<ReplyCache>(queryKey)?.pages.some((page) => containsEdit(page.items))
   );
+  if (containsEdit(queryClient.getQueryData<TopicDetail>(detailKey)?.replies ?? [])) affected.push(detailKey);
+  const quoteKey = body.floor === edit.floor ? quotedReplyKey : undefined;
+  if (quoteKey && queryClient.getQueryData<Reply>(quoteKey)?.commentId === edit.commentId) affected.push(quoteKey);
+  // Cancellation can restore older data. Apply the edit to the latest state of each window.
+  const publish = () => {
+    updateConfirmedReplyCaches(queryClient, windowKeys, replaceBody, quoteKey);
+    const state = queryClient.getQueryState<TopicDetail>(detailKey);
+    if (state?.data) {
+      const replies = replaceBody(state.data.replies);
+      if (replies !== state.data.replies) {
+        queryClient.setQueryData(detailKey, { ...state.data, replies }, { updatedAt: state.dataUpdatedAt });
+      }
+    }
+    markQueryStale(queryClient, detailKey);
+  };
+  return { affected, publish };
+}
+
+export function updateReplyCache(queryClient: QueryClient, queryKey: QueryKey, update: (replies: Reply[]) => Reply[]) {
+  queryClient.setQueryData<ReplyCache>(queryKey, (current) => {
+    if (!current) return current;
+    const pages = mapReplyPages(current.pages, update);
+    return pages === current.pages ? current : { ...current, pages };
+  });
 }
 
 export function canDeleteTopicReply(

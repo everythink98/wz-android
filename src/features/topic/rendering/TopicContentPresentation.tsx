@@ -1,6 +1,7 @@
 import { createContext, type ReactNode, useContext, useMemo } from 'react';
 import type { TNode } from 'react-native-render-html';
-import { contentBoundaryForContinuation, type ContentContinuation } from './htmlStyles';
+import type { ForumContentPart } from '@/domain/forum/topicContentSplit';
+import { contentBoundaryForContinuation } from './htmlStyles';
 
 type TopicContentPresentation = {
   imageMaxHeight?: number;
@@ -22,7 +23,7 @@ export function TopicContentPresentationProvider({
   trimTrailing = false
 }: {
   children: ReactNode;
-  continuation: ContentContinuation;
+  continuation: ForumContentPart;
   imageMaxHeight?: number;
   trimTrailing?: boolean;
 }) {

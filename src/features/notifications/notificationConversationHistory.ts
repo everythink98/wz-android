@@ -1,12 +1,15 @@
-import type { NotificationMessage } from '@/domain/notifications/models';
+import type {
+  NotificationLaterMessagePage,
+  NotificationMessage,
+  NotificationMessagePage
+} from '@/domain/notifications/models';
 
+type HistoryEdge = { cursor: string | null; consumedCursors: string[]; blocked?: boolean };
 type History = {
   sessionEpoch: number;
   messages: NotificationMessage[];
-  olderCursor: string | null;
-  consumedCursors: string[];
-  blocked?: boolean;
-  later?: { cursor: string | null; consumedCursors: string[]; blocked?: boolean };
+  earlier: HistoryEdge;
+  later?: HistoryEdge;
 };
 type PageRequest = Readonly<{
   controller: AbortController;
@@ -19,8 +22,12 @@ type Work =
   { kind: 'idle' } | { kind: 'loading'; request: Request } | { kind: 'awaiting-commit'; request: PageRequest };
 type Snapshot = Readonly<{ history: History | undefined; busy: boolean; error: string }>;
 
-function uniqueMessages(messages: NotificationMessage[]) {
-  return [...new Map(messages.map((message) => [message.id, message])).values()];
+function uniqueMessages(...pages: NotificationMessage[][]) {
+  const byId = new Map<string, NotificationMessage>();
+  for (const page of pages) {
+    for (const message of page) byId.set(message.id, message);
+  }
+  return [...byId.values()];
 }
 
 function initialHistory(
@@ -32,8 +39,7 @@ function initialHistory(
   return {
     sessionEpoch,
     messages,
-    olderCursor,
-    consumedCursors: [],
+    earlier: { cursor: olderCursor, consumedCursors: [] },
     ...(newerCursor !== undefined ? { later: { cursor: newerCursor, consumedCursors: [] } } : {})
   };
 }
@@ -51,18 +57,10 @@ function mergeMessageWindow(
   const ids = new Set(messages.map((message) => message.id));
   const earlier = keepEarlier ? current.messages.slice(0, start).filter((message) => !ids.has(message.id)) : [];
   const later = keepLater ? current.messages.slice(end + 1).filter((message) => !ids.has(message.id)) : [];
-  return {
-    ...initialHistory(
-      current.sessionEpoch,
-      uniqueMessages([...earlier, ...messages, ...later]),
-      olderCursor,
-      newerCursor
-    ),
-    ...(keepEarlier && current.consumedCursors.length
-      ? { olderCursor: current.olderCursor, consumedCursors: current.consumedCursors, blocked: current.blocked }
-      : {}),
-    ...(keepLater && current.later?.consumedCursors.length ? { later: current.later } : {})
-  };
+  const next = initialHistory(current.sessionEpoch, uniqueMessages(earlier, messages, later), olderCursor, newerCursor);
+  if (keepEarlier && current.earlier.consumedCursors.length) next.earlier = current.earlier;
+  if (keepLater && current.later?.consumedCursors.length) next.later = current.later;
+  return next;
 }
 
 export function createNotificationConversationHistory() {
@@ -77,13 +75,10 @@ export function createNotificationConversationHistory() {
     if (work.kind !== 'idle') work.request.controller.abort();
     work = { kind: 'idle' };
   };
-  const beginPage = (sessionEpoch: number, kind: PageRequest['kind']): PageRequest | null => {
+  const beginPage = (kind: PageRequest['kind'], sessionEpoch: number): PageRequest | null => {
     if (work.kind !== 'idle' || !committed || committed !== history || committed.sessionEpoch !== sessionEpoch)
       return null;
-    const edge =
-      kind === 'earlier'
-        ? { cursor: committed.olderCursor, consumedCursors: committed.consumedCursors, blocked: committed.blocked }
-        : committed.later;
+    const edge = committed[kind];
     if (!edge?.cursor || edge.blocked) return null;
     const request = {
       controller: new AbortController(),
@@ -107,25 +102,18 @@ export function createNotificationConversationHistory() {
     const repeated = nextCursor !== null && consumedCursors.includes(nextCursor);
     if (repeated) error = '原站历史游标重复，已停止加载。请重新读取会话后重试。';
     const cursor = repeated ? request.cursor : nextCursor;
-    history =
-      kind === 'earlier'
-        ? {
-            ...history,
-            messages: uniqueMessages([...messages, ...history.messages]),
-            olderCursor: cursor,
-            blocked: repeated,
-            consumedCursors
-          }
-        : {
-            ...history,
-            messages: uniqueMessages([...history.messages, ...messages]),
-            later: { cursor, consumedCursors, blocked: repeated }
-          };
+    history = {
+      ...history,
+      messages:
+        kind === 'earlier' ? uniqueMessages(messages, history.messages) : uniqueMessages(history.messages, messages),
+      [kind]: { cursor, consumedCursors, blocked: repeated }
+    };
     work = { kind: 'awaiting-commit', request };
   };
   return {
     owns,
     cancel,
+    beginPage,
     get committed() {
       return committed;
     },
@@ -141,7 +129,7 @@ export function createNotificationConversationHistory() {
     observedCommit(value: History | undefined) {
       committed = value;
       if (work.kind === 'awaiting-commit') {
-        const cursors = work.request.kind === 'earlier' ? value?.consumedCursors : value?.later?.consumedCursors;
+        const cursors = value?.[work.request.kind]?.consumedCursors;
         if (cursors?.at(-1) === work.request.cursor) work = { kind: 'idle' };
       }
     },
@@ -173,10 +161,7 @@ export function createNotificationConversationHistory() {
         history = initialHistory(sessionEpoch, messages, olderCursor, newerCursor);
       }
       if (work.kind !== 'idle' && work.request.kind !== 'reset') {
-        const edge =
-          work.request.kind === 'earlier'
-            ? { cursor: history.olderCursor, consumedCursors: history.consumedCursors }
-            : history.later;
+        const edge = history[work.request.kind];
         if (
           !current ||
           (work.kind === 'loading'
@@ -198,19 +183,10 @@ export function createNotificationConversationHistory() {
         return request;
       }
     },
-    beginEarlier(sessionEpoch: number) {
-      return beginPage(sessionEpoch, 'earlier');
-    },
-    beginLater(sessionEpoch: number) {
-      return beginPage(sessionEpoch, 'later');
-    },
-    receivedEarlier(
-      controller: AbortController,
-      page: { messages: NotificationMessage[]; olderCursor: string | null }
-    ) {
+    receivedEarlier(controller: AbortController, page: NotificationMessagePage) {
       receivePage(controller, page.messages, page.olderCursor, 'earlier');
     },
-    receivedLater(controller: AbortController, page: { messages: NotificationMessage[]; newerCursor: string | null }) {
+    receivedLater(controller: AbortController, page: NotificationLaterMessagePage) {
       receivePage(controller, page.messages, page.newerCursor, 'later');
     },
     beginReset() {

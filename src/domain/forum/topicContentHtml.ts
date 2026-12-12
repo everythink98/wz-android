@@ -7,7 +7,6 @@ import {
   escapeQuotedHtmlTagDelimiters,
   forumElementReplacementNodes,
   nodeTagName,
-  parseHtml,
   transformForumElements,
   type ForumTextSegment
 } from './html';
@@ -18,24 +17,17 @@ import { isNodeSeekHost, sourceCatalog } from './sourceCatalog';
 
 export { FORUM_REPLY_REFERENCE_TAG };
 const FORUM_USER_MENTION_CLASS = 'forum-user-mention';
+const USER_MENTION_PATTERN = new RegExp(`\\b${FORUM_USER_MENTION_CLASS}\\b`);
 const REPLY_MENTION_CLASS = 'forum-mention-link';
 const REPLY_FLOOR_CLASS = 'forum-floor-link';
 
-function addHtmlClass(attributes: string, className: string) {
-  if (new RegExp(`\\b${className}\\b`).test(attributes)) {
-    return attributes;
-  }
-  if (/\sclass=(["'])(.*?)\1/i.test(attributes)) {
-    return attributes.replace(
-      /\sclass=(["'])(.*?)\1/i,
-      (_match, quote: string, value: string) => ` class=${quote}${value} ${className}${quote}`
-    );
-  }
-  return `${attributes} class="${className}"`;
-}
-
-function hrefAttribute(attributes: string) {
-  return htmlTagAttribute(`<a${attributes}>`, 'href') || '';
+function withMentionClass(attributes: string) {
+  if (USER_MENTION_PATTERN.test(attributes)) return attributes;
+  const withClass = attributes.replace(
+    /\sclass=(["'])(.*?)\1/i,
+    (_match, quote: string, value: string) => ` class=${quote}${value} ${FORUM_USER_MENTION_CLASS}${quote}`
+  );
+  return withClass === attributes ? `${attributes} class="${FORUM_USER_MENTION_CLASS}"` : withClass;
 }
 
 function isForumUserMentionHref(href: string) {
@@ -51,42 +43,41 @@ function mentionLabel(label: string) {
 }
 
 function markForumUserMentions(html: string) {
-  return html
-    .replace(
-      /@<a\b([^>]*\bhref=(["'])[^"']+\2[^>]*)>([^<]+)<\/a>/gi,
-      (match, attributes: string, _quote: string, label: string) =>
-        isForumUserMentionHref(hrefAttribute(attributes))
-          ? `<a${addHtmlClass(attributes, FORUM_USER_MENTION_CLASS)}>${mentionLabel(label)}</a>`
-          : match
-    )
-    .replace(
-      /<a\b([^>]*\bhref=(["'])[^"']+\2[^>]*)>(@[^<]+)<\/a>/gi,
-      (match, attributes: string, _quote: string, label: string) =>
-        isForumUserMentionHref(hrefAttribute(attributes))
-          ? `<a${addHtmlClass(attributes, FORUM_USER_MENTION_CLASS)}>${mentionLabel(label)}</a>`
-          : match
-    );
+  if (!html.includes('@')) return html;
+  return html.replace(
+    /(@?)<a\b([^>]*\bhref=(["'])[^"']+\3[^>]*)>([^<]+)<\/a>/gi,
+    (match, prefix: string, attributes: string, _quote: string, label: string) => {
+      if (!prefix && (!label.startsWith('@') || label.length < 2)) return match;
+      const href = htmlTagAttribute(`<a${attributes}>`, 'href');
+      return href && isForumUserMentionHref(href)
+        ? `<a${withMentionClass(attributes)}>${mentionLabel(label)}</a>`
+        : match;
+    }
+  );
 }
 
 export function normalizeForumUserMentionNodes(root: HTMLElement) {
-  const previousByParent = new Map<HTMLElement, Map<Node, Node | undefined>>();
+  const previousByParent = new Map<HTMLElement, Map<Node, Node>>();
   root.querySelectorAll('a[href]').forEach((link) => {
     const href = link.getAttribute('href') || '';
     if (!isForumUserMentionHref(href)) return;
     if (link.childNodes.some((child) => child instanceof HTMLElement && /^[a-z]/i.test(child.rawTagName || ''))) return;
     const label = elementText(link);
     if (/<[a-z][^>]*>/i.test(link.innerHTML)) return;
-    const parent = link.parentNode;
-    let siblings = parent ? previousByParent.get(parent) : undefined;
-    if (parent && !siblings) {
-      siblings = new Map(parent.childNodes.map((child, index, children) => [child, children[index - 1]]));
-      previousByParent.set(parent, siblings);
-    }
-    const previous = siblings?.get(link);
-    const previousText = previous && !previous.rawTagName ? String(previous.rawText || '') : '';
-    if (!label.startsWith('@') && !previousText.endsWith('@')) return;
-    if (!label.startsWith('@') && previous) {
-      previous.rawText = previousText.slice(0, -1);
+    if (!label.startsWith('@')) {
+      const parent = link.parentNode;
+      if (!parent) return;
+      let siblings = previousByParent.get(parent);
+      if (!siblings) {
+        siblings = new Map();
+        for (let i = 1; i < parent.childNodes.length; i++) {
+          siblings.set(parent.childNodes[i], parent.childNodes[i - 1]);
+        }
+        previousByParent.set(parent, siblings);
+      }
+      const previous = siblings.get(link);
+      if (!previous || previous.rawTagName || !previous.rawText.endsWith('@')) return;
+      previous.rawText = previous.rawText.slice(0, -1);
     }
     appendClass(link, FORUM_USER_MENTION_CLASS);
     link.set_content([new TextNode(escapeHtmlText(mentionLabel(label)))]);
@@ -95,7 +86,7 @@ export function normalizeForumUserMentionNodes(root: HTMLElement) {
 
 export function markV2exReplyReferenceNodes(root: HTMLElement, topicId?: string) {
   root.querySelectorAll('*').forEach((node) => {
-    Object.keys(node.attributes).forEach((name) => {
+    Object.keys(node.rawAttributes).forEach((name) => {
       if (name.toLowerCase().startsWith('data-forum-reply-')) node.removeAttribute(name);
     });
   });
@@ -110,12 +101,12 @@ export function markV2exReplyReferenceNodes(root: HTMLElement, topicId?: string)
       /math|terminal/i.test(parent.rawTagName || '')
     )
       continue;
-    const children: Node[] = [];
-    let changed = false;
+    let children: Node[] | undefined;
     let previousMention: string | undefined;
-    for (const child of parent.childNodes) {
+    for (let childIndex = 0; childIndex < parent.childNodes.length; childIndex++) {
+      const child = parent.childNodes[childIndex];
       if (child instanceof HTMLElement) {
-        children.push(child);
+        children?.push(child);
         pending.push(child);
         previousMention = undefined;
         if (nodeTagName(child) === 'a' && /^@/.test(child.textContent)) {
@@ -134,6 +125,11 @@ export function markV2exReplyReferenceNodes(root: HTMLElement, topicId?: string)
         continue;
       }
       const text = child.textContent;
+      if (!text.includes('#') || (!previousMention && !text.includes('@'))) {
+        children?.push(child);
+        previousMention = undefined;
+        continue;
+      }
       const firstContentIndex = previousMention ? text.search(/\S/) : -1;
       const pattern = /(?:@([A-Za-z0-9_-]{1,32})(\s+))?(#\s*(\d+))(?![\w]|\.\d)/g;
       let offset = 0;
@@ -148,6 +144,7 @@ export function markV2exReplyReferenceNodes(root: HTMLElement, topicId?: string)
           (match[1] && index > 0 && /[\w@]/.test(text[index - 1]))
         )
           continue;
+        children ??= parent.childNodes.slice(0, childIndex);
         if (index > offset) children.push(new TextNode(escapeHtmlText(text.slice(offset, index))));
         if (match[1]) {
           const mention = new HTMLElement('a', {});
@@ -164,70 +161,20 @@ export function markV2exReplyReferenceNodes(root: HTMLElement, topicId?: string)
         link.set_content(escapeHtmlText(match[3]));
         children.push(link);
         offset = index + match[0].length;
-        changed = true;
       }
-      if (offset) {
+      if (offset && children) {
         if (offset < text.length) children.push(new TextNode(escapeHtmlText(text.slice(offset))));
-      } else children.push(child);
+      } else children?.push(child);
       previousMention = undefined;
     }
-    if (changed) parent.set_content(children);
+    if (children) parent.set_content(children);
   }
 }
 
-function nodeSeekUrlFromHref(href: string | undefined, baseUrl?: string) {
-  const text = String(href || '').trim();
-  if (!text) {
-    return undefined;
-  }
-  const hasProtocol = /^[a-z][a-z0-9+.-]*:/i.test(text);
-  const hasHost = text.startsWith('//');
-  let baseIsNodeSeek;
-  try {
-    baseIsNodeSeek = baseUrl ? isNodeSeekHost(new URL(baseUrl).hostname) : false;
-  } catch {
-    baseIsNodeSeek = false;
-  }
-  if (!hasProtocol && !hasHost && !baseIsNodeSeek) {
-    return undefined;
-  }
-  try {
-    const url = new URL(text, baseUrl || `${sourceCatalog.nodeseek.baseUrl}/`);
-    return isNodeSeekHost(url.hostname) ? url : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function hasClass(className: string, value: string) {
-  return className.split(/\s+/).includes(value);
-}
-
-function appendClass(
-  link: { attributes?: Record<string, string | undefined>; setAttribute?: (name: string, value: string) => void },
-  value: string
-) {
-  const current = String(link.attributes?.class || '').trim();
-  if (hasClass(current, value)) {
-    return;
-  }
-  const next = [current, value].filter(Boolean).join(' ');
-  if (typeof link.setAttribute === 'function') {
-    link.setAttribute('class', next);
-    return;
-  }
-  if (link.attributes) {
-    link.attributes.class = next;
-  }
-}
-
-function isNodeSeekMentionLink(url: URL, label: string) {
-  return url.pathname.replace(/\/+$/, '') === '/member' && Boolean(url.searchParams.get('t')) && /^@\S/.test(label);
-}
-
-function isNodeSeekFloorLink(url: URL, label: string) {
-  const floor = label.match(/^#(\d+)$/)?.[1];
-  return Boolean(floor) && /^\/post-\d+-\d+\/?$/i.test(url.pathname) && url.hash === `#${floor}`;
+function appendClass(link: HTMLElement, value: string) {
+  const current = (link.attributes.class || '').trim();
+  if (current && current.split(/\s+/).includes(value)) return;
+  link.setAttribute('class', current ? `${current} ${value}` : value);
 }
 
 function referenceLabelRange(segments: ForumTextSegment[]) {
@@ -256,101 +203,89 @@ function referenceLabelRange(segments: ForumTextSegment[]) {
   };
 }
 
-function linkReferenceInfo(
-  link: ReturnType<ReturnType<typeof parseHtml>['querySelectorAll']>[number],
-  baseUrl: string | undefined,
-  text: ReturnType<typeof createForumTextIndex>,
-  includeLabel = true
-) {
-  const href = link.getAttribute('href') || link.attributes?.href || '';
-  const url = nodeSeekUrlFromHref(href, baseUrl);
-  if (!url) {
-    return undefined;
+function createNodeSeekReferenceReader(root: HTMLElement, baseUrl?: string) {
+  let text: ReturnType<typeof createForumTextIndex> | undefined;
+  let allowRelative = false;
+  if (baseUrl) {
+    try {
+      allowRelative = isNodeSeekHost(new URL(baseUrl).hostname);
+    } catch {
+      // An invalid base cannot establish the site of a relative link.
+    }
   }
-  const range = referenceLabelRange(text.range(link));
-  if (isNodeSeekMentionLink(url, range.prefix)) {
-    return { type: 'mention' as const, label: includeLabel ? range.label() : range.prefix, href };
-  }
-  if (range.length !== url.hash.length || range.prefix[0] !== '#') return undefined;
-  const label = range.label();
-  if (isNodeSeekFloorLink(url, label)) {
-    return { type: 'floor' as const, label, href };
-  }
-  return undefined;
+  return (link: HTMLElement) => {
+    const href = link.getAttribute('href') || link.attributes.href || '';
+    const target = href.trim();
+    if (!target || (!allowRelative && !/^[a-z][a-z0-9+.-]*:/i.test(target) && !target.startsWith('//'))) return;
+    let url: URL;
+    try {
+      url = new URL(target, baseUrl || `${sourceCatalog.nodeseek.baseUrl}/`);
+    } catch {
+      return;
+    }
+    if (!isNodeSeekHost(url.hostname)) return;
+    const member = /^\/member\/*$/.test(url.pathname) && url.searchParams.get('t');
+    const floor = /^\/post-\d+-\d+\/?$/i.test(url.pathname) && /^#\d+$/.test(url.hash);
+    if (!member && !floor) return;
+
+    // Build the text index only for member links and links to a particular floor.
+    text ??= createForumTextIndex(root);
+    const range = referenceLabelRange(text.range(link));
+    if (member) {
+      return /^@\S/.test(range.prefix) ? { type: 'mention' as const, label: range.label, href } : undefined;
+    }
+    if (range.length === url.hash.length && range.prefix[0] === '#' && range.label() === url.hash) {
+      return { type: 'floor' as const, label: url.hash, href };
+    }
+  };
 }
 
 function leadingReplyReferenceParagraphHtml(
-  paragraph: ReturnType<ReturnType<typeof parseHtml>['querySelectorAll']>[number],
-  baseUrl: string | undefined,
-  text: ReturnType<typeof createForumTextIndex>
+  paragraph: HTMLElement,
+  readReference: ReturnType<typeof createNodeSeekReferenceReader>
 ) {
-  const children = paragraph.childNodes || [];
+  const children = paragraph.childNodes;
   let index = 0;
-  while (children[index] && !String(children[index].toString()).trim()) {
-    index += 1;
-  }
-  const mentionNode = children[index];
-  const mentionInfo =
-    mentionNode && nodeTagName(mentionNode) === 'a'
-      ? linkReferenceInfo(
-          mentionNode as ReturnType<ReturnType<typeof parseHtml>['querySelectorAll']>[number],
-          baseUrl,
-          text,
-          false
-        )
-      : undefined;
-  if (mentionInfo?.type !== 'mention') {
-    return undefined;
-  }
-  index += 1;
-  while (children[index] && !String(children[index].toString()).trim()) {
-    index += 1;
-  }
-  const floorNode = children[index];
-  const floorInfo =
-    floorNode && nodeTagName(floorNode) === 'a'
-      ? linkReferenceInfo(
-          floorNode as ReturnType<ReturnType<typeof parseHtml>['querySelectorAll']>[number],
-          baseUrl,
-          text
-        )
-      : undefined;
-  if (floorInfo?.type !== 'floor') {
-    return undefined;
-  }
-  const mentionLabel = referenceLabelRange(text.range(mentionNode as HTMLElement)).label();
-  const restHtml = children
-    .slice(index + 1)
-    .map((child) => child.toString())
-    .join('')
-    .replace(/^\s+/, '');
+  const nextReference = () => {
+    while (index < children.length) {
+      const child = children[index++];
+      if (child instanceof HTMLElement) return nodeTagName(child) === 'a' ? readReference(child) : undefined;
+      if (child.toString().trim()) return undefined;
+    }
+  };
+  const mention = nextReference();
+  if (mention?.type !== 'mention') return undefined;
+  const floor = nextReference();
+  if (floor?.type !== 'floor') return undefined;
+  const restHtml = children.slice(index).join('').trimStart();
   const referenceHtml = [
     `<${FORUM_REPLY_REFERENCE_TAG}`,
-    ` data-mention="${escapeHtmlAttribute(mentionLabel)}"`,
-    ` data-floor="${escapeHtmlAttribute(floorInfo.label)}"`,
-    ` data-floor-href="${escapeHtmlAttribute(floorInfo.href)}"`,
-    ` data-user-href="${escapeHtmlAttribute(mentionInfo.href)}"`,
+    ` data-mention="${escapeHtmlAttribute(mention.label())}"`,
+    ` data-floor="${escapeHtmlAttribute(floor.label)}"`,
+    ` data-floor-href="${escapeHtmlAttribute(floor.href)}"`,
+    ` data-user-href="${escapeHtmlAttribute(mention.href)}"`,
     `></${FORUM_REPLY_REFERENCE_TAG}>`
   ].join('');
   return restHtml ? `${referenceHtml}<p>${restHtml}</p>` : referenceHtml;
 }
 
-export function markNodeSeekReplyReferenceNodes(root: ReturnType<typeof parseHtml>, baseUrl?: string) {
-  if (!root.querySelector('a[href]')) return false;
+export function markNodeSeekReplyReferenceNodes(root: HTMLElement, baseUrl?: string) {
+  const originalLinks = root.querySelectorAll('a[href]');
+  if (!originalLinks.length) return false;
   let changed = false;
-  const paragraphText = createForumTextIndex(root);
+  const readReference = createNodeSeekReferenceReader(root, baseUrl);
   transformForumElements(root, root.querySelectorAll('p'), (paragraph) => {
-    const replacementHtml = leadingReplyReferenceParagraphHtml(paragraph, baseUrl, paragraphText);
+    const replacementHtml = leadingReplyReferenceParagraphHtml(paragraph, readReference);
     if (replacementHtml) {
       changed = true;
       return forumElementReplacementNodes(paragraph, replacementHtml);
     }
   });
-  const links = root.querySelectorAll('a[href]');
-  if (!links.length) return changed;
-  const linkText = createForumTextIndex(root);
+  // Replacing a leading reference reparses the rest of its paragraph, including any inline links.
+  const links = changed ? root.querySelectorAll('a[href]') : originalLinks;
+  const readInlineReference = changed ? createNodeSeekReferenceReader(root, baseUrl) : readReference;
   links.forEach((link) => {
-    const info = linkReferenceInfo(link, baseUrl, linkText, false);
+    const info = readInlineReference(link);
     if (!info) return;
     appendClass(link, info.type === 'mention' ? REPLY_MENTION_CLASS : REPLY_FLOOR_CLASS);
     changed = true;

@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { Dimensions, StyleSheet, Text } from 'react-native';
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import { Heart, Search } from 'lucide-react-native';
-import { PaperProvider } from 'react-native-paper';
+import { PaperProvider, TouchableRipple } from 'react-native-paper';
 import { getNativeAnimatedStyle } from '../nativeHostMocks';
 import { act, fireEvent, render, waitFor } from '../render';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
@@ -105,14 +105,23 @@ describe('Shared action and form controls', () => {
     });
   });
 
-  it('keeps a named action reachable and prevents disabled activation', async () => {
+  it('allows a named action without an Android ripple and blocks it when disabled', async () => {
     const onPress = jest.fn();
-    const view = await render(<AppButton label="重试" accessibilityLabel="重新加载内容" onPress={onPress} />);
-    await fireEvent.press(view.getByRole('button', { name: '重新加载内容' }));
-    expect(onPress).toHaveBeenCalledTimes(1);
-    await view.rerender(<AppButton label="重试" accessibilityLabel="重新加载内容" disabled onPress={onPress} />);
-    await fireEvent.press(view.getByRole('button', { name: '重新加载内容' }));
-    expect(onPress).toHaveBeenCalledTimes(1);
+    // Jest has no Android API level, so Paper otherwise takes its fallback path.
+    const ripple = jest.replaceProperty(TouchableRipple, 'supported', true);
+    try {
+      const view = await render(<AppButton label="重试" accessibilityLabel="重新加载内容" onPress={onPress} />);
+      const button = view.getByRole('button', { name: '重新加载内容' });
+      expect(button.props.nativeForegroundAndroid?.type).not.toBe('RippleAndroid');
+      expect(button.props.nativeBackgroundAndroid?.type).not.toBe('RippleAndroid');
+      await fireEvent.press(button);
+      expect(onPress).toHaveBeenCalledTimes(1);
+      await view.rerender(<AppButton label="重试" accessibilityLabel="重新加载内容" disabled onPress={onPress} />);
+      await fireEvent.press(view.getByRole('button', { name: '重新加载内容' }));
+      expect(onPress).toHaveBeenCalledTimes(1);
+    } finally {
+      ripple.restore();
+    }
   });
 
   it('centers an idle text action without an empty loading slot', async () => {

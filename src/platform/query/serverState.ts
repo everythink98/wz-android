@@ -168,6 +168,32 @@ export function linuxDoPrivateConversationTarget(conversationId: string) {
   return `linuxdo-pm:${conversationId}`;
 }
 
+type ReadScope<Site extends FeedSource = Source> = {
+  source: Site;
+  scope: ForumSessionEpochs;
+  readPlanScope?: string;
+};
+
+type FeedKeyOptions = ReadScope<FeedSource> & {
+  category?: string;
+  feedFilter?: string;
+  enabledSourcesKey?: string;
+};
+type SearchKeyOptions = ReadScope & {
+  filter?: SourceSearchFilter;
+  lane: 'pages' | 'preview';
+  query: string;
+  sort: string;
+};
+type SearchCandidateScope = ReadScope & { categoryId?: string };
+type TopicScope = ReadScope & { topicId: string };
+type NotificationScope = { source: NotificationSource; identityKey: string; sessionEpoch: number };
+type NotificationListScope = { source: NotificationSource | 'all'; identityKey: string };
+
+function readPlan(readPlanScope?: string) {
+  return readPlanScope ? { readPlanScope } : {};
+}
+
 export const forumQueryKeys = {
   all: ['forum'] as const,
   linuxDoPollCapabilities: (identityKey: string | undefined, sessionEpoch: number | undefined) =>
@@ -205,143 +231,78 @@ export const forumQueryKeys = {
       source,
       'categories',
       {
-        ...(readPlanScope ? { readPlanScope } : {}),
+        ...readPlan(readPlanScope),
         sessionEpoch: sessionEpochKey(source, scope),
         ...(source === 'all' && enabledSourcesKey !== undefined ? { enabledSources: enabledSourcesKey } : {})
       }
     ] as const,
-  feed: ({
-    category,
-    feedFilter,
-    enabledSourcesKey,
-    readPlanScope,
-    scope,
-    source
-  }: {
-    category?: string;
-    feedFilter?: string;
-    enabledSourcesKey?: string;
-    readPlanScope?: string;
-    scope: ForumSessionEpochs;
-    source: FeedSource;
-  }) =>
+  feed: ({ category, feedFilter, enabledSourcesKey, readPlanScope, scope, source }: FeedKeyOptions) =>
     [
       'forum',
       source,
       'feed',
       {
         category: category || null,
-        ...(readPlanScope ? { readPlanScope } : {}),
+        ...readPlan(readPlanScope),
         sessionEpoch: sessionEpochKey(source, scope),
         feedFilter: feedFilter || null,
         ...(source === 'all' && enabledSourcesKey !== undefined ? { enabledSources: enabledSourcesKey } : {})
       }
     ] as const,
-  search: ({
-    filter,
-    lane,
-    query,
-    readPlanScope,
-    scope,
-    sort,
-    source
-  }: {
-    filter?: SourceSearchFilter;
-    lane: 'pages' | 'preview';
-    query: string;
-    readPlanScope?: string;
-    scope: ForumSessionEpochs;
-    sort: string;
-    source: Source;
-  }) =>
+  search: ({ filter, lane, query, sort, readPlanScope, scope, source }: SearchKeyOptions) =>
     [
       'forum',
       source,
       'search',
       {
         lane,
-        ...(readPlanScope ? { readPlanScope } : {}),
+        ...readPlan(readPlanScope),
         sessionEpoch: sessionEpochKey(source, scope),
         filter: filter || null,
         query,
         sort
       }
     ] as const,
-  searchTags: ({
-    categoryId,
-    query,
-    readPlanScope,
-    scope,
-    source
-  }: {
-    categoryId?: string;
-    query: string;
-    readPlanScope?: string;
-    scope: ForumSessionEpochs;
-    source: Source;
-  }) =>
+  searchTags: ({ categoryId, query, readPlanScope, scope, source }: SearchCandidateScope & { query: string }) =>
     [
       'forum',
       source,
       'search-tags',
       {
         categoryId: categoryId || null,
-        ...(readPlanScope ? { readPlanScope } : {}),
+        ...readPlan(readPlanScope),
         sessionEpoch: sessionEpochKey(source, scope),
         query
       }
     ] as const,
-  searchUsers: ({
-    categoryId,
-    readPlanScope,
-    scope,
-    source,
-    term
-  }: {
-    categoryId?: string;
-    readPlanScope?: string;
-    scope: ForumSessionEpochs;
-    source: Source;
-    term: string;
-  }) =>
+  searchUsers: ({ categoryId, term, readPlanScope, scope, source }: SearchCandidateScope & { term: string }) =>
     [
       'forum',
       source,
       'search-users',
-      {
-        categoryId: categoryId || null,
-        ...(readPlanScope ? { readPlanScope } : {}),
-        sessionEpoch: sessionEpochKey(source, scope),
-        term
-      }
+      { categoryId: categoryId || null, ...readPlan(readPlanScope), sessionEpoch: sessionEpochKey(source, scope), term }
     ] as const,
   semanticSearch: (query: string, scope: ForumSessionEpochs, readPlanScope?: string) =>
     [
       'forum',
       'linuxdo',
       'semantic-search',
-      { ...(readPlanScope ? { readPlanScope } : {}), sessionEpoch: scope.linuxdo, query }
+      { ...readPlan(readPlanScope), sessionEpoch: scope.linuxdo, query }
     ] as const,
   topic: ({
     expectPrivateMessage,
+    topicId,
     readPlanScope,
     scope,
-    source,
-    topicId
-  }: {
-    expectPrivateMessage?: boolean;
-    readPlanScope?: string;
-    scope: ForumSessionEpochs;
-    source: Source;
-    topicId: string;
-  }) =>
+    source
+  }: TopicScope & { expectPrivateMessage?: boolean }) =>
     [
       'forum',
       source,
       'topic',
       {
         ...(expectPrivateMessage ? { expectPrivateMessage } : {}),
-        ...(readPlanScope ? { readPlanScope } : {}),
+        ...readPlan(readPlanScope),
         sessionEpoch: sessionEpochKey(source, scope),
         topicId
       }
@@ -350,54 +311,23 @@ export const forumQueryKeys = {
     [
       ...topicQueryKey,
       'replies',
-      { order, ...(readPlanScope ? { readPlanScope } : {}), ...(windowOwner ? { windowOwner } : {}) }
+      { order, ...readPlan(readPlanScope), ...(windowOwner ? { windowOwner } : {}) }
     ] as const,
   replyRefresh: (repliesQueryKey: readonly unknown[], page: number, offset: number | null, limit: number) =>
     [...repliesQueryKey, 'refresh', { limit, offset, page }] as const,
-  reply: ({
-    postNumber,
-    readPlanScope,
-    scope,
-    source,
-    topicId
-  }: {
-    postNumber: number;
-    readPlanScope?: string;
-    scope: ForumSessionEpochs;
-    source: Source;
-    topicId: string;
-  }) =>
+  reply: ({ postNumber, topicId, readPlanScope, scope, source }: TopicScope & { postNumber: number }) =>
     [
       'forum',
       source,
       'topic-reply',
-      {
-        ...(readPlanScope ? { readPlanScope } : {}),
-        sessionEpoch: sessionEpochKey(source, scope),
-        postNumber,
-        topicId
-      }
+      { ...readPlan(readPlanScope), sessionEpoch: sessionEpochKey(source, scope), postNumber, topicId }
     ] as const,
-  user: ({
-    readPlanScope,
-    scope,
-    source,
-    userId
-  }: {
-    readPlanScope?: string;
-    scope: ForumSessionEpochs;
-    source: Source;
-    userId: string;
-  }) =>
+  user: ({ userId, readPlanScope, scope, source }: ReadScope & { userId: string }) =>
     [
       'forum',
       source,
       'user',
-      {
-        ...(readPlanScope ? { readPlanScope } : {}),
-        sessionEpoch: sessionEpochKey(source, scope),
-        userId
-      }
+      { ...readPlan(readPlanScope), sessionEpoch: sessionEpochKey(source, scope), userId }
     ] as const,
   userResolution: ({
     readPlanScope,
@@ -413,7 +343,7 @@ export const forumQueryKeys = {
       'nodeseek',
       'user-resolution',
       {
-        ...(readPlanScope ? { readPlanScope } : {}),
+        ...readPlan(readPlanScope),
         sessionEpoch: scope.nodeseek,
         username: username.trim()
       }
@@ -427,35 +357,19 @@ export const forumQueryKeys = {
     identityKey,
     source,
     unreadOnly
-  }: {
-    categoryId?: string | null;
-    identityKey: string;
-    source: NotificationSource | 'all';
-    unreadOnly: boolean;
-  }) =>
+  }: NotificationListScope & { categoryId?: string | null; unreadOnly: boolean }) =>
     ['forum', source, 'notifications', 'list', { categoryId: categoryId || null, identityKey, unreadOnly }] as const,
-  notificationCategories: ({ identityKey, source }: { identityKey: string; source: NotificationSource | 'all' }) =>
+  notificationCategories: ({ identityKey, source }: NotificationListScope) =>
     ['forum', source, 'notifications', 'categories', { identityKey }] as const,
   notificationDetail: ({
     identityKey,
     notificationId,
     sessionEpoch,
     source
-  }: {
-    identityKey: string;
-    notificationId: string;
-    sessionEpoch: number;
-    source: NotificationSource;
-  }) => ['forum', source, 'notifications', 'detail', { identityKey, notificationId, sessionEpoch }] as const,
-  notificationSnapshot: ({
-    identityKey,
-    sessionEpoch,
-    source
-  }: {
-    identityKey: string;
-    sessionEpoch: number;
-    source: NotificationSource;
-  }) => ['forum', source, 'notifications', 'snapshot', { identityKey, sessionEpoch }] as const,
+  }: NotificationScope & { notificationId: string }) =>
+    ['forum', source, 'notifications', 'detail', { identityKey, notificationId, sessionEpoch }] as const,
+  notificationSnapshot: ({ identityKey, sessionEpoch, source }: NotificationScope) =>
+    ['forum', source, 'notifications', 'snapshot', { identityKey, sessionEpoch }] as const,
   level: (source: Source) => ['forum', source, 'level'] as const,
   levelProfilePrefix,
   levelProfile: ({

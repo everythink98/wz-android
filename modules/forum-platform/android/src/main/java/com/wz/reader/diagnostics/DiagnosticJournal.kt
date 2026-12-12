@@ -63,46 +63,53 @@ internal class DiagnosticLogStore(
     } catch (_: Exception) { writeFailureCount++ }
   }
 
-  private fun files(): List<File> {
-    val entries = directory.listFiles() ?: if (directory.exists()) error("diagnostic directory unavailable") else return emptyList()
-    return entries.filter { pattern.matches(it.name) }
-      .sortedWith(compareBy<File> { pattern.matchEntire(it.name)!!.groupValues[1].toLong() }
-        .thenBy { pattern.matchEntire(it.name)!!.groupValues[2].toLong() })
+  private class Segment(val file: File, private val fields: List<String>) {
+    val orderTime get() = fields[1].toLong()
+    val sequence get() = fields[2].toLong()
+    val createdAt get() = fields[3].ifEmpty { fields[1] }.toLong()
   }
 
-  private fun createdAt(file: File): Long {
-    val match = pattern.matchEntire(file.name)!!
-    return (match.groups[3]?.value ?: match.groupValues[1]).toLong()
+  private fun segment(file: File): Segment? =
+    pattern.matchEntire(file.name)?.let { Segment(file, it.groupValues) }
+
+  private fun segments(): List<Segment> {
+    val entries = directory.listFiles()
+    if (entries == null) {
+      check(!directory.exists()) { "diagnostic directory unavailable" }
+      return emptyList()
+    }
+    return entries.mapNotNull(::segment).sortedWith(compareBy<Segment> { it.orderTime }.thenBy { it.sequence })
   }
 
   private fun retentionCutoff() = now().coerceAtLeast(Long.MIN_VALUE + retentionMs) - retentionMs
 
   private fun createSegment(previous: File?): File {
     val createdAt = now()
-    val previousName = previous?.let { pattern.matchEntire(it.name)!! }
-    val previousTime = previousName?.groupValues?.get(1)?.toLong()
-    val orderTime = maxOf(createdAt, previousTime ?: createdAt)
-    val sequence = if (previousName != null && orderTime == previousTime) {
-      previousName.groupValues[2].toLong() + 1
-    } else 0L
+    val last = previous?.let { checkNotNull(segment(it)) }
+    val orderTime = maxOf(createdAt, last?.orderTime ?: createdAt)
+    val sequence = if (last != null && orderTime == last.orderTime) last.sequence + 1 else 0L
     // If the clock moved back, keep the actual creation time for expiry and the append order for rotation.
     val actualTimeSuffix = if (orderTime == createdAt) "" else "-$createdAt"
     return File(directory, "$channel-$orderTime-$sequence$actualTimeSuffix.jsonl").also { check(it.createNewFile()) }
   }
 
-  private fun prune(reserve: Int = 0): List<File> {
+  private fun prune(reserve: Int = 0): List<Segment> {
     val cutoff = retentionCutoff()
-    val all = files()
-    for (file in all) {
-      if (createdAt(file) < cutoff) {
-        if (file.delete()) expiredSegmentCount++ else readFailureCount++
-      }
+    val all = segments()
+    var attemptedExpiry = false
+    for (segment in all) {
+      if (segment.createdAt >= cutoff) continue
+      attemptedExpiry = true
+      if (segment.file.delete()) expiredSegmentCount++ else readFailureCount++
     }
-    val retained = files()
-    for (file in retained.take((retained.size - segmentCount + reserve).coerceAtLeast(0))) {
-      if (file.delete()) rotationCount++ else readFailureCount++
+    // Reconcile with disk after a deletion attempt, including failures.
+    val retained = if (attemptedExpiry) segments() else all
+    val excess = retained.size - segmentCount + reserve
+    if (excess <= 0) return retained
+    for (segment in retained.take(excess)) {
+      if (segment.file.delete()) rotationCount++ else readFailureCount++
     }
-    return files()
+    return segments()
   }
 
   fun append(lines: List<String>) {
@@ -110,19 +117,23 @@ internal class DiagnosticLogStore(
     var written = 0
     try {
       check(directory.isDirectory || directory.mkdirs())
-      var current = prune().lastOrNull()
+      var current = prune().lastOrNull()?.file
+      var currentBytes = 0L
       var output: FileOutputStream? = null
       try {
         for (line in lines) {
           val bytes = (line.trimEnd('\n') + "\n").toByteArray(Charsets.UTF_8)
           if (bytes.size > segmentBytes) { droppedCount++; written++; continue }
-          if (current == null || current.length() + bytes.size > segmentBytes) {
+          if (output == null) currentBytes = current?.length() ?: 0L
+          if (current == null || currentBytes + bytes.size > segmentBytes) {
             output?.close(); output = null
             check(prune(1).size < segmentCount)
             current = createSegment(current)
+            currentBytes = 0L
           }
-          if (output == null) output = FileOutputStream(current!!, true)
+          if (output == null) output = FileOutputStream(current, true)
           output.write(bytes)
+          currentBytes += bytes.size
           written++
         }
       } finally { output?.close() }
@@ -134,9 +145,9 @@ internal class DiagnosticLogStore(
 
   fun read(): String = buildString {
     try {
-      for (file in prune()) {
-        if (createdAt(file) < retentionCutoff()) continue
-        try { append(file.readText()) } catch (_: Exception) { readFailureCount++ }
+      for (segment in prune()) {
+        if (segment.createdAt < retentionCutoff()) continue
+        try { append(segment.file.readText()) } catch (_: Exception) { readFailureCount++ }
       }
     } catch (_: Exception) { readFailureCount++ }
     finally { saveHealth() }
@@ -155,35 +166,31 @@ object DiagnosticJournal {
     Thread(runnable, "diagnostic-writer").apply { isDaemon = true }
   }
   private val lock = Any()
-  private sealed interface StorageBinding {
-    data object Unbound : StorageBinding
-    class DirectoryBound(val directory: File) : StorageBinding
-    class JsStoreBound(val directory: File, val js: DiagnosticLogStore) : StorageBinding
-    class StoresBound(val directory: File, val js: DiagnosticLogStore, val native: DiagnosticLogStore) : StorageBinding
+  private sealed class StorageBinding(
+    val directory: File? = null,
+    val js: DiagnosticLogStore? = null,
+    val native: DiagnosticLogStore? = null
+  ) {
+    data object Unbound : StorageBinding()
+    class DirectoryBound(directory: File) : StorageBinding(directory)
+    class JsStoreBound(directory: File, js: DiagnosticLogStore) : StorageBinding(directory, js)
+    class StoresBound(directory: File, js: DiagnosticLogStore, native: DiagnosticLogStore) :
+      StorageBinding(directory, js, native)
   }
   @Volatile private var binding: StorageBinding = StorageBinding.Unbound
-  private val storage: File? get() = when (val current = binding) {
-    StorageBinding.Unbound -> null
-    is StorageBinding.DirectoryBound -> current.directory
-    is StorageBinding.JsStoreBound -> current.directory
-    is StorageBinding.StoresBound -> current.directory
-  }
-  private val jsStore: DiagnosticLogStore? get() = when (val current = binding) {
-    StorageBinding.Unbound, is StorageBinding.DirectoryBound -> null
-    is StorageBinding.JsStoreBound -> current.js
-    is StorageBinding.StoresBound -> current.js
-  }
-  private val nativeStore: DiagnosticLogStore? get() = when (val current = binding) {
-    StorageBinding.Unbound, is StorageBinding.DirectoryBound, is StorageBinding.JsStoreBound -> null
-    is StorageBinding.StoresBound -> current.native
-  }
-  private val pendingBatch = PendingDiagnosticBatch(
-    executor, lock, { storage != null },
-    { batch ->
-      jsStore?.append(batch.filter { it.first == "js" }.map { it.second })
-      nativeStore?.append(batch.filter { it.first == "native" }.map { it.second })
+  private val pendingBatch = PendingDiagnosticBatch(executor, lock, { binding.directory != null }) { batch ->
+    val js = binding.js
+    val jsLines = ArrayList<String>()
+    val nativeLines = ArrayList<String>()
+    for ((channel, line) in batch) {
+      when (channel) {
+        "js" -> jsLines.add(line)
+        "native" -> nativeLines.add(line)
+      }
     }
-  )
+    js?.append(jsLines)
+    binding.native?.append(nativeLines)
+  }
   private val crashWriteFailureCount = AtomicLong()
   private val crashReadFailureCount = AtomicLong()
 
@@ -198,7 +205,7 @@ object DiagnosticJournal {
   )
 
   fun install(application: Application, buildId: String, appVersion: String, versionCode: Int) {
-    if (storage != null) return
+    if (binding.directory != null) return
     this.buildId = buildId
     this.appVersion = appVersion
     this.versionCode = versionCode
@@ -295,7 +302,7 @@ object DiagnosticJournal {
           .put("phases", JSONObject(startupPhases.filterValues { it != null }))
         Log.i("WzStartupSummary", summary.toString())
       }
-      if (storage != null) pendingBatch.enqueue("native", line)
+      if (binding.directory != null) pendingBatch.enqueue("native", line)
     } catch (_: Exception) { /* Timing must not change startup. */ }
     return true
   }
@@ -352,7 +359,7 @@ object DiagnosticJournal {
         }
     }.joinToString("\n")
     val line = event("native-crash", "failure", mapOf("isFatal" to true, "stack" to stack)).toString() + "\n"
-    val crash = storage?.let { File(it, "crash.jsonl") } ?: return
+    val crash = binding.directory?.let { File(it, "crash.jsonl") } ?: return
     val previousJsCrash = try {
       crash.readText().takeIf { it.contains(processSessionId) && it.contains("\"operation\":\"js-error\"") } ?: ""
     } catch (_: Exception) { "" }
@@ -373,7 +380,7 @@ object DiagnosticJournal {
 
   @Synchronized private fun writeCrash(lines: String) {
     require(lines.toByteArray().size <= MAX_CRASH_BYTES)
-    val directory = storage ?: error("diagnostic storage unavailable")
+    val directory = binding.directory ?: error("diagnostic storage unavailable")
     atomicWrite(File(directory, "crash.jsonl"), lines)
   }
 
@@ -395,20 +402,20 @@ object DiagnosticJournal {
   fun snapshot(complete: (Map<String, Any>) -> Unit) {
     executor.execute {
       pendingBatch.flush()
-      val js = jsStore?.read() ?: ""
-      val native = nativeStore?.read() ?: ""
+      val js = binding.js?.read() ?: ""
+      val native = binding.native?.read() ?: ""
       val crash = try {
-        val file = storage?.let { File(it, "crash.jsonl") }
+        val file = binding.directory?.let { File(it, "crash.jsonl") }
         if (file?.exists() == true) file.readText() else ""
       } catch (_: Exception) { crashReadFailureCount.incrementAndGet(); "" }
       complete(mapOf(
         "jsLines" to js, "nativeLines" to native, "crashLines" to crash,
         "health" to mapOf(
-          "available" to (storage != null), "queueDroppedCount" to pendingBatch.droppedCount,
+          "available" to (binding.directory != null), "queueDroppedCount" to pendingBatch.droppedCount,
           "crashWriteFailureCount" to crashWriteFailureCount.get(),
           "crashReadFailureCount" to crashReadFailureCount.get(),
-          "js" to (jsStore?.health() ?: emptyMap<String, Any>()),
-          "native" to (nativeStore?.health() ?: emptyMap<String, Any>())
+          "js" to (binding.js?.health() ?: emptyMap<String, Any>()),
+          "native" to (binding.native?.health() ?: emptyMap<String, Any>())
         )
       ))
     }

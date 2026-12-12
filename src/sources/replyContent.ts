@@ -1,40 +1,31 @@
+import { mapChanged } from '@/domain/forum/mapChanged';
 import type { Reply, Source } from '@/domain/forum/models';
 import { nodeSeekMarkdownToHtml } from '@/sources/nodeseek/markdown';
 import { extractNodeSeekVoteIds, prepareNodeSeekForumContent } from '@/sources/nodeseek/topicParser';
 
 export { fillNodeSeekReplyPolls } from '@/sources/nodeseek/topicParser';
 
-export function applyEditedReplyContent(
-  replies: Reply[],
-  edit: { commentId: number; contentMarkdown: string },
+/** Render a submission once. Each cached copy retains only the polls it already knows. */
+export function createEditedReplyUpdater(
+  { commentId, contentMarkdown }: { commentId: number; contentMarkdown: string },
   source: Source
-) {
-  if (source !== 'nodeseek') {
-    return replies;
-  }
-  const { contentMarkdown } = edit;
-  if (!contentMarkdown.trim()) {
-    return replies;
-  }
-  let changed = false;
+): (replies: Reply[]) => Reply[] {
+  if (source !== 'nodeseek' || !contentMarkdown.trim()) return (replies) => replies;
   const contentHtml = nodeSeekMarkdownToHtml(contentMarkdown);
   const pollIds = new Set(extractNodeSeekVoteIds(contentHtml));
-  const next = replies.map((reply) => {
-    if (reply.commentId !== edit.commentId) {
-      return reply;
-    }
-    changed = true;
-    const polls = reply.polls?.filter((poll) => poll.id && pollIds.has(poll.id));
-    const preparedContent = prepareNodeSeekForumContent(contentHtml, { polls, role: 'reply' });
-    return {
-      ...reply,
-      contentHtml: preparedContent.contentHtml,
-      contentMarkdown,
-      polls,
-      preparedContent
-    };
-  });
-  return changed ? next : replies;
+  return (replies) =>
+    mapChanged(replies, (reply) => {
+      if (reply.commentId !== commentId) return reply;
+      const polls = reply.polls?.filter((poll) => poll.id && pollIds.has(poll.id));
+      const preparedContent = prepareNodeSeekForumContent(contentHtml, { polls, role: 'reply' });
+      return {
+        ...reply,
+        contentHtml: preparedContent.contentHtml,
+        contentMarkdown,
+        polls,
+        preparedContent
+      };
+    });
 }
 
 export { loadLinuxDoReplyEditSource } from '@/sources/linuxdo/actionClient';

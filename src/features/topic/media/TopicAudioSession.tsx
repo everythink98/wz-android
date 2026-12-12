@@ -17,8 +17,7 @@ import {
   type TimeUpdateEventPayload,
   type VideoPlayer
 } from 'expo-video';
-import type { MediaReferrerPolicy } from '@/domain/forum/mediaReferrer';
-import type { ForumMediaRequestContext } from '@/platform/media/mediaRequestContext';
+import type { ForumContentMediaAdmission, ForumContentMediaSource } from '@/ui/content/ForumContentVideo';
 import { forumMediaPlayerSourceFromUrl } from '@/platform/media/imageRequestSource';
 import { playerLoadDiagnosticAttempt } from '@/platform/media/mediaPlaybackDiagnostics';
 import {
@@ -34,15 +33,7 @@ import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 
 const AUDIO_TIME_UPDATE_INTERVAL_SECONDS = 1;
 
-type TopicAudioAdmission = {
-  admitted: boolean;
-  attachmentKey: string;
-  attemptId: string;
-  failure: 'error' | 'timeout' | null;
-  progress: (value: number) => void;
-  retry: () => void;
-  settle: (outcome: 'displayed' | 'error') => void;
-};
+type TopicAudioAdmission = ForumContentMediaAdmission & { attachmentKey: string };
 
 type TopicAudioSnapshot = Readonly<{
   bufferedPosition: number;
@@ -55,16 +46,7 @@ type TopicAudioSnapshot = Readonly<{
   status: 'error' | 'idle' | 'loading' | 'buffering' | 'ready';
 }>;
 
-type TopicAudioDescriptor = {
-  mediaContext: ForumMediaRequestContext;
-  nodeSeekMediaUserAgent?: string;
-  referrerPolicy?: MediaReferrerPolicy;
-  src: string;
-};
-
-type TopicAudioAttachment = {
-  admission: TopicAudioAdmission;
-};
+type TopicAudioGate = { active: boolean; paused: boolean; runtimeGeneration: number };
 
 const IDLE_AUDIO_SNAPSHOT: TopicAudioSnapshot = Object.freeze({
   bufferedPosition: 0,
@@ -81,22 +63,21 @@ function safeMediaTime(value: number) {
   return Number.isFinite(value) ? Math.max(0, value) : 0;
 }
 
-function sameSnapshot(left: TopicAudioSnapshot, right: TopicAudioSnapshot) {
-  return (
-    left.bufferedPosition === right.bufferedPosition &&
-    left.duration === right.duration &&
-    left.ended === right.ended &&
-    left.error === right.error &&
-    left.playing === right.playing &&
-    left.playWhenReady === right.playWhenReady &&
-    left.position === right.position &&
-    left.status === right.status
-  );
+function audioPosition(value: number, duration: number) {
+  return Math.min(duration || Number.POSITIVE_INFINITY, safeMediaTime(value));
+}
+
+function changesSnapshot(current: TopicAudioSnapshot, patch: Partial<TopicAudioSnapshot>) {
+  for (const field in patch) {
+    const key = field as keyof TopicAudioSnapshot;
+    if (current[key] !== patch[key]) return true;
+  }
+  return false;
 }
 
 type AudioLoadRun = {
   id: string;
-  descriptor: TopicAudioDescriptor;
+  descriptor: ForumContentMediaSource;
   restorePosition: number;
   pendingPlay: boolean;
   cancelPreparation: (() => void) | null;
@@ -112,10 +93,9 @@ type AudioSourceState =
 
 class TopicAudioSession {
   private sourceState: AudioSourceState = { phase: 'idle' };
-  private active: boolean;
-  private attachments = new Map<string, Map<string, TopicAudioAttachment>>();
+  private canPlay: boolean;
+  private attachments = new Map<string, Map<string, TopicAudioAdmission>>();
   private listeners = new Map<string, Set<() => void>>();
-  private paused: boolean;
   private player: VideoPlayer | null = null;
   private playerSubscriptions: { remove: () => void }[] = [];
   private replaceQueue: Promise<void> = Promise.resolve();
@@ -123,14 +103,13 @@ class TopicAudioSession {
   private retryRequested = new Set<string>();
   private runtimeGeneration: number;
   private snapshots = new Map<string, TopicAudioSnapshot>();
-  private sources = new Map<string, TopicAudioDescriptor>();
+  private sources = new Map<string, ForumContentMediaSource>();
 
   constructor(
-    { active, paused, runtimeGeneration }: { active: boolean; paused: boolean; runtimeGeneration: number },
+    { active, paused, runtimeGeneration }: TopicAudioGate,
     private playback: MediaPlaybackSession
   ) {
-    this.active = active;
-    this.paused = paused;
+    this.canPlay = active && !paused;
     this.runtimeGeneration = runtimeGeneration;
   }
 
@@ -193,7 +172,7 @@ class TopicAudioSession {
     };
   };
 
-  attach(id: string, key: string, descriptor: TopicAudioDescriptor, admission: TopicAudioAdmission) {
+  attach(id: string, key: string, descriptor: ForumContentMediaSource, admission: TopicAudioAdmission) {
     const previous = this.currentRunId ? this.sources.get(this.currentRunId) : null;
     if (
       previous &&
@@ -203,8 +182,8 @@ class TopicAudioSession {
       this.pauseActive();
       this.retireSource();
     }
-    const attachments = this.attachments.get(id) || new Map<string, TopicAudioAttachment>();
-    attachments.set(key, { admission });
+    const attachments = this.attachments.get(id) || new Map<string, TopicAudioAdmission>();
+    attachments.set(key, admission);
     this.attachments.set(id, attachments);
     this.sources.set(id, descriptor);
     if (admission.admitted) {
@@ -229,11 +208,10 @@ class TopicAudioSession {
     };
   }
 
-  updateGate({ active, paused, runtimeGeneration }: { active: boolean; paused: boolean; runtimeGeneration: number }) {
-    const becameInactive = (!active || paused) && this.active && !this.paused;
-    this.active = active;
-    this.paused = paused;
-    if (becameInactive) this.pauseActive();
+  updateGate({ active, paused, runtimeGeneration }: TopicAudioGate) {
+    const wasEnabled = this.canPlay;
+    this.canPlay = active && !paused;
+    if (wasEnabled && !this.canPlay) this.pauseActive();
     if (runtimeGeneration > this.runtimeGeneration) {
       this.runtimeGeneration = runtimeGeneration;
       const run = this.currentRun;
@@ -242,7 +220,7 @@ class TopicAudioSession {
   }
 
   play(id: string) {
-    if (!this.active || this.paused) return;
+    if (!this.canPlay) return;
     const snapshot = this.getSnapshot(id);
     const state = this.sourceState;
     if (
@@ -272,7 +250,7 @@ class TopicAudioSession {
 
   seek(id: string, position: number) {
     const snapshot = this.getSnapshot(id);
-    const nextPosition = Math.min(snapshot.duration || Number.POSITIVE_INFINITY, safeMediaTime(position));
+    const nextPosition = audioPosition(position, snapshot.duration);
     const state = this.sourceState;
     if (state.phase === 'active' && state.run.id === id && this.player) {
       state.handle.seek();
@@ -330,7 +308,7 @@ class TopicAudioSession {
       id,
       descriptor,
       restorePosition: snapshot.ended ? 0 : snapshot.position,
-      pendingPlay: playWhenReady && this.active && !this.paused,
+      pendingPlay: playWhenReady && this.canPlay,
       cancelPreparation: null,
       diagnostic: playerLoadDiagnosticAttempt(descriptor.src, 'audio', generation)
     };
@@ -448,11 +426,11 @@ class TopicAudioSession {
     }
     const player = this.player;
     const duration = safeMediaTime(player?.duration || this.getSnapshot(id).duration);
-    const position = Math.min(duration || Number.POSITIVE_INFINITY, safeMediaTime(player?.currentTime || 0));
+    const position = audioPosition(player?.currentTime || 0, duration);
     this.updateSnapshot(id, { duration, error: null, position, status: 'ready' });
     run.diagnostic.ready();
     this.settleAttachments(id, 'displayed');
-    if (run.pendingPlay && this.active && !this.paused && player) {
+    if (run.pendingPlay && this.canPlay && player) {
       run.pendingPlay = false;
       this.playbackHandle?.intent(true);
       player.play();
@@ -468,10 +446,10 @@ class TopicAudioSession {
     if (this.sourceState.phase !== 'active') return;
     const id = this.sourceState.run.id;
     const snapshot = this.getSnapshot(id);
-    const position = Math.min(snapshot.duration || Number.POSITIVE_INFINITY, safeMediaTime(currentTime));
+    const position = audioPosition(currentTime, snapshot.duration);
     this.updateSnapshot(id, { position, bufferedPosition: safeMediaTime(bufferedPosition) });
     if (Number.isFinite(bufferedPosition) && bufferedPosition >= 0) {
-      for (const { admission } of this.attachments.get(id)?.values() || []) admission.progress(bufferedPosition);
+      for (const admission of this.attachments.get(id)?.values() || []) admission.progress(bufferedPosition);
     }
   }
 
@@ -505,7 +483,7 @@ class TopicAudioSession {
     if (!('handle' in state) || !state.handle || !this.player) return;
     const id = state.run.id;
     const duration = safeMediaTime(this.player.duration || this.getSnapshot(id).duration);
-    const position = Math.min(duration || Number.POSITIVE_INFINITY, safeMediaTime(this.player.currentTime));
+    const position = audioPosition(this.player.currentTime, duration);
     this.player.pause();
     this.updateSnapshot(id, { duration, playing: false, playWhenReady: false, position });
   }
@@ -524,16 +502,15 @@ class TopicAudioSession {
   }
 
   private settleAttachments(id: string, outcome: 'displayed' | 'error') {
-    for (const { admission } of this.attachments.get(id)?.values() || []) {
+    for (const admission of this.attachments.get(id)?.values() || []) {
       if (admission.admitted) admission.settle(outcome);
     }
   }
 
   private updateSnapshot(id: string, patch: Partial<TopicAudioSnapshot>) {
     const current = this.getSnapshot(id);
-    const next = Object.freeze({ ...current, ...patch });
-    if (sameSnapshot(current, next)) return;
-    this.snapshots.set(id, next);
+    if (!changesSnapshot(current, patch)) return;
+    this.snapshots.set(id, Object.freeze({ ...current, ...patch }));
     for (const listener of this.listeners.get(id) || []) listener();
   }
 }
@@ -545,12 +522,7 @@ export function TopicAudioSessionProvider({
   children,
   paused,
   runtimeGeneration
-}: {
-  active: boolean;
-  children: ReactNode;
-  paused: boolean;
-  runtimeGeneration: number;
-}) {
+}: TopicAudioGate & { children: ReactNode }) {
   const playback = useMediaPlaybackSession();
   const createSession = useCallback(
     () => new TopicAudioSession({ active, paused, runtimeGeneration }, playback || new MediaPlaybackSession()),
@@ -578,7 +550,7 @@ export function useTopicAudioControl({
   nodeSeekMediaUserAgent,
   referrerPolicy,
   src
-}: TopicAudioDescriptor & { admission: TopicAudioAdmission; id: string }) {
+}: ForumContentMediaSource & { admission: TopicAudioAdmission; id: string }) {
   const session = useContext(TopicAudioSessionContext);
   if (!session) throw new Error('TopicAudioSessionProvider is required');
   const { failure, retry } = admission;

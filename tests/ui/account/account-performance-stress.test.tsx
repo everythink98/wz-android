@@ -51,6 +51,7 @@ describe('account identity reconciliation pressure', () => {
     const hook = await renderHook(
       () =>
         useAccountRuntime({
+          initialAuthDeepLinkSettled: true,
           appActive: true,
           enabledSources: ['linuxdo'],
           fetcher,

@@ -1,10 +1,9 @@
 import Anser from 'anser';
-import { TextNode, HTMLElement } from 'node-html-parser';
+import { TextNode, HTMLElement, type Node } from 'node-html-parser';
 
 import {
   nodeTagName,
   decodeHtmlAttribute,
-  createForumTextIndex,
   elementText,
   forumNodeText,
   escapeHtmlAttribute,
@@ -19,11 +18,11 @@ import {
   normalizeForumMarkupForSanitization,
   parseForumContentHtml,
   setHtmlElementAttribute,
-  transformForumElements,
-  type ForumTextSegment,
-  type ForumTextTape
+  transformForumDescendants,
+  transformForumElements
 } from './html';
 import { parseUrl, resolveSafeHttpUrl, resolveSafeImageUrl, resolveSafeLinkUrl } from './safeUrls';
+import { safeCssColor, stripCssImportant } from './safeCssColor';
 import { isNodeSeekHost } from './sourceCatalog';
 import { bilibiliEmbedUrlFromUrl, nsEmbedFromUrl } from './videoEmbeds';
 import { normalizeMediaReferrerPolicy } from './mediaReferrer';
@@ -46,12 +45,18 @@ function sanitizedHttpMediaUrl(value: unknown, baseUrl?: string) {
 type PictureCandidate = { url: string; descriptor: string };
 
 function resolvedImageCandidates(value: string, baseUrl: string): PictureCandidate[] {
-  return parseSrcsetCandidates(value).flatMap((candidate) => {
-    const [rawUrl, descriptor = '1x', extra] = candidate.trim().split(/\s+/);
-    if (extra || !/^(?:[1-9]\d*w|(?:\d*\.)?\d+x)$/.test(descriptor) || parseFloat(descriptor) <= 0) return [];
+  const candidates: PictureCandidate[] = [];
+  for (const candidate of parseSrcsetCandidates(value)) {
+    const [rawUrl, descriptor = '1x', extra] = candidate.trim().split(/\s+/, 3);
+    if (extra || !/^(?:[1-9]\d*w|(?:\d*\.)?\d+x)$/.test(descriptor) || parseFloat(descriptor) <= 0) continue;
     const url = sanitizedUrlAttribute('src', rawUrl, baseUrl);
-    return url ? [{ url, descriptor: descriptor.startsWith('.') ? `0${descriptor}` : descriptor }] : [];
-  });
+    if (url) candidates.push({ url, descriptor: descriptor.startsWith('.') ? `0${descriptor}` : descriptor });
+  }
+  return candidates;
+}
+
+function imageCandidateList(candidates: readonly PictureCandidate[]) {
+  return candidates.map(({ url, descriptor }) => `${url} ${descriptor}`).join(', ');
 }
 
 function resolvePictureSources(root: HTMLElement, baseUrl: string) {
@@ -64,11 +69,7 @@ function resolvePictureSources(root: HTMLElement, baseUrl: string) {
       const tag = nodeTagName(child);
       if (tag === 'img') {
         if (candidates.length) {
-          setHtmlElementAttribute(
-            child,
-            'srcset',
-            candidates.map(({ url, descriptor }) => `${url} ${descriptor}`).join(', ')
-          );
+          setHtmlElementAttribute(child, 'srcset', imageCandidateList(candidates));
           if (type === 'image/svg+xml') svgCandidates.set(child, candidates);
           if (!sanitizedUrlAttribute('src', htmlElementAttribute(child, 'src') || '', baseUrl)) {
             setHtmlElementAttribute(child, 'src', candidates[0].url);
@@ -115,166 +116,6 @@ function restoreCloudflareEmails(root: HTMLElement, baseUrl: string) {
   });
 }
 
-const safeCssColorPattern =
-  /^(?:#[0-9a-f]{3,8}|rgba?\(\s*(?:\d{1,3}\s*,\s*){2}\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)|hsla?\(\s*\d{1,3}(?:deg)?\s*,\s*\d{1,3}%\s*,\s*\d{1,3}%(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\))$/i;
-
-const safeCssColorKeywords = new Set([
-  'aliceblue',
-  'antiquewhite',
-  'aqua',
-  'aquamarine',
-  'azure',
-  'beige',
-  'bisque',
-  'black',
-  'blanchedalmond',
-  'blue',
-  'blueviolet',
-  'brown',
-  'burlywood',
-  'cadetblue',
-  'chartreuse',
-  'chocolate',
-  'coral',
-  'cornflowerblue',
-  'cornsilk',
-  'crimson',
-  'cyan',
-  'darkblue',
-  'darkcyan',
-  'darkgoldenrod',
-  'darkgray',
-  'darkgreen',
-  'darkgrey',
-  'darkkhaki',
-  'darkmagenta',
-  'darkolivegreen',
-  'darkorange',
-  'darkorchid',
-  'darkred',
-  'darksalmon',
-  'darkseagreen',
-  'darkslateblue',
-  'darkslategray',
-  'darkslategrey',
-  'darkturquoise',
-  'darkviolet',
-  'deeppink',
-  'deepskyblue',
-  'dimgray',
-  'dimgrey',
-  'dodgerblue',
-  'firebrick',
-  'floralwhite',
-  'forestgreen',
-  'fuchsia',
-  'gainsboro',
-  'ghostwhite',
-  'gold',
-  'goldenrod',
-  'gray',
-  'green',
-  'greenyellow',
-  'grey',
-  'honeydew',
-  'hotpink',
-  'indianred',
-  'indigo',
-  'ivory',
-  'khaki',
-  'lavender',
-  'lavenderblush',
-  'lawngreen',
-  'lemonchiffon',
-  'lightblue',
-  'lightcoral',
-  'lightcyan',
-  'lightgoldenrodyellow',
-  'lightgray',
-  'lightgreen',
-  'lightgrey',
-  'lightpink',
-  'lightsalmon',
-  'lightseagreen',
-  'lightskyblue',
-  'lightslategray',
-  'lightslategrey',
-  'lightsteelblue',
-  'lightyellow',
-  'lime',
-  'limegreen',
-  'linen',
-  'magenta',
-  'maroon',
-  'mediumaquamarine',
-  'mediumblue',
-  'mediumorchid',
-  'mediumpurple',
-  'mediumseagreen',
-  'mediumslateblue',
-  'mediumspringgreen',
-  'mediumturquoise',
-  'mediumvioletred',
-  'midnightblue',
-  'mintcream',
-  'mistyrose',
-  'moccasin',
-  'navajowhite',
-  'navy',
-  'oldlace',
-  'olive',
-  'olivedrab',
-  'orange',
-  'orangered',
-  'orchid',
-  'palegoldenrod',
-  'palegreen',
-  'paleturquoise',
-  'palevioletred',
-  'papayawhip',
-  'peachpuff',
-  'peru',
-  'pink',
-  'plum',
-  'powderblue',
-  'purple',
-  'rebeccapurple',
-  'red',
-  'rosybrown',
-  'royalblue',
-  'saddlebrown',
-  'salmon',
-  'sandybrown',
-  'seagreen',
-  'seashell',
-  'sienna',
-  'silver',
-  'skyblue',
-  'slateblue',
-  'slategray',
-  'slategrey',
-  'snow',
-  'springgreen',
-  'steelblue',
-  'tan',
-  'teal',
-  'thistle',
-  'tomato',
-  'transparent',
-  'turquoise',
-  'violet',
-  'wheat',
-  'white',
-  'whitesmoke',
-  'yellow',
-  'yellowgreen'
-]);
-
-function safeCssColor(value: string) {
-  const clean = value.replace(/\s*!important\s*$/i, '').trim();
-  return safeCssColorPattern.test(clean) || safeCssColorKeywords.has(clean.toLowerCase()) ? clean : '';
-}
-
 function sanitizedStyleAttribute(value: string) {
   const declarations: string[] = [];
   for (const declaration of value.split(';')) {
@@ -284,11 +125,7 @@ function sanitizedStyleAttribute(value: string) {
     }
     const name = declaration.slice(0, separatorIndex).trim().toLowerCase();
     if (name === 'text-align') {
-      const alignment = declaration
-        .slice(separatorIndex + 1)
-        .replace(/\s*!important\s*$/i, '')
-        .trim()
-        .toLowerCase();
+      const alignment = stripCssImportant(declaration.slice(separatorIndex + 1)).toLowerCase();
       if (alignment === 'left' || alignment === 'center' || alignment === 'right') {
         declarations.push(`${name}: ${alignment}`);
       }
@@ -308,22 +145,17 @@ function sanitizedStyleAttribute(value: string) {
 function inlineStyleHidesElement(value: string) {
   return value.split(';').some((declaration) => {
     const separatorIndex = declaration.indexOf(':');
-    if (separatorIndex < 0) return false;
-    const name = declaration.slice(0, separatorIndex).trim().toLowerCase();
-    const nextValue = declaration
-      .slice(separatorIndex + 1)
-      .replace(/\s*!important\s*$/i, '')
-      .trim()
-      .toLowerCase();
-    return name === 'display' && nextValue === 'none';
+    if (separatorIndex < 0 || declaration.slice(0, separatorIndex).trim().toLowerCase() !== 'display') return false;
+    return stripCssImportant(declaration.slice(separatorIndex + 1)).toLowerCase() === 'none';
   });
 }
 
 function removeHiddenContent(root: HTMLElement) {
-  transformForumElements(root, root.querySelectorAll('*'), (node) => {
-    if (node.hasAttribute('hidden') || inlineStyleHidesElement(node.getAttribute('style') || '')) {
-      return [];
-    }
+  transformForumDescendants(root, (node) => {
+    if (node.hasAttribute('hidden')) return [];
+    if (!node.rawAttrs) return;
+    const style = node.getAttribute('style');
+    if (style && inlineStyleHidesElement(style)) return [];
   });
 }
 
@@ -348,6 +180,8 @@ type ImageMetadataText = {
   fileSize: boolean;
 };
 
+const FULL_METADATA_TEXT_LIMIT = 64;
+
 // Six digits distinguish the dimension limit (five) while retaining arbitrary-length file sizes.
 // Whitespace and digit runs are compacted only for matching; the DOM content is never changed.
 function compactImageMetadataText(text: string) {
@@ -360,13 +194,15 @@ function imageMetadataText(text: string): ImageMetadataText {
   return {
     prefix: compact.slice(0, 32),
     suffix: compact.slice(-32),
-    full: compact.length <= 64 ? compact : undefined,
+    full: compact.length <= FULL_METADATA_TEXT_LIMIT ? compact : undefined,
     // Matches at either endpoint are provisional: a neighboring word character can invalidate \b.
     dimension: imageDimensionPattern.test(surrounded),
     fileSize: imageFileSizePattern.test(surrounded)
   };
 }
 
+// After compaction both patterns, including word boundaries, fit in a 32-character edge.
+// A match that spans two summaries can therefore only need their touching edges.
 function mergeImageMetadataText(left: ImageMetadataText, right: ImageMetadataText): ImageMetadataText {
   if (left.full !== undefined && right.full !== undefined) return imageMetadataText(left.full + right.full);
   const boundary = imageMetadataText(left.suffix + right.prefix);
@@ -378,105 +214,88 @@ function mergeImageMetadataText(left: ImageMetadataText, right: ImageMetadataTex
   };
 }
 
-function imageMetadataTextIndex(text: string) {
-  const blockSize = 128;
-  let size = 1;
-  while (size * blockSize < text.length) size *= 2;
-  const empty = imageMetadataText('');
-  const tree: ImageMetadataText[] = Array.from({ length: size * 2 }, () => empty);
-  for (let block = 0; block * blockSize < text.length; block++) {
-    tree[size + block] = imageMetadataText(text.slice(block * blockSize, (block + 1) * blockSize));
-  }
-  for (let node = size - 1; node; node--) tree[node] = mergeImageMetadataText(tree[node * 2], tree[node * 2 + 1]);
-  const cached = new Map<string, ImageMetadataText>();
-  return (start: number, end: number) => {
-    const key = `${start}:${end}`;
-    const existing = cached.get(key);
-    if (existing) return existing;
-    let left = imageMetadataText(text.slice(start, Math.min(end, (Math.floor(start / blockSize) + 1) * blockSize)));
-    let right = empty;
-    let first = Math.floor(start / blockSize) + 1;
-    const last = Math.floor(end / blockSize);
-    if (first <= last) {
-      right = imageMetadataText(text.slice(last * blockSize, end));
-      first += size;
-      let after = last + size;
-      while (first < after) {
-        if (first & 1) left = mergeImageMetadataText(left, tree[first++]);
-        if (after & 1) right = mergeImageMetadataText(tree[--after], right);
-        first >>>= 1;
-        after >>>= 1;
+// Candidates are visited from descendants to ancestors. Reuse nested summaries, and
+// decode each text leaf separately so entities cannot span two markup fragments.
+function summarizeImageMetadata(root: HTMLElement, summaries: ReadonlyMap<HTMLElement, ImageMetadataText>) {
+  const pending: Node[] = [root];
+  const parts: string[] = [];
+  let result: ImageMetadataText | undefined;
+  const append = (summary: ImageMetadataText) => {
+    result = result ? mergeImageMetadataText(result, summary) : summary;
+  };
+  const flush = () => {
+    if (!parts.length) return;
+    append(imageMetadataText(parts.join('')));
+    parts.length = 0;
+  };
+  while (pending.length) {
+    const node = pending.pop();
+    if (node instanceof TextNode) parts.push(node.text);
+    else if (node instanceof HTMLElement) {
+      const nested = summaries.get(node);
+      if (nested) {
+        flush();
+        append(nested);
+      } else if (/^br$/i.test(node.rawTagName)) parts.push('\n');
+      else {
+        for (let index = node.childNodes.length - 1; index >= 0; index--) pending.push(node.childNodes[index]);
       }
     }
-    const result = mergeImageMetadataText(left, right);
-    cached.set(key, result);
-    return result;
-  };
+  }
+  flush();
+  return result ?? imageMetadataText('');
+}
+
+function imageMetadataCandidates(root: HTMLElement) {
+  const imageFreeDivs: HTMLElement[] = [];
+  const imageParents = new Set<HTMLElement>();
+  const pending: { node: HTMLElement; imagesAtEntry?: number }[] = [{ node: root }];
+  let images = 0;
+  while (pending.length) {
+    const { node, imagesAtEntry } = pending.pop()!;
+    if (imagesAtEntry !== undefined) {
+      if (imagesAtEntry === images) imageFreeDivs.push(node);
+      continue;
+    }
+    const tag = node.rawTagName?.toLowerCase();
+    if (tag === 'img') {
+      images++;
+      if (node.parentNode) imageParents.add(node.parentNode);
+    } else if (tag === 'div') {
+      pending.push({ node, imagesAtEntry: images });
+    }
+    for (let index = node.childNodes.length - 1; index >= 0; index--) {
+      const child = node.childNodes[index];
+      if (child instanceof HTMLElement) pending.push({ node: child });
+    }
+  }
+  // A sibling image may follow its caption. Resolve that relationship before indexing text.
+  const candidates = new Map<HTMLElement, 'meta' | 'caption'>();
+  for (const node of imageFreeDivs) {
+    if (classTokens(node.getAttribute('class')).includes('meta')) candidates.set(node, 'meta');
+    else if (node.parentNode && imageParents.has(node.parentNode)) candidates.set(node, 'caption');
+  }
+  return candidates;
 }
 
 function removeForumImageMetadata(root: HTMLElement) {
-  const candidates: { node: HTMLElement; imageStart: number; hasImage: boolean }[] = [];
-  const imageParents = new Set<HTMLElement>();
-  const pending: { node: HTMLElement; candidate?: (typeof candidates)[number]; exit: boolean }[] = [
-    { node: root, exit: false }
-  ];
-  let images = 0;
-  while (pending.length) {
-    const entry = pending.pop();
-    if (!entry) break;
-    if (entry.exit) {
-      if (entry.candidate) entry.candidate.hasImage = images > entry.candidate.imageStart;
-      continue;
-    }
-    const tag = entry.node.rawTagName?.toLowerCase();
-    if (tag === 'img') {
-      images++;
-      if (entry.node.parentNode) imageParents.add(entry.node.parentNode);
-    }
-    const candidate = tag === 'div' ? { node: entry.node, imageStart: images, hasImage: false } : undefined;
-    if (candidate) candidates.push(candidate);
-    pending.push({ ...entry, candidate, exit: true });
-    for (let index = entry.node.childNodes.length - 1; index >= 0; index--) {
-      const child = entry.node.childNodes[index];
-      if (child instanceof HTMLElement) pending.push({ node: child, exit: false });
-    }
+  const candidates = imageMetadataCandidates(root);
+  if (!candidates.size) return;
+  const summaries = new Map<HTMLElement, ImageMetadataText>();
+  const remove: HTMLElement[] = [];
+  for (const [node, kind] of candidates) {
+    const summary = summarizeImageMetadata(node, summaries);
+    summaries.set(node, summary);
+    if (kind === 'caption' && (!summary.full || !imageMetadataCaptionPattern.test(summary.full.trim()))) continue;
+    const prefix = summary.full ?? `${summary.prefix}_`;
+    const suffix = summary.full ?? `_${summary.suffix}`;
+    if (
+      (summary.dimension || imageDimensionPattern.test(prefix) || imageDimensionPattern.test(suffix)) &&
+      (summary.fileSize || imageFileSizePattern.test(prefix) || imageFileSizePattern.test(suffix))
+    )
+      remove.push(node);
   }
-  const text = createForumTextIndex(root);
-  const tapeQueries = new Map<ForumTextTape, ReturnType<typeof imageMetadataTextIndex>>();
-  function segmentSummary(segment: ForumTextSegment) {
-    let query = tapeQueries.get(segment.tape);
-    if (!query) {
-      query = imageMetadataTextIndex(segment.tape.text);
-      tapeQueries.set(segment.tape, query);
-    }
-    return query(segment.start, segment.end);
-  }
-  const imageByNode = new Map(candidates.map(({ node, hasImage }) => [node, hasImage]));
-  transformForumElements(
-    root,
-    candidates.map(({ node }) => node),
-    (node) => {
-      if (imageByNode.get(node)) return;
-      const range = text.range(node);
-      const summary = range.reduce(
-        (result, segment) => mergeImageMetadataText(result, segmentSummary(segment)),
-        imageMetadataText('')
-      );
-      const looksLikeImageMetadata =
-        classTokens(node.getAttribute('class')).includes('meta') ||
-        (node.parentNode !== null &&
-          imageParents.has(node.parentNode) &&
-          Boolean(summary.full && imageMetadataCaptionPattern.test(summary.full.trim())));
-      const prefix = summary.full ?? `${summary.prefix}_`;
-      const suffix = summary.full ?? `_${summary.suffix}`;
-      if (
-        looksLikeImageMetadata &&
-        (summary.dimension || imageDimensionPattern.test(prefix) || imageDimensionPattern.test(suffix)) &&
-        (summary.fileSize || imageFileSizePattern.test(prefix) || imageFileSizePattern.test(suffix))
-      )
-        return [];
-    }
-  );
+  transformForumElements(root, remove, () => []);
 }
 
 function replacementNodes(html: string) {
@@ -494,8 +313,16 @@ function oneboxText(node: HTMLElement | null | undefined, maxLength: number) {
   return text.length > maxLength ? text.slice(0, maxLength).trim() : text;
 }
 
-function firstClassedImage(node: HTMLElement, className: string) {
-  return node.querySelectorAll('img').find((image) => classTokens(image.getAttribute('class')).includes(className));
+function oneboxImages(node: HTMLElement) {
+  let thumbnail: HTMLElement | undefined;
+  let siteIcon: HTMLElement | undefined;
+  for (const image of node.querySelectorAll('img')) {
+    const classes = classTokens(image.getAttribute('class'));
+    if (!thumbnail && classes.includes('thumbnail')) thumbnail = image;
+    if (!siteIcon && classes.includes('site-icon')) siteIcon = image;
+    if (thumbnail && siteIcon) break;
+  }
+  return { thumbnail, siteIcon };
 }
 
 function fallbackHost(value: string) {
@@ -526,8 +353,7 @@ function sanitizeDiscourseOneboxes(root: HTMLElement, baseUrl: string) {
     const site = oneboxText(sourceLink, 80) || fallbackHost(href);
     const title = oneboxText(titleLink, 160) || site;
     const description = oneboxText(node.querySelector('article p') || node.querySelector('p'), 220);
-    const thumbnail = firstClassedImage(node, 'thumbnail');
-    const siteIcon = firstClassedImage(node, 'site-icon');
+    const { thumbnail, siteIcon } = oneboxImages(node);
     const imageSrc = thumbnail
       ? sanitizedUrlAttribute('src', htmlElementAttribute(thumbnail, 'src') || '', baseUrl) || ''
       : '';
@@ -572,24 +398,18 @@ function sanitizeNsVideoImages(root: HTMLElement, baseUrl: string) {
   });
 }
 
-function nodeSeekStickerPngUrl(value: unknown, baseUrl: string) {
-  const url = parseUrl(value, baseUrl);
-  if (!url || !isNodeSeekHost(url.hostname) || !/^\/static\/image\/sticker\//i.test(url.pathname)) {
-    return '';
+function nodeSeekStickerSource(node: HTMLElement, baseUrl: string) {
+  const videoExtension = /\.(?:webm|mov|mp4)$/i;
+  for (const source of node.querySelectorAll('source')) {
+    const url = parseUrl(htmlElementAttribute(source, 'src'), baseUrl);
+    if (!url || !isNodeSeekHost(url.hostname) || !/^\/static\/image\/sticker\//i.test(url.pathname)) continue;
+    if (!videoExtension.test(url.pathname)) continue;
+    const src = url.toString();
+    url.pathname = url.pathname.replace(videoExtension, '.png');
+    url.search = '';
+    url.hash = '';
+    return { src, fallback: url.toString() };
   }
-  if (!/\.(?:webm|mov|mp4)$/i.test(url.pathname)) return '';
-  url.pathname = url.pathname.replace(/\.(?:webm|mov|mp4)$/i, '.png');
-  url.search = '';
-  url.hash = '';
-  return url.toString();
-}
-
-function nodeSeekStickerVideoUrl(value: unknown, baseUrl: string) {
-  const url = parseUrl(value, baseUrl);
-  if (!url || !isNodeSeekHost(url.hostname) || !/^\/static\/image\/sticker\//i.test(url.pathname)) {
-    return '';
-  }
-  return /\.(?:webm|mov|mp4)$/i.test(url.pathname) ? url.toString() : '';
 }
 
 function safeStickerDimension(value: unknown, fallback = '100') {
@@ -597,42 +417,35 @@ function safeStickerDimension(value: unknown, fallback = '100') {
   return /^\d{1,4}$/.test(text) ? text : fallback;
 }
 
-function sanitizeNodeSeekStickerVideos(root: HTMLElement, baseUrl: string) {
-  transformForumElements(root, root.querySelectorAll('video'), (node) => {
-    if (!classTokens(node.getAttribute('class')).includes('sticker')) {
-      return;
-    }
-    const sourceNodes = node.querySelectorAll('source');
-    const videoUrl = sourceNodes
-      .map((source) => nodeSeekStickerVideoUrl(htmlElementAttribute(source, 'src'), baseUrl))
-      .find(Boolean);
-    const fallbackUrl = sourceNodes
-      .map((source) => nodeSeekStickerPngUrl(htmlElementAttribute(source, 'src'), baseUrl))
-      .find(Boolean);
-    if (!videoUrl && !fallbackUrl) {
-      return;
-    }
-    const width = safeStickerDimension(htmlElementAttribute(node, 'width'));
-    const height = safeStickerDimension(htmlElementAttribute(node, 'height'));
-    const alt = String(htmlElementAttribute(node, 'alt') || htmlElementAttribute(node, 'title') || 'sticker');
-    const stickerSrc = videoUrl || fallbackUrl || '';
-    return replacementNodes(
-      `<${FORUM_VIDEO_STICKER_TAG} class="sticker" src="${escapeHtmlAttribute(stickerSrc)}" data-fallback-src="${escapeHtmlAttribute(fallbackUrl || '')}" alt="${escapeHtmlAttribute(alt)}" width="${width}" height="${height}"${referrerPolicyHtmlAttribute('referrerpolicy', htmlElementAttribute(node, 'referrerpolicy'))}></${FORUM_VIDEO_STICKER_TAG}>`
-    );
-  });
+function nodeSeekStickerVideo(node: HTMLElement, baseUrl: string) {
+  const source = nodeSeekStickerSource(node, baseUrl);
+  if (!source) return;
+  const width = safeStickerDimension(htmlElementAttribute(node, 'width'));
+  const height = safeStickerDimension(htmlElementAttribute(node, 'height'));
+  const alt = htmlElementAttribute(node, 'alt') || htmlElementAttribute(node, 'title') || 'sticker';
+  return replacementNodes(
+    `<${FORUM_VIDEO_STICKER_TAG} class="sticker" src="${escapeHtmlAttribute(source.src)}" data-fallback-src="${escapeHtmlAttribute(source.fallback)}" alt="${escapeHtmlAttribute(alt)}" width="${width}" height="${height}"${referrerPolicyHtmlAttribute('referrerpolicy', htmlElementAttribute(node, 'referrerpolicy'))}></${FORUM_VIDEO_STICKER_TAG}>`
+  );
 }
 
-function mediaSource(node: HTMLElement, baseUrl: string) {
-  for (const candidate of [node, ...node.querySelectorAll('source')]) {
+function mediaSource(node: HTMLElement, baseUrl: string, sources?: readonly HTMLElement[]) {
+  function read(candidate: HTMLElement) {
     const src = sanitizedHttpMediaUrl(htmlElementAttribute(candidate, 'src'), baseUrl);
     if (src) return { src, type: htmlElementAttribute(candidate, 'type') };
+  }
+  const direct = read(node);
+  if (direct) return direct;
+  for (const candidate of sources ?? node.querySelectorAll('source')) {
+    const source = read(candidate);
+    if (source) return source;
   }
 }
 
 function sanitizePlayableAudio(root: HTMLElement, baseUrl: string) {
   transformForumElements(root, root.querySelectorAll('audio'), (node) => {
-    const src = mediaSource(node, baseUrl)?.src;
-    transformForumElements(node, node.querySelectorAll('source'), () => []);
+    const sources = node.querySelectorAll('source');
+    const src = mediaSource(node, baseUrl, sources)?.src;
+    transformForumElements(node, sources, () => []);
     const fallbackHtml = node.innerHTML.trim();
     if (!src) {
       return fallbackHtml ? replacementNodes(fallbackHtml) : [];
@@ -645,7 +458,11 @@ function sanitizePlayableAudio(root: HTMLElement, baseUrl: string) {
 }
 
 function sanitizePlayableVideos(root: HTMLElement, baseUrl: string) {
-  transformForumElements(root, root.querySelectorAll('video'), (node) => {
+  // Resolve stickers first so an enclosing video cannot borrow a nested sticker's source.
+  const videos = root.querySelectorAll('video');
+  const stickers = videos.filter((node) => classTokens(node.getAttribute('class')).includes('sticker'));
+  transformForumElements(root, stickers, (node) => nodeSeekStickerVideo(node, baseUrl));
+  transformForumElements(root, videos, (node) => {
     const source = mediaSource(node, baseUrl);
     if (!source) {
       return [];
@@ -693,11 +510,12 @@ function normalizeTerminalText(value: string) {
   for (let index = start; index < end; index += 1) {
     const line = lines[index];
     if (line.trim()) indent = Math.min(indent, line.match(/^ */)?.[0].length || 0);
+    if (!indent) break;
   }
-  return lines
-    .slice(start, end)
-    .map((line) => line.slice(Math.min(indent, line.length)))
-    .join('\n');
+  if (indent) {
+    for (let index = start; index < end; index++) lines[index] = lines[index].slice(indent);
+  }
+  return lines.slice(start, end).join('\n');
 }
 
 function terminalTextHtml(value: string) {
@@ -728,7 +546,7 @@ function ansiTerminalHtml(value: string) {
 }
 
 function terminalCodeBlockHtml(value: string) {
-  return `<div class="${FORUM_TERMINAL_CODE_CLASS}">${ansiTerminalHtml(value)}</div>`;
+  return terminalCodeBlockContentHtml(ansiTerminalHtml(value));
 }
 
 function terminalCodeBlockContentHtml(contentHtml: string) {
@@ -794,52 +612,32 @@ function xtermColor(index: number) {
   return '';
 }
 
-function xtermClassStyle(className: string | undefined) {
-  const style: { backgroundColor?: string; color?: string } = {};
-  for (const token of classTokens(className)) {
-    const foregroundIndex = Number.parseInt(token.match(/^xterm-fg-(\d+)$/)?.[1] || '', 10);
-    if (Number.isFinite(foregroundIndex)) {
-      const color = xtermColor(foregroundIndex);
-      if (color) {
-        style.color = color;
-      }
-    }
-    const backgroundIndex = Number.parseInt(token.match(/^xterm-bg-(\d+)$/)?.[1] || '', 10);
-    if (Number.isFinite(backgroundIndex)) {
-      const color = xtermColor(backgroundIndex);
-      if (color) {
-        style.backgroundColor = color;
-      }
-    }
+type TerminalStyle = { backgroundColor?: string; color?: string };
+
+function elementTerminalStyle(node: HTMLElement) {
+  const style: TerminalStyle = {};
+  for (const token of classTokens(node.getAttribute('class'))) {
+    const match = /^xterm-(fg|bg)-(\d+)$/.exec(token);
+    if (!match) continue;
+    const color = xtermColor(Number.parseInt(match[2], 10));
+    if (color) style[match[1] === 'fg' ? 'color' : 'backgroundColor'] = color;
+  }
+
+  // Only valid inline colors override the corresponding palette entry.
+  const inline = node.getAttribute('style');
+  if (!inline) return style;
+  for (const declaration of inline.split(';')) {
+    const separator = declaration.indexOf(':');
+    if (separator < 0) continue;
+    const name = declaration.slice(0, separator).trim().toLowerCase();
+    if (name !== 'color' && name !== 'background-color') continue;
+    const color = safeCssColor(declaration.slice(separator + 1));
+    if (color) style[name === 'color' ? 'color' : 'backgroundColor'] = color;
   }
   return style;
 }
 
-function sanitizedTerminalStyle(value: string) {
-  const style: { backgroundColor?: string; color?: string } = {};
-  for (const declaration of value.split(';')) {
-    const separatorIndex = declaration.indexOf(':');
-    if (separatorIndex < 0) {
-      continue;
-    }
-    const name = declaration.slice(0, separatorIndex).trim().toLowerCase();
-    if (name !== 'color' && name !== 'background-color') {
-      continue;
-    }
-    const color = safeCssColor(declaration.slice(separatorIndex + 1));
-    if (!color) {
-      continue;
-    }
-    if (name === 'color') {
-      style.color = color;
-    } else {
-      style.backgroundColor = color;
-    }
-  }
-  return style;
-}
-
-function terminalStyleAttribute(style: { backgroundColor?: string; color?: string }) {
+function terminalStyleAttribute(style: TerminalStyle) {
   const declarations = [
     style.color ? `color: ${style.color}` : '',
     style.backgroundColor ? `background-color: ${style.backgroundColor}` : ''
@@ -847,16 +645,10 @@ function terminalStyleAttribute(style: { backgroundColor?: string; color?: strin
   return declarations.length ? ` style="${declarations.join('; ')}"` : '';
 }
 
-function elementTerminalStyle(node: HTMLElement) {
-  return {
-    ...xtermClassStyle(node.getAttribute('class')),
-    ...sanitizedTerminalStyle(node.getAttribute('style') || '')
-  };
-}
-
-function xtermNodeHtml(node: unknown): string {
+function xtermRowHtml(row: HTMLElement): string {
   const parts: string[] = [];
-  const pending: ({ node: unknown } | { openingIndex: number })[] = [{ node }];
+  const pending: ({ node: unknown } | { openingIndex: number })[] = [];
+  for (let index = row.childNodes.length - 1; index >= 0; index--) pending.push({ node: row.childNodes[index] });
   for (let current = pending.pop(); current; current = pending.pop()) {
     if ('openingIndex' in current) {
       if (parts.length > current.openingIndex + 1) parts.push('</span>');
@@ -884,9 +676,7 @@ function xtermNodeHtml(node: unknown): string {
       }
     } else {
       const html = terminalTextHtml(
-        current.node instanceof TextNode
-          ? forumNodeText(current.node)
-          : String((current.node as { text?: unknown }).text || '')
+        current.node instanceof TextNode ? current.node.text : String((current.node as { text?: unknown }).text || '')
       );
       if (html) parts.push(html);
     }
@@ -899,15 +689,14 @@ function xtermRowsTerminalHtml(xtermRows: HTMLElement) {
   if (!rows.length) {
     return '';
   }
-  return terminalCodeBlockContentHtml(rows.map((row) => row.childNodes.map(xtermNodeHtml).join('')).join('<br />'));
+  return terminalCodeBlockContentHtml(rows.map(xtermRowHtml).join('<br />'));
 }
 
 function nodeSeekMagicTabContentHtml(body: HTMLElement) {
   const roots = body.querySelectorAll('.terminal-container, .xterm-rows, pre, textarea');
-  const meaningfulChildren = body.childNodes.filter((node) => Boolean(node.toString().trim()));
-  if (!roots.length && meaningfulChildren.length === 1) {
-    const onlyChild = meaningfulChildren[0] as HTMLElement;
-    if (nodeTagName(onlyChild) === 'code') roots.push(onlyChild);
+  if (!roots.length) {
+    const children = body.childNodes.filter((node) => node.toString().trim());
+    if (children.length === 1 && nodeTagName(children[0]) === 'code') roots.push(children[0] as HTMLElement);
   }
   transformForumElements(body, roots, (root) => {
     const xtermRows = root.matches('.xterm-rows') ? root : root.querySelector('.xterm-rows');
@@ -915,8 +704,7 @@ function nodeSeekMagicTabContentHtml(body: HTMLElement) {
       const replacement = xtermRowsTerminalHtml(xtermRows);
       if (root === xtermRows) return replacement ? replacementNodes(replacement) : undefined;
       if (replacement) transformForumElements(root, [xtermRows], () => replacementNodes(replacement));
-      if (root !== xtermRows) return replacementNodes(root.innerHTML);
-      return;
+      return replacementNodes(root.innerHTML);
     }
     if (root.matches('.terminal-container')) {
       const nestedTerminalRoots = root.querySelectorAll('pre, textarea');
@@ -979,32 +767,36 @@ function sanitizeNodeSeekAnsiCodeBlocks(root: HTMLElement) {
 }
 
 function sanitizeNodeSeekAnsiReportSections(root: HTMLElement) {
+  // Only parents of terminal blocks can contain contiguous report sections.
+  const parents = new Set<HTMLElement>();
+  for (const code of root.querySelectorAll('div')) {
+    if (code.parentNode && code.classList.contains(FORUM_TERMINAL_CODE_CLASS)) parents.add(code.parentNode);
+  }
   const replacements = new Map<HTMLElement, ReturnType<typeof replacementNodes>>();
-  for (const parent of [root, ...root.querySelectorAll('*')]) {
+  for (const parent of parents) {
     const siblings = parent.childNodes.filter((node) => !(node instanceof TextNode && !node.textContent.trim()));
     for (let index = 0; index < siblings.length;) {
-      const sections: { heading: HTMLElement; code: HTMLElement }[] = [];
+      const sections: { heading: HTMLElement; title: string; code: HTMLElement }[] = [];
       while (index + 1 < siblings.length) {
         const heading = siblings[index] as HTMLElement;
         const code = siblings[index + 1] as HTMLElement;
         if (
-          !['p', 'div'].includes(nodeTagName(heading)) ||
-          !heading.childNodes.every((node) => node instanceof TextNode) ||
-          !/^(?:💻|🎬|🌐|📍)[\s\S]{0,40}$/u.test(elementText(heading)) ||
           nodeTagName(code) !== 'div' ||
-          !code.classList.contains(FORUM_TERMINAL_CODE_CLASS)
+          !code.classList.contains(FORUM_TERMINAL_CODE_CLASS) ||
+          !['p', 'div'].includes(nodeTagName(heading)) ||
+          !heading.childNodes.every((node) => node instanceof TextNode)
         )
           break;
-        sections.push({ heading, code });
+        const title = elementText(heading);
+        if (!/^(?:💻|🎬|🌐|📍)[\s\S]{0,40}$/u.test(title)) break;
+        sections.push({ heading, title, code });
         index += 2;
       }
       if (sections.length >= 2) {
         replacements.set(
           sections[0].heading,
           replacementNodes(
-            terminalReportHtml(
-              sections.map(({ heading, code }) => terminalTabHtml(elementText(heading), code.toString()))
-            )
+            terminalReportHtml(sections.map(({ title, code }) => terminalTabHtml(title, code.toString())))
           )
         );
         sections.forEach(({ heading, code }, sectionIndex) => {
@@ -1044,6 +836,54 @@ function removeAutoClosedLightboxParagraphs(root: HTMLElement, markup: string) {
   if (shells.length) transformForumElements(root, shells, () => []);
 }
 
+function sanitizeElementAttributes(node: HTMLElement, baseUrl: string, absoluteAttributeBase: string | undefined) {
+  const tagName = nodeTagName(node);
+  for (const [name, rawValue] of Object.entries(node.rawAttributes)) {
+    const lower = name.toLowerCase();
+    if (
+      lower.startsWith('on') ||
+      lower === FORUM_BOUNDED_INLINE_IMAGE_ATTRIBUTE ||
+      lower === FORUM_FLOW_IMAGE_CONTEXT_ATTRIBUTE ||
+      lower === 'data-forum-inline-sized'
+    ) {
+      node.removeAttribute(name);
+      continue;
+    }
+    if (lower === 'referrerpolicy' || lower === 'image-referrerpolicy' || lower === 'icon-referrerpolicy') {
+      const policy = normalizeMediaReferrerPolicy(decodeHtmlAttribute(rawValue));
+      node.removeAttribute(name);
+      if (policy) setHtmlElementAttribute(node, lower, policy);
+      continue;
+    }
+
+    let next: string | undefined;
+    if (lower === 'style') {
+      next = sanitizedStyleAttribute(decodeHtmlAttribute(rawValue));
+    } else if (
+      lower === 'href' ||
+      lower === 'src' ||
+      ((lower === 'data-src' || lower === 'data-original') && tagName === 'img') ||
+      lower === 'data-fallback-src' ||
+      lower === 'image-src' ||
+      lower === 'icon-src'
+    ) {
+      const value = decodeHtmlAttribute(rawValue);
+      const attributeBase = /^https?:\/\//i.test(value) ? absoluteAttributeBase : baseUrl;
+      next =
+        (tagName === FORUM_AUDIO_TAG || tagName === FORUM_VIDEO_TAG) && lower === 'src'
+          ? sanitizedHttpMediaUrl(value, attributeBase)
+          : sanitizedUrlAttribute(lower === 'href' ? 'href' : 'src', value, attributeBase);
+    } else if (lower === 'srcset' && (tagName === 'img' || tagName === 'source')) {
+      next = imageCandidateList(resolvedImageCandidates(decodeHtmlAttribute(rawValue), baseUrl));
+    } else if (lower === 'poster') {
+      if (tagName === FORUM_VIDEO_TAG) next = sanitizedUrlAttribute('src', decodeHtmlAttribute(rawValue), baseUrl);
+    } else continue;
+
+    if (next) setHtmlElementAttribute(node, name, next);
+    else node.removeAttribute(name);
+  }
+}
+
 export function sanitizeContentHtmlWithRoot(
   html: unknown,
   baseUrl: string,
@@ -1053,8 +893,9 @@ export function sanitizeContentHtmlWithRoot(
   const root = parseForumContentHtml(normalizedHtml);
   removeAutoClosedLightboxParagraphs(root, normalizedHtml);
   removeHiddenContent(root);
-  if (normalizedHtml.includes('language-ansi')) sanitizeNodeSeekAnsiCodeBlocks(root);
-  sanitizeNodeSeekAnsiReportSections(root);
+  const hasAnsi = normalizedHtml.includes('language-ansi');
+  if (hasAnsi) sanitizeNodeSeekAnsiCodeBlocks(root);
+  if (hasAnsi || normalizedHtml.includes(FORUM_TERMINAL_CODE_CLASS)) sanitizeNodeSeekAnsiReportSections(root);
   transformRoot?.(root);
   const markup = root.toString().toLowerCase();
   for (const selector of ['script', 'style', 'noscript']) {
@@ -1064,10 +905,7 @@ export function sanitizeContentHtmlWithRoot(
     restoreCloudflareEmails(root, baseUrl);
   }
   if (markup.includes('nsk-magic-tabs')) sanitizeNodeSeekMagicTabs(root);
-  if (markup.includes('<video')) {
-    sanitizeNodeSeekStickerVideos(root, baseUrl);
-    sanitizePlayableVideos(root, baseUrl);
-  }
+  if (markup.includes('<video')) sanitizePlayableVideos(root, baseUrl);
   if (markup.includes('<audio')) sanitizePlayableAudio(root, baseUrl);
   const svgCandidates = markup.includes('<picture') ? resolvePictureSources(root, baseUrl) : undefined;
   if (markup.includes('<iframe')) sanitizeIframes(root, baseUrl);
@@ -1076,83 +914,7 @@ export function sanitizeContentHtmlWithRoot(
   if (markup.includes('<div')) removeForumImageMetadata(root);
   // Validate the base once; fully qualified HTTP URLs still use the standard URL parser.
   const absoluteAttributeBase = parseUrl(baseUrl, baseUrl) ? undefined : baseUrl;
-  root.querySelectorAll('*').forEach((node) => {
-    const tagName = nodeTagName(node);
-    for (const [name, rawValue] of Object.entries(node.rawAttributes)) {
-      const lower = name.toLowerCase();
-      const value = rawValue === null || rawValue === undefined ? '' : decodeHtmlAttribute(rawValue);
-      if (
-        lower === FORUM_BOUNDED_INLINE_IMAGE_ATTRIBUTE ||
-        lower === FORUM_FLOW_IMAGE_CONTEXT_ATTRIBUTE ||
-        lower === 'data-forum-inline-sized'
-      ) {
-        node.removeAttribute(name);
-        continue;
-      }
-      if (lower.startsWith('on')) {
-        node.removeAttribute(name);
-        continue;
-      }
-      if (lower === 'style') {
-        const next = sanitizedStyleAttribute(value);
-        if (next) {
-          setHtmlElementAttribute(node, name, next);
-        } else {
-          node.removeAttribute(name);
-        }
-        continue;
-      }
-      if (lower === 'referrerpolicy' || lower === 'image-referrerpolicy' || lower === 'icon-referrerpolicy') {
-        const next = normalizeMediaReferrerPolicy(value);
-        if (next) {
-          node.removeAttribute(name);
-          setHtmlElementAttribute(node, lower, next);
-        } else {
-          node.removeAttribute(name);
-        }
-        continue;
-      }
-      if (
-        lower === 'href' ||
-        lower === 'src' ||
-        ((lower === 'data-src' || lower === 'data-original') && tagName === 'img') ||
-        lower === 'data-fallback-src' ||
-        lower === 'image-src' ||
-        lower === 'icon-src'
-      ) {
-        const attributeBase = /^https?:\/\//i.test(value) ? absoluteAttributeBase : baseUrl;
-        const next =
-          (tagName === FORUM_AUDIO_TAG || tagName === FORUM_VIDEO_TAG) && lower === 'src'
-            ? sanitizedHttpMediaUrl(value, attributeBase)
-            : sanitizedUrlAttribute(lower === 'href' ? 'href' : 'src', value, attributeBase);
-        if (next) {
-          setHtmlElementAttribute(node, name, next);
-        } else {
-          node.removeAttribute(name);
-        }
-        continue;
-      }
-      if (lower === 'srcset' && (tagName === 'img' || tagName === 'source')) {
-        const candidates = resolvedImageCandidates(value, baseUrl);
-        if (candidates.length)
-          setHtmlElementAttribute(
-            node,
-            name,
-            candidates.map(({ url, descriptor }) => `${url} ${descriptor}`).join(', ')
-          );
-        else node.removeAttribute(name);
-        continue;
-      }
-      if (lower === 'poster') {
-        const next = tagName === FORUM_VIDEO_TAG ? sanitizedUrlAttribute('src', value, baseUrl) : undefined;
-        if (next) {
-          setHtmlElementAttribute(node, name, next);
-        } else {
-          node.removeAttribute(name);
-        }
-      }
-    }
-  });
+  for (const node of root.querySelectorAll('*')) sanitizeElementAttributes(node, baseUrl, absoluteAttributeBase);
   const contentHtml = root.toString();
   return { contentHtml, root, svgCandidates };
 }

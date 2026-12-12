@@ -27,7 +27,7 @@ import {
 import type { FeedResponse, FeedSource, Topic, UserIdentity, UserReference } from '@/domain/forum/models';
 import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
-import { canonicalEnabledSourcesKey, projectContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
+import { projectContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
 import { createSiteSessionStates } from '@/domain/session/siteSessionState';
 import { FeedRoute, FeedRouteRuntimeProvider, type FeedRouteRuntimeValue } from '@/features/feed/FeedRoute';
 import { useFeedController } from '@/features/feed/useFeedController';
@@ -45,9 +45,9 @@ import { TopicRouteRuntimeProvider, type TopicRouteRuntimeValue } from '@/featur
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { queryReaderCategories, queryReaderPage } from '@/platform/storage/readerDataStore';
 import type { ReadGateway } from '@/sources/readGateway';
-import { createTheme } from '@/ui/theme/tokens';
+import { createTheme, fontFamilyValue } from '@/ui/theme/tokens';
 import { act, fireEvent, render, waitFor } from '../render';
-import { createTestStyles as createStyles } from '../styleFixture';
+import { createAppStyles } from '@/app/styles';
 
 jest.mock('lucide-react-native', () => {
   const Icon = () => null;
@@ -257,7 +257,11 @@ const disabledTopic: Topic = {
   replyCount: 0
 };
 const theme = createTheme(readerData.settings);
-const styles = createStyles(theme, readerData.settings, 800);
+const styles = createAppStyles(
+  theme,
+  fontFamilyValue(readerData.settings.uiFontFamily),
+  readerData.settings.uiFontScale ?? 1
+);
 const topicStateIndex = createTopicListItemStateIndex(readerData);
 const readGateway = {
   getCategories: async () => ({ items: [], errors: {} }),
@@ -763,11 +767,13 @@ describe('content-source management navigation', () => {
       ...feedRuntime,
       account: { ...feedRuntime.account, readGateway: { ...readGateway, getFeed } }
     };
-    const preferences = disabledTopicReaderData.settings.contentSources;
+    const { enabledSources, enabledSourcesKey } = projectContentSourcePreferences(
+      disabledTopicReaderData.settings.contentSources
+    );
     const disabledRuntime = {
       ...initialRuntime,
-      enabledSources: projectContentSourcePreferences(preferences).enabledSources,
-      enabledSourcesKey: canonicalEnabledSourcesKey(preferences),
+      enabledSources,
+      enabledSourcesKey,
       reader: { data: disabledTopicReaderData, loaded: true }
     };
     const view = await render(<Navigator feedRuntimeValue={initialRuntime} />);

@@ -212,6 +212,7 @@ async function mount(
   function Harness({ active = true, enabled = true }: { active?: boolean; enabled?: boolean }) {
     const account = useAccountRuntime({
       appActive: active,
+      initialAuthDeepLinkSettled: true,
       enabledSources: enabled ? ['linuxdo'] : [],
       fetcher,
       loginNavigation: { linuxdo: () => true, nodeseek: () => true, yaohuo: () => true, nodeimage: () => true },

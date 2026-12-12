@@ -16,10 +16,11 @@ import {
   type DiscourseSource,
   type SessionSource
 } from '@/domain/forum/sourceCatalog';
-import { mergeTopics, positiveSearchQuery, type SearchSort } from '@/domain/forum/feed';
+import { mergeTopics, TopicMerge, type SearchSort } from '@/domain/forum/feed';
 import {
   buildDiscourseSearchQuery,
   DEFAULT_SEARCH_FILTERS,
+  parseSearchExpression,
   type SearchFilterState,
   type SourceSearchFilter
 } from '@/domain/forum/searchFilters';
@@ -58,11 +59,6 @@ import {
 import { RequestCanceledError } from '@/platform/network/request';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 
-type SubmittedSearch = {
-  filters: SearchFilterState;
-  query: string;
-  source: FeedSource;
-};
 type LinuxDoAiRun = {
   scope: string | null;
   revision: number;
@@ -88,14 +84,22 @@ function combineAggregateSearchQueries(results: AggregateSearchQueryProjection[]
 const hiddenAggregateSearchResults: AggregateSearchQueryProjection[] = [];
 const selectHiddenAggregateSearch = () => hiddenAggregateSearchResults;
 
+type CandidateSearch = 'searchTagOptions' | 'searchUserOptions';
+type CandidateOptions<K extends CandidateSearch> = Omit<Parameters<ReadGateway[K]>[0], 'source'> & {
+  source?: DiscourseSource;
+};
+
 async function runSearchOptions<Item>(
   source: DiscourseSource,
-  trace: DiagnosticTrace,
+  operation: CandidateSearch,
+  term: string | undefined,
   signal: AbortSignal | undefined,
-  read: () => Promise<Item[]>
+  read: (trace: DiagnosticTrace) => Promise<Item[]>
 ) {
+  const trace = beginDiagnosticTrace('search', operation, { source });
+  markDiagnosticStage(trace, 'guard', { source, state: 'started', hasQuery: Boolean(term?.trim()) });
   try {
-    const items = await read();
+    const items = await read(trace);
     markDiagnosticStage(trace, 'apply', { source, itemCount: items.length });
     finishDiagnosticTrace(trace, 'success', { source, itemCount: items.length });
     return items;
@@ -200,18 +204,15 @@ function searchGroupForUnexpectedError(source: Source, error: unknown): SearchGr
 }
 
 function mergeSearchPages(pages: RemoteSearchSourceResult[]): SearchGroup | null {
-  if (!pages.length) {
-    return null;
+  if (!pages.length) return null;
+  // Preserve distinct first-page hits for the same topic, but let any hit refine its access notice.
+  const merged = new TopicMerge(pages[0].group.items);
+  let authNotice: SearchGroup['authNotice'];
+  for (const { group } of pages) {
+    merged.append(group.items);
+    authNotice = group.authNotice || authNotice;
   }
-  const groups = pages.map(({ group }) => group);
-  return {
-    ...groups.at(-1)!,
-    items: mergeTopics(
-      groups[0].items,
-      groups.flatMap((group) => group.items)
-    ),
-    authNotice: groups.reduce((notice, group) => group.authNotice || notice, groups[0].authNotice)
-  };
+  return { ...pages.at(-1)!.group, items: merged.items, authNotice };
 }
 
 function externalSearchUrlForPlan(plan: ForumReadPlan, query: string) {
@@ -266,7 +267,7 @@ export function useSearchController({
   const [searchQuery, setSearchQuery] = useState('');
   const [searchSource, setSearchSourceState] = useState<FeedSource>('all');
   const [searchFilters, setSearchFilters] = useState<SearchFilterState>(DEFAULT_SEARCH_FILTERS);
-  const [submittedSearch, setSubmittedSearch] = useState<SubmittedSearch | null>(null);
+  const [submittedSearch, setSubmittedSearch] = useState<SearchRunOptions | null>(null);
   const [linuxDoAiRun, setLinuxDoAiRun] = useState<LinuxDoAiRun>({ scope: null, revision: 0, choice: 'default' });
   const linuxDoAiOwner = useId();
   const enabledSearchSourcesRef = useCommittedRef(enabledSearchSources);
@@ -1038,7 +1039,7 @@ export function useSearchController({
         notify('请输入搜索词');
         return 'completed';
       }
-      if (!positiveSearchQuery(query).trim()) {
+      if (!parseSearchExpression(query).adapterQuery.trim()) {
         notify('请输入至少一个搜索关键词');
         return 'completed';
       }
@@ -1182,32 +1183,22 @@ export function useSearchController({
     [tagReadPlan.cacheScope, userReadPlan.cacheScope]
   );
   const searchDiscourseTags = useCallback(
-    async (options: Omit<Parameters<ReadGateway['searchTagOptions']>[0], 'source'> & { source?: DiscourseSource }) => {
+    async (options: CandidateOptions<'searchTagOptions'>) => {
       const source = options.source || 'linuxdo';
       if (!enabledSearchSourcesRef.current.includes(source)) return [];
-      const { source: _source, ...request } = options;
-      const trace = beginDiagnosticTrace('search', 'searchTagOptions', { source });
-      markDiagnosticStage(trace, 'guard', {
-        source,
-        state: 'started',
-        hasQuery: Boolean(options.query?.trim())
-      });
-      return runSearchOptions(source, trace, options.signal, () =>
-        readGateway.searchTagOptions({ source, ...request }, { plan: tagReadPlan, trace })
+      return runSearchOptions(source, 'searchTagOptions', options.query, options.signal, (trace) =>
+        readGateway.searchTagOptions({ ...options, source }, { plan: tagReadPlan, trace })
       );
     },
     [readGateway, candidateSource, tagReadPlan.cacheScope]
   );
 
   const searchDiscourseUsers = useCallback(
-    async (options: Omit<Parameters<ReadGateway['searchUserOptions']>[0], 'source'> & { source?: DiscourseSource }) => {
+    async (options: CandidateOptions<'searchUserOptions'>) => {
       const source = options.source || 'linuxdo';
       if (!enabledSearchSourcesRef.current.includes(source)) return [];
-      const { source: _source, ...request } = options;
-      const trace = beginDiagnosticTrace('search', 'searchUserOptions', { source });
-      markDiagnosticStage(trace, 'guard', { source, state: 'started', hasQuery: Boolean(options.term.trim()) });
-      return runSearchOptions(source, trace, options.signal, () =>
-        readGateway.searchUserOptions({ source, ...request }, { plan: userReadPlan, trace })
+      return runSearchOptions(source, 'searchUserOptions', options.term, options.signal, (trace) =>
+        readGateway.searchUserOptions({ ...options, source }, { plan: userReadPlan, trace })
       );
     },
     [readGateway, candidateSource, userReadPlan.cacheScope]

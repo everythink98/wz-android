@@ -2,8 +2,7 @@ import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { Keyboard, Pressable, ScrollView, type ScrollViewProps, Text, useWindowDimensions, View } from 'react-native';
 import { ChevronDown, ChevronLeft, SlidersHorizontal, X } from 'lucide-react-native';
 import { hashKey, skipToken, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { Category, DiscourseTagOption, DiscourseUserOption, Source } from '@/domain/forum/models';
-import { type DiscourseSource } from '@/domain/forum/sourceCatalog';
+import type { Category, DiscourseUserOption, Source } from '@/domain/forum/models';
 import { sourceLabel } from '@/domain/forum/presentation';
 import {
   isDiscourseSearchFilter,
@@ -19,7 +18,7 @@ import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
 import { ModalSheetFrame } from '@/ui/controls/ModalSheetFrame';
 import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { forumQueryKeys } from '@/platform/query/serverState';
-import { DiscourseFilterPickerPage, useDiscourseFilterPickers } from './DiscourseFilterPickers';
+import { DiscourseFilterPickerPage, useDiscourseFilterPickers, type CandidateReads } from './DiscourseFilterPickers';
 import { FilterCandidateInput, type FilterAppearance } from './SearchFilterControls';
 import {
   filterPageTitles,
@@ -96,18 +95,8 @@ type SearchFilterSheetProps = SearchFilterPlacement & {
   readPlanScopes: { tags: string; users: string };
   searchFilters: SearchFilterState;
   onLoadV2exNodes: (signal: AbortSignal) => Promise<Category[]>;
-  onSearchDiscourseTags: (options: {
-    source?: DiscourseSource;
-    query: string;
-    categoryId?: string;
-    signal?: AbortSignal;
-  }) => Promise<DiscourseTagOption[]>;
-  onSearchDiscourseUsers: (options: {
-    source?: DiscourseSource;
-    term: string;
-    categoryId?: string;
-    signal?: AbortSignal;
-  }) => Promise<DiscourseUserOption[]>;
+  onSearchDiscourseTags: CandidateReads['searchDiscourseTags'];
+  onSearchDiscourseUsers: CandidateReads['searchDiscourseUsers'];
 };
 
 export function SearchFilterSheet(props: SearchFilterSheetProps) {

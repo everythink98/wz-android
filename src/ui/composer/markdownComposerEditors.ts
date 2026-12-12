@@ -13,7 +13,12 @@ import { replaceYaohuoRich, yaohuoLineBreaksField, yaohuoSourceChange, insertYao
 import { EditorView, WidgetType, Decoration as SourceDecoration } from '@codemirror/view';
 import { Transaction as CodeMirrorTransaction, StateEffect, EditorState, StateField } from '@codemirror/state';
 import {
-  parseNodeSeekStardustReceive,
+  type parseNodeSeekStardustReceive,
+  NODESEEK_PENDING_POLL_PREFIX as pendingPollPrefix,
+  NODESEEK_REMOTE_POLL_PREFIX as remotePollPrefix,
+  NODESEEK_STARDUST_PREFIX as stardustPrefix,
+  nodeSeekRemotePollAt,
+  nodeSeekStardustAt,
   serializeNodeSeekStardustReceive,
   nodeSeekPendingPollTokenRanges,
   nodeSeekRemotePollMarkerRanges,
@@ -35,7 +40,8 @@ import { Mapping } from '@tiptap/pm/transform';
 import { GapCursor } from '@tiptap/pm/gapcursor';
 import { createParagraphNear } from '@tiptap/pm/commands';
 import { DecorationSet, Decoration } from '@tiptap/pm/view';
-import { pendingPollPrefix, createPendingNodeSeekPollNode } from './editorPendingPolls';
+import { createPendingNodeSeekPollNode } from './editorPendingPolls';
+import { markdownBlockStart } from './markdownBlockStart';
 import { type EditorRuntimeDocument, createEditorRuntimeDocument } from './editorRuntimeDocument';
 import { Paragraph } from '@tiptap/extension-paragraph';
 import { Link } from '@tiptap/extension-link';
@@ -262,13 +268,6 @@ export function replaceCodeMirrorDocument(view: EditorView, value: string) {
   });
 }
 
-function markdownTokenFromStart(source: string, prefix: string) {
-  if (!source.startsWith(prefix)) return null;
-  let end = prefix.length;
-  while (end < source.length && !/[\s<>"']/u.test(source[end]!)) end += 1;
-  return source.slice(0, end);
-}
-
 const NodeSeekRemotePollNode = TiptapNode.create({
   name: 'nodeSeekRemotePoll',
   group: 'block',
@@ -296,21 +295,19 @@ const NodeSeekRemotePollNode = TiptapNode.create({
   markdownTokenizer: {
     name: 'nodeSeekRemotePoll',
     level: 'block',
-    start: (source) => source.indexOf('nsapp://vote?id='),
+    start: markdownBlockStart(remotePollPrefix),
     tokenize(source) {
-      const match = source.match(/^nsapp:\/\/vote\?id=(\d+)/);
-      return match ? { type: 'nodeSeekRemotePoll', raw: match[0], pollId: match[1] } : undefined;
+      const poll = nodeSeekRemotePollAt(source);
+      if (poll) return { type: 'nodeSeekRemotePoll', raw: source.slice(0, poll.to), pollId: poll.pollId };
     }
   },
   parseMarkdown(token, helpers) {
     return helpers.createNode('nodeSeekRemotePoll', { pollId: token.pollId, raw: token.raw });
   },
   renderMarkdown(node) {
-    return String(node.attrs?.raw || `nsapp://vote?id=${node.attrs?.pollId || ''}`);
+    return String(node.attrs?.raw || `${remotePollPrefix}${node.attrs?.pollId || ''}`);
   }
 });
-
-const stardustPrefix = 'nsapp://stardust-receive?';
 
 const NodeSeekStardustNode = TiptapNode.create({
   name: 'nodeSeekStardust',
@@ -349,12 +346,10 @@ const NodeSeekStardustNode = TiptapNode.create({
   markdownTokenizer: {
     name: 'nodeSeekStardust',
     level: 'block',
-    start: (source) => source.indexOf(stardustPrefix),
+    start: markdownBlockStart(stardustPrefix),
     tokenize(source) {
-      const raw = markdownTokenFromStart(source, stardustPrefix);
-      if (!raw) return undefined;
-      const receive = parseNodeSeekStardustReceive(raw);
-      return receive ? { type: 'nodeSeekStardust', raw, receive } : undefined;
+      const marker = nodeSeekStardustAt(source);
+      if (marker?.receive) return { type: 'nodeSeekStardust', raw: marker.rawMarker, receive: marker.receive };
     }
   },
   parseMarkdown(token, helpers) {
@@ -414,12 +409,10 @@ function privateBlockFromStart(source: string): PrivateBlock | null {
   return null;
 }
 
-function privateBlockStart(source: string) {
-  // Known markers may interrupt a paragraph. Unknown tags must occupy their own line.
-  return source.search(
-    /\[(?:poll|details|spoiler|math|wrap=|toc\])|\$\$|:::|```(?:mermaid|chart|graphviz)|<!-- toc -->|^\[(?!date=)[a-z][^\]\n]*\](?:\n|$)/im
-  );
-}
+// Known markers may interrupt a paragraph. Unknown tags must occupy their own line.
+const privateBlockStart = markdownBlockStart(
+  /\[(?:poll|details|spoiler|math|wrap=|toc\])|\$\$|:::|```(?:mermaid|chart|graphviz)|<!-- toc -->|^\[(?!date=)[a-z][^\]\n]*\](?:\n|$)/im
+);
 
 function privateBlockPresentation(kind: string, raw: string) {
   if (kind === 'linuxdo-poll') {
@@ -634,7 +627,7 @@ const LinuxDoFootnoteDefinitionNode = TiptapNode.create({
   markdownTokenizer: {
     name: 'linuxdoFootnoteDefinition',
     level: 'block',
-    start: (source) => source.search(/^\[\^[^\]\n]+\]:/m),
+    start: markdownBlockStart(/^\[\^[^\]\n]+\]:/m),
     tokenize(source) {
       const first = source.match(/^\[\^([^\]\n]+)\]:[^\n]*(?:\n|$)/);
       if (!first) return undefined;
@@ -947,7 +940,7 @@ type SourcePollRange = { from: number; to: number };
 
 type SourcePollProtection = { ranges: readonly SourcePollRange[]; requiresFullScan: boolean };
 
-const SOURCE_POLL_PREFIXES = [pendingPollPrefix, 'nsapp://vote?id='] as const;
+const SOURCE_POLL_PREFIXES = [pendingPollPrefix, remotePollPrefix] as const;
 
 const SOURCE_POLL_PREFIX_LOOKAROUND = Math.max(...SOURCE_POLL_PREFIXES.map((prefix) => prefix.length)) - 1;
 

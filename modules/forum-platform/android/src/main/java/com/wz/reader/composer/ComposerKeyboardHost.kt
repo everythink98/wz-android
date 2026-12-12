@@ -535,9 +535,7 @@ open class ComposerKeyboardHost(context: ThemedReactContext) : ReactViewGroup(co
 
   private fun clearFrameCommit(request: HideRequest) {
     request.commitCallback?.let { callback ->
-      if (Build.VERSION.SDK_INT >= 29) {
-        request.commitObserver?.takeIf { it.isAlive }?.unregisterFrameCommitCallback(callback)
-      }
+      request.commitObserver?.takeIf { it.isAlive }?.unregisterFrameCommitCallback(callback)
       removeCallbacks(callback)
     }
     request.commitBinding = HideRequest.CommitBinding.None

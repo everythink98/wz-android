@@ -11,18 +11,20 @@ internal data class ForumRemovedTextRange(
  */
 internal class ForumTextOffsetMap private constructor(
   val logicalText: String,
-  private val layoutToLogicalOffsets: IntArray,
-  private val logicalToLayoutBeforeOffsets: IntArray,
-  private val logicalToLayoutAfterOffsets: IntArray,
-  val removedRanges: List<ForumRemovedTextRange>
+  val removedRanges: List<ForumRemovedTextRange>,
+  private val offsets: Offsets?
 ) {
-  fun layoutToLogical(offset: Int): Int = layoutToLogicalOffsets[offset.coerceIn(0, layoutToLogicalOffsets.lastIndex)]
+  private class Offsets(val logical: IntArray, val before: IntArray, val after: IntArray)
 
-  fun logicalToLayoutBefore(offset: Int): Int =
-    logicalToLayoutBeforeOffsets[offset.coerceIn(0, logicalToLayoutBeforeOffsets.lastIndex)]
+  // Without removed spans both coordinate systems are the original UTF-16 string.
+  private fun lookup(table: IntArray?, offset: Int): Int =
+    if (table == null) offset.coerceIn(0, logicalText.length) else table[offset.coerceIn(0, table.lastIndex)]
 
-  fun logicalToLayoutAfter(offset: Int): Int =
-    logicalToLayoutAfterOffsets[offset.coerceIn(0, logicalToLayoutAfterOffsets.lastIndex)]
+  fun layoutToLogical(offset: Int): Int = lookup(offsets?.logical, offset)
+
+  fun logicalToLayoutBefore(offset: Int): Int = lookup(offsets?.before, offset)
+
+  fun logicalToLayoutAfter(offset: Int): Int = lookup(offsets?.after, offset)
 
   fun layoutOffset(offset: Int, affinity: ForumSelectionAffinity): Int = when (affinity) {
     ForumSelectionAffinity.Upstream -> logicalToLayoutBefore(offset)
@@ -35,37 +37,40 @@ internal class ForumTextOffsetMap private constructor(
 
   companion object {
     fun create(layoutText: String, removedRanges: List<ForumRemovedTextRange>): ForumTextOffsetMap? {
+      if (removedRanges.isEmpty()) return ForumTextOffsetMap(layoutText, emptyList(), null)
       val sorted = removedRanges.sortedBy { it.start }
       var previousEnd = 0
+      var logicalLength = layoutText.length
       sorted.forEach { range ->
         if (range.start < previousEnd || range.start < 0 || range.end <= range.start || range.end > layoutText.length) {
           return null
         }
+        logicalLength -= range.end - range.start
         previousEnd = range.end
       }
 
-      val removed = BooleanArray(layoutText.length)
-      sorted.forEach { range ->
-        for (index in range.start until range.end) removed[index] = true
-      }
-      val logicalText = buildString(layoutText.length) {
-        layoutText.forEachIndexed { index, character -> if (!removed[index]) append(character) }
-      }
       val layoutToLogical = IntArray(layoutText.length + 1)
-      var logicalOffset = 0
-      for (layoutOffset in 0..layoutText.length) {
-        layoutToLogical[layoutOffset] = logicalOffset
-        if (layoutOffset < layoutText.length && !removed[layoutOffset]) logicalOffset += 1
+      val before = IntArray(logicalLength + 1)
+      val after = IntArray(logicalLength + 1)
+      val logicalText = buildString(logicalLength) {
+        var cursor = 0
+        var nextRange = 0
+        while (cursor < layoutText.length) {
+          val range = sorted.getOrNull(nextRange)
+          if (range != null && cursor == range.start) {
+            // Adjacent spans share one offset. Only its downstream edge moves.
+            while (cursor < range.end) layoutToLogical[++cursor] = length
+            after[length] = cursor
+            nextRange++
+          } else {
+            append(layoutText[cursor++])
+            layoutToLogical[cursor] = length
+            before[length] = cursor
+            after[length] = cursor
+          }
+        }
       }
-
-      val before = IntArray(logicalText.length + 1) { Int.MAX_VALUE }
-      val after = IntArray(logicalText.length + 1) { Int.MIN_VALUE }
-      layoutToLogical.forEachIndexed { layoutOffset, mappedLogicalOffset ->
-        before[mappedLogicalOffset] = minOf(before[mappedLogicalOffset], layoutOffset)
-        after[mappedLogicalOffset] = maxOf(after[mappedLogicalOffset], layoutOffset)
-      }
-      if (before.any { it == Int.MAX_VALUE } || after.any { it == Int.MIN_VALUE }) return null
-      return ForumTextOffsetMap(logicalText, layoutToLogical, before, after, sorted)
+      return ForumTextOffsetMap(logicalText, sorted, Offsets(layoutToLogical, before, after))
     }
   }
 }

@@ -38,17 +38,6 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
-internal fun Layout.legacyLineBottomWithoutSpacing(line: Int): Int {
-  if (line == lineCount - 1) return getLineBottom(line)
-  val multiplier = spacingMultiplier
-  if (multiplier == 0f) return getLineBottom(line)
-  val spacedHeight = getLineDescent(line) - getLineAscent(line)
-  val extra = ((spacedHeight * (multiplier - 1f) + spacingAdd) / multiplier).let {
-    if (it >= 0f) (it + 0.5f).toInt() else -(-it + 0.5f).toInt()
-  }
-  return getLineBottom(line) - extra
-}
-
 @android.annotation.TargetApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
 private object LayoutApi34 {
   fun lineBottomWithoutSpacing(layout: Layout, line: Int): Int = layout.getLineBottom(line, false)
@@ -114,40 +103,21 @@ class ForumContentSelectionView(
   private var lastTouchX = 0f
   private var lastTouchY = 0f
   private var activePointerId = MotionEvent.INVALID_POINTER_ID
-  private sealed class PointerGesture(
-    val root: View? = null,
-    val cancelOnTap: Boolean = false,
-    val handle: DraggingHandle? = null,
-    val owns: Boolean = false
-  ) {
-    sealed class Settled(
-      root: View? = null,
-      cancelOnTap: Boolean = false,
-      handle: DraggingHandle? = null,
-      owns: Boolean = false
-    ) : PointerGesture(root, cancelOnTap, handle, owns)
-
-    object Child : Settled()
-    class MarkedChild(root: View) : Settled(root)
-    object TapToCancel : Settled(cancelOnTap = true)
-    class MarkedTapToCancel(root: View) : Settled(root, cancelOnTap = true)
-    class Owned(root: View?, val endpoint: DraggingHandle) : Settled(root, handle = endpoint, owns = true)
-    class HandleHit(val previous: Settled, val endpoint: DraggingHandle) :
-      PointerGesture(previous.root, previous.cancelOnTap, endpoint, previous.owns)
+  private sealed class PointerGesture(val root: View? = null, val cancelOnTap: Boolean = false) {
+    object Child : PointerGesture()
+    class MarkedChild(root: View) : PointerGesture(root)
+    object TapToCancel : PointerGesture(cancelOnTap = true)
+    class MarkedTapToCancel(root: View) : PointerGesture(root, cancelOnTap = true)
+    class Owned(root: View?, val endpoint: DraggingHandle) : PointerGesture(root)
   }
 
   private var pointerGesture: PointerGesture = PointerGesture.Child
-  private val coordinatorOwnsGesture: Boolean get() = pointerGesture.owns
+  private val coordinatorOwnsGesture: Boolean get() = pointerGesture is PointerGesture.Owned
   private val selectionGestureRoot: View? get() = pointerGesture.root
   private val cancelSelectionOnTap: Boolean get() = pointerGesture.cancelOnTap
-  private val draggingHandle: DraggingHandle? get() = pointerGesture.handle
+  private val draggingHandle: DraggingHandle? get() = (pointerGesture as? PointerGesture.Owned)?.endpoint
 
-  private fun PointerGesture.settled(): PointerGesture.Settled = when (this) {
-    is PointerGesture.Settled -> this
-    is PointerGesture.HandleHit -> previous
-  }
-
-  private fun childGesture(root: View?, cancelOnTap: Boolean): PointerGesture.Settled =
+  private fun childGesture(root: View?, cancelOnTap: Boolean): PointerGesture =
     if (root == null) {
       if (cancelOnTap) PointerGesture.TapToCancel else PointerGesture.Child
     } else {
@@ -157,15 +127,11 @@ class ForumContentSelectionView(
   private fun updateGesturePermission(root: View?, cancelOnTap: Boolean) {
     val current = pointerGesture
     if (current.root === root && current.cancelOnTap == cancelOnTap) return
-    val settled = current.settled()
-    val next = if (settled is PointerGesture.Owned) {
-      PointerGesture.Owned(root, settled.endpoint)
+    pointerGesture = if (current is PointerGesture.Owned) {
+      PointerGesture.Owned(root, current.endpoint)
     } else {
       childGesture(root, cancelOnTap)
     }
-    pointerGesture = if (current is PointerGesture.HandleHit) {
-      PointerGesture.HandleHit(next, current.endpoint)
-    } else next
   }
 
   private fun updateGestureRoot(root: View?) = updateGesturePermission(root, cancelSelectionOnTap)
@@ -182,12 +148,12 @@ class ForumContentSelectionView(
   private var alignmentBuildCount = 0
   private var dragId = 0
   private var dragUpdatePending = false
-  private var dragLine: DragLine? = null
+  private var dragOwner: MountedOwner? = null
   private var lastAutoScrollTime = 0L
   private val menuHideDuration = ViewConfiguration.getDefaultActionModeHideDuration().toLong().coerceAtLeast(100L)
   private val hideMenuRunnable = object : Runnable {
     override fun run() {
-      if (!coordinatorOwnsGesture || draggingHandle == null || !selectionActive) return
+      if (!coordinatorOwnsGesture || !selectionActive) return
       actionMode?.hide(menuHideDuration)
       postDelayed(this, menuHideDuration / 2)
     }
@@ -270,7 +236,6 @@ class ForumContentSelectionView(
         handleDragOffsetY = 0f
         val touchedHandle = handleAt(event.x, event.y)
         if (touchedHandle != null) {
-          pointerGesture = PointerGesture.HandleHit(pointerGesture.settled(), touchedHandle.first)
           handleDragOffsetX = touchedHandle.second.x - event.x
           handleDragOffsetY = touchedHandle.second.y - event.y
           pointerGesture = PointerGesture.Owned(selectionGestureRoot, touchedHandle.first)
@@ -354,7 +319,7 @@ class ForumContentSelectionView(
     }
     clearGestureTapCancellation()
     val mounted = mountedOwners(selectionGestureRoot ?: return)
-    if (mounted.deferred) {
+    if (mounted.deferredRoots.isNotEmpty()) {
       postOnAnimation(longPressRunnable)
       return
     }
@@ -408,7 +373,7 @@ class ForumContentSelectionView(
 
   private fun beginHandleDrag() {
     dragId += 1
-    dragLine = null
+    dragOwner = null
     val range = selectionDocument.selection()
     val anchor = if (draggingHandle == DraggingHandle.RawStart) range?.start else range?.end
     if (anchor != null) dragHitTest(mountedOwners(this), anchor,
@@ -457,9 +422,7 @@ class ForumContentSelectionView(
     }
     if (updated) {
       if (refresh) refreshOverlay(owners = mounted.owners)
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-        requestHapticFeedback(HapticFeedbackConstants.TEXT_HANDLE_MOVE)
-      }
+      requestHapticFeedback(HapticFeedbackConstants.TEXT_HANDLE_MOVE)
     }
   }
 
@@ -473,18 +436,22 @@ class ForumContentSelectionView(
     removeCallbacks(hideMenuRunnable)
     autoScrollPosted = false
     dragUpdatePending = false
-    dragLine = null
+    dragOwner = null
     lastAutoScrollTime = 0L
-    handleDragOffsetX = 0f
-    handleDragOffsetY = 0f
-    activePointerId = MotionEvent.INVALID_POINTER_ID
-    pointerGesture = PointerGesture.Child
-    parent?.requestDisallowInterceptTouchEvent(false)
+    releasePointerGesture()
     if (cancelled && selectionDocument.selection() == null) setSelectionActive(false)
     actionMode?.invalidate()
     actionMode?.invalidateContentRect()
     actionMode?.hide(0)
     return true
+  }
+
+  private fun releasePointerGesture() {
+    handleDragOffsetX = 0f
+    handleDragOffsetY = 0f
+    activePointerId = MotionEvent.INVALID_POINTER_ID
+    pointerGesture = PointerGesture.Child
+    parent?.requestDisallowInterceptTouchEvent(false)
   }
 
   private fun requestHapticFeedback(constant: Int) {
@@ -496,18 +463,14 @@ class ForumContentSelectionView(
     if (draggingHandle != null) onSelectionDragChange(dragEvent(false))
     removeCallbacks(hideMenuRunnable)
     dragUpdatePending = false
-    dragLine = null
+    dragOwner = null
     lastAutoScrollTime = 0L
     clearSystemActionRequest()
     selectionDocument.cancel()
     removeCallbacks(longPressRunnable)
     removeCallbacks(autoScrollRunnable)
     autoScrollPosted = false
-    handleDragOffsetX = 0f
-    handleDragOffsetY = 0f
-    activePointerId = MotionEvent.INVALID_POINTER_ID
-    pointerGesture = PointerGesture.Child
-    parent?.requestDisallowInterceptTouchEvent(false)
+    releasePointerGesture()
     markedRowAlignments.clear()
     clearOverlay()
     setSelectionActive(false)
@@ -684,12 +647,9 @@ class ForumContentSelectionView(
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
       return LayoutApi34.lineBottomWithoutSpacing(layout, line).toFloat()
     }
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-      layout.getCursorPath(offset, cursorPath, "")
-      cursorPath.computeBounds(cursorPathBounds, true)
-      return cursorPathBounds.bottom
-    }
-    return layout.legacyLineBottomWithoutSpacing(line).toFloat()
+    layout.getCursorPath(offset, cursorPath, "")
+    cursorPath.computeBounds(cursorPathBounds, true)
+    return cursorPathBounds.bottom
   }
 
   private fun handleOverlayHost(markedRow: View): View {
@@ -758,13 +718,9 @@ class ForumContentSelectionView(
       HandleDrawableDirection.Left -> android.R.attr.textSelectHandleLeft
       HandleDrawableDirection.Right -> android.R.attr.textSelectHandleRight
     }
-    val configured = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      when (direction) {
-        HandleDrawableDirection.Left -> view.textSelectHandleLeft
-        HandleDrawableDirection.Right -> view.textSelectHandleRight
-      }
-    } else {
-      null
+    val configured = when (direction) {
+      HandleDrawableDirection.Left -> view.textSelectHandleLeft
+      HandleDrawableDirection.Right -> view.textSelectHandleRight
     }
     val drawable = configured?.constantState
       ?.newDrawable(view.resources, view.context.theme)
@@ -780,42 +736,38 @@ class ForumContentSelectionView(
     val markerRoots = LinkedHashMap<String, MutableList<View>>()
     collectMarkedRows(root, markerRoots)
     val owners = ArrayList<MountedOwner>()
-    val mountedRoots = IdentityHashMap<View, Boolean>()
-    var deferred = false
+    val candidates = ArrayList<TextView>()
     val deferredRoots = ArrayList<View>()
-    markerRoots.values.forEach { roots ->
+    for ((nativeId, roots) in markerRoots) {
       if (roots.size != 1) {
         roots.forEach(markedRowAlignments::remove)
-        deferred = true
         deferredRoots += roots
-        return@forEach
+        continue
       }
       val markerRoot = roots.single()
-      mountedRoots[markerRoot] = true
-      val nativeId = markerRoot.getTag(R.id.view_tag_native_id) as? String ?: return@forEach
-      val row = selectionDocument.rowForNativeId(nativeId) ?: return@forEach
-      when (val alignment = alignMarkedRow(markerRoot, row)) {
+      val row = selectionDocument.rowForNativeId(nativeId) ?: continue
+      candidates.clear()
+      collectTextCandidates(markerRoot, candidates)
+      when (val alignment = alignMarkedRow(markerRoot, row, candidates)) {
         is MarkedRowAlignment.Ready -> owners += alignment.owners
-        MarkedRowAlignment.Deferred -> {
-          deferred = true
-          deferredRoots += markerRoot
-        }
+        MarkedRowAlignment.Deferred -> deferredRoots += markerRoot
       }
     }
     if (root === this) {
-      val iterator = markedRowAlignments.keys.iterator()
+      val iterator = markedRowAlignments.entries.iterator()
       while (iterator.hasNext()) {
-        if (!mountedRoots.containsKey(iterator.next())) iterator.remove()
+        val (view, cached) = iterator.next()
+        if (markerRoots[cached.row.nativeId]?.singleOrNull() !== view) iterator.remove()
       }
     }
-    return MountedOwnerCollection(owners, deferred, deferredRoots)
+    return MountedOwnerCollection(owners, deferredRoots)
   }
 
   private fun collectMarkedRows(view: View, output: MutableMap<String, MutableList<View>>) {
     val nativeId = view.getTag(R.id.view_tag_native_id) as? String
     val markedRow = nativeId?.let(selectionDocument::rowForNativeId)
     if (markedRow != null) {
-      output.getOrPut(markedRow.nativeId, ::mutableListOf).add(view)
+      output.getOrPut(markedRow.nativeId) { ArrayList(1) }.add(view)
       return
     }
     if (view is ViewGroup) {
@@ -825,29 +777,32 @@ class ForumContentSelectionView(
     }
   }
 
-  private fun alignMarkedRow(root: View, row: ForumSelectionRowDefinition): MarkedRowAlignment {
-    val candidates = ArrayList<TextView>()
-    collectTextCandidates(root, candidates)
+  private fun alignMarkedRow(
+    root: View,
+    row: ForumSelectionRowDefinition,
+    candidates: List<TextView>
+  ): MarkedRowAlignment {
     markedRowAlignments[root]?.takeIf { it.matches(row, candidates) }?.let {
-      return MarkedRowAlignment.Ready(it.owners)
+      return it.alignment
     }
     markedRowAlignments.remove(root)
     val expectedTexts = selectionDocument.expectedOwnerTexts(row.documentId, row.rowKey)
       ?: return MarkedRowAlignment.Deferred
-    if (expectedTexts.isEmpty()) {
-      val alignment = CachedMarkedRowAlignment(row, candidates, emptyList())
-      markedRowAlignments.retainForumSelectionRow(root, selectionActive, alignment)
-      alignmentBuildCount += 1
-      return MarkedRowAlignment.Ready(emptyList())
+    val owners = alignForumSelectionOwners(candidates.size, expectedTexts.size) { candidate, ordinal ->
+      val view = candidates[candidate]
+      when (val mapping = forumTextLayoutMapping(view, expectedTexts[ordinal])) {
+        is ForumTextLayoutMapping.Ready -> MountedOwner(row, ordinal, view, root, mapping.offsets)
+        ForumTextLayoutMapping.NotOwner -> null
+        ForumTextLayoutMapping.StaleLayout,
+        ForumTextLayoutMapping.AmbiguousReplacementRanges -> return MarkedRowAlignment.Deferred
+      }
+    } ?: return MarkedRowAlignment.Deferred
+    val ready = MarkedRowAlignment.Ready(owners)
+    markedRowAlignments.retainForumSelectionRow(root, selectionActive) {
+      CachedMarkedRowAlignment(row, candidates, ready)
     }
-    val earliest = alignOwners(root, row, candidates, expectedTexts, reverse = false)
-      ?: return MarkedRowAlignment.Deferred
-    val latest = alignOwners(root, row, candidates, expectedTexts, reverse = true)
-      ?: return MarkedRowAlignment.Deferred
-    if (earliest.indices.any { earliest[it].view !== latest[it].view }) return MarkedRowAlignment.Deferred
-    markedRowAlignments.retainForumSelectionRow(root, selectionActive, CachedMarkedRowAlignment(row, candidates, earliest))
     alignmentBuildCount += 1
-    return MarkedRowAlignment.Ready(earliest)
+    return ready
   }
 
   private fun collectTextCandidates(view: View, output: MutableList<TextView>) {
@@ -859,45 +814,6 @@ class ForumContentSelectionView(
     if (view is ViewGroup) {
       for (index in 0 until view.childCount) collectTextCandidates(view.getChildAt(index), output)
     }
-  }
-
-  private fun alignOwners(
-    overlayHost: View,
-    row: ForumSelectionRowDefinition,
-    candidates: List<TextView>,
-    expectedTexts: List<String>,
-    reverse: Boolean
-  ): List<MountedOwner>? {
-    val aligned = arrayOfNulls<MountedOwner>(expectedTexts.size)
-    val step = if (reverse) -1 else 1
-    var candidateIndex = if (reverse) candidates.lastIndex else 0
-    val ownerOrdinals = if (reverse) expectedTexts.indices.reversed() else expectedTexts.indices
-    for (ownerOrdinal in ownerOrdinals) {
-      var matched = false
-      while (candidateIndex in candidates.indices) {
-        val view = candidates[candidateIndex]
-        when (val mapping = forumTextLayoutMapping(view, expectedTexts[ownerOrdinal])) {
-          is ForumTextLayoutMapping.Ready -> {
-            aligned[ownerOrdinal] = MountedOwner(
-              row,
-              ownerOrdinal,
-              view,
-              overlayHost,
-              mapping.offsets.logicalText,
-              mapping.offsets
-            )
-            candidateIndex += step
-            matched = true
-            break
-          }
-          ForumTextLayoutMapping.NotOwner -> candidateIndex += step
-          ForumTextLayoutMapping.StaleLayout,
-          ForumTextLayoutMapping.AmbiguousReplacementRanges -> return null
-        }
-      }
-      if (!matched) return null
-    }
-    return aligned.map { it ?: return null }
   }
 
   private fun markedSelectionRowAt(hostX: Float, hostY: Float): View? {
@@ -943,12 +859,13 @@ class ForumContentSelectionView(
     val currentLayout = currentOwner?.view?.layout
     val currentOffset = currentOwner?.offsetMap?.layoutOffset(anchor.utf16Offset, anchor.affinity)
     val currentLine = if (currentLayout != null && currentOffset != null) currentLayout.getLineForOffset(currentOffset) else null
-    val lines = ArrayList<DragLine>()
-    mounted.owners.forEach { owner ->
-      if (owner.row.documentId != anchor.documentId || owner.text.isEmpty()) return@forEach
+    var previous: DragLine? = null
+    var closest: DragLine? = null
+    for (owner in mounted.owners) {
+      if (owner.row.documentId != anchor.documentId || owner.text.isEmpty()) continue
       val view = owner.view
-      val layout = view.layout ?: return@forEach
-      val clip = ownerVisibleClip(view) ?: return@forEach
+      val layout = view.layout ?: continue
+      val clip = ownerVisibleClip(view) ?: continue
       view.getLocationOnScreen(childScreenLocation)
       val originX = childScreenLocation[0] - hostScreenLocation[0] + view.totalPaddingLeft - view.scrollX
       val originY = childScreenLocation[1] - hostScreenLocation[1] + view.totalPaddingTop - view.scrollY
@@ -958,59 +875,69 @@ class ForumContentSelectionView(
         val top = max(clip.top, originY + layout.getLineTop(line).toFloat())
         val bottom = min(clip.bottom, originY + lineBottomWithoutSpacing(layout, line, layout.getLineStart(line)))
         if (top >= bottom) continue
+        // Use each line's own height so tall emoji and mixed fonts keep their hotspots.
+        val probeY = hotspotY - (bottom - top) / 2f
+        val isPrevious = previous == null && owner.view === currentOwner?.view && line == currentLine
+        // Once a line covers the probe, only another covering line or the previous line can win.
+        if (!isPrevious && closest?.overlaps == true && (probeY < top || probeY > bottom)) continue
         val left = (originX + layout.getLineLeft(line)).coerceIn(clip.left, clip.right)
         val right = (originX + layout.getLineRight(line)).coerceIn(left, clip.right)
-        lines += DragLine(owner, line, RectF(left, top, right, bottom), originX.toFloat())
+        val xDistance = max(max(left - hostX, hostX - right), 0f)
+        val next = DragLine(owner, line, originX.toFloat(), top, bottom, xDistance, probeY)
+        if (isPrevious) previous = next
+        if (closest == null || preferDragLine(next, closest, previous, anchor)) closest = next
       }
     }
-    if (lines.isEmpty()) return null
-    val previous = lines.firstOrNull {
-      it.owner.view === currentOwner?.view && it.line == currentLine
-    }
-    fun xDistance(line: DragLine): Float = max(max(line.bounds.left - hostX, hostX - line.bounds.right), 0f)
-    // Convert the line-bottom handle hotspot with each candidate's own line height.
-    // Reusing the previous font's height skips tall emoji / mixed-size lines.
-    fun probeY(line: DragLine): Float = hotspotY - line.bounds.height() / 2f
-    fun yDistance(line: DragLine): Float = abs(probeY(line) - line.bounds.centerY())
-    fun documentOrder(left: DragLine, right: DragLine): Int = selectionDocument.compareAnchors(
-      anchor.copy(rowKey = left.owner.row.rowKey, ownerOrdinal = left.owner.ownerOrdinal, utf16Offset = 0),
-      anchor.copy(rowKey = right.owner.row.rowKey, ownerOrdinal = right.owner.ownerOrdinal, utf16Offset = 0)
-    )?.takeIf { it != 0 } ?: left.line.compareTo(right.line)
-    val overlapping = lines.filter { probeY(it) >= it.bounds.top && probeY(it) <= it.bounds.bottom }
-    var candidate = if (overlapping.isNotEmpty()) overlapping.minWithOrNull(compareBy<DragLine> {
-      xDistance(it)
-    }.thenBy { yDistance(it) }.thenBy { if (it === previous) 0 else 1 }.thenComparator(::documentOrder))!!
-    else lines.minWithOrNull(compareBy<DragLine> {
-      yDistance(it)
-    }.thenBy { xDistance(it) }.thenBy { if (it === previous) 0 else 1 }.thenComparator(::documentOrder)) ?: return null
+    var candidate = closest ?: return null
     if (previous != null && candidate !== previous) {
-      val separation = abs(candidate.bounds.bottom - previous.bounds.bottom)
+      val separation = abs(candidate.bottom - previous.bottom)
       val slop = min(ViewConfiguration.get(context).scaledTouchSlop.toFloat(), separation / 4f)
-      val separateRows = candidate.bounds.top >= previous.bounds.bottom || previous.bounds.top >= candidate.bounds.bottom
-      if (separateRows && separation > 0f && yDistance(previous) <= yDistance(candidate) + 2f * slop) candidate = previous
+      val separateRows = candidate.top >= previous.bottom || previous.top >= candidate.bottom
+      if (separateRows && separation > 0f && previous.yDistance <= candidate.yDistance + 2f * slop) {
+        candidate = previous
+      }
     }
     // A row whose layout is being committed is a gap, never permission to jump over it.
     if (mounted.deferredRoots.any { root ->
       if (!root.getGlobalVisibleRect(localVisibleRect)) return@any false
       root.rootView.getLocationOnScreen(rootScreenLocation)
-      val y = forumCoordinateInRoot(probeY(candidate), hostScreenLocation[1], rootScreenLocation[1])
+      val y = forumCoordinateInRoot(candidate.probeY, hostScreenLocation[1], rootScreenLocation[1])
       val distance = max(max(localVisibleRect.top - y, y - localVisibleRect.bottom), 0f)
-      distance <= yDistance(candidate)
+      distance <= candidate.yDistance
     }) return null
-    dragLine = candidate
+    dragOwner = candidate.owner
     val layout = candidate.owner.view.layout ?: return null
-    val offset = layout.getOffsetForHorizontal(candidate.line, hostX - candidate.originX)
-    return hitAtLayoutOffset(candidate.owner, offset)
-  }
-
-  private fun hitAtLayoutOffset(owner: MountedOwner, rawOffset: Int): HitResult {
-    val boundaries = owner.characterBoundaries
-    var layoutOffset = rawOffset.coerceIn(0, owner.view.layout.text.length)
+    val rawOffset = layout.getOffsetForHorizontal(candidate.line, hostX - candidate.originX)
+    val boundaries = candidate.owner.characterBoundaries
+    var layoutOffset = rawOffset.coerceIn(0, layout.text.length)
     if (!boundaries.isBoundary(layoutOffset)) {
       val before = boundaries.preceding(layoutOffset)
       val after = boundaries.following(layoutOffset)
       layoutOffset = if (layoutOffset - before <= after - layoutOffset) before else after
     }
+    return hitAtLayoutOffset(candidate.owner, layoutOffset)
+  }
+
+  private fun preferDragLine(
+    next: DragLine,
+    closest: DragLine,
+    previous: DragLine?,
+    anchor: ForumSelectionAnchor
+  ): Boolean {
+    if (next.overlaps != closest.overlaps) return next.overlaps
+    val primary = next.primaryDistance.compareTo(closest.primaryDistance)
+    if (primary != 0) return primary < 0
+    val secondary = next.secondaryDistance.compareTo(closest.secondaryDistance)
+    if (secondary != 0) return secondary < 0
+    if (next === previous || closest === previous) return next === previous
+    val order = selectionDocument.compareAnchors(
+      anchor.copy(rowKey = next.owner.row.rowKey, ownerOrdinal = next.owner.ownerOrdinal, utf16Offset = 0),
+      anchor.copy(rowKey = closest.owner.row.rowKey, ownerOrdinal = closest.owner.ownerOrdinal, utf16Offset = 0)
+    ) ?: 0
+    return if (order != 0) order < 0 else next.line < closest.line
+  }
+
+  private fun hitAtLayoutOffset(owner: MountedOwner, layoutOffset: Int): HitResult {
     val logicalOffset = owner.offsetMap.layoutToLogical(layoutOffset).coerceIn(0, owner.text.length)
     val removedRange = owner.offsetMap.removedRangeAt(layoutOffset)
     val mediaSide = if (removedRange == null) null else if (layoutOffset * 2 <= removedRange.start + removedRange.end) {
@@ -1041,16 +968,7 @@ class ForumContentSelectionView(
       val layoutY = localY - view.totalPaddingTop
       val line = layout.getLineForVertical(layoutY.toInt().coerceIn(0, max(0, layout.height - 1)))
       val layoutOffset = layout.getOffsetForHorizontal(line, layoutX).coerceIn(0, layout.text.length)
-      val logicalOffset = owner.offsetMap.layoutToLogical(layoutOffset).coerceIn(0, owner.text.length)
-      val removedRange = owner.offsetMap.removedRangeAt(layoutOffset)
-      val mediaSide = if (removedRange == null) {
-        null
-      } else if (layoutOffset * 2 <= removedRange.start + removedRange.end) {
-        MediaSide.Before
-      } else {
-        MediaSide.After
-      }
-      return HitResult(owner, logicalOffset, mediaSide)
+      return hitAtLayoutOffset(owner, layoutOffset)
     }
     return null
   }
@@ -1083,30 +1001,39 @@ class ForumContentSelectionView(
     return RectF(left, top, right, bottom).takeIf { it.width() > 0f && it.height() > 0f }
   }
 
+  private fun rawStartIsVisibleStart(): Boolean? {
+    val raw = selectionDocument.selection() ?: return null
+    val normalized = selectionDocument.normalizedSelection() ?: return null
+    return raw.start == normalized.start
+  }
+
   private fun handleAt(x: Float, y: Float): Pair<DraggingHandle, PointF>? {
-    val selection = selectionDocument.selection() ?: return null
-    val rawStartIsVisibleStart = (selectionDocument.compareAnchors(selection.start, selection.end) ?: return null) <= 0
-    val candidates = listOf(
-      (if (rawStartIsVisibleStart) DraggingHandle.RawStart else DraggingHandle.RawEnd) to startHandlePoint,
-      (if (rawStartIsVisibleStart) DraggingHandle.RawEnd else DraggingHandle.RawStart) to endHandlePoint
-    ).mapNotNull { (handle, point) -> point?.let { Triple(handle, it, hypot(x - it.x, y - it.y)) } }
-      .filter { (_, point, _) ->
-        val targetWidth = min(width.toFloat(), handleTouchHalfWidth * 2f)
-        val targetHeight = min(height.toFloat(), handleTouchHeight)
-        val left = (point.x - handleTouchHalfWidth).coerceIn(0f, max(0f, width - targetWidth))
-        val top = point.y.coerceIn(0f, max(0f, height - targetHeight))
-        x in left..(left + targetWidth) && y in top..(top + targetHeight)
-      }
-    return candidates.minByOrNull { it.third }?.let { it.first to it.second }
+    val forward = rawStartIsVisibleStart() ?: return null
+    val targetWidth = min(width.toFloat(), handleTouchHalfWidth * 2f)
+    val targetHeight = min(height.toFloat(), handleTouchHeight)
+    fun containsTouch(point: PointF): Boolean {
+      val left = (point.x - handleTouchHalfWidth).coerceIn(0f, max(0f, width - targetWidth))
+      val top = point.y.coerceIn(0f, max(0f, height - targetHeight))
+      return x in left..(left + targetWidth) && y in top..(top + targetHeight)
+    }
+    val start = startHandlePoint?.takeIf(::containsTouch)
+    val end = endHandlePoint?.takeIf(::containsTouch)
+    val hitStart = when {
+      start == null -> false
+      end == null -> true
+      else -> hypot(x - start.x, y - start.y) <= hypot(x - end.x, y - end.y)
+    }
+    val point = (if (hitStart) start else end) ?: return null
+    val handle = if (hitStart == forward) DraggingHandle.RawStart else DraggingHandle.RawEnd
+    return handle to point
   }
 
   private fun draggingHandlePoint(): PointF? {
     val handle = draggingHandle ?: return null
-    val selection = selectionDocument.selection() ?: return null
-    val rawStartIsVisibleStart = (selectionDocument.compareAnchors(selection.start, selection.end) ?: return null) <= 0
+    val forward = rawStartIsVisibleStart() ?: return null
     return when (handle) {
-      DraggingHandle.RawStart -> if (rawStartIsVisibleStart) startHandlePoint else endHandlePoint
-      DraggingHandle.RawEnd -> if (rawStartIsVisibleStart) endHandlePoint else startHandlePoint
+      DraggingHandle.RawStart -> if (forward) startHandlePoint else endHandlePoint
+      DraggingHandle.RawEnd -> if (forward) endHandlePoint else startHandlePoint
     }
   }
 
@@ -1240,9 +1167,7 @@ class ForumContentSelectionView(
           .setEnabled(action.enabled)
           .setShowAsActionFlags(action.showAsAction)
         action.icon?.let(item::setIcon)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-          item.contentDescription = action.contentDescription
-        }
+        item.contentDescription = action.contentDescription
         systemActionsByMenuId[itemId] = BoundForumSelectionSystemAction(request, action)
       }
     }
@@ -1300,13 +1225,13 @@ class ForumContentSelectionView(
   }
 
   private fun dispatchAutoScrollFrame(): Boolean {
-    val owner = dragLine?.owner ?: return false
+    val owner = dragOwner ?: return false
     if (!owner.view.isShown || owner.overlayHost.getTag(R.id.view_tag_native_id) != owner.row.nativeId) return false
     val now = SystemClock.uptimeMillis()
     val frameScale = if (lastAutoScrollTime == 0L) 1f else ((now - lastAutoScrollTime) / (1000f / 60f)).coerceIn(0f, 2f)
     lastAutoScrollTime = now
     val verticalDelta = forumEdgeScrollDeltaPx(lastTouchY, height, density) * frameScale
-    var ancestor: View? = dragLine?.owner?.view
+    var ancestor: View? = owner.view
     var horizontal: HorizontalScrollView? = null
     var vertical: ScrollView? = null
     while (ancestor != null && ancestor !== this) {
@@ -1458,9 +1383,9 @@ class ForumContentSelectionView(
   }
 
   private class CachedMarkedRowAlignment(
-    private val row: ForumSelectionRowDefinition,
+    val row: ForumSelectionRowDefinition,
     candidates: List<TextView>,
-    val owners: List<MountedOwner>
+    val alignment: MarkedRowAlignment.Ready
   ) {
     private val candidates = candidates.map { TextCandidateIdentity(it, it.layout, it.text) }
 
@@ -1472,20 +1397,20 @@ class ForumContentSelectionView(
       }
   }
 
-  private data class TextCandidateIdentity(
+  private class TextCandidateIdentity(
     val view: TextView,
     val layout: android.text.Layout?,
     val text: CharSequence
   )
 
-  private data class MountedOwner(
+  private class MountedOwner(
     val row: ForumSelectionRowDefinition,
     val ownerOrdinal: Int,
     val view: TextView,
     val overlayHost: View,
-    val text: String,
     val offsetMap: ForumTextOffsetMap
   ) {
+    val text: String get() = offsetMap.logicalText
     val characterBoundaries: BreakIterator by lazy {
       BreakIterator.getCharacterInstance(Locale.getDefault()).apply { setText(view.layout.text.toString()) }
     }
@@ -1506,12 +1431,12 @@ class ForumContentSelectionView(
     val paddingTop: Int
   )
 
-  private data class LocalHighlight(
+  private class LocalHighlight(
     val drawable: ForumSelectionHighlightDrawable,
     var projection: HighlightProjection
   )
 
-  private data class HandleProjection(
+  private class HandleProjection(
     val view: TextView,
     val overlayHost: View,
     val contentPoint: PointF,
@@ -1530,7 +1455,7 @@ class ForumContentSelectionView(
     val direction: HandleDrawableDirection
   )
 
-  private data class LocalHandle(
+  private class LocalHandle(
     val overlayHost: View,
     val sourceView: TextView,
     val drawable: ForumSelectionPlatformHandleDrawable,
@@ -1544,11 +1469,23 @@ class ForumContentSelectionView(
 
   private data class MountedOwnerCollection(
     val owners: List<MountedOwner>,
-    val deferred: Boolean,
-    val deferredRoots: List<View> = emptyList()
+    val deferredRoots: List<View>
   )
 
-  private data class DragLine(val owner: MountedOwner, val line: Int, val bounds: RectF, val originX: Float)
+  private class DragLine(
+    val owner: MountedOwner,
+    val line: Int,
+    val originX: Float,
+    val top: Float,
+    val bottom: Float,
+    private val xDistance: Float,
+    val probeY: Float
+  ) {
+    val yDistance = abs(probeY - (top + bottom) / 2f)
+    val overlaps = probeY >= top && probeY <= bottom
+    val primaryDistance get() = if (overlaps) xDistance else yDistance
+    val secondaryDistance get() = if (overlaps) yDistance else xDistance
+  }
 
   private sealed interface MarkedRowAlignment {
     data class Ready(val owners: List<MountedOwner>) : MarkedRowAlignment

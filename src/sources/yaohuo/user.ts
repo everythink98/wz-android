@@ -106,8 +106,7 @@ export async function getYaohuoUserTopics(
     const result = parseYaohuoListDocument(page.root, page.html, {
       limit: 30,
       page: pageNumber,
-      allowEmpty: true,
-      url: page.url
+      allowEmpty: true
     });
     evidence.push(result);
     for (const topic of result.items) {

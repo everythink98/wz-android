@@ -7,14 +7,17 @@ export const CHAT_HISTORY_PAGE_SIZE = 30;
 const MAX_ANCHORS = CHAT_HISTORY_PAGE_LIMIT * CHAT_HISTORY_PAGE_SIZE;
 const MAX_PENDING_CHECKS = 200;
 
-export function chatApiId(value: unknown) {
-  const id = typeof value === 'string' || typeof value === 'number' ? String(value) : '';
-  return /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id)) ? id : undefined;
+export function chatApiNumericId(value: unknown) {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+  if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value)) return undefined;
+  const id = Number(value);
+  return Number.isSafeInteger(id) ? id : undefined;
 }
 
-export function chatApiNumericId(value: unknown) {
-  const id = chatApiId(value);
-  return id ? Number(id) : undefined;
+export function chatApiId(value: unknown) {
+  const id = chatApiNumericId(value);
+  if (id === undefined) return undefined;
+  return typeof value === 'string' ? value : String(id);
 }
 
 export function maxDefined(...values: (number | undefined)[]) {
@@ -188,15 +191,21 @@ export interface ChatDeliveryObservation {
   confirmations: ReadonlyMap<number, ChatThreadConfirmation>;
 }
 
+type PreparedChatDelivery = ReturnType<typeof prepareChatDelivery>;
+export type ChatDeliveryScan = ChatDeliveryObservation | PreparedChatDelivery;
+
 const threadKey = ({ channelId, threadId }: ChatThread) => channelId + ':' + threadId;
 const deliveryId = (id: number) => 'chat-message:' + id;
 const second = (timestamp: number) => Math.floor(timestamp / 1000);
 
 export function chatHistoryAnchor(messages: readonly { id: number; createdAtMs?: number }[]): HistoryAnchor {
-  return {
-    orderedIds: [...new Set(messages.map(({ id }) => id))].slice(-MAX_ANCHORS),
-    latestCreatedAtMs: maxDefined(...messages.map(({ createdAtMs }) => createdAtMs))
-  };
+  const ids = new Set<number>();
+  let latestCreatedAtMs: number | undefined;
+  for (const { id, createdAtMs } of messages) {
+    ids.add(id);
+    latestCreatedAtMs = maxDefined(latestCreatedAtMs, createdAtMs);
+  }
+  return { orderedIds: [...ids].slice(-MAX_ANCHORS), latestCreatedAtMs };
 }
 
 export function canObserveChat(state: ChatDeliveryState | undefined, window: ChatNotificationWindow) {
@@ -207,74 +216,72 @@ function usesChannelHistory(target: ChatTarget, rule: ChatWork['rule']) {
   return target.kind === 'channel' || (rule.kind === 'after-baseline' && rule.anchorScope === 'channel');
 }
 
-function needsChannelHistory({ target, rule, seenInChannel }: ChatWork, readThrough: number | undefined) {
-  return (
-    rule.kind !== 'skip-digest' &&
-    usesChannelHistory(target, rule) &&
-    (!seenInChannel || readThrough === undefined || target.messageId > readThrough)
-  );
+function needsChannelHistory({ target, seenInChannel }: ChatWork, readThrough: number | undefined) {
+  return !seenInChannel || readThrough === undefined || target.messageId > readThrough;
+}
+
+function pendingChannelReads(work: readonly ChatWork[]) {
+  const groups = new Map<string, ChatWork[]>();
+  for (const item of work) {
+    if (item.rule.kind === 'skip-digest' || !usesChannelHistory(item.target, item.rule)) continue;
+    const { channelId } = item.target;
+    const pending = groups.get(channelId);
+    if (pending) pending.push(item);
+    else groups.set(channelId, [item]);
+  }
+  return groups;
 }
 
 export function planChatReads(state: ChatDeliveryState | undefined, directory: ChatDirectory) {
-  const pendingChannels = new Map<string, ChatWork[]>();
-  for (const work of state?.pending ?? []) {
-    const pending = pendingChannels.get(work.target.channelId) ?? [];
-    pending.push(work);
-    pendingChannels.set(work.target.channelId, pending);
+  const pendingChannels = pendingChannelReads(state?.pending ?? []);
+  const unmuted = new Set<string>();
+  const channels: ChatChannelRequest[] = [];
+  for (const channel of directory.channels) {
+    const { channelId, readThrough } = channel;
+    if (channel.muted) continue;
+    unmuted.add(channelId);
+    if (readThrough === undefined) continue;
+    const pending = pendingChannels.get(channelId);
+    if (!channel.unreadCount && !pending) continue;
+    const pendingMessageIds: number[] = [];
+    for (const work of pending ?? []) {
+      if (needsChannelHistory(work, readThrough)) pendingMessageIds.push(work.target.messageId);
+    }
+    if (channel.unreadCount || pendingMessageIds.length) channels.push({ ...channel, readThrough, pendingMessageIds });
   }
-  const unmuted = new Set(directory.channels.filter((channel) => !channel.muted).map(({ channelId }) => channelId));
-  const channels = directory.channels
-    .flatMap((channel) => {
-      const { readThrough } = channel;
-      if (channel.muted || readThrough === undefined) return [];
-      const pendingMessageIds = (pendingChannels.get(channel.channelId) ?? []).flatMap((work) =>
-        needsChannelHistory(work, readThrough) ? [work.target.messageId] : []
-      );
-      return channel.unreadCount || pendingMessageIds.length ? [{ ...channel, readThrough, pendingMessageIds }] : [];
-    })
-    .sort(
-      (a, b) =>
-        Number(Boolean(b.pendingMessageIds.length)) - Number(Boolean(a.pendingMessageIds.length)) ||
-        (b.head?.createdAtMs ?? -Infinity) - (a.head?.createdAtMs ?? -Infinity) ||
-        (b.head?.id ?? 0) - (a.head?.id ?? 0)
-    )
-    .slice(0, NOTIFICATION_DELIVERY_ROW_LIMIT);
-  const threads = directory.unreadThreads
-    .flatMap((thread) => {
-      if (!unmuted.has(thread.channelId)) return [];
-      const current = state?.threads[threadKey(thread)];
-      if (!state) return [thread];
-      return current?.phase === 'pending' ? [{ ...thread, cursor: current.cursor }] : [];
-    })
-    .slice(0, NOTIFICATION_DELIVERY_ROW_LIMIT);
-  return { channels, threads };
+  channels.sort(
+    (a, b) =>
+      Number(Boolean(b.pendingMessageIds.length)) - Number(Boolean(a.pendingMessageIds.length)) ||
+      (b.head?.createdAtMs ?? -Infinity) - (a.head?.createdAtMs ?? -Infinity) ||
+      (b.head?.id ?? 0) - (a.head?.id ?? 0)
+  );
+  const threads: ChatThreadRequest[] = [];
+  for (const thread of directory.unreadThreads) {
+    if (!unmuted.has(thread.channelId)) continue;
+    const current = state?.threads[threadKey(thread)];
+    if (!state) threads.push(thread);
+    else if (current?.phase === 'pending') threads.push({ ...thread, cursor: current.cursor });
+    if (threads.length === NOTIFICATION_DELIVERY_ROW_LIMIT) break;
+  }
+  return { channels: channels.slice(0, NOTIFICATION_DELIVERY_ROW_LIMIT), threads };
 }
 
-function updateChatBaseline(
-  state: ChatDeliveryState,
-  observation: ChatDeliveryObservation,
-  retained: ReadonlyMap<number, string>,
-  initializing: boolean
-) {
-  const { directory } = observation;
+function updateChatBaseline(state: ChatDeliveryState, observation: PreparedChatDelivery, initializing: boolean) {
+  const { directory, retained, unmutedThreads } = observation;
   if (!directory) return state;
+  let pendingChannels: Map<string, ChatWork[]> | undefined;
   const channels = { ...state.channels };
   const threads = { ...state.threads };
-  const unmuted = new Set<string>();
   for (const channel of directory.channels) {
     const { channelId } = channel;
     if (channel.muted) continue;
-    unmuted.add(channelId);
     const previous = channels[channelId];
-    if (
-      channel.isRead &&
-      !initializing &&
-      !state.pending.some(
-        (work) => work.target.channelId === channelId && needsChannelHistory(work, channel.readThrough)
-      )
-    ) {
-      delete channels[channelId];
-      continue;
+    if (channel.isRead && !initializing) {
+      pendingChannels ??= pendingChannelReads(state.pending);
+      if (!pendingChannels.get(channelId)?.some((work) => needsChannelHistory(work, channel.readThrough))) {
+        delete channels[channelId];
+        continue;
+      }
     }
     if (!initializing && previous?.phase !== 'pending') continue;
     const history = observation.channels.get(channelId);
@@ -297,8 +304,7 @@ function updateChatBaseline(
       };
     } else delete channels[channelId];
   }
-  for (const thread of directory.unreadThreads) {
-    if (!unmuted.has(thread.channelId)) continue;
+  for (const thread of unmutedThreads) {
     const key = threadKey(thread);
     const previous = threads[key];
     if (!initializing && previous?.phase !== 'pending') continue;
@@ -327,22 +333,30 @@ function updateChatBaseline(
   return { ...state, channels, threads };
 }
 
-function retainedHistory(observation: ChatDeliveryObservation) {
-  const eligible = [...observation.channels].flatMap(([channelId, { messages }]) => {
+function indexChatHistory(channels: ChatDeliveryObservation['channels']) {
+  const observedMessages = new Map<string, { channelId: string; message: ChatHistoryMessage }>();
+  const eligible: { id: number; channelId: string; nearbyTime: number; position: number }[] = [];
+  for (const [channelId, { messages }] of channels) {
     let nearbyTime = Number.NEGATIVE_INFINITY;
-    return messages.flatMap(({ id, createdAtMs, status }, position) => {
+    messages.forEach((message, position) => {
+      const { id, status, createdAtMs } = message;
+      observedMessages.set(deliveryId(id), { channelId, message });
       nearbyTime = createdAtMs ?? nearbyTime;
-      return status === 'unread' ? [{ id, channelId, nearbyTime, position }] : [];
+      if (status === 'unread') eligible.push({ id, channelId, nearbyTime, position });
     });
-  });
+  }
   eligible.sort((a, b) => b.nearbyTime - a.nearbyTime || b.position - a.position || b.id - a.id);
-  return new Map(eligible.slice(0, NOTIFICATION_DELIVERY_ROW_LIMIT).map(({ id, channelId }) => [id, channelId]));
+  const retained = new Map<number, string>();
+  for (const { id, channelId } of eligible.slice(0, NOTIFICATION_DELIVERY_ROW_LIMIT)) retained.set(id, channelId);
+  return { observedMessages, retained };
 }
 
-function targetFromNotification(item: NotificationDeliveryRow): ChatTarget | undefined {
-  const messageId = chatApiNumericId(item.chatMessageId);
-  const channelId = chatApiId(item.chatChannelId);
-  if (!messageId || !channelId) return undefined;
+function targetFromNotification(
+  item: NotificationDeliveryRow,
+  messageId: number,
+  channelId?: string
+): ChatTarget | undefined {
+  if (!channelId) return undefined;
   if (item.chatTargetKind === 'channel') return { kind: 'channel', channelId, messageId };
   const threadId = chatApiId(item.chatThreadId);
   if (item.chatTargetKind === 'thread' && threadId) return { kind: 'thread', channelId, threadId, messageId };
@@ -355,6 +369,51 @@ function preferThreadTarget(current: ChatTarget | undefined, observed: ChatTarge
   )
     return observed;
   return current;
+}
+
+// Only index the completed scan. Confirmation results, the ledger and pending work can still change before commit.
+export function prepareChatDelivery(observation: ChatDeliveryObservation) {
+  const { observedMessages, retained } = indexChatHistory(observation.channels);
+  const channelDirectory = new Map<string, ChatChannel>();
+  const unmuted = new Set<string>();
+  for (const channel of observation.directory?.channels ?? []) {
+    channelDirectory.set(channel.channelId, channel);
+    if (!channel.muted) unmuted.add(channel.channelId);
+  }
+  const unmutedThreads = observation.directory?.unreadThreads.filter((thread) => unmuted.has(thread.channelId)) ?? [];
+  const notices = new Map<number, { target: ChatTarget; unread: boolean; createdAt: string | null }>();
+  const unlocated: { messageId: number; channelId?: string; createdAt: string | null }[] = [];
+  for (const item of observation.notifications) {
+    if (!item.chatMessageId) continue;
+    const messageId = chatApiNumericId(item.chatMessageId);
+    if (!messageId) continue;
+    const channelId = chatApiId(item.chatChannelId);
+    const target = targetFromNotification(item, messageId, channelId);
+    if (!target) {
+      if (item.unread) unlocated.push({ messageId, channelId, createdAt: item.createdAt });
+      continue;
+    }
+    const previous = notices.get(messageId);
+    notices.set(messageId, {
+      target: preferThreadTarget(previous?.target, target),
+      unread: item.unread || previous?.unread === true,
+      createdAt: !item.unread && previous?.unread ? previous.createdAt : item.createdAt
+    });
+  }
+  return { ...observation, observedMessages, retained, channelDirectory, unmutedThreads, notices, unlocated };
+}
+
+function hasChannelBaseline(channel: ChatDeliveryState['channels'][string] | undefined) {
+  return channel && (channel.phase === 'pending' || channel.bounded || channel.threadActivity);
+}
+
+function baselineChannelIds(state: ChatDeliveryState) {
+  const ids = new Set<string>();
+  for (const [key, channel] of Object.entries(state.channels)) {
+    if (hasChannelBaseline(channel)) ids.add(key);
+  }
+  for (const key of Object.keys(state.threads)) ids.add(key.slice(0, key.indexOf(':')));
+  return ids;
 }
 
 function candidateRule(
@@ -373,7 +432,7 @@ function candidateRule(
   }
 
   const firstPageTimeMs = state.window.firstPageTimeMs;
-  const scoped = Boolean(thread || channel?.phase === 'pending' || main?.threadActivity || main?.bounded);
+  const scoped = Boolean(thread || hasChannelBaseline(channel));
   const cutoffSecond =
     firstPageTimeMs !== undefined && (state.window.kind === 'truncated' || (scoped && !thread && !inChannel))
       ? second(firstPageTimeMs)
@@ -388,28 +447,42 @@ function candidateRule(
 
 function classifyByEvidence(
   rule: ConfirmationRule,
-  messageId: number,
+  target: ChatTarget,
   createdAtMs: number | undefined,
-  order: readonly number[]
+  history: ChatChannelHistory | undefined,
+  confirmedOrder?: readonly number[]
 ) {
   if (rule.kind !== 'after-baseline') return 'new';
+  const { messageId } = target;
   const { anchor, cutoffSecond } = rule;
   if (anchor?.orderedIds.includes(messageId)) return 'old';
   if (cutoffSecond !== undefined && createdAtMs !== undefined && second(createdAtMs) <= cutoffSecond) return 'old';
-  const index = order.indexOf(messageId);
-  const anchorIds = new Set(anchor?.orderedIds);
-  if (index >= 0 && order.slice(index + 1).some((id) => anchorIds.has(id))) return 'old';
-  const previousTime = anchor?.latestCreatedAtMs;
+  if (!anchor) return cutoffSecond !== undefined && createdAtMs !== undefined ? 'new' : 'unknown';
+  const previousTime = anchor.latestCreatedAtMs;
   if (createdAtMs !== undefined && previousTime !== undefined && createdAtMs < previousTime) return 'old';
-  if (cutoffSecond !== undefined && createdAtMs === undefined) return 'unknown';
-  if (previousTime !== undefined && createdAtMs !== undefined && createdAtMs > previousTime) return 'new';
-  if (index >= 0 && order.slice(0, index).some((id) => anchorIds.has(id))) return 'new';
-  if (!anchor && cutoffSecond !== undefined) return 'new';
-  return 'unknown';
+  const newer = previousTime !== undefined && createdAtMs !== undefined && createdAtMs > previousTime;
+  const threadId = target.kind === 'thread' && !usesChannelHistory(target, rule) ? target.threadId : undefined;
+  const order = threadId !== undefined && confirmedOrder ? confirmedOrder : history?.messages;
+  const index = order?.findIndex((entry) => (typeof entry === 'number' ? entry : entry.id) === messageId) ?? -1;
+  // The last surviving anchor wins. A later anchor overrides a newer timestamp, but an earlier one
+  // cannot satisfy a required cutoff without a timestamp.
+  const earlierCanProveNew = !newer && (cutoffSecond === undefined || createdAtMs !== undefined);
+  const start = earlierCanProveNew ? 0 : index + 1;
+  if (order && index >= 0 && start < order.length && anchor.orderedIds.length) {
+    const anchorIds = new Set(anchor.orderedIds);
+    for (let i = order.length - 1; i >= start; i--) {
+      const entry = order[i]!;
+      if (threadId !== undefined && typeof entry !== 'number' && entry.threadId !== threadId) continue;
+      if (anchorIds.has(typeof entry === 'number' ? entry : entry.id)) return i > index ? 'old' : 'new';
+    }
+  }
+  return newer ? 'new' : 'unknown';
 }
 
 export function addChatWork(state: ChatDeliveryState, work: readonly ChatWork[], known: ReadonlySet<string>) {
-  const pending = new Map(state.pending.map((item) => [item.target.messageId, item]));
+  if (!work.length) return state;
+  const pending = new Map<number, ChatWork>();
+  for (const item of state.pending) pending.set(item.target.messageId, item);
   let changed = false;
   for (const item of work) {
     const messageId = item.target.messageId;
@@ -426,7 +499,7 @@ function chatDigestRow(id: string, createdAt: string | null): NotificationDelive
 
 export function decideChatDelivery(
   previous: ChatDeliveryState | undefined,
-  observation: ChatDeliveryObservation,
+  observation: ChatDeliveryScan,
   known: ReadonlySet<string>
 ) {
   const { window, directory, channels, confirmations } = observation;
@@ -442,50 +515,24 @@ export function decideChatDelivery(
       : undefined);
   if (!state) return { state, settled, rows, work, toConfirm, overflow: false };
 
-  const retained = retainedHistory(observation);
-  const updated = updateChatBaseline(state, observation, retained, initializing);
-  const observedMessages = new Map<number, { channelId: string; message: ChatHistoryMessage }>();
-  for (const [channelId, { messages }] of channels) {
-    for (const message of messages) observedMessages.set(message.id, { channelId, message });
+  const scan = 'observedMessages' in observation ? observation : prepareChatDelivery(observation);
+  const { observedMessages, retained, channelDirectory, notices, unlocated } = scan;
+  const updated = updateChatBaseline(state, scan, initializing);
+  const pending = new Map<number, ChatWork>();
+  const candidates = new Map<number, ChatTarget>();
+  for (const item of state.pending) {
+    pending.set(item.target.messageId, item);
+    candidates.set(item.target.messageId, item.target);
   }
-  const notices = new Map<number, { target: ChatTarget; unread: boolean; createdAt: string | null }>();
-  const unlocated: NotificationDeliveryRow[] = [];
-  for (const item of observation.notifications) {
-    const target = targetFromNotification(item);
-    if (!target) {
-      if (item.unread && item.chatMessageId) unlocated.push(item);
-      continue;
-    }
-    const previous = notices.get(target.messageId);
-    notices.set(target.messageId, {
-      target: preferThreadTarget(previous?.target, target),
-      unread: item.unread || previous?.unread === true,
-      createdAt: !item.unread && previous?.unread ? previous.createdAt : item.createdAt
-    });
-  }
-  const pending = new Map(state.pending.map((item) => [item.target.messageId, item]));
-  const candidates = new Map([...pending].map(([messageId, item]) => [messageId, item.target]));
   for (const { target, unread } of notices.values()) {
-    if (unread) candidates.set(target.messageId, preferThreadTarget(candidates.get(target.messageId), target));
+    if (!unread) continue;
+    const current = candidates.get(target.messageId);
+    // Keep pending targets by identity. Give each decision its own copy for new work and confirmations.
+    if (preferThreadTarget(current, target) !== current) candidates.set(target.messageId, { ...target });
   }
   for (const [messageId, channelId] of retained) {
     if (!candidates.has(messageId)) candidates.set(messageId, { kind: 'channel', channelId, messageId });
   }
-  for (const [messageId, target] of candidates) {
-    const observed = observedMessages.get(messageId);
-    if (observed?.message.threadId && observed.channelId === target.channelId) {
-      candidates.set(
-        messageId,
-        preferThreadTarget(target, {
-          kind: 'thread',
-          channelId: observed.channelId,
-          threadId: observed.message.threadId,
-          messageId
-        })
-      );
-    }
-  }
-  const channelDirectory = new Map(directory?.channels.map((channel) => [channel.channelId, channel]));
   let queuedCount = pending.size;
   let overflow = false;
   const remember = (target: ChatTarget, rule: ChatWork['rule'], seenInChannel: ChatWork['seenInChannel']) => {
@@ -500,14 +547,18 @@ export function decideChatDelivery(
     }
     return true;
   };
-  for (const target of candidates.values()) {
-    const { channelId, messageId } = target;
+  for (const candidate of candidates.values()) {
+    const { channelId, messageId } = candidate;
     const id = deliveryId(messageId);
     const channel = channelDirectory.get(channelId);
     if (channel?.muted || known.has(id)) continue;
     const history = channels.get(channelId);
-    const message = observedMessages.get(messageId);
+    const message = observedMessages.get(id);
     const actual = message?.channelId === channelId ? message.message : undefined;
+    const target: ChatTarget =
+      candidate.kind === 'channel' && actual?.threadId
+        ? { kind: 'thread', channelId, threadId: actual.threadId, messageId }
+        : candidate;
     const saved = pending.get(messageId);
     const seenInChannel = actual || saved?.seenInChannel ? true : undefined;
     const inChannel = target.kind === 'channel' || seenInChannel === true;
@@ -580,15 +631,7 @@ export function decideChatDelivery(
     const rule = criterion ?? { kind: !observedUnread && canUseNotice ? 'unread-notice' : 'confirm-message' };
     const verified = observedUnread || (rule.kind === 'unread-notice' && canUseNotice);
     const createdAtMs = confirmation?.createdAtMs ?? actual?.createdAtMs;
-    const order =
-      target.kind === 'thread' && !usesChannelHistory(target, rule)
-        ? (confirmation?.order ??
-          history?.messages
-            .filter((message) => message.id === messageId || message.threadId === target.threadId)
-            .map(({ id }) => id) ??
-          [])
-        : (history?.messages.map(({ id }) => id) ?? []);
-    const result = verified ? classifyByEvidence(rule, messageId, createdAtMs, order) : 'unknown';
+    const result = verified ? classifyByEvidence(rule, target, createdAtMs, history, confirmation?.order) : 'unknown';
     if (result === 'old') {
       completeSilently();
       continue;
@@ -608,48 +651,45 @@ export function decideChatDelivery(
     }
   }
 
-  for (const item of unlocated) {
-    const messageId = chatApiNumericId(item.chatMessageId);
-    if (messageId === undefined || candidates.has(messageId)) continue;
+  let scopedChannels: Set<string> | undefined;
+  for (const { messageId, channelId, createdAt } of unlocated) {
+    if (candidates.has(messageId)) continue;
     const id = deliveryId(messageId);
     if (settled.has(id)) continue;
-    const channelId = chatApiId(item.chatChannelId);
     if (channelId && channelDirectory.get(channelId)?.muted) continue;
     if (known.has(id)) {
       settled.add(id);
       continue;
     }
-    const matching = observedMessages.get(messageId);
+    const matching = observedMessages.get(id);
     if (matching && (!channelId || matching.channelId === channelId) && matching.message.status !== 'unread') {
       settled.add(id);
       continue;
     }
     if (!initializing) {
-      const scoped =
-        Object.entries(state.channels).some(
-          ([key, channel]) =>
-            (!channelId || key === channelId) &&
-            (channel.phase === 'pending' || channel.bounded || channel.threadActivity)
-        ) || Object.keys(state.threads).some((key) => !channelId || key.startsWith(channelId + ':'));
-      if (state.window.kind === 'truncated' || scoped) continue;
-      rows.push(chatDigestRow(id, item.createdAt));
+      if (state.window.kind === 'truncated') continue;
+      scopedChannels ??= baselineChannelIds(state);
+      if (channelId ? scopedChannels.has(channelId) : scopedChannels.size > 0) continue;
+      rows.push(chatDigestRow(id, createdAt));
     }
     settled.add(id);
   }
 
-  const refreshKnown = (messageId: number, channelId: string) => {
-    const id = deliveryId(messageId);
+  const refreshKnown = (id: string, channelId: string) => {
     if (known.has(id) && !channelDirectory.get(channelId)?.muted) settled.add(id);
   };
-  for (const [messageId, { channelId }] of observedMessages) refreshKnown(messageId, channelId);
-  for (const { target } of notices.values()) refreshKnown(target.messageId, target.channelId);
+  if (known.size) {
+    for (const [id, { channelId }] of observedMessages) refreshKnown(id, channelId);
+    for (const { target } of notices.values()) refreshKnown(deliveryId(target.messageId), target.channelId);
+  }
 
   return {
     state: {
       ...updated,
-      pending: updated.pending.filter(
-        ({ target }) => !settled.has(deliveryId(target.messageId)) && !known.has(deliveryId(target.messageId))
-      )
+      pending: updated.pending.filter(({ target }) => {
+        const id = deliveryId(target.messageId);
+        return !settled.has(id) && !known.has(id);
+      })
     },
     settled,
     rows,

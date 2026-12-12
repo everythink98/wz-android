@@ -28,11 +28,12 @@ import type {
   ComposerSubmissionSettlement,
   PendingNodeSeekPoll
 } from '@/domain/forum/structuredComposer';
+import { EMPTY_DISCOURSE_EMOJI_URLS, type DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
 import { recordUserInteraction } from '@/platform/network/userPresence';
 import {
   composerEditorMessageSchema,
   nextComposerRequestId,
-  MAX_COMPOSER_EMOJI_COUNT,
+  composerEmojiCatalog,
   type ComposerHostMessage,
   type ComposerToolbarAction,
   type ComposerToolbarState
@@ -59,8 +60,13 @@ import {
 } from './composerDocumentLifecycle';
 import { createComposerHandoffs, type ComposerImageHandoff } from './composerHandoffs';
 
-type EmojiUrlMap = Record<string, string>;
-const EMPTY_EMOJI_URLS: EmojiUrlMap = {};
+type SnapshotResolver = {
+  resolve: (snapshot: ComposerSnapshot) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+  trace: DiagnosticTrace;
+  closing: boolean;
+};
 
 export type StructuredReplyComposerHandle = {
   hasPendingImageInsert?: () => boolean;
@@ -161,7 +167,7 @@ export const StructuredReplyComposer = forwardRef<
     closeLabel?: string;
     content: string;
     disabledReason?: string;
-    discourseEmojiUrls?: EmojiUrlMap;
+    discourseEmojiUrls?: DiscourseEmojiUrlMap;
     editRecoveryRef?: Ref<() => Promise<string>>;
     replacementDocument?: { onReady(): void };
     error?: string;
@@ -209,7 +215,7 @@ export const StructuredReplyComposer = forwardRef<
       closeLabel = '收起回复',
       content,
       disabledReason,
-      discourseEmojiUrls = EMPTY_EMOJI_URLS,
+      discourseEmojiUrls = EMPTY_DISCOURSE_EMOJI_URLS,
       editRecoveryRef,
       replacementDocument,
       error,
@@ -322,27 +328,9 @@ export const StructuredReplyComposer = forwardRef<
       parts: string[];
       finish: (text?: string) => void;
     } | null>(null);
-    const snapshotResolversRef = useRef(
-      new Map<
-        string,
-        {
-          resolve: (snapshot: ComposerSnapshot) => void;
-          reject: (error: Error) => void;
-          timer: ReturnType<typeof setTimeout>;
-          trace: DiagnosticTrace;
-          closing: boolean;
-        }
-      >()
-    );
+    const [snapshotResolvers] = useState(() => new Map<string, SnapshotResolver>());
     const [mode, setMode] = useState<ComposerMode>(initialMode ?? 'rich');
-    const discourseEmoji = useMemo(
-      () =>
-        Object.entries(discourseEmojiUrls)
-          .filter((entry): entry is [string, string] => typeof entry[1] === 'string' && /^https?:\/\//i.test(entry[1]))
-          .slice(0, MAX_COMPOSER_EMOJI_COUNT)
-          .map(([name, url]) => ({ name, url })),
-      [discourseEmojiUrls]
-    );
+    const discourseEmoji = useMemo(() => composerEmojiCatalog(discourseEmojiUrls), [discourseEmojiUrls]);
     const memberId =
       intent.site === 'nodeseek' && nodeSeekMemberId && /^\d+$/.test(nodeSeekMemberId) ? nodeSeekMemberId : null;
     const initPayload = useMemo(
@@ -387,12 +375,11 @@ export const StructuredReplyComposer = forwardRef<
 
     const [handoffs] = useState(createComposerHandoffs);
     const [handoffView, setHandoffView] = useState(handoffs.snapshot);
-    const { image: uploadHandoff, panelPending: panelHandoffPending } = handoffView;
-    const imageHandoffPending = Boolean(uploadHandoff);
+    const { image: uploadHandoff } = handoffView;
     const publishHandoffs = useCallback(() => setHandoffView(handoffs.snapshot), [handoffs]);
     const [panelLayout, setPanelLayout] = useState<'compact' | 'form' | 'expression'>('compact');
     const expandedPanel = panelLayout === 'form';
-    const expressionPanel = panelLayout === 'expression';
+    const compactPanel = panelLayout === 'compact';
     const [toolbarState, setToolbarState] = useState<ComposerToolbarState | null>(null);
     const attachmentPicker = useCommittedRef({
       open: onPickAttachment,
@@ -594,19 +581,22 @@ export const StructuredReplyComposer = forwardRef<
       if (readyTimerRef.current) clearTimeout(readyTimerRef.current);
       readyTimerRef.current = null;
     }, []);
-    const rejectSnapshots = useCallback((message: string, reason: 'canceled' | 'superseded' | 'renderer_gone') => {
-      editRecovery.current?.finish();
-      for (const { reject, timer, trace } of snapshotResolversRef.current.values()) {
-        clearTimeout(timer);
-        finishDiagnosticTrace(
-          trace,
-          reason === 'renderer_gone' ? 'failure' : reason === 'superseded' ? 'stale' : 'canceled',
-          { reason }
-        );
-        reject(new Error(message));
-      }
-      snapshotResolversRef.current.clear();
-    }, []);
+    const rejectSnapshots = useCallback(
+      (message: string, reason: 'canceled' | 'superseded' | 'renderer_gone') => {
+        editRecovery.current?.finish();
+        for (const { reject, timer, trace } of snapshotResolvers.values()) {
+          clearTimeout(timer);
+          finishDiagnosticTrace(
+            trace,
+            reason === 'renderer_gone' ? 'failure' : reason === 'superseded' ? 'stale' : 'canceled',
+            { reason }
+          );
+          reject(new Error(message));
+        }
+        snapshotResolvers.clear();
+      },
+      [snapshotResolvers]
+    );
     const scheduleInitializationTimeout = useCallback(
       (state = AppState.currentState) => {
         const trace = initializationTraceRef.current;
@@ -753,11 +743,11 @@ export const StructuredReplyComposer = forwardRef<
         let cancel: (() => void) | undefined;
         const snapshot = new Promise<ComposerSnapshot>((resolve, reject) => {
           const timer = setTimeout(() => {
-            snapshotResolversRef.current.delete(id);
+            snapshotResolvers.delete(id);
             finishDiagnosticTrace(trace, 'failure', { reason: 'timeout' });
             reject(new Error('无法取得最新正文，草稿已保留'));
           }, 1500);
-          snapshotResolversRef.current.set(id, {
+          snapshotResolvers.set(id, {
             resolve,
             reject,
             timer,
@@ -766,7 +756,7 @@ export const StructuredReplyComposer = forwardRef<
           });
           if (signal) {
             cancel = () => {
-              if (!snapshotResolversRef.current.delete(id)) return;
+              if (!snapshotResolvers.delete(id)) return;
               clearTimeout(timer);
               finishDiagnosticTrace(trace, 'canceled', { reason: 'canceled' });
               reject(new Error('已取消本次草稿交付'));
@@ -781,7 +771,7 @@ export const StructuredReplyComposer = forwardRef<
           if (cancel) signal.removeEventListener('abort', cancel);
         });
       },
-      [acceptsDocumentCommands, currentIntentKey, documentLifecycle, intent.site, ready, send]
+      [acceptsDocumentCommands, currentIntentKey, documentLifecycle, intent.site, ready, send, snapshotResolvers]
     );
     const requestCloseSnapshot = useCallback(
       (signal: AbortSignal) => {
@@ -1030,13 +1020,11 @@ export const StructuredReplyComposer = forwardRef<
         }
         if (message.type === 'ERROR') {
           if ((message.payload.documentEpoch ?? 0) !== documentLifecycle.epoch) return;
-          const pending = message.payload.requestId
-            ? snapshotResolversRef.current.get(message.payload.requestId)
-            : undefined;
+          const pending = message.payload.requestId ? snapshotResolvers.get(message.payload.requestId) : undefined;
           if (message.payload.requestId && !pending) return;
           if (pending && message.payload.requestId) {
             clearTimeout(pending.timer);
-            snapshotResolversRef.current.delete(message.payload.requestId);
+            snapshotResolvers.delete(message.payload.requestId);
             finishDiagnosticTrace(pending.trace, 'failure', { reason: 'invalid_response' });
             pending.reject(new Error(message.payload.message));
             if (pending.closing) return;
@@ -1134,14 +1122,12 @@ export const StructuredReplyComposer = forwardRef<
         }
         if (message.type === 'SNAPSHOT') {
           const snapshot = message.payload.snapshot;
-          const resolver = message.payload.requestId
-            ? snapshotResolversRef.current.get(message.payload.requestId)
-            : undefined;
+          const resolver = message.payload.requestId ? snapshotResolvers.get(message.payload.requestId) : undefined;
           if (message.payload.requestId && !resolver) return;
           if (snapshot.revision < documentLifecycle.revision) {
             if (resolver) {
               clearTimeout(resolver.timer);
-              snapshotResolversRef.current.delete(message.payload.requestId!);
+              snapshotResolvers.delete(message.payload.requestId!);
               finishDiagnosticTrace(resolver.trace, 'stale', { reason: 'stale', revision: snapshot.revision });
               resolver.reject(new Error('编辑器返回了过期正文，请重试'));
             }
@@ -1160,7 +1146,7 @@ export const StructuredReplyComposer = forwardRef<
           else if (localError && !rendererGone) setLocalError('');
           if (resolver && message.payload.requestId) {
             clearTimeout(resolver.timer);
-            snapshotResolversRef.current.delete(message.payload.requestId);
+            snapshotResolvers.delete(message.payload.requestId);
             finishDiagnosticTrace(resolver.trace, 'success', { revision: snapshot.revision });
             resolver.resolve(snapshot);
           }
@@ -1170,7 +1156,7 @@ export const StructuredReplyComposer = forwardRef<
           const { action, data } = message.payload;
           const request = beginHostAction(message.payload);
           if (!request) return;
-          const { epoch: requestEpoch, reply } = request;
+          const { epoch, reply } = request;
           let imageRequest: ComposerImageHandoff | undefined;
           let panelRequest: object | undefined;
           void (async () => {
@@ -1188,7 +1174,6 @@ export const StructuredReplyComposer = forwardRef<
                 onTogglePreview?.();
                 reply();
               } else if (message.payload.action === 'prepare-panel') {
-                const epoch = (message.payload.data as { documentEpoch?: unknown } | undefined)?.documentEpoch;
                 if (!awaitKeyboardSettled) throw new Error('当前入口尚未准备好编辑工具');
                 if (handoffs.panel || handoffs.image || writes.submitting) throw new Error('正在准备编辑操作，请稍候');
                 const request = handoffs.claimPanel();
@@ -1227,18 +1212,8 @@ export const StructuredReplyComposer = forwardRef<
                   writes.upload?.epoch === documentLifecycle.epoch
                 )
                   throw new Error('正在准备选择，请稍候');
-                const data = message.payload.data as { uploadId?: unknown; documentEpoch?: unknown } | undefined;
-                const uploadId = data?.uploadId;
-                const epoch = data?.documentEpoch;
-                if (
-                  typeof uploadId !== 'string' ||
-                  !uploadId.length ||
-                  uploadId.length > 80 ||
-                  typeof epoch !== 'number' ||
-                  !Number.isInteger(epoch) ||
-                  epoch < 0 ||
-                  epoch !== documentLifecycle.epoch
-                )
+                const uploadId = (data as { uploadId?: unknown } | undefined)?.uploadId;
+                if (typeof uploadId !== 'string' || !uploadId.length || uploadId.length > 80)
                   throw new Error('编辑文档已变化，请重新选择');
                 const handoff = handoffs.claimImage(uploadId, epoch);
                 imageRequest = handoff;
@@ -1280,10 +1255,7 @@ export const StructuredReplyComposer = forwardRef<
                 const id = (data as { uploadId?: unknown } | undefined)?.uploadId;
                 const image = handoffs.image;
                 const upload = writes.upload;
-                if (
-                  (image?.epoch === requestEpoch && image.uploadId === id) ||
-                  (upload?.epoch === requestEpoch && upload.id === id)
-                )
+                if ((image?.epoch === epoch && image.uploadId === id) || (upload?.epoch === epoch && upload.id === id))
                   onCancelUpload?.();
                 reply();
               } else {
@@ -1361,6 +1333,7 @@ export const StructuredReplyComposer = forwardRef<
         rendererGone,
         send,
         sendUploadCommand,
+        snapshotResolvers,
         syncDocumentProps,
         transitionDocument,
         visible,
@@ -1501,6 +1474,7 @@ export const StructuredReplyComposer = forwardRef<
     const displayError = localError || error || disabledReason;
     const CloseIcon = closeLabel.includes('收起') ? ChevronDown : X;
     const embedded = presentation === 'embedded';
+    const controlsDisabled = !ready || actionBusy || submitting || handoffView.panelPending || Boolean(uploadHandoff);
     const yaohuoToolOpen = yaohuoReply && Boolean(toolbarState?.builder);
     const sendBusy = submitting || (actionBusy && !mediaBusy && !(inlineUpload && (uploadId || uploadProgress)));
     const modeSwitch = (
@@ -1643,25 +1617,15 @@ export const StructuredReplyComposer = forwardRef<
           )}
         </View>
         {initializationTimedOut && !rendererGone ? <AppButton label="重载编辑器" onPress={reloadEditor} /> : null}
-        {!expandedPanel && !expressionPanel ? attachmentPreview?.(submissionState) : null}
-        {!readOnly && !expandedPanel && !expressionPanel && !rendererGone ? (
+        {compactPanel ? attachmentPreview?.(submissionState) : null}
+        {!readOnly && compactPanel && !rendererGone ? (
           <ComposerToolbar
             state={toolbarState}
             site={intent.site}
             intentKind={intent.kind}
             yaohuoFace={yaohuoFace}
             onPickAttachment={onPickAttachment ? () => void pickAttachment() : undefined}
-            disabled={
-              !ready ||
-              !toolbarState ||
-              !visible ||
-              Boolean(dismissPanels) ||
-              actionBusy ||
-              submitting ||
-              panelHandoffPending ||
-              imageHandoffPending ||
-              attachmentUploadBusy
-            }
+            disabled={controlsDisabled || !toolbarState || !visible || Boolean(dismissPanels) || attachmentUploadBusy}
             onAction={runToolbarAction}
             viewportRef={editorFrameRef}
             hostRef={toolbarHostRef}
@@ -1684,7 +1648,7 @@ export const StructuredReplyComposer = forwardRef<
         {onCloseWithConfirmedDraft && (
           <AppButton compact label="按上次草稿收起，最新输入可能丢失" onPress={onCloseWithConfirmedDraft} />
         )}
-        {(!embedded || readOnly) && !expandedPanel && !expressionPanel ? (
+        {(!embedded || readOnly) && compactPanel ? (
           <View testID="structured-composer-footer" style={styles.footer}>
             {embedded ? (
               footerActions
@@ -1705,15 +1669,7 @@ export const StructuredReplyComposer = forwardRef<
                   label={sendBusy ? '发送中' : submitLabel}
                   loading={sendBusy}
                   disabled={
-                    !ready ||
-                    actionBusy ||
-                    submitting ||
-                    panelHandoffPending ||
-                    imageHandoffPending ||
-                    editorState.isEmpty ||
-                    Boolean(disabledReason) ||
-                    yaohuoToolOpen ||
-                    rendererGone
+                    controlsDisabled || editorState.isEmpty || Boolean(disabledReason) || yaohuoToolOpen || rendererGone
                   }
                   onPress={submit}
                 />

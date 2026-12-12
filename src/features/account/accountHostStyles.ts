@@ -8,6 +8,28 @@ import {
   textSizeStyle
 } from '@/ui/theme/tokens';
 
+export const hiddenBrowserStyles = StyleSheet.create({
+  webView: {
+    flex: 0,
+    width: 1,
+    height: 1,
+    opacity: 0,
+    backgroundColor: 'transparent'
+  },
+  host: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    width: 1,
+    height: 1,
+    overflow: 'hidden',
+    opacity: 0,
+    zIndex: -1,
+    elevation: -1
+  },
+  errorPlaceholder: { flex: 1, backgroundColor: 'transparent' }
+});
+
 export function createAccountHostStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
   const fontFamily = fontFamilyValue(settings.uiFontFamily);
   const success = theme.dark ? '#3DD68C' : '#218358';
@@ -18,24 +40,6 @@ export function createAccountHostStyles(theme: ReaderTheme, settings: ReaderStyl
     webView: {
       flex: 1,
       backgroundColor: theme.surface
-    },
-    hiddenBrowserWebView: {
-      flex: 0,
-      width: 1,
-      height: 1,
-      opacity: 0,
-      backgroundColor: 'transparent'
-    },
-    hiddenBrowserWebViewHost: {
-      position: 'absolute',
-      top: 0,
-      left: 0,
-      width: 1,
-      height: 1,
-      overflow: 'hidden',
-      opacity: 0,
-      zIndex: -1,
-      elevation: -1
     },
     verificationStatus: {
       backgroundColor: theme.surface,
@@ -102,10 +106,6 @@ export function createAccountHostStyles(theme: ReaderTheme, settings: ReaderStyl
       fontFamily,
       ...textSizeStyle(Math.round(14 * settings.uiFontScale)),
       fontWeight: '500'
-    },
-    webViewErrorPlaceholder: {
-      flex: 1,
-      backgroundColor: theme.surface
     }
   });
 }

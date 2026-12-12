@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { topicDraftInputSnapshot } from './topicDraftSchema';
+import { captureTopicDraftInput } from './topicDraftSchema';
 import {
   applyTopicCategory,
   emptyTopicDraft,
@@ -74,9 +74,22 @@ describe('topic draft validation and category changes', () => {
       onlyPostVoting: false,
       tags: [{ id: 12, name: '技术' }]
     };
-    expect(topicDraftInputSnapshot(legacy)).toBe(topicDraftInputSnapshot(restored));
-    expect(topicDraftInputSnapshot({ ...restored, body: '自己修改的正文' })).not.toBe(topicDraftInputSnapshot(legacy));
-    expect(topicDraftInputSnapshot({ ...restored, onlyPostVoting: true })).not.toBe(topicDraftInputSnapshot(legacy));
+    const matches = captureTopicDraftInput(legacy);
+    expect(matches(restored)).toBe(true);
+    expect(matches({ ...restored, body: '自己修改的正文' })).toBe(false);
+    expect(matches({ ...restored, onlyPostVoting: true })).toBe(false);
+  });
+
+  it('tracks the original and current body independently across an asynchronous edit read', () => {
+    const draft = emptyTopicDraft('nodeseek', 'user:1');
+    const body = '原文\n'.repeat(4096);
+    const original = { title: '原帖', categoryId: '1', body };
+    const edit = { ...draft, body, edit: { topicId: '123', original } };
+    const matches = captureTopicDraftInput(edit);
+    expect(matches({ ...edit, body: body.slice(0, -1) + ' ' })).toBe(false);
+    original.body += '\n';
+    expect(matches(edit)).toBe(false);
+    expect(matches({ ...edit, edit: { ...edit.edit, original: { ...original, body } } })).toBe(true);
   });
 
   it('compares tag identities across optional ids in edits and conflict checks', () => {

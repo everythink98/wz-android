@@ -74,13 +74,17 @@ export type TopicActionsRuntime = {
   topicSession: TopicSessionController;
 };
 
-export type TopicActionExecutor = (topic: TopicDetail, variables: MutationInput) => Promise<boolean>;
+type TopicActionExecutor = (topic: Topic, variables: MutationInput) => Promise<boolean>;
 
-export type TopicActionView = Pick<TopicActionsRuntime, 'active' | 'topicDetail' | 'topicReplies'> & { scope: string };
+type TopicActionView = Pick<TopicActionsRuntime, 'active' | 'topicDetail' | 'topicReplies'> & { scope: string };
+
+// Actions can start from a selected summary while the detail is still loading.
+type ActionTopic = Topic &
+  Pick<TopicDetail, 'commentId' | 'bookmarked' | 'bookmarkId' | 'collected' | 'collectionCount'>;
 
 export type TopicActionContext = TopicActionsRuntime &
   TopicWriteControls & {
-    actionTopic: Topic | null;
+    actionTopic: ActionTopic | null;
     scope: string;
     currentViewRef: RefObject<TopicActionView>;
     queryClient: QueryClient;
@@ -94,11 +98,7 @@ export type TopicActionContext = TopicActionsRuntime &
       serverConfirmed?: boolean
     ): void;
     isActionReserved(key: string): boolean;
-    refreshRepliesAfterWrite(
-      topic: TopicDetail,
-      trace: DiagnosticTrace,
-      command: ReplyRefreshCommand
-    ): Promise<boolean>;
+    refreshRepliesAfterWrite(topic: Topic, trace: DiagnosticTrace, command: ReplyRefreshCommand): Promise<boolean>;
   };
 
 export type TopicWriteControls = {

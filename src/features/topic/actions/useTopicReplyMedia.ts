@@ -1,4 +1,3 @@
-import type { TopicDetail } from '@/domain/forum/models';
 import { isDiscourseSource, isSessionSource, sourceSupportsTopicAction } from '@/domain/forum/sourceCatalog';
 import { yaohuoFileBytePolicy } from '@/domain/forum/topicComposer';
 import { topicKey } from '@/domain/reader/readerData';
@@ -23,24 +22,17 @@ import {
 } from '@/sources/imageUpload';
 import { isNodeImageApiKeyExpiredError, NODEIMAGE_API_KEY_UNAVAILABLE_MESSAGE } from '@/sources/nodeImageUploadAccess';
 import { confirmUploadRetry, confirmVideoCompatibility } from '@/ui/composer/UploadFeedback';
-import { focusManager, useQueryClient } from '@tanstack/react-query';
+import { focusManager } from '@tanstack/react-query';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   reclaimOrphanedReplyFiles,
   removeReplyAttachmentFiles,
   stageReplyAttachmentFile
 } from '../replyAttachmentFiles';
-import {
-  canSubmitReplyToTopic,
-  currentTopicActionTopic,
-  isNodeSeekActionTopic,
-  isYaohuoActionTopic,
-  topicReplyActionKey
-} from './actionHelpers';
+import { canSubmitReplyToTopic, topicReplyActionKey } from './actionHelpers';
 import { HandledMutationError } from './topicActionDelivery';
-import type { TopicActionContext, TopicActionsRuntime } from './topicActionRuntime';
 import { topicReplyTargetKey } from './topicReplyWriteCache';
-import type { TopicSiteRequests } from './useTopicSiteRequests';
+import type { TopicWriteContext } from './useTopicSiteRequests';
 
 type ReplyMediaUpload = {
   controller: AbortController;
@@ -56,28 +48,12 @@ export function useTopicReplyMedia(
     topicSession,
     notify,
     ensureWritableSession,
-    topicDetail,
+    actionTopic,
+    queryClient,
     topicReplies,
     ensureNodeImageApiKey,
-
     linuxDoUserAgent,
-    fetcher
-  }: Pick<
-    TopicActionsRuntime,
-    | 'active'
-    | 'isRouteFocused'
-    | 'siteSessionViewModels'
-    | 'sessionEpochs'
-    | 'topicSession'
-    | 'notify'
-    | 'ensureWritableSession'
-    | 'topicDetail'
-    | 'topicReplies'
-    | 'ensureNodeImageApiKey'
-    | 'linuxDoUserAgent'
-    | 'fetcher'
-  >,
-  {
+    fetcher,
     authenticatedFetcher,
     currentWritableTicket,
     assertWritableTicket,
@@ -86,27 +62,14 @@ export function useTopicReplyMedia(
     cacheKeys,
     executeMutation,
     getReplyComposerIntent,
-    runLinuxDoRequest,
-    actionBusy
-  }: Pick<
-    TopicActionContext,
-    | 'authenticatedFetcher'
-    | 'assertCurrentReplyEdit'
-    | 'currentWritableTicket'
-    | 'assertWritableTicket'
-    | 'assertReplyNotEnded'
-    | 'cacheKeys'
-    | 'executeMutation'
-    | 'getReplyComposerIntent'
-  > &
-    Pick<TopicSiteRequests, 'runLinuxDoRequest'> & { actionBusy: boolean }
+    runLinuxDoRequest
+  }: TopicWriteContext,
+  actionBusy: boolean
 ) {
-  const queryClient = useQueryClient();
   const {
     state: { replyComposerIntent, selectedTopic },
     commands: { composer: topicComposer }
   } = topicSession;
-  const detail = currentTopicActionTopic(topicDetail, selectedTopic);
   const replyDismissal = topicComposer.dismissal;
   const replyUpload = useRef<ReplyMediaUpload | null>(null);
   const [replyUploadProgress, setReplyUploadProgress] = useState<UploadProgressEvent>();
@@ -128,12 +91,12 @@ export function useTopicReplyMedia(
     if (!active && !pickerOwnsFocus) cancelReplyUpload();
   }, [active, cancelReplyUpload, isRouteFocused]);
   const replyUploadUncertain = useUploadReceiptLock(
-    detail && isSessionSource(detail.source)
-      ? forumWriteReceiptKeys.uploadUncertain(detail.source, {
-          identityKey: siteSessionIdentityKey(siteSessionViewModels[detail.source]),
-          sessionEpoch: sessionEpochs[detail.source],
+    actionTopic && isSessionSource(actionTopic.source)
+      ? forumWriteReceiptKeys.uploadUncertain(actionTopic.source, {
+          identityKey: siteSessionIdentityKey(siteSessionViewModels[actionTopic.source]),
+          sessionEpoch: sessionEpochs[actionTopic.source],
           targetKey: topicReplyTargetKey(
-            detail,
+            actionTopic,
             replyComposerIntent.kind === 'edit' ? replyComposerIntent.target : null
           )
         })
@@ -164,7 +127,7 @@ export function useTopicReplyMedia(
       replyUpload.current ||
       replyDismissal.isClosing() ||
       intent.kind !== 'new' ||
-      detail?.source !== 'yaohuo'
+      actionTopic?.source !== 'yaohuo'
     )
       return;
     const maxFiles = YAOHUO_REPLY_FILE_LIMIT - replyFiles.length;
@@ -236,7 +199,7 @@ export function useTopicReplyMedia(
   }, [
     active,
     actionBusy,
-    detail?.source,
+    actionTopic?.source,
     replyFiles,
     notify,
     ensureWritableSession,
@@ -248,7 +211,6 @@ export function useTopicReplyMedia(
   ]);
   const uploadReplyMediaMarkup = useCallback(
     async (kind: 'image' | 'video') => {
-      const actionTopic = currentTopicActionTopic(topicDetail, selectedTopic);
       const trace = beginDiagnosticTrace('reply', 'image-upload', actionTopic ? { source: actionTopic.source } : {});
       const intent = getReplyComposerIntent();
       if (intent.kind === 'closed' || replyDismissal.isClosing()) {
@@ -287,7 +249,7 @@ export function useTopicReplyMedia(
       const actionTopicKey = topicKey(actionTopic);
       let uploadedMarkup = '';
       try {
-        await executeMutation(actionTopic as TopicDetail, {
+        await executeMutation(actionTopic, {
           actionKey: `${topicReplyActionKey(actionTopicKey)}:${kind}`,
           busy: true,
           decision: {
@@ -310,7 +272,7 @@ export function useTopicReplyMedia(
               : 'auto';
             if (!bed) throw new HandledMutationError('已取消上传', 'canceled', 'canceled');
             if (signal.aborted) throw new RequestCanceledError();
-            const editRepliesKey = editTarget ? cacheKeys(actionTopic as TopicDetail, ticket).repliesKey : null;
+            const editRepliesKey = editTarget ? cacheKeys(actionTopic, ticket).repliesKey : null;
             const assertCurrentEditTarget = (serverConfirmed = false) => {
               if (editTarget && editRepliesKey)
                 assertCurrentReplyEdit(
@@ -325,7 +287,7 @@ export function useTopicReplyMedia(
             assertWritableTicket(ticket);
             let nodeSeekApiKey: string | null = null;
             let nodeImageGeneration: number | undefined;
-            if (isNodeSeekActionTopic(actionTopic)) {
+            if (actionTopic.source === 'nodeseek') {
               nodeSeekApiKey = await ensureNodeImageApiKey();
               if (!isCurrent()) throw new RequestCanceledError();
               assertWritableTicket(ticket);
@@ -402,7 +364,7 @@ export function useTopicReplyMedia(
                               })
                           }
                         );
-                      } else if (isYaohuoActionTopic(actionTopic)) {
+                      } else if (actionTopic.source === 'yaohuo') {
                         imageUrl = await uploadHostedForumMedia(
                           file,
                           { source: 'yaohuo', kind, bed },
@@ -417,7 +379,7 @@ export function useTopicReplyMedia(
                             onProgress: reportProgress
                           }
                         );
-                      } else if (isNodeSeekActionTopic(actionTopic) && nodeSeekApiKey) {
+                      } else if (actionTopic.source === 'nodeseek' && nodeSeekApiKey) {
                         imageUrl = await uploadHostedForumMedia(
                           file,
                           { source: 'nodeseek', apiKey: nodeSeekApiKey },
@@ -498,8 +460,7 @@ export function useTopicReplyMedia(
       getReplyComposerIntent,
       replyDismissal,
       runLinuxDoRequest,
-      selectedTopic,
-      topicDetail,
+      actionTopic,
       topicReplies
     ]
   );

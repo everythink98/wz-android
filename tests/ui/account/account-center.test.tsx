@@ -2,14 +2,14 @@ import { projectTestAccountSessions, testAccountUser } from '../../helpers/accou
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { act, fireEvent, render, waitFor, within } from '../render';
 import { Alert, DeviceEventEmitter, Platform, StyleSheet, Text } from 'react-native';
-import { Profiler } from 'react';
+import { Profiler, type ComponentProps } from 'react';
 import { CredentialVaultError, emptyCredentialSummaries } from '@/platform/storage/credentialVault';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { AccountCenterPanel } from '@/features/more/components/AccountCenterPanel';
 import type { AccountCenterCommand } from '@/domain/session/accountCenter';
 import { createSiteSessionStates } from '@/domain/session/siteSessionState';
-import { createTheme } from '@/ui/theme/tokens';
-import { createTestStyles as createStyles } from '../styleFixture';
+import { createTheme, resolveReaderStyleSettings } from '@/ui/theme/tokens';
+import { createMoreScreenStyles } from '@/features/more/styles';
 
 jest.mock('lucide-react-native', () => ({
   ChevronDown: () => null,
@@ -26,9 +26,27 @@ jest.mock('lucide-react-native', () => ({
 
 const readerData = createEmptyReaderData();
 const theme = createTheme(readerData.settings);
-const styles = createStyles(theme, readerData.settings, 800);
+const styles = createMoreScreenStyles(theme, resolveReaderStyleSettings(readerData.settings));
 const sessions = projectTestAccountSessions(createSiteSessionStates());
 const allSessionSources = ['nodeseek', 'linuxdo', 'yaohuo'] as const;
+
+function panelProps(
+  onCommand: ComponentProps<typeof AccountCenterPanel>['onCommand'] = jest.fn<() => void>(),
+  credentials = emptyCredentialSummaries()
+): ComponentProps<typeof AccountCenterPanel> {
+  return {
+    active: true,
+    credentials,
+    enabledSessionSources: allSessionSources,
+    nodeSeekUserId: null,
+    onCommand,
+    sessions,
+    siteContent: {},
+    statusBusy: false,
+    styles,
+    theme
+  };
+}
 
 afterEach(() => {
   jest.restoreAllMocks();
@@ -36,18 +54,7 @@ afterEach(() => {
 
 describe('Account center user authentication', () => {
   const credentialPanel = (active: boolean, onCommand: (command: AccountCenterCommand) => Promise<void>) => (
-    <AccountCenterPanel
-      credentials={emptyCredentialSummaries()}
-      enabledSessionSources={allSessionSources}
-      active={active}
-      nodeSeekUserId={null}
-      sessions={sessions}
-      siteContent={{}}
-      statusBusy={false}
-      styles={styles}
-      theme={theme}
-      onCommand={onCommand}
-    />
+    <AccountCenterPanel {...panelProps(onCommand)} active={active} />
   );
 
   it('does not let an old credential receipt release a new editor operation', async () => {
@@ -93,20 +100,7 @@ describe('Account center user authentication', () => {
       .mockRejectedValueOnce(new CredentialVaultError('biometric-unavailable', 'confirmation required'))
       .mockResolvedValue(undefined);
     const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
-    const view = await render(
-      <AccountCenterPanel
-        credentials={emptyCredentialSummaries()}
-        enabledSessionSources={allSessionSources}
-        active
-        nodeSeekUserId={null}
-        sessions={sessions}
-        siteContent={{}}
-        statusBusy={false}
-        styles={styles}
-        theme={theme}
-        onCommand={onCommand}
-      />
-    );
+    const view = await render(<AccountCenterPanel {...panelProps(onCommand)} />);
     try {
       await fireEvent.press(view.getByLabelText('站点设置'));
       await fireEvent.press(view.getByText('设置'));
@@ -162,20 +156,7 @@ describe('Account center user authentication', () => {
 
   it('does not dispatch a credential save after its editor retires before the frame', async () => {
     const onCommand = jest.fn<(command: AccountCenterCommand) => Promise<void>>(async () => undefined);
-    const view = await render(
-      <AccountCenterPanel
-        credentials={emptyCredentialSummaries()}
-        enabledSessionSources={allSessionSources}
-        active
-        nodeSeekUserId={null}
-        sessions={sessions}
-        siteContent={{}}
-        statusBusy={false}
-        styles={styles}
-        theme={theme}
-        onCommand={onCommand}
-      />
-    );
+    const view = await render(<AccountCenterPanel {...panelProps(onCommand)} />);
     await fireEvent.press(view.getByLabelText('站点设置'));
     await fireEvent.press(view.getByText('设置'));
     await fireEvent.changeText(view.getByLabelText('NodeSeek 登录账号'), 'local-account');
@@ -203,20 +184,7 @@ describe('Account center user authentication', () => {
     credentials.nodeseek = { site: 'nodeseek', state: 'saved', hasCredential: true, protection: 'device' };
     const onCommand = jest.fn<(command: AccountCenterCommand) => Promise<void>>(async () => undefined);
     const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
-    const view = await render(
-      <AccountCenterPanel
-        credentials={credentials}
-        enabledSessionSources={allSessionSources}
-        active
-        nodeSeekUserId={null}
-        sessions={sessions}
-        siteContent={{}}
-        statusBusy={false}
-        styles={styles}
-        theme={theme}
-        onCommand={onCommand}
-      />
-    );
+    const view = await render(<AccountCenterPanel {...panelProps(onCommand, credentials)} />);
     await fireEvent.press(view.getByLabelText('站点设置'));
     await fireEvent.press(view.getByText('管理'));
     await fireEvent.press(view.getByLabelText('删除'));
@@ -232,20 +200,12 @@ describe('Account center user authentication', () => {
   it('reuses the account card when switching cached content without fading it', async () => {
     const view = await render(
       <AccountCenterPanel
-        credentials={emptyCredentialSummaries()}
-        enabledSessionSources={allSessionSources}
-        active
-        nodeSeekUserId={null}
-        sessions={sessions}
+        {...panelProps()}
         siteContent={{
           nodeseek: <Text>NS 账号内容</Text>,
           linuxdo: <Text>L 账号内容</Text>,
           yaohuo: <Text>妖火账号内容</Text>
         }}
-        statusBusy={false}
-        styles={styles}
-        theme={theme}
-        onCommand={jest.fn<() => void>()}
       />
     );
     const card = view.getByText('NS 账号内容').parent?.parent?.parent;
@@ -266,20 +226,7 @@ describe('Account center user authentication', () => {
   it('opens site settings inline and closes them when the account owner changes', async () => {
     const settingsRender = jest.fn(() => <Text>NS 低频设置</Text>);
     const panel = (selectedSite: (typeof allSessionSources)[number]) => (
-      <AccountCenterPanel
-        credentials={emptyCredentialSummaries()}
-        enabledSessionSources={allSessionSources}
-        active
-        selectedSite={selectedSite}
-        nodeSeekUserId={null}
-        sessions={sessions}
-        siteContent={{}}
-        siteSettings={{ nodeseek: settingsRender }}
-        statusBusy={false}
-        styles={styles}
-        theme={theme}
-        onCommand={jest.fn<() => void>()}
-      />
+      <AccountCenterPanel {...panelProps()} selectedSite={selectedSite} siteSettings={{ nodeseek: settingsRender }} />
     );
     const view = await render(panel('nodeseek'));
 
@@ -324,17 +271,11 @@ describe('Account center user authentication', () => {
       );
     const panel = (id: string, selectedSite: (typeof allSessionSources)[number] = 'nodeseek') => (
       <AccountCenterPanel
-        credentials={emptyCredentialSummaries()}
-        enabledSessionSources={allSessionSources}
-        active
+        {...panelProps()}
         selectedSite={selectedSite}
         nodeSeekUserId={Number(id)}
         sessions={accountSessions(id)}
         siteContent={{ nodeseek: <Text>NS 账号内容</Text> }}
-        statusBusy={false}
-        styles={styles}
-        theme={theme}
-        onCommand={jest.fn<() => void>()}
       />
     );
     const view = await render(panel('123'));
@@ -362,20 +303,7 @@ describe('Account center user authentication', () => {
     const platform = jest.replaceProperty(Platform, 'OS', 'android');
     const onCommand = jest.fn<() => void>();
     try {
-      const view = await render(
-        <AccountCenterPanel
-          credentials={emptyCredentialSummaries()}
-          enabledSessionSources={allSessionSources}
-          active
-          nodeSeekUserId={null}
-          sessions={sessions}
-          siteContent={{}}
-          statusBusy={false}
-          styles={styles}
-          theme={theme}
-          onCommand={onCommand}
-        />
-      );
+      const view = await render(<AccountCenterPanel {...panelProps(onCommand)} />);
       await fireEvent.press(view.getByLabelText('站点设置'));
       await fireEvent.press(view.getByText('设置'));
       for (let cycle = 0; cycle < 2; cycle += 1) {
@@ -410,19 +338,7 @@ describe('Account center user authentication', () => {
   it('commits a controlled site change once without echoing the selection', async () => {
     const commits = jest.fn();
     const selectionChanges = jest.fn();
-    const common = {
-      credentials: emptyCredentialSummaries(),
-      enabledSessionSources: allSessionSources,
-      active: true,
-      nodeSeekUserId: null,
-      sessions,
-      siteContent: {},
-      statusBusy: false,
-      styles,
-      theme,
-      onCommand: jest.fn<() => void>(),
-      onSelectedSiteChange: selectionChanges
-    };
+    const common = { ...panelProps(), onSelectedSiteChange: selectionChanges };
     const panel = (site: (typeof allSessionSources)[number]) => (
       <Profiler id="account" onRender={commits}>
         <AccountCenterPanel {...common} selectedSite={site} />
@@ -450,20 +366,13 @@ describe('Account center user authentication', () => {
     const view = await render(
       <AccountCenterPanel
         key="forced-disabled"
-        credentials={emptyCredentialSummaries()}
+        {...panelProps(jest.fn(async (_command: AccountCenterCommand) => undefined))}
         enabledSessionSources={['yaohuo', 'nodeseek']}
-        active
         forcedSite="linuxdo"
-        nodeSeekUserId={null}
-        sessions={sessions}
         siteContent={{
           linuxdo: <DisabledLinuxContent />,
           yaohuo: <Text>妖火专属内容</Text>
         }}
-        statusBusy={false}
-        styles={styles}
-        theme={theme}
-        onCommand={jest.fn(async (_command: AccountCenterCommand) => undefined)}
       />
     );
 
@@ -479,34 +388,17 @@ describe('Account center user authentication', () => {
     await view.rerender(
       <AccountCenterPanel
         key="pending-disabled"
-        credentials={emptyCredentialSummaries()}
+        {...panelProps(jest.fn(async (_command: AccountCenterCommand) => undefined))}
         enabledSessionSources={['yaohuo', 'nodeseek']}
-        active
         pendingFillSite="linuxdo"
-        nodeSeekUserId={null}
-        sessions={sessions}
         siteContent={{ yaohuo: <Text>妖火专属内容</Text> }}
-        statusBusy={false}
-        styles={styles}
-        theme={theme}
-        onCommand={jest.fn(async (_command: AccountCenterCommand) => undefined)}
       />
     );
     expect(view.getByTestId('account-site-yaohuo').props.accessibilityState.selected).toBe(true);
   });
 
   it('falls back to the first enabled site when the selected site is disabled', async () => {
-    const common = {
-      credentials: emptyCredentialSummaries(),
-      active: true,
-      nodeSeekUserId: null,
-      sessions,
-      siteContent: {},
-      statusBusy: false,
-      styles,
-      theme,
-      onCommand: jest.fn(async (_command: AccountCenterCommand) => undefined)
-    };
+    const common = panelProps(jest.fn(async (_command: AccountCenterCommand) => undefined));
     const view = await render(<AccountCenterPanel {...common} enabledSessionSources={['nodeseek', 'linuxdo']} />);
     await fireEvent.press(view.getByTestId('account-site-linuxdo'));
     expect(view.getByTestId('account-site-linuxdo').props.accessibilityState.selected).toBe(true);
@@ -518,20 +410,7 @@ describe('Account center user authentication', () => {
 
   it('shows stable management guidance for an empty enabled account set', async () => {
     const onCommand = jest.fn(async (_command: AccountCenterCommand) => undefined);
-    const view = await render(
-      <AccountCenterPanel
-        credentials={emptyCredentialSummaries()}
-        enabledSessionSources={[]}
-        active
-        nodeSeekUserId={null}
-        sessions={sessions}
-        siteContent={{}}
-        statusBusy={false}
-        styles={styles}
-        theme={theme}
-        onCommand={onCommand}
-      />
-    );
+    const view = await render(<AccountCenterPanel {...panelProps(onCommand)} enabledSessionSources={[]} />);
 
     expect(view.getByText('尚未启用账号站点')).toBeTruthy();
     expect(view.getByText('请在“内容源”面板启用支持账号的站点。')).toBeTruthy();
@@ -583,18 +462,7 @@ describe('Account center user authentication', () => {
     };
     const onCommand = jest.fn(async (_command: AccountCenterCommand) => undefined);
     const view = await render(
-      <AccountCenterPanel
-        credentials={credentials}
-        enabledSessionSources={allSessionSources}
-        active
-        nodeSeekUserId={42}
-        sessions={mixedSessions}
-        siteContent={{}}
-        statusBusy={false}
-        styles={styles}
-        theme={theme}
-        onCommand={onCommand}
-      />
+      <AccountCenterPanel {...panelProps(onCommand, credentials)} nodeSeekUserId={42} sessions={mixedSessions} />
     );
 
     expect(view.getByText('待处理 2 · 已登录 1/3')).toBeTruthy();
@@ -649,17 +517,9 @@ describe('Account center user authentication', () => {
     const onCommand = jest.fn<() => void>();
     const panel = (siteSession: typeof signedIn.linuxdo) => (
       <AccountCenterPanel
-        credentials={credentials}
-        enabledSessionSources={allSessionSources}
-        active
+        {...panelProps(onCommand, credentials)}
         selectedSite="linuxdo"
-        nodeSeekUserId={null}
         sessions={{ ...signedIn, linuxdo: siteSession }}
-        siteContent={{}}
-        statusBusy={false}
-        styles={styles}
-        theme={theme}
-        onCommand={onCommand}
       />
     );
     const view = await render(panel(signedIn.linuxdo));
@@ -703,20 +563,7 @@ describe('Account center user authentication', () => {
       }
     });
     const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
-    const view = await render(
-      <AccountCenterPanel
-        credentials={credentials}
-        enabledSessionSources={allSessionSources}
-        active
-        nodeSeekUserId={null}
-        sessions={sessions}
-        siteContent={{}}
-        statusBusy={false}
-        styles={styles}
-        theme={theme}
-        onCommand={onCommand}
-      />
-    );
+    const view = await render(<AccountCenterPanel {...panelProps(onCommand, credentials)} />);
 
     expect(view.queryByText('已设置 · 用户身份认证')).toBeNull();
     await fireEvent.press(view.getByLabelText('站点设置'));
@@ -755,20 +602,7 @@ describe('Account center user authentication', () => {
 
   it('disables account refresh while a status refresh is already running', async () => {
     const onCommand = jest.fn(async (_command: AccountCenterCommand) => undefined);
-    const view = await render(
-      <AccountCenterPanel
-        credentials={emptyCredentialSummaries()}
-        enabledSessionSources={allSessionSources}
-        active
-        nodeSeekUserId={null}
-        sessions={sessions}
-        siteContent={{}}
-        statusBusy
-        styles={styles}
-        theme={theme}
-        onCommand={onCommand}
-      />
-    );
+    const view = await render(<AccountCenterPanel {...panelProps(onCommand)} statusBusy />);
 
     expect(view.getByLabelText('刷新中').props.accessibilityState.disabled).toBe(true);
     await fireEvent.press(view.getByLabelText('刷新中'));
@@ -785,20 +619,7 @@ describe('Account center user authentication', () => {
     };
     const onCommand = jest.fn(async (_command: AccountCenterCommand) => undefined);
     const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
-    const view = await render(
-      <AccountCenterPanel
-        credentials={credentials}
-        enabledSessionSources={allSessionSources}
-        active
-        nodeSeekUserId={null}
-        sessions={sessions}
-        siteContent={{}}
-        statusBusy={false}
-        styles={styles}
-        theme={theme}
-        onCommand={onCommand}
-      />
-    );
+    const view = await render(<AccountCenterPanel {...panelProps(onCommand, credentials)} />);
 
     await fireEvent.press(view.getByLabelText('站点设置'));
     await fireEvent.press(view.getByText('管理'));

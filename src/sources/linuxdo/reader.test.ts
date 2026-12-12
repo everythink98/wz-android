@@ -1664,9 +1664,10 @@ describe('linux.do reader', () => {
       return jsonResponse({
         topic_list: {
           topics: [
+            { ...topic(31), pinned: true, pinned_globally: true },
             { ...topic(1), pinned: true, pinned_globally: true },
             { ...topic(2), required_trust_level: 3 },
-            ...Array.from({ length: 30 }, (_, index) => topic(index + 31))
+            ...Array.from({ length: 29 }, (_, index) => topic(index + 32))
           ],
           more_topics_url: '/latest?order=created&page=2'
         }
@@ -1681,8 +1682,8 @@ describe('linux.do reader', () => {
     const second = await getLinuxDoFeed({ fetcher, limit: 30, page: first.nextPage!, cursor: first.nextCursor });
     expect(requestedPages).toEqual(['1']);
     expect(second.items.map((item) => item.id)).toEqual(Array.from({ length: 30 }, (_, index) => String(index + 31)));
-    const updates = (second as { topicUpdates?: { id: string; pinned?: boolean; accessRequirement?: unknown }[] })
-      .topicUpdates;
+    expect(JSON.parse(decodeURIComponent(second.nextCursor!))).toMatchObject({ pinnedIds: ['1', '31'] });
+    const updates = second.topicUpdates;
     expect(updates?.map((item) => item.id)).toEqual(['1', '2']);
     expect(updates?.find((item) => item.id === '1')?.pinned).toBe(true);
     expect(updates?.find((item) => item.id === '2')?.accessRequirement).toEqual({
@@ -1772,7 +1773,7 @@ describe('linux.do reader', () => {
       linuxDoAccess: access
     });
     expect(second.items.map((item) => item.id)).toEqual(['5']);
-    const updates = (second as { topicUpdates?: { id: string; reading?: Record<string, unknown> }[] }).topicUpdates;
+    const updates = second.topicUpdates;
     expect(updates?.find((item) => item.id === '1')?.reading?.lastReadPostNumber).toBe(2);
     expect(updates?.find((item) => item.id === '2')?.reading?.lastReadPostNumber).toBe(0);
     expect(updates?.find((item) => item.id === '3')?.reading?.lastReadPostNumber).toBeNull();
@@ -2107,9 +2108,9 @@ describe('linux.do catalog ownership', () => {
     const options = { fetcher, linuxDoAccess: { categoryCacheScope: 'map-precedence' } };
     await getLinuxDoCategories(options);
     const supplied = new Map([['5', { name: 'supplied' }]]);
-    expect((await categoryMapForTopics({}, [{ category_id: 5 }], supplied, options)).get('5')?.name).toBe('supplied');
+    expect((await categoryMapForTopics({}, [{ category_id: 5 }], options, supplied)).get('5')?.name).toBe('supplied');
     expect(
-      (await categoryMapForTopics(catalog('inline'), [{ category_id: 5 }], supplied, options)).get('5')?.name
+      (await categoryMapForTopics(catalog('inline'), [{ category_id: 5 }], options, supplied)).get('5')?.name
     ).toBe('inline');
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
@@ -2120,12 +2121,12 @@ describe('linux.do catalog ownership', () => {
     const fetcher = vi.fn<Fetcher>(() => pending.promise);
     const options = { fetcher, signal: controller.signal, linuxDoAccess: { categoryCacheScope: 'cancel-fallback' } };
     const labels = new Map([['5', { name: 'known' }]]);
-    const attempt = categoryMapForTopics({}, [{ category_id: 8 }], labels, options);
+    const attempt = categoryMapForTopics({}, [{ category_id: 8 }], options, labels);
     await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
     controller.abort();
     try {
       await expect(attempt).rejects.toThrow('请求已取消');
-      await expect(categoryMapForTopics({}, [{ category_id: 5 }], labels, options)).rejects.toThrow('请求已取消');
+      await expect(categoryMapForTopics({}, [{ category_id: 5 }], options, labels)).rejects.toThrow('请求已取消');
     } finally {
       pending.resolve(jsonResponse(catalog('cleanup')));
     }

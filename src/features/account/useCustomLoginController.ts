@@ -63,6 +63,7 @@ import type { CurrentNetworkProxyStatus } from '@/platform/network/useNetworkPro
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import type { CredentialSummaries } from '@/platform/storage/credentialVault';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { initializeRef } from '@/ui/hooks/initializeRef';
 import type { AuthSurfacePreparation } from './authSurfacePreparation';
 
 const BROWSER_OTP_FOREGROUND_FALLBACK_MS = 1500;
@@ -155,10 +156,39 @@ export type LoginWebViewDocument = {
   generation: string;
 };
 
+function isLoginOpen(state: CustomLoginState | null) {
+  return state !== null && state.phase !== 'cancelled' && state.phase !== 'confirmed';
+}
+
 function isActiveCustomLoginSession(target: CustomLoginState | null, sessionId: string): target is CustomLoginState {
+  return target?.sessionId === sessionId && isLoginOpen(target);
+}
+
+function isSameLoginView(current: CustomLoginState | null, other: CustomLoginState | null) {
   return (
-    target !== null && target.sessionId === sessionId && target.phase !== 'cancelled' && target.phase !== 'confirmed'
+    current !== null &&
+    other !== null &&
+    current.sessionId === other.sessionId &&
+    current.attemptId === other.attemptId &&
+    current.phase === other.phase
   );
+}
+
+function loginBackEvent(state: CustomLoginState | null) {
+  switch (state?.phase) {
+    case 'captcha_popup_stage1':
+      return 'captcha-popup-dismissed';
+    case 'two_factor':
+      return 'two-factor-back-to-form';
+    case 'github_oauth':
+      return 'github-oauth-back-to-form';
+    case 'browser_otp_wait':
+      return 'browser-otp-cancel-wait';
+    case 'legacy_webview':
+      return state.entryMode === 'cf-recovery' ? null : 'legacy-webview-back-to-form';
+    default:
+      return null;
+  }
 }
 
 function isSessionInitializationPending(state: CustomLoginState): boolean {
@@ -357,14 +387,15 @@ export function useCustomLoginController({
   const sessionSeqRef = useRef(0);
   const attemptSeqRef = useRef(0);
   const inMemoryOtpRef = useRef<InMemoryOtpSecrets | null>(null);
-  const pendingRevokes = useRef(new Map<string, PendingRevokeSecret>());
+  const [pendingRevokes] = useState(() => new Map<string, PendingRevokeSecret>());
   const sessionInitPageRef = useRef<LinuxDoLoginPage | null>(null);
   const [authRedirects] = useState(() => createKeyedSerialRunner<'linuxdo'>());
   const browserOtpLaunchRef = useRef<CustomLoginState | null>(null);
   const previousAppActiveRef = useRef(appActive);
-  const mountedDocumentsRef = useRef(new Set<LoginWebViewDocument>());
+  const [mountedDocuments] = useState(() => new Set<LoginWebViewDocument>());
   const lastLinuxDoDocumentOwner = useRef<string | undefined>(undefined);
-  const lifetimeRef = useRef(new AbortController());
+  const lifetimeRef = useRef<AbortController>(null);
+  initializeRef(lifetimeRef, () => new AbortController());
 
   const notifyRef = useCommittedRef(notify);
   const fetcherRef = useCommittedRef(fetcher);
@@ -384,8 +415,7 @@ export function useCustomLoginController({
 
   const mountWebViewDocument = useCallback(
     (document: LoginWebViewDocument) => {
-      const mounted = mountedDocumentsRef.current;
-      mounted.add(document);
+      mountedDocuments.add(document);
       if (
         document.site === 'linuxdo' &&
         document.slot !== 'stage1' &&
@@ -393,16 +423,22 @@ export function useCustomLoginController({
       )
         lastLinuxDoDocumentOwner.current = document.sessionId;
       const publish = () => {
-        const documents = [...mounted];
-        setStage1Mounted(documents.some((item) => item.slot === 'stage1'));
-        onLinuxDoWebViewMountChangeRef.current(documents.some((item) => item.site === 'linuxdo'));
+        let hasStage1 = false;
+        let hasLinuxDo = false;
+        for (const { slot, site } of mountedDocuments) {
+          hasStage1 ||= slot === 'stage1';
+          hasLinuxDo ||= site === 'linuxdo';
+          if (hasStage1 && hasLinuxDo) break;
+        }
+        setStage1Mounted(hasStage1);
+        onLinuxDoWebViewMountChangeRef.current(hasLinuxDo);
       };
       publish();
       return () => {
-        if (mounted.delete(document)) publish();
+        if (mountedDocuments.delete(document)) publish();
       };
     },
-    [onLinuxDoWebViewMountChangeRef]
+    [mountedDocuments, onLinuxDoWebViewMountChangeRef]
   );
 
   const clearInMemoryOtp = useCallback(() => {
@@ -416,22 +452,16 @@ export function useCustomLoginController({
     (next: CustomLoginState | null) => {
       const previous = stateRef.current;
       if (
-        !previous ||
-        !next ||
-        previous.sessionId !== next.sessionId ||
-        previous.attemptId !== next.attemptId ||
-        previous.phase !== next.phase ||
-        (previous.phase === 'session_init' &&
-          next.phase === 'session_init' &&
+        !isSameLoginView(previous, next) ||
+        (previous?.phase === 'session_init' &&
+          next?.phase === 'session_init' &&
           Boolean(previous.resumeOtp) !== Boolean(next.resumeOtp))
       ) {
         sessionInitPageRef.current = null;
       }
       stateRef.current = next;
       setState(next);
-      onActiveSiteChangeRef.current?.(
-        next && next.phase !== 'confirmed' && next.phase !== 'cancelled' ? next.site : null
-      );
+      onActiveSiteChangeRef.current?.(isLoginOpen(next) ? next.site : null);
     },
     [onActiveSiteChangeRef]
   );
@@ -461,24 +491,24 @@ export function useCustomLoginController({
 
   const flushDeferredRevokes = useCallback(() => {
     if (browserOtpNetworkIssue(readCurrentNetworkProxyStatusRef.current())) return;
-    for (const [attemptId, pending] of pendingRevokes.current) {
+    for (const [attemptId, pending] of pendingRevokes) {
       if (pending.phase !== 'ready') continue;
-      pendingRevokes.current.delete(attemptId);
+      pendingRevokes.delete(attemptId);
       void revokeDiscourseUserApiKey(pending.apiKey, fetcherRef.current).then((revokeStatus) => {
         if (!pending.sessionId || lifetimeRef.current.signal.aborted || stateRef.current?.phase !== 'confirmed') return;
         dispatch({ type: 'otp-revoke-settled', sessionId: pending.sessionId, attemptId, revokeStatus });
       });
     }
-  }, [dispatch, fetcherRef, readCurrentNetworkProxyStatusRef]);
+  }, [dispatch, fetcherRef, pendingRevokes, readCurrentNetworkProxyStatusRef]);
 
   const triggerBestEffortRevokeIfPresent = useCallback(
     (sessionId?: string) => {
-      for (const pending of pendingRevokes.current.values()) {
+      for (const pending of pendingRevokes.values()) {
         if (sessionId === undefined || pending.sessionId === sessionId) pending.phase = 'ready';
       }
       flushDeferredRevokes();
     },
-    [flushDeferredRevokes]
+    [flushDeferredRevokes, pendingRevokes]
   );
 
   useLayoutEffect(() => {
@@ -548,7 +578,7 @@ export function useCustomLoginController({
       const baseline = createInitialAuthBaseline(readAccountSessionSnapshot(site));
       // Restarting an unfinished login keeps the site's WebView cookies.
       const linuxDoInitialization =
-        site === 'linuxdo' && prior?.site === site && prior.phase !== 'cancelled' && prior.phase !== 'confirmed'
+        site === 'linuxdo' && prior?.site === site && isLoginOpen(prior)
           ? isSessionInitializationPending(prior)
             ? 'pending'
             : prior.linuxDoInitialization
@@ -663,8 +693,7 @@ export function useCustomLoginController({
       setSecretValue('');
       setTwoFactorCode('');
       clearCredentialLoginIntentRef.current(site);
-      const alreadyClosed = current.phase === 'confirmed' || current.phase === 'cancelled';
-      if (!alreadyClosed) {
+      if (isLoginOpen(current)) {
         const effectiveReason: AuthSurfaceCloseReason =
           site === 'linuxdo' &&
           sessionInitializationPending &&
@@ -694,7 +723,7 @@ export function useCustomLoginController({
         if (lifetime.aborted || !canOpenAuthSurface() || !enabledSourcesRef.current.includes('linuxdo')) return;
         const current = stateRef.current;
         const waiting = current?.site === 'linuxdo' && current.phase === 'browser_otp_wait' ? current : null;
-        if (current && current.phase !== 'confirmed' && current.phase !== 'cancelled' && !waiting) return;
+        if (isLoginOpen(current) && !waiting) return;
 
         let claimed;
         try {
@@ -717,7 +746,7 @@ export function useCustomLoginController({
           !canOpenAuthSurface() ||
           !enabledSourcesRef.current.includes('linuxdo')
         ) {
-          pendingRevokes.current.set(claimed.attemptId, {
+          pendingRevokes.set(claimed.attemptId, {
             sessionId: null,
             phase: 'ready',
             apiKey: claimed.apiKey
@@ -733,7 +762,7 @@ export function useCustomLoginController({
           otp: claimed.otp,
           claimedAt: claimed.claimedAt
         };
-        pendingRevokes.current.set(claimed.attemptId, { sessionId, phase: 'awaiting-outcome', apiKey: claimed.apiKey });
+        pendingRevokes.set(claimed.attemptId, { sessionId, phase: 'awaiting-outcome', apiKey: claimed.apiKey });
         setBrowserReturnedFromExternal(false);
         if (waiting) {
           dispatch({
@@ -776,6 +805,7 @@ export function useCustomLoginController({
       flushDeferredRevokes,
       nextSessionId,
       notifyRef,
+      pendingRevokes,
       prepareAuthSurfaceOpen
     ]
   );
@@ -796,7 +826,7 @@ export function useCustomLoginController({
       const latest = stateRef.current;
       if (!latest || !isCustomLoginAttemptCurrent(latest, sessionId, attemptId)) return;
       clearInMemoryOtp();
-      const pending = pendingRevokes.current.get(attemptId);
+      const pending = pendingRevokes.get(attemptId);
       if (pending?.sessionId === sessionId) pending.phase = 'ready';
       dispatch({
         type: 'browser-otp-prepare-failed',
@@ -870,6 +900,7 @@ export function useCustomLoginController({
     ensureNetworkProxyReadyRef,
     getWebViewPreparationRef,
     otpPrepareKey,
+    pendingRevokes,
     prepareLinuxDoCookieResponseBarrierRef,
     readCurrentNetworkProxyStatusRef
   ]);
@@ -1302,33 +1333,6 @@ export function useCustomLoginController({
     });
   }, [dispatch, nextAttemptId]);
 
-  const goBack = useCallback(() => {
-    const current = stateRef.current;
-    if (!current) return;
-    if (current.phase === 'captcha_popup_stage1') {
-      dispatch({ type: 'captcha-popup-dismissed', sessionId: current.sessionId, attemptId: current.attemptId });
-      return;
-    }
-    if (current.phase === 'two_factor') {
-      setTwoFactorCode('');
-      dispatch({ type: 'two-factor-back-to-form', sessionId: current.sessionId, notice: null });
-      return;
-    }
-    if (current.phase === 'github_oauth') {
-      setLegacyWebViewOverride(null);
-      dispatch({ type: 'github-oauth-back-to-form', sessionId: current.sessionId, notice: null });
-      return;
-    }
-    if (current.phase === 'browser_otp_wait') {
-      onCancelBrowserOtpWait();
-      return;
-    }
-    if (current.phase === 'legacy_webview' && current.entryMode !== 'cf-recovery') {
-      setLegacyWebViewOverride(null);
-      dispatch({ type: 'legacy-webview-back-to-form', sessionId: current.sessionId, notice: null });
-    }
-  }, [dispatch, onCancelBrowserOtpWait]);
-
   const onConfirmAmbiguousAccount = useCallback(async () => {
     const current = stateRef.current;
     if (
@@ -1420,6 +1424,18 @@ export function useCustomLoginController({
     },
     [dispatch]
   );
+
+  const goBack = useCallback(() => {
+    const current = stateRef.current;
+    if (!current) return;
+    const type = loginBackEvent(current);
+    if (!type) return;
+    if (type === 'captcha-popup-dismissed') return onStage1Close();
+    if (type === 'browser-otp-cancel-wait') return onCancelBrowserOtpWait();
+    if (type === 'two-factor-back-to-form') setTwoFactorCode('');
+    else setLegacyWebViewOverride(null);
+    dispatch({ type, sessionId: current.sessionId, notice: null });
+  }, [dispatch, onCancelBrowserOtpWait, onStage1Close]);
 
   const onStage1Error = useCallback(
     (message: string) => {
@@ -1911,7 +1927,7 @@ export function useCustomLoginController({
   }, [onLegacyWebViewRefresh]);
 
   // Derived view values
-  const visible = state !== null && state.phase !== 'confirmed' && state.phase !== 'cancelled';
+  const visible = isLoginOpen(state);
   const site = state?.site ?? null;
   // Use live proxy status so slow-start OTP redemption never gets stuck on a stale render-closure blockMessage.
   const liveProxyStatus = readCurrentNetworkProxyStatus();
@@ -1932,18 +1948,15 @@ export function useCustomLoginController({
           liveProxyBlockMessage ||
           authSurfaceBlockMessage(site)
         : liveProxyBlockMessage || webViewBlockMessage;
-  const inlineCaptchaProvider =
-    state && state.phase === 'custom_form' ? getCustomLoginInlineProvider(state.site, state.yaohuoEngine) : null;
   const inlineCaptchaNonce = state ? `${state.sessionId}_inline_${state.inlineCaptchaGeneration}` : '';
   const popupCaptchaNonce =
-    state && state.phase === 'captcha_popup_stage1' ? `${state.sessionId}_popup_${state.attemptId}` : '';
+    state?.phase === 'captcha_popup_stage1' ? `${state.sessionId}_popup_${state.attemptId}` : '';
 
-  const shouldMountInlineStage1 = Boolean(
-    visible && state?.phase === 'custom_form' && inlineCaptchaProvider !== null && !effectiveWebViewBlockMessage
-  );
-  const shouldMountPopupStage1 = Boolean(
-    visible && state?.phase === 'captcha_popup_stage1' && !effectiveWebViewBlockMessage
-  );
+  const shouldMountInlineStage1 =
+    state?.phase === 'custom_form' &&
+    getCustomLoginInlineProvider(state.site, state.yaohuoEngine) !== null &&
+    !effectiveWebViewBlockMessage;
+  const shouldMountPopupStage1 = state?.phase === 'captcha_popup_stage1' && !effectiveWebViewBlockMessage;
 
   const claimStage2Submission = useCallback(
     (request: Pick<CustomLoginStage2Request, 'site' | 'attemptId'>) => {
@@ -2114,9 +2127,8 @@ export function useCustomLoginController({
     visible
   ]);
 
-  const sessionInitActive = Boolean(
-    visible && state?.phase === 'session_init' && state.site === 'linuxdo' && !effectiveWebViewBlockMessage
-  );
+  const sessionInitActive =
+    state?.phase === 'session_init' && state.site === 'linuxdo' && !effectiveWebViewBlockMessage;
 
   const activeLegacyOverrideUrl =
     state?.phase === 'legacy_webview' &&
@@ -2154,14 +2166,6 @@ export function useCustomLoginController({
   const credentialSaved = site ? credentialSummaries[site].hasCredential : false;
   const credentialFillBusy = Boolean(site && nativeFillPendingSite === site);
 
-  const canGoBack = Boolean(
-    state &&
-    (state.phase === 'captcha_popup_stage1' ||
-      state.phase === 'two_factor' ||
-      state.phase === 'github_oauth' ||
-      state.phase === 'browser_otp_wait' ||
-      (state.phase === 'legacy_webview' && state.entryMode !== 'cf-recovery'))
-  );
   const ambiguousAccountUser: UserIdentity | null =
     (state?.phase === 'custom_form' || state?.phase === 'legacy_webview') &&
     state.lastOutcome?.kind === 'ambiguous-baseline-account' &&
@@ -2194,20 +2198,12 @@ export function useCustomLoginController({
     legacyWebViewNavigation,
     legacyWebViewChecking: legacyWebViewClearing,
 
-    canGoBack,
+    canGoBack: loginBackEvent(state) !== null,
     ambiguousAccountUser,
     openCustomLogin,
     handleDiscourseAuthRedirect,
     closeCustomLogin,
-    isCurrentView: () => {
-      const current = stateRef.current;
-      return (
-        !!state &&
-        current?.sessionId === state.sessionId &&
-        current.attemptId === state.attemptId &&
-        current.phase === state.phase
-      );
-    },
+    isCurrentView: () => isSameLoginView(stateRef.current, state),
     goBack,
     onAccountChange: setAccountValue,
     onSecretChange: setSecretValue,

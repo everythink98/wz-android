@@ -42,7 +42,7 @@ import type {
 } from '@/domain/forum/models';
 import { topicKey } from '@/domain/reader/readerData';
 import {
-  feedCategoryItems,
+  feedCategoriesBySource,
   feedFilterLabel,
   feedFilterMenuGroupsFor,
   feedReadingFilterItems,
@@ -61,7 +61,7 @@ import { PopupMenu, PopupMenuItem } from '@/ui/controls/PopupMenu';
 import { TopicListCard, TopicListPlaceholder, TopicListSeparator } from '@/ui/topic/TopicCard';
 import { NodeSeekFeedCarousel } from './NodeSeekFeedCarousel';
 import { FEED_LIST_PERFORMANCE_PROPS } from '@/ui/list/performance';
-import { sourceLabel } from '@/domain/forum/presentation';
+import { sourceFilterItems, sourceLabel } from '@/domain/forum/presentation';
 import { isFeedFilterSource, isTopicCreationSource } from '@/domain/forum/sourceCatalog';
 import { NavigationBackdropTarget, NavigationGlass } from '@/ui/navigation/NavigationGlass';
 import { LoadingCover } from '@/ui/controls/ContentLoadingPlaceholder';
@@ -179,13 +179,8 @@ export const FeedScreen = memo(function FeedScreen({
     active,
     resetKey: `${feedSource}:${feedFilter}:${categoryFilter}:${readingFilter}`
   });
-  const enabledFeedSourceItems = useMemo(
-    () => [
-      { value: 'all' as const, label: '全部' },
-      ...enabledFeedSources.map((source) => ({ value: source, label: sourceLabel(source) }))
-    ],
-    [enabledFeedSources]
-  );
+  const enabledFeedSourceItems = useMemo(() => sourceFilterItems(enabledFeedSources), [enabledFeedSources]);
+  const categoryGroups = useMemo(() => feedCategoriesBySource(categories), [categories]);
   const allSourcesDisabled = enabledFeedSources.length === 0;
   const creationAvailable = enabledFeedSources.some(
     (source) => isTopicCreationSource(source) && (feedSource === 'all' || feedSource === source)
@@ -502,13 +497,18 @@ export const FeedScreen = memo(function FeedScreen({
               {...FEED_LIST_PERFORMANCE_PROPS}
               ListHeaderComponent={
                 feedSource === 'nodeseek' && !allSourcesDisabled && carouselTopics?.length ? (
-                  <NodeSeekFeedCarousel
-                    key={`${categoryFilter}:${carouselTopics.map(({ id }) => id).join(',')}`}
-                    topics={carouselTopics}
-                    topicStateIndex={topicStateIndex}
-                    width={pagerWidth}
-                    onOpenTopic={onOpenTopic}
-                  />
+                  <FeedRouteFocused.Consumer>
+                    {(focused) => (
+                      <NodeSeekFeedCarousel
+                        key={`${categoryFilter}:${carouselTopics.map(({ id }) => id).join(',')}`}
+                        active={focused && !showLoadingCover}
+                        topics={carouselTopics}
+                        topicStateIndex={topicStateIndex}
+                        width={pagerWidth}
+                        onOpenTopic={onOpenTopic}
+                      />
+                    )}
+                  </FeedRouteFocused.Consumer>
                 ) : feedSource === 'all' && (onVerifyLinuxDo || failedFeedSources?.length) ? (
                   <View style={styles.feedListFooter}>
                     {onVerifyLinuxDo ? (
@@ -682,7 +682,8 @@ export const FeedScreen = memo(function FeedScreen({
           ? feedFilters[routeSource]
           : undefined;
       const routeShowsFilter = shouldUseFeedFilter(routeSource, routeCategory);
-      const categoryItems = feedCategoryItems(categories, routeSource);
+      const categoryItems = categoryGroups.get(routeSource) ?? [];
+      const filterLabel = routeShowsFilter ? feedFilterLabel(routeSource, routeFilter) : '';
       return (
         <View
           key={routeSource}
@@ -724,7 +725,7 @@ export const FeedScreen = memo(function FeedScreen({
                   testID={active ? 'feed-list-filter' : undefined}
                   accessibilityRole="button"
                   accessibilityLabel="列表筛选"
-                  accessibilityValue={{ text: feedFilterLabel(routeSource, routeFilter) }}
+                  accessibilityValue={{ text: filterLabel }}
                   accessibilityState={{ disabled: !active, expanded: active && filterMenuOpen }}
                   disabled={!active}
                   style={styles.linuxDoFilterButton}
@@ -733,7 +734,7 @@ export const FeedScreen = memo(function FeedScreen({
                   }}
                 >
                   <Text style={styles.linuxDoFilterButtonText} numberOfLines={1}>
-                    {feedFilterLabel(routeSource, routeFilter)}
+                    {filterLabel}
                   </Text>
                   <ChevronDown
                     accessible={false}
@@ -753,7 +754,7 @@ export const FeedScreen = memo(function FeedScreen({
       categoryFilter,
       feedFilter,
       feedFilters,
-      categories,
+      categoryGroups,
       styles,
       pagerWidth,
       readingFilter,

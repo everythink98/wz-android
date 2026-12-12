@@ -1,6 +1,6 @@
 import { useReadVisit } from '@/platform/query/useReadVisit';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
-import { claimReadError } from '@/platform/query/claimReadError';
+import { claimReadError } from '@/platform/query/queryEntry';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { hashKey, useQuery, useQueryClient, type InfiniteData, type Query, type QueryKey } from '@tanstack/react-query';
 import type { LinuxDoReadResumeOutcome } from '@/domain/session/sessionContracts';
@@ -12,8 +12,8 @@ import {
   shouldLoadCategoriesForSource,
   shouldUseReadingFilter
 } from '@/domain/forum/feedOptions';
-import { applyFeedFilter, mergeCategories, mergeTopics } from '@/domain/forum/feed';
-import { topicKey } from '@/domain/reader/readerData';
+import { applyFeedFilter, mergeCategories, TopicMerge } from '@/domain/forum/feed';
+import { mapChanged } from '@/domain/forum/mapChanged';
 import type { ReaderView } from '@/domain/reader/readerRecordState';
 import { applyFeedTopicUpdate } from '@/sources/feedRead';
 import { YAOHUO_CATEGORIES } from '@/domain/forum/yaohuoCategories';
@@ -148,38 +148,34 @@ function validateFeedPage(source: FeedSource, pageParam: FeedPageParam, response
   return { ...response, ...pageParam, errors };
 }
 
-function mergeFeedPages(pages: FeedPage[], source: FeedSource) {
-  const lastPage = pages.at(-1);
-  if (!lastPage) return { errors: {} as SourceErrors, hasMore: false, items: [], nextPage: null };
-  const merged = mergeTopics([], pages.length === 1 ? lastPage.items : pages.flatMap((page) => page.items));
-  const hasUpdates = pages.some((page) => Boolean(page.topicUpdates?.length));
-  let items = merged;
-  if (hasUpdates && merged.length) {
-    const indexByKey = new Map<string, number>();
-    merged.forEach((topic, index) => {
-      indexByKey.set(topicKey(topic), index);
-    });
-    let updated: Topic[] | undefined;
-    for (const page of pages) {
-      for (const update of page.topicUpdates || []) {
-        const index = indexByKey.get(topicKey(update));
-        if (index === undefined) continue;
-        const current = (updated ?? merged)[index]!;
-        const next = applyFeedTopicUpdate(current, update);
-        if (next === current) continue;
-        updated ??= [...merged];
-        updated[index] = next;
-      }
-    }
-    if (updated) {
-      items = source === 'all' ? updated.filter((topic) => topic.pinned !== true) : updated;
+function selectedLinuxDoTopicIds(pages: readonly FeedPage[]) {
+  const ids = new Set<string>();
+  for (const page of pages) {
+    for (const topic of page.items) {
+      if (topic.source === 'linuxdo') ids.add(topic.id);
     }
   }
-  return {
-    ...lastPage,
-    errors: pages.reduce<SourceErrors>((errors, page) => ({ ...errors, ...page.errors }), {}),
-    items
-  };
+  return ids;
+}
+
+function mergeFeedPages(pages: readonly FeedPage[], source: FeedSource) {
+  const merged = new TopicMerge();
+  const errors: SourceErrors = {};
+  for (const page of pages) {
+    merged.append(page.items);
+    Object.assign(errors, page.errors);
+  }
+
+  // Updates may refer to a topic that arrives on a later page.
+  let changed = false;
+  for (const page of pages) {
+    if (!page.topicUpdates) continue;
+    for (const update of page.topicUpdates) {
+      if (merged.update(update, applyFeedTopicUpdate)) changed = true;
+    }
+  }
+  const items = changed && source === 'all' ? merged.items.filter((topic) => topic.pinned !== true) : merged.items;
+  return { errors, items };
 }
 
 function safeFeedSnapshot(previous: FeedSnapshot | undefined, current: FeedRead) {
@@ -394,17 +390,17 @@ export function useFeedController({
       sourceCategoriesQuery.isError
     ]
   );
-  const feedCategories = useMemo(
-    () =>
-      enabledFeedSources.reduce((current, source) => {
-        const plan = readGateway.getReadPlan(source, 'categories');
-        const cached = queryClient.getQueryData<CategoriesResponse>(
-          forumQueryKeys.categories(source, sessionEpochs, undefined, plan.cacheScope)
-        );
-        return cached?.items.length ? mergeCategories(current, cached.items) : current;
-      }, categories),
-    [categories, enabledFeedSources, queryClient, readGateway, sessionEpochs]
-  );
+  const feedCategories = useMemo(() => {
+    const groups: Category[][] = [];
+    for (const source of enabledFeedSources) {
+      const plan = readGateway.getReadPlan(source, 'categories');
+      const cached = queryClient.getQueryData<CategoriesResponse>(
+        forumQueryKeys.categories(source, sessionEpochs, undefined, plan.cacheScope)
+      );
+      if (cached?.items.length) groups.push(cached.items);
+    }
+    return groups.length ? mergeCategories(categories, ...groups) : categories;
+  }, [categories, enabledFeedSources, queryClient, readGateway, sessionEpochs]);
 
   const [feedSnapshot, setFeedSnapshot] = useState<FeedSnapshot>();
   const feedQueryHash = hashKey(feedQueryKey);
@@ -473,15 +469,13 @@ export function useFeedController({
           {
             plan: feedRead.plan,
             trace,
-            ...(pageParam.page > 1
-              ? {
-                  hasSelectedFeedTopic: (id: string) =>
-                    queryClient
-                      .getQueryData<InfiniteData<FeedPage, FeedPageParam>>(feedQueryKey)
-                      ?.pages.some((page) => page.items.some((item) => item.source === 'linuxdo' && item.id === id)) ===
-                    true
-                }
-              : {}),
+            getSelectedFeedTopicIds:
+              pageParam.page > 1
+                ? () =>
+                    selectedLinuxDoTopicIds(
+                      queryClient.getQueryData<InfiniteData<FeedPage>>(feedQueryKey)?.pages ?? emptyFeedPages
+                    )
+                : undefined,
             ...(pageParam.page === 1 && !queryClient.getQueryData(feedQueryKey)
               ? {
                   onProgress: (response: FeedResponse) => {
@@ -635,29 +629,27 @@ export function useFeedController({
   const filterFavorites = appliedReadingFilter === 'favorite' ? readerData.favorites : emptyMembership;
   const filterHistory =
     appliedReadingFilter === 'read' || appliedReadingFilter === 'unread' ? readerData.history : emptyMembership;
-  const yaohuoCategoryNames = useMemo(
-    () =>
-      new Map(
-        feedCategories
-          .filter((category) => category.source === 'yaohuo')
-          .map((category) => [category.id, category.name])
-      ),
-    [feedCategories]
-  );
-  const shownFeedItems = useMemo(
-    () =>
-      applyFeedFilter(
-        activeFeedState.items,
-        { favorites: filterFavorites, history: filterHistory },
-        appliedReadingFilter,
-        serverReading
-      ).map((topic) => {
-        const name =
-          topic.source === 'yaohuo' && topic.categoryId ? yaohuoCategoryNames.get(topic.categoryId) : undefined;
-        return name && name !== topic.category ? { ...topic, category: name } : topic;
-      }),
-    [activeFeedState.items, appliedReadingFilter, filterFavorites, filterHistory, serverReading, yaohuoCategoryNames]
-  );
+  const yaohuoCategoryNames = useMemo(() => {
+    const names = new Map<string, string>();
+    for (const category of feedCategories) {
+      if (category.source === 'yaohuo') names.set(category.id, category.name);
+    }
+    return names;
+  }, [feedCategories]);
+  const shownFeedItems = useMemo(() => {
+    const filtered = applyFeedFilter(
+      activeFeedState.items,
+      { favorites: filterFavorites, history: filterHistory },
+      appliedReadingFilter,
+      serverReading
+    );
+    if (!yaohuoCategoryNames.size) return filtered;
+    return mapChanged(filtered, (topic) => {
+      const name =
+        topic.source === 'yaohuo' && topic.categoryId ? yaohuoCategoryNames.get(topic.categoryId) : undefined;
+      return name && name !== topic.category ? { ...topic, category: name } : topic;
+    });
+  }, [activeFeedState.items, appliedReadingFilter, filterFavorites, filterHistory, serverReading, yaohuoCategoryNames]);
   const activeLinuxDo =
     feedSource !== 'all' || !feedSourceRequestEnabled
       ? undefined

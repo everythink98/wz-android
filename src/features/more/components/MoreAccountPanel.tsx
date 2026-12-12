@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { type ReactNode, useEffect, useState } from 'react';
 import { Activity } from 'lucide-react-native';
 import type { AccountCenterCommand } from '@/domain/session/accountCenter';
 import {
@@ -118,7 +118,7 @@ export function MoreAccountPanel({
   }, [site, selectedSite, runtime.enabledSessionSources]);
   const session = sessions[site];
   const currentUser = session.currentUser;
-  const siteOwner = `${site}:${session.currentUser?.id ?? 'anonymous'}`;
+  const siteOwner = `${site}:${currentUser?.id ?? 'anonymous'}`;
   if (levelDetails.kind === 'collapsed' && levelDetails.owner !== siteOwner) setLevelDetails({ kind: 'unvisited' });
   const linuxDoLevelContentVisited =
     linuxDoLevelExpanded || (levelDetails.kind === 'collapsed' && levelDetails.owner === siteOwner);
@@ -194,13 +194,61 @@ export function MoreAccountPanel({
     refreshLinuxDoLevel
   ]);
 
-  const linuxDoLevelMeta = !linuxDoSession.canWrite
-    ? '登录后查看'
-    : linuxDoLevelProfile
-      ? formatDiscourseLevelHeading(linuxDoLevelProfile)
-      : linuxDoLevelBusy
-        ? '读取中'
-        : linuxDoLevelError || '点击读取';
+  let siteContent: ReactNode = null;
+  if (site === 'nodeseek' && nodeSeekEnabled && session.canWrite) {
+    siteContent = (
+      <NodeSeekAttendancePanel
+        board={data.board}
+        busy={runtime.center.nodeSeek.busy}
+        loading={data.boardBusy}
+        error={data.boardError}
+        state={runtime.center.nodeSeek.state}
+        styles={screenStyles}
+        onCheckIn={(random) => void runtime.center.nodeSeek.checkIn(random)}
+        onRefresh={() => void data.retryAttendance()}
+      />
+    );
+  } else if (site === 'linuxdo' && linuxDoEnabled) {
+    let levelValue: string;
+    if (linuxDoLevelExpanded && linuxDoLevelProfile) levelValue = '';
+    else if (!linuxDoSession.canWrite) levelValue = '登录后查看';
+    else if (linuxDoLevelProfile) levelValue = formatDiscourseLevelHeading(linuxDoLevelProfile);
+    else levelValue = linuxDoLevelBusy ? '读取中' : linuxDoLevelError || '点击读取';
+
+    siteContent = (
+      <>
+        <MenuButton
+          icon={Activity}
+          label="linux.do 等级"
+          value={levelValue}
+          expanded={linuxDoLevelExpanded}
+          onPress={() => {
+            setLevelDetails((current) =>
+              current.kind === 'expanded' ? { kind: 'collapsed', owner: siteOwner } : { kind: 'expanded' }
+            );
+          }}
+        />
+        <ExpandableContent expanded={linuxDoLevelExpanded} style={screenStyles.stack}>
+          {linuxDoLevelContentVisited ? (
+            <LinuxDoLevelPanel
+              key={`${linuxDoSession.currentUser?.id ?? 'anonymous'}:${runtime.read.sessionEpochs.linuxdo}`}
+              active={dataActive && linuxDoLevelExpanded}
+              busy={linuxDoLevelBusy}
+              error={linuxDoLevelError}
+              siteSession={linuxDoSession}
+              profile={linuxDoLevelProfile}
+              styles={screenStyles}
+              theme={theme}
+              onOpenLogin={() => {
+                void runtime.center.command({ type: 'open-login', site: 'linuxdo' });
+              }}
+              onRefresh={() => void refreshLinuxDoLevel()}
+            />
+          ) : null}
+        </ExpandableContent>
+      </>
+    );
+  }
 
   return (
     <AccountCenterPanel
@@ -246,72 +294,25 @@ export function MoreAccountPanel({
       pendingFillSite={runtime.center.credentials.pendingFillSite}
       nodeSeekUserId={nodeSeekEnabled ? nodeSeekUserIdForSession(sessions.nodeseek) : null}
       sessions={sessions}
-      siteContent={{
-        nodeseek:
-          nodeSeekEnabled && sessions.nodeseek.canWrite ? (
-            <NodeSeekAttendancePanel
-              board={data.board}
-              busy={runtime.center.nodeSeek.busy}
-              loading={data.boardBusy}
-              error={data.boardError}
-              state={runtime.center.nodeSeek.state}
-              styles={screenStyles}
-              onCheckIn={(random) => void runtime.center.nodeSeek.checkIn(random)}
-              onRefresh={() => void data.retryAttendance()}
-            />
-          ) : null,
-        linuxdo: linuxDoEnabled ? (
-          <>
-            <MenuButton
-              icon={Activity}
-              label="linux.do 等级"
-              value={linuxDoLevelExpanded && linuxDoLevelProfile ? '' : linuxDoLevelMeta}
-              expanded={linuxDoLevelExpanded}
-              onPress={() => {
-                setLevelDetails((current) =>
-                  current.kind === 'expanded' ? { kind: 'collapsed', owner: siteOwner } : { kind: 'expanded' }
-                );
-              }}
-            />
-            <ExpandableContent expanded={linuxDoLevelExpanded} style={screenStyles.stack}>
-              {linuxDoLevelContentVisited ? (
-                <LinuxDoLevelPanel
-                  key={`${linuxDoSession.currentUser?.id ?? 'anonymous'}:${runtime.read.sessionEpochs.linuxdo}`}
-                  active={dataActive && linuxDoLevelExpanded}
-                  busy={linuxDoLevelBusy}
-                  error={linuxDoLevelError}
-                  siteSession={linuxDoSession}
-                  profile={linuxDoLevelProfile}
-                  styles={screenStyles}
-                  theme={theme}
-                  onOpenLogin={() => {
-                    void runtime.center.command({ type: 'open-login', site: 'linuxdo' });
-                  }}
-                  onRefresh={() => void refreshLinuxDoLevel()}
-                />
-              ) : null}
-            </ExpandableContent>
-          </>
-        ) : null,
-        yaohuo: yaohuoEnabled ? null : undefined
-      }}
+      siteContent={{ [site]: siteContent }}
       siteSettings={{
-        nodeseek: nodeSeekEnabled
-          ? (active) => (
-              <NodeSeekServicesPanel
-                active={active}
-                apiKeyAuthorized={runtime.center.nodeImageKey.authorized}
-                apiKeyBusy={runtime.center.nodeImageKey.busy}
-                apiKeySaved={runtime.center.nodeImageKey.saved}
-                recoveryThreshold={nodeSeekRecoveryThreshold}
-                theme={theme}
-                onAuthorizeApiKey={() => void runtime.center.nodeImageKey.authorize()}
-                onClearApiKey={() => void runtime.center.nodeImageKey.clear()}
-                onRecoveryThresholdChange={onNodeSeekRecoveryThresholdChange}
-                onSaveApiKey={runtime.center.nodeImageKey.save}
-              />
-            )
-          : undefined
+        nodeseek:
+          site === 'nodeseek' && nodeSeekEnabled
+            ? (active) => (
+                <NodeSeekServicesPanel
+                  active={active}
+                  apiKeyAuthorized={runtime.center.nodeImageKey.authorized}
+                  apiKeyBusy={runtime.center.nodeImageKey.busy}
+                  apiKeySaved={runtime.center.nodeImageKey.saved}
+                  recoveryThreshold={nodeSeekRecoveryThreshold}
+                  theme={theme}
+                  onAuthorizeApiKey={() => void runtime.center.nodeImageKey.authorize()}
+                  onClearApiKey={() => void runtime.center.nodeImageKey.clear()}
+                  onRecoveryThresholdChange={onNodeSeekRecoveryThresholdChange}
+                  onSaveApiKey={runtime.center.nodeImageKey.save}
+                />
+              )
+            : undefined
       }}
       statusBusy={
         runtime.read.statusBusy ||

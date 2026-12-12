@@ -4,19 +4,11 @@ import type { LucideIcon } from 'lucide-react-native';
 import { TouchableRipple } from 'react-native-paper';
 import { ScrollView } from 'react-native-gesture-handler';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import {
-  createUiFontSizer,
-  readerRadii,
-  type ReaderStyleSettings,
-  fontFamilyValue,
-  type ReaderTheme,
-  textSizeStyle
-} from '@/ui/theme/tokens';
+import { createUiTypography, readerRadii, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
 import { TOUCH_HIT_SLOP } from './touchTarget';
 
 function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const fontFamily = fontFamilyValue(settings.uiFontFamily);
-  const fontSize = createUiFontSizer(settings);
+  const ui = createUiTypography(settings);
   const selectedColor = theme.dark ? theme.primary : theme.primaryStrong;
   return StyleSheet.create({
     pillRail: { gap: 2, paddingRight: 0, paddingVertical: 0 },
@@ -43,9 +35,9 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     },
     pillText: {
       color: theme.muted,
-      fontFamily,
-      fontSize: fontSize(11),
-      lineHeight: fontSize(16),
+      fontFamily: ui.fontFamily,
+      fontSize: ui.size(11),
+      lineHeight: ui.size(16),
       includeFontPadding: false,
       fontWeight: '500'
     },
@@ -73,9 +65,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     stackSegment: { justifyContent: 'flex-start', paddingHorizontal: 13 },
     segmentActive: { backgroundColor: theme.surface },
     segmentText: {
-      color: theme.muted,
-      fontFamily,
-      ...textSizeStyle(fontSize(13), fontSize(18)),
+      ...ui.text(theme.muted, 13, 18),
       textAlign: 'center',
       flexShrink: 1,
       fontWeight: '500'
@@ -97,9 +87,9 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     subtabActive: { borderBottomColor: selectedColor },
     subtabText: {
       color: theme.muted,
-      fontFamily,
-      fontSize: fontSize(12),
-      lineHeight: fontSize(16),
+      fontFamily: ui.fontFamily,
+      fontSize: ui.size(12),
+      lineHeight: ui.size(16),
       includeFontPadding: false,
       fontWeight: '500'
     },
@@ -121,16 +111,16 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     tabActive: { borderBottomColor: selectedColor },
     tabText: {
       color: theme.muted,
-      fontFamily,
-      fontSize: fontSize(13),
-      lineHeight: fontSize(18),
+      fontFamily: ui.fontFamily,
+      fontSize: ui.size(13),
+      lineHeight: ui.size(18),
       includeFontPadding: false,
       fontWeight: '500',
       textAlign: 'center'
     },
     tabTextActive: { color: selectedColor, fontWeight: '600' },
     settingGroup: { gap: 7 },
-    panelTitle: { color: theme.ink, fontFamily, ...textSizeStyle(fontSize(15)), fontWeight: '600' }
+    panelTitle: { ...ui.text(theme.ink, 15), fontWeight: '600' }
   });
 }
 

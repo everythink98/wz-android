@@ -1,15 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { dateTime } from './presentation';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
-import { applyFeedFilter, balanceTopicsBySource, mergeTopics, searchExpressionText } from './feed';
+import { applyFeedFilter, balanceTopicsBySource, mergeTopics } from './feed';
 import type { Topic } from './models';
 
 describe('Android feed logic helpers', () => {
-  it('keeps both the linux.do nickname and account searchable for local exclusion terms', () => {
-    const text = searchExpressionText({ ...topic, source: 'linuxdo', author: '山月', authorId: 'reader_one' });
-    expect(text).toContain('山月');
-    expect(text).toContain('reader_one');
-  });
   const topic: Topic = {
     source: 'nodeseek',
     id: '1',
@@ -151,6 +146,19 @@ describe('Android feed logic helpers', () => {
     expect(externalA.duplicateSources).toBeUndefined();
     expect(merged[0]).not.toBe(externalA);
     expect(merged[0].duplicateSources).toEqual(['NodeSeek']);
+  });
+
+  it('keeps a folded cross-site link from changing the visible topic or consuming another row', () => {
+    const visible: Topic = { ...topic, source: 'v2ex', url: 'https://example.com/shared' };
+    const folded = { ...topic, url: '  https://EXAMPLE.com/shared ' };
+    const accessRequirement = { type: 'level' as const, label: '需等级', detail: 'Lv5' };
+    const later = { ...folded, url: 'https://example.com/updated', accessRequirement };
+    const independent = { ...later, id: '2' };
+
+    expect(mergeTopics([visible], [folded, later, independent])).toEqual([
+      { ...visible, duplicateSources: ['NodeSeek'] },
+      independent
+    ]);
   });
 
   it('keeps first-seen order while consolidating cross-page identity, access, and external-link duplicates', () => {

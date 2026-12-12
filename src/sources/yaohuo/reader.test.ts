@@ -23,6 +23,32 @@ function parseReplies(html: string, options?: Parameters<typeof parseYaohuoRepli
 }
 
 describe('Android direct yaohuo API', () => {
+  it('keeps unnumbered rows in place and resolves authors outside the compiled reply window', async () => {
+    const compiler = await import('@/domain/forum/topicContentSplit');
+    const prepare = vi.spyOn(compiler, 'prepareSanitizedForumContent');
+    try {
+      const result = parseReplies(
+        '<div class="line1" data-floor="9"><span class="renick"><a href="/userinfo.aspx?touserid=7">Alice</a></span><span class="retext">outside</span></div>' +
+          '<div class="line2"><span class="retext">unknown floor</span></div>' +
+          '<div class="line1" data-floor="3"><span class="reother"><a href="?tofloor=9">回复</a></span><span class="retext">first</span></div>',
+        { limit: 2 }
+      );
+      expect(result.confirmedFloors).toEqual([9, 3]);
+      expect(result.items).toMatchObject([
+        { floor: 3, contentHtml: 'first', replyTarget: { floor: 9, author: { name: 'Alice', id: '7' } } },
+        { floor: undefined, contentHtml: 'unknown floor' }
+      ]);
+      expect(sourceDiagnosticSummary(result)).toMatchObject({
+        candidateCount: 3,
+        droppedCount: 1,
+        missingFloorCount: 1
+      });
+      expect(prepare).toHaveBeenCalledTimes(2);
+    } finally {
+      prepare.mockRestore();
+    }
+  });
+
   it('does not use body links or bracketed numbers as reply author and floor metadata', () => {
     const result = parseReplies(
       '<div class="line1"><span class="renick"><a href="/userinfo.aspx?touserid=7">Alice</a></span><span class="retext">正文 [2026] <a href="/userinfo.aspx?touserid=21">Bob</a></span></div>'
@@ -141,6 +167,8 @@ describe('Android direct yaohuo API', () => {
             ? await getYaohuoFeedDirect({ yaohuoFetcher })
             : await searchYaohuoDirect({ query: '主题', yaohuoFetcher });
         expect(result.items.map((item) => item.id)).toEqual(ids);
+        expect(result.items.map((item) => item.title)).toEqual(ids.map((id) => `主题 ${id}`));
+        expect(parse).toHaveBeenCalledTimes(1);
       }
       expect(parse.mock.calls.filter(([input]) => input === html).length).toBeLessThanOrEqual(1);
       expect(visibleText.mock.calls.filter(([input]) => input === html).length).toBeLessThanOrEqual(1);

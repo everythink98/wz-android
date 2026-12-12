@@ -91,7 +91,7 @@ export function isPreviewableImageUrl(url: unknown): boolean {
 }
 
 export function pictureLinkOpensPreview(href: string, image: Record<string, string>, lightbox: boolean) {
-  if (!isAllowedActiveImageSource(href)) return false;
+  if (!isAllowedActiveImageSource(normalizeImagePreviewUrl(href))) return false;
   if (
     lightbox ||
     isPreviewableImageUrl(href) ||
@@ -100,7 +100,10 @@ export function pictureLinkOpensPreview(href: string, image: Record<string, stri
     href === selectImageOriginalSource(image)
   )
     return true;
-  return srcsetImageUrlsFromCandidates(parseSrcsetCandidates(image.srcset || '')).includes(href);
+  return (
+    parseSrcsetCandidates(image.srcset || '').some((candidate) => srcsetUrl(candidate) === href) &&
+    isAllowedPreviewImageSource(href)
+  );
 }
 
 export function prepareImagePreviewCatalog(
@@ -109,10 +112,11 @@ export function prepareImagePreviewCatalog(
   pixelRatio: number,
   previous?: PreparedImagePreviewCatalog
 ): PreparedImagePreviewCatalog {
-  const retained =
-    previous?.contentWidth === contentWidth && previous.pixelRatio === pixelRatio
-      ? new Map(previous.entries.map((entry) => [entry.descriptor, entry]))
-      : undefined;
+  let retained: Map<ForumImagePreviewDescriptor, PreparedImagePreviewCatalog['entries'][number]> | undefined;
+  if (previous?.contentWidth === contentWidth && previous.pixelRatio === pixelRatio) {
+    retained = new Map();
+    for (const entry of previous.entries) retained.set(entry.descriptor, entry);
+  }
   return {
     contentWidth,
     pixelRatio,
@@ -131,39 +135,25 @@ function imagePreviewEntryFromDescriptor(
   contentWidth: number,
   pixelRatio: number
 ): ImagePreviewEntry | null {
-  const sourceSet = String(descriptor.sourceSet || '');
-  const sourceSetCandidates = parseSrcsetCandidates(sourceSet);
+  const candidates = descriptor.sourceSet ? parseSrcsetCandidates(descriptor.sourceSet) : [];
   const displaySize = imageDisplaySize(descriptor.width, descriptor.height);
-  const displayUri = firstPreparedPreviewImageSource([
-    selectResponsiveSrcsetImageUrlFromCandidates(sourceSetCandidates, contentWidth, pixelRatio),
-    descriptor.source,
-    descriptor.dataSource,
-    descriptor.dataOriginal,
-    descriptor.originalSource,
-    descriptor.lightboxOriginal
-  ]);
-  const originalUri = firstPreparedPreviewImageSource([
-    descriptor.lightboxOriginal,
-    descriptor.originalSource,
-    descriptor.dataOriginal,
-    bestSrcsetImageUrlFromCandidates(sourceSetCandidates, (url) =>
-      isPreparedPreviewImageSource(normalizeImagePreviewUrl(url))
-    ),
-    descriptor.dataSource,
-    displayUri,
-    descriptor.source
-  ]);
+  const source = previewSource(descriptor.source);
+  const dataSource = previewSource(descriptor.dataSource);
+  const dataOriginal = previewSource(descriptor.dataOriginal);
+  const originalSource = previewSource(descriptor.originalSource);
+  const lightboxOriginal = previewSource(descriptor.lightboxOriginal);
+  const responsive = previewSource(selectResponsiveSrcsetImageUrlFromCandidates(candidates, contentWidth, pixelRatio));
+  const displayUri = responsive || source || dataSource || dataOriginal || originalSource || lightboxOriginal;
+  const originalUri =
+    lightboxOriginal || originalSource || dataOriginal || bestPreviewSource(candidates) || dataSource || displayUri;
   if (!originalUri) return null;
-  const aliases = [
-    displayUri || originalUri,
-    originalUri,
-    descriptor.lightboxOriginal,
-    descriptor.originalSource,
-    ...srcsetImageUrlsFromCandidates(sourceSetCandidates),
-    descriptor.dataOriginal,
-    descriptor.dataSource,
-    descriptor.source
-  ];
+  const aliases = new Set([displayUri || originalUri, originalUri, lightboxOriginal, originalSource]);
+  for (const candidate of candidates) {
+    const url = srcsetUrl(candidate);
+    if (!aliases.has(url) && isAllowedPreviewImageSource(url)) aliases.add(previewSource(url));
+  }
+  aliases.add(dataOriginal).add(dataSource).add(source);
+  aliases.delete('');
   return {
     item: {
       displayUri: displayUri || originalUri,
@@ -173,9 +163,7 @@ function imagePreviewEntryFromDescriptor(
       ...(displaySize ? { displaySize } : {}),
       ...(descriptor.referrerPolicy ? { referrerPolicy: descriptor.referrerPolicy } : {})
     },
-    aliases: [
-      ...new Set(aliases.map((url) => normalizeImagePreviewUrl(url || '')).filter(isPreparedPreviewImageSource))
-    ]
+    aliases: [...aliases]
   };
 }
 
@@ -214,9 +202,11 @@ export function projectImagePreviewCatalog(
       items[itemIndex].readingOrigin?.floor !== item.readingOrigin?.floor
     ) {
       // A shared image cannot identify which post the user opened it from.
-      items[itemIndex] = { ...items[itemIndex], readingOrigin: undefined };
+      items[itemIndex].readingOrigin = undefined;
     }
-    for (const url of aliases) itemIndexBySourceUrl.set(registerIdentity(url, item.referrerPolicy), itemIndex);
+    for (const url of aliases) {
+      if (url !== item.originalUri) itemIndexBySourceUrl.set(registerIdentity(url, item.referrerPolicy), itemIndex);
+    }
   }
   return {
     items,
@@ -330,16 +320,15 @@ function imageDisplaySize(rawWidth = '', rawHeight = ''): ImageDisplaySize | und
   return width > 0 && height > 0 ? { width, height } : undefined;
 }
 
-function isPreparedPreviewImageSource(clean: string) {
-  return !isKnownPlaceholderImageUrl(clean) && (/^https?:\/\//i.test(clean) || isAllowedDataImageUrl(clean));
+function previewSource(value?: string) {
+  if (!value) return '';
+  const url = normalizeImagePreviewUrl(value);
+  return !isKnownPlaceholderImageUrl(url) && (/^https?:\/\//i.test(url) || isAllowedDataImageUrl(url)) ? url : '';
 }
 
-function firstPreparedPreviewImageSource(urls: readonly (string | undefined)[]) {
-  for (const url of urls) {
-    const clean = normalizeImagePreviewUrl(url || '');
-    if (isPreparedPreviewImageSource(clean)) return clean;
-  }
-  return '';
+function bestPreviewSource(candidates: readonly string[]) {
+  if (!candidates.length) return '';
+  return normalizeImagePreviewUrl(bestSrcsetImageUrlFromCandidates(candidates, (url) => Boolean(previewSource(url))));
 }
 
 function isKnownPlaceholderImageUrl(clean: string) {
@@ -349,7 +338,8 @@ function isKnownPlaceholderImageUrl(clean: string) {
   ) {
     return true;
   }
-  const basename = clean.split(/[?#]/)[0].split('/').pop() || '';
+  const path = clean.split(/[?#]/, 1)[0];
+  const basename = path.slice(path.lastIndexOf('/') + 1);
   return /^(?:blank|spacer|transparent)(?:[-_.@].*)?\.(?:gif|png|webp)$/i.test(basename);
 }
 
@@ -357,20 +347,17 @@ function isAllowedPreviewImageSource(url: string) {
   const clean = normalizeImagePreviewUrl(url);
   return (
     Boolean(clean) &&
-    (isHttpOrHttpsUrl(clean) || clean.startsWith('/') || clean.startsWith('//') || isPreviewableImageUrl(clean)) &&
+    (isHttpOrHttpsUrl(clean) || clean.startsWith('/') || isPreviewableImageUrl(clean)) &&
     (!/^data:image\//i.test(clean) || isAllowedDataImageUrl(clean))
   );
 }
 
-function isAllowedActiveImageSource(url: string) {
-  const clean = normalizeImagePreviewUrl(url);
+function isAllowedActiveImageSource(clean: string) {
   return isHttpOrHttpsUrl(clean) || isAllowedDataImageUrl(clean);
 }
 
-function srcsetImageUrlsFromCandidates(candidates: readonly string[]) {
-  return candidates
-    .map((candidate) => (candidate.trim().split(/\s+/)[0] || '').trim())
-    .filter(isAllowedPreviewImageSource);
+function srcsetUrl(candidate: string) {
+  return candidate.trim().split(/\s+/, 1)[0];
 }
 
 type ResponsiveSrcsetCandidate = {

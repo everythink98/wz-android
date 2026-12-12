@@ -105,14 +105,17 @@ async function settleAndroidPermissionRequest(request: AndroidPermissionRequest,
   return system;
 }
 
-function confirmedIdentity(source: NotificationSource, sessions: SiteSessionViewModels) {
+function notificationIdentity(source: NotificationSource, sessions: SiteSessionViewModels, state: NotificationState) {
   const session = sessions[source];
+  if (session.identityTrust === 'unknown') return state.sources[source].identityKey;
   const userId = String(session.currentUser?.id || '').trim();
   return session.isLoggedIn && session.identityTrust === 'confirmed' && userId ? `${source}:${userId}` : undefined;
 }
 
-function identityNeedsTrustedFallback(source: NotificationSource, sessions: SiteSessionViewModels) {
-  return sessions[source].identityTrust === 'unknown';
+// Keep lifecycle effects stable when a render recreates the same ordered selection.
+function useOrderedSources(sources: readonly NotificationSource[]) {
+  const key = sources.join('|');
+  return useMemo(() => ({ key, sources: key ? (key.split('|') as NotificationSource[]) : [] }), [key]);
 }
 
 type NotificationIdentities = Partial<Record<NotificationSource, string>>;
@@ -197,24 +200,14 @@ export function useNotificationsRuntime({
   sessionEpochs: ForumSessionEpochs;
   sessions: SiteSessionViewModels;
 }) {
-  const committedSourceOrder = (committedNotificationSources?.enabled ?? enabledNotificationSources).join('|');
+  const { key: committedSourceOrder, sources: committedSources } = useOrderedSources(
+    committedNotificationSources?.enabled ?? enabledNotificationSources
+  );
   const disableCounts = committedNotificationSources?.disableCounts;
   const previousDisableCounts = useRef(disableCounts);
-  const committedSources = useMemo(
-    () => (committedSourceOrder ? (committedSourceOrder.split('|') as NotificationSource[]) : []),
-    [committedSourceOrder]
-  );
-  const enabledSourceOrder = enabledNotificationSources.join('|');
-  const enabledSources = useMemo(
-    () => (enabledSourceOrder ? (enabledSourceOrder.split('|') as NotificationSource[]) : []),
-    [enabledSourceOrder]
-  );
-  const enabledSourcesKey = notificationSources
-    .filter((source) => enabledSources.includes(source) && committedSources.includes(source))
-    .join('|');
-  const enabledNetworkSources = useMemo(
-    () => (enabledSourcesKey ? (enabledSourcesKey.split('|') as NotificationSource[]) : []),
-    [enabledSourcesKey]
+  const { sources: enabledSources } = useOrderedSources(enabledNotificationSources);
+  const { key: enabledSourcesKey, sources: enabledNetworkSources } = useOrderedSources(
+    notificationSources.filter((source) => enabledSources.includes(source) && committedSources.includes(source))
   );
   const enabledSourcesRef = useRef<readonly NotificationSource[]>(enabledSources);
   const contentSourcesReadyRef = useRef(contentSourcesReady);
@@ -341,8 +334,9 @@ export function useNotificationsRuntime({
       sourceIsOperational
     ]
   );
-  const stateRef = useRef<NotificationState>(defaultNotificationState());
-  const identityWritesRef = useRef(new Map<NotificationSource, Promise<NotificationState>>());
+  const [state, setState] = useState(defaultNotificationState);
+  const stateRef = useRef(state);
+  const [identityWrites] = useState(() => new Map<NotificationSource, Promise<NotificationState>>());
   const [bootstrap] = useState(createNotificationBootstrap);
   const { storage, permission } = useSyncExternalStore(bootstrap.subscribe, bootstrap.getSnapshot);
   const ready = storage === 'restored';
@@ -351,18 +345,15 @@ export function useNotificationsRuntime({
   const [foregroundDeliveries] = useState(createNotificationForegroundDeliveries);
   const snapshotResultRevisionRef = useRef(0);
   const [openIntent] = useState(createNotificationOpenIntent);
-  const [state, setState] = useState(stateRef.current);
   const [centerVisible, setCenterVisible]: [boolean, (visible: boolean) => void] = useState(false);
   const [backgroundError, setBackgroundError] = useState('');
   const runtimeReady = ready && contentSourcesReady;
-  const operationalSourcesKey = runtimeReady
-    ? enabledNetworkSources
-        .filter((source) => notificationSourceCleanupSettled(sourceLifecycleSnapshot, loadedLifecycles, source))
-        .join('|')
-    : '';
-  const operationalSources = useMemo(
-    () => (operationalSourcesKey ? (operationalSourcesKey.split('|') as NotificationSource[]) : []),
-    [operationalSourcesKey]
+  const { sources: operationalSources } = useOrderedSources(
+    runtimeReady
+      ? enabledNetworkSources.filter((source) =>
+          notificationSourceCleanupSettled(sourceLifecycleSnapshot, loadedLifecycles, source)
+        )
+      : []
   );
 
   useLayoutEffect(() => {
@@ -584,16 +575,10 @@ export function useNotificationsRuntime({
     if (ready) retryDisabledDigests();
   }, [ready, retryDisabledDigests]);
 
-  const nodeseekIdentity = identityNeedsTrustedFallback('nodeseek', sessions)
-    ? state.sources.nodeseek.identityKey
-    : confirmedIdentity('nodeseek', sessions);
-  const linuxdoIdentity = identityNeedsTrustedFallback('linuxdo', sessions)
-    ? state.sources.linuxdo.identityKey
-    : confirmedIdentity('linuxdo', sessions);
-  const yaohuoIdentity = identityNeedsTrustedFallback('yaohuo', sessions)
-    ? state.sources.yaohuo.identityKey
-    : confirmedIdentity('yaohuo', sessions);
-  const identityKeys = useMemo<Partial<Record<NotificationSource, string>>>(
+  const nodeseekIdentity = notificationIdentity('nodeseek', sessions, state);
+  const linuxdoIdentity = notificationIdentity('linuxdo', sessions, state);
+  const yaohuoIdentity = notificationIdentity('yaohuo', sessions, state);
+  const identityKeys = useMemo<NotificationIdentities>(
     () => ({
       nodeseek: nodeseekIdentity,
       linuxdo: linuxdoIdentity,
@@ -617,12 +602,8 @@ export function useNotificationsRuntime({
     if (allowed && !blocked && privateAccessAllowed(source, identity, 'settled-session'))
       deliveryIdentities[source] = identity;
   }
-  const activeSourceSignature = observedSources.join('|');
   useCommitRefValue(deliveryIdentitiesRef, deliveryIdentities);
-  const activeNetworkSources = useMemo(
-    () => (activeSourceSignature ? (activeSourceSignature.split('|') as NotificationSource[]) : []),
-    [activeSourceSignature]
-  );
+  const { sources: activeNetworkSources } = useOrderedSources(observedSources);
   const activeSources = useMemo(
     () => enabledSources.filter((source) => activeNetworkSources.includes(source)),
     [activeNetworkSources, enabledSources]
@@ -750,9 +731,8 @@ export function useNotificationsRuntime({
   useEffect(() => {
     if (!runtimeReady) return;
     let current = true;
-    const writes = identityWritesRef.current;
     const reconcile = async (source: NotificationSource) => {
-      const pending = writes.get(source);
+      const pending = identityWrites.get(source);
       let before = stateRef.current.sources[source];
       let previous = before;
       if (pending) {
@@ -771,7 +751,7 @@ export function useNotificationsRuntime({
         if (!current) return;
         before = stateRef.current.sources[source];
         const write = resetNotificationSourceIdentity(source, nextIdentity);
-        writes.set(source, write);
+        identityWrites.set(source, write);
         next = (await write).sources[source];
         if (!current) return;
       } else if (!pending) {
@@ -781,7 +761,7 @@ export function useNotificationsRuntime({
       const state = stateRef.current;
       const latest = sourceStateAfterRead(next, before, state.sources[source]);
       if (latest !== state.sources[source]) commitState({ ...state, sources: { ...state.sources, [source]: latest } });
-      writes.delete(source);
+      identityWrites.delete(source);
       appQueryClient.removeQueries({
         queryKey: forumQueryKeys.notifications(source),
         predicate: ({ queryKey }) =>
@@ -802,31 +782,37 @@ export function useNotificationsRuntime({
     return () => {
       current = false;
     };
-  }, [appActive, commitState, operationalSources, identityKeys, identitySignature, runtimeReady, syncBackground]);
+  }, [
+    appActive,
+    commitState,
+    identityWrites,
+    operationalSources,
+    identityKeys,
+    identitySignature,
+    runtimeReady,
+    syncBackground
+  ]);
 
   useEffect(() => {
     if (runtimeReady) void syncBackground();
   }, [eligibleSourcesKey, permission, runtimeReady, syncBackground]);
   const remoteQueryEnabled = runtimeReady && remoteReady && appActive;
-  const snapshotSourcesKey = activeNetworkSources
-    .filter((source) => state.sources[source].identityKey === identityKeys[source])
-    .join('|');
-  const snapshotSources = useMemo(
-    () => (snapshotSourcesKey ? (snapshotSourcesKey.split('|') as NotificationSource[]) : []),
-    [snapshotSourcesKey]
+  const { sources: snapshotSources } = useOrderedSources(
+    activeNetworkSources.filter((source) => state.sources[source].identityKey === identityKeys[source])
   );
   const snapshotQueries = useQueries({
     queries: snapshotSources.map((source) => {
       const identityKey = identityKeys[source]!;
       const epoch = sessionEpochs[source];
+      const paused = Boolean(getReadBlock(source));
       return {
         queryKey: forumQueryKeys.notificationSnapshot({ source, identityKey, sessionEpoch: epoch }),
         enabled: remoteQueryEnabled,
         // Each revision owns the exact lifecycle object captured when its read started.
         structuralSharing: false,
         staleTime: 0,
-        refetchOnMount: getReadBlock(source) ? false : ('always' as const),
-        refetchInterval: getReadBlock(source) ? false : centerVisible ? 60_000 : 300_000,
+        refetchOnMount: paused ? false : ('always' as const),
+        refetchInterval: paused ? false : centerVisible ? 60_000 : 300_000,
         refetchIntervalInBackground: false,
         queryFn: async ({ signal }: { signal: AbortSignal }) => {
           const blocked = getReadBlock(source);
@@ -885,15 +871,17 @@ export function useNotificationsRuntime({
   }, [remoteQueryEnabled, foregroundDeliveries]);
   const refetchSnapshots = useCallback(
     async (target?: NotificationSnapshotTarget, options?: { ifStale?: boolean }) => {
-      if (!mountedRef.current || !snapshotsRef.current.enabled) return [];
+      const snapshots = snapshotsRef.current;
+      if (!mountedRef.current || !snapshots.enabled) return [];
       const generation = foregroundDeliveries.generation;
-      const reads = snapshotsRef.current.sources.flatMap((source, index) => {
+      const reads = snapshots.sources.flatMap((source, index) => {
         const identityKey = identityKeysRef.current[source];
         const epoch = sessionEpochsRef.current[source];
-        const query = snapshotsRef.current.queries[index];
+        const query = snapshots.queries[index];
+        if (!identityKey || !query) return [];
         if (target && (source !== target.source || identityKey !== target.identityKey || epoch !== target.sessionEpoch))
           return [];
-        if (identityKey && options?.ifStale) {
+        if (options?.ifStale) {
           const state = appQueryClient.getQueryState(
             forumQueryKeys.notificationSnapshot({ source, identityKey, sessionEpoch: epoch })
           );
@@ -901,23 +889,13 @@ export function useNotificationsRuntime({
             state &&
             (state.fetchStatus !== 'idle' ||
               (state.status === 'success' &&
-                query?.data?.snapshot.total === 0 &&
+                query.data?.snapshot.total === 0 &&
                 !state.isInvalidated &&
                 Date.now() - state.dataUpdatedAt < 15_000))
           )
             return [];
         }
-        return identityKey && query
-          ? [
-              {
-                source,
-                identityKey,
-                epoch,
-                lifecycle: notificationSourceLifecycles.getSnapshot()[source],
-                query
-              }
-            ]
-          : [];
+        return [{ source, identityKey, epoch, lifecycle: notificationSourceLifecycles.getSnapshot()[source], query }];
       });
       // Initial loads otherwise share the pre-write promise, even with cancelRefetch.
       if (!options?.ifStale) {
@@ -1031,7 +1009,7 @@ export function useNotificationsRuntime({
     ]
   );
 
-  const handledSnapshotUpdateRef = useRef(new Map<string, number>());
+  const [handledSnapshotUpdates] = useState(() => new Map<string, number>());
   const snapshotCommitKey = snapshotQueries
     .map((query, index) => {
       const source = snapshotSources[index]!;
@@ -1051,8 +1029,8 @@ export function useNotificationsRuntime({
         privateAccessAllowedRef.current(source, identityKey, 'settled-session');
       if (!canCommit()) return [];
       const handledKey = `${source}\u0000${identityKey}`;
-      if (handledSnapshotUpdateRef.current.get(handledKey) === revision) return [];
-      handledSnapshotUpdateRef.current.set(handledKey, revision);
+      if (handledSnapshotUpdates.get(handledKey) === revision) return [];
+      handledSnapshotUpdates.set(handledKey, revision);
       if (result.delivery) {
         deliveries.push({
           ...result.delivery,
@@ -1087,6 +1065,7 @@ export function useNotificationsRuntime({
     if (writes.length) void Promise.allSettled(writes).then(() => runForegroundDelivery(deliveries));
   }, [
     commitState,
+    handledSnapshotUpdates,
     ownsSnapshot,
     privateAccessAllowedRef,
     runForegroundDelivery,

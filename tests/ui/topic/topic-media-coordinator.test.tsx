@@ -255,8 +255,6 @@ describe('TopicBodyMediaCoordinator', () => {
 
   it('keeps 2000 descriptors within four runs and one timer', async () => {
     jest.useFakeTimers();
-    let timeoutSpy: jest.SpiedFunction<typeof setTimeout> | undefined;
-    let valuesSpy: jest.SpiedFunction<typeof Map.prototype.values> | undefined;
     const leases: MediaLease[] = [];
     try {
       const descriptors = (
@@ -276,25 +274,24 @@ describe('TopicBodyMediaCoordinator', () => {
         </>
       );
       const view = await render(<CoordinatorHarness paused>{descriptors}</CoordinatorHarness>);
-      timeoutSpy = jest.spyOn(global, 'setTimeout');
+      jest.advanceTimersByTime(0);
+      const pausedTimers = jest.getTimerCount();
 
       await view.rerender(<CoordinatorHarness>{descriptors}</CoordinatorHarness>);
+      jest.advanceTimersByTime(0);
 
       expect(view.getAllByText('admitted')).toHaveLength(4);
       expect(view.getAllByText('idle')).toHaveLength(1_996);
-      expect(timeoutSpy.mock.calls.filter(([, delay]) => delay === 30_000)).toHaveLength(1);
+      expect(jest.getTimerCount()).toBe(pausedTimers + 1);
 
       const firstDeadline = Date.now() + 30_000;
-      valuesSpy = jest.spyOn(Map.prototype, 'values');
       for (const lease of leases) lease.progress(1);
       for (let value = 2; value < 103; value += 1) {
         jest.advanceTimersByTime(1);
         leases[3].progress(value);
       }
       const extendedDeadline = Date.now() + 30_000;
-      expect(valuesSpy).not.toHaveBeenCalled();
-      valuesSpy.mockRestore();
-      valuesSpy = undefined;
+      expect(jest.getTimerCount()).toBe(pausedTimers + 1);
 
       await act(() => jest.advanceTimersByTime(firstDeadline - Date.now() - 1));
       expect(view.queryByText('failed:timeout')).toBeNull();
@@ -306,8 +303,6 @@ describe('TopicBodyMediaCoordinator', () => {
 
       await view.unmount();
     } finally {
-      valuesSpy?.mockRestore();
-      timeoutSpy?.mockRestore();
       jest.useRealTimers();
     }
   });

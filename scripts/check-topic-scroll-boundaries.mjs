@@ -1,30 +1,15 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { prepareDeviceEvidence, runAgentDevice } from './agent-device-runtime.mjs';
 import { readProofAvd, sharedApi35Avd } from './isolated-proof-avd.mjs';
-import { compileTouchTrace, touchTraceTimes } from './touch-trace.mjs';
+import { compileTouchTrace, prepareScrollBoundarySession, touchTraceTimes } from './touch-trace.mjs';
 
-const [session, output] = process.argv.slice(2);
-const serial = process.env.ANDROID_SERIAL;
-const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT;
-assert(session && output && serial && sdk, 'Pass session/output and set ANDROID_SERIAL/ANDROID_HOME.');
-const evidence = path.resolve(output);
-prepareDeviceEvidence(evidence);
-const adb = (...args) =>
-  execFileSync(path.join(sdk, 'platform-tools/adb'), ['-s', serial, ...args], { encoding: 'utf8' });
+const { sdk, serial, evidence, adb, device } = prepareScrollBoundarySession();
 assert(
   ['WZ_ForumSelection_Test_API35', sharedApi35Avd].includes(readProofAvd(adb)),
   'Expected an isolated selection AVD'
 );
-const device = (...args) =>
-  runAgentDevice([...args, '--session', session, '--platform', 'android', '--serial', serial], {
-    capture: true,
-    echoCapture: false,
-    timeout: 30000
-  });
 function snapshot() {
   const nodes = JSON.parse(device('snapshot', '--json')).data.nodes;
   assert(

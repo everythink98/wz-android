@@ -6,20 +6,14 @@ export function escapeSearchTerm(value: string) {
 }
 
 export function searchTerms(query: string) {
-  const seen = new Set<string>();
-  return query
-    .split(/\s+/)
-    .map((term) => term.trim())
-    .filter((term) => term && !term.startsWith('-'))
-    .filter((term) => {
-      const key = term.toLowerCase();
-      if (seen.has(key)) {
-        return false;
-      }
-      seen.add(key);
-      return true;
-    })
-    .sort((left, right) => right.length - left.length);
+  if (!query) return [];
+  const terms = new Map<string, string>();
+  for (const term of query.split(/\s+/)) {
+    if (!term || term.startsWith('-')) continue;
+    const key = term.toLowerCase();
+    if (!terms.has(key)) terms.set(key, term);
+  }
+  return [...terms.values()].sort((left, right) => right.length - left.length);
 }
 
 export function stripHtml(html: string | undefined, { imageLabels = true }: { imageLabels?: boolean } = {}) {

@@ -292,20 +292,19 @@ describe('Topic body image sharing', () => {
 
   it('prepares and exports all images in an image-heavy topic within a shared decode budget', async () => {
     const count = 64;
+    const urls = Array.from({ length: count }, (_, index) => `https://example.com/picture-${index}.png`);
     const view = await render(
       <TopicShareSheet
         topic={{
           ...topic,
-          contentHtml: Array.from(
-            { length: count },
-            (_, index) => `<img src="https://example.com/picture-${index}.png" alt="图片 ${index}">`
-          ).join('')
+          contentHtml: urls.map((url, index) => `<img src="${url}" alt="图片 ${index}">`).join('')
         }}
         mediaContext={mediaContext}
         onClose={jest.fn()}
       />
     );
     for (let first = 0; first < count; first += 4) {
+      expect(mockLoadImage).toHaveBeenCalledTimes(first + 4);
       const batch = Array.from({ length: 4 }, (_, index) => view.getByLabelText(`图片 ${first + index}`));
       await act(async () => {
         for (const node of batch) {
@@ -315,6 +314,7 @@ describe('Topic body image sharing', () => {
       });
     }
     expect(mockLoadImage).toHaveBeenCalledTimes(count);
+    expect(mockLoadImage.mock.calls.map(([source]) => source.uri)).toEqual(urls);
     const maxDecodedPixels = mockLoadImage.mock.calls.reduce((total, [, options]) => {
       const { maxWidth, maxHeight } = options as { maxWidth: number; maxHeight: number };
       return total + maxWidth * maxHeight;

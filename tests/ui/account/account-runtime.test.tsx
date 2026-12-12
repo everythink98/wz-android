@@ -3,7 +3,7 @@ import { settleLocalIdentityRestore } from '../settleLocalIdentityRestore';
 import { act, renderHook, waitFor } from '@testing-library/react-native';
 import { QueryObserver } from '@tanstack/react-query';
 import { createRoot } from 'test-renderer';
-import { useLayoutEffect, useRef } from 'react';
+import { cloneElement, useLayoutEffect, useRef } from 'react';
 import { WebView } from 'react-native-webview';
 import { PortalProvider } from '@gorhom/portal';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
@@ -58,6 +58,7 @@ jest.mock('react-native-webview', () => {
   const { View } = require('react-native');
   return {
     WebView: React.forwardRef(function MockWebView(props: Record<string, unknown>, ref: unknown) {
+      mockWebViewRenders++;
       React.useImperativeHandle(
         ref,
         () => ({
@@ -76,6 +77,7 @@ jest.mock('react-native-webview', () => {
   };
 });
 let mockWebViewLoads: string[] = [];
+let mockWebViewRenders = 0;
 const mockWebViewInjectJavaScript = jest.fn<void, [string]>();
 const mockWebViewPostMessage = jest.fn<void, [string]>();
 const mockWebViewStopLoading = jest.fn<void, []>();
@@ -109,25 +111,30 @@ jest.mock('@/platform/android/secureRandom', () => ({ nativeSecureRandomHex: jes
 let events: DiagnosticEvent[] = [];
 let networkProxyDescriptor: PropertyDescriptor | undefined;
 let defaultStorageRead: jest.SpyInstance;
+
+const accountDefaults = {
+  appActive: true,
+  initialAuthDeepLinkSettled: true,
+  loginNavigation: { linuxdo: () => true, nodeseek: () => true, yaohuo: () => true, nodeimage: () => true },
+  nodeSeekRecoveryThreshold: 1,
+  openUser: async () => undefined,
+  ready: true,
+  webViewBlockMessage: ''
+} satisfies Partial<Parameters<typeof useAccountRuntime>[0]>;
+
 async function renderRuntime(fetcher: Fetcher, ready = true, enabledSources: readonly Source[] = ['linuxdo']) {
   await saveAccountSessionSnapshot(seedLinuxDoAccount());
   const notify = jest.fn();
-  const openUser = async () => undefined;
-  const loginNavigation = { linuxdo: () => true, nodeseek: () => true, yaohuo: () => true, nodeimage: () => true };
   const mount = () =>
     renderHook(
       ({ enabledSources }: { enabledSources: readonly Source[] }) =>
         useAccountRuntime({
-          appActive: true,
+          ...accountDefaults,
           enabledSources,
           fetcher,
-          loginNavigation,
           notify,
-          nodeSeekRecoveryThreshold: 1,
-          openUser,
           ready,
-          screen: 'search',
-          webViewBlockMessage: ''
+          screen: 'search'
         }),
       { initialProps: { enabledSources }, wrapper: QueryTestWrapper }
     );
@@ -151,6 +158,7 @@ beforeEach(async () => {
   });
   jest.spyOn(SecureStore, 'deleteItemAsync').mockResolvedValue(undefined);
   mockWebViewLoads = [];
+  mockWebViewRenders = 0;
   mockWebViewInjectJavaScript.mockReset();
   mockWebViewPostMessage.mockReset();
   mockWebViewStopLoading.mockReset();
@@ -184,14 +192,11 @@ describe('LDC website authorization', () => {
     type HostProps = { enabled?: boolean; screen?: 'more' | 'feed'; blockedMessage?: string; appActive?: boolean };
     function Harness({ enabled = true, screen = 'more', blockedMessage = '', appActive = true }: HostProps) {
       runtime = useAccountRuntime({
+        ...accountDefaults,
         appActive,
         enabledSources: enabled ? ['linuxdo'] : [],
         fetcher,
-        loginNavigation: { linuxdo: () => true, nodeseek: () => true, yaohuo: () => true, nodeimage: () => true },
         notify,
-        nodeSeekRecoveryThreshold: 1,
-        openUser: async () => undefined,
-        ready: true,
         recoveryNavigation: options.recoveryNavigation,
         screen,
         webViewBlockMessage: blockedMessage
@@ -1487,6 +1492,25 @@ describe('LDC website authorization', () => {
     expect(view.queryByTestId('login-webview')).toBeNull();
   });
 
+  it('keeps the manual Credit WebView idle through app focus changes and removes it when blocked', async () => {
+    const { view, runtime, rerender } = await renderCreditHosts();
+    await act(async () => runtime().center.linuxDoCredit.open());
+    const url = view.getByTestId('login-webview').props.source.uri;
+    const renders = mockWebViewRenders;
+
+    await rerender({ appActive: false });
+    await rerender({});
+    expect(mockWebViewRenders).toBe(renders);
+    expect(view.getByTestId('login-webview').props.source.uri).toBe(url);
+
+    await rerender({ blockedMessage: '代理尚未就绪' });
+    expect(view.queryByTestId('login-webview')).toBeNull();
+    expect(view.getByText('代理尚未就绪')).toBeTruthy();
+    await rerender({});
+    expect(view.getByTestId('login-webview').props.source.uri).toBe(url);
+    expect(mockWebViewRenders).toBeGreaterThan(renders);
+  });
+
   it('respects the proxy barrier and keeps website failures local to the LDC page', async () => {
     const fetcher = jest.fn(async () => Response.json({ current_user: { id: 7, username: 'alice' } }));
     const { view, runtime, rerender } = await renderCreditHosts(fetcher);
@@ -1587,17 +1611,13 @@ describe('local login identity restoration', () => {
         contentSourcesReady?: boolean;
       }) =>
         useAccountRuntime({
-          appActive: true,
+          ...accountDefaults,
           contentSourcesReady,
           enabledSources: sources,
           fetcher,
-          loginNavigation: { linuxdo: () => true, nodeseek: () => true, yaohuo: () => true, nodeimage: () => true },
           notify,
-          nodeSeekRecoveryThreshold: 1,
-          openUser: async () => undefined,
           ready: settingsReady,
-          screen: 'search',
-          webViewBlockMessage: ''
+          screen: 'search'
         }),
       { initialProps: { settingsReady: ready }, wrapper: QueryTestWrapper }
     );
@@ -1617,16 +1637,12 @@ describe('local login identity restoration', () => {
     const notify = jest.fn();
     function Harness({ trusted = settingsReady }: { trusted?: boolean }) {
       runtime = useAccountRuntime({
-        appActive: true,
+        ...accountDefaults,
         enabledSources: ['linuxdo'],
         fetcher,
-        loginNavigation: { linuxdo: () => true, nodeseek: () => true, yaohuo: () => true, nodeimage: () => true },
         notify,
-        nodeSeekRecoveryThreshold: 1,
-        openUser: async () => undefined,
         ready: trusted,
-        screen: 'search',
-        webViewBlockMessage: ''
+        screen: 'search'
       });
       return runtime.hosts.element;
     }
@@ -1713,16 +1729,11 @@ describe('local login identity restoration', () => {
     let runtime!: ReturnType<typeof useAccountRuntime>;
     function Harness() {
       runtime = useAccountRuntime({
-        appActive: true,
+        ...accountDefaults,
         enabledSources: ['linuxdo'],
         fetcher,
-        loginNavigation: { linuxdo: () => true, nodeseek: () => true, yaohuo: () => true, nodeimage: () => true },
         notify,
-        nodeSeekRecoveryThreshold: 1,
-        openUser: async () => undefined,
-        ready: true,
-        screen: 'search',
-        webViewBlockMessage: ''
+        screen: 'search'
       });
       return null;
     }
@@ -2101,16 +2112,11 @@ describe('local login identity restoration', () => {
     const hook = await renderHook(
       ({ sources }: { sources: readonly Source[] }) =>
         useAccountRuntime({
-          appActive: true,
+          ...accountDefaults,
           enabledSources: sources,
           fetcher,
-          loginNavigation: { linuxdo: () => true, nodeseek: () => true, yaohuo: () => true, nodeimage: () => true },
           notify,
-          nodeSeekRecoveryThreshold: 1,
-          openUser: async () => undefined,
-          ready: true,
-          screen: 'search',
-          webViewBlockMessage: ''
+          screen: 'search'
         }),
       { initialProps: { sources: ['linuxdo'] }, wrapper: QueryTestWrapper }
     );
@@ -2258,16 +2264,11 @@ describe('local login identity restoration', () => {
     const fetcher = async () => new Response('{}');
     function Harness({ sources }: { sources: readonly Source[] }) {
       runtime = useAccountRuntime({
-        appActive: true,
+        ...accountDefaults,
         enabledSources: sources,
         fetcher,
-        loginNavigation: { linuxdo: () => true, nodeseek: () => true, yaohuo: () => true, nodeimage: () => true },
         notify,
-        nodeSeekRecoveryThreshold: 1,
-        openUser: async () => undefined,
-        ready: true,
-        screen: 'search',
-        webViewBlockMessage: ''
+        screen: 'search'
       });
       useLayoutEffect(() => {
         if (!sources.includes('nodeseek') && legacyRequest?.enabledSources.includes('nodeseek')) {
@@ -2298,16 +2299,12 @@ async function renderManualLogin(fetcher: Fetcher, awaitIdentity = true) {
   const notify = jest.fn();
   function Harness({ active = true, enabled = true }: { active?: boolean; enabled?: boolean }) {
     runtime = useAccountRuntime({
+      ...accountDefaults,
       appActive: active,
       enabledSources: enabled ? ['linuxdo'] : [],
       fetcher,
-      loginNavigation: { linuxdo: () => true, nodeseek: () => true, yaohuo: () => true, nodeimage: () => true },
       notify,
-      nodeSeekRecoveryThreshold: 1,
-      openUser: async () => undefined,
-      ready: true,
-      screen: 'search',
-      webViewBlockMessage: ''
+      screen: 'search'
     });
     return runtime.hosts.element;
   }
@@ -2356,16 +2353,12 @@ async function renderSiteRuntime(
     notifyCallback?: (message: string) => void;
   }) {
     runtime = useAccountRuntime({
+      ...accountDefaults,
       appActive: active,
       enabledSources: enabled ? [source] : [],
       fetcher,
-      loginNavigation: { linuxdo: () => true, nodeseek: () => true, yaohuo: () => true, nodeimage: () => true },
       notify: notifyCallback,
-      nodeSeekRecoveryThreshold: 1,
-      openUser: async () => undefined,
-      ready: true,
-      screen,
-      webViewBlockMessage: ''
+      screen
     });
     return runtime.hosts.element;
   }
@@ -2568,16 +2561,11 @@ async function renderStrictSiteRuntime(source: 'nodeseek' | 'linuxdo') {
   let effectRuns = 0;
   function Harness({ notifyCallback }: { notifyCallback: (message: string) => void }) {
     runtime = useAccountRuntime({
-      appActive: true,
+      ...accountDefaults,
       enabledSources: [source],
       fetcher: async () => Response.json({}),
-      loginNavigation: { linuxdo: () => true, nodeseek: () => true, yaohuo: () => true, nodeimage: () => true },
       notify: notifyCallback,
-      nodeSeekRecoveryThreshold: 1,
-      openUser: async () => undefined,
-      ready: true,
-      screen: 'search',
-      webViewBlockMessage: ''
+      screen: 'search'
     });
     useLayoutEffect(() => {
       effectRuns += 1;
@@ -4832,16 +4820,11 @@ it.each(['current', 'stale', 'identity-changed'] as const)(
       .mockReturnValue(closingProbe.promise);
     function Harness() {
       runtime = useAccountRuntime({
-        appActive: true,
+        ...accountDefaults,
         enabledSources: ['nodeseek'],
         fetcher,
-        loginNavigation: { linuxdo: () => true, nodeseek: () => true, yaohuo: () => true, nodeimage: () => true },
         notify,
-        nodeSeekRecoveryThreshold: 1,
-        openUser: async () => undefined,
-        ready: true,
-        screen: 'topic',
-        webViewBlockMessage: ''
+        screen: 'topic'
       });
       return runtime.hosts.element;
     }
@@ -4916,16 +4899,11 @@ it.each(['automatic', 'manual'] as const)(
     const notify = jest.fn();
     function Harness() {
       runtime = useAccountRuntime({
-        appActive: true,
+        ...accountDefaults,
         enabledSources: ['linuxdo'],
         fetcher,
-        loginNavigation: { linuxdo: () => true, nodeseek: () => true, yaohuo: () => true, nodeimage: () => true },
         notify,
-        nodeSeekRecoveryThreshold: 1,
-        openUser: async () => undefined,
-        ready: true,
-        screen: 'search',
-        webViewBlockMessage: ''
+        screen: 'search'
       });
       return runtime.hosts.element;
     }
@@ -5137,16 +5115,12 @@ it.each([
   let runtime!: ReturnType<typeof useAccountRuntime>;
   function Harness({ active = true, enabled = true }: { active?: boolean; enabled?: boolean }) {
     runtime = useAccountRuntime({
+      ...accountDefaults,
       appActive: active,
       enabledSources: enabled ? ['linuxdo'] : [],
       fetcher,
-      loginNavigation: { linuxdo: () => true, nodeseek: () => true, yaohuo: () => true, nodeimage: () => true },
       notify,
-      nodeSeekRecoveryThreshold: 1,
-      openUser: async () => undefined,
-      ready: true,
-      screen: 'search',
-      webViewBlockMessage: ''
+      screen: 'search'
     });
     return runtime.hosts.element;
   }
@@ -5348,17 +5322,12 @@ it('keeps a dedicated read verification on its originating tab with the measured
       };
     }, [inFeed]);
     runtime = useAccountRuntime({
-      appActive: true,
+      ...accountDefaults,
       enabledSources: ['linuxdo'],
       fetcher,
-      loginNavigation: { linuxdo: () => true, nodeseek: () => true, yaohuo: () => true, nodeimage: () => true },
       notify: () => undefined,
-      nodeSeekRecoveryThreshold: 1,
-      openUser: async () => undefined,
-      ready: true,
       recoveryNavigation: { getPublishedRoute, getRoute, hasRoute, subscribe, tabBarHeight: 68 },
-      screen: getScreen(),
-      webViewBlockMessage: ''
+      screen: getScreen()
     });
     useAppBackHandler({ closeTopmostAccountSurface: runtime.hosts.closeTopmostSurface, getCurrentScreen: getScreen });
     return (
@@ -5482,15 +5451,11 @@ it('accepts fresh server reading after changing the NodeSeek recovery setting', 
     async () => new Response(JSON.stringify({ id: 12, last_read_post_number: lastRead, highest_post_number: 250 }))
   );
   const options = {
-    appActive: true,
+    ...accountDefaults,
     enabledSources: ['linuxdo'] as Source[],
     fetcher,
-    loginNavigation: { linuxdo: () => true, nodeseek: () => true, yaohuo: () => true, nodeimage: () => true },
     notify: jest.fn(),
-    openUser: async () => undefined,
-    ready: true,
-    screen: 'search' as const,
-    webViewBlockMessage: ''
+    screen: 'search' as const
   };
   const hook = await renderHook(
     ({ threshold }: { threshold: number }) => useAccountRuntime({ ...options, nodeSeekRecoveryThreshold: threshold }),
@@ -5555,14 +5520,10 @@ it.each(['csrf', 'timings'] as const)(
     );
     const nextFetcher = jest.fn<ReturnType<Fetcher>, Parameters<Fetcher>>(async () => new Response(''));
     const options = {
+      ...accountDefaults,
       enabledSources: ['linuxdo'] as Source[],
-      loginNavigation: { linuxdo: () => true, nodeseek: () => true, yaohuo: () => true, nodeimage: () => true },
       notify: jest.fn(),
-      nodeSeekRecoveryThreshold: 1,
-      openUser: async () => undefined,
-      ready: true,
-      screen: 'search' as const,
-      webViewBlockMessage: ''
+      screen: 'search' as const
     };
     seedLinuxDoAccount();
     const hook = await renderHook(
@@ -5794,15 +5755,11 @@ it.each(['loading', 'ready'] as const)(
     seedLinuxDoAccount();
     const fetcher = jest.fn(async () => new Response('{}'));
     const options = {
+      ...accountDefaults,
       enabledSources: ['linuxdo'] as Source[],
       fetcher,
-      loginNavigation: { linuxdo: () => true, nodeseek: () => true, yaohuo: () => true, nodeimage: () => true },
       notify: jest.fn(),
-      nodeSeekRecoveryThreshold: 1,
-      openUser: async () => undefined,
-      ready: true,
-      screen: 'search' as const,
-      webViewBlockMessage: ''
+      screen: 'search' as const
     };
     let runtime!: ReturnType<typeof useAccountRuntime>;
     function Harness({ appActive }: { appActive: boolean }) {
@@ -7600,16 +7557,11 @@ describe('manual linux.do login with attached read recovery', () => {
     const notify = jest.fn();
     function Harness({ sources = enabledSources }: { sources?: readonly Source[] }) {
       runtime = useAccountRuntime({
-        appActive: true,
+        ...accountDefaults,
         enabledSources: sources,
         fetcher,
-        loginNavigation: { linuxdo: () => true, nodeseek: () => true, yaohuo: () => true, nodeimage: () => true },
         notify,
-        nodeSeekRecoveryThreshold: 1,
-        openUser: async () => undefined,
-        ready: true,
-        screen: 'topic',
-        webViewBlockMessage: ''
+        screen: 'topic'
       });
       return runtime.hosts.element;
     }
@@ -7850,32 +7802,38 @@ describe('manual linux.do login with attached read recovery', () => {
 });
 
 describe('NodeImage mount-gated authorization timers and interruptions', () => {
-  async function renderNodeSeekRuntime(fetcher: Fetcher, initialBlockMessage = '') {
+  async function renderNodeImageHost(initialBlockMessage = '') {
     const { response } = accountClearFixture('nodeseek');
+    const fetcher = jest.fn(async () => response());
     await saveAccountSessionSnapshot(appQueryClient.getQueryData(accountQueryKeys.snapshot('nodeseek'))!);
     let runtime!: ReturnType<typeof useAccountRuntime>;
     const notify = jest.fn();
-    function Harness({ blockedMessage = initialBlockMessage }: { blockedMessage?: string }) {
+    function Harness({
+      blockedMessage = initialBlockMessage,
+      blockLinuxDo
+    }: {
+      blockedMessage?: string;
+      blockLinuxDo?: boolean;
+    }) {
       runtime = useAccountRuntime({
-        appActive: true,
+        ...accountDefaults,
         enabledSources: ['nodeseek'],
         fetcher,
-        loginNavigation: { linuxdo: () => true, nodeseek: () => true, yaohuo: () => true, nodeimage: () => true },
         notify,
-        nodeSeekRecoveryThreshold: 1,
-        openUser: async () => undefined,
-        ready: true,
         screen: 'more',
         webViewBlockMessage: blockedMessage
       });
-      return runtime.hosts.element;
+      return blockLinuxDo
+        ? cloneElement(runtime.hosts.element, { authSurfaceBlockMessages: { linuxdo: 'linux.do 登录会话保存失败' } })
+        : runtime.hosts.element;
     }
     const view = await render(<Harness blockedMessage={initialBlockMessage} />, { wrapper: QueryTestWrapper });
     await waitFor(() => expect(runtime.read.sessionsReady).toBe(true));
     return {
       view,
       runtime: () => runtime,
-      response,
+      fetcher,
+      blockLinuxDo: () => view.rerender(<Harness blockLinuxDo />),
       setBlockedMessage: (blockedMessage: string) => view.rerender(<Harness blockedMessage={blockedMessage} />)
     };
   }
@@ -7897,107 +7855,78 @@ describe('NodeImage mount-gated authorization timers and interruptions', () => {
     });
   }
 
+  async function expectDeadlineAfterMount(
+    { fetcher, runtime, view }: Awaited<ReturnType<typeof renderNodeImageHost>>,
+    blockMessage: string,
+    unblock: () => Promise<void>
+  ) {
+    await act(async () => {
+      runtime().center.nodeImage.key.authorize();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(view.getByText(blockMessage)).toBeTruthy();
+    expect(view.queryByTestId('login-webview')).toBeNull();
+
+    await act(async () => {
+      jest.advanceTimersByTime(30_001);
+      await Promise.resolve();
+    });
+    expect(view.getByText(blockMessage)).toBeTruthy();
+    expect(view.queryByText(/NodeImage 登录态检查超时/)).toBeNull();
+
+    await act(unblock);
+    expect(view.getByTestId('login-webview').props.source).toEqual({ uri: 'https://www.nodeimage.com/' });
+    expect(view.queryByText(/NodeImage 登录态检查超时/)).toBeNull();
+
+    await act(async () => {
+      jest.advanceTimersByTime(29_999);
+      await Promise.resolve();
+    });
+    expect(view.getByTestId('login-webview')).toBeTruthy();
+
+    await act(async () => {
+      jest.advanceTimersByTime(1);
+      await Promise.resolve();
+    });
+    expect(view.queryByTestId('login-webview')).toBeNull();
+    expect(view.getByText(/本次未发起 NodeSeek Connect/)).toBeTruthy();
+  }
+
   it('does not time out stage 1 during global proxy block and mounts normally after unblock', async () => {
-    const { response } = accountClearFixture('nodeseek');
-    const fetcher = jest.fn(async () => response());
-    const { view, runtime, setBlockedMessage } = await renderNodeSeekRuntime(fetcher, '代理状态切换中');
+    const host = await renderNodeImageHost('代理状态切换中');
     try {
       jest.useFakeTimers();
-      await act(async () => {
-        runtime().center.nodeImage.key.authorize();
-        await Promise.resolve();
-        await Promise.resolve();
-        await Promise.resolve();
+      await expectDeadlineAfterMount(host, '代理状态切换中', async () => {
+        await host.setBlockedMessage('');
         await Promise.resolve();
       });
-      expect(fetcher).toHaveBeenCalledTimes(1);
-      expect(view.getByText('代理状态切换中')).toBeTruthy();
-      expect(view.queryByTestId('login-webview')).toBeNull();
-
-      await act(async () => {
-        jest.advanceTimersByTime(30_001);
-        await Promise.resolve();
-      });
-      expect(view.getByText('代理状态切换中')).toBeTruthy();
-      expect(view.queryByText(/NodeImage 登录态检查超时/)).toBeNull();
-
-      await act(async () => {
-        await setBlockedMessage('');
-        await Promise.resolve();
-      });
-      expect(view.getByTestId('login-webview').props.source).toEqual({ uri: 'https://www.nodeimage.com/' });
-      expect(view.queryByText(/NodeImage 登录态检查超时/)).toBeNull();
-
-      await act(async () => {
-        jest.advanceTimersByTime(29_999);
-        await Promise.resolve();
-      });
-      expect(view.getByTestId('login-webview')).toBeTruthy();
-
-      await act(async () => {
-        jest.advanceTimersByTime(1);
-        await Promise.resolve();
-      });
-      expect(view.queryByTestId('login-webview')).toBeNull();
-      expect(view.getByText(/本次未发起 NodeSeek Connect/)).toBeTruthy();
     } finally {
-      await view.unmount();
+      await host.view.unmount();
       jest.useRealTimers();
     }
   });
 
   it('does not time out stage 1 during pending NodeSeek handoff marker block and mounts after save completes', async () => {
-    const { response } = accountClearFixture('nodeseek');
-    const fetcher = jest.fn(async () => response());
-    const { view, runtime } = await renderNodeSeekRuntime(fetcher, '');
+    const host = await renderNodeImageHost();
     const handoffDeferred = Promise.withResolvers<void>();
     const handoffSpy = jest
       .spyOn(accountSessionStore, 'markAccountSessionHandoffPending')
       .mockImplementation(() => handoffDeferred.promise);
     try {
       jest.useFakeTimers();
-      await act(async () => {
-        runtime().center.nodeImage.key.authorize();
-        await Promise.resolve();
-        await Promise.resolve();
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-      expect(fetcher).toHaveBeenCalledTimes(1);
-      expect(view.getByText('正在保存登录交接状态…')).toBeTruthy();
-      expect(view.queryByTestId('login-webview')).toBeNull();
-
-      await act(async () => {
-        jest.advanceTimersByTime(30_001);
-        await Promise.resolve();
-      });
-      expect(view.getByText('正在保存登录交接状态…')).toBeTruthy();
-      expect(view.queryByText(/NodeImage 登录态检查超时/)).toBeNull();
-
-      await act(async () => {
+      await expectDeadlineAfterMount(host, '正在保存登录交接状态…', async () => {
         handoffDeferred.resolve();
         await Promise.resolve();
         await Promise.resolve();
       });
-      expect(view.getByTestId('login-webview').props.source).toEqual({ uri: 'https://www.nodeimage.com/' });
-      expect(view.queryByText(/NodeImage 登录态检查超时/)).toBeNull();
-
-      await act(async () => {
-        jest.advanceTimersByTime(29_999);
-        await Promise.resolve();
-      });
-      expect(view.getByTestId('login-webview')).toBeTruthy();
-
-      await act(async () => {
-        jest.advanceTimersByTime(1);
-        await Promise.resolve();
-      });
-      expect(view.queryByTestId('login-webview')).toBeNull();
-      expect(view.getByText(/本次未发起 NodeSeek Connect/)).toBeTruthy();
     } finally {
       handoffDeferred.resolve();
       handoffSpy.mockRestore();
-      await view.unmount();
+      await host.view.unmount();
       jest.useRealTimers();
     }
   });
@@ -8005,9 +7934,7 @@ describe('NodeImage mount-gated authorization timers and interruptions', () => {
   it.each(['connect-started', 'verify-mounted'] as const)(
     'retains unknown-result state without remounting after mid-flow proxy block during %s',
     async (stage) => {
-      const { response } = accountClearFixture('nodeseek');
-      const fetcher = jest.fn(async () => response());
-      const { view, runtime, setBlockedMessage } = await renderNodeSeekRuntime(fetcher, '');
+      const { view, runtime, setBlockedMessage } = await renderNodeImageHost();
       const setItemSpy = jest.spyOn(SecureStore, 'setItemAsync').mockResolvedValue(undefined);
       try {
         jest.useFakeTimers();
@@ -8112,10 +8039,8 @@ describe('NodeImage mount-gated authorization timers and interruptions', () => {
     }
   );
 
-  it('keeps NodeImage WebView mounted across onMainFrameLoadStart and fails only on real errors (#9)', async () => {
-    const { response } = accountClearFixture('nodeseek');
-    const fetcher = jest.fn(async () => response());
-    const { view, runtime } = await renderNodeSeekRuntime(fetcher);
+  it('keeps NodeImage mounted during a linux.do block and a main frame load, and fails on real errors', async () => {
+    const { view, runtime, blockLinuxDo } = await renderNodeImageHost();
     try {
       await act(async () => {
         runtime().center.nodeImage.key.authorize();
@@ -8125,6 +8050,10 @@ describe('NodeImage mount-gated authorization timers and interruptions', () => {
         await Promise.resolve();
       });
       const stage1WebView = view.getByTestId('login-webview');
+      const renders = mockWebViewRenders;
+      await blockLinuxDo();
+      expect(mockWebViewRenders).toBe(renders);
+      expect(view.getByTestId('login-webview')).toBe(stage1WebView);
       expect(stage1WebView.props.source).toEqual({ uri: 'https://www.nodeimage.com/' });
 
       await act(async () => {

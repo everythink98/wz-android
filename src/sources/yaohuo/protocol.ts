@@ -125,23 +125,24 @@ export function nextYaohuoPage(
   page: number,
   itemCount: number,
   limit: number,
-  acceptsHref?: (href: string) => boolean
+  acceptsHref?: (href: string) => boolean,
+  pageLinks?: readonly string[]
 ) {
   if (!itemCount) {
     return null;
   }
-  const candidates = yaohuoNextPageLinks(root)
-    .filter((href) => /[?&]page=\d+/i.test(href) && (!acceptsHref || acceptsHref(href)))
-    .map((href) => Number(href.match(/[?&]page=(\d+)/i)?.[1]))
-    .filter((candidate) => Number.isSafeInteger(candidate) && candidate > 0);
-  const forwardOrRepeated = candidates.find((candidate) => candidate >= page);
-  if (forwardOrRepeated !== undefined) {
-    return forwardOrRepeated;
+  let hasPageNumber = false;
+  let nextPage: number | null = null;
+  for (const href of pageLinks ?? yaohuoNextPageLinks(root)) {
+    const match = href.match(/[?&]page=(\d+)/i);
+    if (!match || (acceptsHref && !acceptsHref(href))) continue;
+    const candidate = Number(match[1]);
+    if (!Number.isSafeInteger(candidate) || candidate <= 0) continue;
+    hasPageNumber = true;
+    if (candidate >= page) nextPage ??= candidate;
   }
-  if (candidates.length > 0) {
-    return null;
-  }
-  return yaohuoNextPageFromTotal(root, page, limit);
+  // A valid link back to an older page also rules out guessing from the total.
+  return hasPageNumber ? nextPage : yaohuoNextPageFromTotal(root, page, limit);
 }
 
 function yaohuoNextPageFromTotal(root: ReturnType<typeof parseHtml>, page: number, limit: number) {

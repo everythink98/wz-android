@@ -1,4 +1,5 @@
 import * as z from 'zod';
+import type { DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
 import {
   MAX_COMPOSER_MARKDOWN_LENGTH,
   MAX_COMPOSER_POLL_COUNT,
@@ -11,9 +12,21 @@ export function nextComposerRequestId(origin: 'native' | 'host') {
   return `${origin}-${++requestSequence}`;
 }
 
-export const MAX_COMPOSER_EMOJI_COUNT = 2000;
+const MAX_COMPOSER_EMOJI_COUNT = 2000;
 export const MAX_COMPOSER_ACTION_ERROR_LENGTH = 300;
 export const EDIT_RECOVERY_CHUNK_LENGTH = 32 * 1024;
+
+export function composerEmojiCatalog(urls: DiscourseEmojiUrlMap) {
+  const catalog: { name: string; url: string }[] = [];
+  for (const name of Object.keys(urls)) {
+    const url = urls[name];
+    if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) continue;
+    catalog.push({ name, url });
+    if (catalog.length === MAX_COMPOSER_EMOJI_COUNT) break;
+  }
+  return catalog;
+}
+
 const composerSiteSchema = z.enum(['linuxdo', 'nodeseek', 'yaohuo']);
 const composerModeSchema = z.enum(['rich', 'source']);
 const composerToolbarActionSchema = z.enum([

@@ -14,7 +14,6 @@ import {
   createAccountSessionSnapshot,
   createSiteSessionStates
 } from '@/domain/session/siteSessionState';
-import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
 import {
   useNotificationsRuntime,
   type NotificationOperationOutcome
@@ -38,7 +37,8 @@ import {
   recordNotificationSnapshot,
   resetNotificationSourceIdentity,
   setGlobalNotificationIntent,
-  setSourceNotificationIntent
+  setSourceNotificationIntent,
+  type NotificationState
 } from '@/platform/notifications/notificationStore';
 import { accountQueryKeys, appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import type { ForumNotification } from '@/domain/notifications/models';
@@ -160,6 +160,34 @@ jest.mock('@/platform/notifications/notificationStore', () => {
     }
   };
 });
+
+function mockNotificationPersistence(initial: NotificationState) {
+  let persisted = JSON.stringify(initial);
+  jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
+  jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
+    persisted = value;
+  });
+  return () => JSON.parse(persisted) as NotificationState;
+}
+
+function nodeSeekNotificationState() {
+  const state = defaultNotificationState();
+  state.sources.nodeseek.identityKey = 'nodeseek:42';
+  return state;
+}
+
+function optedInNodeSeekState() {
+  const state = nodeSeekNotificationState();
+  state.globalEnabled = true;
+  state.hasOptedIn = true;
+  state.sources.nodeseek = {
+    ...state.sources.nodeseek,
+    intentEnabled: true,
+    baselineReady: true,
+    deliveredIds: ['reply:old']
+  };
+  return state;
+}
 
 function notificationResponse(
   source: string,
@@ -395,6 +423,7 @@ describe('notification runtime', () => {
     let committedAccount!: ReturnType<typeof useAccountRuntime>;
     function Harness() {
       const account = useAccountRuntime({
+        initialAuthDeepLinkSettled: true,
         appActive: true,
         enabledSources: ['linuxdo'],
         fetcher,
@@ -814,11 +843,7 @@ describe('notification runtime', () => {
     stored.hasOptedIn = true;
     stored.sources.linuxdo.identityKey = 'linuxdo:84';
     stored.sources.linuxdo.intentEnabled = true;
-    let persisted = JSON.stringify(stored);
-    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-      persisted = value;
-    });
+    mockNotificationPersistence(stored);
     jest.mocked(notificationPermissionGranted).mockResolvedValue(true);
     const options = runtimeOptions(undefined, nodeSeekAndLinuxDoSessions(), ['linuxdo']);
     let barrierOpen = false;
@@ -854,14 +879,9 @@ describe('notification runtime', () => {
   it.each(['epoch', 'confirmed-login'] as const)(
     'releases only the current source read block after %s changes',
     async (change) => {
-      const stored = defaultNotificationState();
-      stored.sources.nodeseek.identityKey = 'nodeseek:42';
+      const stored = nodeSeekNotificationState();
       stored.sources.linuxdo.identityKey = 'linuxdo:84';
-      let persisted = JSON.stringify(stored);
-      jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-      jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-        persisted = value;
-      });
+      mockNotificationPersistence(stored);
       const sessions = nodeSeekAndLinuxDoSessions();
       let currentSessions = sessions;
       let epochs = { ...initialForumSessionEpochs };
@@ -995,13 +1015,8 @@ describe('notification runtime', () => {
   it('does not read credentials or start notification work before content-source settings are ready', async () => {
     useSnapshotClock();
     let contentSourcesReady = false;
-    const stored = defaultNotificationState();
-    stored.sources.nodeseek.identityKey = 'nodeseek:42';
-    let persisted = JSON.stringify(stored);
-    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-      persisted = value;
-    });
+    const stored = nodeSeekNotificationState();
+    mockNotificationPersistence(stored);
     const fetcher = jest.fn(
       async () =>
         new Response(JSON.stringify({ atMe: 0, reply: 0, message: 0 }), {
@@ -1190,11 +1205,7 @@ describe('notification runtime', () => {
       unreadCount: 4,
       notificationIdentifier: 'android-id'
     };
-    let persisted = JSON.stringify(stored);
-    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-      persisted = value;
-    });
+    mockNotificationPersistence(stored);
 
     const hook = await renderHook(
       () =>
@@ -1226,13 +1237,8 @@ describe('notification runtime', () => {
   });
 
   it('cancels the previous aggregate notification owner without aborting the new enabled-set owner', async () => {
-    const stored = defaultNotificationState();
-    stored.sources.nodeseek.identityKey = 'nodeseek:42';
-    let persisted = JSON.stringify(stored);
-    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-      persisted = value;
-    });
+    const stored = nodeSeekNotificationState();
+    mockNotificationPersistence(stored);
     let enabledNotificationSources: readonly NotificationSource[] = ['nodeseek'];
     const hook = await renderHook(
       () =>
@@ -1284,14 +1290,9 @@ describe('notification runtime', () => {
   });
 
   it('updates source presentation order without canceling queries, probing, or resyncing background work', async () => {
-    const stored = defaultNotificationState();
-    stored.sources.nodeseek.identityKey = 'nodeseek:42';
+    const stored = nodeSeekNotificationState();
     stored.sources.linuxdo.identityKey = 'linuxdo:84';
-    let persisted = JSON.stringify(stored);
-    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-      persisted = value;
-    });
+    mockNotificationPersistence(stored);
     let enabledNotificationSources: readonly NotificationSource[] = ['nodeseek', 'linuxdo'];
     const hook = await renderHook(
       () =>
@@ -1330,8 +1331,7 @@ describe('notification runtime', () => {
 
   it('reads only the newly added source without rereading a stable sibling', async () => {
     useSnapshotClock();
-    const stored = defaultNotificationState();
-    stored.sources.nodeseek.identityKey = 'nodeseek:42';
+    const stored = nodeSeekNotificationState();
     stored.sources.linuxdo.identityKey = 'linuxdo:84';
     jest.mocked(AsyncStorage.getItem).mockResolvedValue(JSON.stringify(stored));
     const fetcher = jest.fn(async (input: string | URL | Request) => {
@@ -1488,13 +1488,8 @@ describe('notification runtime', () => {
   });
 
   it('drops a late unread result after the same account starts a new session', async () => {
-    const stored = defaultNotificationState();
-    stored.sources.nodeseek.identityKey = 'nodeseek:42';
-    let persisted = JSON.stringify(stored);
-    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-      persisted = value;
-    });
+    const stored = nodeSeekNotificationState();
+    const readPersisted = mockNotificationPersistence(stored);
     let sessionEpochs = initialForumSessionEpochs;
     let sessions = nodeSeekSessions('confirmed');
     const oldResponse = Promise.withResolvers<Response>();
@@ -1514,7 +1509,7 @@ describe('notification runtime', () => {
         }),
       { wrapper: QueryTestWrapper }
     );
-    const persistedUnread = () => JSON.parse(persisted).sources.nodeseek.unreadCount;
+    const persistedUnread = () => readPersisted().sources.nodeseek.unreadCount;
     try {
       await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
       sessionEpochs = { ...sessionEpochs, nodeseek: initialForumSessionEpochs.nodeseek + 1 };
@@ -1553,13 +1548,8 @@ describe('notification runtime', () => {
     'does not resume a snapshot refresh after %s changes during cancellation',
     async (change) => {
       useSnapshotClock();
-      const stored = defaultNotificationState();
-      stored.sources.nodeseek.identityKey = 'nodeseek:42';
-      let persisted = JSON.stringify(stored);
-      jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-      jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-        persisted = value;
-      });
+      const stored = nodeSeekNotificationState();
+      mockNotificationPersistence(stored);
       let sessions = nodeSeekSessions('confirmed');
       let enabledNotificationSources: readonly NotificationSource[] = ['nodeseek'];
       let appActive = true;
@@ -1664,8 +1654,7 @@ describe('notification runtime', () => {
 
   it('does not replay a cached snapshot when an identity returns before its refetch completes', async () => {
     useSnapshotClock();
-    const stored = defaultNotificationState();
-    stored.sources.nodeseek.identityKey = 'nodeseek:42';
+    const stored = nodeSeekNotificationState();
     jest.mocked(AsyncStorage.getItem).mockResolvedValue(JSON.stringify(stored));
     let blockNextFetch = false;
     let releaseReturningIdentity: (() => void) | undefined;
@@ -1723,13 +1712,8 @@ describe('notification runtime', () => {
 
   it('waits for identity reset before reading and persisting its first snapshot', async () => {
     useSnapshotClock();
-    const stored = defaultNotificationState();
-    stored.sources.nodeseek.identityKey = 'nodeseek:42';
-    let persisted = JSON.stringify(stored);
-    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-      persisted = value;
-    });
+    const stored = nodeSeekNotificationState();
+    const readPersisted = mockNotificationPersistence(stored);
     let fetchCount = 0;
     const fetcher = jest.fn(async () => {
       fetchCount += 1;
@@ -1779,7 +1763,7 @@ describe('notification runtime', () => {
     await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(recordNotificationSnapshot).toHaveBeenCalledTimes(2));
     await waitFor(() =>
-      expect(JSON.parse(persisted).sources.nodeseek).toEqual(
+      expect(readPersisted().sources.nodeseek).toEqual(
         expect.objectContaining({
           identityKey: 'nodeseek:84',
           unreadCount: 5
@@ -1804,11 +1788,7 @@ describe('notification runtime', () => {
       unreadCount: 4,
       notificationIdentifier: 'node-digest'
     };
-    let persisted = JSON.stringify(stored);
-    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-      persisted = value;
-    });
+    mockNotificationPersistence(stored);
     const fetcher = jest.fn(
       async () =>
         new Response(JSON.stringify({ atMe: 0, reply: 1, message: 0 }), {
@@ -1896,11 +1876,7 @@ describe('notification runtime', () => {
         unreadCount: 3,
         notificationIdentifier: 'old-digest'
       };
-      let persisted = JSON.stringify(initial);
-      jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-      jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-        persisted = value;
-      });
+      mockNotificationPersistence(initial);
       const all = ['nodeseek', 'linuxdo', 'yaohuo'] as const;
       let enabled: readonly NotificationSource[] = all;
       const dismissal = Promise.withResolvers<void>();
@@ -1996,11 +1972,7 @@ describe('notification runtime', () => {
     initial.globalEnabled = true;
     initial.hasOptedIn = true;
     initial.sources.nodeseek = { ...initial.sources.nodeseek, identityKey: 'nodeseek:42', intentEnabled: true };
-    let persisted = JSON.stringify(initial);
-    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-      persisted = value;
-    });
+    mockNotificationPersistence(initial);
     const options = runtimeOptions(undefined, nodeSeekSessions('confirmed'), ['nodeseek', 'linuxdo', 'yaohuo']);
     const hook = await renderHook(() => useNotificationsRuntime(options), { wrapper: QueryTestWrapper });
     const release = Promise.withResolvers<void>();
@@ -2042,11 +2014,7 @@ describe('notification runtime', () => {
     stored.sources.nodeseek.intentEnabled = true;
     stored.sources.nodeseek.identityKey = 'nodeseek:42';
     stored.sources.nodeseek.notificationIdentifier = 'old-android-id';
-    let persisted = JSON.stringify(stored);
-    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-      persisted = value;
-    });
+    mockNotificationPersistence(stored);
     let enabledNotificationSources: readonly NotificationSource[] = ['nodeseek'];
     const hook = await renderHook(
       () =>
@@ -2143,11 +2111,7 @@ describe('notification runtime', () => {
       baselineReady: true,
       unreadCount: 1
     };
-    let persisted = JSON.stringify(stored);
-    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-      persisted = value;
-    });
+    const readPersisted = mockNotificationPersistence(stored);
     const worker = jest.requireActual<typeof import('@/platform/notifications/notificationWorker')>(
       '@/platform/notifications/notificationWorker'
     ).runNotificationBackgroundWorker;
@@ -2216,7 +2180,7 @@ describe('notification runtime', () => {
       await hook.unmount();
       await settleStartedRuntimeTasks();
     }
-    expect(JSON.parse(persisted).sources.nodeseek.unreadCount).toBe(1);
+    expect(readPersisted().sources.nodeseek.unreadCount).toBe(1);
   });
 
   it('keeps identity keys stable when the session container changes without an identity change', async () => {
@@ -2567,13 +2531,8 @@ describe('notification runtime', () => {
     'handles first Android notification opt-in for %s while keeping persisted intent and background reconciliation consistent',
     async (outcome) => {
       useSnapshotClock();
-      const initial = defaultNotificationState();
-      initial.sources.nodeseek.identityKey = 'nodeseek:42';
-      let persisted = JSON.stringify(initial);
-      jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-      jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-        persisted = value;
-      });
+      const initial = nodeSeekNotificationState();
+      const readPersisted = mockNotificationPersistence(initial);
       if (outcome === 'native-error-after-probe-failure') {
         jest.mocked(notificationPermissionGranted).mockRejectedValueOnce(new Error('startup probe failed'));
       } else {
@@ -2616,7 +2575,7 @@ describe('notification runtime', () => {
           });
           expect(requestNotificationPermission).not.toHaveBeenCalled();
           expect(hook.result.current.state).toMatchObject({ globalEnabled: false, hasOptedIn: false });
-          expect(JSON.parse(persisted)).toMatchObject({ globalEnabled: false, hasOptedIn: false });
+          expect(readPersisted()).toMatchObject({ globalEnabled: false, hasOptedIn: false });
           return;
         }
 
@@ -2626,7 +2585,7 @@ describe('notification runtime', () => {
         });
 
         expect(requestNotificationPermission).toHaveBeenCalledTimes(1);
-        const saved = JSON.parse(persisted);
+        const saved = readPersisted();
         expect(saved).toMatchObject({
           globalEnabled: true,
           hasOptedIn: true,
@@ -2699,13 +2658,8 @@ describe('notification runtime', () => {
   it.each(['after-unmount', 'while-superseded'] as const)(
     'does not let a replaced runtime instance revoke the new runtime background registration when its old permission request rejects (%s)',
     async (replacementMode) => {
-      const initial = defaultNotificationState();
-      initial.sources.nodeseek.identityKey = 'nodeseek:42';
-      let persisted = JSON.stringify(initial);
-      jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-      jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-        persisted = value;
-      });
+      const initial = nodeSeekNotificationState();
+      mockNotificationPersistence(initial);
 
       let taskRegistered = false;
       let trackingRevocations = false;
@@ -2785,8 +2739,7 @@ describe('notification runtime', () => {
   it.each(['during-channel-creation', 'after-os-request', 'before-background-registration'] as const)(
     'handles runtime replacement at %s with explicit outcomes, single-flight OS permission, and active-only background registration',
     async (replacementPoint) => {
-      const initial = defaultNotificationState();
-      initial.sources.nodeseek.identityKey = 'nodeseek:42';
+      const initial = nodeSeekNotificationState();
       let persisted = JSON.stringify(initial);
       const pendingMarkWrite = Promise.withResolvers<void>();
       let blockMarkWrite = false;
@@ -2962,8 +2915,7 @@ describe('notification runtime', () => {
   );
 
   it('reuses the process-wide in-flight OS permission call when a replacement runtime requests permission before settlement', async () => {
-    const initial = defaultNotificationState();
-    initial.sources.nodeseek.identityKey = 'nodeseek:42';
+    const initial = nodeSeekNotificationState();
     let persisted = JSON.stringify(initial);
     const pendingMarkWrite = Promise.withResolvers<void>();
     let markWriteStarted = false;
@@ -3037,8 +2989,7 @@ describe('notification runtime', () => {
   it.each(['system-settled-first', 'granted-after-replacement', 'marker-write-failed'] as const)(
     'does not repeat an Android permission request and lets the current runtime settle it after %s',
     async (scenario) => {
-      const initial = defaultNotificationState();
-      initial.sources.nodeseek.identityKey = 'nodeseek:42';
+      const initial = nodeSeekNotificationState();
       let persisted = JSON.stringify(initial);
       const markerRelease = Promise.withResolvers<void>();
       const osRequest = Promise.withResolvers<boolean>();
@@ -3103,13 +3054,8 @@ describe('notification runtime', () => {
   );
 
   it('keeps androidPermissionRequestStarted false when channel preparation fails before OS permission is issued and allows retry', async () => {
-    const initial = defaultNotificationState();
-    initial.sources.nodeseek.identityKey = 'nodeseek:42';
-    let persisted = JSON.stringify(initial);
-    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-      persisted = value;
-    });
+    const initial = nodeSeekNotificationState();
+    const readPersisted = mockNotificationPersistence(initial);
     jest.mocked(notificationPermissionGranted).mockResolvedValue(false);
     jest
       .mocked(ensureMessageNotificationChannel)
@@ -3130,7 +3076,7 @@ describe('notification runtime', () => {
       });
       expect(firstOutcome).toEqual({ status: 'permission-read-failed' });
       expect(requestNotificationPermission).not.toHaveBeenCalled();
-      expect(JSON.parse(persisted)).toMatchObject({
+      expect(readPersisted()).toMatchObject({
         globalEnabled: true,
         hasOptedIn: true,
         androidPermissionRequestStarted: false
@@ -3144,7 +3090,7 @@ describe('notification runtime', () => {
       });
       expect(retryOutcome).toEqual({ status: 'completed', granted: true });
       expect(requestNotificationPermission).toHaveBeenCalledTimes(1);
-      expect(JSON.parse(persisted)).toMatchObject({
+      expect(readPersisted()).toMatchObject({
         globalEnabled: true,
         hasOptedIn: true,
         androidPermissionRequestStarted: true
@@ -3168,11 +3114,7 @@ describe('notification runtime', () => {
         identityKey: 'nodeseek:42',
         notificationIdentifier: 'old-android-id'
       };
-      let persisted = JSON.stringify(stored);
-      jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-      jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-        persisted = value;
-      });
+      mockNotificationPersistence(stored);
       jest.mocked(notificationPermissionGranted).mockResolvedValue(true);
       let options = {
         ...runtimeOptions(undefined, nodeSeekSessions('confirmed'), ['nodeseek', 'linuxdo', 'yaohuo']),
@@ -3226,11 +3168,7 @@ describe('notification runtime', () => {
     const stored = defaultNotificationState();
     stored.sources.nodeseek.notificationIdentifier = 'old-n';
     stored.sources.linuxdo.notificationIdentifier = 'old-l';
-    let persisted = JSON.stringify(stored);
-    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-      persisted = value;
-    });
+    mockNotificationPersistence(stored);
     const release = Promise.withResolvers<void>();
     jest.mocked(dismissSourceNotificationExact).mockImplementation(() => release.promise);
     const options = {
@@ -3260,11 +3198,7 @@ describe('notification runtime', () => {
       deliveredIds: [],
       notificationIdentifier: 'old-android-id'
     };
-    let persisted = JSON.stringify(stored);
-    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-      persisted = value;
-    });
+    mockNotificationPersistence(stored);
     jest.mocked(notificationPermissionGranted).mockResolvedValue(true);
     const dismissal = Promise.withResolvers<void>();
     jest.mocked(dismissSourceNotificationExact).mockReturnValueOnce(dismissal.promise);
@@ -3314,11 +3248,7 @@ describe('notification runtime', () => {
       baselineReady: true,
       deliveredIds: ['reply:known']
     };
-    let persisted = JSON.stringify(stored);
-    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-      persisted = value;
-    });
+    mockNotificationPersistence(stored);
     const notificationCache = { items: ['cached'] };
     appQueryClient.setQueryData(forumQueryKeys.notifications('nodeseek'), notificationCache);
     const fetcher = jest.fn();
@@ -3359,11 +3289,7 @@ describe('notification runtime', () => {
       identityKey: 'yaohuo:7',
       baselineReady: true
     };
-    let persisted = JSON.stringify(stored);
-    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-      persisted = value;
-    });
+    mockNotificationPersistence(stored);
     const sessions = projectTestAccountSessions(
       createSiteSessionStates({
         yaohuo: {
@@ -3460,21 +3386,8 @@ describe('notification runtime', () => {
   it('refreshes and persists current unread before running shared delivery', async () => {
     useSnapshotClock();
     jest.mocked(notificationPermissionGranted).mockResolvedValue(true);
-    const stored = defaultNotificationState();
-    stored.globalEnabled = true;
-    stored.hasOptedIn = true;
-    stored.sources.nodeseek = {
-      ...stored.sources.nodeseek,
-      intentEnabled: true,
-      identityKey: 'nodeseek:42',
-      baselineReady: true,
-      deliveredIds: ['reply:old']
-    };
-    let persisted = JSON.stringify(stored);
-    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-      persisted = value;
-    });
+    const stored = optedInNodeSeekState();
+    const readPersisted = mockNotificationPersistence(stored);
     const fetcher = jest.fn(
       async () =>
         new Response(JSON.stringify({ atMe: 0, reply: 1, message: 0 }), {
@@ -3499,7 +3412,7 @@ describe('notification runtime', () => {
 
     await waitFor(() => expect(runNotificationBackgroundWorker).toHaveBeenCalled());
     await waitFor(() => expect(hook.result.current.unreadTotal).toBe(1));
-    await waitFor(() => expect(JSON.parse(persisted).sources.nodeseek.unreadCount).toBe(1));
+    await waitFor(() => expect(readPersisted().sources.nodeseek.unreadCount).toBe(1));
     expect(runNotificationBackgroundWorker).toHaveBeenCalledWith(expect.objectContaining({ sources: ['nodeseek'] }));
     const dependencies = jest.mocked(runNotificationBackgroundWorker).mock.calls[0]![0];
     jest.mocked(dismissSourceNotification).mockClear();
@@ -3526,38 +3439,12 @@ describe('notification runtime', () => {
     await settleStartedRuntimeTasks();
   });
 
-  it('gives the foreground worker a canonical private-access predicate', async () => {
+  it('checks the active delivery identity and current account permission for the foreground worker', async () => {
     useSnapshotClock();
     jest.mocked(notificationPermissionGranted).mockResolvedValue(true);
-    const stored = defaultNotificationState();
-    stored.globalEnabled = true;
-    stored.hasOptedIn = true;
-    stored.sources.nodeseek = {
-      ...stored.sources.nodeseek,
-      intentEnabled: true,
-      identityKey: 'nodeseek:42',
-      baselineReady: true,
-      deliveredIds: ['reply:old']
-    };
+    const stored = optedInNodeSeekState();
     jest.mocked(AsyncStorage.getItem).mockResolvedValue(JSON.stringify(stored));
-    let snapshot: SessionRuntimeSnapshot = {
-      source: 'nodeseek',
-      authenticated: true,
-      authSurfaceOpen: false,
-      identityKey: 'nodeseek:42',
-      identityTrust: 'confirmed',
-      sessionEpoch: 1,
-      sourceEnabled: true
-    };
-    const privateAccessAllowed = jest.fn((_source: NotificationSource, identityKey: string) => {
-      return (
-        snapshot.sourceEnabled !== false &&
-        snapshot.authenticated &&
-        !snapshot.authSurfaceOpen &&
-        snapshot.identityTrust === 'confirmed' &&
-        snapshot.identityKey === identityKey
-      );
-    });
+    const privateAccessAllowed = jest.fn(() => true);
     const fetcher = jest.fn(
       async () =>
         new Response(JSON.stringify({ atMe: 0, reply: 1, message: 0 }), {
@@ -3582,20 +3469,14 @@ describe('notification runtime', () => {
     );
 
     await waitFor(() => expect(runNotificationBackgroundWorker).toHaveBeenCalled());
-    const dependencies = jest.mocked(runNotificationBackgroundWorker).mock.calls[0]![0];
-    expect(dependencies.privateAccessAllowed).toBeDefined();
-    await expect(dependencies.privateAccessAllowed?.('nodeseek', 'nodeseek:42')).resolves.toBe(true);
+    const { privateAccessAllowed: canDeliver } = jest.mocked(runNotificationBackgroundWorker).mock.calls[0]![0];
+    await expect(canDeliver?.('nodeseek', 'nodeseek:84')).resolves.toBe(false);
+    privateAccessAllowed.mockClear();
+    await expect(canDeliver?.('nodeseek', 'nodeseek:42')).resolves.toBe(true);
+    expect(privateAccessAllowed).toHaveBeenCalledWith('nodeseek', 'nodeseek:42', 'settled-session');
 
-    snapshot = { ...snapshot, identityTrust: 'unknown' };
-    await expect(dependencies.privateAccessAllowed?.('nodeseek', 'nodeseek:42')).resolves.toBe(false);
-    snapshot = { ...snapshot, identityTrust: 'confirmed', authSurfaceOpen: true };
-    await expect(dependencies.privateAccessAllowed?.('nodeseek', 'nodeseek:42')).resolves.toBe(false);
-    snapshot = { ...snapshot, authSurfaceOpen: false, identityKey: 'nodeseek:84' };
-    await expect(dependencies.privateAccessAllowed?.('nodeseek', 'nodeseek:42')).resolves.toBe(false);
-    snapshot = { ...snapshot, identityKey: 'nodeseek:42', authenticated: false };
-    await expect(dependencies.privateAccessAllowed?.('nodeseek', 'nodeseek:42')).resolves.toBe(false);
-    snapshot = { ...snapshot, authenticated: true, sourceEnabled: false };
-    await expect(dependencies.privateAccessAllowed?.('nodeseek', 'nodeseek:42')).resolves.toBe(false);
+    privateAccessAllowed.mockReturnValue(false);
+    await expect(canDeliver?.('nodeseek', 'nodeseek:42')).resolves.toBe(false);
     await settleStartedRuntimeTasks();
   });
 
@@ -3607,11 +3488,7 @@ describe('notification runtime', () => {
       const stored = defaultNotificationState();
       stored.globalEnabled = true;
       stored.sources.nodeseek = { ...stored.sources.nodeseek, identityKey: 'nodeseek:42', intentEnabled: true };
-      let persisted = JSON.stringify(stored);
-      jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-      jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-        persisted = value;
-      });
+      mockNotificationPersistence(stored);
       const pending = Promise.withResolvers<Awaited<ReturnType<typeof runNotificationBackgroundWorker>>>();
       const pendingRerun = Promise.withResolvers<Awaited<ReturnType<typeof runNotificationBackgroundWorker>>>();
       const pendingCleanup = Promise.withResolvers<void>();
@@ -3728,11 +3605,7 @@ describe('notification runtime', () => {
         deliveredIds: ['known']
       };
     }
-    let persisted = JSON.stringify(stored);
-    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-      persisted = value;
-    });
+    mockNotificationPersistence(stored);
     jest.mocked(notificationPermissionGranted).mockResolvedValue(true);
     const acknowledgment = Promise.withResolvers<void>();
     let messageId = 'first';
@@ -3835,11 +3708,7 @@ describe('notification runtime', () => {
       baselineReady: true,
       deliveredIds: ['known']
     };
-    let persisted = JSON.stringify(stored);
-    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-      persisted = value;
-    });
+    mockNotificationPersistence(stored);
     jest.mocked(notificationPermissionGranted).mockResolvedValue(true);
     const listPage = jest.fn(async () => ({
       quality: 'complete' as const,
@@ -3900,16 +3769,7 @@ describe('notification runtime', () => {
 
   it('does not suppress foreground delivery when snapshot persistence fails', async () => {
     jest.mocked(notificationPermissionGranted).mockResolvedValue(true);
-    const stored = defaultNotificationState();
-    stored.globalEnabled = true;
-    stored.hasOptedIn = true;
-    stored.sources.nodeseek = {
-      ...stored.sources.nodeseek,
-      intentEnabled: true,
-      identityKey: 'nodeseek:42',
-      baselineReady: true,
-      deliveredIds: ['reply:old']
-    };
+    const stored = optedInNodeSeekState();
     jest.mocked(AsyncStorage.getItem).mockResolvedValue(JSON.stringify(stored));
     jest.mocked(AsyncStorage.setItem).mockRejectedValueOnce(new Error('storage unavailable'));
     const fetcher = jest.fn(
@@ -3948,16 +3808,7 @@ describe('notification runtime', () => {
   it('still presents an Android notification while the message center is visible', async () => {
     useSnapshotClock();
     jest.mocked(notificationPermissionGranted).mockResolvedValue(true);
-    const stored = defaultNotificationState();
-    stored.globalEnabled = true;
-    stored.hasOptedIn = true;
-    stored.sources.nodeseek = {
-      ...stored.sources.nodeseek,
-      intentEnabled: true,
-      identityKey: 'nodeseek:42',
-      baselineReady: true,
-      deliveredIds: ['reply:old']
-    };
+    const stored = optedInNodeSeekState();
     jest.mocked(AsyncStorage.getItem).mockResolvedValue(JSON.stringify(stored));
     const fetcher = jest.fn(
       async () =>
@@ -4014,11 +3865,7 @@ describe('notification runtime', () => {
       deliveredIds: ['reply:known'],
       unreadCount: 7
     };
-    let persisted = JSON.stringify(stored);
-    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-      persisted = value;
-    });
+    mockNotificationPersistence(stored);
     appQueryClient.setQueryData(forumQueryKeys.notifications('nodeseek'), { items: ['cached'] });
 
     let sessions = nodeSeekSessions('confirmed');
@@ -4061,11 +3908,7 @@ describe('notification runtime', () => {
       deliveredIds: ['reply:known'],
       notificationIdentifier: 'old-android-id'
     };
-    let persisted = JSON.stringify(stored);
-    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-      persisted = value;
-    });
+    mockNotificationPersistence(stored);
     jest.mocked(notificationPermissionGranted).mockResolvedValue(true);
     let sessions = nodeSeekSessions('confirmed', '42');
     let appActive = false;
@@ -4176,11 +4019,7 @@ describe('notification runtime', () => {
     initial.globalEnabled = true;
     initial.hasOptedIn = true;
     initial.sources.nodeseek = { ...initial.sources.nodeseek, identityKey: 'nodeseek:42', intentEnabled: true };
-    let persisted = JSON.stringify(initial);
-    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-      persisted = value;
-    });
+    mockNotificationPersistence(initial);
     const written = Promise.withResolvers<void>();
     const returnWrite = Promise.withResolvers<void>();
     const read = Promise.withResolvers<void>();
@@ -4243,11 +4082,7 @@ describe('notification runtime', () => {
       baselineReady: true,
       deliveredIds: ['reply:known']
     };
-    let persisted = JSON.stringify(stored);
-    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-      persisted = value;
-    });
+    mockNotificationPersistence(stored);
     let releaseDismissal!: () => void;
     const dismissalBlocked = new Promise<void>((resolve) => {
       releaseDismissal = resolve;
@@ -4298,8 +4133,7 @@ describe('notification runtime', () => {
   });
 
   it('keeps the new aggregate notification request when the previous identity finishes cleanup', async () => {
-    const stored = defaultNotificationState();
-    stored.sources.nodeseek.identityKey = 'nodeseek:42';
+    const stored = nodeSeekNotificationState();
     jest.mocked(AsyncStorage.getItem).mockResolvedValue(JSON.stringify(stored));
     let sessions = nodeSeekSessions('confirmed', '42');
     const enabled = ['nodeseek'] as const;
@@ -4358,11 +4192,7 @@ describe('notification runtime', () => {
       baselineReady: true,
       deliveredIds: ['reply:known']
     };
-    let persisted = JSON.stringify(stored);
-    jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
-    jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
-      persisted = value;
-    });
+    mockNotificationPersistence(stored);
     appQueryClient.setQueryData(forumQueryKeys.notifications('nodeseek'), { items: ['cached'] });
     const aggregateKey = forumQueryKeys.notificationList({
       source: 'all',

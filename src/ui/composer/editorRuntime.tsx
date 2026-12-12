@@ -1,3 +1,4 @@
+import type { LinuxDoTemplate } from '@/domain/forum/topicComposer';
 import './editorRuntime.css';
 import {
   type ComposerInitPayload as RuntimeConfig,
@@ -30,6 +31,7 @@ import {
   type PendingNodeSeekPoll,
   MAX_COMPOSER_MARKDOWN_LENGTH,
   MAX_COMPOSER_POLL_COUNT,
+  NODESEEK_PENDING_POLL_PREFIX as pendingPollPrefix,
   composerMarkdownIsEmpty,
   isTopicReplyIntent,
   replyEditRecoveryText,
@@ -43,12 +45,8 @@ import {
 import { flushSync } from 'react-dom';
 import { EditorView, placeholder, keymap } from '@codemirror/view';
 import { createEditorRuntimePanels } from './editorRuntimePanels';
-import {
-  type LinuxDoPollDraft,
-  emptyLinuxDoPoll,
-  parseLinuxDoPoll,
-  serializeLinuxDoPoll
-} from '@/domain/forum/linuxDoPoll';
+import { parseLinuxDoPoll, serializeLinuxDoPoll } from '@/domain/forum/linuxDoPoll';
+import { createLinuxDoPollForm, LinuxDoPollPanel } from './LinuxDoPollPanel';
 import { createEditorPollCapabilities, createEditorTemplateCatalog } from './editorRuntimeCatalogs';
 import { NODESEEK_STICKER_CATEGORIES } from '@/domain/forum/nodeSeekStickers';
 import {
@@ -64,7 +62,7 @@ import {
 import { Plugin } from '@tiptap/pm/state';
 import { useEditor, useEditorState, EditorContent } from '@tiptap/react';
 import { useCommittedRef, useCommitRefValue } from '@/ui/hooks/useCommittedRef';
-import { pollsForSource, readPollsFromEditor, pendingPollPrefix } from './editorPendingPolls';
+import { pollsForSource, readPollsFromEditor } from './editorPendingPolls';
 import { markdown as markdownLanguage } from '@codemirror/lang-markdown';
 import { history, defaultKeymap, historyKeymap, indentWithTab, undo, redo } from '@codemirror/commands';
 import {
@@ -75,15 +73,7 @@ import {
   YaohuoMentionPanel,
   YaohuoToolsPanel
 } from './yaohuoUbbPanels';
-import {
-  EditorToolbar,
-  EditorButton,
-  EditorDropdown,
-  EditorDropdownRadioGroup,
-  EditorDropdownRadioItem,
-  EditorLinkForm,
-  EditorInput
-} from './tiptapUi';
+import { EditorButton, EditorLinkForm, EditorInput } from './tiptapUi';
 import { createRoot } from 'react-dom/client';
 import {
   analyzeMarkdown,
@@ -113,14 +103,11 @@ import {
 import {
   type ToolbarState,
   EMPTY_TOOLBAR_STATE,
-  ComposerToolbarState,
+  MarkdownToolbar,
   EditorIcon,
   TableContextMenu,
   BuilderPanel,
   PollOptionFields,
-  LinuxDoGroupChooser,
-  linuxDoPollCloseParts,
-  linuxDoPollCloseIso,
   ExpressionButton
 } from './markdownComposerPanels';
 
@@ -132,9 +119,17 @@ declare global {
 
 type RuntimeTheme = RuntimeConfig['theme'];
 
-type TemplateSummary = { id: string; title: string; content: string };
-
 type ComposerBuilder = HostToolbarState['builder'];
+type SourceFormat = string | ((selected: string) => string);
+type FormatChain = ReturnType<TiptapEditor['chain']>;
+
+function wrapSelection(marker: string, placeholder: string) {
+  return (selected: string) => `${marker}${selected || placeholder}${marker}`;
+}
+
+function mapLines(text: string, format: (line: string, index: number) => string) {
+  return text.split('\n').map(format).join('\n');
+}
 
 function postMessage(type: string, payload: unknown) {
   window.ReactNativeWebView?.postMessage(JSON.stringify({ type, payload }));
@@ -298,18 +293,9 @@ function ActiveComposerEditorRuntime({
   const [pollOptions, setPollOptions] = useState(['选项一', '选项二']);
   const [pollMultiple, setPollMultiple] = useState(false);
   const [pollPublic, setPollPublic] = useState(false);
-  const [linuxPoll, setLinuxPoll] = useState<Omit<LinuxDoPollDraft, 'publicPoll'> & { publicPoll?: boolean }>(
-    emptyLinuxDoPoll
-  );
-  const [linuxPollAdvanced, setLinuxPollAdvanced] = useState(false);
-  const [editingLinuxPoll, setEditingLinuxPoll] = useState(false);
+  const [linuxPoll, setLinuxPoll] = useState(() => createLinuxDoPollForm(null));
   const [pollCapabilities] = useState(createEditorPollCapabilities);
   const [pollCapabilitiesSnapshot, setPollCapabilitiesSnapshot] = useState(pollCapabilities.snapshot);
-  const {
-    value: linuxPollCapabilities,
-    busy: linuxPollCapabilitiesBusy,
-    error: linuxPollCapabilitiesError
-  } = pollCapabilitiesSnapshot;
   const publishPollCapabilities = useCallback(
     () => setPollCapabilitiesSnapshot(pollCapabilities.snapshot),
     [pollCapabilities]
@@ -1278,21 +1264,19 @@ function ActiveComposerEditorRuntime({
       open: true,
       ...(expandedPanel ? { layout: 'form' } : expressionPanel ? { layout: 'expression' } : {})
     });
-    void runtimeDocument
-      .requestHostAction(runtimeDocument.config, 'prepare-panel', { documentEpoch: current.documentEpoch ?? 0 })
-      .then(
-        () => {
-          if (!runtimePanels.settle(request, runtimeDocument.generation)) return;
-          publishPanel();
-          if (runtimeDocument.initialized && !runtimeDocument.config?.readOnly && !submissionLockedRef.current)
-            open(request.target);
-        },
-        (error: unknown) => {
-          if (!runtimePanels.settle(request, runtimeDocument.generation)) return;
-          publishPanel();
-          runtimeError('panel-open-failed', error instanceof Error ? error.message : '无法打开编辑工具');
-        }
-      );
+    void runtimeDocument.requestHostAction(current, 'prepare-panel').then(
+      () => {
+        if (!runtimePanels.settle(request, runtimeDocument.generation)) return;
+        publishPanel();
+        if (runtimeDocument.initialized && !runtimeDocument.config?.readOnly && !submissionLockedRef.current)
+          open(request.target);
+      },
+      (error: unknown) => {
+        if (!runtimePanels.settle(request, runtimeDocument.generation)) return;
+        publishPanel();
+        runtimeError('panel-open-failed', error instanceof Error ? error.message : '无法打开编辑工具');
+      }
+    );
   };
 
   const returnToEditor = () => {
@@ -1337,77 +1321,40 @@ function ActiveComposerEditorRuntime({
     }
   };
 
-  const transformSourceSelection = (transform: (selected: string) => string, block = false) => {
+  const transformSourceSelection = (format: SourceFormat, layout: 'inline' | 'block' = 'inline') => {
     const view = sourceViewRef.current;
     if (!view) return;
-    const { from, to } = view.state.selection.main;
-    const selected = view.state.sliceDoc(from, to);
-    const value = transform(selected);
-    const before = view.state.sliceDoc(0, from);
-    const after = view.state.sliceDoc(to);
-    const prefix = block && before && !before.endsWith('\n\n') ? (before.endsWith('\n') ? '\n' : '\n\n') : '';
-    const suffix = block && after && !after.startsWith('\n\n') ? (after.startsWith('\n') ? '\n' : '\n\n') : '';
-    const replacement = `${prefix}${value}${suffix}`;
+    const { state } = view;
+    const { from, to } = state.selection.main;
+    let insert = typeof format === 'string' ? format : format(state.sliceDoc(from, to));
+    if (layout === 'block') {
+      // Only the two adjacent line breaks can affect paragraph separation.
+      const before = state.sliceDoc(Math.max(0, from - 2), from);
+      const after = state.sliceDoc(to, Math.min(to + 2, state.doc.length));
+      if (before && !before.endsWith('\n\n')) insert = (before.endsWith('\n') ? '\n' : '\n\n') + insert;
+      if (after && !after.startsWith('\n\n')) insert += after.startsWith('\n') ? '\n' : '\n\n';
+    }
     view.dispatch({
-      changes: { from, to, insert: replacement },
-      selection: { anchor: from + replacement.length },
+      changes: { from, to, insert },
+      selection: { anchor: from + insert.length },
       scrollIntoView: true
     });
     if (builder !== 'format' && !expandedPanel) view.focus();
   };
 
-  const insertSourceBlock = (markdown: string) => transformSourceSelection(() => markdown, true);
+  const insertSourceBlock = (markdown: string) => transformSourceSelection(markdown, 'block');
 
-  const applyQuickFormat = (action: 'bold' | 'italic' | 'quote' | 'code' | 'list') => {
-    if (modeRef.current === 'source') {
-      transformSourceSelection(
-        (selected) => {
-          if (action === 'bold') return `**${selected || '粗体'}**`;
-          if (action === 'italic') return `*${selected || '斜体'}*`;
-          if (action === 'quote')
-            return (selected || '引用内容')
-              .split('\n')
-              .map((line) => `> ${line}`)
-              .join('\n');
-          if (action === 'code')
-            return selected.includes('\n') ? `\`\`\`\n${selected}\n\`\`\`` : `\`${selected || '代码'}\``;
-          return (selected || '列表项')
-            .split('\n')
-            .map((line) => `- ${line}`)
-            .join('\n');
-        },
-        action === 'quote' || action === 'list'
-      );
-      return;
-    }
+  const applyFormat = (
+    source: SourceFormat,
+    rich: (chain: FormatChain, editor: TiptapEditor) => FormatChain | null,
+    layout: 'inline' | 'block' = 'inline'
+  ) => {
+    if (modeRef.current === 'source') return transformSourceSelection(source, layout);
     const current = editorRef.current;
     if (!current) return;
     const chain = current.chain();
     if (builder !== 'format') chain.focus();
-    if (action === 'bold') chain.toggleBold().run();
-    else if (action === 'italic') chain.toggleItalic().run();
-    else if (action === 'quote') chain.toggleBlockquote().run();
-    else if (action === 'code') chain.toggleCode().run();
-    else chain.toggleBulletList().run();
-  };
-
-  const setHeading = (level: 0 | 1 | 2 | 3 | 4 | 5 | 6) => {
-    if (modeRef.current === 'source') {
-      transformSourceSelection((selected) => {
-        const value = selected || '标题';
-        if (level === 0) return value.replace(/^#{1,6}\s+/gm, '');
-        return value
-          .split('\n')
-          .map((line) => `${'#'.repeat(level)} ${line.replace(/^#{1,6}\s+/, '')}`)
-          .join('\n');
-      }, level !== 0);
-      return;
-    }
-    if (!editorRef.current) return;
-    const chain = editorRef.current.chain();
-    if (builder !== 'format') chain.focus();
-    if (level === 0) chain.setParagraph().run();
-    else chain.setHeading({ level }).run();
+    rich(chain, current)?.run();
   };
 
   const applyLink = (href: string) => {
@@ -1431,10 +1378,7 @@ function ActiveComposerEditorRuntime({
       const result = await runtimeDocument.requestHostAction(
         runtimeDocument.config,
         kind === 'video' ? 'upload-video' : 'upload-image',
-        {
-          uploadId,
-          documentEpoch: runtimeDocument.config?.documentEpoch ?? 0
-        }
+        { uploadId }
       );
       const markdown = typeof result === 'string' ? result : (result as { markdown?: string })?.markdown;
       if (isCurrentDocument() && !finishImageUpload(uploadId, markdown) && markdown)
@@ -1446,44 +1390,6 @@ function ActiveComposerEditorRuntime({
       if (isCurrentDocument()) {
         finishImageUpload(uploadId);
       }
-    }
-  };
-
-  const runMoreAction = (action: 'strike' | 'underline' | 'ordered-list' | 'task-list' | 'code-block' | 'divider') => {
-    const current = editorRef.current;
-    if (modeRef.current === 'source') {
-      if (action === 'strike') transformSourceSelection((selected) => `~~${selected || '删除线'}~~`);
-      else if (action === 'underline') transformSourceSelection((selected) => `++${selected || '下划线'}++`);
-      else if (action === 'ordered-list')
-        transformSourceSelection(
-          (selected) =>
-            (selected || '列表项')
-              .split('\n')
-              .map((line, index) => `${index + 1}. ${line}`)
-              .join('\n'),
-          true
-        );
-      else if (action === 'task-list')
-        transformSourceSelection(
-          (selected) =>
-            (selected || '任务项')
-              .split('\n')
-              .map((line) => `- [ ] ${line}`)
-              .join('\n'),
-          true
-        );
-      else if (action === 'code-block')
-        transformSourceSelection((selected) => `\`\`\`\n${selected || '代码'}\n\`\`\``, true);
-      else if (action === 'divider') insertSourceBlock('---');
-    } else if (current) {
-      const chain = current.chain();
-      if (builder !== 'format') chain.focus();
-      if (action === 'strike') chain.toggleStrike().run();
-      else if (action === 'underline') chain.toggleUnderline().run();
-      else if (action === 'ordered-list') chain.toggleOrderedList().run();
-      else if (action === 'task-list') chain.toggleTaskList().run();
-      else if (action === 'code-block') chain.toggleCodeBlock().run();
-      else if (action === 'divider') chain.setHorizontalRule().run();
     }
   };
 
@@ -1588,35 +1494,21 @@ function ActiveComposerEditorRuntime({
   const openLinuxPoll = () => {
     const selected = modeRef.current === 'rich' ? currentAtom(editor, 'forumPrivateBlock') : null;
     const parsed = selected?.attrs.kind === 'linuxdo-poll' ? parseLinuxDoPoll(String(selected.attrs.raw || '')) : null;
-    setEditingLinuxPoll(Boolean(parsed));
-    setLinuxPoll(parsed || { ...emptyLinuxDoPoll(), publicPoll: undefined });
-    setLinuxPollAdvanced(
-      Boolean(
-        parsed &&
-        (parsed.type === 'number' ||
-          parsed.type === 'ranked_choice' ||
-          parsed.title ||
-          parsed.dynamic ||
-          parsed.groups.length ||
-          parsed.close ||
-          parsed.results !== 'always')
-      )
-    );
+    setLinuxPoll(createLinuxDoPollForm(parsed));
     showBuilder('linuxdo-poll');
     loadLinuxDoPollCapabilities();
   };
 
   const saveLinuxPoll = () => {
     try {
-      const publicPoll = linuxPoll.publicPoll ?? linuxPollCapabilities?.defaultPublic;
+      const { draft, editing } = linuxPoll;
+      const { value: capabilities } = pollCapabilitiesSnapshot;
+      const publicPoll = draft.publicPoll ?? capabilities?.defaultPublic;
       if (publicPoll === undefined) throw new Error('请选择投票结果是否显示投票人');
-      if (!editingLinuxPoll && linuxPollCapabilities?.canCreate !== true)
-        throw new Error('原站尚未确认可创建投票，请重试加载投票配置');
+      if (!editing && capabilities?.canCreate !== true) throw new Error('原站尚未确认可创建投票，请重试加载投票配置');
       const raw = serializeLinuxDoPoll(
-        { ...linuxPoll, publicPoll },
-        linuxPollCapabilities && editingLinuxPoll
-          ? { ...linuxPollCapabilities, canCreate: undefined }
-          : linuxPollCapabilities
+        { ...draft, publicPoll },
+        capabilities && editing ? { ...capabilities, canCreate: undefined } : capabilities
       );
       if (modeRef.current === 'source') insertSourceBlock(raw);
       else if (editor) insertBlockContent(editor, 'forumPrivateBlock', { kind: 'linuxdo-poll', raw });
@@ -1652,7 +1544,7 @@ function ActiveComposerEditorRuntime({
     publishTemplates();
     setBuilderError('');
     try {
-      const result = (await request) as { templates?: TemplateSummary[] };
+      const result = (await request) as { templates?: LinuxDoTemplate[] };
       if (templateCatalog.owns(request)) {
         templateCatalog.received(request, Array.isArray(result?.templates) ? result.templates : []);
         publishTemplates();
@@ -1669,7 +1561,7 @@ function ActiveComposerEditorRuntime({
     }
   };
 
-  const insertTemplate = (template: TemplateSummary) => {
+  const insertTemplate = (template: LinuxDoTemplate) => {
     if (!template.content) {
       setBuilderError('模板没有返回正文');
       return;
@@ -1683,18 +1575,6 @@ function ActiveComposerEditorRuntime({
         if (runtimeDocument.generation !== documentGeneration) return;
         runtimeError('template-usage-failed', '模板已插入，但使用次数记录失败');
       });
-  };
-
-  const insertTable = () => {
-    if (modeRef.current === 'source') {
-      insertSourceBlock('| 表头 1 | 表头 2 |\n| --- | --- |\n| 内容 | 内容 |');
-      return;
-    }
-    const current = editorRef.current;
-    if (!current) return;
-    const chain = current.chain();
-    if (builder !== 'format') chain.focus();
-    if (!current.isActive('table')) chain.insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run();
   };
 
   const requestYaohuoPanel = useCallback<YaohuoPanelRequest>(
@@ -1749,9 +1629,7 @@ function ActiveComposerEditorRuntime({
     return true;
   };
 
-  useCommitRefValue(toolbarActionRef, (action) => {
-    const current = runtimeDocument.config;
-    if (!runtimeDocument.initialized || !current || current.readOnly || submissionLockedRef.current) return;
+  function runToolbarAction(current: RuntimeConfig, action: ComposerToolbarAction) {
     const isTopic = current.intentKind === 'create-topic' || current.intentKind === 'edit-topic';
     if (current.site === 'yaohuo') {
       if (action === 'upload-image' && !imageBusyRef.current) showBuilder('yaohuo-image');
@@ -1774,37 +1652,80 @@ function ActiveComposerEditorRuntime({
         void uploadImage();
         break;
       case 'bold':
+        return applyFormat(wrapSelection('**', '粗体'), (chain) => chain.toggleBold());
       case 'italic':
-      case 'quote':
-      case 'code':
-      case 'list':
-        applyQuickFormat(action);
+        return applyFormat(wrapSelection('*', '斜体'), (chain) => chain.toggleItalic());
+      case 'strike':
+        return applyFormat(wrapSelection('~~', '删除线'), (chain) => chain.toggleStrike());
+      case 'underline':
+        if (current.site === 'linuxdo') applyFormat(wrapSelection('++', '下划线'), (chain) => chain.toggleUnderline());
         break;
+      case 'quote':
+        return applyFormat(
+          (text) => mapLines(text || '引用内容', (line) => '> ' + line),
+          (chain) => chain.toggleBlockquote(),
+          'block'
+        );
+      case 'list':
+        return applyFormat(
+          (text) => mapLines(text || '列表项', (line) => '- ' + line),
+          (chain) => chain.toggleBulletList(),
+          'block'
+        );
+      case 'ordered-list':
+        return applyFormat(
+          (text) => mapLines(text || '列表项', (line, index) => `${index + 1}. ${line}`),
+          (chain) => chain.toggleOrderedList(),
+          'block'
+        );
+      case 'task-list':
+        return applyFormat(
+          (text) => mapLines(text || '任务项', (line) => '- [ ] ' + line),
+          (chain) => chain.toggleTaskList(),
+          'block'
+        );
+      case 'code':
+        return applyFormat(
+          (text) => (text.includes('\n') ? '```\n' + text + '\n```' : '`' + (text || '代码') + '`'),
+          (chain) => chain.toggleCode()
+        );
+      case 'code-block':
+        return applyFormat(
+          (text) => '```\n' + (text || '代码') + '\n```',
+          (chain) => chain.toggleCodeBlock(),
+          'block'
+        );
+      case 'divider':
+        return applyFormat('---', (chain) => chain.setHorizontalRule(), 'block');
       case 'heading-0':
+        return applyFormat(
+          (text) => (text || '标题').replace(/^#{1,6}\s+/gm, ''),
+          (chain) => chain.setParagraph()
+        );
       case 'heading-1':
       case 'heading-2':
       case 'heading-3':
       case 'heading-4':
       case 'heading-5':
-      case 'heading-6':
-        setHeading(Number(action.slice(-1)) as 0 | 1 | 2 | 3 | 4 | 5 | 6);
-        break;
-      case 'strike':
-      case 'ordered-list':
-      case 'task-list':
-      case 'code-block':
-      case 'divider':
-        runMoreAction(action);
-        break;
-      case 'underline':
-        if (current.site === 'linuxdo') runMoreAction(action);
-        break;
+      case 'heading-6': {
+        const level = Number(action.slice(-1)) as 1 | 2 | 3 | 4 | 5 | 6;
+        const prefix = '#'.repeat(level) + ' ';
+        return applyFormat(
+          (text) => mapLines(text || '标题', (line) => prefix + line.replace(/^#{1,6}\s+/, '')),
+          (chain) => chain.setHeading({ level }),
+          'block'
+        );
+      }
       case 'link':
         showBuilder('link');
         break;
       case 'table':
-        insertTable();
-        break;
+        return applyFormat(
+          '| 表头 1 | 表头 2 |\n| --- | --- |\n| 内容 | 内容 |',
+          (chain, editor) =>
+            editor.isActive('table') ? null : chain.insertTable({ rows: 3, cols: 3, withHeaderRow: true }),
+          'block'
+        );
       case 'poll':
         if (current.site === 'linuxdo') openLinuxPoll();
         else if (current.intentKind !== 'private-message') openNodeSeekPoll();
@@ -1829,220 +1750,19 @@ function ActiveComposerEditorRuntime({
         returnToEditor();
         break;
     }
-  });
+  }
 
-  const toolbar = (() => {
-    if (!editor || !config || builder !== 'format') return null;
-    const rich = mode === 'rich';
-    return (
-      <ComposerToolbarState editor={editor}>
-        {(toolbarState) => (
-          <div className="toolbar-stack">
-            <div className="toolbar-shell">
-              <EditorToolbar aria-label="格式与插入选项" className="toolbar toolbar-scroll">
-                <EditorButton
-                  active={rich && toolbarState.bold}
-                  aria-label="粗体"
-                  iconOnly
-                  type="button"
-                  onClick={() => applyQuickFormat('bold')}
-                >
-                  <EditorIcon name="bold" />
-                </EditorButton>
-                <EditorButton
-                  active={rich && toolbarState.italic}
-                  aria-label="斜体"
-                  iconOnly
-                  type="button"
-                  onClick={() => applyQuickFormat('italic')}
-                >
-                  <EditorIcon name="italic" />
-                </EditorButton>
-                <EditorDropdown
-                  label="段落与标题选项"
-                  trigger={
-                    <EditorButton aria-label="段落与标题" aria-haspopup="menu" className="block-type" type="button">
-                      <EditorIcon name="paragraph" />
-                      <EditorIcon name="chevronDown" />
-                    </EditorButton>
-                  }
-                >
-                  <EditorDropdownRadioGroup>
-                    {([0, 1, 2, 3, 4, 5, 6] as const).map((level) => {
-                      const label = level === 0 ? '正文' : `标题 ${level}`;
-                      return (
-                        <EditorDropdownRadioItem
-                          checked={Number(rich ? toolbarState.heading || 0 : 0) === level}
-                          key={level}
-                          label={label}
-                          onSelect={() => setHeading(level)}
-                        >
-                          {label}
-                        </EditorDropdownRadioItem>
-                      );
-                    })}
-                  </EditorDropdownRadioGroup>
-                </EditorDropdown>
-                <EditorButton
-                  active={rich && toolbarState.strike}
-                  aria-label="删除线"
-                  iconOnly
-                  type="button"
-                  onClick={() => runMoreAction('strike')}
-                >
-                  <EditorIcon name="strike" />
-                </EditorButton>
-                {config.site === 'linuxdo' ? (
-                  <EditorButton
-                    active={rich && toolbarState.underline}
-                    aria-label="下划线"
-                    iconOnly
-                    type="button"
-                    onClick={() => runMoreAction('underline')}
-                  >
-                    <EditorIcon name="underline" />
-                  </EditorButton>
-                ) : null}
-                <EditorButton
-                  active={rich && toolbarState.link}
-                  aria-label="链接"
-                  iconOnly
-                  type="button"
-                  onClick={() => showBuilder('link')}
-                >
-                  <EditorIcon name="link" />
-                </EditorButton>
-                <EditorButton
-                  active={rich && toolbarState.blockquote}
-                  aria-label="引用"
-                  iconOnly
-                  type="button"
-                  onClick={() => applyQuickFormat('quote')}
-                >
-                  <EditorIcon name="quote" />
-                </EditorButton>
-                <EditorButton
-                  active={rich && toolbarState.code}
-                  aria-label="代码"
-                  iconOnly
-                  type="button"
-                  onClick={() => applyQuickFormat('code')}
-                >
-                  <EditorIcon name="code" />
-                </EditorButton>
-                <EditorDropdown
-                  label="列表选项"
-                  trigger={
-                    <EditorButton
-                      active={
-                        rich && Boolean(toolbarState.bulletList || toolbarState.orderedList || toolbarState.taskList)
-                      }
-                      aria-label="列表选项"
-                      aria-haspopup="menu"
-                      className="list-type"
-                      type="button"
-                    >
-                      <EditorIcon name="list" />
-                      <EditorIcon name="chevronDown" />
-                    </EditorButton>
-                  }
-                >
-                  <EditorDropdownRadioGroup>
-                    <EditorDropdownRadioItem
-                      checked={rich && toolbarState.bulletList}
-                      label="无序列表"
-                      onSelect={() => applyQuickFormat('list')}
-                    >
-                      无序列表
-                    </EditorDropdownRadioItem>
-                    <EditorDropdownRadioItem
-                      checked={rich && toolbarState.orderedList}
-                      label="有序列表"
-                      onSelect={() => runMoreAction('ordered-list')}
-                    >
-                      有序列表
-                    </EditorDropdownRadioItem>
-                    <EditorDropdownRadioItem
-                      checked={rich && toolbarState.taskList}
-                      label="任务列表"
-                      onSelect={() => runMoreAction('task-list')}
-                    >
-                      任务列表
-                    </EditorDropdownRadioItem>
-                  </EditorDropdownRadioGroup>
-                </EditorDropdown>
-                <EditorButton
-                  active={rich && toolbarState.codeBlock}
-                  aria-label="代码块"
-                  iconOnly
-                  type="button"
-                  onClick={() => runMoreAction('code-block')}
-                >
-                  <EditorIcon name="codeBlock" />
-                </EditorButton>
-                <EditorButton aria-label="分隔线" iconOnly type="button" onClick={() => runMoreAction('divider')}>
-                  <EditorIcon name="divider" />
-                </EditorButton>
-                <EditorButton
-                  active={rich && toolbarState.table}
-                  aria-label="表格"
-                  iconOnly
-                  type="button"
-                  onClick={insertTable}
-                >
-                  <EditorIcon name="table" />
-                </EditorButton>
-                <div className="toolbar-site-tools">
-                  {config.site === 'nodeseek' && config.intentKind !== 'private-message' ? (
-                    <>
-                      <EditorButton aria-label="投票" type="button" onClick={openNodeSeekPoll}>
-                        <EditorIcon name="poll" />
-                        投票
-                      </EditorButton>
-                      <EditorButton aria-label="Stardust 收款" type="button" onClick={openStardust}>
-                        <EditorIcon name="wallet" />
-                        Stardust 收款
-                      </EditorButton>
-                    </>
-                  ) : null}
-                  {config.site === 'linuxdo' ? (
-                    <>
-                      <EditorButton aria-label="投票" type="button" onClick={openLinuxPoll}>
-                        <EditorIcon name="poll" />
-                        投票
-                      </EditorButton>
-                      <EditorButton aria-label="正文工具" type="button" onClick={() => showBuilder('private')}>
-                        <EditorIcon name="tools" />
-                        正文工具
-                      </EditorButton>
-                      <EditorButton
-                        aria-label="动态模板"
-                        type="button"
-                        onClick={() => {
-                          showBuilder('templates');
-                          void loadTemplates();
-                        }}
-                      >
-                        <EditorIcon name="template" />
-                        动态模板
-                      </EditorButton>
-                    </>
-                  ) : null}
-                </div>
-              </EditorToolbar>
-            </div>
-          </div>
-        )}
-      </ComposerToolbarState>
-    );
-  })();
+  useCommitRefValue(toolbarActionRef, (action) => {
+    const current = runtimeDocument.config;
+    if (!runtimeDocument.initialized || !current || current.readOnly || submissionLockedRef.current) return;
+    runToolbarAction(current, action);
+  });
 
   return (
     <main
       className={`runtime${topicEditor ? ' topic-runtime' : ''}${yaohuoReply ? ' yaohuo-reply-runtime' : ''}${expandedPanel ? ' form-open' : ''}${expressionPanel && !yaohuoReply ? ' expression-open' : ''}`}
       onInputCapture={() => builderError && setBuilderError('')}
     >
-      {editor && config ? <ComposerToolbarState editor={editor} onChange={publishToolbarState} /> : null}
       <div
         className={mode === 'rich' || config?.readOnly ? 'editor-pane active' : 'editor-pane'}
         aria-hidden={expandedPanel || (mode !== 'rich' && !config?.readOnly)}
@@ -2057,10 +1777,17 @@ function ActiveComposerEditorRuntime({
       />
       {!config ? <div className="loading">正在初始化编辑器…</div> : null}
 
-      {builder === 'format' ? (
-        <BuilderPanel title="文字格式" onClose={returnToEditor}>
-          {toolbar}
-        </BuilderPanel>
+      {editor && config ? (
+        <MarkdownToolbar
+          editor={editor}
+          open={builder === 'format'}
+          rich={mode === 'rich'}
+          site={config.site}
+          privateMessage={config.intentKind === 'private-message'}
+          onAction={(action) => runToolbarAction(config, action)}
+          onChange={publishToolbarState}
+          onClose={returnToEditor}
+        />
       ) : null}
       {builder === 'more' ? (
         <BuilderPanel title="更多编辑工具" onClose={returnToEditor}>
@@ -2262,277 +1989,15 @@ function ActiveComposerEditorRuntime({
       ) : null}
 
       {builder === 'linuxdo-poll' ? (
-        <BuilderPanel
-          expanded
-          actions={
-            <EditorButton
-              className="primary"
-              type="button"
-              disabled={!editingLinuxPoll && linuxPollCapabilities?.canCreate === false}
-              onClick={saveLinuxPoll}
-            >
-              {editingLinuxPoll ? '保存投票' : '插入投票'}
-            </EditorButton>
-          }
-          title="LinuxDo 投票"
-          onClose={() => closeBuilder()}
-        >
-          <div className="tiptap-field">
-            <span>类型</span>
-            <div aria-label="投票类型" className="poll-type-segments" role="group">
-              {(
-                [
-                  ['regular', '单选'],
-                  ['multiple', '多选'],
-                  ...(linuxPollAdvanced
-                    ? ([
-                        ['number', '数字'],
-                        ['ranked_choice', '排序选择']
-                      ] as const)
-                    : [])
-                ] as const
-              ).map(([type, label]) => (
-                <EditorButton
-                  active={linuxPoll.type === type}
-                  aria-label={label}
-                  key={type}
-                  type="button"
-                  onClick={() => setLinuxPoll((value) => ({ ...value, type }))}
-                >
-                  {label}
-                </EditorButton>
-              ))}
-            </div>
-          </div>
-          {linuxPoll.type !== 'number' ? (
-            <PollOptionFields
-              options={linuxPoll.options}
-              maxOptions={linuxPollCapabilities?.maxOptions}
-              onChange={(options) => setLinuxPoll((value) => ({ ...value, options }))}
-            />
-          ) : null}
-          <EditorButton
-            active={linuxPollAdvanced}
-            aria-label={linuxPollAdvanced ? '收起高级设置' : '展开高级设置'}
-            className="poll-advanced-toggle"
-            type="button"
-            onClick={() => setLinuxPollAdvanced((value) => !value)}
-          >
-            {linuxPollAdvanced ? '收起高级设置' : '高级设置'}
-            <EditorIcon name="chevronDown" />
-          </EditorButton>
-          {!linuxPollAdvanced && linuxPollCapabilitiesBusy ? (
-            <p className="hint" role="status">
-              正在读取原站用户组…
-            </p>
-          ) : null}
-          {!linuxPollAdvanced && linuxPollCapabilitiesError ? (
-            <div className="inline-retry" role="alert">
-              <span>{linuxPollCapabilitiesError}</span>
-              <EditorButton type="button" onClick={() => loadLinuxDoPollCapabilities()}>
-                重试
-              </EditorButton>
-            </div>
-          ) : null}
-          {linuxPollAdvanced ? (
-            <section aria-label="LinuxDo 投票高级设置" className="poll-advanced-fields">
-              <label className="tiptap-field">
-                标题（可选）
-                <EditorInput
-                  aria-label="投票标题"
-                  value={linuxPoll.title}
-                  onChange={(event) => setLinuxPoll((value) => ({ ...value, title: event.target.value }))}
-                />
-              </label>
-              {linuxPoll.type === 'multiple' || linuxPoll.type === 'number' ? (
-                <div className="field-row">
-                  <label className="tiptap-field">
-                    最小值
-                    <EditorInput
-                      inputMode="numeric"
-                      type="number"
-                      min="0"
-                      value={linuxPoll.min}
-                      onChange={(event) =>
-                        setLinuxPoll((value) => ({ ...value, min: Number(event.target.value || 0) }))
-                      }
-                    />
-                  </label>
-                  <label className="tiptap-field">
-                    最大值
-                    <EditorInput
-                      inputMode="numeric"
-                      type="number"
-                      min="0"
-                      value={linuxPoll.max}
-                      onChange={(event) =>
-                        setLinuxPoll((value) => ({ ...value, max: Number(event.target.value || 0) }))
-                      }
-                    />
-                  </label>
-                  {linuxPoll.type === 'number' ? (
-                    <label className="tiptap-field">
-                      步长
-                      <EditorInput
-                        inputMode="numeric"
-                        type="number"
-                        min="1"
-                        value={linuxPoll.step}
-                        onChange={(event) =>
-                          setLinuxPoll((value) => ({ ...value, step: Number(event.target.value || 0) }))
-                        }
-                      />
-                    </label>
-                  ) : null}
-                </div>
-              ) : null}
-              <div className="tiptap-field">
-                <span>结果显示</span>
-                <EditorDropdown
-                  label="结果显示"
-                  trigger={
-                    <EditorButton aria-label="结果显示" aria-haspopup="menu" className="field-dropdown" type="button">
-                      <span>
-                        {
-                          {
-                            always: '始终可见',
-                            on_vote: '只在投票后',
-                            on_close: '投票关闭后',
-                            staff_only: '仅 Staff'
-                          }[linuxPoll.results]
-                        }
-                      </span>
-                      <EditorIcon name="chevronDown" />
-                    </EditorButton>
-                  }
-                >
-                  <EditorDropdownRadioGroup>
-                    {(
-                      [
-                        ['always', '始终可见'],
-                        ['on_vote', '只在投票后'],
-                        ['on_close', '投票关闭后'],
-                        ...(linuxPollCapabilities?.canUseStaffResults ? ([['staff_only', '仅 Staff']] as const) : [])
-                      ] as const
-                    ).map(([result, label]) => (
-                      <EditorDropdownRadioItem
-                        checked={linuxPoll.results === result}
-                        key={result}
-                        label={label}
-                        onSelect={() => setLinuxPoll((value) => ({ ...value, results: result }))}
-                      >
-                        {label}
-                      </EditorDropdownRadioItem>
-                    ))}
-                  </EditorDropdownRadioGroup>
-                </EditorDropdown>
-                {linuxPoll.results === 'staff_only' && !linuxPollCapabilities?.canUseStaffResults ? (
-                  <p className="hint">原投票的 Staff 结果设置将原样保留；当前账号不能新建该设置。</p>
-                ) : null}
-              </div>
-              {linuxPoll.type === 'regular' || linuxPoll.type === 'multiple' ? (
-                <div className="tiptap-field">
-                  <span>图表</span>
-                  <EditorDropdown
-                    label="图表"
-                    trigger={
-                      <EditorButton aria-label="图表" aria-haspopup="menu" className="field-dropdown" type="button">
-                        <span>{linuxPoll.chartType === 'pie' ? '饼图' : '柱状图'}</span>
-                        <EditorIcon name="chevronDown" />
-                      </EditorButton>
-                    }
-                  >
-                    <EditorDropdownRadioGroup>
-                      {(
-                        [
-                          ['bar', '柱状图'],
-                          ['pie', '饼图']
-                        ] as const
-                      ).map(([chartType, label]) => (
-                        <EditorDropdownRadioItem
-                          checked={linuxPoll.chartType === chartType}
-                          key={chartType}
-                          label={label}
-                          onSelect={() => setLinuxPoll((value) => ({ ...value, chartType }))}
-                        >
-                          {label}
-                        </EditorDropdownRadioItem>
-                      ))}
-                    </EditorDropdownRadioGroup>
-                  </EditorDropdown>
-                </div>
-              ) : null}
-              <label className="tiptap-field">
-                投票公开性
-                <select
-                  value={String(linuxPoll.publicPoll ?? linuxPollCapabilities?.defaultPublic ?? '')}
-                  onChange={(event) =>
-                    setLinuxPoll((value) => ({ ...value, publicPoll: event.target.value === 'true' }))
-                  }
-                >
-                  <option value="" disabled>
-                    请选择
-                  </option>
-                  <option value="true">显示投票人</option>
-                  <option value="false">匿名</option>
-                </select>
-              </label>
-              <label className="tiptap-field check">
-                <input
-                  type="checkbox"
-                  checked={linuxPoll.dynamic}
-                  onChange={(event) => setLinuxPoll((value) => ({ ...value, dynamic: event.target.checked }))}
-                />
-                允许发布后添加或删除选项
-              </label>
-              <LinuxDoGroupChooser
-                capabilities={linuxPollCapabilities}
-                error={linuxPollCapabilitiesError}
-                loading={linuxPollCapabilitiesBusy}
-                selected={linuxPoll.groups}
-                onChange={(groups) => setLinuxPoll((value) => ({ ...value, groups }))}
-                onRetry={() => loadLinuxDoPollCapabilities()}
-              />
-              <div className="tiptap-field">
-                <span>自动关闭时间</span>
-                <div className="field-row">
-                  <EditorInput
-                    aria-label="自动关闭日期"
-                    type="date"
-                    value={linuxDoPollCloseParts(linuxPoll.close).date}
-                    onChange={(event) => {
-                      const parts = linuxDoPollCloseParts(linuxPoll.close);
-                      setLinuxPoll((value) => ({
-                        ...value,
-                        close: linuxDoPollCloseIso(event.target.value, parts.time)
-                      }));
-                    }}
-                  />
-                  <EditorInput
-                    aria-label="自动关闭时间"
-                    type="time"
-                    disabled={!linuxDoPollCloseParts(linuxPoll.close).date}
-                    value={linuxDoPollCloseParts(linuxPoll.close).time}
-                    onChange={(event) => {
-                      const parts = linuxDoPollCloseParts(linuxPoll.close);
-                      setLinuxPoll((value) => ({
-                        ...value,
-                        close: linuxDoPollCloseIso(parts.date, event.target.value)
-                      }));
-                    }}
-                  />
-                </div>
-              </div>
-            </section>
-          ) : null}
-          {linuxPoll.unknownAttributes.length ? (
-            <p className="hint">将保留 {linuxPoll.unknownAttributes.length} 个原站未知属性。</p>
-          ) : null}
-          {builderError ? <p className="error">{builderError}</p> : null}
-          {!editingLinuxPoll && linuxPollCapabilities?.canCreate === false ? (
-            <p className="error">当前账号不能创建投票</p>
-          ) : null}
-        </BuilderPanel>
+        <LinuxDoPollPanel
+          form={linuxPoll}
+          setForm={setLinuxPoll}
+          snapshot={pollCapabilitiesSnapshot}
+          error={builderError}
+          onRetry={loadLinuxDoPollCapabilities}
+          onSave={saveLinuxPoll}
+          onClose={closeBuilder}
+        />
       ) : null}
 
       {builder === 'private' ? (

@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildReplyListItems,
   buildVirtualizedReplyItems as buildVirtualizedReplyItemsFromPlan,
+  createReplyListProjector,
   getReplyKey,
   imagePreviewDescriptorsForReplies,
   topicListItemSpacing,
@@ -10,7 +11,7 @@ import {
 } from './replyListModel';
 import { replyQuotedPostInstanceKey, topicOpeningPostAsReply } from '@/domain/forum/quotedPosts';
 import type { Reply, Source, TopicDetail } from '@/domain/forum/models';
-import { prepareForumContentHtml } from '@/domain/forum/topicContentSplit';
+import { prepareForumContentHtml, prepareReplyContent } from '@/domain/forum/topicContentSplit';
 import { prepareLinuxDoContent } from '@/sources/linuxdo/parser';
 
 function buildVirtualizedReplyItems(options: Parameters<typeof buildVirtualizedReplyItemsFromPlan>[0]) {
@@ -51,6 +52,43 @@ const listCases: [string, boolean, TopicReplyListItem[], boolean, TopicReplyList
 ];
 
 describe('topic reply list model', () => {
+  it('indexes all body and signature images before filtering without materializing the reply rows', () => {
+    const media = prepareReplyContent(
+      {
+        ...reply,
+        contentHtml: '<img src="https://images.invalid/body.webp">',
+        signatureHtml: '<img src="https://images.invalid/signature.webp">'
+      },
+      'linuxdo'
+    );
+    let rowReads = 0;
+    for (const plan of [media.preparedContent.contentPlan, media.preparedSignature!.contentPlan]) {
+      const rows = plan.rows;
+      Object.defineProperty(plan, 'rows', {
+        get() {
+          rowReads++;
+          return rows;
+        }
+      });
+    }
+    expect(imagePreviewDescriptorsForReplies([media], 'linuxdo', '42').map((item) => item.source)).toEqual([
+      'https://images.invalid/body.webp',
+      'https://images.invalid/signature.webp'
+    ]);
+    expect(rowReads).toBe(0);
+    const items = buildVirtualizedReplyItemsFromPlan({
+      replies: [media],
+      source: 'linuxdo',
+      topicId: '42',
+      expandedQuotes: {},
+      loadedQuotedReplies: {},
+      loadingQuotedFloors: {},
+      repliesByFloor: new Map()
+    });
+    expect(items).toMatchObject([{ type: 'reply', networkMediaCount: 2, plannedRowCount: 2 }]);
+    expect(rowReads).toBeGreaterThan(0);
+  });
+
   it('keeps reply image descriptors stable for the same reading origin', () => {
     const reply = preparedReply(
       { author: 'reader', contentHtml: '<img src="https://images.invalid/photo.webp">', createdAt: '', floor: 2 },
@@ -530,7 +568,8 @@ describe('topic reply list model', () => {
       expandedQuotes: {},
       loadingQuotedFloors: {}
     };
-    const rows = buildVirtualizedReplyItemsFromPlan(options);
+    const projectRows = createReplyListProjector();
+    const rows = projectRows(options);
     const visible = rows.flatMap((row) =>
       row.type === 'replyQuoteSummary'
         ? [row.quote.preview]
@@ -541,10 +580,18 @@ describe('topic reply list model', () => {
     expect(visible).toEqual(['A', 'First', 'B', 'Second']);
     const quotes = rows.filter((row) => row.type === 'replyQuoteSummary');
     expect(quotes[0].key).not.toBe(quotes[1].key);
-    const expanded = buildVirtualizedReplyItemsFromPlan({ ...options, expandedQuotes: { [quotes[1].key]: true } });
+    const expanded = projectRows({ ...options, expandedQuotes: { [quotes[1].key]: true } });
     expect(expanded.filter((row) => row.type === 'replyQuoteContent').map((row) => row.instanceKey)).toEqual([
       quotes[1].key
     ]);
+    const expandedByKey = new Map(expanded.map((row) => [row.key, row]));
+    for (const row of rows) {
+      if (row.type !== 'replyQuoteSummary') expect(expandedByKey.get(row.key)).toBe(row);
+    }
+    const moreReplies = [...options.replies, preparedReply({ ...reply, floor: 13 }, 'linuxdo')];
+    expect(projectRows({ ...options, replies: moreReplies })[0]).toBe(rows[0]);
+    expect(projectRows({ ...options, replies: [] })).toEqual([]);
+    expect(projectRows(options)).toEqual(rows);
   });
 
   it('keeps multiple quote rows ordered and removes only collapsed content', () => {

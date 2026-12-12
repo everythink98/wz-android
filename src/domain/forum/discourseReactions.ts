@@ -9,15 +9,13 @@ export type DiscourseReactionStat = {
 
 export type DiscourseEmojiUrlMap = Record<string, string>;
 
-function reactionLabel(id: string) {
-  return id.replace(/_/g, ' ');
-}
+export const EMPTY_DISCOURSE_EMOJI_URLS: DiscourseEmojiUrlMap = Object.freeze({});
 
 function reactionStat(reaction: ReactionSummary, emojiUrls: DiscourseEmojiUrlMap): DiscourseReactionStat {
   const imageUrl = emojiUrls[reaction.id];
   return {
     id: reaction.id,
-    label: reactionLabel(reaction.id),
+    label: reaction.id.replace(/_/g, ' '),
     value: reaction.count,
     ...(imageUrl ? { imageUrl } : {})
   };
@@ -25,30 +23,34 @@ function reactionStat(reaction: ReactionSummary, emojiUrls: DiscourseEmojiUrlMap
 
 export function discourseReactionStats(
   item: Pick<Reply | TopicDetail, 'reactionSummary' | 'likeCount' | 'currentUserReaction'>,
-  emojiUrls: DiscourseEmojiUrlMap = {}
+  emojiUrls = EMPTY_DISCOURSE_EMOJI_URLS
 ) {
-  const reactions = item.reactionSummary || [];
-  const hasHeartReaction = reactions.some((reaction) => reaction.id === 'heart');
-  const likeCount = item.likeCount;
-  return [
-    item.currentUserReaction === undefined && !hasHeartReaction && typeof likeCount === 'number' && likeCount > 0
-      ? reactionStat({ id: 'heart', count: likeCount }, emojiUrls)
-      : null,
-    ...reactions.map((reaction) => reactionStat(reaction, emojiUrls))
-  ].filter((stat): stat is DiscourseReactionStat => Boolean(stat));
+  const { likeCount, reactionSummary } = item;
+  const stats: DiscourseReactionStat[] = [];
+  if (
+    item.currentUserReaction === undefined &&
+    typeof likeCount === 'number' &&
+    likeCount > 0 &&
+    !reactionSummary?.some(({ id }) => id === 'heart')
+  ) {
+    stats.push(reactionStat({ id: 'heart', count: likeCount }, emojiUrls));
+  }
+  if (reactionSummary) {
+    for (const reaction of reactionSummary) stats.push(reactionStat(reaction, emojiUrls));
+  }
+  return stats;
 }
 
 export function linuxDoReactionStats(
   item: Pick<Reply | TopicDetail, 'siteExtension' | 'reactionSummary' | 'likeCount' | 'currentUserReaction'>,
-  emojiUrls: DiscourseEmojiUrlMap = {}
+  emojiUrls?: DiscourseEmojiUrlMap
 ) {
+  const stats = discourseReactionStats(item, emojiUrls);
   const boostCount = item.siteExtension?.boostCount;
-  return [
-    ...discourseReactionStats(item, emojiUrls),
-    typeof boostCount === 'number' && boostCount > 0 && !item.siteExtension?.boosts?.length
-      ? { id: 'boost', label: '加电', value: boostCount }
-      : null
-  ].filter((stat): stat is DiscourseReactionStat => Boolean(stat));
+  if (typeof boostCount === 'number' && boostCount > 0 && !item.siteExtension?.boosts?.length) {
+    stats.push({ id: 'boost', label: '加电', value: boostCount });
+  }
+  return stats;
 }
 
 export function canToggleDiscourseLike(

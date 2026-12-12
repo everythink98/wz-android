@@ -1,11 +1,12 @@
+import type { HTMLElement } from 'node-html-parser';
 import type { Category, NodeSeekFeedFilter, Topic } from '@/domain/forum/models';
 import type { NodeSeekSearchFilter } from '@/domain/forum/searchFilters';
 import {
   absoluteUrl,
+  createClosestElementLookup,
   elementText,
   forumNodeText,
   isRecord,
-  parseHtml,
   textExcerptFromPlainText,
   toIsoString
 } from '@/domain/forum/html';
@@ -26,11 +27,18 @@ import {
 
 const BASE_URL = NODESEEK_BASE_URL;
 
-function integerFromElement(element: ReturnType<ReturnType<typeof parseHtml>['querySelector']>) {
-  return optionalNonNegativeInteger(elementText(element) || element?.getAttribute('title'));
+function counterText(element: HTMLElement | null) {
+  return elementText(element) || element?.getAttribute('title');
 }
 
 const secondaryLists = 'aside, nav, footer, #topic-carousel, .topic-carousel-wrapper, .topic-carousel-panel';
+
+function listLookups() {
+  return {
+    nearestList: createClosestElementLookup('.post-list'),
+    secondary: createClosestElementLookup(secondaryLists)
+  };
+}
 
 function normalizeTopic(raw: Record<string, unknown>): Topic | null {
   const id = String(raw.postId || raw.id || '').trim();
@@ -75,104 +83,124 @@ function normalizeTopic(raw: Record<string, unknown>): Topic | null {
   };
 }
 
-function normalizeEmbeddedTopics(topics: unknown[]) {
-  return topics
-    .filter(isRecord)
-    .map(normalizeTopic)
-    .filter((topic): topic is Topic => topic !== null);
+function embeddedTopicGroups(data: Record<string, unknown>) {
+  return [arrayField(data.rotateTopics), arrayField(data.topicList), arrayField(data.posts)];
+}
+
+function normalizeEmbeddedTopics(groups: unknown[][]) {
+  const topics: Topic[] = [];
+  for (const group of groups) {
+    for (const raw of group) {
+      if (!isRecord(raw)) continue;
+      const topic = normalizeTopic(raw);
+      if (topic) topics.push(topic);
+    }
+  }
+  return topics;
 }
 
 export function embeddedTopics(data: Record<string, unknown>) {
-  return normalizeEmbeddedTopics([
-    ...arrayField(data.rotateTopics),
-    ...arrayField(data.topicList),
-    ...arrayField(data.posts)
-  ]);
+  return normalizeEmbeddedTopics(embeddedTopicGroups(data));
 }
 
 export function nodeSeekCarouselTopics({ root, embedded }: NodeSeekPageDocument) {
   if (!root.querySelector('#topic-carousel, .topic-carousel-panel') || !embedded) return [];
-  return normalizeEmbeddedTopics(arrayField(embedded.rotateTopics));
+  return normalizeEmbeddedTopics([arrayField(embedded.rotateTopics)]);
 }
 
-function nodeSeekSearchTopicUrl(id: string, href: string) {
+function nodeSeekSearchTopicUrl(id: string, href: string, url: URL) {
   try {
-    const url = new URL(href, BASE_URL);
     return safeNodeSeekTopicUrl(id, url.searchParams.get('q') || href);
   } catch {
     return safeNodeSeekTopicUrl(id, href);
   }
 }
 
-function nodeSeekListTopicId(href: string) {
+function nodeSeekListTopicLink(link: HTMLElement) {
+  const href = link.getAttribute('href') || '';
   try {
     const url = new URL(href, BASE_URL);
-    return url.protocol === 'https:' && isNodeSeekHost(url.hostname)
-      ? url.pathname.match(/^\/post-(\d+)-\d+\/?$/i)?.[1]
-      : undefined;
+    if (url.protocol !== 'https:' || !isNodeSeekHost(url.hostname)) return;
+    const id = url.pathname.match(/^\/post-(\d+)-\d+\/?$/i)?.[1];
+    if (id) return { id, href, url, link };
   } catch {
     return undefined;
   }
 }
 
-export function nodeSeekListRows({ root }: NodeSeekPageDocument) {
-  const lists = root.querySelectorAll('.post-list').filter((list) => !list.closest(secondaryLists));
-  if (lists.length) {
-    return lists.flatMap((list) =>
-      list.children.flatMap((row) => {
-        if (row.matches(secondaryLists) || row.matches('.post-list')) return [];
-        if (row.matches('.post-list-item')) return [row];
-        if (row.matches('ul, ol')) return row.children.filter((item) => !item.matches(secondaryLists));
-        const nestedRows = row
-          .querySelectorAll('.post-list-item')
-          .filter((item) => item.closest('.post-list') === list && !item.closest(secondaryLists));
-        return nestedRows.length ? nestedRows : [row];
-      })
-    );
+function renderedTopicLink(row: HTMLElement, { nearestList, secondary }: ReturnType<typeof listLookups>) {
+  const list = nearestList(row);
+  function firstTopicLink(links: HTMLElement[]) {
+    for (const link of links) {
+      if (secondary(link) || nearestList(link) !== list) continue;
+      const topic = nodeSeekListTopicLink(link);
+      if (!topic) continue;
+      const text = elementText(link);
+      if (text) return { ...topic, text };
+    }
   }
-  const legacyRows = root.querySelectorAll('li.post-list-item').filter((row) => !row.closest(secondaryLists));
-  if (!legacyRows.length) return null;
-  const parents = new Set(legacyRows.map((row) => row.parentNode!));
-  return [...parents].flatMap((parent) => parent.children.filter((row) => !row.matches(secondaryLists)));
+  return (
+    firstTopicLink(row.querySelectorAll('.post-title a[href*="post-"]')) ??
+    firstTopicLink(row.matches('a[href]') ? [row] : row.querySelectorAll('a[href*="post-"]'))
+  );
+}
+
+export function nodeSeekListRows({ root }: NodeSeekPageDocument) {
+  const { nearestList, secondary } = listLookups();
+  const rows: HTMLElement[] = [];
+  function appendChildRows(parent: HTMLElement) {
+    for (const item of parent.children) if (!item.matches(secondaryLists)) rows.push(item);
+  }
+  const lists = root.querySelectorAll('.post-list').filter((list) => !secondary(list));
+  if (lists.length) {
+    for (const list of lists) {
+      for (const row of list.children) {
+        if (row.matches(secondaryLists) || row.matches('.post-list')) continue;
+        if (row.matches('.post-list-item')) rows.push(row);
+        else if (row.matches('ul, ol')) appendChildRows(row);
+        else {
+          const start = rows.length;
+          for (const item of row.querySelectorAll('.post-list-item')) {
+            if (nearestList(item) === list && !secondary(item)) rows.push(item);
+          }
+          if (rows.length === start) rows.push(row);
+        }
+      }
+    }
+    return rows;
+  }
+  const parents = new Set<HTMLElement>();
+  for (const row of root.querySelectorAll('li.post-list-item')) {
+    if (!secondary(row)) parents.add(row.parentNode!);
+  }
+  if (!parents.size) return null;
+  for (const parent of parents) appendChildRows(parent);
+  return rows;
 }
 
 export function parseHtmlTopics(document: NodeSeekPageDocument, rows = nodeSeekListRows(document)) {
-  const { root } = document;
+  if (!rows) return parseUnstructuredTopics(document.root);
   const renderedItems: Topic[] = [];
   const seen = new Set<string>();
-  for (const row of rows ?? []) {
-    const list = row.closest('.post-list');
-    const isTopicLink = (anchor: typeof row) =>
-      !anchor.closest(secondaryLists) &&
-      anchor.closest('.post-list') === list &&
-      nodeSeekListTopicId(anchor.getAttribute('href') || '') &&
-      elementText(anchor);
-    const link =
-      row.querySelectorAll('.post-title a[href*="post-"]').find(isTopicLink) ??
-      (row.matches('a[href]') ? [row] : row.querySelectorAll('a[href*="post-"]')).find(isTopicLink);
-    const href = link?.getAttribute('href') || '';
-    const id = nodeSeekListTopicId(href);
-    if (!link || !id || seen.has(id)) {
-      continue;
-    }
-    const title = elementText(link.querySelector('h3')) || elementText(link);
-    if (!title) {
-      continue;
-    }
+  const lookups = listLookups();
+  for (const row of rows) {
+    const topic = renderedTopicLink(row, lookups);
+    if (!topic || seen.has(topic.id)) continue;
+    const { id, href, url, link, text } = topic;
+    const title = elementText(link.querySelector('h3')) || text;
     seen.add(id);
     const authorLink = row.querySelector('.info-author a[href*="/space/"]');
+    const authorHref = authorLink?.getAttribute('href');
     const categoryLink = row.querySelector('a[href*="/categories/"]');
     const categoryHref = categoryLink?.getAttribute('href') || '';
     const categoryId = categoryHref.match(/\/categories\/([^/?#]+)/)?.[1];
     const categoryName = elementText(categoryLink) || undefined;
     const lastReplyTime = row.querySelector('.info-last-comment-time time');
     const visibleTime = elementText(lastReplyTime);
-    const replyCount = integerFromElement(row.querySelector('.info-comments-count'));
+    const replyCount = optionalNonNegativeInteger(counterText(row.querySelector('.info-comments-count')));
     const parsedRowTime =
       toIsoString(lastReplyTime?.getAttribute('datetime') || lastReplyTime?.getAttribute('title')) ||
       (/^\d{4}[-/]/.test(visibleTime) ? toIsoString(visibleTime) : '');
-    const createdAt = replyCount === 0 ? parsedRowTime : '';
-    const lastReplyAt = replyCount === 0 ? '' : parsedRowTime;
     const accessRequirement = nodeSeekAccessRequirementFromListRow(row, title);
     const pinned = row.querySelector('.post-title span[title="置顶"] svg.pined');
     renderedItems.push({
@@ -181,49 +209,54 @@ export function parseHtmlTopics(document: NodeSeekPageDocument, rows = nodeSeekL
       title,
       author: elementText(authorLink) || String(row.querySelector('img[alt]')?.getAttribute('alt') || ''),
       authorAvatar: absoluteUrl(row.querySelector('img')?.getAttribute('src'), BASE_URL),
-      authorId: authorLink?.getAttribute('href')?.match(/\/space\/(\d+)/)?.[1],
-      authorUrl: authorLink?.getAttribute('href') ? absoluteUrl(authorLink.getAttribute('href'), BASE_URL) : undefined,
+      authorId: authorHref?.match(/\/space\/(\d+)/)?.[1],
+      authorUrl: authorHref ? absoluteUrl(authorHref, BASE_URL) : undefined,
       categoryId,
       category: categoryName,
-      url: nodeSeekSearchTopicUrl(id, href),
-      createdAt,
-      lastReplyAt: lastReplyAt || undefined,
-      displayTimeText: createdAt || lastReplyAt ? undefined : visibleTime || undefined,
+      url: nodeSeekSearchTopicUrl(id, href, url),
+      createdAt: replyCount === 0 ? parsedRowTime : '',
+      lastReplyAt: replyCount === 0 ? undefined : parsedRowTime || undefined,
+      displayTimeText: parsedRowTime ? undefined : visibleTime || undefined,
       replyCount,
-      viewCount: parseViewCount(
-        elementText(row.querySelector('.info-views')) || row.querySelector('.info-views')?.getAttribute('title')
-      ),
+      viewCount: parseViewCount(counterText(row.querySelector('.info-views'))),
       excerpt: '',
       ...(pinned ? { pinned: true } : {}),
       ...(accessRequirement ? { accessRequirement } : {})
     });
   }
-  if (rows) {
-    return renderedItems;
-  }
+  return renderedItems;
+}
+
+function parseUnstructuredTopics(root: HTMLElement) {
   const items: Topic[] = [];
+  const seen = new Set<string>();
+  const secondary = createClosestElementLookup(secondaryLists);
+  // Adjacent links often share a large parent. Only the title removed from its text varies.
+  let previous: { parent: HTMLElement | null; text: string; excerpt: string } | undefined;
   for (const link of root.querySelectorAll('a[href*="post-"]')) {
-    if (link.closest(secondaryLists)) {
-      continue;
-    }
-    const href = link.getAttribute('href') || '';
-    const id = nodeSeekListTopicId(href);
+    if (secondary(link)) continue;
+    const topic = nodeSeekListTopicLink(link);
+    if (!topic || seen.has(topic.id)) continue;
+    const { id, href, url } = topic;
     const title = elementText(link.querySelector('h3')) || elementText(link);
-    if (!id || !title || seen.has(id)) {
-      continue;
-    }
+    if (!title) continue;
     seen.add(id);
-    const text = forumNodeText(link.parentNode) || forumNodeText(link);
-    const accessRequirement = accessRequirementFromPlainText(text.replace(title, ' '));
+    if (!previous || previous.parent !== link.parentNode) {
+      const text = forumNodeText(link.parentNode);
+      previous = { parent: link.parentNode, text, excerpt: textExcerptFromPlainText(text) };
+    }
+    const text = previous.text || forumNodeText(link);
+    const metadata = text.replace(title, ' ');
+    const accessRequirement = accessRequirementFromPlainText(metadata);
     items.push({
       source: 'nodeseek',
       id,
       title,
       author: '',
-      url: nodeSeekSearchTopicUrl(id, href),
+      url: nodeSeekSearchTopicUrl(id, href, url),
       createdAt: '',
-      replyCount: optionalNonNegativeInteger(text.replace(title, ' ').match(/(?:^|\s)回复\s*(\d+)(?=\s|$)/)?.[1]),
-      excerpt: textExcerptFromPlainText(text),
+      replyCount: optionalNonNegativeInteger(metadata.match(/(?:^|\s)回复\s*(\d+)(?=\s|$)/)?.[1]),
+      excerpt: previous.text ? previous.excerpt : textExcerptFromPlainText(text),
       ...(accessRequirement ? { accessRequirement } : {})
     });
   }
@@ -234,7 +267,8 @@ export function mergeRenderedTopicsWithEmbedded(renderedItems: Topic[], upstream
   if (!renderedItems.length || !upstreamItems.length) {
     return renderedItems;
   }
-  const metadataById = new Map(upstreamItems.map((item) => [item.id, item]));
+  const metadataById = new Map<string, Topic>();
+  for (const item of upstreamItems) metadataById.set(item.id, item);
   return renderedItems.map((item) => {
     const upstream = metadataById.get(item.id);
     if (!upstream) return item;
@@ -255,34 +289,27 @@ export function parseNodeSeekSearchTopics(document: NodeSeekPageDocument) {
   const { embedded, html, root } = document;
   const rows = nodeSeekListRows(document);
   const renderedItems = parseHtmlTopics(document, rows);
-  const hasSearchSurface = Boolean(
-    root.querySelector('form[action*="/search"], input[name="q"], .post-list, .empty-state, .notice, .alert')
-  );
-  const useRenderedSearch = renderedItems.length > 0 || hasSearchSurface;
-  const renderedCandidateCount = rows
-    ? rows.length
-    : renderedItems.length > 0
-      ? Math.max(
-          (html.match(/<li\b[^>]*\bpost-list-item\b/gi) || []).length,
-          (html.match(/<a\b[^>]*href=["'][^"']*post-/gi) || []).length
-        )
-      : 0;
-  const candidateCount = useRenderedSearch
-    ? renderedCandidateCount
-    : embedded
-      ? arrayField(embedded.rotateTopics).length +
-        arrayField(embedded.topicList).length +
-        arrayField(embedded.posts).length
-      : 0;
+  const useRenderedSearch =
+    renderedItems.length > 0 ||
+    Boolean(root.querySelector('form[action*="/search"], input[name="q"], .post-list, .empty-state, .notice, .alert'));
+  const groups = embedded ? embeddedTopicGroups(embedded) : [];
+  const upstreamItems = normalizeEmbeddedTopics(groups);
+  if (useRenderedSearch) {
+    let candidateCount = rows?.length ?? 0;
+    if (!rows && renderedItems.length) {
+      candidateCount = Math.max(
+        (html.match(/<li\b[^>]*\bpost-list-item\b/gi) || []).length,
+        (html.match(/<a\b[^>]*href=["'][^"']*post-/gi) || []).length
+      );
+    }
+    // Rendered links were already deduplicated before merging metadata.
+    return { candidateCount, items: mergeRenderedTopicsWithEmbedded(renderedItems, upstreamItems) };
+  }
   const seen = new Set<string>();
-  const upstreamItems = embedded ? embeddedTopics(embedded) : [];
-  const items = useRenderedSearch ? mergeRenderedTopicsWithEmbedded(renderedItems, upstreamItems) : upstreamItems;
   return {
-    candidateCount,
-    items: items.filter((topic) => {
-      if (!topic.id || seen.has(topic.id)) {
-        return false;
-      }
+    candidateCount: groups.reduce((count, group) => count + group.length, 0),
+    items: upstreamItems.filter((topic) => {
+      if (seen.has(topic.id)) return false;
       seen.add(topic.id);
       return true;
     })
@@ -304,13 +331,14 @@ export function isIncompleteNodeSeekSearchPage(document: NodeSeekPageDocument, i
 }
 
 export function normalizeCategories(data: Record<string, unknown>) {
-  return arrayField(data.allCategory)
-    .filter(isRecord)
-    .flatMap((category) => {
-      const id = String(category.key || category.id || '').trim();
-      const name = String(category.cn_text || category.name || category.text || '').trim();
-      return id && name && !category.adminOnly ? [{ source: 'nodeseek' as const, id, name }] : [];
-    });
+  const categories = [];
+  for (const category of arrayField(data.allCategory)) {
+    if (!isRecord(category)) continue;
+    const id = String(category.key || category.id || '').trim();
+    const name = String(category.cn_text || category.name || category.text || '').trim();
+    if (id && name && !category.adminOnly) categories.push({ source: 'nodeseek' as const, id, name });
+  }
+  return categories;
 }
 
 export function mergeNodeSeekCategories(categories: Category[]) {

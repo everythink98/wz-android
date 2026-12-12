@@ -41,7 +41,7 @@ import {
   Trash2
 } from 'lucide-react-native';
 import { sourceCatalog } from '@/domain/forum/sourceCatalog';
-import type { TopicCreationSource } from '@/domain/forum/topicComposer';
+import type { TopicCreationSource, TopicDraftAttachment } from '@/domain/forum/topicComposer';
 import { validateTopicDraft, validateTopicEdit } from '@/domain/forum/topicComposer';
 import { createTopicComposerPanels, type TopicComposerPanel, type TopicPanelRequest } from './topicComposerPanels';
 import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
@@ -63,8 +63,39 @@ import type { useTopicComposerController } from './useTopicComposerController';
 import { Field, kindLabels, TopicAttachmentPanel, YaohuoTopicOptions } from './TopicComposerSheets';
 import { TopicSelectionPanel } from './TopicSelectionPanel';
 import { useTopicTagSearch } from './useTopicTagSearch';
+import { isUnresolvedSubmission } from './topicDraftState';
 
 type Controller = ReturnType<typeof useTopicComposerController>;
+
+function rankLabel(rank: number) {
+  if (rank === 255) return '私有';
+  return rank ? `Lv${rank}` : '公开';
+}
+
+function topicSettingsSummary(draft: Controller['draft'], editing: boolean) {
+  if (!draft) return '';
+  if (draft.source === 'nodeseek') return rankLabel(draft.rank);
+  if (draft.source === 'linuxdo') return draft.postVoting ? '问答主题' : '普通主题';
+  if (editing) return '追加悬赏';
+  if (draft.kind !== 'normal') return kindLabels[draft.kind];
+  return draft.reward ? `悬赏 ${draft.reward} 妖晶` : '普通帖';
+}
+
+function groupAttachments(files: TopicDraftAttachment[] = [], fileKind?: 'attachment' | 'yaohuo-file') {
+  const imageAttachments: TopicDraftAttachment[] = [];
+  const fileAttachments: TopicDraftAttachment[] = [];
+  let unresolvedPanel: 'images' | 'attachments' | undefined;
+  let pendingImage = false;
+  for (const file of files) {
+    const media = file.kind === 'image' || file.kind === 'video';
+    if (file.status === 'unknown') unresolvedPanel ??= media ? 'images' : 'attachments';
+    if (media) {
+      imageAttachments.push(file);
+      if (file.status !== 'uploaded') pendingImage = true;
+    } else if (file.kind === fileKind) fileAttachments.push(file);
+  }
+  return { imageAttachments, fileAttachments, pendingImage, unresolvedPanel };
+}
 
 function TopicComposerKeyboardObserver({
   bottomInset,
@@ -264,52 +295,40 @@ export function TopicComposerScreen({
       : '');
   const tagsError = c.errors.tags || (draft?.source === 'linuxdo' && draft.tags.length ? tagsMessage : undefined);
   const tagsHint = tagsError ? undefined : tagsMessage;
-  const category = context?.categories.find((item) => item.id === draft?.categoryId);
-  const mediaTitle = draft?.source === 'linuxdo' ? '附件' : '文件';
-  const imageAttachments = draft?.attachments.filter((file) => file.kind === 'image' || file.kind === 'video') || [];
-  const imageHistoryLabel = draft?.source === 'yaohuo' ? '图片与视频上传记录' : '图片上传记录';
-  const unresolvedAttachment = draft?.attachments.find((file) => file.status === 'unknown');
-  const fileAttachments =
-    draft?.attachments.filter((file) =>
-      draft.source === 'linuxdo'
-        ? file.kind === 'attachment'
-        : draft.source === 'yaohuo' && draft.kind === 'files' && file.kind === 'yaohuo-file'
-    ) || [];
-  const hasFilePanel = draft?.source === 'linuxdo' || (draft?.source === 'yaohuo' && draft.kind === 'files');
-  const mediaLabel = `${mediaTitle}${fileAttachments.length ? ` ${fileAttachments.length}` : ''}`;
-  const imageRuleError =
-    c.errors.attachments && draft?.source === 'linuxdo' && context?.source === 'linuxdo' && imageAttachments.length
-      ? validateTopicDraft({ ...draft, attachments: imageAttachments }, context).attachments
-      : undefined;
-  const attachmentErrorPanel = useCommittedRef<'images' | 'attachments'>(
-    !hasFilePanel ||
-      imageRuleError ||
-      imageAttachments.some((file) => file.status !== 'uploaded') ||
-      (draft?.source === 'linuxdo' && imageAttachments.length && !fileAttachments.length)
-      ? 'images'
-      : 'attachments'
+  const category = useMemo(
+    () => context?.categories.find((item) => item.id === draft?.categoryId),
+    [context?.categories, draft?.categoryId]
   );
-  const settingsSummary =
-    draft?.source === 'nodeseek'
-      ? draft.rank === 255
-        ? '私有'
-        : draft.rank
-          ? `Lv${draft.rank}`
-          : '公开'
-      : draft?.source === 'linuxdo'
-        ? draft.postVoting
-          ? '问答主题'
-          : '普通主题'
-        : draft?.source === 'yaohuo'
-          ? c.editing
-            ? '追加悬赏'
-            : draft.kind !== 'normal'
-              ? kindLabels[draft.kind]
-              : draft.reward
-                ? `悬赏 ${draft.reward} 妖晶`
-                : '普通帖'
-          : '';
-  const unresolved = c.attempt?.status === 'sending' || c.attempt?.status === 'unknown';
+  const mediaTitle = draft?.source === 'linuxdo' ? '附件' : '文件';
+  const imageHistoryLabel = draft?.source === 'yaohuo' ? '图片与视频上传记录' : '图片上传记录';
+  const fileKind =
+    draft?.source === 'linuxdo'
+      ? 'attachment'
+      : draft?.source === 'yaohuo' && draft.kind === 'files'
+        ? 'yaohuo-file'
+        : undefined;
+  const hasFilePanel = Boolean(fileKind);
+  const { imageAttachments, fileAttachments, pendingImage, unresolvedPanel } = useMemo(
+    () => groupAttachments(draft?.attachments, fileKind),
+    [draft?.attachments, fileKind]
+  );
+  const mediaLabel = `${mediaTitle}${fileAttachments.length ? ` ${fileAttachments.length}` : ''}`;
+  const errorPanel = useMemo(() => {
+    if (!hasFilePanel || pendingImage) return 'images';
+    if (draft?.source !== 'linuxdo' || !imageAttachments.length) return 'attachments';
+    if (!fileAttachments.length) return 'images';
+    // Only a mixed LinuxDo selection needs a second validation to locate the error.
+    if (
+      c.errors.attachments &&
+      context?.source === 'linuxdo' &&
+      validateTopicDraft({ ...draft, attachments: imageAttachments }, context).attachments
+    )
+      return 'images';
+    return 'attachments';
+  }, [c.errors.attachments, context, draft, fileAttachments.length, hasFilePanel, imageAttachments, pendingImage]);
+  const attachmentErrorPanel = useCommittedRef<'images' | 'attachments'>(errorPanel);
+  const settingsSummary = topicSettingsSummary(draft, c.editing);
+  const unresolved = isUnresolvedSubmission(c.attempt);
   const hasPanelAccess = () =>
     (!routeFocus || routeFocus.isFocused()) &&
     panelFlow.presentation === presentation &&
@@ -507,6 +526,37 @@ export function TopicComposerScreen({
       </>
     );
   };
+  function metadataButton(field: 'categoryId' | 'tags') {
+    const tags = field === 'tags';
+    const count = draft?.source === 'linuxdo' ? draft.tags.length : 0;
+    const disabled = c.busy || !context || !allowed(field);
+    const label = tags ? (count ? `标签 ${count}` : '选择标签') : category?.name || '选择版块';
+    const loadingLabel = tags ? '正在加载标签规则' : '正在加载版块';
+    const text = tags && !count && tagsHint ? '选择标签 · 必填' : label;
+    return (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={rulesLoading ? loadingLabel : label}
+        accessibilityHint={tags ? tagsHint : undefined}
+        accessibilityState={{ disabled, busy: rulesLoading }}
+        disabled={disabled}
+        style={[styles.metadataControl, disabled && styles.disabled]}
+        onPress={() => {
+          if (allowed(field)) openPanel(tags ? 'tags' : 'categories');
+        }}
+      >
+        <Text numberOfLines={1} style={tags && !count ? styles.muted : styles.text}>
+          {rulesLoading ? (tags ? '加载标签…' : '加载版块…') : text}
+        </Text>
+        {rulesLoading ? (
+          <ActivityIndicator size="small" color={theme.muted} />
+        ) : (
+          <ChevronDown size={14} color={theme.muted} />
+        )}
+      </Pressable>
+    );
+  }
+
   return (
     <NavigationBackdropProvider>
       <ComposerKeyboardHost
@@ -645,73 +695,8 @@ export function TopicComposerScreen({
                         contentContainerStyle={styles.metadataRow}
                         keyboardShouldPersistTaps="handled"
                       >
-                        {!c.editing || draft.source === 'linuxdo' ? (
-                          <Pressable
-                            accessibilityRole="button"
-                            accessibilityLabel={rulesLoading ? '正在加载版块' : category?.name || '选择版块'}
-                            accessibilityState={{
-                              disabled: c.busy || !context || !allowed('categoryId'),
-                              busy: rulesLoading
-                            }}
-                            disabled={c.busy || !context || !allowed('categoryId')}
-                            style={[
-                              styles.metadataControl,
-                              (c.busy || !context || !allowed('categoryId')) && styles.disabled
-                            ]}
-                            onPress={() => {
-                              if (allowed('categoryId')) openPanel('categories');
-                            }}
-                          >
-                            <Text numberOfLines={1} style={styles.text}>
-                              {rulesLoading ? '加载版块…' : category?.name || '选择版块'}
-                            </Text>
-                            {rulesLoading ? (
-                              <ActivityIndicator size="small" color={theme.muted} />
-                            ) : (
-                              <ChevronDown size={14} color={theme.muted} />
-                            )}
-                          </Pressable>
-                        ) : null}
-                        {draft.source === 'linuxdo' ? (
-                          <Pressable
-                            accessibilityRole="button"
-                            accessibilityLabel={
-                              rulesLoading
-                                ? '正在加载标签规则'
-                                : draft.tags.length
-                                  ? `标签 ${draft.tags.length}`
-                                  : '选择标签'
-                            }
-                            accessibilityHint={tagsHint}
-                            accessibilityState={{
-                              disabled: c.busy || !context || !allowed('tags'),
-                              busy: rulesLoading
-                            }}
-                            disabled={c.busy || !context || !allowed('tags')}
-                            style={[
-                              styles.metadataControl,
-                              (c.busy || !context || !allowed('tags')) && styles.disabled
-                            ]}
-                            onPress={() => {
-                              if (allowed('tags')) openPanel('tags');
-                            }}
-                          >
-                            <Text numberOfLines={1} style={draft.tags.length ? styles.text : styles.muted}>
-                              {rulesLoading
-                                ? '加载标签…'
-                                : draft.tags.length
-                                  ? `标签 ${draft.tags.length}`
-                                  : tagsHint
-                                    ? '选择标签 · 必填'
-                                    : '选择标签'}
-                            </Text>
-                            {rulesLoading ? (
-                              <ActivityIndicator size="small" color={theme.muted} />
-                            ) : (
-                              <ChevronDown size={14} color={theme.muted} />
-                            )}
-                          </Pressable>
-                        ) : null}
+                        {!c.editing || draft.source === 'linuxdo' ? metadataButton('categoryId') : null}
+                        {draft.source === 'linuxdo' ? metadataButton('tags') : null}
                       </ScrollView>
                       {!c.editing &&
                       draft.source === 'nodeseek' &&
@@ -856,17 +841,11 @@ export function TopicComposerScreen({
                       </Text>
                     ) : null}
                     <View style={styles.editor}>
-                      {unresolvedAttachment ? (
+                      {unresolvedPanel ? (
                         <AppButton
                           variant="ghost"
                           label="上传结果待核对，查看记录"
-                          onPress={() =>
-                            void openPanel(
-                              unresolvedAttachment.kind === 'image' || unresolvedAttachment.kind === 'video'
-                                ? 'images'
-                                : 'attachments'
-                            )
-                          }
+                          onPress={() => void openPanel(unresolvedPanel)}
                         />
                       ) : null}
                       {!editorEnabled ? (
@@ -1105,7 +1084,7 @@ export function TopicComposerScreen({
                         <Pressable
                           key={rank}
                           accessibilityRole="radio"
-                          accessibilityLabel={rank === 255 ? '私有' : rank ? `Lv${rank}` : '公开'}
+                          accessibilityLabel={rankLabel(rank)}
                           accessibilityState={{ checked: draft.rank === rank, disabled: c.busy }}
                           disabled={c.busy}
                           style={[styles.option, styles.optionRow, draft.rank === rank && styles.selected]}
@@ -1114,7 +1093,7 @@ export function TopicComposerScreen({
                           }
                         >
                           <Text style={[styles.text, styles.flex, draft.rank === rank && styles.selectedText]}>
-                            {rank === 255 ? '私有' : rank ? `Lv${rank}` : '公开'}
+                            {rankLabel(rank)}
                           </Text>
                           <View style={styles.choiceIndicator}>
                             {draft.rank === rank ? (

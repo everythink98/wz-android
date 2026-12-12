@@ -1,5 +1,5 @@
 import { replyKey } from '@/domain/forum/feed';
-import type { TopicDetail, TopicPoll } from '@/domain/forum/models';
+import type { Topic, TopicPoll } from '@/domain/forum/models';
 import { isSessionSource } from '@/domain/forum/sourceCatalog';
 import { topicActionStateKey } from '@/domain/forum/topicActionState';
 import { topicKey } from '@/domain/reader/readerData';
@@ -207,7 +207,7 @@ export function useTopicActionMutations({
   const decisionForRef = useCommittedRef(decisionFor);
 
   const executeMutation = useCallback(
-    async (actionTopic: TopicDetail, variables: MutationInput) => {
+    async (actionTopic: Topic, variables: MutationInput) => {
       const ownsConfirmation = captureConfirmation();
       if (variables.isCurrent?.() === false) {
         finishDiagnosticTrace(variables.trace, 'canceled', { source: actionTopic.source, reason: 'canceled' });
@@ -231,9 +231,13 @@ export function useTopicActionMutations({
           if (currentReply) request = { ...request, reply: currentReply };
         } else if (poll?.id) {
           const matchesPoll = (item: TopicPoll) => item.id === poll.id;
-          const currentPoll =
-            currentTopic?.polls?.find(matchesPoll) ??
-            currentReplies.flatMap((item) => item.polls ?? []).find(matchesPoll);
+          let currentPoll = currentTopic?.polls?.find(matchesPoll);
+          if (!currentPoll) {
+            for (const reply of currentReplies) {
+              currentPoll = reply.polls?.find(matchesPoll);
+              if (currentPoll) break;
+            }
+          }
           if (currentPoll) request = { ...request, poll: currentPoll };
         }
       }

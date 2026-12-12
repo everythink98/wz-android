@@ -7,7 +7,7 @@ import { createSiteSessionStates } from '@/domain/session/siteSessionState';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { createAppQueryClient } from '@/platform/query/serverState';
 import { useAccountOverview, type AccountOverviewGateway } from '@/features/more/useAccountOverview';
-import { projectTestAccountSessions } from '../../helpers/accountSessions';
+import { authenticatedReadPlan, projectTestAccountSessions } from '../../helpers/accountSessions';
 
 const clients: ReturnType<typeof createAppQueryClient>[] = [];
 afterEach(() => {
@@ -48,14 +48,7 @@ function setup() {
     total: 0
   }));
   const gateway: AccountOverviewGateway = {
-    getReadPlan: (source, operation) => ({
-      source,
-      operation,
-      state: 'ready',
-      lane: 'authenticated',
-      transport: 'managed-session',
-      cacheScope: 'authenticated:0'
-    }),
+    getReadPlan: authenticatedReadPlan(),
     getUserDetails,
     getNodeSeekAccountOverview: getOverview,
     getNodeSeekAttendanceBoard: getBoard,

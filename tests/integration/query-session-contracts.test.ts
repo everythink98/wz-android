@@ -9,7 +9,7 @@ import {
 } from '@/platform/query/serverState';
 import { resumeExactQuery, resumeInfiniteQueryPage } from '@/platform/query/useFirstPageInfiniteQuery';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
-import { canonicalEnabledSourcesKey } from '@/domain/reader/contentSourcePreferences';
+import { projectContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
 import { resetForumSourceQueries } from '@/features/account/sessionQueryOwnership';
 
 async function interruptDispatchedUpload(attempt: ReturnType<typeof createUploadReceiptAttempt>) {
@@ -352,20 +352,20 @@ describe('forum server state', () => {
   });
 
   it('scopes all feed and categories keys by canonical enabled sources without changing single-source keys', () => {
-    const v2exAndNodeSeek = canonicalEnabledSourcesKey([
+    const v2exAndNodeSeek = projectContentSourcePreferences([
       { source: 'v2ex', enabled: true },
       { source: 'nodeseek', enabled: true },
       { source: 'linuxdo', enabled: false }
-    ]);
-    const sameSetDifferentOrder = canonicalEnabledSourcesKey([
+    ]).enabledSourcesKey;
+    const sameSetDifferentOrder = projectContentSourcePreferences([
       { source: 'nodeseek', enabled: true },
       { source: 'linuxdo', enabled: false },
       { source: 'v2ex', enabled: true }
-    ]);
-    const v2exOnly = canonicalEnabledSourcesKey([
+    ]).enabledSourcesKey;
+    const v2exOnly = projectContentSourcePreferences([
       { source: 'v2ex', enabled: true },
       { source: 'nodeseek', enabled: false }
-    ]);
+    ]).enabledSourcesKey;
     const feed = (enabledSourcesKey: string) =>
       forumQueryKeys.feed({ enabledSourcesKey, scope: initialForumSessionEpochs, source: 'all' });
     const categories = (enabledSourcesKey: string) =>

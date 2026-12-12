@@ -34,7 +34,7 @@ describe('hidden browser fetch controller', () => {
       selectCompletion: (linuxDo: jest.Mock, _nodeSeek: jest.Mock) => linuxDo
     }
   ])(
-    'rejects a $type message forged by a different document origin',
+    'accepts only the expected $type message from the same HTTPS origin',
     async ({ payloadUrl, selectCompletion, selectHandler, type }) => {
       const completeLinuxDoBrowserFetch = jest.fn();
       const completeNodeSeekBrowserFetch = jest.fn();
@@ -45,33 +45,24 @@ describe('hidden browser fetch controller', () => {
         })
       );
 
-      await act(async () => {
-        selectHandler(hook.result.current)(
-          browserMessage('https://evil.example/frame', {
-            type,
-            id: 1,
-            url: payloadUrl
-          })
-        );
-        await Promise.resolve();
+      const handle = selectHandler(hook.result.current);
+      const payload = { type, id: 1, url: payloadUrl };
+      const origin = new URL(payloadUrl).origin;
+      const insecureUrl = payloadUrl.replace('https:', 'http:');
+      const otherType = type === 'nodeseek-browser-fetch' ? 'linuxdo-browser-fetch' : 'nodeseek-browser-fetch';
+      await act(() => {
+        handle(browserMessage('https://evil.example/frame', payload));
+        handle(browserMessage(insecureUrl, { ...payload, url: insecureUrl }));
+        handle(browserMessage(origin, { ...payload, type: otherType }));
+        handle(browserMessage(origin, { ...payload, url: 'not-a-url' }));
       });
 
-      expect(selectCompletion(completeLinuxDoBrowserFetch, completeNodeSeekBrowserFetch)).not.toHaveBeenCalled();
-
-      await act(async () => {
-        selectHandler(hook.result.current)(
-          browserMessage(new URL(payloadUrl).origin, {
-            type,
-            id: 1,
-            url: payloadUrl
-          })
-        );
-        await Promise.resolve();
-      });
-
-      expect(selectCompletion(completeLinuxDoBrowserFetch, completeNodeSeekBrowserFetch)).toHaveBeenCalledWith(
-        expect.objectContaining({ id: 1, type, url: payloadUrl })
-      );
+      expect(completeLinuxDoBrowserFetch).not.toHaveBeenCalled();
+      expect(completeNodeSeekBrowserFetch).not.toHaveBeenCalled();
+      await act(() => handle(browserMessage(origin, payload)));
+      expect(selectCompletion(completeLinuxDoBrowserFetch, completeNodeSeekBrowserFetch).mock.calls).toEqual([
+        [payload]
+      ]);
     }
   );
 });

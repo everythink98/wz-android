@@ -18,7 +18,7 @@ const version2Files = [
   'databases/AsyncStorage',
   'files/SQLite/composer-journal.db'
 ].flatMap(databaseFiles);
-export const PROOF_DATABASE_FILES = [...version2Files, ...databaseFiles('files/SQLite/topic-drafts.db')];
+const PROOF_DATABASE_FILES = [...version2Files, ...databaseFiles('files/SQLite/topic-drafts.db')];
 const privateReader = `files/SQLite/${proofNamespace.directory}/reader-data.db`;
 const privateSidecar = `databases/${proofNamespace.sidecar}`;
 export const PRIVATE_PROOF_DATABASE_FILES = [

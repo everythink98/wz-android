@@ -2,24 +2,18 @@ import { jsonResponse } from '../../../tests/helpers/jsonResponse';
 import { describe, expect, it, vi } from 'vitest';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
-import { registerForumReadResponseEvidence, runForumSourceReadAttempt } from '@/sources/forumSourceReadAttempt';
+import {
+  settingsResponse,
+  withLinuxDoFallback,
+  withResponseUrl
+} from '../../../tests/helpers/linuxDoComposerResponses';
+import { runForumSourceReadAttempt } from '@/sources/forumSourceReadAttempt';
 import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
 import {
   fetchLinuxDoPollCapabilities,
   loadLinuxDoComposerRules,
   normalizeLinuxDoPollCapabilities
 } from './pollCapabilities';
-
-function withResponseUrl(response: Response, url: string) {
-  Object.defineProperty(response, 'url', { value: url, configurable: true });
-  return response;
-}
-
-function preloadedSettingsHtml(siteSettings: Record<string, unknown>) {
-  return `<html><head><script id="data-preloaded" type="application/json">${JSON.stringify({
-    siteSettings: JSON.stringify(siteSettings)
-  })}</script></head></html>`;
-}
 
 describe('LinuxDo poll capabilities', () => {
   it.each([
@@ -111,13 +105,7 @@ describe('LinuxDo poll capabilities', () => {
           async (url, init) => {
             if (!url.endsWith('/site.json')) return withResponseUrl(jsonResponse({}), url);
             const response = withResponseUrl(Response.json({ errors: ['site unavailable'] }, { status: 503 }), url);
-            registerForumReadResponseEvidence(init, response, {
-              source: 'linuxdo',
-              kind: 'fallback',
-              ordinal: 1,
-              commit
-            });
-            return response;
+            return withLinuxDoFallback(init, response, { commit, ordinal: 1 });
           },
           (fetcher) => fetchLinuxDoPollCapabilities({ fetcher, userAgent: 'ua' }),
           () => true
@@ -185,27 +173,10 @@ describe('LinuxDo poll capabilities', () => {
             jsonResponse({ site_settings: { max_image_size_kb: 4096, poll_maximum_options: 10 } }),
             'https://linux.do/site.json'
           );
-          registerForumReadResponseEvidence(init, response, {
-            commit: siteCommit,
-            kind: 'fallback',
-            ordinal: 1,
-            source: 'linuxdo'
-          });
-          return response;
+          return withLinuxDoFallback(init, response, { commit: siteCommit, ordinal: 1 });
         }
-        const response = withResponseUrl(
-          new Response(preloadedSettingsHtml({ max_image_size_kb: 8192, poll_maximum_options: 99 }), {
-            headers: { 'content-type': 'text/html' }
-          }),
-          ''
-        );
-        registerForumReadResponseEvidence(init, response, {
-          commit: latestCommit,
-          kind: 'fallback',
-          ordinal: 2,
-          source: 'linuxdo'
-        });
-        return response;
+        const response = settingsResponse({ max_image_size_kb: 8192, poll_maximum_options: 99 }, '');
+        return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 2 });
       });
 
     await expect(
@@ -256,22 +227,10 @@ describe('LinuxDo poll capabilities', () => {
               jsonResponse({ site_settings: { max_image_size_kb: 8192, poll_maximum_options: 99 } }),
               badSiteUrl
             );
-            registerForumReadResponseEvidence(init, response, {
-              commit: siteCommit,
-              kind: 'fallback',
-              ordinal: 1,
-              source: 'linuxdo'
-            });
-            return response;
+            return withLinuxDoFallback(init, response, { commit: siteCommit, ordinal: 1 });
           }
           const response = withResponseUrl(new Response('<html></html>'), 'https://linux.do/latest');
-          registerForumReadResponseEvidence(init, response, {
-            commit: latestCommit,
-            kind: 'fallback',
-            ordinal: 2,
-            source: 'linuxdo'
-          });
-          return response;
+          return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 2 });
         });
 
       await expect(
@@ -313,40 +272,17 @@ describe('LinuxDo poll capabilities', () => {
       vi.fn(async (url: string, init?: RequestInit) => {
         if (url.endsWith('/session/current.json')) {
           const response = withResponseUrl(jsonResponse({ current_user: { username, staff } }), sessionUrl);
-          registerForumReadResponseEvidence(init, response, {
-            commit: sessionCommit,
-            kind: 'fallback',
-            ordinal: 1,
-            source: 'linuxdo'
-          });
-          return response;
+          return withLinuxDoFallback(init, response, { commit: sessionCommit, ordinal: 1 });
         }
         if (url.endsWith('/site.json')) {
           const response = withResponseUrl(
             jsonResponse({ site_settings: { poll_maximum_options: 10 } }),
             'https://linux.do/site.json'
           );
-          registerForumReadResponseEvidence(init, response, {
-            commit: siteCommit,
-            kind: 'fallback',
-            ordinal: 2,
-            source: 'linuxdo'
-          });
-          return response;
+          return withLinuxDoFallback(init, response, { commit: siteCommit, ordinal: 2 });
         }
-        const response = withResponseUrl(
-          new Response(preloadedSettingsHtml({ poll_maximum_options: 12 }), {
-            headers: { 'content-type': 'text/html' }
-          }),
-          'https://linux.do/latest'
-        );
-        registerForumReadResponseEvidence(init, response, {
-          commit: latestCommit,
-          kind: 'fallback',
-          ordinal: 3,
-          source: 'linuxdo'
-        });
-        return response;
+        const response = settingsResponse({ poll_maximum_options: 12 }, 'https://linux.do/latest');
+        return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 3 });
       });
 
     try {
@@ -413,40 +349,20 @@ describe('LinuxDo poll capabilities', () => {
               jsonResponse({ current_user: { username: 'reader', staff: true } }),
               badSessionUrl
             );
-            registerForumReadResponseEvidence(init, response, {
-              commit: sessionCommit,
-              kind: 'fallback',
-              ordinal: 1,
-              source: 'linuxdo'
-            });
-            return response;
+            return withLinuxDoFallback(init, response, { commit: sessionCommit, ordinal: 1 });
           }
           if (url.endsWith('/site.json')) {
             const response = withResponseUrl(
               jsonResponse({ site_settings: { max_image_size_kb: 4096, poll_maximum_options: 10 } }),
               'https://linux.do/site.json'
             );
-            registerForumReadResponseEvidence(init, response, {
-              commit: siteCommit,
-              kind: 'fallback',
-              ordinal: 2,
-              source: 'linuxdo'
-            });
-            return response;
+            return withLinuxDoFallback(init, response, { commit: siteCommit, ordinal: 2 });
           }
-          const response = withResponseUrl(
-            new Response(preloadedSettingsHtml({ max_image_size_kb: 4096, poll_maximum_options: 12 }), {
-              headers: { 'content-type': 'text/html' }
-            }),
+          const response = settingsResponse(
+            { max_image_size_kb: 4096, poll_maximum_options: 12 },
             'https://linux.do/latest'
           );
-          registerForumReadResponseEvidence(init, response, {
-            commit: latestCommit,
-            kind: 'fallback',
-            ordinal: 3,
-            source: 'linuxdo'
-          });
-          return response;
+          return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 3 });
         });
 
       try {
@@ -507,37 +423,14 @@ describe('LinuxDo poll capabilities', () => {
             }),
             sessionUrl
           );
-          registerForumReadResponseEvidence(init, response, {
-            commit: sessionCommit,
-            kind: 'fallback',
-            ordinal: 1,
-            source: 'linuxdo'
-          });
-          return response;
+          return withLinuxDoFallback(init, response, { commit: sessionCommit, ordinal: 1 });
         }
         if (url.endsWith('/site.json')) {
           const response = withResponseUrl(jsonResponse({ site_settings: {} }), 'https://linux.do/site.json');
-          registerForumReadResponseEvidence(init, response, {
-            commit: siteCommit,
-            kind: 'fallback',
-            ordinal: 2,
-            source: 'linuxdo'
-          });
-          return response;
+          return withLinuxDoFallback(init, response, { commit: siteCommit, ordinal: 2 });
         }
-        const response = withResponseUrl(
-          new Response(preloadedSettingsHtml({ poll_maximum_options: 10 }), {
-            headers: { 'content-type': 'text/html' }
-          }),
-          'https://linux.do/latest'
-        );
-        registerForumReadResponseEvidence(init, response, {
-          commit: latestCommit,
-          kind: 'fallback',
-          ordinal: 3,
-          source: 'linuxdo'
-        });
-        return response;
+        const response = settingsResponse({ poll_maximum_options: 10 }, 'https://linux.do/latest');
+        return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 3 });
       });
 
       await expect(
@@ -570,13 +463,7 @@ describe('LinuxDo poll capabilities', () => {
           }),
           'https://evil.example/session/current.json'
         );
-        registerForumReadResponseEvidence(init, response, {
-          commit: sessionCommit,
-          kind: 'fallback',
-          ordinal: 1,
-          source: 'linuxdo'
-        });
-        return response;
+        return withLinuxDoFallback(init, response, { commit: sessionCommit, ordinal: 1 });
       }
       return withResponseUrl(jsonResponse({}), url);
     });
@@ -612,37 +499,14 @@ describe('LinuxDo poll capabilities', () => {
           }),
           'https://linux.do/login'
         );
-        registerForumReadResponseEvidence(init, response, {
-          commit: sessionCommit,
-          kind: 'fallback',
-          ordinal: 1,
-          source: 'linuxdo'
-        });
-        return response;
+        return withLinuxDoFallback(init, response, { commit: sessionCommit, ordinal: 1 });
       }
       if (url.endsWith('/site.json')) {
         const response = withResponseUrl(jsonResponse({ site_settings: {} }), 'https://linux.do/site.json');
-        registerForumReadResponseEvidence(init, response, {
-          commit: siteCommit,
-          kind: 'fallback',
-          ordinal: 2,
-          source: 'linuxdo'
-        });
-        return response;
+        return withLinuxDoFallback(init, response, { commit: siteCommit, ordinal: 2 });
       }
-      const response = withResponseUrl(
-        new Response(preloadedSettingsHtml({ poll_maximum_options: 10 }), {
-          headers: { 'content-type': 'text/html' }
-        }),
-        'https://linux.do/latest'
-      );
-      registerForumReadResponseEvidence(init, response, {
-        commit: latestCommit,
-        kind: 'fallback',
-        ordinal: 3,
-        source: 'linuxdo'
-      });
-      return response;
+      const response = settingsResponse({ poll_maximum_options: 10 }, 'https://linux.do/latest');
+      return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 3 });
     });
 
     try {

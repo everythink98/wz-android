@@ -1,7 +1,13 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { RequestCanceledError } from '@/platform/network/request';
-import { registerForumReadResponseEvidence, runForumSourceReadAttempt } from '@/sources/forumSourceReadAttempt';
+import {
+  htmlResponse,
+  settingsResponse,
+  withLinuxDoFallback,
+  withResponseUrl
+} from '../../../tests/helpers/linuxDoComposerResponses';
+import { runForumSourceReadAttempt } from '@/sources/forumSourceReadAttempt';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
 import { loadLinuxDoUploadRules } from './imageUpload';
@@ -15,22 +21,8 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function htmlResponse(html: string, url?: string) {
-  const response = new Response(html, { headers: { 'content-type': 'text/html' } });
-  if (url !== undefined) Object.defineProperty(response, 'url', { value: url, configurable: true });
-  return response;
-}
-
 function jsonResponseWithUrl(value: unknown, url?: string) {
-  const response = Response.json(value);
-  if (url !== undefined) Object.defineProperty(response, 'url', { value: url, configurable: true });
-  return response;
-}
-
-function preloadedSettingsHtml(siteSettings: Record<string, unknown>) {
-  return `<html><head><script id="data-preloaded" type="application/json">${JSON.stringify({
-    siteSettings: JSON.stringify(siteSettings)
-  })}</script></head></html>`;
+  return withResponseUrl(Response.json(value), url);
 }
 
 it.each([true, [], null, -1, 0, 'bad', {}, 4096, '4096'])(
@@ -71,17 +63,11 @@ it('loads upload rules from same-origin /latest preloaded settings and accepts f
       return jsonResponseWithUrl({ current_user: { username: 'reader' } }, url);
     if (url.endsWith('/site.json'))
       return jsonResponseWithUrl({ categories: [{ id: 4, name: '技术', permission: 1 }] }, url);
-    const response = htmlResponse(
-      preloadedSettingsHtml({ authorized_extensions: 'jpg| .PNG |webp', max_image_size_kb: '4096' }),
+    const response = settingsResponse(
+      { authorized_extensions: 'jpg| .PNG |webp', max_image_size_kb: '4096' },
       'https://linux.do/latest'
     );
-    registerForumReadResponseEvidence(init, response, {
-      commit: latestCommit,
-      kind: 'fallback',
-      ordinal: 1,
-      source: 'linuxdo'
-    });
-    return response;
+    return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 1 });
   });
 
   const rules = await runForumSourceReadAttempt(
@@ -120,21 +106,15 @@ it.each(['https://evil.example/latest', 'http://linux.do/latest', 'not-a-valid-u
             },
             url
           );
-        const response = htmlResponse(
-          preloadedSettingsHtml({
+        const response = settingsResponse(
+          {
             authorized_extensions: 'exe|html',
             max_image_size_kb: 999999,
             poll_maximum_options: 99
-          }),
+          },
           foreignUrl
         );
-        registerForumReadResponseEvidence(init, response, {
-          commit: latestCommit,
-          kind: 'fallback',
-          ordinal: 1,
-          source: 'linuxdo'
-        });
-        return response;
+        return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 1 });
       });
 
     await expect(
@@ -178,17 +158,11 @@ it('defers /latest fallback acceptance until expectedIdentityKey verification su
     if (url.endsWith('/session/current.json'))
       return jsonResponseWithUrl({ current_user: { username: 'other-user' } }, url);
     if (url.endsWith('/site.json')) return jsonResponseWithUrl({ site_settings: {} }, url);
-    const response = htmlResponse(
-      preloadedSettingsHtml({ authorized_extensions: 'jpg|png', max_image_size_kb: 4096 }),
+    const response = settingsResponse(
+      { authorized_extensions: 'jpg|png', max_image_size_kb: 4096 },
       'https://linux.do/latest'
     );
-    registerForumReadResponseEvidence(init, response, {
-      commit: latestCommit,
-      kind: 'fallback',
-      ordinal: 1,
-      source: 'linuxdo'
-    });
-    return response;
+    return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 1 });
   });
 
   await expect(
@@ -307,13 +281,7 @@ it('rejects empty response.url on /latest instead of overriding same-origin /sit
           { current_user: { username: 'reader' } },
           'https://linux.do/session/current.json'
         );
-        registerForumReadResponseEvidence(init, response, {
-          commit: sessionCommit,
-          kind: 'fallback',
-          ordinal: 1,
-          source: 'linuxdo'
-        });
-        return response;
+        return withLinuxDoFallback(init, response, { commit: sessionCommit, ordinal: 1 });
       }
       if (url.endsWith('/site.json')) {
         const response = jsonResponseWithUrl(
@@ -326,29 +294,17 @@ it('rejects empty response.url on /latest instead of overriding same-origin /sit
           },
           'https://linux.do/site.json'
         );
-        registerForumReadResponseEvidence(init, response, {
-          commit: siteCommit,
-          kind: 'fallback',
-          ordinal: 2,
-          source: 'linuxdo'
-        });
-        return response;
+        return withLinuxDoFallback(init, response, { commit: siteCommit, ordinal: 2 });
       }
-      const response = htmlResponse(
-        preloadedSettingsHtml({
+      const response = settingsResponse(
+        {
           authorized_extensions: 'jpg|png',
           max_image_size_kb: 8192,
           poll_maximum_options: 99
-        }),
+        },
         ''
       );
-      registerForumReadResponseEvidence(init, response, {
-        commit: latestCommit,
-        kind: 'fallback',
-        ordinal: 3,
-        source: 'linuxdo'
-      });
-      return response;
+      return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 3 });
     });
 
   await expect(
@@ -408,13 +364,7 @@ it.each([
             { current_user: { username: 'reader' } },
             'https://linux.do/session/current.json'
           );
-          registerForumReadResponseEvidence(init, response, {
-            commit: sessionCommit,
-            kind: 'fallback',
-            ordinal: 1,
-            source: 'linuxdo'
-          });
-          return response;
+          return withLinuxDoFallback(init, response, { commit: sessionCommit, ordinal: 1 });
         }
         if (url.endsWith('/site.json')) {
           const response = jsonResponseWithUrl(
@@ -427,22 +377,10 @@ it.each([
             },
             badSiteUrl
           );
-          registerForumReadResponseEvidence(init, response, {
-            commit: siteCommit,
-            kind: 'fallback',
-            ordinal: 2,
-            source: 'linuxdo'
-          });
-          return response;
+          return withLinuxDoFallback(init, response, { commit: siteCommit, ordinal: 2 });
         }
         const response = htmlResponse('<html></html>', 'https://linux.do/latest');
-        registerForumReadResponseEvidence(init, response, {
-          commit: latestCommit,
-          kind: 'fallback',
-          ordinal: 3,
-          source: 'linuxdo'
-        });
-        return response;
+        return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 3 });
       });
 
     await expect(
@@ -496,38 +434,20 @@ it('defers /site.json, /session/current.json, and /latest fallback acceptance un
         { current_user: { username: 'other-user' } },
         'https://linux.do/session/current.json'
       );
-      registerForumReadResponseEvidence(init, response, {
-        commit: sessionCommit,
-        kind: 'fallback',
-        ordinal: 1,
-        source: 'linuxdo'
-      });
-      return response;
+      return withLinuxDoFallback(init, response, { commit: sessionCommit, ordinal: 1 });
     }
     if (url.endsWith('/site.json')) {
       const response = jsonResponseWithUrl(
         { site_settings: { authorized_extensions: 'jpg|png', max_image_size_kb: 4096, poll_maximum_options: 10 } },
         'https://linux.do/site.json'
       );
-      registerForumReadResponseEvidence(init, response, {
-        commit: siteCommit,
-        kind: 'fallback',
-        ordinal: 2,
-        source: 'linuxdo'
-      });
-      return response;
+      return withLinuxDoFallback(init, response, { commit: siteCommit, ordinal: 2 });
     }
-    const response = htmlResponse(
-      preloadedSettingsHtml({ authorized_extensions: 'jpg|png', max_image_size_kb: 4096 }),
+    const response = settingsResponse(
+      { authorized_extensions: 'jpg|png', max_image_size_kb: 4096 },
       'https://linux.do/latest'
     );
-    registerForumReadResponseEvidence(init, response, {
-      commit: latestCommit,
-      kind: 'fallback',
-      ordinal: 3,
-      source: 'linuxdo'
-    });
-    return response;
+    return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 3 });
   });
 
   await expect(
@@ -573,13 +493,7 @@ it.each([
       vi.fn(async (url: string, init?: RequestInit) => {
         if (url.endsWith('/session/current.json')) {
           const response = jsonResponseWithUrl({ current_user: { username: 'reader', staff: true } }, sessionUrl);
-          registerForumReadResponseEvidence(init, response, {
-            commit: sessionCommit,
-            kind: 'fallback',
-            ordinal: 1,
-            source: 'linuxdo'
-          });
-          return response;
+          return withLinuxDoFallback(init, response, { commit: sessionCommit, ordinal: 1 });
         }
         if (url.endsWith('/site.json')) {
           const response = jsonResponseWithUrl(
@@ -592,29 +506,17 @@ it.each([
             },
             'https://linux.do/site.json'
           );
-          registerForumReadResponseEvidence(init, response, {
-            commit: siteCommit,
-            kind: 'fallback',
-            ordinal: 2,
-            source: 'linuxdo'
-          });
-          return response;
+          return withLinuxDoFallback(init, response, { commit: siteCommit, ordinal: 2 });
         }
-        const response = htmlResponse(
-          preloadedSettingsHtml({
+        const response = settingsResponse(
+          {
             authorized_extensions: 'jpg|png',
             max_image_size_kb: 4096,
             poll_maximum_options: 12
-          }),
+          },
           'https://linux.do/latest'
         );
-        registerForumReadResponseEvidence(init, response, {
-          commit: latestCommit,
-          kind: 'fallback',
-          ordinal: 3,
-          source: 'linuxdo'
-        });
-        return response;
+        return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 3 });
       });
 
     await expect(

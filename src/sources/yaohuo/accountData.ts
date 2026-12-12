@@ -1,7 +1,7 @@
 import type { YaohuoAccountOverview } from '@/domain/forum/accountData';
-import { absoluteUrl, elementText, parseHtml } from '@/domain/forum/html';
+import { absoluteUrl, elementText } from '@/domain/forum/html';
 import type { Fetcher } from '@/platform/network/request';
-import { fetchYaohuoHtml, type DirectRequestOptions } from './reader';
+import { fetchYaohuoDocument, type DirectRequestOptions } from './reader';
 import { parseYaohuoUserProfileDocument } from './userParser';
 import { YAOHUO_BASE_URL } from './protocol';
 
@@ -16,25 +16,21 @@ export async function getYaohuoAccountOverview(
   options: DirectRequestOptions & { userId: string; fetcher?: Fetcher }
 ): Promise<YaohuoAccountOverview> {
   if (!/^\d+$/.test(options.userId)) throw new Error('妖火账号数据需要数字用户 ID');
-  const page = await fetchYaohuoHtml(`${YAOHUO_BASE_URL}/myfile.aspx`, options.fetcher, options);
-  const root = parseHtml(page.html);
+  const { root } = await fetchYaohuoDocument(`${YAOHUO_BASE_URL}/myfile.aspx`, options.fetcher, options);
   const account = root.querySelector('.myfile-page');
   const id = elementText(account?.querySelector('.chip-id')).match(/^ID\s*[:：]\s*(\d+)$/i)?.[1];
   if (!account || id !== options.userId) throw new Error('妖火账号资料身份不匹配');
   const nickname = elementText(account.querySelector('.user-nickname'));
   const parsed = parseYaohuoUserProfileDocument(root, { id, username: nickname || id });
   const { topics: _topics, ...profile } = parsed;
+  const stats = account.querySelectorAll('.myfile-stats-grid .stat-item');
+  const info = account.querySelectorAll('.info-row');
   const statValue = (label: string) => {
-    const item = account
-      .querySelectorAll('.myfile-stats-grid .stat-item')
-      .find((row) => elementText(row.querySelector('.stat-label')) === label);
+    const item = stats.find((row) => elementText(row.querySelector('.stat-label')) === label);
     return accountInteger(elementText(item?.querySelector('.stat-value')));
   };
   const infoValue = (label: string) =>
-    account
-      .querySelectorAll('.info-row')
-      .find((row) => elementText(row.querySelector('.info-label')) === label)
-      ?.querySelector('.info-value');
+    info.find((row) => elementText(row.querySelector('.info-label')) === label)?.querySelector('.info-value');
   const topicCount = statValue('帖子');
   const replyCount = statValue('回复');
   const levelLabel = elementText(account.querySelector('.progress-level')) || profile.levelLabel;

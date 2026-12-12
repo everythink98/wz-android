@@ -16,7 +16,6 @@ import android.view.MenuItem
 import android.view.View
 import android.view.textclassifier.TextClassification
 import android.view.textclassifier.TextClassificationManager
-import android.view.textclassifier.TextClassifier
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 
@@ -63,20 +62,14 @@ internal class ForumSelectionPlatformActions(
     selectedText: String,
     publishSmartActions: (List<ForumSelectionSystemAction>) -> Unit
   ): List<ForumSelectionSystemAction> {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      cancelPendingClassification()
-      classifierTask = classifierExecutor.submit {
-        val actions = runCatching {
-          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            TextClassifierApi28.classify(hostView, context, selectedText, ::startExternalActivity)
-          } else {
-            TextClassifierApi26.classify(hostView, context, selectedText, ::startExternalActivity)
-          }
-        }.onFailure {
-          Log.w(LOG_TAG, "system text classification failed", it)
-        }.getOrDefault(emptyList())
-        publishSmartActions(actions)
-      }
+    cancelPendingClassification()
+    classifierTask = classifierExecutor.submit {
+      val actions = runCatching {
+        TextClassifierApi28.classify(hostView, context, selectedText, ::startExternalActivity)
+      }.onFailure {
+        Log.w(LOG_TAG, "system text classification failed", it)
+      }.getOrDefault(emptyList())
+      publishSmartActions(actions)
     }
     return queryProcessTextActions(selectedText)
   }
@@ -150,7 +143,6 @@ internal class ForumSelectionPlatformActions(
   }
 }
 
-@TargetApi(Build.VERSION_CODES.P)
 internal object TextClassifierApi28 {
   fun classify(
     hostView: View,
@@ -174,13 +166,42 @@ internal object TextClassifierApi28 {
     startExternalActivity: (Intent) -> Boolean
   ): List<ForumSelectionSystemAction> {
     if (classification.actions.isEmpty()) {
-      return TextClassifierApi26.fromClassification(
-        hostView,
-        classification,
-        startExternalActivity
-      )
+      return fromLegacyClassification(hostView, classification, startExternalActivity)
     }
     return fromRemoteActions(hostView, classification.actions)
+  }
+
+  @Suppress("DEPRECATION")
+  private fun fromLegacyClassification(
+    hostView: View,
+    classification: TextClassification,
+    startExternalActivity: (Intent) -> Boolean
+  ): List<ForumSelectionSystemAction> {
+    val label = classification.label?.takeUnless { it.isEmpty() }
+    if (label == null && classification.icon == null) return emptyList()
+    val clickListener = classification.onClickListener
+    val intent = classification.intent
+    if (clickListener == null && intent == null) return emptyList()
+    return listOf(
+      ForumSelectionSystemAction(
+        key = "smart:legacy",
+        title = label ?: "",
+        contentDescription = label,
+        icon = classification.icon,
+        enabled = true,
+        order = SYSTEM_ACTION_ORDER_ASSIST,
+        showAsAction = MenuItem.SHOW_AS_ACTION_ALWAYS,
+        finishSelectionOnSuccess = true,
+        invoke = {
+          if (clickListener != null) {
+            clickListener.onClick(hostView)
+            true
+          } else {
+            intent?.let(startExternalActivity) == true
+          }
+        }
+      )
+    )
   }
 
   fun fromRemoteActions(
@@ -257,61 +278,6 @@ internal inline fun dispatchForumClassifierAction(
   }
   send(mode)
   return true
-}
-
-@TargetApi(Build.VERSION_CODES.O)
-internal object TextClassifierApi26 {
-  @Suppress("DEPRECATION")
-  fun classify(
-    hostView: View,
-    context: Context,
-    selectedText: String,
-    startExternalActivity: (Intent) -> Boolean
-  ): List<ForumSelectionSystemAction> {
-    val text = selectedText.trimToForumParcelableSize()
-    if (text.isEmpty()) return emptyList()
-    val manager = context.getSystemService(TextClassificationManager::class.java) ?: return emptyList()
-    val classification = manager.textClassifier.classifyText(
-      text,
-      0,
-      text.length,
-      context.resources.configuration.locales
-    )
-    return fromClassification(hostView, classification, startExternalActivity)
-  }
-
-  @Suppress("DEPRECATION")
-  fun fromClassification(
-    hostView: View,
-    classification: TextClassification,
-    startExternalActivity: (Intent) -> Boolean
-  ): List<ForumSelectionSystemAction> {
-    val label = classification.label?.takeUnless { it.isEmpty() }
-    if (label == null && classification.icon == null) return emptyList()
-    val clickListener = classification.onClickListener
-    val intent = classification.intent
-    if (clickListener == null && intent == null) return emptyList()
-    return listOf(
-      ForumSelectionSystemAction(
-        key = "smart:legacy",
-        title = label ?: "",
-        contentDescription = label,
-        icon = classification.icon,
-        enabled = true,
-        order = SYSTEM_ACTION_ORDER_ASSIST,
-        showAsAction = MenuItem.SHOW_AS_ACTION_ALWAYS,
-        finishSelectionOnSuccess = true,
-        invoke = {
-          if (clickListener != null) {
-            clickListener.onClick(hostView)
-            true
-          } else {
-            intent?.let(startExternalActivity) == true
-          }
-        }
-      )
-    )
-  }
 }
 
 internal inline fun writeForumClipboard(write: () -> Unit): Boolean = try {

@@ -55,8 +55,9 @@ vi.mock('@/platform/query/serverState', async (importOriginal) => {
     ...actual,
     appQueryClient: {
       cancelQueries: vi.fn(async () => undefined),
+      defaultQueryOptions: actual.appQueryClient.defaultQueryOptions.bind(actual.appQueryClient),
       getQueryCache: () => ({
-        find: () =>
+        get: () =>
           serverStateMocks.query ?? {
             isActive: serverStateMocks.recoveryActive,
             state: { errorUpdateCount: 0, dataUpdateCount: 0 }

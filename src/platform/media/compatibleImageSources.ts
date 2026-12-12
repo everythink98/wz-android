@@ -52,10 +52,9 @@ type CompatibleSvgConsumer<T> = {
 };
 
 type CompatibleSvgSharedRequest<T> = {
-  cancelWork?: () => void;
   consumers: Set<CompatibleSvgConsumer<T>>;
   onEmpty: () => void;
-  settlement?: CompatibleSvgSettlement<T>;
+  settled: boolean;
 };
 
 type CompatibleSvgSettlement<T> = { error: unknown } | { value: T };
@@ -74,16 +73,16 @@ type CompatibleSvgWorkItem = {
 };
 
 export function compatibleImageRequestIdentity(source: ImageURISource) {
-  const uri = normalizeImagePreviewUrl(source.uri || '');
-  const cacheKey =
-    typeof (source as ImageURISource & { cacheKey?: unknown }).cacheKey === 'string'
-      ? String((source as ImageURISource & { cacheKey?: string }).cacheKey)
-      : '';
-  const headers = Object.entries(source.headers || {})
-    .filter(([name]) => !isImageDiagnosticHeader(name))
-    .map(([name, value]) => [name.toLowerCase(), String(value)] as const)
-    .sort(([left], [right]) => left.localeCompare(right));
-  return [uri, cacheKey, ...headers.map(([name, value]) => `${name}:${value}`)].join('\u0000');
+  const { uri, cacheKey, headers } = source as ImageURISource & { cacheKey?: unknown };
+  let identity = `${normalizeImagePreviewUrl(uri || '')}\u0000${typeof cacheKey === 'string' ? cacheKey : ''}`;
+  if (!headers) return identity;
+  const ordered: [string, string][] = [];
+  for (const [name, value] of Object.entries(headers)) {
+    if (!isImageDiagnosticHeader(name)) ordered.push([name.toLowerCase(), String(value)]);
+  }
+  ordered.sort(([left], [right]) => left.localeCompare(right));
+  for (const [name, value] of ordered) identity += `\u0000${name}:${value}`;
+  return identity;
 }
 
 export function cachedCompatibleSvgArtifact(source: ImageURISource) {
@@ -110,30 +109,15 @@ export function recoverCompatibleSvgArtifact(
   if (cached) {
     return Promise.resolve(cached);
   }
-  const pending = compatibleSvgArtifactRequests.get(requestIdentity);
-  if (pending && !pending.settlement) {
-    return subscribeCompatibleSvgRequest(pending, options.signal, () => null);
-  }
-  let request!: CompatibleSvgSharedRequest<CompatibleSvgArtifact | null>;
-  request = {
-    consumers: new Set(),
-    onEmpty: () => {
-      if (compatibleSvgArtifactRequests.get(requestIdentity) === request) {
-        compatibleSvgArtifactRequests.delete(requestIdentity);
-      }
-      request.cancelWork?.();
-    }
-  };
-  const subscription = subscribeCompatibleSvgRequest(request, options.signal, () => null);
-  compatibleSvgArtifactRequests.set(requestIdentity, request);
-  const work = scheduleCompatibleSvgWork((deadlineAt, signal) =>
-    loadCompatibleSvgArtifact(source, requestIdentity, options, deadlineAt, signal)
+  const { subscription, request, promise, remove } = startCompatibleSvgRequest(
+    compatibleSvgArtifactRequests,
+    requestIdentity,
+    options.signal,
+    () => null,
+    (deadlineAt, signal) => loadCompatibleSvgArtifact(source, requestIdentity, options, deadlineAt, signal)
   );
-  request.cancelWork = work.cancel;
-  if (request.consumers.size === 0) {
-    request.onEmpty();
-  }
-  void work.promise
+  if (!request) return subscription;
+  void promise
     .then(
       (artifact) => {
         if (artifact && request.consumers.size > 0 && compatibleSvgArtifactRequests.get(requestIdentity) === request) {
@@ -143,10 +127,7 @@ export function recoverCompatibleSvgArtifact(
       },
       (error: unknown) => settleCompatibleSvgRequest(request, { error })
     )
-    .finally(() => {
-      if (compatibleSvgArtifactRequests.get(requestIdentity) !== request) return;
-      compatibleSvgArtifactRequests.delete(requestIdentity);
-    });
+    .finally(remove);
   return subscription;
 }
 
@@ -157,47 +138,28 @@ export function refreshCompatibleSvgPoster(
   if (options.signal?.aborted) {
     return Promise.reject(new Error('SVG 海报重建已取消'));
   }
-  const pending = compatibleSvgPosterRefreshes.get(artifact);
-  if (pending && !pending.settlement) {
-    return subscribeCompatibleSvgRequest(pending, options.signal, () => {
+  const { subscription, request, promise, remove } = startCompatibleSvgRequest(
+    compatibleSvgPosterRefreshes,
+    artifact,
+    options.signal,
+    () => {
       throw new Error('SVG 海报重建已取消');
-    });
-  }
-  let request!: CompatibleSvgSharedRequest<CompatibleSvgArtifact>;
-  request = {
-    consumers: new Set(),
-    onEmpty: () => {
-      if (compatibleSvgPosterRefreshes.get(artifact) === request) {
-        compatibleSvgPosterRefreshes.delete(artifact);
-      }
-      request.cancelWork?.();
+    },
+    async (deadlineAt, signal) => {
+      if (signal.aborted) return null;
+      const svgBase64 = svgBase64FromDocumentDataUri(artifact.documentDataUri);
+      const remainingMs = remainingCompatibleSvgTime(deadlineAt);
+      if (remainingMs <= 0) return null;
+      const poster = await (options.renderPoster || renderSvgPoster)(
+        svgBase64,
+        artifact.noStore ? null : stableSvgPosterKey(artifact.requestIdentity),
+        remainingMs
+      );
+      return artifactWithPoster(artifact, poster);
     }
-  };
-  const subscription = subscribeCompatibleSvgRequest(request, options.signal, () => {
-    throw new Error('SVG 海报重建已取消');
-  });
-  compatibleSvgPosterRefreshes.set(artifact, request);
-  const work = scheduleCompatibleSvgWork(async (deadlineAt, signal) => {
-    if (signal.aborted) {
-      return null;
-    }
-    const svgBase64 = svgBase64FromDocumentDataUri(artifact.documentDataUri);
-    const remainingMs = remainingCompatibleSvgTime(deadlineAt);
-    if (remainingMs <= 0) {
-      return null;
-    }
-    const poster = await (options.renderPoster || renderSvgPoster)(
-      svgBase64,
-      artifact.noStore ? null : stableSvgPosterKey(artifact.requestIdentity),
-      remainingMs
-    );
-    return artifactWithPoster(artifact, poster);
-  });
-  request.cancelWork = work.cancel;
-  if (request.consumers.size === 0) {
-    request.onEmpty();
-  }
-  void work.promise
+  );
+  if (!request) return subscription;
+  void promise
     .then((refreshed) => {
       if (!refreshed) {
         throw new Error('SVG 海报重建超时');
@@ -211,11 +173,40 @@ export function refreshCompatibleSvgPoster(
       (refreshed) => settleCompatibleSvgRequest(request, { value: refreshed }),
       (error: unknown) => settleCompatibleSvgRequest(request, { error })
     )
-    .finally(() => {
-      if (compatibleSvgPosterRefreshes.get(artifact) !== request) return;
-      compatibleSvgPosterRefreshes.delete(artifact);
-    });
+    .finally(remove);
   return subscription;
+}
+
+function startCompatibleSvgRequest<Key, T>(
+  requests: Map<Key, CompatibleSvgSharedRequest<T>>,
+  key: Key,
+  signal: AbortSignal | undefined,
+  canceledValue: () => NoInfer<T>,
+  run: CompatibleSvgWorkItem['run']
+) {
+  const pending = requests.get(key);
+  if (pending && !pending.settled) {
+    return { subscription: subscribeCompatibleSvgRequest(pending, signal, canceledValue) };
+  }
+  const remove = () => {
+    if (requests.get(key) === request) requests.delete(key);
+  };
+  // The last consumer can leave synchronously during subscription or while the work starts.
+  let cancelWork: (() => void) | undefined;
+  const request: CompatibleSvgSharedRequest<T> = {
+    consumers: new Set(),
+    settled: false,
+    onEmpty: () => {
+      remove();
+      cancelWork?.();
+    }
+  };
+  const subscription = subscribeCompatibleSvgRequest(request, signal, canceledValue);
+  requests.set(key, request);
+  const work = scheduleCompatibleSvgWork(run);
+  cancelWork = work.cancel;
+  if (!request.consumers.size) request.onEmpty();
+  return { subscription, request, promise: work.promise, remove };
 }
 
 async function loadCompatibleSvgArtifact(
@@ -324,11 +315,6 @@ function subscribeCompatibleSvgRequest<T>(
   signal: AbortSignal | undefined,
   canceledValue: () => T
 ): Promise<T> {
-  if (request.settlement) {
-    return 'error' in request.settlement
-      ? Promise.reject(request.settlement.error)
-      : Promise.resolve(request.settlement.value);
-  }
   if (signal?.aborted) {
     try {
       return Promise.resolve(canceledValue());
@@ -360,8 +346,8 @@ function subscribeCompatibleSvgRequest<T>(
 }
 
 function settleCompatibleSvgRequest<T>(request: CompatibleSvgSharedRequest<T>, settlement: CompatibleSvgSettlement<T>) {
-  if (request.settlement) return;
-  request.settlement = settlement;
+  if (request.settled) return;
+  request.settled = true;
   for (const consumer of request.consumers) {
     if (consumer.abortListener) {
       consumer.signal?.removeEventListener('abort', consumer.abortListener);

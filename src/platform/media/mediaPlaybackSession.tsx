@@ -16,22 +16,19 @@ export class MediaPlaybackSession {
   private positions = new Map<string, number>();
   private active = true;
   private allowFullscreen = true;
-  private preparations = new Set<{ arm: () => void; pause: () => void }>();
+  private preparations = new Set<(active: boolean) => void>();
 
   prepare(id: string, kind: 'audio' | 'video', onTimeout: () => void) {
     let timer: ReturnType<typeof setTimeout> | null = null;
-    const pause = () => {
-      if (timer !== null) clearTimeout(timer);
-      timer = null;
-    };
     const cancel = () => {
-      pause();
-      this.preparations.delete(preparation);
+      update(false);
+      this.preparations.delete(update);
     };
-    const preparation = {
-      pause,
-      arm: () => {
-        if (timer !== null) return;
+    const update = (active: boolean) => {
+      if (!active) {
+        if (timer !== null) clearTimeout(timer);
+        timer = null;
+      } else if (timer === null) {
         timer = setTimeout(() => {
           cancel();
           recordMediaBudgetTimeout(id, kind, NO_PROGRESS_TIMEOUT_MS);
@@ -39,8 +36,8 @@ export class MediaPlaybackSession {
         }, NO_PROGRESS_TIMEOUT_MS);
       }
     };
-    this.preparations.add(preparation);
-    if (this.active) preparation.arm();
+    this.preparations.add(update);
+    update(this.active);
     return cancel;
   }
 
@@ -64,10 +61,7 @@ export class MediaPlaybackSession {
     if (this.active === active && this.allowFullscreen === allowFullscreen) return;
     this.active = active;
     this.allowFullscreen = allowFullscreen;
-    for (const preparation of this.preparations) {
-      if (active) preparation.arm();
-      else preparation.pause();
-    }
+    for (const update of this.preparations) update(active);
     for (const handle of this.handles) handle.routeGateChanged();
   }
 
@@ -87,7 +81,7 @@ export class MediaPlaybackSession {
     this.active = false;
     for (const handle of [...this.handles]) handle.dispose();
     this.positions.clear();
-    for (const preparation of this.preparations) preparation.pause();
+    for (const update of this.preparations) update(false);
     this.preparations.clear();
   }
 }

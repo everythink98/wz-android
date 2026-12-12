@@ -1,5 +1,5 @@
 import { useReadVisit } from '@/platform/query/useReadVisit';
-import { claimReadError } from '@/platform/query/claimReadError';
+import { claimReadError, getQueryEntry } from '@/platform/query/queryEntry';
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   CancelledError,
@@ -14,7 +14,7 @@ import {
   type QueryKey,
   type QueryState
 } from '@tanstack/react-query';
-import { mergeTopics } from '@/domain/forum/feed';
+import { TopicMerge } from '@/domain/forum/feed';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { diagnosticRef, normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
 import type { ReaderView } from '@/domain/reader/readerRecordState';
@@ -49,12 +49,11 @@ import { isSessionSource, type SessionSource } from '@/domain/forum/sourceCatalo
 type UserRefreshLane = 'profile' | UserActivityTab;
 type UserErrorLane = 'resolution' | UserRefreshLane;
 type UserActivityPage = Partial<UserTopicsPage & UserRepliesPage>;
-type UserActivityData = InfiniteData<UserActivityPage>;
+type UserActivityData = InfiniteData<UserActivityPage, string | null>;
+type UserActivityOptions = FirstPageInfiniteQueryOptions<UserActivityPage, string | null>;
 type ResumeUserRead = (ownsRead: () => boolean, signal?: AbortSignal) => ReturnType<typeof resumeExactQuery>;
 
 class UserRefreshError extends Error {
-  ordinaryErrorNotified = false;
-
   constructor(
     readonly lanes: Partial<Record<UserRefreshLane, { cause: unknown; queryState: QueryState | undefined }>>
   ) {
@@ -67,14 +66,26 @@ class UserRefreshError extends Error {
   }
 }
 
-function mergeUserReplies(incoming: UserReplyActivity[]) {
+function mergeUserTopics(pages: UserActivityPage[]) {
+  const merged = new TopicMerge();
+  for (const page of pages) {
+    if (page.topics) merged.append(page.topics);
+  }
+  return merged.items;
+}
+
+function mergeUserReplies(pages: UserActivityPage[]) {
   const seen = new Set<string>();
-  return incoming.filter((reply) => {
-    const key = `${reply.source}:${reply.id}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+  const replies: UserReplyActivity[] = [];
+  for (const page of pages) {
+    for (const reply of page.replies || []) {
+      const key = `${reply.source}:${reply.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      replies.push(reply);
+    }
+  }
+  return replies;
 }
 
 export function userSourceRecoveryTarget(source: Source, error: SourceErrorInfo) {
@@ -127,17 +138,13 @@ export function useUserController({
 }) {
   const queryClient = useQueryClient();
   const refreshOwner = useId();
-  const [handledUserErrors] = useState<Record<UserErrorLane, WeakMap<Query, number>>>(() => ({
-    profile: new WeakMap(),
-    resolution: new WeakMap(),
-    replies: new WeakMap(),
-    topics: new WeakMap()
+  const [handledUserErrors] = useState(() => ({
+    profile: new WeakMap<Query, number>(),
+    resolution: new WeakMap<Query, number>(),
+    replies: new WeakMap<Query, number>(),
+    topics: new WeakMap<Query, number>(),
+    notifiedRefreshes: new WeakSet<UserRefreshError>()
   }));
-  const claimUserError = useCallback(
-    (lane: UserErrorLane, queryKey: QueryKey, error: unknown) =>
-      claimReadError(queryClient, handledUserErrors[lane], queryKey, error),
-    [handledUserErrors, queryClient]
-  );
   const selectedUser = useMemo(
     () => normalizeUserReference(user),
     [user.avatar, user.displayName, user.id, user.source, user.url, user.username]
@@ -272,36 +279,22 @@ export function useUserController({
     return page;
   }
 
-  const createLaneQuery = (lane: UserActivityTab, queryKey: QueryKey, details = profileQuery.data) => ({
+  const profile = profileQuery.data;
+  const createLaneQuery = (lane: UserActivityTab, queryKey: QueryKey): UserActivityOptions => ({
     queryKey,
-    enabled: enabled && Boolean(details),
+    enabled: enabled && Boolean(profile),
     subscribed: active,
-    initialPageParam: null as string | null,
-    queryFn: async ({
-      pageParam,
-      signal
-    }: {
-      pageParam: string | null;
-      signal: AbortSignal;
-    }): Promise<UserActivityPage> => {
-      if (!details) throw new Error('用户资料尚未读取');
-      return readActivity(lane, details, pageParam, signal);
+    initialPageParam: null,
+    queryFn: async ({ pageParam, signal }) => {
+      if (!profile) throw new Error('用户资料尚未读取');
+      return readActivity(lane, profile, pageParam, signal);
     },
-    getNextPageParam: (
-      lastPage: UserActivityPage,
-      _pages: UserActivityPage[],
-      _lastCursor: string | null,
-      cursors: (string | null)[]
-    ) => nextUserActivityCursor(lastPage, lane, cursors)
+    getNextPageParam: (page, _pages, _cursor, cursors) => nextUserActivityCursor(page, lane, cursors)
   });
   const topicOptions = createLaneQuery('topics', topicKey);
   const replyOptions = createLaneQuery('replies', replyKey);
-  const [topicsQuery, refreshTopicsFirstPage] = useFirstPageInfiniteQuery<UserActivityPage, string | null>(
-    topicOptions
-  );
-  const [repliesQuery, refreshRepliesFirstPage] = useFirstPageInfiniteQuery<UserActivityPage, string | null>(
-    replyOptions
-  );
+  const [topicsQuery, refreshTopicsFirstPage] = useFirstPageInfiniteQuery(topicOptions);
+  const [repliesQuery, refreshRepliesFirstPage] = useFirstPageInfiniteQuery(replyOptions);
   const refreshFailure = refreshQuery.error instanceof UserRefreshError ? refreshQuery.error : null;
   const profileRefreshFailure = refreshFailure?.currentFailure('profile', queryClient.getQueryState(profileKey));
   const topicsRefreshFailure = refreshFailure?.currentFailure('topics', queryClient.getQueryState(topicKey));
@@ -312,30 +305,12 @@ export function useUserController({
   const retryRepliesNext = repliesQuery.isFetchNextPageError && !repliesRefreshFailure;
   const retryTopicsRead = retryTopicsNext ? topicsQuery.fetchNextPage : refreshTopicsFirstPage;
   const retryRepliesRead = retryRepliesNext ? repliesQuery.fetchNextPage : refreshRepliesFirstPage;
-  const resolutionErrorCount = queryClient.getQueryState(resolutionKey)?.errorUpdateCount ?? 0;
-  const refreshErrorCount = queryClient.getQueryState(refreshKey)?.errorUpdateCount ?? 0;
-  const profileErrorCount = queryClient.getQueryState(profileKey)?.errorUpdateCount ?? 0;
-  const topicsErrorCount = queryClient.getQueryState(topicKey)?.errorUpdateCount ?? 0;
-  const repliesErrorCount = queryClient.getQueryState(replyKey)?.errorUpdateCount ?? 0;
   const topicData = topicsQuery.data;
   const replyData = repliesQuery.data;
   const topicPages = topicData?.pages;
   const replyPages = replyData?.pages;
-  const profile = profileQuery.data;
-  const topics = useMemo(
-    () =>
-      topicPages
-        ? mergeTopics(
-            [],
-            topicPages.flatMap((page) => page.topics || [])
-          )
-        : undefined,
-    [topicPages]
-  );
-  const replies = useMemo(
-    () => (replyPages ? mergeUserReplies(replyPages.flatMap((page) => page.replies || [])) : undefined),
-    [replyPages]
-  );
+  const topics = useMemo(() => topicPages && mergeUserTopics(topicPages), [topicPages]);
+  const replies = useMemo(() => replyPages && mergeUserReplies(replyPages), [replyPages]);
   const nextTopicsCursor = topicData
     ? (nextUserActivityCursor(topicData.pages.at(-1), 'topics', topicData.pageParams) ?? null)
     : undefined;
@@ -371,18 +346,23 @@ export function useUserController({
     },
     [activeRead, loginReadKey, showYaohuoLogin]
   );
-  const handleError = useCallback(
-    (error: unknown, lane: UserErrorLane, resume: ResumeUserRead, transactionError?: UserRefreshError | null) => {
-      if (
-        !activeRead.isCurrent() ||
-        !activeRecovery.isCurrent() ||
-        !selectedUser ||
-        (lane === 'resolution' && !selectedNeedsResolution)
-      )
+
+  // Retries can reuse the same error and timestamp. claimReadError deduplicates by query and revision.
+  useEffect(() => {
+    if (!selectedUser || !(resolutionError || profileError || topicsError || repliesError)) return;
+    const { source } = selectedUser;
+
+    function handleError(
+      lane: UserErrorLane,
+      queryKey: QueryKey,
+      error: unknown,
+      resume: ResumeUserRead,
+      transactionError?: UserRefreshError | null
+    ) {
+      if (!error || !activeRead.isCurrent() || !activeRecovery.isCurrent()) return;
+      const handled = handledUserErrors[lane];
+      if (!claimReadError(queryClient, handled, transactionError ? refreshKey : queryKey, transactionError ?? error))
         return;
-      const queryKey = { resolution: resolutionKey, profile: profileKey, topics: topicKey, replies: replyKey }[lane];
-      if (!claimUserError(lane, transactionError ? refreshKey : queryKey, transactionError ?? error)) return;
-      const { source } = selectedUser;
       const sourceError = sourceErrorFromUnknown(source, error);
       const target = userSourceRecoveryTarget(source, sourceError);
       if (target === 'linuxdo-verification' || target === 'nodeseek-verification') {
@@ -403,7 +383,7 @@ export function useUserController({
               readGateway.getReadPlan(source, plan.operation).cacheScope === plan.cacheScope;
             const result = await resume(ownsRead, signal);
             if (result.kind === 'failed') {
-              claimUserError(lane, queryKey, result.error);
+              claimReadError(queryClient, handled, queryKey, result.error);
               return sourceReadRecoveryOutcome(source, result.error);
             }
             return result.kind === 'success' ? 'completed' : 'stale';
@@ -415,125 +395,52 @@ export function useUserController({
         showYaohuoLoginForRead(
           sourceError.kind === 'login-expired' ? '妖火登录已失效，请重新登录。' : sourceError.message
         );
-      } else if (!transactionError?.ordinaryErrorNotified) {
-        if (transactionError) transactionError.ordinaryErrorNotified = true;
+      } else if (!transactionError || !handledUserErrors.notifiedRefreshes.has(transactionError)) {
+        if (transactionError) handledUserErrors.notifiedRefreshes.add(transactionError);
         notify(sourceError.message);
       }
-    },
-    [
-      claimUserError,
-      activeRecovery,
-      activeRead,
-      identity,
-      notify,
+    }
+
+    const resumeActivity =
+      (options: UserActivityOptions, next: boolean, cursor: string | null | undefined): ResumeUserRead =>
+      (ownsRead, signal) => {
+        if (next && !cursor) return Promise.resolve({ kind: 'stale' });
+        return resumeInfiniteQueryPage(
+          queryClient,
+          options,
+          next && cursor ? { kind: 'next', pageParam: cursor } : { kind: 'first' },
+          ownsRead,
+          signal
+        );
+      };
+
+    handleError('resolution', resolutionKey, resolutionError, (ownsRead, signal) =>
+      resumeExactQuery(queryClient, resolutionOptions, ownsRead, signal)
+    );
+    handleError(
+      'profile',
       profileKey,
-      profileReadPlan,
-      queryClient,
-      readGateway,
-      refreshKey,
+      profileError,
+      (ownsRead, signal) => resumeExactQuery(queryClient, profileOptions, ownsRead, signal),
+      profileRefreshFailure ? refreshFailure : null
+    );
+    handleError(
+      'topics',
+      topicKey,
+      topicsError,
+      resumeActivity(topicOptions, retryTopicsNext, nextTopicsCursor),
+      topicsRefreshFailure ? refreshFailure : null
+    );
+    handleError(
+      'replies',
       replyKey,
-      resolutionKey,
-      resolutionReadPlan,
-      selectedNeedsResolution,
-      selectedUser,
-      showLinuxDoVerification,
-      showNodeSeekVerification,
-      showYaohuoLoginForRead,
-      topicKey
-    ]
-  );
+      repliesError,
+      resumeActivity(replyOptions, retryRepliesNext, nextRepliesCursor),
+      repliesRefreshFailure ? refreshFailure : null
+    );
+  });
 
-  useEffect(() => {
-    if (resolutionError) {
-      handleError(resolutionError, 'resolution', (ownsRead, signal) =>
-        resumeExactQuery(queryClient, resolutionOptions, ownsRead, signal)
-      );
-    }
-  }, [handleError, queryClient, resolutionError, resolutionErrorCount, resolutionOptions]);
-
-  useEffect(() => {
-    if (profileError) {
-      handleError(
-        profileError,
-        'profile',
-        (ownsRead, signal) => resumeExactQuery(queryClient, profileOptions, ownsRead, signal),
-        profileRefreshFailure ? refreshFailure : null
-      );
-    }
-  }, [
-    handleError,
-    queryClient,
-    profileError,
-    profileErrorCount,
-    profileOptions,
-    profileRefreshFailure,
-    refreshErrorCount,
-    refreshFailure
-  ]);
-
-  const resumeActivity = useCallback(
-    (
-      options: FirstPageInfiniteQueryOptions<UserActivityPage, string | null>,
-      next: boolean,
-      cursor: string | null | undefined,
-      ownsRead: () => boolean,
-      signal?: AbortSignal
-    ): ReturnType<typeof resumeInfiniteQueryPage> => {
-      if (next && !cursor) return Promise.resolve({ kind: 'stale' });
-      return resumeInfiniteQueryPage(
-        queryClient,
-        options,
-        next && cursor ? { kind: 'next', pageParam: cursor } : { kind: 'first' },
-        ownsRead,
-        signal
-      );
-    },
-    [queryClient]
-  );
-  useEffect(() => {
-    if (topicsError) {
-      handleError(
-        topicsError,
-        'topics',
-        (ownsRead, signal) => resumeActivity(topicOptions, retryTopicsNext, nextTopicsCursor, ownsRead, signal),
-        topicsRefreshFailure ? refreshFailure : null
-      );
-    }
-  }, [
-    handleError,
-    nextTopicsCursor,
-    refreshErrorCount,
-    refreshFailure,
-    resumeActivity,
-    retryTopicsNext,
-    topicOptions,
-    topicsError,
-    topicsErrorCount,
-    topicsRefreshFailure
-  ]);
-  useEffect(() => {
-    if (repliesError) {
-      handleError(
-        repliesError,
-        'replies',
-        (ownsRead, signal) => resumeActivity(replyOptions, retryRepliesNext, nextRepliesCursor, ownsRead, signal),
-        repliesRefreshFailure ? refreshFailure : null
-      );
-    }
-  }, [
-    handleError,
-    nextRepliesCursor,
-    refreshErrorCount,
-    refreshFailure,
-    replyOptions,
-    repliesError,
-    repliesErrorCount,
-    repliesRefreshFailure,
-    resumeActivity,
-    retryRepliesNext
-  ]);
-
-  const refreshUser = useCallback(async (): Promise<LinuxDoReadResumeOutcome> => {
+  async function refreshUser(): Promise<LinuxDoReadResumeOutcome> {
     if (!activeRead.isCurrent() || !selectedUser || refreshingRead.current === activeRead) return 'stale';
     refreshingRead.current = activeRead;
     try {
@@ -562,7 +469,7 @@ export function useUserController({
       );
       if (!activeRead.isCurrent()) return 'stale';
       const previous = queryClient.getQueryState(refreshKey);
-      const refreshEntry = queryClient.getQueryCache().find({ queryKey: refreshKey, exact: true });
+      const refreshEntry = getQueryEntry(queryClient, refreshKey);
       let staged: { profile: UserDetails; topics: UserActivityPage; replies: UserActivityPage } | undefined;
       await queryClient.fetchQuery({
         queryKey: refreshKey,
@@ -614,11 +521,11 @@ export function useUserController({
       const { profile, topics, replies } = staged;
       notifyManager.batch(() => {
         queryClient.setQueryData<UserDetails>(profileKey, profile);
-        queryClient.setQueryData<InfiniteData<UserActivityPage, string | null>>(topicKey, {
+        queryClient.setQueryData<UserActivityData>(topicKey, {
           pages: [topics],
           pageParams: [null]
         });
-        queryClient.setQueryData<InfiniteData<UserActivityPage, string | null>>(replyKey, {
+        queryClient.setQueryData<UserActivityData>(replyKey, {
           pages: [replies],
           pageParams: [null]
         });
@@ -629,26 +536,7 @@ export function useUserController({
     } finally {
       if (refreshingRead.current === activeRead) refreshingRead.current = null;
     }
-  }, [
-    activeRead,
-    identity,
-    onRetryIdentityStatus,
-    profileKey,
-    profileOptions,
-    profileReadPlan,
-    queryClient,
-    readActivity,
-    refreshKey,
-    replyKey,
-    resolutionQuery.data,
-    resolutionQuery.refetch,
-    resolutionReadPlan,
-    selectedNeedsResolution,
-    selectedUser,
-    showNodeSeekVerification,
-    showYaohuoLoginForRead,
-    topicKey
-  ]);
+  }
 
   const { fetchNextPage: fetchMoreTopics, isFetchingNextPage: userLoadingMoreTopics } = topicsQuery;
   const { fetchNextPage: fetchMoreReplies, isFetchingNextPage: userLoadingMoreReplies } = repliesQuery;

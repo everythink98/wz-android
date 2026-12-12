@@ -245,6 +245,36 @@ function Harness({
   );
 }
 
+function sixBoosts(): DiscourseBoost[] {
+  return Array.from({ length: 6 }, (_, index) => ({
+    id: 20 + index,
+    user: { source: 'linuxdo', username: 'bob', url: 'https://linux.do/u/bob' },
+    content: [{ text: `第${index + 1}条` }],
+    canDelete: false
+  }));
+}
+
+async function measureBoostContainer(view: Awaited<ReturnType<typeof render>>, postId: number) {
+  const bubbles = view.getByTestId(`post-boost-viewport-${postId}`).children[0];
+  if (typeof bubbles === 'string') throw new Error('Expected the boost layout container');
+  await fireEvent(bubbles, 'layout', {
+    nativeEvent: { layout: { x: 0, y: 0, width: 320, height: 192 } }
+  });
+  return bubbles;
+}
+
+async function renderBoostPanel(target: 'opening' | 'comment') {
+  const siteExtension = { boosts: sixBoosts(), canBoost: true };
+  appQueryClient.setQueryData(
+    queryKey,
+    target === 'opening' ? { ...opening, siteExtension } : { ...opening, replies: [{ ...reply, siteExtension }] }
+  );
+  const postId = target === 'opening' ? 420 : 101;
+  const view = await render(<Harness />, { wrapper: QueryTestWrapper });
+  const bubbles = await measureBoostContainer(view, postId);
+  return { view, postId, bubbles };
+}
+
 describe('LinuxDo native post interactions', () => {
   beforeEach(() => {
     appQueryClient.clear();
@@ -276,27 +306,21 @@ describe('LinuxDo native post interactions', () => {
         reset: noop
       };
     });
-    const boosts: DiscourseBoost[] = Array.from({ length: 6 }, (_, index) => ({
-      id: 20 + index,
-      user: { source: 'linuxdo', username: 'bob', url: 'https://linux.do/u/bob' },
-      content: [{ text: `第${index + 1}条` }],
-      canDelete: false
-    }));
-    const firstPost: Reply = { ...reply, siteExtension: { boosts, canBoost: true } };
+    const firstPost: Reply = { ...reply, siteExtension: { boosts: sixBoosts(), canBoost: true } };
+    const emptyPost: Reply = { ...reply, siteExtension: { boosts: [], canBoost: true } };
     const secondPost: Reply = { ...firstPost, commentId: 102 };
     const view = await render(<Harness showBoosts={false} recycledBoostPost={firstPost} />, {
       wrapper: QueryTestWrapper
     });
-    const bubbles = view.getByTestId('post-boost-viewport-101').children[0];
-    if (typeof bubbles === 'string') throw new Error('Expected the boost layout container');
-    await fireEvent(bubbles, 'layout', {
-      nativeEvent: { layout: { x: 0, y: 0, width: 320, height: 192 } }
-    });
+    await measureBoostContainer(view, 101);
     for (const [index, y] of [0, 0, 40, 80, 120, 160].entries()) {
       await fireEvent(view.getByTestId(`post-boost-101-${20 + index}`), 'layout', {
         nativeEvent: { layout: { x: index === 1 ? 132 : 0, y, width: 120, height: 32 } }
       });
     }
+    await view.rerender(<Harness showBoosts={false} recycledBoostPost={emptyPost} />);
+    expect(view.queryByTestId('post-boost-viewport-101')).toBeNull();
+    await view.rerender(<Harness showBoosts={false} recycledBoostPost={firstPost} />);
     const expandButton = view.getByLabelText('查看全部 6 条加电');
     const queuedPress = expandButton.props.onStartShouldSetResponder?.testOnly_pressabilityConfig?.().onPress;
     if (typeof queuedPress !== 'function') throw new Error('Expected the queued expand press handler');
@@ -310,8 +334,14 @@ describe('LinuxDo native post interactions', () => {
     expect(timing).toHaveBeenCalledTimes(1);
     expect(StyleSheet.flatten(view.getByTestId('post-boost-viewport-101').props.style).height).toBe(174);
 
+    await view.rerender(<Harness showBoosts={false} recycledBoostPost={emptyPost} />);
+    await act(() => value.setValue(0.75));
+    await view.rerender(<Harness showBoosts={false} recycledBoostPost={firstPost} />);
+    expect(StyleSheet.flatten(view.getByTestId('post-boost-viewport-101').props.style).height).toBe(183);
     await view.rerender(<Harness showBoosts={false} recycledBoostPost={secondPost} />);
     expect(stop).toHaveBeenCalledTimes(1);
+    await act(() => value.setValue(0.9));
+    expect(StyleSheet.flatten(view.getByTestId('post-boost-viewport-102').props.style).height).toBeUndefined();
     await view.rerender(<Harness showBoosts={false} recycledBoostPost={firstPost} />);
     expect(StyleSheet.flatten(view.getByTestId('post-boost-viewport-101').props.style).height).toBeUndefined();
     expect(view.getByLabelText('加电 第6条')).toBeTruthy();
@@ -319,27 +349,10 @@ describe('LinuxDo native post interactions', () => {
     expect(fetcher).not.toHaveBeenCalled();
     await view.unmount();
   });
-  it.each(['opening', 'comment'])(
+  it.each(['opening', 'comment'] as const)(
     'keeps the expand action beside the fourth %s row when it fits and moves it below on a narrower layout',
     async (target) => {
-      const boosts: DiscourseBoost[] = Array.from({ length: 6 }, (_, index) => ({
-        id: 20 + index,
-        user: { source: 'linuxdo', username: 'bob', url: 'https://linux.do/u/bob' },
-        content: [{ text: `第${index + 1}条` }],
-        canDelete: false
-      }));
-      const siteExtension = { boosts, canBoost: true };
-      appQueryClient.setQueryData(
-        queryKey,
-        target === 'opening' ? { ...opening, siteExtension } : { ...opening, replies: [{ ...reply, siteExtension }] }
-      );
-      const postId = target === 'opening' ? 420 : 101;
-      const view = await render(<Harness />, { wrapper: QueryTestWrapper });
-      const bubbles = view.getByTestId(`post-boost-viewport-${postId}`).children[0];
-      if (typeof bubbles === 'string') throw new Error('Expected the boost layout container');
-      await fireEvent(bubbles, 'layout', {
-        nativeEvent: { layout: { x: 0, y: 0, width: 320, height: 192 } }
-      });
+      const { view, postId, bubbles } = await renderBoostPanel(target);
       for (const [index, y] of [0, 0, 40, 80, 120, 160].entries()) {
         await fireEvent(view.getByTestId(`post-boost-${postId}-${20 + index}`), 'layout', {
           nativeEvent: { layout: { x: index === 1 ? 86 : 0, y, width: index === 4 ? 120 : 80, height: 32 } }
@@ -372,27 +385,10 @@ describe('LinuxDo native post interactions', () => {
       await view.unmount();
     }
   );
-  it.each(['opening', 'comment'])(
+  it.each(['opening', 'comment'] as const)(
     'reveals boosts after four measured rows and preserves the expanded %s after recycling',
     async (target) => {
-      const boosts: DiscourseBoost[] = Array.from({ length: 6 }, (_, index) => ({
-        id: 20 + index,
-        user: { source: 'linuxdo', username: 'bob', url: 'https://linux.do/u/bob' },
-        content: [{ text: `第${index + 1}条` }],
-        canDelete: false
-      }));
-      const siteExtension = { boosts, canBoost: true };
-      appQueryClient.setQueryData(
-        queryKey,
-        target === 'opening' ? { ...opening, siteExtension } : { ...opening, replies: [{ ...reply, siteExtension }] }
-      );
-      const postId = target === 'opening' ? 420 : 101;
-      const view = await render(<Harness />, { wrapper: QueryTestWrapper });
-      const bubbles = view.getByTestId(`post-boost-viewport-${postId}`).children[0];
-      if (typeof bubbles === 'string') throw new Error('Expected the boost layout container');
-      await fireEvent(bubbles, 'layout', {
-        nativeEvent: { layout: { x: 0, y: 0, width: 320, height: 192 } }
-      });
+      const { view, postId } = await renderBoostPanel(target);
       for (const [index, y] of [0, 0, 40, 80, 120, 120].entries()) {
         await fireEvent(view.getByTestId(`post-boost-${postId}-${20 + index}`), 'layout', {
           nativeEvent: { layout: { x: index === 1 || index === 5 ? 132 : 0, y, width: 120, height: 32 } }
@@ -425,11 +421,7 @@ describe('LinuxDo native post interactions', () => {
       expect(view.queryByLabelText('查看全部 6 条加电')).toBeNull();
 
       await view.rerender(<Harness scopeKey="linuxdo:43" />);
-      const recycledBubbles = view.getByTestId(`post-boost-viewport-${postId}`).children[0];
-      if (typeof recycledBubbles === 'string') throw new Error('Expected the recycled boost layout container');
-      await fireEvent(recycledBubbles, 'layout', {
-        nativeEvent: { layout: { x: 0, y: 0, width: 320, height: 192 } }
-      });
+      await measureBoostContainer(view, postId);
       for (const [index, y] of [0, 0, 40, 80, 120, 160].entries()) {
         await fireEvent(
           view.getByTestId(`post-boost-${postId}-${20 + index}`, { includeHiddenElements: true }),
@@ -642,6 +634,24 @@ describe('LinuxDo native post interactions', () => {
       await waitFor(() => expect(appQueryClient.isFetching({ queryKey: forumQueryKeys.interactionConfig(0) })).toBe(0));
       await view.unmount();
     }
+  });
+  it('keeps the editor mounted as the first boost appears, disappears and returns', async () => {
+    const view = await render(<Harness />, { wrapper: QueryTestWrapper });
+    await fireEvent.press(within(view.getByTestId('opening-actions')).getByLabelText('添加加电'));
+    const editor = view.getByLabelText('加电内容');
+    await fireEvent.changeText(editor, '保留草稿');
+    const boosted = { ...opening, siteExtension: reply.siteExtension };
+    for (const next of [boosted, opening, boosted]) {
+      await act(() => appQueryClient.setQueryData(queryKey, next));
+      await waitFor(() =>
+        expect(Boolean(view.queryByTestId('post-boosts-420', { includeHiddenElements: true }))).toBe(next === boosted)
+      );
+      expect(view.getByLabelText('加电内容')).toBe(editor);
+      expect(editor).toHaveProp('autoFocus', true);
+      expect(editor).toHaveProp('value', '保留草稿');
+    }
+    expect(fetcher).not.toHaveBeenCalled();
+    await view.unmount();
   });
   it('updates the short-text draft without committing existing boosts or reading state', async () => {
     const boostCommits = jest.fn<ProfilerOnRenderCallback>();

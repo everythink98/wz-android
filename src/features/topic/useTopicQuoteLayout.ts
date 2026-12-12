@@ -1,7 +1,8 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useState } from 'react';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 
 type QuoteContent = { instanceKey: string; contentToken: string };
+type PendingQuote = { contentToken: string; frame?: number };
 type QuoteLayout = { topicKey: string; visit: number; tokens: ReadonlyMap<string, string> };
 const emptyTokens: ReadonlyMap<string, string> = new Map();
 
@@ -10,19 +11,17 @@ export function useTopicQuoteLayout(topicKey: string) {
   if (layout.topicKey !== topicKey) setLayout({ topicKey, visit: layout.visit + 1, tokens: emptyTokens });
   const { visit } = layout;
   const committed = useCommittedRef(layout);
-  const frames = useRef(new Map<string, { contentToken: string; frame?: number }>());
+  const [pending] = useState(() => new Map<string, PendingQuote>());
   useLayoutEffect(() => {
-    const pending = frames.current;
     return () => {
       for (const { frame } of pending.values()) if (frame !== undefined) cancelAnimationFrame(frame);
       pending.clear();
     };
-  }, [visit]);
+  }, [pending, visit]);
 
   const markLayout = useCallback(
     ({ instanceKey, contentToken }: QuoteContent) => {
       if (!topicKey || committed.current.visit !== visit) return;
-      const pending = frames.current;
       const previous = pending.get(instanceKey);
       if (previous?.contentToken === contentToken) return;
       if (previous) {
@@ -30,7 +29,7 @@ export function useTopicQuoteLayout(topicKey: string) {
         pending.delete(instanceKey);
       }
       if (committed.current.tokens.get(instanceKey) === contentToken) return;
-      const next: { contentToken: string; frame?: number } = { contentToken };
+      const next: PendingQuote = { contentToken };
       pending.set(instanceKey, next);
       next.frame = requestAnimationFrame(() => {
         if (pending.get(instanceKey) !== next) return;
@@ -43,7 +42,7 @@ export function useTopicQuoteLayout(topicKey: string) {
         });
       });
     },
-    [committed, topicKey, visit]
+    [committed, pending, topicKey, visit]
   );
   return { tokens: layout.tokens, markLayout };
 }

@@ -7,22 +7,6 @@ import { alphaColor, type ReaderTheme } from '@/ui/theme/tokens';
 
 export type DetailActionTone = 'danger' | 'favorite' | 'primary' | 'success' | 'warning';
 
-function detailActionColor(tone: DetailActionTone, theme: ReaderTheme) {
-  if (tone === 'danger') {
-    return theme.danger;
-  }
-  if (tone === 'favorite') {
-    return theme.favorite;
-  }
-  if (tone === 'success') {
-    return theme.success;
-  }
-  if (tone === 'warning') {
-    return theme.warning;
-  }
-  return theme.primary;
-}
-
 function topicPrimarySelectedColor(tone: DetailActionTone, theme: ReaderTheme) {
   if (tone === 'danger') return theme.dark ? '#FF5C5C' : '#EB3B3B';
   if (tone === 'favorite') return theme.warning;
@@ -69,7 +53,7 @@ export function DetailActionButton({
 }) {
   const isTopicPrimaryAction = !alignStart;
   const Icon = active ? (activeIcon ?? icon) : icon;
-  const activeColor = detailActionColor(tone, theme);
+  const activeColor = theme[tone];
   const topicSelectedColor = topicPrimarySelectedColor(tone, theme);
   const color = isTopicPrimaryAction
     ? active || pending

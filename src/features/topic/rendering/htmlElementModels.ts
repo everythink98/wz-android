@@ -1,4 +1,5 @@
 import { HTMLContentModel, HTMLElementModel, defaultHTMLElementModels } from 'react-native-render-html';
+import { safeCssColor } from '@/domain/forum/safeCssColor';
 import type { ReaderSettings } from '@/domain/reader/readerData';
 import { INLINE_FORUM_IMAGE_TAG } from '@/domain/forum/forumContentMedia';
 import {
@@ -16,164 +17,8 @@ import { lineHeightMultiplier } from '@/ui/theme/tokens';
 
 const LEGACY_FONT_SIZE_FACTORS = [undefined, 0.625, 0.8125, 1, 1.125, 1.5, 2, 3] as const;
 
-const SAFE_CSS_COLOR_PATTERN =
-  /^(?:#[0-9a-f]{3,8}|rgba?\(\s*(?:\d{1,3}\s*,\s*){2}\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)|hsla?\(\s*\d{1,3}(?:deg)?\s*,\s*\d{1,3}%\s*,\s*\d{1,3}%(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\))$/i;
-
-const SAFE_CSS_COLOR_KEYWORDS = new Set([
-  'aliceblue',
-  'antiquewhite',
-  'aqua',
-  'aquamarine',
-  'azure',
-  'beige',
-  'bisque',
-  'black',
-  'blanchedalmond',
-  'blue',
-  'blueviolet',
-  'brown',
-  'burlywood',
-  'cadetblue',
-  'chartreuse',
-  'chocolate',
-  'coral',
-  'cornflowerblue',
-  'cornsilk',
-  'crimson',
-  'cyan',
-  'darkblue',
-  'darkcyan',
-  'darkgoldenrod',
-  'darkgray',
-  'darkgreen',
-  'darkgrey',
-  'darkkhaki',
-  'darkmagenta',
-  'darkolivegreen',
-  'darkorange',
-  'darkorchid',
-  'darkred',
-  'darksalmon',
-  'darkseagreen',
-  'darkslateblue',
-  'darkslategray',
-  'darkslategrey',
-  'darkturquoise',
-  'darkviolet',
-  'deeppink',
-  'deepskyblue',
-  'dimgray',
-  'dimgrey',
-  'dodgerblue',
-  'firebrick',
-  'floralwhite',
-  'forestgreen',
-  'fuchsia',
-  'gainsboro',
-  'ghostwhite',
-  'gold',
-  'goldenrod',
-  'gray',
-  'green',
-  'greenyellow',
-  'grey',
-  'honeydew',
-  'hotpink',
-  'indianred',
-  'indigo',
-  'ivory',
-  'khaki',
-  'lavender',
-  'lavenderblush',
-  'lawngreen',
-  'lemonchiffon',
-  'lightblue',
-  'lightcoral',
-  'lightcyan',
-  'lightgoldenrodyellow',
-  'lightgray',
-  'lightgreen',
-  'lightgrey',
-  'lightpink',
-  'lightsalmon',
-  'lightseagreen',
-  'lightskyblue',
-  'lightslategray',
-  'lightslategrey',
-  'lightsteelblue',
-  'lightyellow',
-  'lime',
-  'limegreen',
-  'linen',
-  'magenta',
-  'maroon',
-  'mediumaquamarine',
-  'mediumblue',
-  'mediumorchid',
-  'mediumpurple',
-  'mediumseagreen',
-  'mediumslateblue',
-  'mediumspringgreen',
-  'mediumturquoise',
-  'mediumvioletred',
-  'midnightblue',
-  'mintcream',
-  'mistyrose',
-  'moccasin',
-  'navajowhite',
-  'navy',
-  'oldlace',
-  'olive',
-  'olivedrab',
-  'orange',
-  'orangered',
-  'orchid',
-  'palegoldenrod',
-  'palegreen',
-  'paleturquoise',
-  'palevioletred',
-  'papayawhip',
-  'peachpuff',
-  'peru',
-  'pink',
-  'plum',
-  'powderblue',
-  'purple',
-  'rebeccapurple',
-  'red',
-  'rosybrown',
-  'royalblue',
-  'saddlebrown',
-  'salmon',
-  'sandybrown',
-  'seagreen',
-  'seashell',
-  'sienna',
-  'silver',
-  'skyblue',
-  'slateblue',
-  'slategray',
-  'slategrey',
-  'snow',
-  'springgreen',
-  'steelblue',
-  'tan',
-  'teal',
-  'thistle',
-  'tomato',
-  'transparent',
-  'turquoise',
-  'violet',
-  'wheat',
-  'white',
-  'whitesmoke',
-  'yellow',
-  'yellowgreen'
-]);
-
-function safeCssColor(value: string) {
-  const clean = value.replace(/\s*!important\s*$/i, '').trim();
-  return SAFE_CSS_COLOR_PATTERN.test(clean) || SAFE_CSS_COLOR_KEYWORDS.has(clean.toLowerCase()) ? clean : undefined;
+function opaqueElement<Tag extends string>(tagName: Tag, contentModel = HTMLContentModel.block) {
+  return HTMLElementModel.fromCustomModel({ tagName, contentModel, isOpaque: true });
 }
 
 function legacyFontSizeFactor(size: string) {
@@ -215,56 +60,16 @@ export function createHtmlCustomElementModels(lineHeight: ReaderSettings['lineHe
         };
       }
     }),
-    [INLINE_FORUM_IMAGE_TAG]: HTMLElementModel.fromCustomModel({
-      tagName: INLINE_FORUM_IMAGE_TAG,
-      contentModel: HTMLContentModel.textual,
-      isOpaque: true
-    }),
+    [INLINE_FORUM_IMAGE_TAG]: opaqueElement(INLINE_FORUM_IMAGE_TAG, HTMLContentModel.textual),
     ...FORUM_STICKER_ELEMENT_MODELS,
-    [FORUM_REPLY_REFERENCE_TAG]: HTMLElementModel.fromCustomModel({
-      tagName: FORUM_REPLY_REFERENCE_TAG,
-      contentModel: HTMLContentModel.block,
-      isOpaque: true
-    }),
-    [NODESEEK_STARDUST_PLACEHOLDER_TAG]: HTMLElementModel.fromCustomModel({
-      tagName: NODESEEK_STARDUST_PLACEHOLDER_TAG,
-      contentModel: HTMLContentModel.block,
-      isOpaque: true
-    }),
-    [FORUM_LINK_CARD_TAG]: HTMLElementModel.fromCustomModel({
-      tagName: FORUM_LINK_CARD_TAG,
-      contentModel: HTMLContentModel.block,
-      isOpaque: true
-    }),
-    [FORUM_MATH_BLOCK_TAG]: HTMLElementModel.fromCustomModel({
-      tagName: FORUM_MATH_BLOCK_TAG,
-      contentModel: HTMLContentModel.block,
-      isOpaque: true
-    }),
-    [FORUM_MATH_INLINE_TAG]: HTMLElementModel.fromCustomModel({
-      tagName: FORUM_MATH_INLINE_TAG,
-      contentModel: HTMLContentModel.textual,
-      isOpaque: true
-    }),
-    [FORUM_AUDIO_TAG]: HTMLElementModel.fromCustomModel({
-      tagName: FORUM_AUDIO_TAG,
-      contentModel: HTMLContentModel.block,
-      isOpaque: true
-    }),
-    [FORUM_VIDEO_STICKER_TAG]: HTMLElementModel.fromCustomModel({
-      tagName: FORUM_VIDEO_STICKER_TAG,
-      contentModel: HTMLContentModel.block,
-      isOpaque: true
-    }),
-    [FORUM_VIDEO_TAG]: HTMLElementModel.fromCustomModel({
-      tagName: FORUM_VIDEO_TAG,
-      contentModel: HTMLContentModel.block,
-      isOpaque: true
-    }),
-    iframe: HTMLElementModel.fromCustomModel({
-      tagName: 'iframe',
-      contentModel: HTMLContentModel.block,
-      isOpaque: true
-    })
+    [FORUM_REPLY_REFERENCE_TAG]: opaqueElement(FORUM_REPLY_REFERENCE_TAG),
+    [NODESEEK_STARDUST_PLACEHOLDER_TAG]: opaqueElement(NODESEEK_STARDUST_PLACEHOLDER_TAG),
+    [FORUM_LINK_CARD_TAG]: opaqueElement(FORUM_LINK_CARD_TAG),
+    [FORUM_MATH_BLOCK_TAG]: opaqueElement(FORUM_MATH_BLOCK_TAG),
+    [FORUM_MATH_INLINE_TAG]: opaqueElement(FORUM_MATH_INLINE_TAG, HTMLContentModel.textual),
+    [FORUM_AUDIO_TAG]: opaqueElement(FORUM_AUDIO_TAG),
+    [FORUM_VIDEO_STICKER_TAG]: opaqueElement(FORUM_VIDEO_STICKER_TAG),
+    [FORUM_VIDEO_TAG]: opaqueElement(FORUM_VIDEO_TAG),
+    iframe: opaqueElement('iframe')
   };
 }

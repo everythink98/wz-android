@@ -1,6 +1,6 @@
 import { useWebViewDocumentMount } from './useWebViewDocumentMount';
 import { useCallback, useEffect, useMemo, useRef } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { View } from 'react-native';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import {
   buildStage2ShellHtml,
@@ -10,6 +10,7 @@ import {
   type Stage2ResultMessage
 } from '@/platform/network/customLoginScripts';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { hiddenBrowserStyles } from '../accountHostStyles';
 import type { CustomLoginStage2Request } from '../useCustomLoginController';
 
 const ALLOW_ALL_ORIGINS = ['*'] as const;
@@ -25,31 +26,6 @@ type CleanAuthSubmitWebViewProps = {
   canSubmit?: (request: CleanAuthSubmitRequest) => boolean | 'already-sent';
   onWebViewMount?: () => () => void;
 };
-
-const styles = StyleSheet.create({
-  hiddenHost: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    width: 1,
-    height: 1,
-    overflow: 'hidden',
-    opacity: 0,
-    zIndex: -1,
-    elevation: -1
-  },
-  webView: {
-    flex: 0,
-    width: 1,
-    height: 1,
-    opacity: 0,
-    backgroundColor: 'transparent'
-  },
-  errorPlaceholder: {
-    flex: 1,
-    backgroundColor: 'transparent'
-  }
-});
 
 export function CleanAuthSubmitWebView({
   request,
@@ -158,7 +134,7 @@ export function CleanAuthSubmitWebView({
       pointerEvents="none"
       accessibilityElementsHidden
       importantForAccessibility="no-hide-descendants"
-      style={styles.hiddenHost}
+      style={hiddenBrowserStyles.host}
     >
       <WebView
         key={generation}
@@ -180,9 +156,9 @@ export function CleanAuthSubmitWebView({
         onMessage={handleMessage}
         onError={() => handleWebViewFailure('webview-error', '安全提交通道异常，正在核对登录状态。')}
         onRenderProcessGone={() => handleWebViewFailure('renderer-gone', '安全提交进程已停止，正在核对登录状态。')}
-        style={styles.webView}
-        containerStyle={styles.webView}
-        renderError={() => <View style={styles.errorPlaceholder} />}
+        style={hiddenBrowserStyles.webView}
+        containerStyle={hiddenBrowserStyles.webView}
+        renderError={() => <View style={hiddenBrowserStyles.errorPlaceholder} />}
       />
     </View>
   );

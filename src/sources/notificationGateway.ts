@@ -88,32 +88,32 @@ function staleNotificationAccess(source: NotificationSource) {
   return Object.assign(new Error('账号状态已变化'), { loginRequired: true, reason: 'private-access-stale', source });
 }
 
-type NotificationOperation =
-  | 'image-load'
-  | 'notification-list'
-  | 'notification-categories'
-  | 'notification-unread'
-  | 'notification-detail'
-  | 'notification-history'
-  | 'notification-mark-read'
-  | 'notification-policy'
-  | 'notification-reply'
-  | 'notification-upload'
-  | 'notification-mark-all-read'
-  | 'notification-poll-capabilities'
-  | 'notification-templates'
-  | 'notification-template-use';
+const notificationAccess = {
+  'image-load': 'read',
+  'notification-list': 'read',
+  'notification-categories': 'read',
+  'notification-unread': 'read',
+  'notification-detail': 'read',
+  'notification-history': 'read',
+  'notification-mark-read': 'write',
+  'notification-policy': 'write',
+  'notification-reply': 'write',
+  'notification-upload': 'write',
+  'notification-mark-all-read': 'write',
+  'notification-poll-capabilities': 'read',
+  'notification-templates': 'read',
+  'notification-template-use': 'write'
+} as const;
 
-const notificationReadOperations = new Set<NotificationOperation>([
-  'image-load',
-  'notification-list',
-  'notification-categories',
-  'notification-unread',
-  'notification-detail',
-  'notification-history',
-  'notification-poll-capabilities',
-  'notification-templates'
-]);
+type NotificationRequestAccess = NotificationAdapterAccess & { fetcher: Fetcher };
+
+function linuxDoRequestOptions(access: NotificationRequestAccess, signal?: AbortSignal) {
+  return { fetcher: access.fetcher, signal, userAgent: access.userAgent || '' };
+}
+
+function confirmationSummary({ confirmed }: { confirmed: boolean }) {
+  return { isConfirmed: confirmed };
+}
 
 const blockedNotificationReasons = {
   'login-required': 'login_required',
@@ -154,19 +154,19 @@ export function createNotificationGateway({
   const currentEpoch = (source: NotificationSource) => requestSessionEpoch?.(source) ?? 0;
   const runWithAccess = async <T>(
     source: NotificationSource,
-    operation: NotificationOperation,
+    operation: keyof typeof notificationAccess,
     {
       signal,
       expectedIdentityKey,
       expectedSessionEpoch
     }: { signal?: AbortSignal; expectedIdentityKey?: string; expectedSessionEpoch?: number },
-    run: (access: NotificationAdapterAccess & { fetcher: Fetcher }, adapter: NotificationAdapter) => Promise<T>,
+    run: (access: NotificationRequestAccess, adapter: NotificationAdapter) => Promise<T>,
     summarize: (result: T) => DiagnosticFields = () => ({}),
     parentTrace?: DiagnosticTrace
   ) => {
     const trace = beginDiagnosticTrace('source', operation, { source, parentTraceId: parentTrace?.traceId });
     const requestEpoch = expectedSessionEpoch ?? currentEpoch(source);
-    const accessAllowed = notificationReadOperations.has(operation) ? privateAccessAllowed : privateWriteAllowed;
+    const accessAllowed = notificationAccess[operation] === 'read' ? privateAccessAllowed : privateWriteAllowed;
     let identityKey = expectedIdentityKey;
     const assertCurrent = () => {
       assertNotAborted(signal);
@@ -346,8 +346,7 @@ export function createNotificationGateway({
           if (result.value.quality !== 'invalid') pages[source] = result.value;
           const error = notificationPageError(result.value.quality);
           if (error) errors[source] = sourceErrorFromUnknown(source, error);
-          nextCursors[source] = result.value.hasMore ? result.value.cursor : null;
-          if (error) nextCursors[source] = null;
+          nextCursors[source] = !error && result.value.hasMore ? result.value.cursor : null;
         } else {
           qualities[source] = 'invalid';
           errors[source] = sourceErrorFromUnknown(source, result.reason);
@@ -472,7 +471,7 @@ export function createNotificationGateway({
             fetcher: assertPolicyCurrent ? withRequestBeforeSend(access.fetcher, assertPolicyCurrent) : access.fetcher
           });
         },
-        (result) => ({ isConfirmed: result.confirmed })
+        confirmationSummary
       );
     },
 
@@ -489,7 +488,7 @@ export function createNotificationGateway({
         'notification-mark-read',
         { signal, expectedIdentityKey, expectedSessionEpoch },
         (access, adapter) => adapter.markRead(item, detail, access, privateTopicTimings),
-        (result) => ({ isConfirmed: result.confirmed })
+        confirmationSummary
       );
     },
 
@@ -515,7 +514,7 @@ export function createNotificationGateway({
             fetcher: (url, init) => (init?.method?.toUpperCase() === 'POST' ? trackedWrite : fetcher)(url, init)
           });
         },
-        (result) => ({ isConfirmed: result.confirmed })
+        confirmationSummary
       );
     },
 
@@ -578,43 +577,24 @@ export function createNotificationGateway({
 
     async resolveLinuxDoUpload(shortUrl: string, expectedIdentityKey: string, signal?: AbortSignal) {
       return runWithAccess('linuxdo', 'image-load', { signal, expectedIdentityKey }, (access) =>
-        resolveLinuxDoUpload({
-          shortUrl,
-          fetcher: access.fetcher,
-          signal,
-          userAgent: access.userAgent || ''
-        })
+        resolveLinuxDoUpload({ shortUrl, ...linuxDoRequestOptions(access, signal) })
       );
     },
     async loadLinuxDoPollCapabilities(expectedIdentityKey: string, signal?: AbortSignal) {
       return runWithAccess('linuxdo', 'notification-poll-capabilities', { signal, expectedIdentityKey }, (access) =>
-        fetchLinuxDoPollCapabilities({
-          fetcher: access.fetcher,
-          signal,
-          expectedIdentityKey,
-          userAgent: access.userAgent || ''
-        })
+        fetchLinuxDoPollCapabilities({ ...linuxDoRequestOptions(access, signal), expectedIdentityKey })
       );
     },
 
     async loadLinuxDoTemplates(expectedIdentityKey: string, signal?: AbortSignal) {
       return runWithAccess('linuxdo', 'notification-templates', { signal, expectedIdentityKey }, (access) =>
-        fetchLinuxDoTemplates({
-          fetcher: access.fetcher,
-          signal,
-          userAgent: access.userAgent || ''
-        })
+        fetchLinuxDoTemplates(linuxDoRequestOptions(access, signal))
       );
     },
 
     async recordLinuxDoTemplateUse(id: string, expectedIdentityKey: string, signal?: AbortSignal) {
       return runWithAccess('linuxdo', 'notification-template-use', { signal, expectedIdentityKey }, (access) =>
-        recordLinuxDoTemplateUsage({
-          fetcher: access.fetcher,
-          id,
-          signal,
-          userAgent: access.userAgent || ''
-        })
+        recordLinuxDoTemplateUsage({ ...linuxDoRequestOptions(access, signal), id })
       );
     },
 
@@ -627,7 +607,7 @@ export function createNotificationGateway({
           const markAllRead = adapter.markAllRead;
           return markAllRead ? markAllRead(access) : { confirmed: false, message: '该站点需要逐条打开消息' };
         },
-        (result) => ({ isConfirmed: result.confirmed })
+        confirmationSummary
       );
     }
   };

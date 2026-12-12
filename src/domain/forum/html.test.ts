@@ -3,6 +3,7 @@ import { HTMLElement, TextNode } from 'node-html-parser';
 import { withHtmlWorkBudget } from '../../../tests/helpers/htmlWorkBudget';
 
 import {
+  createClosestElementLookup,
   createForumTextIndex,
   decodeHtmlAttribute,
   decodeHtmlEntities,
@@ -43,6 +44,24 @@ function materializeText(segments: ForumTextSegment[]) {
 }
 
 describe('scoped HTML queries', () => {
+  it('finds the nearest matching element in either query order and respects detached roots', () => {
+    const root = parseHtml(
+      '<aside><section id="outer"><a>first</a><div class="row"><a>inner</a></div><a>last</a></section></aside><a>outside</a>'
+    );
+    const nodes = root.querySelectorAll('*');
+    for (const selector of ['aside', '.row, #outer', 'a, .row', '.missing']) {
+      for (const order of [nodes, [...nodes].reverse()]) {
+        const nearest = createClosestElementLookup(selector);
+        for (const node of order) expect(nearest(node)).toBe(node.closest(selector));
+      }
+    }
+    const section = root.querySelector('#outer')!;
+    section.remove();
+    const nearest = createClosestElementLookup('#outer, .row');
+    expect(nearest(section)).toBeNull();
+    expect(section.querySelectorAll('a').map(nearest)).toEqual([null, section.querySelector('.row'), null]);
+  });
+
   it('keeps a comparison and quoted prose before real tags', () => {
     expect(textExcerpt("left 3 < 5, 'inline <b>keep</b>' <i>end</i> after")).toBe(
       "left 3 < 5, 'inline keep ' end after"
@@ -606,27 +625,28 @@ describe('topic timestamp ordering', () => {
   });
 
   it.each([sortTopicsByTime, sortTopicsByCreatedAt])(
-    '%o parses each timestamp once and preserves stable ties',
+    '%o keeps equal timestamps in input order with linear timestamp reads',
     (sort) => {
-      const items = Array.from({ length: 100 }, (_, index) => ({
-        id: index,
-        createdAt: `2026-08-${String(((index * 7) % 28) + 1).padStart(2, '0')}T00:00:00Z`
+      let reads = 0;
+      const items = Array.from({ length: 100 }, (_, id) => ({
+        id,
+        get createdAt() {
+          reads++;
+          return `2026-08-0${1 + (id % 4)}T00:00:00Z`;
+        }
       }));
-      const parse = vi.spyOn(Date, 'parse');
-      try {
-        const sorted = sort(items);
-        expect(parse).toHaveBeenCalledTimes(items.length);
-        expect(sorted.slice(0, 3).map((item) => item.id)).toEqual([3, 7, 11]);
-        expect(items[0].id).toBe(0);
-        expect(
-          sort([
-            { id: 1, createdAt: '' },
-            { id: 2, createdAt: 'invalid' }
-          ]).map((item) => item.id)
-        ).toEqual([1, 2]);
-      } finally {
-        parse.mockRestore();
-      }
+      const original = items.map((item) => item.id);
+      const expected = [3, 2, 1, 0].flatMap((day) => original.filter((id) => id % 4 === day));
+      expect(sort(items).map((item) => item.id)).toEqual(expected);
+      expect(items.map((item) => item.id)).toEqual(original);
+      // Allow a presence check and a read per row, independent of the number of comparisons.
+      expect(reads).toBeLessThanOrEqual(2 * items.length);
+      expect(
+        sort([
+          { id: 1, createdAt: '' },
+          { id: 2, createdAt: 'invalid' }
+        ]).map((item) => item.id)
+      ).toEqual([1, 2]);
     }
   );
 });

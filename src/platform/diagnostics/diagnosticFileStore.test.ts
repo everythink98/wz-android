@@ -283,6 +283,25 @@ const metadata: DiagnosticExportMetadata = {
   yaohuoSession: 'anonymous'
 };
 
+type NativeJournal = NonNullable<typeof boundary.nativeJournal>;
+
+function installJournal(options: Pick<NativeJournal, 'snapshot'> & Partial<NativeJournal>) {
+  boundary.nativeJournal = {
+    buildId: 'a'.repeat(32),
+    processSessionId: `process-${'b'.repeat(32)}`,
+    appendBatch: async () => undefined,
+    persistCrashSync: () => true,
+    ...options
+  };
+}
+
+function exportedEvents() {
+  return boundary.shared[0].content
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+}
+
 beforeEach(() => {
   setDiagnosticWriter(null);
   boundary.failWrites = false;
@@ -323,13 +342,9 @@ describe('diagnostic file store', () => {
     vi.useFakeTimers();
     try {
       const late = Promise.withResolvers<unknown>();
-      boundary.nativeJournal = {
-        buildId: 'a'.repeat(32),
-        processSessionId: `process-${'b'.repeat(32)}`,
-        appendBatch: async () => undefined,
-        persistCrashSync: () => true,
+      installJournal({
         snapshot: vi.fn<() => Promise<unknown>>().mockResolvedValueOnce(null).mockReturnValueOnce(late.promise)
-      };
+      });
       expect((await readDiagnosticJournal()).status).toBe('failed');
       expect(vi.getTimerCount()).toBe(0);
 
@@ -353,13 +368,9 @@ describe('diagnostic file store', () => {
     vi.useFakeTimers();
     const response = Promise.withResolvers<unknown>();
     const snapshot = vi.fn(() => response.promise);
-    boundary.nativeJournal = {
-      buildId: 'a'.repeat(32),
-      processSessionId: `process-${'b'.repeat(32)}`,
-      appendBatch: async () => undefined,
-      persistCrashSync: () => true,
+    installJournal({
       snapshot
-    };
+    });
     const completed = vi.fn();
     const reading = readDiagnosticJournal(Date.now() + 123).then(completed);
     try {
@@ -385,13 +396,9 @@ describe('diagnostic file store', () => {
     const snapshot = Promise.withResolvers<unknown>();
     const legacy = Promise.withResolvers<unknown>();
     const legacyEntered = vi.fn();
-    boundary.nativeJournal = {
-      buildId: 'a'.repeat(32),
-      processSessionId: `process-${'b'.repeat(32)}`,
-      appendBatch: async () => undefined,
-      persistCrashSync: () => true,
+    installJournal({
       snapshot: () => snapshot.promise
-    };
+    });
     boundary.legacyNativeRead = () => {
       legacyEntered();
       return legacy.promise;
@@ -466,18 +473,11 @@ describe('diagnostic file store', () => {
         processSessionId: `process-${'b'.repeat(32)}`
       })
     ).join('\n');
-    boundary.nativeJournal = {
-      buildId: 'a'.repeat(32),
-      processSessionId: `process-${'b'.repeat(32)}`,
-      appendBatch: async () => undefined,
-      persistCrashSync: () => true,
+    installJournal({
       snapshot: async () => ({ nativeLines, health: { available: true } })
-    };
+    });
     await exportDiagnosticLog(metadata);
-    const events = boundary.shared[0].content
-      .trim()
-      .split('\n')
-      .map((line) => JSON.parse(line));
+    const events = exportedEvents();
     expect(events.filter((event) => event.type === 'native-read-network')).toHaveLength(600);
     expect(events[1]).toMatchObject({ eventCount: 600, nativeRejectedEventCount: 0 });
     expect(events.at(-1)).toMatchObject({ requestId: 'request-600', buildId: 'a'.repeat(32) });
@@ -488,13 +488,11 @@ describe('diagnostic file store', () => {
     const releases: (() => void)[] = [];
     const appendBatch = vi.fn((_lines: string) => new Promise<void>((resolve) => releases.push(resolve)));
     try {
-      boundary.nativeJournal = {
-        buildId: 'a'.repeat(32),
-        processSessionId: `process-${'b'.repeat(32)}`,
+      installJournal({
         appendBatch,
         persistCrashSync: () => false,
         snapshot: async () => ({ jsLines: '{"sequence":91827}\n', health: { available: true } })
-      };
+      });
       for (let burst = 0; burst < 3; burst += 1) {
         for (let index = 0; index < 8; index += 1)
           appendDiagnosticEvent({ ...fileEvent, padding: 'x'.repeat(32 * 1024) });
@@ -537,13 +535,10 @@ describe('diagnostic file store', () => {
     const inner = Promise.withResolvers<void>();
     const outer = Promise.withResolvers<void>();
     const appendBatch = vi.fn((lines: string) => (lines.includes('"cell":"inner"') ? inner.promise : outer.promise));
-    boundary.nativeJournal = {
-      buildId: 'a'.repeat(32),
-      processSessionId: `process-${'b'.repeat(32)}`,
+    installJournal({
       appendBatch,
-      persistCrashSync: () => true,
       snapshot: async () => ({ health: { available: true } })
-    };
+    });
     const coverage = () => JSON.parse(boundary.shared.at(-1)!.content.split('\n')[1]);
     const exporting: Promise<void>[] = [];
     const getter = vi.spyOn(NativeModules, 'DiagnosticsModule', 'get');
@@ -602,13 +597,10 @@ describe('diagnostic file store', () => {
     const snapshot = Promise.withResolvers<unknown>();
     const appendBatch = vi.fn(() => append.promise);
     const snapshotRead = vi.fn(() => snapshot.promise);
-    boundary.nativeJournal = {
-      buildId: 'a'.repeat(32),
-      processSessionId: `process-${'b'.repeat(32)}`,
+    installJournal({
       appendBatch,
-      persistCrashSync: () => true,
       snapshot: snapshotRead
-    };
+    });
     appendDiagnosticEvent({ ...fileEvent, sequence: 'pending-stage' });
     const completed = vi.fn();
     const exporting = exportDiagnosticLog(metadata).then(completed);
@@ -647,7 +639,7 @@ describe('diagnostic file store', () => {
       operation: 'js-error',
       buildId: 'a'.repeat(32)
     });
-    boundary.nativeJournal = {
+    installJournal({
       buildId: 'b'.repeat(32),
       processSessionId: `process-${'c'.repeat(32)}`,
       appendBatch: async (lines) => {
@@ -666,7 +658,7 @@ describe('diagnostic file store', () => {
         crashLines: crash,
         health: { available: true, js: { rotationCount: 3 } }
       })
-    };
+    });
     setDiagnosticWriter(appendDiagnosticEvent);
     try {
       beginDiagnosticTrace('topic', 'open');
@@ -684,10 +676,7 @@ describe('diagnostic file store', () => {
       held.resolve();
     }
     await exportDiagnosticLog(metadata);
-    const lines = boundary.shared[0].content
-      .trim()
-      .split('\n')
-      .map((line) => JSON.parse(line));
+    const lines = exportedEvents();
     expect(lines[1]).toMatchObject({ journalStatus: 'available', jsRotationCount: 3 });
     expect(lines[1].sources.js).toMatchObject({ status: 'available', firstEventAt: '2026-09-07T00:00:00.000Z' });
     expect(lines.filter((line) => line.operation === 'js-error')).toHaveLength(2);
@@ -699,18 +688,15 @@ describe('diagnostic file store', () => {
 
   it('dispatches the pending native batch before requesting its ordered snapshot', async () => {
     const events: string[] = [];
-    boundary.nativeJournal = {
-      buildId: 'a'.repeat(32),
-      processSessionId: `process-${'b'.repeat(32)}`,
+    installJournal({
       appendBatch: async () => {
         events.push('append');
       },
-      persistCrashSync: () => true,
       snapshot: async () => {
         events.push('snapshot');
         return { health: { available: true } };
       }
-    };
+    });
     appendDiagnosticEvent({ ...fileEvent, sequence: 'ordered-stage' });
 
     await exportDiagnosticLog(metadata);
@@ -761,11 +747,8 @@ describe('diagnostic file store', () => {
         })
       )
       .join('\n');
-    boundary.nativeJournal = {
+    installJournal({
       buildId: 'b'.repeat(32),
-      processSessionId: `process-${'b'.repeat(32)}`,
-      appendBatch: async () => undefined,
-      persistCrashSync: () => true,
       snapshot: async () => ({
         nativeLines,
         crashLines: '',
@@ -779,13 +762,10 @@ describe('diagnostic file store', () => {
           processSessionId: `process-${'a'.repeat(32)}`
         })
       })
-    };
+    });
     await exportDiagnosticLog({ ...metadata, linuxDoSession: 'logged-in' });
     const exported = boundary.shared[0].content;
-    const events = exported
-      .trim()
-      .split('\n')
-      .map((line) => JSON.parse(line));
+    const events = exportedEvents();
     expect(events.filter((event) => event.cookieResult).map((event) => event.cookieResult)).toEqual(results);
     expect(events.find((event) => event.type === 'diagnostic-account-summary')).toMatchObject({
       localSnapshot: 'logged-in',
@@ -803,10 +783,33 @@ describe('diagnostic file store', () => {
     expect(exported).not.toContain('PRIVATE_COOKIE');
   });
 
+  it('counts shared lines per source and keeps the first occurrence when account checks tie', async () => {
+    const check = { source: 'linuxdo', operation: 'account-reconcile', phase: 'finish' };
+    const first = { ...check, state: 'confirmed', time: '2026-09-07T00:00:00Z' };
+    const second = { ...check, state: 'anonymous', time: '2026-09-07T08:00:00+08:00' };
+    const older = { time: '2026-09-06T00:00:00Z' };
+    installJournal({
+      snapshot: async () => ({
+        jsLines: [first, second, first, older].map((event) => JSON.stringify(event)).join('\n'),
+        nativeLines: JSON.stringify(first),
+        crashLines: JSON.stringify(second),
+        health: { available: true }
+      })
+    });
+    await exportDiagnosticLog(metadata);
+    const [, coverage, summary, ...events] = exportedEvents();
+    expect(events).toEqual([older, first, second]);
+    expect(coverage).toMatchObject({
+      eventCount: 3,
+      firstEventAt: older.time,
+      lastEventAt: second.time,
+      sources: { js: { eventCount: 3 }, native: { eventCount: 1 }, crash: { eventCount: 1 } }
+    });
+    expect(summary).toMatchObject({ lastCheckResult: 'anonymous', lastCheckAt: second.time });
+  });
+
   it('exports available logs when native collection fails and reports damaged legacy lines', async () => {
-    boundary.nativeJournal = {
-      buildId: 'a'.repeat(32),
-      processSessionId: `process-${'b'.repeat(32)}`,
+    installJournal({
       appendBatch: async () => {
         throw new Error('PRIVATE_DISK_ERROR');
       },
@@ -814,17 +817,14 @@ describe('diagnostic file store', () => {
       snapshot: async () => {
         throw new Error('PRIVATE_NATIVE_ERROR');
       }
-    };
+    });
     boundary.files.set(
       new File(Paths.cache, 'forum-reader-diagnostic-previous.jsonl').uri,
       new TextEncoder().encode('{"sequence":91827}\nPRIVATE_BROKEN_LINE\n')
     );
     appendDiagnosticEvent({ ...fileEvent, sequence: 2 });
     await exportDiagnosticLog(metadata);
-    const lines = boundary.shared[0].content
-      .trim()
-      .split('\n')
-      .map((line) => JSON.parse(line));
+    const lines = exportedEvents();
     expect(lines[1]).toMatchObject({ journalStatus: 'failed', damagedLineCount: 1 });
     expect(lines[1].sources.legacyPrevious).toMatchObject({ status: 'partial', damagedLineCount: 1 });
     expect(lines[1].writeFailureCount).toBeGreaterThan(0);
@@ -1079,11 +1079,7 @@ describe('diagnostic file store', () => {
     expect(exported).toContain('"operation":"read-user-agent"');
     expect(exported).toContain('"requestType":"create-boost"');
     expect(exported).toContain('"userAgentHash":"0123abcd"');
-    const verificationEvents = exported
-      .trim()
-      .split('\n')
-      .map((line) => JSON.parse(line))
-      .filter((event) => event.traceId === verification.traceId);
+    const verificationEvents = exportedEvents().filter((event) => event.traceId === verification.traceId);
     expect(verificationEvents).toMatchObject([
       {
         area: 'credential',

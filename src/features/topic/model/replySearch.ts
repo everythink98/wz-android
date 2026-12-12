@@ -4,31 +4,41 @@ import { searchTerms, stripHtml } from '@/domain/forum/text';
 const MAX_SEARCH_CACHE_ENTRIES = 4096;
 const MAX_SEARCH_CACHE_UNITS = 2 * 1024 * 1024;
 
+type SearchEntry = { html: string; text: string };
+type SearchAccess = 'single' | 'scan';
+
 export function createReplySearchCache() {
-  const entries = new Map<Reply, { html: string; text: string }>();
+  const entries = new Map<Reply, SearchEntry>();
   let units = 0;
-  function remove(reply: Reply, entry: { html: string; text: string }) {
+  function remove(reply: Reply, entry: SearchEntry) {
     units -= entry.html.length + entry.text.length;
     entries.delete(reply);
   }
+
+  function text(reply: Reply, access: SearchAccess): string;
+  function text(reply: Reply): string;
+  function text(reply: Reply, access: SearchAccess = 'single') {
+    const html = reply.contentHtml;
+    const cached = entries.get(reply);
+    if (cached?.html === html) return cached.text;
+    if (cached) remove(reply, cached);
+    const value = stripHtml(html).toLowerCase();
+    const size = html.length + value.length;
+    if (size > MAX_SEARCH_CACHE_UNITS) return value;
+    while (units + size > MAX_SEARCH_CACHE_UNITS || entries.size >= MAX_SEARCH_CACHE_ENTRIES) {
+      // Repeated scans visit rows in the same order. Eviction here would turn every following hit into a miss.
+      if (access === 'scan') return value;
+      const oldest = entries.entries().next().value;
+      if (!oldest) break;
+      remove(...oldest);
+    }
+    entries.set(reply, { html, text: value });
+    units += size;
+    return value;
+  }
+
   return {
-    text(reply: Reply) {
-      const html = reply.contentHtml;
-      const cached = entries.get(reply);
-      if (cached?.html === html) return cached.text;
-      if (cached) remove(reply, cached);
-      const text = stripHtml(html).toLowerCase();
-      const size = html.length + text.length;
-      if (size > MAX_SEARCH_CACHE_UNITS) return text;
-      while (units + size > MAX_SEARCH_CACHE_UNITS || entries.size >= MAX_SEARCH_CACHE_ENTRIES) {
-        const oldest = entries.entries().next().value;
-        if (!oldest) break;
-        remove(...oldest);
-      }
-      entries.set(reply, { html, text });
-      units += size;
-      return text;
-    },
+    text,
     retain(replies: Reply[]) {
       if (!entries.size) return;
       const current = new Set(replies);
@@ -50,8 +60,9 @@ export function filterRepliesByQuery(
 ) {
   const terms = searchTerms(query).map((term) => term.toLowerCase());
   if (terms.length === 0) return replies;
+  const access = replies.length === 1 ? 'single' : 'scan';
   return replies.filter((reply) => {
-    const text = cache ? cache.text(reply) : stripHtml(reply.contentHtml).toLowerCase();
+    const text = cache ? cache.text(reply, access) : stripHtml(reply.contentHtml).toLowerCase();
     return terms.every((term) => text.includes(term));
   });
 }

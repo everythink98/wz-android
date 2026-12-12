@@ -41,6 +41,83 @@ import { notificationAdapters } from '@/sources/notificationAdapters';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { act, fireEvent, render, waitFor } from '../render';
 
+const notificationsTree = (value: NotificationRouteRuntimeValue, source: NotificationSource | 'all' = 'all') => (
+  <NotificationRouteRuntimeProvider value={value}>
+    <NavigationContainer>
+      <NotificationsRoute
+        navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
+        route={{ key: 'notifications', name: 'notifications', params: source === 'all' ? undefined : { source } }}
+      />
+    </NavigationContainer>
+  </NotificationRouteRuntimeProvider>
+);
+
+function renderNotifications(runtime: NotificationRouteRuntimeValue, source?: NotificationSource | 'all') {
+  return render(notificationsTree(runtime, source), { wrapper: QueryTestWrapper });
+}
+
+function aggregateIdentities(): Record<NotificationSource, string> {
+  return { nodeseek: 'nodeseek:1', linuxdo: 'linuxdo:2', yaohuo: 'yaohuo:3' };
+}
+
+function aggregateAccess(identities: Record<NotificationSource, string>) {
+  return {
+    readAccess: (source: NotificationSource) => ({
+      identityKey: identities[source],
+      userId: identities[source].split(':')[1]!
+    }),
+    privateAccessAllowed: () => true,
+    sourceAllowed: () => true
+  };
+}
+
+function emptyNotificationAdapter() {
+  return {
+    listPage: jest.fn(async () => ({ quality: 'complete' as const, items: [], cursor: null, hasMore: false }))
+  } as unknown as NotificationAdapter;
+}
+
+async function renderPendingLinuxDoBackfill(
+  gateway: ReturnType<typeof createNotificationGateway>,
+  identities: Record<NotificationSource, string>
+) {
+  const states = createSiteSessionStates();
+  for (const site of ['nodeseek', 'linuxdo'] as const) {
+    states[site] = {
+      ...states[site],
+      status: 'logged-in',
+      currentUser: { ...testAccountUser(site), id: identities[site].split(':')[1]! }
+    };
+  }
+  let currentRuntime = routeRuntime(gateway);
+  currentRuntime.enabledNotificationSources = ['nodeseek', 'linuxdo'];
+  currentRuntime.activeSources = ['nodeseek'];
+  currentRuntime.identityKeys = { nodeseek: identities.nodeseek, linuxdo: identities.linuxdo };
+  currentRuntime.identitySignature = 'nodeseek|linuxdo:nodeseek:1|linuxdo:2';
+  currentRuntime.sessions = projectTestAccountSessions(states);
+  currentRuntime.sessions.linuxdo = { ...currentRuntime.sessions.linuxdo, identityTrust: 'unknown' };
+
+  currentRuntime.reconcileAccountStatus = jest.fn<NotificationRouteRuntimeValue['reconcileAccountStatus']>(
+    async (candidate) => {
+      if (candidate === 'linuxdo') {
+        currentRuntime = {
+          ...currentRuntime,
+          activeSources: ['nodeseek', 'linuxdo'],
+          sessions: {
+            ...currentRuntime.sessions,
+            linuxdo: { ...currentRuntime.sessions.linuxdo, isLoggedIn: true, identityTrust: 'confirmed' }
+          }
+        };
+        await view.rerender(notificationsTree(currentRuntime));
+      }
+      return { status: 'same', session: createSiteSessionStates()[candidate] };
+    }
+  );
+
+  const view = await renderNotifications(currentRuntime);
+  return view;
+}
+
 function renderSourceNotifications(runtime: NotificationRouteRuntimeValue, source: NotificationSource) {
   return render(
     <NotificationRouteRuntimeProvider value={runtime}>
@@ -423,17 +500,7 @@ describe('notification list route', () => {
       identityKeys: {},
       identitySignature: 'none'
     } satisfies NotificationRouteRuntimeValue;
-    const view = await render(
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <NotificationsRoute
-            navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{ key: 'notifications', name: 'notifications', params: { source } }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
-      { wrapper: QueryTestWrapper }
-    );
+    const view = await renderNotifications(runtime, source);
     expect(view.getByText('登录后查看消息')).toBeTruthy();
     await fireEvent.press(view.getByRole('button', { name: /^去登录 / }));
     expect(runtime.openAccountSurface).toHaveBeenCalledWith(source, '请登录并确认账号身份。');
@@ -464,17 +531,7 @@ describe('notification list route', () => {
           session: createSiteSessionStates()[source]
         }))
       } satisfies NotificationRouteRuntimeValue;
-      const view = await render(
-        <NotificationRouteRuntimeProvider value={runtime}>
-          <NavigationContainer>
-            <NotificationsRoute
-              navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-              route={{ key: 'notifications', name: 'notifications', params: undefined }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>,
-        { wrapper: QueryTestWrapper }
-      );
+      const view = await renderNotifications(runtime);
       await waitFor(() => expect(view.getByRole('button', { name: /^重试 / })).toBeTruthy());
       const before = fetcher.mock.calls.length;
       await fireEvent.press(view.getByRole('button', { name: /^重试 / }));
@@ -587,17 +644,7 @@ describe('notification list route', () => {
           }
         )
       } satisfies NotificationRouteRuntimeValue;
-      const view = await render(
-        <NotificationRouteRuntimeProvider value={runtime}>
-          <NavigationContainer>
-            <NotificationsRoute
-              navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-              route={{ key: 'notifications', name: 'notifications', params: { source: 'linuxdo' } }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>,
-        { wrapper: QueryTestWrapper }
-      );
+      const view = await renderNotifications(runtime, 'linuxdo');
       await waitFor(() => expect(view.getByRole('button', { name: '去验证 linux.do' })).toBeTruthy());
       const beforeOpen = fetcher.mock.calls.length;
       await fireEvent.press(view.getByRole('button', { name: '去验证 linux.do' }));
@@ -655,17 +702,7 @@ describe('notification list route', () => {
             })
         )
       } satisfies NotificationRouteRuntimeValue;
-      const view = await render(
-        <NotificationRouteRuntimeProvider value={runtime}>
-          <NavigationContainer>
-            <NotificationsRoute
-              navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-              route={{ key: 'notifications', name: 'notifications', params: undefined }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>,
-        { wrapper: QueryTestWrapper }
-      );
+      const view = await renderNotifications(runtime);
       await waitFor(() => expect(view.getByRole('button', { name: '重试 linux.do' })).toBeTruthy());
       await fireEvent.press(view.getByRole('button', { name: '重试 linux.do' }));
       await fireEvent.press(view.getByRole('button', { name: '重试 linux.do' }));
@@ -726,17 +763,7 @@ describe('notification list route', () => {
         identitySignature: 'linuxdo:user|nodeseek:new-account',
         openAccountSurface
       } as NotificationRouteRuntimeValue;
-      const view = await render(
-        <NotificationRouteRuntimeProvider value={runtime}>
-          <NavigationContainer>
-            <NotificationsRoute
-              navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-              route={{ key: 'notifications', name: 'notifications', params: undefined }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>,
-        { wrapper: QueryTestWrapper }
-      );
+      const view = await renderNotifications(runtime);
       const label = `${kind === 'verification-required' ? '去验证' : '去登录'} linux.do`;
       await waitFor(() => expect(view.getByRole('button', { name: label })).toBeTruthy());
       expect(openAccountSurface).not.toHaveBeenCalled();
@@ -769,17 +796,7 @@ describe('notification list route', () => {
       enabledNotificationSources: []
     } as NotificationRouteRuntimeValue;
 
-    const view = await render(
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <NotificationsRoute
-            navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{ key: 'notifications', name: 'notifications', params: { source: 'nodeseek' } }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
-      { wrapper: QueryTestWrapper }
-    );
+    const view = await renderNotifications(runtime, 'nodeseek');
 
     expect(view.getByTestId('notification-source-all').props.accessibilityState.selected).toBe(true);
     expect(view.getByText('尚未启用内容源')).toBeTruthy();
@@ -804,16 +821,7 @@ describe('notification list route', () => {
       readUnreadSnapshot: jest.fn()
     } as unknown as NotificationRouteRuntimeValue['gateway'];
     let runtime = routeRuntime(gateway);
-    const screen = () => (
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <NotificationsRoute
-            navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{ key: 'notifications', name: 'notifications', params: { source: 'nodeseek' } }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>
-    );
+    const screen = () => notificationsTree(runtime, 'nodeseek');
     const view = await render(screen(), { wrapper: QueryTestWrapper });
     await waitFor(() => expect(categorySignal).toBeDefined());
 
@@ -845,17 +853,7 @@ describe('notification list route', () => {
       readUnreadSnapshot: jest.fn()
     } as unknown as NotificationRouteRuntimeValue['gateway'];
 
-    const view = await render(
-      <NotificationRouteRuntimeProvider value={routeRuntime(gateway)}>
-        <NavigationContainer>
-          <NotificationsRoute
-            navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{ key: 'notifications', name: 'notifications', params: undefined }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
-      { wrapper: QueryTestWrapper }
-    );
+    const view = await renderNotifications(routeRuntime(gateway));
 
     await waitFor(() => expect(view.getByText('暂无消息')).toBeTruthy());
     expect(view.queryByText('正在读取消息')).toBeNull();
@@ -874,17 +872,7 @@ describe('notification list route', () => {
     }));
     const gateway = { getCategories, listPage } as unknown as NotificationRouteRuntimeValue['gateway'];
     const runtime = routeRuntime(gateway);
-    const view = await render(
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <NotificationsRoute
-            navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{ key: 'notifications', name: 'notifications', params: { source: 'nodeseek' } }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
-      { wrapper: QueryTestWrapper }
-    );
+    const view = await renderNotifications(runtime, 'nodeseek');
     try {
       await waitFor(() => expect(getCategories).toHaveBeenCalledTimes(1));
       await act(async () => {
@@ -919,17 +907,7 @@ describe('notification list route', () => {
       readUnreadSnapshot: jest.fn()
     } as unknown as NotificationRouteRuntimeValue['gateway'];
 
-    const view = await render(
-      <NotificationRouteRuntimeProvider value={routeRuntime(gateway)}>
-        <NavigationContainer>
-          <NotificationsRoute
-            navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{ key: 'notifications', name: 'notifications', params: { source: 'nodeseek' } }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
-      { wrapper: QueryTestWrapper }
-    );
+    const view = await renderNotifications(routeRuntime(gateway), 'nodeseek');
 
     await waitFor(() => expect(view.getByRole('button', { name: '重试 NodeSeek' })).toBeTruthy());
     expect(view.queryByText('正在读取消息')).toBeNull();
@@ -1002,17 +980,7 @@ describe('notification list route', () => {
         }
       );
     }
-    const view = await render(
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <NotificationsRoute
-            navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{ key: 'notifications', name: 'notifications', params: undefined }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
-      { wrapper: QueryTestWrapper }
-    );
+    const view = await renderNotifications(runtime);
     const commits: unknown[][] = [];
     mockNotificationListProbe.onCommit = (data) => commits.push(data);
     try {
@@ -1498,17 +1466,7 @@ describe('notification list route', () => {
         sourceAllowed: () => true,
         readAccess: async () => ({ identityKey: 'nodeseek:new-account', userId: 'new-account' })
       });
-      const view = await render(
-        <NotificationRouteRuntimeProvider value={routeRuntime(gateway)}>
-          <NavigationContainer>
-            <NotificationsRoute
-              navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-              route={{ key: 'notifications', name: 'notifications', params: source === 'all' ? undefined : { source } }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>,
-        { wrapper: QueryTestWrapper }
-      );
+      const view = await renderNotifications(routeRuntime(gateway), source);
       await waitFor(() => expect(view.getByText('旧账号消息')).toBeTruthy());
       const reachEnd = view.getByTestId('notification-list-end').props.onPress;
       const expectedCursors = refreshKind !== 'none' ? [undefined, undefined, 'next'] : [undefined, 'next'];
@@ -1610,17 +1568,7 @@ describe('notification list route', () => {
         identityKey: 'nodeseek:new-account',
         unreadOnly: false
       });
-      const view = await render(
-        <NotificationRouteRuntimeProvider value={routeRuntime(gateway)}>
-          <NavigationContainer>
-            <NotificationsRoute
-              navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-              route={{ key: 'notifications', name: 'notifications', params: source === 'all' ? undefined : { source } }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>,
-        { wrapper: QueryTestWrapper }
-      );
+      const view = await renderNotifications(routeRuntime(gateway), source);
       const notifications: (() => void)[] = [];
       const secondCached = Promise.withResolvers<void>();
       const unsubscribe = appQueryClient.getQueryCache().subscribe(() => {
@@ -1681,17 +1629,7 @@ describe('notification list route', () => {
         sourceAllowed: () => true,
         readAccess: () => ({ identityKey: 'nodeseek:new-account', userId: 'new-account' })
       });
-      const view = await render(
-        <NotificationRouteRuntimeProvider value={routeRuntime(gateway)}>
-          <NavigationContainer>
-            <NotificationsRoute
-              navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-              route={{ key: 'notifications', name: 'notifications', params: source === 'all' ? undefined : { source } }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>,
-        { wrapper: QueryTestWrapper }
-      );
+      const view = await renderNotifications(routeRuntime(gateway), source);
       try {
         await waitFor(() => expect(view.getByText('最新消息')).toBeTruthy());
         expect(listPage).toHaveBeenCalledTimes(1);
@@ -1758,17 +1696,7 @@ describe('notification list route', () => {
         identityKeys: { nodeseek: 'nodeseek:new-account', linuxdo: 'linuxdo:new-account' },
         identitySignature: source === 'all' ? 'linuxdo:new-account|nodeseek:new-account' : 'nodeseek:new-account'
       };
-      const view = await render(
-        <NotificationRouteRuntimeProvider value={runtime}>
-          <NavigationContainer>
-            <NotificationsRoute
-              navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-              route={{ key: 'notifications', name: 'notifications', params: source === 'all' ? undefined : { source } }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>,
-        { wrapper: QueryTestWrapper }
-      );
+      const view = await renderNotifications(runtime, source);
       try {
         if (source === 'all') {
           await waitFor(() => expect(view.getAllByText('旧账号消息')).toHaveLength(1));
@@ -1823,17 +1751,7 @@ describe('notification list route', () => {
       readUnreadSnapshot: jest.fn()
     } as unknown as NotificationRouteRuntimeValue['gateway'];
 
-    const view = await render(
-      <NotificationRouteRuntimeProvider value={routeRuntime(gateway)}>
-        <NavigationContainer>
-          <NotificationsRoute
-            navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{ key: 'notifications', name: 'notifications', params: { source: 'nodeseek' } }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
-      { wrapper: QueryTestWrapper }
-    );
+    const view = await renderNotifications(routeRuntime(gateway), 'nodeseek');
 
     await waitFor(() => expect(view.getByText('旧账号消息')).toBeTruthy());
     expect(listPage).toHaveBeenCalledTimes(2);
@@ -1886,17 +1804,7 @@ describe('notification list route', () => {
       readAccess: () => ({ identityKey: 'nodeseek:new-account', userId: 'new-account' })
     });
     focusManager.setFocused(true);
-    const view = await render(
-      <NotificationRouteRuntimeProvider value={routeRuntime(gateway)}>
-        <NavigationContainer>
-          <NotificationsRoute
-            navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{ key: 'notifications', name: 'notifications', params: { source: 'nodeseek' } }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
-      { wrapper: QueryTestWrapper }
-    );
+    const view = await renderNotifications(routeRuntime(gateway), 'nodeseek');
     try {
       await waitFor(() => expect(listPage).toHaveBeenCalledTimes(2));
       await act(async () => focusManager.setFocused(false));
@@ -1926,17 +1834,7 @@ describe('notification list route', () => {
       sourceAllowed: () => true,
       readAccess: () => ({ identityKey: 'nodeseek:new-account', userId: 'new-account' })
     });
-    const view = await render(
-      <NotificationRouteRuntimeProvider value={routeRuntime(gateway)}>
-        <NavigationContainer>
-          <NotificationsRoute
-            navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{ key: 'notifications', name: 'notifications', params: undefined }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
-      { wrapper: QueryTestWrapper }
-    );
+    const view = await renderNotifications(routeRuntime(gateway));
     try {
       await waitFor(() => expect(listPage).toHaveBeenCalledTimes(1));
       await act(async () => focusManager.setFocused(false));
@@ -1975,17 +1873,7 @@ describe('notification list route', () => {
     const runtime = routeRuntime(gateway);
     runtime.activeSources = ['linuxdo'];
     runtime.identityKeys = { linuxdo: 'linuxdo:42' };
-    const view = await render(
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <NotificationsRoute
-            navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{ key: 'notifications', name: 'notifications', params: { source: 'linuxdo' } }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
-      { wrapper: QueryTestWrapper }
-    );
+    const view = await renderNotifications(runtime, 'linuxdo');
     try {
       await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
       expect(String(fetcher.mock.calls[0]?.[0])).toContain('/site.json');
@@ -2240,16 +2128,7 @@ describe('notification list route', () => {
         listPage
       } as unknown as NotificationRouteRuntimeValue['gateway'];
       const runtime = routeRuntime(gateway);
-      const tree = (value = runtime) => (
-        <NotificationRouteRuntimeProvider value={value}>
-          <NavigationContainer>
-            <NotificationsRoute
-              navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-              route={{ key: 'notifications', name: 'notifications', params: { source: 'nodeseek' } }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>
-      );
+      const tree = (value = runtime) => notificationsTree(value, 'nodeseek');
       const view = await render(tree(), { wrapper: QueryTestWrapper });
       try {
         await waitFor(() => expect(listPage).toHaveBeenCalledTimes(1));
@@ -2285,17 +2164,7 @@ describe('notification list route', () => {
     runtime.sessions.yaohuo = { ...runtime.sessions.yaohuo, identityTrust: 'unknown' };
     runtime.identityKeys.yaohuo = 'yaohuo:known-account';
 
-    const view = await render(
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <NotificationsRoute
-            navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{ key: 'notifications', name: 'notifications', params: { source: 'yaohuo' } }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
-      { wrapper: QueryTestWrapper }
-    );
+    const view = await renderNotifications(runtime, 'yaohuo');
 
     expect(view.getByText('账号状态暂不可确认')).toBeTruthy();
     expect(view.queryByText('账号尚未就绪')).toBeNull();
@@ -2324,17 +2193,7 @@ describe('notification list route', () => {
       runtime.identityKeys[source] = `${source}:known-account`;
     }
 
-    const view = await render(
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <NotificationsRoute
-            navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{ key: 'notifications', name: 'notifications', params: undefined }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
-      { wrapper: QueryTestWrapper }
-    );
+    const view = await renderNotifications(runtime);
 
     expect(view.getByText('账号状态暂不可确认')).toBeTruthy();
     await fireEvent.press(view.getByText('重试账号核对'));
@@ -2375,17 +2234,7 @@ describe('notification list route', () => {
         runtime.activeSources = [];
         runtime.enabledNotificationSources = ['linuxdo', 'yaohuo'];
       }
-      const view = await render(
-        <NotificationRouteRuntimeProvider value={runtime}>
-          <NavigationContainer>
-            <NotificationsRoute
-              navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-              route={{ key: 'notifications', name: 'notifications', params: undefined }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>,
-        { wrapper: QueryTestWrapper }
-      );
+      const view = await renderNotifications(runtime);
       if (readable) {
         expect(await view.findByText(notification.title)).toBeTruthy();
         expect(listAllPage).toHaveBeenCalledWith(expect.objectContaining({ sources: ['nodeseek'] }));
@@ -2430,17 +2279,7 @@ describe('notification list route', () => {
       runtime.sessions.linuxdo = { ...runtime.sessions.linuxdo, identityTrust: 'unknown' };
       runtime.sessions.yaohuo = { ...runtime.sessions.yaohuo, identityTrust: 'unknown' };
       runtime.reconcileAccountStatus = jest.fn(() => check.promise);
-      const tree = (value: NotificationRouteRuntimeValue) => (
-        <NotificationRouteRuntimeProvider value={value}>
-          <NavigationContainer>
-            <NotificationsRoute
-              navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-              route={{ key: 'notifications', name: 'notifications', params: undefined }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>
-      );
-      const view = await render(tree(runtime), { wrapper: QueryTestWrapper });
+      const view = await renderNotifications(runtime);
       expect(await view.findByText(notification.title)).toBeTruthy();
       let refresh: Promise<void> | undefined;
       if (refetching) {
@@ -2463,7 +2302,7 @@ describe('notification list route', () => {
       });
       await fireEvent.press(view.getByRole('button', { name: '重试账号核对 妖火' }));
       await view.rerender(
-        tree({
+        notificationsTree({
           ...runtime,
           activeSources: ['nodeseek', 'linuxdo', 'yaohuo'],
           sessions: {
@@ -2494,11 +2333,7 @@ describe('notification list route', () => {
     'loads every newly confirmed source across an all-source unknown retry when commits arrive as %s',
     async (mode) => {
       appQueryClient.clear();
-      const identities: Record<NotificationSource, string> = {
-        nodeseek: 'nodeseek:1',
-        linuxdo: 'linuxdo:2',
-        yaohuo: 'yaohuo:3'
-      };
+      const identities = aggregateIdentities();
       const releaseAggregate = Promise.withResolvers<void>();
       let holdAggregate = true;
       const adapterCalls: NotificationSource[] = [];
@@ -2521,12 +2356,7 @@ describe('notification list route', () => {
           linuxdo: makeAdapter('linuxdo'),
           yaohuo: makeAdapter('yaohuo')
         },
-        readAccess: (source) => ({
-          identityKey: identities[source],
-          userId: identities[source].split(':')[1]!
-        }),
-        privateAccessAllowed: () => true,
-        sourceAllowed: () => true
+        ...aggregateAccess(identities)
       });
       const listAllPageSpy = jest.spyOn(gateway, 'listAllPage');
       const listPageSpy = jest.spyOn(gateway, 'listPage');
@@ -2539,17 +2369,6 @@ describe('notification list route', () => {
         currentRuntime.sessions[site] = { ...currentRuntime.sessions[site], identityTrust: 'unknown' };
       }
 
-      const tree = (value: NotificationRouteRuntimeValue) => (
-        <NotificationRouteRuntimeProvider value={value}>
-          <NavigationContainer>
-            <NotificationsRoute
-              navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-              route={{ key: 'notifications', name: 'notifications', params: undefined }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>
-      );
-
       let view: Awaited<ReturnType<typeof render>> | undefined;
       const sourcesCommitted = Promise.withResolvers<void>();
       const commitSources = async (sources: NotificationSource[]) => {
@@ -2561,7 +2380,7 @@ describe('notification list route', () => {
           nextSessions[site] = { ...nextSessions[site], isLoggedIn: true, identityTrust: 'confirmed' };
         }
         currentRuntime = { ...currentRuntime, activeSources: nextActive, sessions: nextSessions };
-        await view!.rerender(tree(currentRuntime));
+        await view!.rerender(notificationsTree(currentRuntime));
         if (notificationSources.every((site) => nextActive.includes(site))) sourcesCommitted.resolve();
       };
 
@@ -2578,7 +2397,7 @@ describe('notification list route', () => {
       });
       currentRuntime.reconcileAccountStatus = reconcile;
 
-      view = await render(tree(currentRuntime), { wrapper: QueryTestWrapper });
+      view = await renderNotifications(currentRuntime);
       try {
         await fireEvent.press(view.getByText('重试账号核对'));
         if (mode === 'all-commit-after-checks') {
@@ -2629,11 +2448,7 @@ describe('notification list route', () => {
 
   it('retains loaded history pages and skips re-reading an empty site already covered by the aggregate retry', async () => {
     appQueryClient.clear();
-    const identities: Record<NotificationSource, string> = {
-      nodeseek: 'nodeseek:1',
-      linuxdo: 'linuxdo:2',
-      yaohuo: 'yaohuo:3'
-    };
+    const identities = aggregateIdentities();
     const identitySignature = 'nodeseek|linuxdo|yaohuo:nodeseek:1|linuxdo:2|yaohuo:3';
     const listQueryKey = forumQueryKeys.notificationList({
       source: 'all',
@@ -2705,12 +2520,7 @@ describe('notification list route', () => {
           })
         } as unknown as NotificationAdapter
       },
-      readAccess: (source) => ({
-        identityKey: identities[source],
-        userId: identities[source].split(':')[1]!
-      }),
-      privateAccessAllowed: () => true,
-      sourceAllowed: () => true
+      ...aggregateAccess(identities)
     });
     const listAllPageSpy = jest.spyOn(gateway, 'listAllPage');
     const listPageSpy = jest.spyOn(gateway, 'listPage');
@@ -2722,16 +2532,6 @@ describe('notification list route', () => {
     for (const site of notificationSources) {
       currentRuntime.sessions[site] = { ...currentRuntime.sessions[site], identityTrust: 'unknown' };
     }
-    const tree = (value: NotificationRouteRuntimeValue) => (
-      <NotificationRouteRuntimeProvider value={value}>
-        <NavigationContainer>
-          <NotificationsRoute
-            navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{ key: 'notifications', name: 'notifications', params: undefined }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>
-    );
 
     let view: Awaited<ReturnType<typeof render>> | undefined;
     const sourcesCommitted = Promise.withResolvers<void>();
@@ -2744,7 +2544,7 @@ describe('notification list route', () => {
         nextSessions[site] = { ...nextSessions[site], isLoggedIn: true, identityTrust: 'confirmed' };
       }
       currentRuntime = { ...currentRuntime, activeSources: nextActive, sessions: nextSessions };
-      await view!.rerender(tree(currentRuntime));
+      await view!.rerender(notificationsTree(currentRuntime));
       if (notificationSources.every((source) => nextActive.includes(source))) sourcesCommitted.resolve();
     };
     currentRuntime.reconcileAccountStatus = jest.fn<NotificationRouteRuntimeValue['reconcileAccountStatus']>(
@@ -2755,7 +2555,7 @@ describe('notification list route', () => {
       }
     );
 
-    view = await render(tree(currentRuntime), { wrapper: QueryTestWrapper });
+    view = await renderNotifications(currentRuntime);
     try {
       await fireEvent.press(view.getByText('重试账号核对'));
       await sourcesCommitted.promise;
@@ -2991,11 +2791,7 @@ describe('notification list route', () => {
 
   it('coordinates pending aggregate source backfill with concurrent pagination without duplicating page zero or losing later pages', async () => {
     appQueryClient.clear();
-    const identities: Record<NotificationSource, string> = {
-      nodeseek: 'nodeseek:1',
-      linuxdo: 'linuxdo:2',
-      yaohuo: 'yaohuo:3'
-    };
+    const identities = aggregateIdentities();
     const pendingLinuxdoPage0 = Promise.withResolvers<NotificationPage>();
     const linuxdoReads: (string | null | undefined)[] = [];
     let heldFirstLinuxdoPage0 = false;
@@ -3061,64 +2857,12 @@ describe('notification list route', () => {
             return { quality: 'complete' as const, items: [], cursor: null, hasMore: false };
           })
         } as unknown as NotificationAdapter,
-        yaohuo: {
-          listPage: jest.fn(async () => ({ quality: 'complete' as const, items: [], cursor: null, hasMore: false }))
-        } as unknown as NotificationAdapter
+        yaohuo: emptyNotificationAdapter()
       },
-      readAccess: (source) => ({
-        identityKey: identities[source],
-        userId: identities[source].split(':')[1]!
-      }),
-      privateAccessAllowed: () => true,
-      sourceAllowed: () => true
+      ...aggregateAccess(identities)
     });
 
-    const states = createSiteSessionStates();
-    for (const site of ['nodeseek', 'linuxdo'] as const) {
-      states[site] = {
-        ...states[site],
-        status: 'logged-in',
-        currentUser: { ...testAccountUser(site), id: identities[site].split(':')[1]! }
-      };
-    }
-    let currentRuntime = routeRuntime(gateway);
-    currentRuntime.enabledNotificationSources = ['nodeseek', 'linuxdo'];
-    currentRuntime.activeSources = ['nodeseek'];
-    currentRuntime.identityKeys = { nodeseek: identities.nodeseek, linuxdo: identities.linuxdo };
-    currentRuntime.identitySignature = 'nodeseek|linuxdo:nodeseek:1|linuxdo:2';
-    currentRuntime.sessions = projectTestAccountSessions(states);
-    currentRuntime.sessions.linuxdo = { ...currentRuntime.sessions.linuxdo, identityTrust: 'unknown' };
-
-    const tree = (value: NotificationRouteRuntimeValue) => (
-      <NotificationRouteRuntimeProvider value={value}>
-        <NavigationContainer>
-          <NotificationsRoute
-            navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{ key: 'notifications', name: 'notifications', params: undefined }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>
-    );
-
-    let view: Awaited<ReturnType<typeof render>> | undefined;
-    currentRuntime.reconcileAccountStatus = jest.fn<NotificationRouteRuntimeValue['reconcileAccountStatus']>(
-      async (candidate) => {
-        if (candidate === 'linuxdo') {
-          currentRuntime = {
-            ...currentRuntime,
-            activeSources: ['nodeseek', 'linuxdo'],
-            sessions: {
-              ...currentRuntime.sessions,
-              linuxdo: { ...currentRuntime.sessions.linuxdo, isLoggedIn: true, identityTrust: 'confirmed' }
-            }
-          };
-          await view!.rerender(tree(currentRuntime));
-        }
-        return { status: 'same', session: createSiteSessionStates()[candidate] };
-      }
-    );
-
-    view = await render(tree(currentRuntime), { wrapper: QueryTestWrapper });
+    const view = await renderPendingLinuxDoBackfill(gateway, identities);
     try {
       expect(await view.findByText('NodeSeek 第 1 页')).toBeTruthy();
 
@@ -3164,11 +2908,7 @@ describe('notification list route', () => {
 
   it('keeps aggregate backfill items and next cursor when backfill settles while pagination is in flight', async () => {
     appQueryClient.clear();
-    const identities: Record<NotificationSource, string> = {
-      nodeseek: 'nodeseek:1',
-      linuxdo: 'linuxdo:2',
-      yaohuo: 'yaohuo:3'
-    };
+    const identities = aggregateIdentities();
     const pendingLinuxdoPage0 = Promise.withResolvers<NotificationPage>();
     const pendingNodeSeekPage2 = Promise.withResolvers<NotificationPage>();
     const linuxdoReads: (string | null | undefined)[] = [];
@@ -3208,64 +2948,12 @@ describe('notification list route', () => {
             return { quality: 'complete' as const, items: [], cursor: null, hasMore: false };
           })
         } as unknown as NotificationAdapter,
-        yaohuo: {
-          listPage: jest.fn(async () => ({ quality: 'complete' as const, items: [], cursor: null, hasMore: false }))
-        } as unknown as NotificationAdapter
+        yaohuo: emptyNotificationAdapter()
       },
-      readAccess: (source) => ({
-        identityKey: identities[source],
-        userId: identities[source].split(':')[1]!
-      }),
-      privateAccessAllowed: () => true,
-      sourceAllowed: () => true
+      ...aggregateAccess(identities)
     });
 
-    const states = createSiteSessionStates();
-    for (const site of ['nodeseek', 'linuxdo'] as const) {
-      states[site] = {
-        ...states[site],
-        status: 'logged-in',
-        currentUser: { ...testAccountUser(site), id: identities[site].split(':')[1]! }
-      };
-    }
-    let currentRuntime = routeRuntime(gateway);
-    currentRuntime.enabledNotificationSources = ['nodeseek', 'linuxdo'];
-    currentRuntime.activeSources = ['nodeseek'];
-    currentRuntime.identityKeys = { nodeseek: identities.nodeseek, linuxdo: identities.linuxdo };
-    currentRuntime.identitySignature = 'nodeseek|linuxdo:nodeseek:1|linuxdo:2';
-    currentRuntime.sessions = projectTestAccountSessions(states);
-    currentRuntime.sessions.linuxdo = { ...currentRuntime.sessions.linuxdo, identityTrust: 'unknown' };
-
-    const tree = (value: NotificationRouteRuntimeValue) => (
-      <NotificationRouteRuntimeProvider value={value}>
-        <NavigationContainer>
-          <NotificationsRoute
-            navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{ key: 'notifications', name: 'notifications', params: undefined }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>
-    );
-
-    let view: Awaited<ReturnType<typeof render>> | undefined;
-    currentRuntime.reconcileAccountStatus = jest.fn<NotificationRouteRuntimeValue['reconcileAccountStatus']>(
-      async (candidate) => {
-        if (candidate === 'linuxdo') {
-          currentRuntime = {
-            ...currentRuntime,
-            activeSources: ['nodeseek', 'linuxdo'],
-            sessions: {
-              ...currentRuntime.sessions,
-              linuxdo: { ...currentRuntime.sessions.linuxdo, isLoggedIn: true, identityTrust: 'confirmed' }
-            }
-          };
-          await view!.rerender(tree(currentRuntime));
-        }
-        return { status: 'same', session: createSiteSessionStates()[candidate] };
-      }
-    );
-
-    view = await render(tree(currentRuntime), { wrapper: QueryTestWrapper });
+    const view = await renderPendingLinuxDoBackfill(gateway, identities);
     try {
       expect(await view.findByText('NodeSeek 首页')).toBeTruthy();
 
@@ -3313,11 +3001,7 @@ describe('notification list route', () => {
 
   it('never rewinds an already-advanced aggregate tail cursor when a page-zero source retry settles late', async () => {
     appQueryClient.clear();
-    const identities: Record<NotificationSource, string> = {
-      nodeseek: 'nodeseek:1',
-      linuxdo: 'linuxdo:2',
-      yaohuo: 'yaohuo:3'
-    };
+    const identities = aggregateIdentities();
     const identitySignature = 'nodeseek|linuxdo:nodeseek:1|linuxdo:2';
     const listQueryKey = forumQueryKeys.notificationList({
       source: 'all',
@@ -3358,16 +3042,9 @@ describe('notification list route', () => {
             return { quality: 'complete' as const, items: [], cursor: null, hasMore: false };
           })
         } as unknown as NotificationAdapter,
-        yaohuo: {
-          listPage: jest.fn(async () => ({ quality: 'complete' as const, items: [], cursor: null, hasMore: false }))
-        } as unknown as NotificationAdapter
+        yaohuo: emptyNotificationAdapter()
       },
-      readAccess: (source) => ({
-        identityKey: identities[source],
-        userId: identities[source].split(':')[1]!
-      }),
-      privateAccessAllowed: () => true,
-      sourceAllowed: () => true
+      ...aggregateAccess(identities)
     });
 
     const runtime = routeRuntime(gateway);
@@ -3376,17 +3053,7 @@ describe('notification list route', () => {
     runtime.identityKeys = { nodeseek: identities.nodeseek, linuxdo: identities.linuxdo };
     runtime.identitySignature = identitySignature;
 
-    const view = await render(
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <NotificationsRoute
-            navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{ key: 'notifications', name: 'notifications', params: undefined }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
-      { wrapper: QueryTestWrapper }
-    );
+    const view = await renderNotifications(runtime);
     try {
       expect(await view.findByText('NodeSeek 首页')).toBeTruthy();
       linuxdoReads.length = 0;
@@ -3433,11 +3100,7 @@ describe('notification list route', () => {
 
   it('binds account status retry callbacks to their originating source filter and ignores stale callbacks after switching', async () => {
     appQueryClient.clear();
-    const identities: Record<NotificationSource, string> = {
-      nodeseek: 'nodeseek:1',
-      linuxdo: 'linuxdo:2',
-      yaohuo: 'yaohuo:3'
-    };
+    const identities = aggregateIdentities();
     const makeAdapter = (source: NotificationSource): NotificationAdapter =>
       ({
         getCategories: jest.fn(async () => [{ id: 'all', label: '全部' }]),
@@ -3454,12 +3117,7 @@ describe('notification list route', () => {
         linuxdo: makeAdapter('linuxdo'),
         yaohuo: makeAdapter('yaohuo')
       },
-      readAccess: (source) => ({
-        identityKey: identities[source],
-        userId: identities[source].split(':')[1]!
-      }),
-      privateAccessAllowed: () => true,
-      sourceAllowed: () => true
+      ...aggregateAccess(identities)
     });
     const listAllPageSpy = jest.spyOn(gateway, 'listAllPage');
     const listPageSpy = jest.spyOn(gateway, 'listPage');
@@ -3600,17 +3258,7 @@ describe('notification list route', () => {
       runtime.identityKeys = { linuxdo: identityKey };
       runtime.identitySignature = `linuxdo:${identityKey}`;
 
-      const view = await render(
-        <NotificationRouteRuntimeProvider value={runtime}>
-          <NavigationContainer>
-            <NotificationsRoute
-              navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-              route={{ key: 'notifications', name: 'notifications', params: { source: 'linuxdo' } }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>,
-        { wrapper: QueryTestWrapper }
-      );
+      const view = await renderNotifications(runtime, 'linuxdo');
 
       let refetchPromise: Promise<void> | undefined;
       try {
@@ -3693,11 +3341,7 @@ describe('notification list route', () => {
     'prevents a stale aggregate page-two retry (%s, %s) from overwriting a newer pull-to-refresh or re-attaching errors',
     async (order, outcome) => {
       appQueryClient.clear();
-      const identities: Record<NotificationSource, string> = {
-        nodeseek: 'nodeseek:1',
-        linuxdo: 'linuxdo:2',
-        yaohuo: 'yaohuo:3'
-      };
+      const identities = aggregateIdentities();
       const identitySignature = 'nodeseek|linuxdo:nodeseek:1|linuxdo:2';
       const listQueryKey = forumQueryKeys.notificationList({
         source: 'all',
@@ -3829,16 +3473,9 @@ describe('notification list route', () => {
               };
             })
           } as unknown as NotificationAdapter,
-          yaohuo: {
-            listPage: jest.fn(async () => ({ quality: 'complete' as const, items: [], cursor: null, hasMore: false }))
-          } as unknown as NotificationAdapter
+          yaohuo: emptyNotificationAdapter()
         },
-        readAccess: (source) => ({
-          identityKey: identities[source],
-          userId: identities[source].split(':')[1]!
-        }),
-        privateAccessAllowed: () => true,
-        sourceAllowed: () => true
+        ...aggregateAccess(identities)
       });
 
       const runtime = routeRuntime(gateway);
@@ -3847,17 +3484,7 @@ describe('notification list route', () => {
       runtime.identityKeys = { nodeseek: identities.nodeseek, linuxdo: identities.linuxdo };
       runtime.identitySignature = identitySignature;
 
-      const view = await render(
-        <NotificationRouteRuntimeProvider value={runtime}>
-          <NavigationContainer>
-            <NotificationsRoute
-              navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-              route={{ key: 'notifications', name: 'notifications', params: undefined }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>,
-        { wrapper: QueryTestWrapper }
-      );
+      const view = await renderNotifications(runtime);
 
       try {
         expect(await view.findByText('linuxdo 第 1 页')).toBeTruthy();
@@ -3976,17 +3603,7 @@ describe('notification list route', () => {
     runtime.enabledNotificationSources = runtime.activeSources = ['linuxdo', 'nodeseek'];
     runtime.identityKeys = identities;
     runtime.identitySignature = 'linuxdo:42|nodeseek:44';
-    const view = await render(
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <NotificationsRoute
-            navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{ key: 'notifications', name: 'notifications', params: undefined }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
-      { wrapper: QueryTestWrapper }
-    );
+    const view = await renderNotifications(runtime);
     try {
       await view.findByText('第一次有效消息');
       await fireEvent.press(view.getByRole('button', { name: '重试 linux.do' }));
@@ -4051,25 +3668,13 @@ describe('notification list route', () => {
           linuxdo: { ...notificationAdapters.linuxdo, listPage: linuxdo },
           yaohuo: { ...notificationAdapters.yaohuo, listPage: yaohuo }
         },
-        readAccess: (source) => ({ identityKey: identities[source], userId: identities[source].split(':')[1]! }),
-        privateAccessAllowed: () => true,
-        sourceAllowed: () => true
+        ...aggregateAccess(identities)
       });
       const runtime = routeRuntime(gateway);
       runtime.enabledNotificationSources = runtime.activeSources = ['linuxdo', 'yaohuo'];
       runtime.identityKeys = identities;
       runtime.identitySignature = 'linuxdo:42|yaohuo:43';
-      const view = await render(
-        <NotificationRouteRuntimeProvider value={runtime}>
-          <NavigationContainer>
-            <NotificationsRoute
-              navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-              route={{ key: 'notifications', name: 'notifications', params: undefined }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>,
-        { wrapper: QueryTestWrapper }
-      );
+      const view = await renderNotifications(runtime);
       try {
         await view.findByText('linuxdo 旧首页');
         await fireEvent.press(view.getByTestId('notification-list-end'));
@@ -4174,25 +3779,13 @@ describe('notification list route', () => {
           linuxdo: { listPage: linuxDo } as unknown as NotificationAdapter,
           yaohuo: { listPage: jest.fn(async () => page('yaohuo', '妖火')) } as unknown as NotificationAdapter
         },
-        readAccess: (source) => ({ identityKey: identities[source], userId: identities[source].split(':')[1]! }),
-        privateAccessAllowed: () => true,
-        sourceAllowed: () => true
+        ...aggregateAccess(identities)
       });
       const runtime = routeRuntime(gateway);
       runtime.enabledNotificationSources = runtime.activeSources = ['nodeseek', 'linuxdo'];
       runtime.identityKeys = { nodeseek: identities.nodeseek, linuxdo: identities.linuxdo };
       runtime.identitySignature = 'nodeseek|linuxdo:nodeseek:1|linuxdo:2';
-      const view = await render(
-        <NotificationRouteRuntimeProvider value={runtime}>
-          <NavigationContainer>
-            <NotificationsRoute
-              navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-              route={{ key: 'notifications', name: 'notifications', params: undefined }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>,
-        { wrapper: QueryTestWrapper }
-      );
+      const view = await renderNotifications(runtime);
       try {
         expect(await view.findByText('linux.do 旧首页')).toBeTruthy();
         await fireEvent.press(view.getByTestId('notification-list-end'));
@@ -4250,11 +3843,7 @@ describe('notification list route', () => {
 
   it('still applies normal non-raced retries on single-site page zero and aggregate page two', async () => {
     appQueryClient.clear();
-    const identities: Record<NotificationSource, string> = {
-      nodeseek: 'nodeseek:1',
-      linuxdo: 'linuxdo:2',
-      yaohuo: 'yaohuo:3'
-    };
+    const identities = aggregateIdentities();
     const identitySignature = 'nodeseek|linuxdo:nodeseek:1|linuxdo:2';
     let singlePage0Failed = false;
     let aggPage2Failed = false;
@@ -4350,16 +3939,9 @@ describe('notification list route', () => {
             };
           })
         } as unknown as NotificationAdapter,
-        yaohuo: {
-          listPage: jest.fn(async () => ({ quality: 'complete' as const, items: [], cursor: null, hasMore: false }))
-        } as unknown as NotificationAdapter
+        yaohuo: emptyNotificationAdapter()
       },
-      readAccess: (source) => ({
-        identityKey: identities[source],
-        userId: identities[source].split(':')[1]!
-      }),
-      privateAccessAllowed: () => true,
-      sourceAllowed: () => true
+      ...aggregateAccess(identities)
     });
 
     const runtime = routeRuntime(gateway);
@@ -4368,17 +3950,7 @@ describe('notification list route', () => {
     runtime.identityKeys = { nodeseek: identities.nodeseek, linuxdo: identities.linuxdo };
     runtime.identitySignature = identitySignature;
 
-    const view = await render(
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <NotificationsRoute
-            navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{ key: 'notifications', name: 'notifications', params: undefined }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
-      { wrapper: QueryTestWrapper }
-    );
+    const view = await renderNotifications(runtime);
 
     try {
       expect(await view.findByText('聚合第 1 页')).toBeTruthy();
@@ -4432,12 +4004,7 @@ describe('notification list route', () => {
           linuxdo: makeAdapter('linuxdo'),
           yaohuo: makeAdapter('yaohuo')
         },
-        readAccess: (source) => ({
-          identityKey: identities[source],
-          userId: identities[source].split(':')[1]!
-        }),
-        privateAccessAllowed: () => true,
-        sourceAllowed: () => true
+        ...aggregateAccess(identities)
       });
       const listAllPageSpy = jest.spyOn(gateway, 'listAllPage');
       const listPageSpy = jest.spyOn(gateway, 'listPage');
@@ -4449,17 +4016,6 @@ describe('notification list route', () => {
       for (const site of notificationSources) {
         currentRuntime.sessions[site] = { ...currentRuntime.sessions[site], identityTrust: 'unknown' };
       }
-
-      const tree = (value: NotificationRouteRuntimeValue) => (
-        <NotificationRouteRuntimeProvider value={value}>
-          <NavigationContainer>
-            <NotificationsRoute
-              navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-              route={{ key: 'notifications', name: 'notifications', params: undefined }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>
-      );
 
       let view: Awaited<ReturnType<typeof render>> | undefined;
       const reconcile = jest.fn<NotificationRouteRuntimeValue['reconcileAccountStatus']>(async (candidate) => {
@@ -4474,12 +4030,12 @@ describe('notification list route', () => {
             [candidate]: { ...currentRuntime.sessions[candidate], isLoggedIn: true, identityTrust: 'confirmed' }
           }
         };
-        await view!.rerender(tree(currentRuntime));
+        await view!.rerender(notificationsTree(currentRuntime));
         return { status: 'same', session: createSiteSessionStates()[candidate] };
       });
       currentRuntime.reconcileAccountStatus = reconcile;
 
-      view = await render(tree(currentRuntime), { wrapper: QueryTestWrapper });
+      view = await renderNotifications(currentRuntime);
       try {
         expect(view.getByText('账号状态暂不可确认')).toBeTruthy();
         expect(mockListNavigationProps.source).toBe('all');
@@ -4534,7 +4090,7 @@ describe('notification list route', () => {
             sessionEpochs: { ...currentRuntime.sessionEpochs, nodeseek: 1 }
           };
         }
-        await view.rerender(tree(currentRuntime));
+        await view.rerender(notificationsTree(currentRuntime));
 
         expect(mockListNavigationProps.source).toBe('all');
         expect(mockListNavigationProps.categoryId).toBe('');
@@ -4577,11 +4133,7 @@ describe('notification list route', () => {
       jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
       focusManager.setFocused(true);
       appQueryClient.clear();
-      const identities: Record<NotificationSource, string> = {
-        nodeseek: 'nodeseek:1',
-        linuxdo: 'linuxdo:2',
-        yaohuo: 'yaohuo:3'
-      };
+      const identities = aggregateIdentities();
       const identitySignature = 'nodeseek|linuxdo:nodeseek:1|linuxdo:2';
       const pendingBackfill = Promise.withResolvers<NotificationPage>();
       const pendingPollNodeSeek = Promise.withResolvers<NotificationPage>();
@@ -4634,16 +4186,9 @@ describe('notification list route', () => {
               };
             })
           } as unknown as NotificationAdapter,
-          yaohuo: {
-            listPage: jest.fn(async () => ({ quality: 'complete' as const, items: [], cursor: null, hasMore: false }))
-          } as unknown as NotificationAdapter
+          yaohuo: emptyNotificationAdapter()
         },
-        readAccess: (source) => ({
-          identityKey: identities[source],
-          userId: identities[source].split(':')[1]!
-        }),
-        privateAccessAllowed: () => true,
-        sourceAllowed: () => true
+        ...aggregateAccess(identities)
       });
       const listAllPageOriginal = gateway.listAllPage;
       const listAllPageSpy = jest.spyOn(gateway, 'listAllPage').mockImplementation((options) => {
@@ -4698,20 +4243,9 @@ describe('notification list route', () => {
         )
       };
 
-      const tree = (value: NotificationRouteRuntimeValue) => (
-        <NotificationRouteRuntimeProvider value={value}>
-          <NavigationContainer>
-            <NotificationsRoute
-              navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-              route={{ key: 'notifications', name: 'notifications', params: undefined }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>
-      );
-
       let resumePromise: Promise<string> | undefined;
       view = await render(
-        <MutableNotificationRuntime initial={currentRuntime} publish={publishRuntime} tree={tree} />,
+        <MutableNotificationRuntime initial={currentRuntime} publish={publishRuntime} tree={notificationsTree} />,
         { wrapper: QueryTestWrapper }
       );
       try {
@@ -4810,11 +4344,7 @@ describe('notification list route', () => {
     async (order, olderOutcome, newerOutcome) => {
       appQueryClient.clear();
       focusManager.setFocused(true);
-      const identities: Record<NotificationSource, string> = {
-        nodeseek: 'nodeseek:1',
-        linuxdo: 'linuxdo:2',
-        yaohuo: 'yaohuo:3'
-      };
+      const identities = aggregateIdentities();
       const identitySignature = 'nodeseek|linuxdo:nodeseek:1|linuxdo:2';
       const listQueryKey = forumQueryKeys.notificationList({
         source: 'all',
@@ -4867,16 +4397,9 @@ describe('notification list route', () => {
               };
             })
           } as unknown as NotificationAdapter,
-          yaohuo: {
-            listPage: jest.fn(async () => ({ quality: 'complete' as const, items: [], cursor: null, hasMore: false }))
-          } as unknown as NotificationAdapter
+          yaohuo: emptyNotificationAdapter()
         },
-        readAccess: (source) => ({
-          identityKey: identities[source],
-          userId: identities[source].split(':')[1]!
-        }),
-        privateAccessAllowed: () => true,
-        sourceAllowed: () => true
+        ...aggregateAccess(identities)
       });
 
       const readBlocks = new Map<NotificationSource, { epoch: number; error: SourceErrorInfo }>();
@@ -4915,20 +4438,9 @@ describe('notification list route', () => {
         })
       };
 
-      const tree = (value: NotificationRouteRuntimeValue) => (
-        <NotificationRouteRuntimeProvider value={value}>
-          <NavigationContainer>
-            <NotificationsRoute
-              navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-              route={{ key: 'notifications', name: 'notifications', params: undefined }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>
-      );
-
       let refetchPromise: Promise<void> | undefined;
       view = await render(
-        <MutableNotificationRuntime initial={currentRuntime} publish={publishRuntime} tree={tree} />,
+        <MutableNotificationRuntime initial={currentRuntime} publish={publishRuntime} tree={notificationsTree} />,
         { wrapper: QueryTestWrapper }
       );
       try {
@@ -5027,11 +4539,7 @@ describe('notification list route', () => {
     async (outcome) => {
       appQueryClient.clear();
       focusManager.setFocused(true);
-      const identities: Record<NotificationSource, string> = {
-        nodeseek: 'nodeseek:1',
-        linuxdo: 'linuxdo:2',
-        yaohuo: 'yaohuo:3'
-      };
+      const identities = aggregateIdentities();
       const identitySignature = 'nodeseek|linuxdo:nodeseek:1|linuxdo:2';
       const pendingOldOffset = Promise.withResolvers<NotificationPage>();
       let refreshStarted = false;
@@ -5105,16 +4613,9 @@ describe('notification list route', () => {
               };
             })
           } as unknown as NotificationAdapter,
-          yaohuo: {
-            listPage: jest.fn(async () => ({ quality: 'complete' as const, items: [], cursor: null, hasMore: false }))
-          } as unknown as NotificationAdapter
+          yaohuo: emptyNotificationAdapter()
         },
-        readAccess: (source) => ({
-          identityKey: identities[source],
-          userId: identities[source].split(':')[1]!
-        }),
-        privateAccessAllowed: () => true,
-        sourceAllowed: () => true
+        ...aggregateAccess(identities)
       });
       // Simulate an aggregate transport whose older offset call settles even after abort.
       const originalListAll = gateway.listAllPage;
@@ -5153,17 +4654,7 @@ describe('notification list route', () => {
         reportReadError
       };
 
-      const view = await render(
-        <NotificationRouteRuntimeProvider value={runtime}>
-          <NavigationContainer>
-            <NotificationsRoute
-              navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-              route={{ key: 'notifications', name: 'notifications', params: undefined }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>,
-        { wrapper: QueryTestWrapper }
-      );
+      const view = await renderNotifications(runtime);
       try {
         expect(await view.findByText('linuxdo 初始首页')).toBeTruthy();
 
@@ -5275,9 +4766,7 @@ describe('notification list route', () => {
               };
             })
           } as unknown as NotificationAdapter,
-          yaohuo: {
-            listPage: jest.fn(async () => ({ quality: 'complete' as const, items: [], cursor: null, hasMore: false }))
-          } as unknown as NotificationAdapter
+          yaohuo: emptyNotificationAdapter()
         },
         readAccess: (source) =>
           source === 'linuxdo'
@@ -5461,11 +4950,7 @@ describe('notification list route', () => {
   it('backfills a newly confirmed source once in aggregate view when activeSources updates after initial load', async () => {
     appQueryClient.clear();
     focusManager.setFocused(true);
-    const identities: Record<NotificationSource, string> = {
-      nodeseek: 'nodeseek:1',
-      linuxdo: 'linuxdo:2',
-      yaohuo: 'yaohuo:3'
-    };
+    const identities = aggregateIdentities();
     const identitySignature = 'nodeseek|linuxdo:nodeseek:1|linuxdo:2';
     const gateway = createNotificationGateway({
       adapters: {
@@ -5485,16 +4970,9 @@ describe('notification list route', () => {
             hasMore: false
           }))
         } as unknown as NotificationAdapter,
-        yaohuo: {
-          listPage: jest.fn(async () => ({ quality: 'complete' as const, items: [], cursor: null, hasMore: false }))
-        } as unknown as NotificationAdapter
+        yaohuo: emptyNotificationAdapter()
       },
-      readAccess: (source) => ({
-        identityKey: identities[source],
-        userId: identities[source].split(':')[1]!
-      }),
-      privateAccessAllowed: () => true,
-      sourceAllowed: () => true
+      ...aggregateAccess(identities)
     });
     const listAllPageSpy = jest.spyOn(gateway, 'listAllPage');
     const listPageSpy = jest.spyOn(gateway, 'listPage');
@@ -5521,18 +4999,7 @@ describe('notification list route', () => {
       isVerifying: true
     };
 
-    const tree = (value: NotificationRouteRuntimeValue) => (
-      <NotificationRouteRuntimeProvider value={value}>
-        <NavigationContainer>
-          <NotificationsRoute
-            navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{ key: 'notifications', name: 'notifications', params: undefined }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>
-    );
-
-    const view = await render(tree(currentRuntime), { wrapper: QueryTestWrapper });
+    const view = await renderNotifications(currentRuntime);
     try {
       expect(await view.findByText('NodeSeek 首轮消息')).toBeTruthy();
       expect(listAllPageSpy).toHaveBeenCalledTimes(1);
@@ -5548,7 +5015,7 @@ describe('notification list route', () => {
           linuxdo: { ...currentRuntime.sessions.linuxdo, identityTrust: 'confirmed', isVerifying: false }
         }
       };
-      await view.rerender(tree(currentRuntime));
+      await view.rerender(notificationsTree(currentRuntime));
 
       expect(await view.findByText('linuxdo 新确认消息')).toBeTruthy();
       expect(listPageSpy).toHaveBeenCalledTimes(1);
@@ -5556,7 +5023,7 @@ describe('notification list route', () => {
       expect(listAllPageSpy).toHaveBeenCalledTimes(1);
 
       // Subsequent benign re-render must not duplicate the backfill.
-      await view.rerender(tree({ ...currentRuntime }));
+      await view.rerender(notificationsTree({ ...currentRuntime }));
       expect(listPageSpy).toHaveBeenCalledTimes(1);
     } finally {
       await view.unmount();
@@ -5596,17 +5063,7 @@ describe('notification list route', () => {
       identitySignature: 'linuxdo:user|nodeseek:new-account'
     } as NotificationRouteRuntimeValue;
 
-    const view = await render(
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <NotificationsRoute
-            navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{ key: 'notifications', name: 'notifications', params: undefined }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
-      { wrapper: QueryTestWrapper }
-    );
+    const view = await renderNotifications(runtime);
 
     await waitFor(() => expect(view.getByRole('button', { name: '重试 linux.do' })).toBeTruthy());
     await fireEvent.press(view.getByRole('button', { name: '重试 linux.do' }));
@@ -5663,17 +5120,7 @@ describe('notification list route', () => {
       identityKeys: { nodeseek: 'nodeseek:user', linuxdo: 'linuxdo:user' },
       identitySignature: 'linuxdo:user|nodeseek:user'
     } satisfies NotificationRouteRuntimeValue;
-    const view = await render(
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <NotificationsRoute
-            navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{ key: 'notifications', name: 'notifications', params: undefined }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
-      { wrapper: QueryTestWrapper }
-    );
+    const view = await renderNotifications(runtime);
 
     await waitFor(() => expect(view.getByRole('button', { name: '重试 linux.do' })).toBeTruthy());
     await fireEvent.press(view.getByTestId('notification-list-end'));

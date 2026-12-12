@@ -1,8 +1,8 @@
+import { inlineErrorStyles } from '@/ui/theme/noticeStyles';
 import { StyleSheet } from 'react-native';
 import {
   createReaderFontSizer,
-  createUiFontSizer,
-  readerRadii,
+  createUiTypography,
   type ReaderStyleSettings,
   type ReaderTheme,
   fontFamilyValue,
@@ -15,8 +15,7 @@ export function createUserStyles(theme: ReaderTheme, settings: ReaderStyleSettin
   const densityPadding = topicListSpacing[settings.listDensity].padding;
   const appFontFamily = fontFamilyValue(settings.fontFamily);
   const topicRowBackground = theme.surface;
-  const uiFontSize = createUiFontSizer(settings);
-  const uiFontFamily = fontFamilyValue(settings.uiFontFamily);
+  const ui = createUiTypography(settings);
   return StyleSheet.create({
     actions: {
       alignItems: 'center',
@@ -42,29 +41,13 @@ export function createUserStyles(theme: ReaderTheme, settings: ReaderStyleSettin
     content: {
       flex: 1
     },
-    errorBox: {
-      gap: 8,
-      backgroundColor: theme.surface2,
-      borderColor: theme.line,
-      borderRadius: readerRadii.surface,
-      borderWidth: StyleSheet.hairlineWidth,
-      padding: 12
-    },
-    errorText: {
-      color: theme.danger,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(13), uiFontSize(19))
-    },
+    ...inlineErrorStyles(theme, ui),
     excerpt: {
       color: theme.muted,
       fontFamily: appFontFamily,
       ...textSizeStyle(fontSize(12), fontSize(18))
     },
-    meta: {
-      color: theme.muted,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(12), uiFontSize(18))
-    },
+    meta: ui.text(theme.muted, 12, 18),
     bioSection: {
       gap: 4
     },
@@ -94,9 +77,7 @@ export function createUserStyles(theme: ReaderTheme, settings: ReaderStyleSettin
       paddingVertical: 4
     },
     bioToggleText: {
-      color: theme.dark ? theme.primary : theme.primaryStrong,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(12)),
+      ...ui.text(theme.dark ? theme.primary : theme.primaryStrong, 12),
       fontWeight: '600'
     },
     profileActions: {
@@ -154,9 +135,7 @@ export function createUserStyles(theme: ReaderTheme, settings: ReaderStyleSettin
       borderBottomColor: theme.primary
     },
     activityTabText: {
-      color: theme.muted,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(14)),
+      ...ui.text(theme.muted, 14),
       fontWeight: '500'
     },
     activityTabTextSelected: {
@@ -205,20 +184,6 @@ export function createUserStyles(theme: ReaderTheme, settings: ReaderStyleSettin
       borderBottomWidth: StyleSheet.hairlineWidth
     },
     topicRowSurface: { backgroundColor: topicRowBackground },
-    topicSourceBadge: {
-      overflow: 'hidden',
-      color: theme.ink,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(11), uiFontSize(16)),
-      fontWeight: '600',
-      backgroundColor: 'transparent',
-      borderColor: theme.line,
-      borderRadius: readerRadii.badge,
-      borderWidth: 0,
-      paddingHorizontal: 0,
-      paddingVertical: 3,
-      textAlignVertical: 'center'
-    },
     userContentInner: {
       paddingBottom: 96
     },
@@ -245,20 +210,20 @@ export function createUserStyles(theme: ReaderTheme, settings: ReaderStyleSettin
 
     profileStatLabel: {
       color: theme.muted,
-      fontFamily: uiFontFamily,
-      fontSize: uiFontSize(12),
+      fontFamily: ui.fontFamily,
+      fontSize: ui.size(12),
       fontWeight: '400',
       includeFontPadding: false,
-      lineHeight: uiFontSize(18)
+      lineHeight: ui.size(18)
     },
     profileStatValue: {
       flexShrink: 1,
       color: theme.ink,
-      fontFamily: uiFontFamily,
-      fontSize: uiFontSize(16),
+      fontFamily: ui.fontFamily,
+      fontSize: ui.size(16),
       fontWeight: '700',
       includeFontPadding: false,
-      lineHeight: uiFontSize(22),
+      lineHeight: ui.size(22),
       fontVariant: ['tabular-nums']
     }
   });

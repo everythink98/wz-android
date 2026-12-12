@@ -3,10 +3,10 @@ import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAg
 import { fetchWithTimeout, withUploadTransport, type Fetcher } from '@/platform/network/request';
 import { elementText, parseHtml, textContentFromHtml } from '@/domain/forum/html';
 import { parseUrl } from '@/domain/forum/safeUrls';
-import { parseYaohuoFavoriteRecordId, parseYaohuoTopicHtml } from './topicParser';
+import { parseYaohuoFavoriteRecordId, yaohuoTopicCategoryId, yaohuoTopicHeader } from './topicParser';
 import { getYaohuoFavoriteState } from './reader';
 import { yaohuoCount } from './normalization';
-import { yaohuoLoginRequiredError, yaohuoLoginRequirementReason } from './sessionParser';
+import { ensureYaohuoHtmlLoggedIn, yaohuoLoginRequiredError, yaohuoLoginRequirementReason } from './sessionParser';
 import {
   YAOHUO_BASE_URL,
   YAOHUO_BBS_REFERER,
@@ -61,6 +61,8 @@ const YAOHUO_MESSAGE_REPLY_ERRORS = new Map<string, string>([
 
 export type YaohuoActionResult =
   { status: 'confirmed'; message: string; favoriteId?: number } | { status: 'unknown'; message: string };
+
+type ActionAccess = { fetcher: Fetcher; signal?: AbortSignal; timeoutMs?: number };
 
 function actionLoginError(reason: 'expired' | 'verification') {
   return Object.assign(yaohuoLoginRequiredError(reason), { serverRejected: reason === 'expired' });
@@ -118,12 +120,11 @@ function assertYaohuoActionSuccess(message: string, serverRejected = false) {
 }
 
 function deleteConfirmationRequest(
-  html: string,
+  root: ReturnType<typeof parseHtml>,
   requestUrl: URL,
   responseUrl: string,
   request: YaohuoActionRequest
 ): YaohuoActionRequest | undefined {
-  const root = parseHtml(html);
   const base = parseUrl(responseUrl || requestUrl.href);
   if (!base || !isYaohuoRequestUrl(base.href) || !YAOHUO_REPLY_DELETE_PATH_PATTERN.test(base.pathname)) return;
   const forms = root.querySelectorAll('form').filter(
@@ -194,7 +195,7 @@ function deleteConfirmationRequest(
   }
 }
 
-function replyJsonResult(text: string, contentType: string): YaohuoActionResult | null {
+function actionJsonResult(action: 'reply' | 'favorite', text: string, contentType: string): YaohuoActionResult | null {
   const trimmed = text.trim();
   if (!contentType.toLowerCase().includes('application/json') && !trimmed.startsWith('{')) return null;
   let data: unknown;
@@ -205,29 +206,14 @@ function replyJsonResult(text: string, contentType: string): YaohuoActionResult 
   }
   if (!data || typeof data !== 'object' || typeof (data as Record<string, unknown>).ok !== 'boolean') return null;
   const record = data as Record<string, unknown>;
-  const code = typeof record.status === 'string' ? record.status.trim().toUpperCase() : '';
+  const rawCode = action === 'reply' ? record.status : record.code;
+  const code = typeof rawCode === 'string' ? rawCode.trim().toUpperCase() : '';
   const message = typeof record.message === 'string' ? record.message.trim() : '';
   if (code === 'NEED_LOGIN') throw actionLoginError('expired');
-  if (record.ok === true) {
-    return { status: 'confirmed', message: message || '评论成功' };
+  if (action === 'reply') {
+    if (record.ok === true) return { status: 'confirmed', message: message || '评论成功' };
+    throw Object.assign(new Error(message || '回复失败'), { serverRejected: true });
   }
-  throw Object.assign(new Error(message || '回复失败'), { serverRejected: true });
-}
-
-function favoriteJsonResult(text: string, contentType: string): YaohuoActionResult | null {
-  const trimmed = text.trim();
-  if (!contentType.toLowerCase().includes('application/json') && !trimmed.startsWith('{')) return null;
-  let data: unknown;
-  try {
-    data = JSON.parse(trimmed);
-  } catch {
-    return null;
-  }
-  if (!data || typeof data !== 'object' || typeof (data as Record<string, unknown>).ok !== 'boolean') return null;
-  const record = data as Record<string, unknown>;
-  const code = typeof record.code === 'string' ? record.code.trim().toUpperCase() : '';
-  const message = typeof record.message === 'string' ? record.message.trim() : '';
-  if (code === 'NEED_LOGIN') throw actionLoginError('expired');
   if (code === 'CSRF_EXPIRED') {
     throw Object.assign(new Error(message || '收藏验证已过期，请刷新后重试'), { serverRejected: true });
   }
@@ -244,8 +230,7 @@ function favoriteJsonResult(text: string, contentType: string): YaohuoActionResu
   throw Object.assign(new Error(message || '收藏失败'), { serverRejected: true });
 }
 
-function isFavoriteEntryRequest(request: YaohuoActionRequest) {
-  const url = new URL(request.path, YAOHUO_BASE_URL);
+function isFavoriteEntryRequest(request: YaohuoActionRequest, url: URL) {
   if (!YAOHUO_FAVORITE_ENTRY_PATH_PATTERN.test(url.pathname)) return false;
   if (request.method === 'POST') {
     return new URLSearchParams(request.body).get('action')?.toLowerCase() === 'fav';
@@ -268,13 +253,7 @@ async function reconcileYaohuoFavoriteId({
   fetcher,
   signal,
   timeoutMs
-}: {
-  id: string;
-  title: string;
-  fetcher: Fetcher;
-  signal?: AbortSignal;
-  timeoutMs?: number;
-}) {
+}: ActionAccess & { id: string; title: string }) {
   if (!/^[1-9]\d*$/.test(id)) return undefined;
   if (title.trim()) {
     try {
@@ -285,15 +264,7 @@ async function reconcileYaohuoFavoriteId({
     }
   }
   try {
-    const path = '/bbs/favlist.aspx?siteid=1000';
-    const page = await fetchYaohuoActionHtml({
-      request: { path, method: 'GET', headers: { 'cache-control': 'no-store' } },
-      path,
-      fetcher,
-      signal,
-      timeoutMs,
-      cache: 'no-store'
-    });
+    const page = await readUncachedActionPage('/bbs/favlist.aspx?siteid=1000', { fetcher, signal, timeoutMs });
     if (page.responseUrl && !isFavoriteSuccessUrl(page.responseUrl)) return undefined;
     return parseYaohuoFavoriteRecordId(page.html, id);
   } catch (error) {
@@ -302,8 +273,7 @@ async function reconcileYaohuoFavoriteId({
   }
 }
 
-function isFavoriteDeleteRequest(request: YaohuoActionRequest) {
-  const url = new URL(request.path, YAOHUO_BASE_URL);
+function isFavoriteDeleteRequest(request: YaohuoActionRequest, url: URL) {
   return (
     request.method === 'POST' &&
     YAOHUO_FAVORITE_SUCCESS_PATH_PATTERN.test(url.pathname) &&
@@ -333,20 +303,23 @@ function favoriteDeleteMessage(text: string) {
   return '已取消收藏';
 }
 
+function readUncachedActionPage(path: string, access: ActionAccess, headers: Record<string, string> = {}) {
+  return fetchYaohuoActionHtml({
+    ...access,
+    request: { path, method: 'GET', headers: { ...headers, 'cache-control': 'no-store' } },
+    cache: 'no-store'
+  });
+}
+
 async function fetchYaohuoActionHtml({
   request,
-  path,
   fetcher,
   signal,
   timeoutMs,
   cache,
   multipart
-}: {
+}: ActionAccess & {
   request: YaohuoActionRequest;
-  path: string;
-  fetcher: Fetcher;
-  signal?: AbortSignal;
-  timeoutMs?: number;
   cache?: RequestCache;
   multipart?: FormData;
 }) {
@@ -362,7 +335,7 @@ async function fetchYaohuoActionHtml({
     body: request.method === 'POST' ? (multipart ?? request.body) : undefined,
     ...(cache ? { cache } : {})
   };
-  const url = `${YAOHUO_BASE_URL}${path}`;
+  const url = `${YAOHUO_BASE_URL}${request.path}`;
   const response = await fetchWithTimeout(url, multipart ? withUploadTransport(init, {}) : init, {
     fetcher,
     signal,
@@ -403,17 +376,15 @@ export async function runYaohuoAction({
   trace?: DiagnosticTrace;
 }): Promise<YaohuoActionResult> {
   const requestUrl = new URL(request.path, YAOHUO_BASE_URL);
+  const access = { fetcher, signal, timeoutMs };
   const readForm = (path: string) =>
     fetchYaohuoActionHtml({
+      ...access,
       request: {
         path,
         method: 'GET',
         headers: { 'cache-control': 'no-cache', 'user-agent': new Headers(request.headers).get('user-agent') || '' }
-      },
-      path,
-      fetcher,
-      signal,
-      timeoutMs
+      }
     });
   if (requestUrl.pathname.toLowerCase() === YAOHUO_FILE_REPLY_PATH || request.replyFiles) {
     const files = request.replyFiles;
@@ -455,11 +426,8 @@ export async function runYaohuoAction({
       });
     if (!multipart) throw new Error('无法确认妖火文件回复表单，请刷新后重试');
     const { html, responseUrl, contentType } = await fetchYaohuoActionHtml({
-      request: { ...request, headers: { ...request.headers, referer } },
-      path: YAOHUO_FILE_REPLY_PATH,
-      fetcher,
-      signal,
-      timeoutMs,
+      ...access,
+      request: { ...request, path: YAOHUO_FILE_REPLY_PATH, headers: { ...request.headers, referer } },
       multipart
     });
     if (responseUrl) {
@@ -471,13 +439,14 @@ export async function runYaohuoAction({
       )
         return { status: 'unknown', message: YAOHUO_ACTION_UNKNOWN_MESSAGE };
     }
-    return replyJsonResult(html, contentType) ?? actionMessage(html, 'reply');
+    return actionJsonResult('reply', html, contentType) ?? actionMessage(html, 'reply');
   }
   const isReply = request.method === 'POST' && YAOHUO_REPLY_PATH_PATTERN.test(requestUrl.pathname);
   const isVote = request.method === 'POST' && YAOHUO_VOTE_PATH_PATTERN.test(requestUrl.pathname);
   const isReplyDelete = request.method === 'GET' && YAOHUO_REPLY_DELETE_PATH_PATTERN.test(requestUrl.pathname);
   const directDeleteCommit = isReplyDelete && requestUrl.searchParams.get('action')?.toLowerCase() === 'godel';
-  const isFavorite = isFavoriteEntryRequest(request);
+  const isFavorite = isFavoriteEntryRequest(request, requestUrl);
+  const isFavoriteDelete = isFavoriteDeleteRequest(request, requestUrl);
   let favoriteTopicTitle = '';
   if (isReplyDelete) request = { ...request, path: normalizeYaohuoReplyDeletePath(request.path) };
   if (isReply) {
@@ -586,14 +555,7 @@ export async function runYaohuoAction({
     if (!/^[1-9]\d*$/.test(topicId)) throw new Error('帖子 id 不正确');
     const formPath = `/bbs-${topicId}.html`;
     const formUrl = `${YAOHUO_BASE_URL}${formPath}`;
-    const formResponse = await fetchYaohuoActionHtml({
-      request: { path: formPath, method: 'GET', headers: { 'cache-control': 'no-store' } },
-      path: formPath,
-      fetcher,
-      signal,
-      timeoutMs,
-      cache: 'no-store'
-    });
+    const formResponse = await readUncachedActionPage(formPath, access);
     const voteIds = body.getAll('vid');
     const root = parseHtml(formResponse.html);
     if (root.querySelector('body')?.getAttribute('data-has-voted') === 'true')
@@ -669,21 +631,15 @@ export async function runYaohuoAction({
     const classId = favoriteParams.get('classid') || '';
     if (!/^[1-9]\d*$/.test(id) || !classId) throw new Error('原站未确认妖火收藏目标');
     const path = `/bbs-${id}.html`;
-    const topic = await fetchYaohuoActionHtml({
-      request: { path, method: 'GET', headers: { 'cache-control': 'no-store' } },
-      path,
-      fetcher,
-      signal,
-      timeoutMs,
-      cache: 'no-store'
-    });
+    const topic = await readUncachedActionPage(path, access);
     const url = topic.responseUrl || `${YAOHUO_BASE_URL}${path}`;
     const isSameOrigin = !topic.responseUrl || isYaohuoRequestUrl(topic.responseUrl);
-    const parsedTopic = parseYaohuoTopicHtml(topic.html, { id, url });
-    if (extractYaohuoTopicParts(url).id !== id || parsedTopic.categoryId !== classId)
+    ensureYaohuoHtmlLoggedIn(topic.html, url);
+    const root = parseHtml(topic.html);
+    if (extractYaohuoTopicParts(url).id !== id || yaohuoTopicCategoryId(root, id, url) !== classId)
       throw new Error('原站未确认妖火收藏目标或版块，请刷新主题后重试');
-    favoriteTopicTitle = parsedTopic.title;
-    const favForm = yaohuoFavoriteForm(parseHtml(topic.html), id, classId, url);
+    favoriteTopicTitle = yaohuoTopicHeader(root).title;
+    const favForm = yaohuoFavoriteForm(root, id, classId, url);
     const token = favForm?.fields.get('__CSRFToken')?.trim();
     if (trace)
       markDiagnosticStage(trace, 'credential', {
@@ -708,16 +664,9 @@ export async function runYaohuoAction({
         referer: url
       }
     };
-  } else if (isFavoriteDeleteRequest(request)) {
+  } else if (isFavoriteDelete) {
     const tokenPath = '/bbs/favlist.aspx?action=csrftoken&siteid=1000';
-    const tokenResponse = await fetchYaohuoActionHtml({
-      request: { path: tokenPath, method: 'GET', headers: { accept: 'application/json', 'cache-control': 'no-store' } },
-      path: tokenPath,
-      fetcher,
-      signal,
-      timeoutMs,
-      cache: 'no-store'
-    });
+    const tokenResponse = await readUncachedActionPage(tokenPath, access, { accept: 'application/json' });
     const isSameOrigin = !tokenResponse.responseUrl || isFavoriteSuccessUrl(tokenResponse.responseUrl);
     let token = '';
     try {
@@ -743,31 +692,28 @@ export async function runYaohuoAction({
     request = { ...request, body: body.toString() };
   }
   let { html, responseUrl, contentType } = await fetchYaohuoActionHtml({
+    ...access,
     request,
-    fetcher: directDeleteCommit ? deleteReplyCommitFetcher : fetcher,
-    path: request.path,
-    signal,
-    timeoutMs
+    fetcher: directDeleteCommit ? deleteReplyCommitFetcher : fetcher
   });
 
   if (isReplyDelete && !directDeleteCommit) {
-    const confirmation = deleteConfirmationRequest(html, requestUrl, responseUrl, request);
+    const root = parseHtml(html);
+    const confirmation = deleteConfirmationRequest(root, requestUrl, responseUrl, request);
     if (confirmation) {
       ({ html, responseUrl, contentType } = await fetchYaohuoActionHtml({
+        ...access,
         request: confirmation,
-        fetcher: deleteReplyCommitFetcher,
-        path: confirmation.path,
-        signal,
-        timeoutMs
+        fetcher: deleteReplyCommitFetcher
       }));
     } else {
-      const tip = yaohuoReceiptTip(parseHtml(html));
+      const tip = yaohuoReceiptTip(root);
       if (tip) assertYaohuoActionSuccess(elementText(tip), true);
       return { status: 'unknown', message: YAOHUO_ACTION_UNKNOWN_MESSAGE };
     }
   }
 
-  if (isFavoriteDeleteRequest(request)) {
+  if (isFavoriteDelete) {
     if (responseUrl && !isFavoriteSuccessUrl(responseUrl))
       return { status: 'unknown', message: YAOHUO_ACTION_UNKNOWN_MESSAGE };
     return { status: 'confirmed', message: favoriteDeleteMessage(html) };
@@ -796,15 +742,13 @@ export async function runYaohuoAction({
       )
         return { status: 'unknown', message: YAOHUO_ACTION_UNKNOWN_MESSAGE };
     }
-    const jsonReceipt = favoriteJsonResult(html, contentType);
+    const jsonReceipt = actionJsonResult('favorite', html, contentType);
     if (jsonReceipt) {
       if (jsonReceipt.status === 'confirmed' && !jsonReceipt.favoriteId) {
         const reconciledId = await reconcileYaohuoFavoriteId({
+          ...access,
           id: expectedTopicId,
-          title: favoriteTopicTitle,
-          fetcher,
-          signal,
-          timeoutMs
+          title: favoriteTopicTitle
         });
         if (reconciledId) return { ...jsonReceipt, favoriteId: reconciledId };
         return { status: 'unknown', message: YAOHUO_ACTION_UNKNOWN_MESSAGE };
@@ -830,7 +774,7 @@ export async function runYaohuoAction({
       return { status: 'unknown', message: YAOHUO_ACTION_UNKNOWN_MESSAGE };
   }
   if (isReply) {
-    const jsonReceipt = replyJsonResult(html, contentType);
+    const jsonReceipt = actionJsonResult('reply', html, contentType);
     if (jsonReceipt) return jsonReceipt;
   }
   return actionMessage(html, isReply ? 'reply' : isReplyDelete ? 'delete' : isVote ? 'vote' : undefined);

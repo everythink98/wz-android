@@ -264,27 +264,20 @@ export function NodeSeekAttendancePanel({
   const [pendingMode, setPendingMode] = useState<'normal' | 'random'>('normal');
   const record = board?.record || (state.kind === 'signed' ? state.record : null);
   const pending = state.kind === 'confirmed-pending' || state.kind === 'result-unknown';
-  const canCheckIn = Boolean(board && board.record === null && !record && !pending && !busy && !loading && !error);
-  const status = record
-    ? `今日已签到 · 获得 ${record.gain} 鸡腿`
-    : state.kind === 'confirmed-pending'
-      ? busy || loading
-        ? '签到成功，正在读取收益…'
-        : '签到成功，收益暂时无法读取'
-      : state.kind === 'result-unknown'
-        ? busy || loading
-          ? '正在确认签到结果…'
-          : '签到结果暂未确认，请稍后查看'
-        : busy
-          ? '签到处理中…'
-          : loading
-            ? '正在读取签到状态…'
-            : error
-              ? '签到状态读取失败，请重试'
-              : board
-                ? '今日未签到'
-                : '签到状态尚未读取';
-  const showCheckInActions = Boolean(board && board.record === null && !record && !pending && !error);
+  const working = busy || loading;
+  const showCheckInActions = board?.record === null && !record && !pending && !error;
+  const canCheckIn = showCheckInActions && !working;
+
+  let status: string;
+  if (record) status = `今日已签到 · 获得 ${record.gain} 鸡腿`;
+  else if (state.kind === 'confirmed-pending')
+    status = working ? '签到成功，正在读取收益…' : '签到成功，收益暂时无法读取';
+  else if (state.kind === 'result-unknown') status = working ? '正在确认签到结果…' : '签到结果暂未确认，请稍后查看';
+  else if (busy) status = '签到处理中…';
+  else if (loading) status = '正在读取签到状态…';
+  else if (error) status = '签到状态读取失败，请重试';
+  else status = board ? '今日未签到' : '签到状态尚未读取';
+
   return (
     <View style={attendanceStyles.section}>
       <View style={attendanceStyles.statusRow}>
@@ -331,7 +324,7 @@ export function NodeSeekAttendancePanel({
           variant="ghost"
           label="重试签到状态"
           loading={loading}
-          disabled={busy || loading}
+          disabled={working}
           onPress={onRefresh}
         />
       ) : null}

@@ -56,7 +56,7 @@ import {
   textSizeStyle
 } from '@/ui/theme/tokens';
 import {
-  cachedCompatibleSvgArtifact,
+  cachedCompatibleSvgArtifactForIdentity,
   compatibleImageRequestIdentity,
   promoteCachedCompatibleSvgArtifact,
   recoverCompatibleSvgArtifact,
@@ -113,14 +113,12 @@ type PreviewImageLoadMetrics = {
   totalBytes?: number;
 };
 
-type PreviewLoadState =
-  { phase: 'pending' } | { phase: 'recovering'; generation: number } | { phase: 'loaded' | 'failed' | 'retired' };
-type PreviewPosterRefresh = { phase: 'idle' } | { phase: 'running' | 'finished'; sourceIdentity: string };
+type PreviewLoadState = 'pending' | 'recovering' | 'loaded' | 'failed' | 'retired';
 
 class PreviewLoadOwner {
-  private state: PreviewLoadState = { phase: 'pending' };
+  private state: PreviewLoadState = 'pending';
   private listeners = new Set<() => void>();
-  private poster: PreviewPosterRefresh = { phase: 'idle' };
+  private poster: 'idle' | 'running' | 'finished' = 'idle';
   private generation = 0;
   private readonly identity: string;
   private nativeFailure = false;
@@ -138,10 +136,10 @@ class PreviewLoadOwner {
   }
 
   get sourceIdentity() {
-    return this.state.phase === 'retired' ? '' : this.identity;
+    return this.state === 'retired' ? '' : this.identity;
   }
   get settled() {
-    return this.state.phase === 'loaded' || this.state.phase === 'failed' || this.state.phase === 'retired';
+    return this.state === 'loaded' || this.state === 'failed' || this.state === 'retired';
   }
   get nativeFailed() {
     return this.nativeFailure;
@@ -150,11 +148,10 @@ class PreviewLoadOwner {
     return this.generation;
   }
   get recovering() {
-    return this.state.phase === 'recovering';
+    return this.state === 'recovering';
   }
 
-  getStatus = (): PreviewStatus =>
-    this.state.phase === 'loaded' ? 'loaded' : this.state.phase === 'failed' ? 'failed' : 'loading';
+  getStatus = (): PreviewStatus => (this.state === 'loaded' || this.state === 'failed' ? this.state : 'loading');
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => {
@@ -169,7 +166,7 @@ class PreviewLoadOwner {
 
   settle(outcome: 'loaded' | 'failed') {
     if (outcome === 'failed') this.nativeFailure = true;
-    this.commit({ phase: outcome });
+    this.commit(outcome);
   }
 
   nativeError() {
@@ -178,43 +175,41 @@ class PreviewLoadOwner {
 
   beginRecovery() {
     if (this.settled || this.recovering) return null;
-    this.commit({ phase: 'recovering', generation: this.generation });
+    this.commit('recovering');
     return this.generation;
   }
 
   finishRecovery(generation: number) {
-    if (this.state.phase === 'recovering' && this.state.generation === generation) this.commit({ phase: 'pending' });
+    if (this.state === 'recovering' && this.generation === generation) this.commit('pending');
   }
 
   invalidateRecovery() {
     this.generation += 1;
-    if (this.state.phase === 'recovering') this.commit({ phase: 'pending' });
+    if (this.state === 'recovering') this.commit('pending');
   }
 
-  claimPosterRefresh(sourceIdentity: string) {
-    if (this.poster.phase !== 'idle' && this.poster.sourceIdentity === sourceIdentity) {
-      return this.poster.phase === 'running' ? 'busy' : 'already-attempted';
-    }
-    this.poster = { phase: 'running', sourceIdentity };
+  claimPosterRefresh() {
+    if (this.poster === 'running') return 'busy';
+    if (this.poster === 'finished') return 'already-attempted';
+    this.poster = 'running';
     return 'started';
   }
 
-  finishPosterRefresh(sourceIdentity: string) {
-    if (this.poster.phase === 'running' && this.poster.sourceIdentity === sourceIdentity)
-      this.poster = { phase: 'finished', sourceIdentity };
+  finishPosterRefresh() {
+    if (this.poster === 'running') this.poster = 'finished';
   }
 
   reopenSettled() {
     if (!this.settled) return false;
-    this.commit({ phase: 'pending' });
+    this.commit('pending');
     return true;
   }
 
   dispose() {
-    if (this.state.phase === 'retired') return;
+    if (this.state === 'retired') return;
     this.invalidateRecovery();
     this.svgArtifactConsumer.abort();
-    this.commit({ phase: 'retired' });
+    this.commit('retired');
   }
 }
 
@@ -636,7 +631,7 @@ function ImagePreviewModalContent({
   const displayedPacket = useRef<DisplayedPacketCover>(null);
   const [animatedSvgZoomSuspended, setAnimatedSvgZoomSuspended] = useState(false);
   const [resolutions, setResolutions] = useState<Record<string, PreviewResolution>>({});
-  const zoomRefs = useRef(new Map<number, ResumableZoomRefType>());
+  const [zoomRefs] = useState(() => new Map<number, ResumableZoomRefType>());
   const startRingStepRef = useRef<(() => void) | null>(null);
   const mountedRef = useRef(true);
   const overlayOpacity = useSharedValue(1);
@@ -775,7 +770,7 @@ function ImagePreviewModalContent({
 
   const rebuildRing = useCallback(
     (index: number) => {
-      zoomRefs.current.get(previewRing.activeIndex)?.reset(false);
+      zoomRefs.get(previewRing.activeIndex)?.reset(false);
       const { count, epoch, ring: nextRing } = previewRing.rebuild(index);
       const nextSlot0Role = nextRing.slots.find(({ slot }) => slot === 0)?.role ?? 0;
       const nextSlot1Role = nextRing.slots.find(({ slot }) => slot === 1)?.role ?? 0;
@@ -820,7 +815,8 @@ function ImagePreviewModalContent({
       slot2Role,
       stepTargetOnUI,
       targetRevisionOnUI,
-      zoomGestureActive
+      zoomGestureActive,
+      zoomRefs
     ]
   );
 
@@ -861,7 +857,10 @@ function ImagePreviewModalContent({
   ]);
 
   const activeItem = previewItemAtIndex(previewItems, activeIndex, itemOverrideIndex, itemOverride);
-  const activeRequestIdentity = activeItem ? previewResolutionIdentity(mediaContext, activeItem) : '';
+  const activeRequestIdentity = useMemo(
+    () => (activeItem ? previewResolutionIdentity(mediaContext, activeItem) : ''),
+    [activeItem, mediaContext]
+  );
   const activeResolution: PreviewResolution | null =
     resolutions[activeRequestIdentity] || activeItem?.displaySize || null;
   const zoomedSvg = Platform.OS === 'android' && activeZoomed && activeResolution?.svg === true;
@@ -887,13 +886,16 @@ function ImagePreviewModalContent({
     });
   }, []);
 
-  const registerZoom = useCallback((index: number, reference: ResumableZoomRefType | null) => {
-    if (reference) {
-      zoomRefs.current.set(index, reference);
-    } else {
-      zoomRefs.current.delete(index);
-    }
-  }, []);
+  const registerZoom = useCallback(
+    (index: number, reference: ResumableZoomRefType | null) => {
+      if (reference) {
+        zoomRefs.set(index, reference);
+      } else {
+        zoomRefs.delete(index);
+      }
+    },
+    [zoomRefs]
+  );
   const reportInteraction = useCallback(() => {
     lastInteractionAt.value = performance.now();
     onInteraction?.();
@@ -954,13 +956,13 @@ function ImagePreviewModalContent({
   const markTransitionStarted = useCallback(
     (epoch: number, stepId: number, targetIndex: number, revision: number, resetZoomNow: boolean) => {
       if (!previewRing.beginStep(epoch, stepId, targetIndex, revision, resetZoomNow)) return;
-      zoomRefs.current.get(previewRing.activeIndex)?.reset(false);
+      zoomRefs.get(previewRing.activeIndex)?.reset(false);
       activeZoomScale.value = 1;
       zoomGestureActive.value = false;
       setActiveZoomed(false);
       setAnimatedSvgZoomSuspended(false);
     },
-    [activeZoomScale, previewRing, zoomGestureActive]
+    [activeZoomScale, previewRing, zoomGestureActive, zoomRefs]
   );
 
   const cancelTransition = useCallback(
@@ -989,7 +991,7 @@ function ImagePreviewModalContent({
         return;
       }
       if (committed.shouldResetZoom) {
-        zoomRefs.current.get(committed.leavingIndex)?.reset(false);
+        zoomRefs.get(committed.leavingIndex)?.reset(false);
         activeZoomScale.value = 1;
         zoomGestureActive.value = false;
         setActiveZoomed(false);
@@ -998,7 +1000,7 @@ function ImagePreviewModalContent({
       setRing(committed.ring);
       if (committed.notifySelection) onSelect(targetIndex);
     },
-    [activeZoomScale, onSelect, previewRing, rebuildRing, zoomGestureActive]
+    [activeZoomScale, onSelect, previewRing, rebuildRing, zoomGestureActive, zoomRefs]
   );
 
   const slotWithRole = useCallback(
@@ -1653,18 +1655,17 @@ function PreviewPage({
       }) as ImageURISource & { cacheKey?: string },
     [item.originalUri, item.referrerPolicy, mediaContext, nodeSeekUserAgent]
   );
-  const displaySource = useMemo(
-    () =>
-      imageSourceFromUrl(item.displayUri, {
-        mediaContext,
-        nodeSeekUserAgent,
-        referrerPolicy: item.referrerPolicy
-      }) as ImageURISource,
-    [item.displayUri, item.referrerPolicy, mediaContext, nodeSeekUserAgent]
-  );
-  const displayedBeforeMount = useMemo(() => originalImageDisplayRevision(originalSource) > 0, [originalSource]);
-  const requestIdentity = compatibleImageRequestIdentity(originalSource);
-  const resolutionIdentity = previewResolutionIdentity(mediaContext, item);
+  const { requestIdentity, displayIdentity, cachedArtifact, displayedBeforeMount } = useMemo(() => {
+    const requestIdentity = compatibleImageRequestIdentity(originalSource);
+    const displayIdentity = originalSource.uri ? requestIdentity : '';
+    return {
+      requestIdentity,
+      displayIdentity,
+      cachedArtifact: cachedCompatibleSvgArtifactForIdentity(requestIdentity),
+      displayedBeforeMount: originalImageDisplayRevision(displayIdentity) > 0
+    };
+  }, [originalSource]);
+  const resolutionIdentity = useMemo(() => previewResolutionIdentity(mediaContext, item), [mediaContext, item]);
   const [retryState, setRetryState] = useState({ requestIdentity, version: 0 });
   const retryVersion = retryState.requestIdentity === requestIdentity ? retryState.version : 0;
   const progressDeadline = useRef(0);
@@ -1705,7 +1706,6 @@ function PreviewPage({
     logicalLoadOwner.getStatus,
     logicalLoadOwner.getStatus
   );
-  const cachedArtifact = useMemo(() => cachedCompatibleSvgArtifact(originalSource), [originalSource]);
   useEffect(() => {
     if (cachedArtifact) {
       promoteCachedCompatibleSvgArtifact(requestIdentity);
@@ -1723,16 +1723,15 @@ function PreviewPage({
     posterIdentity: '',
     viewIdentity: ''
   });
-  const readySvgViewIdentity = svgPresentation.viewIdentity;
-  const displayedSvgPosterIdentity = svgPresentation.posterIdentity;
-  const exitedSvgViewIdentity = svgPresentation.exitedViewIdentity;
   const displayedSvgPosterRef = useRef('');
   const unavailableSvgPosterRef = useRef('');
   const svgPosterIdentity = activeAnimatedArtifact
     ? `${svgViewIdentity}\u0000${activeAnimatedArtifact.posterRevision}`
     : '';
-  const animatedSvgPosterReady = Boolean(svgPosterIdentity) && displayedSvgPosterIdentity === svgPosterIdentity;
-  const animatedSvgRendererExited = Boolean(svgViewIdentity) && exitedSvgViewIdentity === svgViewIdentity;
+  const animatedSvgPosterReady = Boolean(svgPosterIdentity) && svgPresentation.posterIdentity === svgPosterIdentity;
+  const animatedSvgRendererExited = Boolean(svgViewIdentity) && svgPresentation.exitedViewIdentity === svgViewIdentity;
+  const svgViewReady = svgPresentation.viewIdentity === svgViewIdentity;
+  const showSvgDocument = svgViewReady && (!animatedSvgZoomSuspended || !animatedSvgPosterReady);
   const currentAnimatedPoster = useCommittedRef({
     identity: svgPosterIdentity,
     rendererExited: animatedSvgRendererExited
@@ -1752,6 +1751,19 @@ function PreviewPage({
   });
   const [regionSuspended, setRegionSuspended] = useState(false);
   const status = logicalLoadOwner.sourceIdentity === sourceIdentity ? loadStatus : 'loading';
+  const underlayUri =
+    !knownArtifact && status !== 'loaded' && item.displayUri !== item.originalUri ? item.displayUri : null;
+  const displaySource = useMemo(
+    () =>
+      underlayUri === null
+        ? null
+        : (imageSourceFromUrl(underlayUri, {
+            mediaContext,
+            nodeSeekUserAgent,
+            referrerPolicy: item.referrerPolicy
+          }) as ImageURISource),
+    [underlayUri, item.referrerPolicy, mediaContext, nodeSeekUserAgent]
+  );
   useLayoutEffect(() => {
     if (!active) return;
     onVisibleImageChange?.(status === 'loaded' ? item : null);
@@ -1760,15 +1772,6 @@ function PreviewPage({
   const regionEligible = imageState.sourceIdentity === sourceIdentity && imageState.regionEligible;
   const suppressLoadingOverlay =
     displayedBeforeMount && !knownArtifact && !logicalLoadOwner.nativeFailed && retryVersion === 0;
-  const setCurrentRegionEligibility = useCallback(
-    (eligible: boolean) => {
-      setImageState({
-        regionEligible: eligible,
-        sourceIdentity
-      });
-    },
-    [sourceIdentity]
-  );
   const attachZoomRef = useCallback(
     (reference: ResumableZoomRefType | null) => {
       zoomRef.current = reference;
@@ -1847,11 +1850,20 @@ function PreviewPage({
     [item.originalUri, loadMetricsRef, mediaContext.contentSource, previewDiagnosticRef]
   );
 
+  const startLoadDiagnostics = useCallback(() => {
+    if (!previewDiagnosticRef.current) loadMetricsRef.current = { sourceIdentity, startedAt: Date.now() };
+    currentDiagnostic();
+  }, [currentDiagnostic, loadMetricsRef, previewDiagnosticRef, sourceIdentity]);
+
+  const isCurrentLoad = useCallback(
+    () => mountedRef.current && logicalLoadOwner.sourceIdentity === sourceIdentity,
+    [logicalLoadOwner, sourceIdentity]
+  );
+  const isActiveLoad = useCallback(() => activeRef.current && isCurrentLoad(), [isCurrentLoad]);
+
   const settleLoaded = useCallback(
     (fallback: boolean) => {
-      if (!mountedRef.current || logicalLoadOwner.sourceIdentity !== sourceIdentity || logicalLoadOwner.settled) {
-        return;
-      }
+      if (!isCurrentLoad() || logicalLoadOwner.settled) return;
       logicalLoadOwner.settle('loaded');
       if (activeRef.current) {
         const displayedAt = Date.now();
@@ -1863,22 +1875,20 @@ function PreviewPage({
           displayedAt
         );
       }
-      markOriginalImageDisplayed(originalSource);
+      markOriginalImageDisplayed(displayIdentity);
     },
-    [finishActiveDiagnostic, loadMetricsRef, originalSource, logicalLoadOwner, sourceIdentity]
+    [displayIdentity, finishActiveDiagnostic, isCurrentLoad, loadMetricsRef, logicalLoadOwner]
   );
 
   const settleFailure = useCallback(
     (fallback: boolean, terminalReason: 'fallback-error' | 'native-error' | 'timeout') => {
-      if (!mountedRef.current || logicalLoadOwner.sourceIdentity !== sourceIdentity) {
-        return;
-      }
+      if (!isCurrentLoad()) return;
       logicalLoadOwner.settle('failed');
       if (activeRef.current) {
         finishActiveDiagnostic('failure', fallback, terminalReason, previewImageMetricFields(loadMetricsRef.current));
       }
     },
-    [finishActiveDiagnostic, loadMetricsRef, logicalLoadOwner, sourceIdentity]
+    [finishActiveDiagnostic, isCurrentLoad, loadMetricsRef, logicalLoadOwner]
   );
 
   const waitForSvgPoster = useCallback(() => {
@@ -1894,15 +1904,7 @@ function PreviewPage({
 
   const recoverSvgArtifact = useCallback(
     async (diagnosticSource = originalSource) => {
-      if (
-        !mountedRef.current ||
-        !activeRef.current ||
-        logicalLoadOwner.sourceIdentity !== sourceIdentity ||
-        logicalLoadOwner.settled ||
-        logicalLoadOwner.recovering
-      ) {
-        return;
-      }
+      if (!isActiveLoad()) return;
       const generation = logicalLoadOwner.beginRecovery();
       if (generation === null) return;
       currentDiagnostic(true);
@@ -1910,13 +1912,7 @@ function PreviewPage({
         const artifact = await recoverCompatibleSvgArtifact(diagnosticSource, {
           signal: svgArtifactConsumer.signal
         });
-        if (
-          !mountedRef.current ||
-          !activeRef.current ||
-          logicalLoadOwner.sourceIdentity !== sourceIdentity ||
-          logicalLoadOwner.settled ||
-          generation !== logicalLoadOwner.requestGeneration
-        ) {
+        if (!isActiveLoad() || logicalLoadOwner.settled || generation !== logicalLoadOwner.requestGeneration) {
           return;
         }
         logicalLoadOwner.finishRecovery(generation);
@@ -1941,6 +1937,7 @@ function PreviewPage({
     },
     [
       currentDiagnostic,
+      isActiveLoad,
       loadMetricsRef,
       onResolution,
       originalSource,
@@ -1949,16 +1946,13 @@ function PreviewPage({
       setCompatibleSvgArtifact,
       setResolution,
       settleFailure,
-      sourceIdentity,
       svgArtifactConsumer
     ]
   );
 
   const refreshSvgPoster = useCallback(
     async (artifact: CompatibleSvgArtifact, terminalOnFailure: boolean) => {
-      if (!mountedRef.current || !activeRef.current || logicalLoadOwner.sourceIdentity !== sourceIdentity) {
-        return;
-      }
+      if (!isActiveLoad()) return;
       const posterIdentity = artifact.animated ? currentAnimatedPoster.current.identity : '';
       const rejectPoster = () => {
         if (logicalLoadOwner.sourceIdentity !== sourceIdentity) return;
@@ -1970,7 +1964,7 @@ function PreviewPage({
           settleFailure(true, 'fallback-error');
         }
       };
-      const refresh = logicalLoadOwner.claimPosterRefresh(sourceIdentity);
+      const refresh = logicalLoadOwner.claimPosterRefresh();
       if (refresh === 'busy') return;
       if (refresh === 'already-attempted') {
         rejectPoster();
@@ -1981,20 +1975,20 @@ function PreviewPage({
         const refreshed = await refreshCompatibleSvgPoster(artifact, {
           signal: svgArtifactConsumer.signal
         });
-        if (!mountedRef.current || logicalLoadOwner.sourceIdentity !== sourceIdentity) {
-          return;
-        }
+        if (!isCurrentLoad()) return;
         setCompatibleSvgArtifact(refreshed);
         setResolution(refreshed.dimensions);
         onResolution(resolutionIdentity, refreshed.dimensions);
       } catch {
         rejectPoster();
       } finally {
-        logicalLoadOwner.finishPosterRefresh(sourceIdentity);
+        logicalLoadOwner.finishPosterRefresh();
       }
     },
     [
       currentAnimatedPoster,
+      isActiveLoad,
+      isCurrentLoad,
       onResolution,
       logicalLoadOwner,
       resolutionIdentity,
@@ -2046,27 +2040,10 @@ function PreviewPage({
       return;
     }
     if (!logicalLoadOwner.settled) {
-      if (!previewDiagnosticRef.current) {
-        loadMetricsRef.current = {
-          sourceIdentity,
-          startedAt: Date.now()
-        };
-      }
-      currentDiagnostic(false);
+      startLoadDiagnostics();
+      if (logicalLoadOwner.nativeFailed) void recoverSvgArtifact();
     }
-    if (logicalLoadOwner.nativeFailed && !logicalLoadOwner.settled) {
-      void recoverSvgArtifact();
-    }
-  }, [
-    active,
-    currentDiagnostic,
-    finishActiveDiagnostic,
-    loadMetricsRef,
-    logicalLoadOwner,
-    previewDiagnosticRef,
-    recoverSvgArtifact,
-    sourceIdentity
-  ]);
+  }, [active, finishActiveDiagnostic, loadMetricsRef, logicalLoadOwner, recoverSvgArtifact, startLoadDiagnostics]);
 
   useEffect(() => {
     if (!active || logicalLoadOwner.settled || status !== 'loading') {
@@ -2099,12 +2076,7 @@ function PreviewPage({
     let cancelled = false;
     void ExpoImage.getCachePathAsync(cacheKey)
       .then((filePath) => {
-        if (
-          cancelled ||
-          !mountedRef.current ||
-          !activeRef.current ||
-          logicalLoadOwner.sourceIdentity !== sourceIdentity
-        ) {
+        if (cancelled || !isActiveLoad()) {
           return;
         }
         setCachedOriginalState({ filePath, sourceIdentity });
@@ -2116,16 +2088,7 @@ function PreviewPage({
     return () => {
       cancelled = true;
     };
-  }, [
-    active,
-    knownArtifact,
-    originalSource,
-    regionEligible,
-    sourceIdentity,
-    logicalLoadOwner,
-    status,
-    syncPreviewRegion
-  ]);
+  }, [active, knownArtifact, originalSource, regionEligible, sourceIdentity, isActiveLoad, status, syncPreviewRegion]);
 
   const imageSize = useMemo(() => {
     const layoutResolution = knownArtifact?.dimensions || resolution || item.displaySize;
@@ -2206,6 +2169,24 @@ function PreviewPage({
     retry();
   }, [active, requestIdentity, retry, runtimeGeneration, status]);
 
+  function isActivePoster() {
+    return isActiveLoad() && currentAnimatedPoster.current.identity === svgPosterIdentity;
+  }
+
+  function handleSvgExit(reason: 'error' | 'process-gone') {
+    if (!isActiveLoad() || !activeAnimatedArtifact) return;
+    setSvgPresentation((current) => ({ ...current, exitedViewIdentity: svgViewIdentity, viewIdentity: '' }));
+    if (
+      reason === 'error' ||
+      !activeAnimatedArtifact.posterSource.uri ||
+      unavailableSvgPosterRef.current === svgPosterIdentity
+    ) {
+      settleFailure(true, 'fallback-error');
+    } else if (displayedSvgPosterRef.current !== svgPosterIdentity) {
+      waitForSvgPoster();
+    }
+  }
+
   return (
     <View testID={`preview-page-${index}`} style={componentStyles.page}>
       <ResumableZoom
@@ -2240,58 +2221,44 @@ function PreviewPage({
           ) : status !== 'failed' ? (
             <PreviewPageLoadLayer
               active={active}
-              activeAnimatedArtifact={activeAnimatedArtifact}
-              animatedSvgPosterReady={animatedSvgPosterReady}
-              animatedSvgZoomSuspended={animatedSvgZoomSuspended}
+              showSvgDocument={showSvgDocument}
+              showContinuityPoster={animatedSvgZoomSuspended || !svgViewReady}
               cacheSvgInHardwareLayer={!activeZoomed || regionSuspended}
               displaySource={displaySource}
-              displayUri={item.displayUri}
+              item={item}
               decodeTarget={decodeTarget}
               index={index}
               knownArtifact={knownArtifact}
               mediaSessionIdentity={mediaContext.sessionIdentity}
-              originalUri={item.originalUri}
               originalSource={originalSource}
-              readySvgViewIdentity={readySvgViewIdentity}
+              requestIdentity={requestIdentity}
               retryVersion={retryVersion}
               sourceIdentity={sourceIdentity}
-              svgViewIdentity={svgViewIdentity}
-              showDisplayUnderlay={!knownArtifact && status !== 'loaded'}
-              onAnimatedPosterDisplay={() => {
-                if (
-                  !mountedRef.current ||
-                  !activeRef.current ||
-                  logicalLoadOwner.sourceIdentity !== sourceIdentity ||
-                  currentAnimatedPoster.current.identity !== svgPosterIdentity
-                ) {
-                  return;
-                }
+              onPosterDisplay={() => {
+                if (!activeAnimatedArtifact) return settleLoaded(true);
+                if (!isActivePoster()) return;
                 displayedSvgPosterRef.current = svgPosterIdentity;
                 if (unavailableSvgPosterRef.current === svgPosterIdentity) unavailableSvgPosterRef.current = '';
                 setSvgPresentation((current) => ({ ...current, posterIdentity: svgPosterIdentity }));
               }}
-              onAnimatedPosterError={() => {
-                if (
-                  !mountedRef.current ||
-                  !activeRef.current ||
-                  logicalLoadOwner.sourceIdentity !== sourceIdentity ||
-                  currentAnimatedPoster.current.identity !== svgPosterIdentity
-                ) {
+              onPosterError={(artifact) => {
+                if (!activeAnimatedArtifact) {
+                  if (activeRef.current) void refreshSvgPoster(artifact, true);
+                  else settleFailure(true, 'fallback-error');
                   return;
                 }
+                if (!isActivePoster()) return;
                 if (displayedSvgPosterRef.current === svgPosterIdentity) {
                   displayedSvgPosterRef.current = '';
                 }
                 setSvgPresentation((current) =>
                   current.posterIdentity === svgPosterIdentity ? { ...current, posterIdentity: '' } : current
                 );
-                void refreshSvgPoster(activeAnimatedArtifact!, animatedSvgRendererExited);
+                void refreshSvgPoster(artifact, animatedSvgRendererExited);
               }}
               onDisplay={() => settleLoaded(false)}
               onError={(diagnosticSource) => {
-                if (!mountedRef.current || logicalLoadOwner.sourceIdentity !== sourceIdentity) {
-                  return;
-                }
+                if (!isCurrentLoad()) return;
                 logicalLoadOwner.nativeError();
                 if (activeRef.current) {
                   void recoverSvgArtifact(diagnosticSource);
@@ -2299,14 +2266,14 @@ function PreviewPage({
               }}
               onLoad={(event) => {
                 const source = event.source;
-                if (!mountedRef.current || logicalLoadOwner.sourceIdentity !== sourceIdentity) {
-                  return;
-                }
-                setCurrentRegionEligibility(
-                  source.isAnimated !== true &&
+                if (!isCurrentLoad()) return;
+                setImageState({
+                  sourceIdentity,
+                  regionEligible:
+                    source.isAnimated !== true &&
                     source.mediaType !== 'image/svg+xml' &&
                     !SVG_IMAGE_URI_PATTERN.test(item.originalUri.trim())
-                );
+                });
                 if (source.width > 0 && source.height > 0) {
                   const nextResolution = {
                     width: source.width,
@@ -2325,36 +2292,10 @@ function PreviewPage({
                 }
               }}
               onLoadStart={() => {
-                if (
-                  !mountedRef.current ||
-                  logicalLoadOwner.sourceIdentity !== sourceIdentity ||
-                  logicalLoadOwner.settled
-                ) {
-                  return;
-                }
-                if (!previewDiagnosticRef.current) {
-                  loadMetricsRef.current = {
-                    sourceIdentity,
-                    startedAt: Date.now()
-                  };
-                }
-                if (activeRef.current) {
-                  currentDiagnostic(false);
-                }
-              }}
-              onPosterDisplay={() => settleLoaded(true)}
-              onPosterError={() => {
-                if (activeRef.current) void refreshSvgPoster(knownArtifact!, true);
-                else settleFailure(true, 'fallback-error');
+                if (isCurrentLoad() && !logicalLoadOwner.settled) startLoadDiagnostics();
               }}
               onProgress={(event) => {
-                if (
-                  !mountedRef.current ||
-                  logicalLoadOwner.sourceIdentity !== sourceIdentity ||
-                  logicalLoadOwner.settled
-                ) {
-                  return;
-                }
+                if (!isCurrentLoad() || logicalLoadOwner.settled) return;
                 const loadedBytes = Number(event.loaded);
                 const totalBytes = Number(event.total);
                 const previousMaximum = loadMetricsRef.current.maxLoadedBytes ?? 0;
@@ -2383,13 +2324,7 @@ function PreviewPage({
               viewport={currentRegion.viewport}
               onSourceSize={(event) => {
                 const nextResolution = event.nativeEvent;
-                if (
-                  !mountedRef.current ||
-                  !activeRef.current ||
-                  logicalLoadOwner.sourceIdentity !== sourceIdentity ||
-                  nextResolution.width <= 0 ||
-                  nextResolution.height <= 0
-                ) {
+                if (!isActiveLoad() || nextResolution.width <= 0 || nextResolution.height <= 0) {
                   return;
                 }
                 setResolution(nextResolution);
@@ -2405,45 +2340,14 @@ function PreviewPage({
             <CompatibleSvgDocumentView
               key={`${activeAnimatedArtifact.requestIdentity}:${retryVersion}`}
               artifact={activeAnimatedArtifact}
-              style={[
-                StyleSheet.absoluteFill,
-                readySvgViewIdentity === svgViewIdentity && (!animatedSvgZoomSuspended || !animatedSvgPosterReady)
-                  ? null
-                  : componentStyles.hiddenMedia
-              ]}
+              style={[StyleSheet.absoluteFill, showSvgDocument ? null : componentStyles.hiddenMedia]}
               onLoad={() => {
-                if (!mountedRef.current || !activeRef.current || logicalLoadOwner.sourceIdentity !== sourceIdentity) {
-                  return;
-                }
+                if (!isActiveLoad()) return;
                 setSvgPresentation((current) => ({ ...current, viewIdentity: svgViewIdentity }));
                 settleLoaded(true);
               }}
-              onError={() => {
-                if (!mountedRef.current || !activeRef.current || logicalLoadOwner.sourceIdentity !== sourceIdentity) {
-                  return;
-                }
-                setSvgPresentation((current) => ({
-                  ...current,
-                  exitedViewIdentity: svgViewIdentity,
-                  viewIdentity: ''
-                }));
-                settleFailure(true, 'fallback-error');
-              }}
-              onRenderProcessGone={() => {
-                if (!mountedRef.current || !activeRef.current || logicalLoadOwner.sourceIdentity !== sourceIdentity) {
-                  return;
-                }
-                setSvgPresentation((current) => ({
-                  ...current,
-                  exitedViewIdentity: svgViewIdentity,
-                  viewIdentity: ''
-                }));
-                if (!activeAnimatedArtifact.posterSource.uri || unavailableSvgPosterRef.current === svgPosterIdentity) {
-                  settleFailure(true, 'fallback-error');
-                } else if (displayedSvgPosterRef.current !== svgPosterIdentity) {
-                  waitForSvgPoster();
-                }
-              }}
+              onError={() => handleSvgExit('error')}
+              onRenderProcessGone={() => handleSvgExit('process-gone')}
             />
           </View>
         </View>

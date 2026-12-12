@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo } from 'react';
 import { useInfiniteQuery, useQuery, useQueryClient, type InfiniteData } from '@tanstack/react-query';
-import { LinuxDoCreditError, type LinuxDoCreditPage } from '@/domain/forum/linuxDoCredit';
+import { LinuxDoCreditError, type LinuxDoCreditEntry, type LinuxDoCreditPage } from '@/domain/forum/linuxDoCredit';
 import type { ReadGateway } from '@/sources/readGateway';
 import { cookieNamesFromHeader } from '@/platform/network/cookieHeaderNames';
 import { readManagedCookieHeader } from '@/platform/network/managedCookies';
@@ -37,25 +37,13 @@ export function useLinuxDoCredit({
   const plan = gateway.getReadPlan('linuxdo', 'account-data');
   const enabled = active && Boolean(userId && username) && plan.state === 'ready';
   const scope = plan.cacheScope;
-  const keys = useMemo(
-    () => ({
-      account: forumQueryKeys.accountData({
-        source: 'linuxdo',
-        kind: 'ldc-account',
-        userId,
-        sessionEpoch,
-        readPlanScope: scope
-      }),
-      transactions: forumQueryKeys.accountData({
-        source: 'linuxdo',
-        kind: 'ldc-transactions',
-        userId,
-        sessionEpoch,
-        readPlanScope: scope
-      })
-    }),
-    [userId, sessionEpoch, scope]
-  );
+  const keys = useMemo(() => {
+    const account = { source: 'linuxdo', userId, sessionEpoch, readPlanScope: scope } as const;
+    return {
+      account: forumQueryKeys.accountData({ ...account, kind: 'ldc-account' }),
+      transactions: forumQueryKeys.accountData({ ...account, kind: 'ldc-transactions' })
+    };
+  }, [userId, sessionEpoch, scope]);
   const current = useCommittedRef({ keys, enabled });
   const account = useQuery({
     queryKey: keys.account,
@@ -120,9 +108,10 @@ export function useLinuxDoCredit({
       (error.kind === 'disconnected' || error.kind === 'authorization-required' || error.kind === 'identity-mismatch'));
   const entries = useMemo(() => {
     if (blocked || !transactions) return [];
-    const unique = new Map(
-      (ledger.data?.pages ?? []).flatMap((page) => page.entries).map((entry) => [entry.id, entry])
-    );
+    const unique = new Map<string, LinuxDoCreditEntry>();
+    for (const page of ledger.data?.pages ?? []) {
+      for (const entry of page.entries) unique.set(entry.id, entry);
+    }
     return [...unique.values()];
   }, [blocked, transactions, ledger.data]);
   return {

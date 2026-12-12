@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  feedCategoryItems,
+  feedCategoriesBySource,
   feedDiscourseFilterItems,
   feedFilterItems,
   feedFilterLabel,
@@ -60,14 +60,16 @@ describe('Android feed category rail', () => {
 
   it('shows real source categories for a single source feed', () => {
     expect(shouldUseReadingFilter('yaohuo')).toBe(false);
-    expect(feedCategoryItems(categories, 'yaohuo')).toEqual([
+    expect(feedCategoriesBySource(categories).get('yaohuo')).toEqual([
       { value: '', label: '全部' },
       { value: '177', label: '妖火茶馆' }
     ]);
   });
 
   it('does not leak categories across sources', () => {
-    expect(feedCategoryItems(categories, 'nodeseek')).toEqual([
+    const groups = feedCategoriesBySource(categories);
+    expect(groups.get('linuxdo')).toEqual([{ value: '', label: '全部' }]);
+    expect(groups.get('nodeseek')).toEqual([
       { value: '', label: '全部' },
       { value: 'daily', label: '日常' }
     ]);

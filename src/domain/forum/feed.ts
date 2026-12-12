@@ -1,7 +1,8 @@
 import type { ReaderMembership } from '@/domain/reader/readerRecordState';
 import { categoryKey, topicKey } from '@/domain/reader/readerData';
 import type { Category, Reply, Topic } from './models';
-import { accessRequirementLevelValue, accessRequirementSpecificity, sourceLabel } from './presentation';
+import { shouldUpdateAccessRequirement } from './accessRequirements';
+import { sourceLabel } from './presentation';
 import { isTopicVisited } from './topicListItemState';
 import type { DiscourseVisitedState } from './discourseReading';
 import { sortTopicsByTime } from './html';
@@ -10,34 +11,6 @@ import { sha256Hex } from '@/domain/network/sha256';
 export type ReadingFilter = 'all' | 'unread' | 'read' | 'favorite';
 export type SearchSort = 'relevance' | 'time';
 export type LibraryTab = 'favorites' | 'users' | 'history';
-
-export interface SearchExpression {
-  include: string[];
-  exclude: string[];
-}
-
-export function parseSearchExpression(query: string): SearchExpression {
-  const include: string[] = [];
-  const exclude: string[] = [];
-  for (const part of query.trim().split(/\s+/).filter(Boolean)) {
-    if (part.startsWith('-') && part.length > 1) {
-      exclude.push(part.slice(1).toLowerCase());
-    } else {
-      include.push(part);
-    }
-  }
-  return { include, exclude };
-}
-
-export function searchExpressionText(topic: Topic) {
-  const account = topic.source === 'linuxdo' ? topic.authorId || '' : '';
-  return `${topic.title} ${topic.excerpt || ''} ${topic.author || ''} ${topic.category || ''} ${account}`;
-}
-
-export function positiveSearchQuery(query: string) {
-  const expression = parseSearchExpression(query);
-  return expression.exclude.length ? expression.include.join(' ') : query;
-}
 
 export function applyFeedFilter(
   items: Topic[],
@@ -57,89 +30,83 @@ export function applyFeedFilter(
   return items;
 }
 
-function shouldUseIncomingAccessRequirement(current: Topic['accessRequirement'], incoming: Topic['accessRequirement']) {
-  if (!incoming) {
-    return false;
-  }
-  if (!current) {
-    return true;
-  }
-  const currentSpecificity = accessRequirementSpecificity(current);
-  const incomingSpecificity = accessRequirementSpecificity(incoming);
-  if (incomingSpecificity > currentSpecificity) {
-    return true;
-  }
-  if (incomingSpecificity < currentSpecificity) {
-    return false;
-  }
-  if (current.type === 'level' && incoming.type === 'level') {
-    const currentLevel = accessRequirementLevelValue(current);
-    const incomingLevel = accessRequirementLevelValue(incoming);
-    if (currentLevel !== incomingLevel) {
-      if (!currentLevel) {
-        return Boolean(incomingLevel);
-      }
-      if (!incomingLevel) {
-        return false;
-      }
-      return incomingLevel > currentLevel;
-    }
-  }
-  return current.label !== incoming.label || current.detail !== incoming.detail;
+function duplicateExternalUrlKey(topic: Topic) {
+  return /\/(?:topic|t)\//i.test(topic.url) ? '' : topic.url.trim().toLowerCase();
 }
 
-export function mergeTopics(current: Topic[], incoming: Topic[]) {
-  const seen = new Set<string>();
-  const indexByKey = new Map<string, number>();
-  const indexByExternalUrl = new Map<string, number>();
-  const next = [...current];
-  current.forEach((topic, index) => {
-    const key = topicKey(topic);
-    seen.add(key);
-    if (!indexByKey.has(key)) indexByKey.set(key, index);
-    const urlKey = duplicateExternalUrlKey(topic);
-    if (urlKey) indexByExternalUrl.set(urlKey, index);
-  });
-  for (const topic of incoming) {
-    const key = topicKey(topic);
-    if (!seen.has(key)) {
-      const urlKey = duplicateExternalUrlKey(topic);
-      const existingIndex = urlKey ? indexByExternalUrl.get(urlKey) : undefined;
-      const existing = existingIndex === undefined ? undefined : next[existingIndex];
-      if (existing && existing.source !== topic.source) {
-        const updated = {
-          ...existing,
-          duplicateSources: Array.from(new Set([...(existing.duplicateSources || []), sourceLabel(topic.source)]))
-        };
-        next[existingIndex!] = updated;
-        seen.add(key);
+// Use a fresh index for one projection. A null position marks a cross-site link
+// folded into another topic: later copies must not change that topic's access.
+export class TopicMerge {
+  readonly items: Topic[];
+  private readonly positions = new Map<Topic['source'], Map<string, number | null>>();
+  private readonly externalLinks = new Map<string, number>();
+
+  constructor(retained: readonly Topic[] = []) {
+    this.items = [...retained];
+    // Existing hits keep their positions, including multiple matches for a single topic.
+    retained.forEach((topic, index) => {
+      const ids = this.idsFor(topic.source);
+      if (!ids.has(topic.id)) ids.set(topic.id, index);
+      const url = duplicateExternalUrlKey(topic);
+      if (url) this.externalLinks.set(url, index);
+    });
+  }
+
+  private idsFor(source: Topic['source']) {
+    let ids = this.positions.get(source);
+    if (!ids) {
+      ids = new Map();
+      this.positions.set(source, ids);
+    }
+    return ids;
+  }
+
+  append(page: readonly Topic[]) {
+    for (const topic of page) {
+      const ids = this.idsFor(topic.source);
+      const index = ids.get(topic.id);
+      if (index !== undefined) {
+        if (
+          index !== null &&
+          shouldUpdateAccessRequirement(this.items[index].accessRequirement, topic.accessRequirement)
+        ) {
+          this.items[index] = { ...this.items[index], accessRequirement: topic.accessRequirement };
+        }
         continue;
       }
-      seen.add(key);
-      indexByKey.set(key, next.length);
-      if (urlKey) indexByExternalUrl.set(urlKey, next.length);
-      next.push(topic);
-    } else if (topic.accessRequirement) {
-      const index = indexByKey.get(key);
-      if (
-        index !== undefined &&
-        shouldUseIncomingAccessRequirement(next[index].accessRequirement, topic.accessRequirement)
-      ) {
-        next[index] = {
-          ...next[index],
-          accessRequirement: topic.accessRequirement
-        };
+
+      const url = duplicateExternalUrlKey(topic);
+      const linked = url ? this.externalLinks.get(url) : undefined;
+      if (linked !== undefined && this.items[linked].source !== topic.source) {
+        const existing = this.items[linked];
+        const labels = new Set(existing.duplicateSources);
+        labels.add(sourceLabel(topic.source));
+        this.items[linked] = { ...existing, duplicateSources: [...labels] };
+        ids.set(topic.id, null);
+        continue;
       }
+
+      ids.set(topic.id, this.items.length);
+      if (url) this.externalLinks.set(url, this.items.length);
+      this.items.push(topic);
     }
   }
-  return next;
-}
-function duplicateExternalUrlKey(topic: Topic) {
-  const key = topic.url.trim().toLowerCase();
-  if (!key || key.includes('/topic/') || key.includes('/t/')) {
-    return '';
+
+  update(topic: Topic, combine: (current: Topic, incoming: Topic) => Topic) {
+    const index = this.positions.get(topic.source)?.get(topic.id);
+    if (index == null) return false;
+    const current = this.items[index];
+    const next = combine(current, topic);
+    if (current === next) return false;
+    this.items[index] = next;
+    return true;
   }
-  return key;
+}
+
+export function mergeTopics(current: readonly Topic[], incoming: readonly Topic[]) {
+  const merged = new TopicMerge(current);
+  merged.append(incoming);
+  return merged.items;
 }
 
 export function sortFeedTopicsByTime(items: Topic[]) {
@@ -171,16 +138,18 @@ export function balanceTopicsBySource(items: Topic[]) {
   return balanced;
 }
 
-export function mergeCategories(base: Category[], extra: Category[]) {
+export function mergeCategories(...groups: readonly Category[][]) {
   const seen = new Set<string>();
-  return [...base, ...extra].filter((category) => {
-    const key = categoryKey(category);
-    if (seen.has(key)) {
-      return false;
+  const merged: Category[] = [];
+  for (const group of groups) {
+    for (const category of group) {
+      const key = categoryKey(category);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(category);
     }
-    seen.add(key);
-    return true;
-  });
+  }
+  return merged;
 }
 
 const replyBodyHashes = new WeakMap<Reply, { html: string; hash: string }>();

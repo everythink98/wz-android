@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { WebView, WebViewMessageEvent } from 'react-native-webview';
 import type {
   AuthSurfaceCloseReason,
@@ -12,6 +12,7 @@ import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAg
 import { nativeSecureRandomHex } from '@/platform/android/secureRandom';
 import { isLinuxDoCreditAuthMessage } from '@/platform/network/linuxDoCreditAuthScript';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
+import { initializeRef } from '@/ui/hooks/initializeRef';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 
 type CreditAuthMode = 'manual' | 'silent';
@@ -92,13 +93,14 @@ export function useLinuxDoCreditAuthController({
   surfaceVisible: boolean;
 }) {
   const webViewRef = useRef<WebView>(null);
-  const authRef = useRef<CreditAuthState>({
+  const authRef = useRef<CreditAuthState>(null);
+  initializeRef(authRef, () => ({
     opening: { phase: 'idle' },
     closing: { phase: 'idle' },
     attempt: { phase: 'unattempted' },
     revision: 0,
     manualIntent: 0
-  });
+  }));
   const screenActiveRef = useCommittedRef(screenActive);
   const appActiveRef = useCommittedRef(appActive);
   const [generation, setGeneration] = useState(0);
@@ -343,11 +345,8 @@ export function useLinuxDoCreditAuthController({
     },
     []
   );
-  return {
-    open,
-    connectSilently,
-    busy,
-    panel: {
+  const panel = useMemo(
+    () => ({
       close,
       document: preparation.phase === 'prepared' ? preparation.document : null,
       error: preparation.phase === 'failed' ? preparation.error : '',
@@ -358,6 +357,8 @@ export function useLinuxDoCreditAuthController({
       webViewRef,
       handleMessage,
       failSilent
-    }
-  };
+    }),
+    [close, failSilent, generation, handleMessage, preparation, retry, surfaceVisible]
+  );
+  return { open, connectSilently, busy, panel };
 }

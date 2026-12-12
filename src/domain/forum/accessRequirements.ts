@@ -125,35 +125,28 @@ function normalizeAccessRequirement(value: unknown): AccessRequirement | undefin
   return detected?.type === 'level' ? detected : { type, label, detail };
 }
 
+// A stricter requirement wins. The caller decides which wording to keep on a tie.
+export function compareAccessRequirements(left?: AccessRequirement, right?: AccessRequirement) {
+  if (left === right) return 0;
+  if (left?.type !== 'level' || right?.type !== 'level') {
+    return accessRequirementSpecificity(left) - accessRequirementSpecificity(right);
+  }
+  const a = accessRequirementLevelValue(left);
+  const b = accessRequirementLevelValue(right);
+  return a === b ? 0 : a > b ? 1 : -1;
+}
+
+export function shouldUpdateAccessRequirement(current?: AccessRequirement, incoming?: AccessRequirement) {
+  if (!incoming) return false;
+  if (!current) return true;
+  const priority = compareAccessRequirements(incoming, current);
+  return priority === 0 ? current.label !== incoming.label || current.detail !== incoming.detail : priority > 0;
+}
+
 function preferredAccessRequirement(current: AccessRequirement | undefined, candidate: AccessRequirement | undefined) {
-  if (!candidate) {
-    return current;
-  }
-  if (!current) {
-    return candidate;
-  }
-  const currentRank = accessRequirementSpecificity(current);
-  const candidateRank = accessRequirementSpecificity(candidate);
-  if (candidateRank > currentRank) {
-    return candidate;
-  }
-  if (candidateRank < currentRank) {
-    return current;
-  }
-  if (current.type === 'level' && candidate.type === 'level') {
-    const currentLevel = accessRequirementLevelValue(current);
-    const candidateLevel = accessRequirementLevelValue(candidate);
-    if (candidateLevel !== currentLevel) {
-      if (!currentLevel) {
-        return candidateLevel ? candidate : current;
-      }
-      if (!candidateLevel) {
-        return current;
-      }
-      return candidateLevel > currentLevel ? candidate : current;
-    }
-  }
-  if (candidate.type === 'level' && candidate.detail && candidate.detail !== current.detail) {
+  const priority = compareAccessRequirements(candidate, current);
+  if (priority !== 0) return priority > 0 ? candidate : current;
+  if (candidate?.type === 'level' && candidate.detail && candidate.detail !== current?.detail) {
     return candidate;
   }
   return current;

@@ -1,39 +1,18 @@
 import { StyleSheet, StatusBar as NativeStatusBar } from 'react-native';
 import {
-  createUiFontSizer,
+  createUiTypography,
   readerRadii,
   type ReaderStyleSettings,
   type ReaderTheme,
-  fontFamilyValue,
   textSizeStyle
 } from '@/ui/theme/tokens';
 
 export function createFeedStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const appFontFamily = fontFamilyValue(settings.uiFontFamily);
-  const fontSize = createUiFontSizer(settings);
+  const ui = createUiTypography(settings);
   return StyleSheet.create({
-    actions: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      flexWrap: 'wrap',
-      gap: 8
-    },
     content: {
       flex: 1,
       backgroundColor: theme.surface
-    },
-    errorBox: {
-      gap: 8,
-      backgroundColor: theme.surface2,
-      borderColor: theme.line,
-      borderRadius: readerRadii.surface,
-      borderWidth: StyleSheet.hairlineWidth,
-      padding: 12
-    },
-    errorText: {
-      color: theme.danger,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(13), fontSize(19))
     },
     feedFloatingActions: {
       position: 'absolute',
@@ -69,7 +48,7 @@ export function createFeedStyles(theme: ReaderTheme, settings: ReaderStyleSettin
     feedSourceTab: { width: 'auto', minHeight: 48, padding: 0, paddingBottom: 6, justifyContent: 'center' },
     feedSourceLabel: {
       margin: 0,
-      fontFamily: appFontFamily,
+      fontFamily: ui.fontFamily,
       ...textSizeStyle(Math.round(14 * settings.uiFontScale)),
       fontWeight: '600',
       textAlign: 'center'
@@ -119,11 +98,11 @@ export function createFeedStyles(theme: ReaderTheme, settings: ReaderStyleSettin
     linuxDoFilterButtonText: {
       flexShrink: 1,
       color: theme.dark ? theme.primary : theme.primaryStrong,
-      fontFamily: appFontFamily,
-      fontSize: fontSize(12),
+      fontFamily: ui.fontFamily,
+      fontSize: ui.size(12),
       fontWeight: '500',
       includeFontPadding: false,
-      lineHeight: fontSize(17)
+      lineHeight: ui.size(17)
     },
     linuxDoFilterMenu: {
       position: 'absolute',
@@ -138,9 +117,7 @@ export function createFeedStyles(theme: ReaderTheme, settings: ReaderStyleSettin
       elevation: 3
     },
     linuxDoFilterMenuSectionText: {
-      color: theme.muted,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(11)),
+      ...ui.text(theme.muted, 11),
       fontWeight: '600',
       letterSpacing: 0,
       paddingHorizontal: 12,
@@ -162,15 +139,11 @@ export function createFeedStyles(theme: ReaderTheme, settings: ReaderStyleSettin
       paddingVertical: 14
     },
     pageErrorText: {
-      color: theme.danger,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(13), fontSize(19)),
+      ...ui.text(theme.danger, 13, 19),
       textAlign: 'center'
     },
     endOfListText: {
-      color: theme.muted,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(12), fontSize(17)),
+      ...ui.text(theme.muted, 12, 17),
       paddingVertical: 18,
       textAlign: 'center'
     }

@@ -18,7 +18,7 @@ export const DISCOURSE_AUTH_REDIRECT_URL = 'discourse://auth_redirect';
 export const LINUXDO_USER_API_CLIENT_ID = 'wz-reader-android-linuxdo';
 export const LINUXDO_USER_API_APPLICATION_NAME = '阅坛';
 export const LINUXDO_USER_API_SCOPES = 'one_time_password';
-export const LINUXDO_OTP_KEY_ALIAS_PREFIX = 'wz_linuxdo_otp_rsa_';
+const LINUXDO_OTP_KEY_ALIAS_PREFIX = 'wz_linuxdo_otp_rsa_';
 
 const MAX_ENCRYPTED_PARAM_LENGTH = 8192;
 const ENCRYPTED_BASE64_PATTERN = /^[A-Za-z0-9+/_-]+={0,2}$/;
@@ -26,7 +26,7 @@ const HEX_OTP_PATTERN = /^[0-9a-f]{16,128}$/i;
 const ATTEMPT_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
 const DEFAULT_REVOKE_TIMEOUT_MS = 10_000;
 
-export type UserApiKeyCryptoDecryptedCallback = {
+type UserApiKeyCryptoDecryptedCallback = {
   payloadJson: string;
   otp: string;
 };

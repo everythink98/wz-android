@@ -5,6 +5,16 @@ import org.junit.Test
 
 class ForumReplacementRangeMatcherTest {
   @Test
+  fun `plain text must match exactly and equal text cannot excuse overlapping spans`() {
+    assertEquals(ForumReplacementRangeMatch.Unique(emptyList()), matchForumReplacementRanges("a", emptyList(), "a"))
+    assertEquals(ForumReplacementRangeMatch.NoMatch, matchForumReplacementRanges("a", emptyList(), "b"))
+    assertEquals(
+      ForumReplacementRangeMatch.NoMatch,
+      matchForumReplacementRanges("abc", listOf(ForumRemovedTextRange(0, 2), ForumRemovedTextRange(1, 3)), "abc")
+    )
+  }
+
+  @Test
   fun `keeps Unicode emoji ReplacementSpan while removing inline media placeholder`() {
     val emoji = "\uD83D\uDE00"
     assertEquals(

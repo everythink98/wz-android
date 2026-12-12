@@ -5,12 +5,6 @@ import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from
 import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { getReadNetworkRuntimeSnapshot, publishReadNetworkRuntimeRotation } from './readNetworkRuntime';
 
-export {
-  buildProxyApplyFingerprint,
-  buildProxyScopeFingerprint,
-  getNetworkProxyScopeKey
-} from '@/domain/network/proxyScope';
-
 export const NETWORK_PROXY_STORAGE_KEY = 'network-proxy-settings';
 export const MAX_NETWORK_PROXY_PROFILES = 10;
 
@@ -24,7 +18,7 @@ type ReadNetworkRuntimeRecoveryResult = {
   canceledRunning: number;
 };
 
-export type ReadNetworkGenerationLease = {
+type ReadNetworkGenerationLease = {
   retained: boolean;
   generation: number;
 };

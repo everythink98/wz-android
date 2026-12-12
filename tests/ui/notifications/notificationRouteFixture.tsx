@@ -188,6 +188,34 @@ export type FocusTestStackParamList = {
 
 export const FocusTestStack = createNativeStackNavigator<FocusTestStackParamList>();
 
+export function detailNavigation(isFocused = () => true) {
+  return { navigate: jest.fn(), setParams: jest.fn(), isFocused };
+}
+
+export function notificationDetailTree(
+  runtime: NotificationRouteRuntimeValue,
+  {
+    notification,
+    identityKey,
+    key = 'notification-detail',
+    navigation = { navigate: jest.fn(), setParams: jest.fn() }
+  }: FocusTestStackParamList['NotificationDetail'] & {
+    key?: string;
+    navigation?: { navigate: jest.Mock; setParams?: jest.Mock; setOptions?: jest.Mock; isFocused?: () => boolean };
+  }
+) {
+  return (
+    <NotificationRouteRuntimeProvider value={runtime}>
+      <NavigationContainer>
+        <NotificationDetailRoute
+          navigation={navigation as never}
+          route={{ key, name: 'NotificationDetail', params: { notification, identityKey } }}
+        />
+      </NavigationContainer>
+    </NotificationRouteRuntimeProvider>
+  );
+}
+
 export function linuxDoDetailTree(
   runtime: NotificationRouteRuntimeValue,
   item: ForumNotification,

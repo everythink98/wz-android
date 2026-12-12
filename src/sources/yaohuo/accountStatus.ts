@@ -46,8 +46,7 @@ async function enrichYaohuoAccountName(user: UserIdentity, fetcher: Fetcher, sig
   const topicAuthor = parseYaohuoListDocument(parseHtml(topicPage.html), topicPage.html, {
     limit: 30,
     page: 1,
-    allowEmpty: true,
-    url: topicPage.url
+    allowEmpty: true
   }).items.find((topic) => topic.author && topic.author !== user.id)?.author;
   return topicAuthor ? { ...profile, username: topicAuthor, displayName: topicAuthor } : profile;
 }

@@ -242,11 +242,31 @@ function importedModuleSpecifiers(sourceFile) {
   return [...specifiers];
 }
 
-function domainIoIssues(sourceFile, relativeFile) {
+function isGlobalReference(node, checker) {
+  const parent = node.parent;
+  const isGlobalObject = (value) =>
+    value &&
+    ts.isIdentifier(value) &&
+    ['globalThis', 'global', 'window', 'self'].includes(value.text) &&
+    !checker.getSymbolAtLocation(value)?.declarations?.length;
+  if (ts.isPropertyAccessExpression(parent) && parent.name === node) return isGlobalObject(parent.expression);
+  if (ts.isBindingElement(parent) && (parent.propertyName ?? parent.name) === node) {
+    const declaration = parent.parent.parent;
+    return isGlobalObject(declaration.initializer);
+  }
+  const symbol = ts.isShorthandPropertyAssignment(parent)
+    ? checker.getShorthandAssignmentValueSymbol(parent)
+    : checker.getSymbolAtLocation(node);
+  return !symbol?.declarations?.length;
+}
+
+function domainIoIssues(sourceFile, relativeFile, checker) {
   if (!relativeFile.startsWith('domain/')) return [];
   const globals = new Set();
   const visit = (node) => {
-    if (ts.isIdentifier(node) && FORBIDDEN_DOMAIN_IO_GLOBALS.has(node.text)) globals.add(node.text);
+    if (ts.isIdentifier(node) && FORBIDDEN_DOMAIN_IO_GLOBALS.has(node.text) && isGlobalReference(node, checker)) {
+      globals.add(node.text);
+    }
     ts.forEachChild(node, visit);
   };
   visit(sourceFile);
@@ -914,42 +934,77 @@ function rawAccountCapabilityProjectionIssues(sourceFile, fromFile) {
   return issues;
 }
 
-function behaviorTestSourceReadIssues(projectRoot) {
-  const issues = [];
-  for (const relativeDirectory of ['tests/integration', 'tests/ui']) {
-    const directory = path.join(projectRoot, relativeDirectory);
-    for (const filePath of listCodeFiles(directory)) {
-      const sourceText = readFileSync(filePath, 'utf8');
-      const sourceFile = ts.createSourceFile(
-        filePath,
-        sourceText,
-        ts.ScriptTarget.Latest,
-        true,
-        filePath.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS
-      );
-      const importsProductionSource = sourceFile.statements.some((statement) => {
-        if (!ts.isImportDeclaration(statement) || !ts.isStringLiteralLike(statement.moduleSpecifier)) return false;
-        if (!['fs', 'fs/promises', 'node:fs', 'node:fs/promises'].includes(statement.moduleSpecifier.text)) {
-          return false;
-        }
-        const bindings = statement.importClause?.namedBindings;
-        if (bindings && ts.isNamespaceImport(bindings)) return /\breadFile(?:Sync)?\b/.test(sourceText);
-        if (bindings && ts.isNamedImports(bindings)) {
-          return bindings.elements.some((element) =>
-            ['readFile', 'readFileSync'].includes(element.propertyName?.text || element.name.text)
-          );
-        }
-        return /\breadFile(?:Sync)?\b/.test(sourceText);
-      });
-      if (importsProductionSource) {
-        issues.push({
-          code: 'behavior-test-source-read',
-          message: `${path.relative(projectRoot, filePath).replaceAll('\\', '/')} 不得读取生产源码字符串证明行为`
-        });
-      }
+function isFixturePath(argument, filePath, projectRoot) {
+  if (!argument) return false;
+  let target;
+  if (ts.isStringLiteralLike(argument)) {
+    target = path.resolve(projectRoot, argument.text);
+  } else if (ts.isCallExpression(argument) && ts.isPropertyAccessExpression(argument.expression)) {
+    const method = argument.expression.name.text;
+    if (method !== 'join' && method !== 'resolve') return false;
+    const parts = argument.arguments.map((part) => {
+      if (ts.isStringLiteralLike(part)) return part.text;
+      if (ts.isIdentifier(part) && part.text === '__dirname') return path.dirname(filePath);
+    });
+    if (parts.includes(undefined)) return false;
+    target =
+      method === 'resolve' ? path.resolve(projectRoot, ...parts) : path.resolve(projectRoot, path.join(...parts));
+  }
+  return target && relativePath(projectRoot, target).startsWith('tests/fixtures/');
+}
+
+function readsOutsideFixtures(sourceFile, projectRoot, checker) {
+  const readers = new Set();
+  const namespaces = new Set();
+  const isReader = (name) => name === 'readFile' || name === 'readFileSync';
+  for (const statement of sourceFile.statements) {
+    if (!ts.isImportDeclaration(statement) || !/^(node:)?fs(\/promises)?$/.test(statement.moduleSpecifier.text))
+      continue;
+    const clause = statement.importClause;
+    if (clause?.name) namespaces.add(checker.getSymbolAtLocation(clause.name));
+    const bindings = clause?.namedBindings;
+    if (!bindings) continue;
+    if (ts.isNamespaceImport(bindings)) {
+      namespaces.add(checker.getSymbolAtLocation(bindings.name));
+      continue;
+    }
+    for (const element of bindings.elements) {
+      const imported = element.propertyName?.text ?? element.name.text;
+      if (isReader(imported)) readers.add(checker.getSymbolAtLocation(element.name));
+      if (imported === 'promises') namespaces.add(checker.getSymbolAtLocation(element.name));
     }
   }
-  return issues;
+  const referencesReader = (node) => {
+    if (ts.isIdentifier(node)) return readers.has(checker.getSymbolAtLocation(node));
+    if (!ts.isPropertyAccessExpression(node) || !isReader(node.name.text)) return false;
+    const owner = node.expression;
+    const root = ts.isPropertyAccessExpression(owner) && owner.name.text === 'promises' ? owner.expression : owner;
+    return namespaces.has(checker.getSymbolAtLocation(root));
+  };
+  const visit = (node) => {
+    if (ts.isImportDeclaration(node)) return;
+    if (referencesReader(node)) {
+      const call = node.parent;
+      if (
+        !ts.isCallExpression(call) ||
+        call.expression !== node ||
+        !isFixturePath(call.arguments[0], sourceFile.fileName, projectRoot)
+      )
+        return true;
+    }
+    return ts.forEachChild(node, visit);
+  };
+  return visit(sourceFile);
+}
+
+function behaviorTestSourceReadIssues(projectRoot, files, program) {
+  const checker = program.getTypeChecker();
+  return files
+    .filter((file) => readsOutsideFixtures(program.getSourceFile(file), projectRoot, checker))
+    .map((file) => ({
+      code: 'behavior-test-source-read',
+      message: `${relativePath(projectRoot, file)} 不得读取生产源码字符串证明行为`
+    }));
 }
 
 function isInternalSpecifier(specifier) {
@@ -1080,7 +1135,7 @@ function dependencyIssue(fromFile, toFile) {
   return null;
 }
 
-export function findDependencyCycles(graph) {
+function findDependencyCycles(graph) {
   let nextIndex = 0;
   const indices = new Map();
   const lowLinks = new Map();
@@ -1159,11 +1214,30 @@ export function analyzeArchitecture(srcDir) {
   }
 
   const files = listCodeFiles(resolvedSrcDir);
+  const projectRoot = path.dirname(resolvedSrcDir);
+  const behaviorReaders = ['tests/integration', 'tests/ui']
+    .flatMap((directory) => listCodeFiles(path.join(projectRoot, directory)))
+    .filter((file) => /\breadFile(?:Sync)?\b/.test(readFileSync(file, 'utf8')));
+  // Bind local names without loading ambient network globals or following imports.
+  const program = ts.createProgram(
+    [...files.filter((file) => relativePath(resolvedSrcDir, file).startsWith('domain/')), ...behaviorReaders],
+    {
+      noLib: true,
+      noResolve: true,
+      types: [],
+      allowJs: true,
+      target: ts.ScriptTarget.Latest,
+      moduleDetection: ts.ModuleDetectionKind.Force
+    }
+  );
+  const checker = program.getTypeChecker();
   const filesByPath = new Map(files.map((file) => [normalizedPath(file), file]));
   const graph = new Map(files.map((file) => [relativePath(resolvedSrcDir, file), new Set()]));
 
   for (const file of files) {
-    const sourceFile = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
+    const sourceFile =
+      program.getSourceFile(file) ??
+      ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
     const fromFile = relativePath(resolvedSrcDir, file);
     if (/\/index\.(?:tsx?|cjs)$/.test(`/${fromFile}`)) {
       issues.push({ code: 'barrel', message: `禁止 barrel 文件：${fromFile}` });
@@ -1178,7 +1252,7 @@ export function analyzeArchitecture(srcDir) {
     issues.push(...rawAccountSessionIssues(sourceFile, fromFile));
     issues.push(...rawAccountCapabilityProjectionIssues(sourceFile, fromFile));
     issues.push(...accountSnapshotOwnershipIssues(sourceFile, fromFile));
-    issues.push(...domainIoIssues(sourceFile, fromFile));
+    issues.push(...domainIoIssues(sourceFile, fromFile, checker));
     issues.push(...productionOwnerAstIssues(sourceFile, fromFile));
     issues.push(...globalWebViewStateIssues(sourceFile, fromFile));
     for (const specifier of importedModuleSpecifiers(sourceFile)) {
@@ -1199,7 +1273,7 @@ export function analyzeArchitecture(srcDir) {
     }
   }
 
-  issues.push(...behaviorTestSourceReadIssues(path.dirname(resolvedSrcDir)));
+  issues.push(...behaviorTestSourceReadIssues(projectRoot, behaviorReaders, program));
   issues.push(...globalWebViewPluginIssues(path.dirname(resolvedSrcDir)));
 
   for (const cycle of findDependencyCycles(graph)) {

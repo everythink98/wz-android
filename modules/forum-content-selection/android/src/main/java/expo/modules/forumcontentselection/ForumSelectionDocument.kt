@@ -29,6 +29,18 @@ internal data class ForumSelectionRange(
   val end: ForumSelectionAnchor
 )
 
+private fun comparePositions(
+  left: ForumSelectionAnchor,
+  right: ForumSelectionAnchor,
+  leftRow: Int,
+  rightRow: Int
+): Int {
+  if (leftRow != rightRow) return leftRow.compareTo(rightRow)
+  if (left.ownerOrdinal != right.ownerOrdinal) return left.ownerOrdinal.compareTo(right.ownerOrdinal)
+  if (left.utf16Offset != right.utf16Offset) return left.utf16Offset.compareTo(right.utf16Offset)
+  return left.affinity.compareTo(right.affinity)
+}
+
 internal data class ForumOwnerSelectionSlice(
   val startOffset: Int,
   val startAffinity: ForumSelectionAffinity,
@@ -49,11 +61,6 @@ internal sealed interface ForumSelectionUpdate {
   data class Invalid(val failure: ForumSelectionFailure) : ForumSelectionUpdate
 }
 
-private data class CopySegment(
-  val kind: String,
-  val text: String
-)
-
 private data class CopyInsertion(
   val at: Int,
   val text: String
@@ -62,46 +69,41 @@ private data class CopyInsertion(
 private data class OwnerToken(
   val text: String,
   val tape: List<CopyInsertion>,
-  val trailing: List<CopySegment>
+  val trailing: String
 ) {
-  fun copySlice(
-    start: Int,
-    end: Int,
-    includeInsertionsAtStart: Boolean,
-    includeInsertionsAtEnd: Boolean
-  ): String {
-    if (start > end) return ""
-    return buildString {
-      var cursor = start
-      tape.forEach { insertion ->
-        if (insertion.at < start || insertion.at > end) return@forEach
-        if (insertion.at == start && !includeInsertionsAtStart) return@forEach
-        if (insertion.at == end && !includeInsertionsAtEnd) return@forEach
-        append(text, cursor, insertion.at)
-        append(insertion.text)
-        cursor = insertion.at
-      }
-      append(text, cursor, end)
+  fun appendSlice(
+    output: StringBuilder,
+    start: Int = 0,
+    end: Int = text.length,
+    includeInsertionsAtStart: Boolean = true,
+    includeInsertionsAtEnd: Boolean = true
+  ) {
+    if (start > end) return
+    var cursor = start
+    for (insertion in tape) {
+      if (insertion.at > end) break
+      if (insertion.at < start) continue
+      if (insertion.at == start && !includeInsertionsAtStart) continue
+      if (insertion.at == end && !includeInsertionsAtEnd) continue
+      output.append(text, cursor, insertion.at)
+      output.append(insertion.text)
+      cursor = insertion.at
     }
+    output.append(text, cursor, end)
   }
-
-  fun trailingText(): String = trailing.joinToString(separator = "") { it.text }
-
-  fun fullCopyText(): String = copySlice(
-    start = 0,
-    end = text.length,
-    includeInsertionsAtStart = true,
-    includeInsertionsAtEnd = true
-  ) + trailingText()
 }
 
 private data class SelectionToken(
-  val prefix: List<CopySegment>,
+  val prefix: String,
   val owners: List<OwnerToken>
 ) {
-  fun prefixText(): String = prefix.joinToString(separator = "") { it.text }
-
-  fun fullCopyText(): String = prefixText() + owners.joinToString(separator = "") { it.fullCopyText() }
+  fun appendTo(output: StringBuilder) {
+    output.append(prefix)
+    for (owner in owners) {
+      owner.appendSlice(output)
+      output.append(owner.trailing)
+    }
+  }
 }
 
 private data class ParsedRow(
@@ -112,12 +114,23 @@ private data class ParsedRow(
 internal class ForumSelectionDocument {
   private class CompiledDocument(
     val revision: String,
-    val definitions: List<ForumSelectionRowDefinition>,
-    val rows: List<ParsedRow>
+    val rows: List<ParsedRow>,
+    val rowIndexesByKey: Map<String, Int>,
+    val rowsByNativeId: Map<String, ForumSelectionRowDefinition>
   ) {
-    val rowsByKey = rows.associateBy { it.definition.rowKey }
-    val rowsByNativeId = rows.associateBy { it.definition.nativeId }
-    val rowIndexesByKey = rows.mapIndexed { index, row -> row.definition.rowKey to index }.toMap()
+    fun row(key: String): ParsedRow? = rowIndexesByKey[key]?.let { rows[it] }
+
+    fun matches(definitions: List<ForumSelectionRowDefinition>): Boolean =
+      rows.size == definitions.size && rows.indices.all { rows[it].definition == definitions[it] }
+
+    fun boundary(documentId: String, towardEnd: Boolean): ParsedRow? {
+      val indexes = if (towardEnd) rows.indices.reversed() else rows.indices
+      for (index in indexes) {
+        val row = rows[index]
+        if (row.definition.documentId == documentId && row.token.owners.isNotEmpty()) return row
+      }
+      return null
+    }
   }
 
   private sealed interface Selection {
@@ -127,9 +140,38 @@ internal class ForumSelectionDocument {
     data class All(override val range: ForumSelectionRange) : Selection
   }
 
+  // Keep the raw handle order for dragging. Highlighting and copying use the
+  // same document order, derived once when a validated selection changes.
+  private class SelectionBounds(document: CompiledDocument, raw: ForumSelectionRange) {
+    val range: ForumSelectionRange
+    val firstRow: Int
+    val lastRow: Int
+
+    init {
+      val start = document.rowIndexesByKey.getValue(raw.start.rowKey)
+      val end = document.rowIndexesByKey.getValue(raw.end.rowKey)
+      firstRow = minOf(start, end)
+      lastRow = maxOf(start, end)
+      range = if (comparePositions(raw.start, raw.end, start, end) <= 0) {
+        raw
+      } else {
+        ForumSelectionRange(raw.end, raw.start)
+      }
+    }
+
+    fun includes(row: Int, owner: Int): Boolean =
+      (row > firstRow || row == firstRow && owner >= range.start.ownerOrdinal) &&
+        (row < lastRow || row == lastRow && owner <= range.end.ownerOrdinal)
+
+    fun startIn(row: Int, owner: Int) = range.start.takeIf { row == firstRow && owner == it.ownerOrdinal }
+    fun endIn(row: Int, owner: Int) = range.end.takeIf { row == lastRow && owner == it.ownerOrdinal }
+  }
+
   private sealed interface DocumentState {
     data object Disabled : DocumentState
-    data class Ready(val document: CompiledDocument, val selection: Selection) : DocumentState
+    data class Ready(val document: CompiledDocument, val selection: Selection) : DocumentState {
+      val bounds = selection.range?.let { SelectionBounds(document, it) }
+    }
   }
   private var state: DocumentState = DocumentState.Disabled
 
@@ -141,33 +183,38 @@ internal class ForumSelectionDocument {
   }
 
   fun replace(nextRevision: String, nextDefinitions: List<ForumSelectionRowDefinition>): ForumSelectionUpdate {
-    val invalidIdentity = nextRevision.isBlank() || nextDefinitions.any {
-      it.documentId.isBlank() || it.rowKey.isBlank() || it.nativeId.isBlank()
-    }
-    if (invalidIdentity) return invalidate(ForumSelectionFailure.BlankIdentity)
-    if (nextDefinitions.distinctBy { it.rowKey }.size != nextDefinitions.size) {
-      return invalidate(ForumSelectionFailure.DuplicateRowKey)
-    }
-    if (nextDefinitions.distinctBy { it.nativeId }.size != nextDefinitions.size) {
-      return invalidate(ForumSelectionFailure.DuplicateNativeId)
-    }
     val current = (state as? DocumentState.Ready)?.document
-    if (current != null && current.revision == nextRevision &&
-        current.definitions.isNotEmpty() && current.definitions != nextDefinitions) {
-      return invalidate(ForumSelectionFailure.RevisionReused)
-    }
-    if (current != null && current.revision == nextRevision && current.definitions == nextDefinitions) {
+    if (current != null && current.revision == nextRevision && current.matches(nextDefinitions)) {
       return ForumSelectionUpdate.Applied
     }
 
+    if (nextRevision.isBlank()) return invalidate(ForumSelectionFailure.BlankIdentity)
+    val indexes = HashMap<String, Int>(nextDefinitions.size)
+    val nativeRows = HashMap<String, ForumSelectionRowDefinition>(nextDefinitions.size)
+    nextDefinitions.forEachIndexed { index, row ->
+      if (row.documentId.isBlank() || row.rowKey.isBlank() || row.nativeId.isBlank()) {
+        return invalidate(ForumSelectionFailure.BlankIdentity)
+      }
+      indexes[row.rowKey] = index
+      nativeRows[row.nativeId] = row
+    }
+    if (indexes.size != nextDefinitions.size) return invalidate(ForumSelectionFailure.DuplicateRowKey)
+    if (nativeRows.size != nextDefinitions.size) return invalidate(ForumSelectionFailure.DuplicateNativeId)
+    if (current != null && current.revision == nextRevision && current.rows.isNotEmpty()) {
+      return invalidate(ForumSelectionFailure.RevisionReused)
+    }
+
+    // An expanded quote can move many rows. Only identical rows keep their parsed content.
     val parsedRows = nextDefinitions.map { definition ->
+      val previous = current?.row(definition.rowKey)
+      if (previous?.definition == definition) return@map previous
       val token = SelectionTokenParser.parse(definition.selectionToken)
         ?: return invalidate(ForumSelectionFailure.InvalidSelectionToken)
       ParsedRow(definition, token)
     }
 
     state = DocumentState.Ready(
-      CompiledDocument(nextRevision, nextDefinitions.toList(), parsedRows),
+      CompiledDocument(nextRevision, parsedRows, indexes, nativeRows),
       Selection.Empty
     )
     return ForumSelectionUpdate.Applied
@@ -181,7 +228,7 @@ internal class ForumSelectionDocument {
   fun selection(): ForumSelectionRange? = (state as? DocumentState.Ready)?.selection?.range
 
   fun rowForNativeId(nativeId: String): ForumSelectionRowDefinition? =
-    (state as? DocumentState.Ready)?.document?.rowsByNativeId?.get(nativeId)?.definition
+    (state as? DocumentState.Ready)?.document?.rowsByNativeId?.get(nativeId)
 
   fun select(start: ForumSelectionAnchor, end: ForumSelectionAnchor): Boolean {
     val current = state as? DocumentState.Ready ?: return false
@@ -196,17 +243,13 @@ internal class ForumSelectionDocument {
     val current = state as? DocumentState.Ready ?: return false
     val selection = current.selection
     return (selection !is Selection.All || selection.range.start.documentId != documentId) &&
-      current.document.rows.any { it.definition.documentId == documentId && it.token.owners.isNotEmpty() }
+      current.document.boundary(documentId, towardEnd = false) != null
   }
 
   fun atDocumentBoundary(anchor: ForumSelectionAnchor, towardEnd: Boolean): Boolean {
-    val rows = (state as? DocumentState.Ready)?.document?.rows ?: return false
-    val row = if (towardEnd) rows.lastOrNull {
-      it.definition.documentId == anchor.documentId && it.token.owners.isNotEmpty()
-    } else rows.firstOrNull {
-      it.definition.documentId == anchor.documentId && it.token.owners.isNotEmpty()
-    }
-    return row != null && row.definition.rowKey == anchor.rowKey &&
+    val document = (state as? DocumentState.Ready)?.document ?: return false
+    val row = document.boundary(anchor.documentId, towardEnd) ?: return false
+    return row.definition.rowKey == anchor.rowKey &&
       anchor.ownerOrdinal == (if (towardEnd) row.token.owners.lastIndex else 0) &&
       anchor.utf16Offset == (if (towardEnd) row.token.owners.last().text.length else 0)
   }
@@ -214,10 +257,8 @@ internal class ForumSelectionDocument {
   fun selectAll(documentId: String): Boolean {
     val current = state as? DocumentState.Ready ?: return false
     val document = current.document
-    val selectableRows = document.rows.filter { it.definition.documentId == documentId && it.token.owners.isNotEmpty() }
-    if (selectableRows.isEmpty()) return false
-    val first = selectableRows.first()
-    val last = selectableRows.last()
+    val first = document.boundary(documentId, towardEnd = false) ?: return false
+    val last = document.boundary(documentId, towardEnd = true) ?: return false
     val start = ForumSelectionAnchor(
       documentId,
       document.revision,
@@ -241,7 +282,7 @@ internal class ForumSelectionDocument {
   }
 
   fun expectedOwnerTexts(documentId: String, rowKey: String): List<String>? =
-    (state as? DocumentState.Ready)?.document?.rowsByKey?.get(rowKey)
+    (state as? DocumentState.Ready)?.document?.row(rowKey)
     ?.takeIf { it.definition.documentId == documentId }
     ?.token
     ?.owners
@@ -268,103 +309,64 @@ internal class ForumSelectionDocument {
 
   fun selectedSlice(documentId: String, rowKey: String, ownerOrdinal: Int): ForumOwnerSelectionSlice? {
     val current = state as? DocumentState.Ready ?: return null
-    val normalized = current.selection.range?.let(::normalize) ?: return null
-    val owner = current.document.rowsByKey[rowKey]
-      ?.takeIf { it.definition.documentId == documentId }
-      ?.token
-      ?.owners
-      ?.getOrNull(ownerOrdinal) ?: return null
-    val outerStart = anchor(
-      documentId,
-      rowKey,
-      ownerOrdinal,
-      0,
-      ForumSelectionAffinity.Upstream
-    ) ?: return null
-    val outerEnd = anchor(
-      documentId,
-      rowKey,
-      ownerOrdinal,
-      owner.text.length,
-      ForumSelectionAffinity.Downstream
-    ) ?: return null
-    val sliceStart = if ((compareAnchors(normalized.start, outerStart) ?: return null) >= 0) normalized.start else outerStart
-    val sliceEnd = if ((compareAnchors(normalized.end, outerEnd) ?: return null) <= 0) normalized.end else outerEnd
-    if ((compareAnchors(sliceStart, sliceEnd) ?: return null) >= 0) return null
-    if (sliceStart.rowKey != rowKey || sliceStart.ownerOrdinal != ownerOrdinal ||
-      sliceEnd.rowKey != rowKey || sliceEnd.ownerOrdinal != ownerOrdinal) return null
-    return ForumOwnerSelectionSlice(
-      startOffset = sliceStart.utf16Offset,
-      startAffinity = sliceStart.affinity,
-      endOffset = sliceEnd.utf16Offset,
-      endAffinity = sliceEnd.affinity
-    )
+    val bounds = current.bounds ?: return null
+    if (bounds.range.start.documentId != documentId) return null
+    val index = current.document.rowIndexesByKey[rowKey] ?: return null
+    if (!bounds.includes(index, ownerOrdinal)) return null
+    val row = current.document.rows[index]
+    if (row.definition.documentId != documentId) return null
+    val owner = row.token.owners.getOrNull(ownerOrdinal) ?: return null
+    val start = bounds.startIn(index, ownerOrdinal)
+    val end = bounds.endIn(index, ownerOrdinal)
+    val startOffset = start?.utf16Offset ?: 0
+    val endOffset = end?.utf16Offset ?: owner.text.length
+    val startAffinity = start?.affinity ?: ForumSelectionAffinity.Upstream
+    val endAffinity = end?.affinity ?: ForumSelectionAffinity.Downstream
+    if (startOffset == endOffset && startAffinity >= endAffinity) return null
+    return ForumOwnerSelectionSlice(startOffset, startAffinity, endOffset, endAffinity)
   }
 
-  fun normalizedSelection(): ForumSelectionRange? = selection()?.let(::normalize)
+  fun normalizedSelection(): ForumSelectionRange? = (state as? DocumentState.Ready)?.bounds?.range
 
   fun actionableText(): String? = copySelection()?.takeIf { it.isNotEmpty() }
 
   fun copySelection(): String? {
     val current = state as? DocumentState.Ready ?: return null
     val rows = current.document.rows
-    val range = current.selection.range ?: return null
+    val bounds = current.bounds ?: return null
+    val range = bounds.range
     if (current.selection is Selection.All) {
-      return rows.asSequence()
-        .filter { it.definition.documentId == range.start.documentId }
-        .joinToString(separator = "") { it.token.fullCopyText() }
-    }
-    val normalized = normalize(range) ?: return null
-    if (normalized.start == normalized.end) return ""
-    val startRowIndex = rowIndex(normalized.start)
-    val endRowIndex = rowIndex(normalized.end)
-    if (startRowIndex < 0 || endRowIndex < startRowIndex) return null
-
-    return buildString {
-      for (rowIndex in startRowIndex..endRowIndex) {
-        val row = rows[rowIndex]
-        if (row.definition.documentId != normalized.start.documentId) return null
-        val startsHere = rowIndex == startRowIndex
-        val endsHere = rowIndex == endRowIndex
-        if (!startsHere || (normalized.start.ownerOrdinal == 0 && normalized.start.utf16Offset == 0 &&
-            normalized.start.affinity == ForumSelectionAffinity.Upstream)) {
-          append(row.token.prefixText())
-        }
-        row.token.owners.forEachIndexed { ownerIndex, owner ->
-          if (startsHere && ownerIndex < normalized.start.ownerOrdinal) return@forEachIndexed
-          if (endsHere && ownerIndex > normalized.end.ownerOrdinal) return@forEachIndexed
-          val sliceStart = if (startsHere && ownerIndex == normalized.start.ownerOrdinal) {
-            normalized.start.utf16Offset
-          } else {
-            0
-          }
-          val sliceEnd = if (endsHere && ownerIndex == normalized.end.ownerOrdinal) {
-            normalized.end.utf16Offset
-          } else {
-            owner.text.length
-          }
-          val startsAtThisOwner = startsHere && ownerIndex == normalized.start.ownerOrdinal
-          val endsAtThisOwner = endsHere && ownerIndex == normalized.end.ownerOrdinal
-          append(
-            owner.copySlice(
-              sliceStart,
-              sliceEnd,
-              includeInsertionsAtStart = !startsAtThisOwner ||
-                normalized.start.affinity == ForumSelectionAffinity.Upstream,
-              includeInsertionsAtEnd = !endsAtThisOwner ||
-                normalized.end.affinity == ForumSelectionAffinity.Downstream
-            )
-          )
-          val selectionContinues = rowIndex < endRowIndex || ownerIndex < normalized.end.ownerOrdinal
-          if (selectionContinues) append(owner.trailingText())
+      return buildString {
+        for (row in rows) {
+          if (row.definition.documentId == range.start.documentId) row.token.appendTo(this)
         }
       }
     }
-  }
+    if (range.start == range.end) return ""
 
-  private fun normalize(range: ForumSelectionRange): ForumSelectionRange? {
-    val comparison = compareAnchors(range.start, range.end) ?: return null
-    return if (comparison <= 0) range else ForumSelectionRange(range.end, range.start)
+    return buildString {
+      for (rowIndex in bounds.firstRow..bounds.lastRow) {
+        val row = rows[rowIndex]
+        if (row.definition.documentId != range.start.documentId) return null
+        if (rowIndex != bounds.firstRow || (range.start.ownerOrdinal == 0 && range.start.utf16Offset == 0 &&
+            range.start.affinity == ForumSelectionAffinity.Upstream)) {
+          append(row.token.prefix)
+        }
+        row.token.owners.forEachIndexed { ownerIndex, owner ->
+          if (!bounds.includes(rowIndex, ownerIndex)) return@forEachIndexed
+          val start = bounds.startIn(rowIndex, ownerIndex)
+          val end = bounds.endIn(rowIndex, ownerIndex)
+          owner.appendSlice(
+            this,
+            start = start?.utf16Offset ?: 0,
+            end = end?.utf16Offset ?: owner.text.length,
+            includeInsertionsAtStart = start?.affinity != ForumSelectionAffinity.Downstream,
+            includeInsertionsAtEnd = end?.affinity != ForumSelectionAffinity.Upstream
+          )
+          if (end == null) append(owner.trailing)
+        }
+      }
+    }
   }
 
   fun compareAnchors(left: ForumSelectionAnchor, right: ForumSelectionAnchor): Int? {
@@ -373,23 +375,19 @@ internal class ForumSelectionDocument {
     val leftRow = rowIndex(left)
     val rightRow = rowIndex(right)
     if (leftRow < 0 || rightRow < 0) return null
-    if (leftRow != rightRow) return leftRow.compareTo(rightRow)
-    if (left.ownerOrdinal != right.ownerOrdinal) return left.ownerOrdinal.compareTo(right.ownerOrdinal)
-    if (left.utf16Offset != right.utf16Offset) return left.utf16Offset.compareTo(right.utf16Offset)
-    return left.affinity.compareTo(right.affinity)
+    return comparePositions(left, right, leftRow, rightRow)
   }
 
   private fun rowIndex(anchor: ForumSelectionAnchor): Int {
     val document = (state as? DocumentState.Ready)?.document ?: return -1
-    val row = document.rowsByKey[anchor.rowKey] ?: return -1
-    if (row.definition.documentId != anchor.documentId) return -1
-    return document.rowIndexesByKey[anchor.rowKey] ?: -1
+    val index = document.rowIndexesByKey[anchor.rowKey] ?: return -1
+    return if (document.rows[index].definition.documentId == anchor.documentId) index else -1
   }
 
   private fun isValid(anchor: ForumSelectionAnchor): Boolean {
     val document = (state as? DocumentState.Ready)?.document ?: return false
     if (anchor.revision != document.revision || anchor.ownerOrdinal < 0 || anchor.utf16Offset < 0) return false
-    val row = document.rowsByKey[anchor.rowKey]?.takeIf {
+    val row = document.row(anchor.rowKey)?.takeIf {
       it.definition.documentId == anchor.documentId
     } ?: return false
     val owner = row.token.owners.getOrNull(anchor.ownerOrdinal) ?: return false
@@ -435,15 +433,15 @@ private object SelectionTokenParser {
     SelectionToken(prefix, owners)
   }.getOrNull()
 
-  private fun parseSegments(array: JSONArray): List<CopySegment>? {
+  private fun parseSegments(array: JSONArray): String? {
     if (array.length() > MAX_SEGMENTS) return null
-    return buildList(array.length()) {
+    if (array.length() == 0) return ""
+    return buildString {
       repeat(array.length()) { index ->
         val item = array.optJSONObject(index) ?: return null
         val kind = item.optStringStrict("kind") ?: return null
         if (kind != "media" && kind != "separator") return null
-        val text = item.optStringStrict("text") ?: return null
-        add(CopySegment(kind, text))
+        append(item.optStringStrict("text") ?: return null)
       }
     }
   }

@@ -22,7 +22,6 @@ import {
   getCustomLoginInlineProvider,
   getCustomLoginPrimaryButtonLabel,
   type CustomLoginState,
-  type TurnstileCaptchaPayload,
   type YaohuoCaptchaEngine
 } from '@/domain/session/customLoginMachine';
 import type { AuthNotice } from '@/domain/session/siteSessionPrompts';
@@ -30,14 +29,9 @@ import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
 import { MenuButton } from '@/ui/controls/ExpandableControls';
 import { AuthNoticeBox, LoadingState } from '@/ui/controls/FeedbackStates';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import {
-  createUiFontSizer,
-  fontFamilyValue,
-  textSizeStyle,
-  type ReaderStyleSettings,
-  type ReaderTheme
-} from '@/ui/theme/tokens';
-import { CaptchaOnlyWebView, type CaptchaOnlyError, type CaptchaOnlyErrorReason } from './CaptchaOnlyWebView';
+import { createUiTypography, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
+import { CaptchaOnlyWebView, type CaptchaOnlyErrorReason } from './CaptchaOnlyWebView';
+import type { CustomLoginController } from '../useCustomLoginController';
 import { LoginField, LoginFields, loginFormInsets, LoginVerificationOptions, toAuthNotice } from './LoginFormLayout';
 
 const REMOUNT_ERROR_REASONS = new Set<CaptchaOnlyErrorReason>([
@@ -60,8 +54,7 @@ type InlineWidgetStatus =
   | { kind: 'error'; reason: CaptchaOnlyErrorReason; message: string };
 
 function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const fontFamily = fontFamilyValue(settings.uiFontFamily);
-  const fontSize = createUiFontSizer(settings);
+  const ui = createUiTypography(settings);
   const accentColor = theme.dark ? theme.primary : theme.primaryStrong;
   return StyleSheet.create({
     container: {
@@ -91,9 +84,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     },
     savedCredentialText: {
       flex: 1,
-      color: theme.ink,
-      fontFamily,
-      ...textSizeStyle(fontSize(14), fontSize(20)),
+      ...ui.text(theme.ink, 14, 20),
       fontWeight: '500'
     },
     savedCredentialFillButton: {
@@ -104,9 +95,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       gap: 10
     },
     sectionLabel: {
-      color: theme.ink,
-      fontFamily,
-      ...textSizeStyle(fontSize(14), fontSize(20)),
+      ...ui.text(theme.ink, 14, 20),
       fontWeight: '600'
     },
     inlineCaptchaSlot: {
@@ -122,9 +111,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     },
     captchaStatusText: {
       flex: 1,
-      color: theme.muted,
-      fontFamily,
-      ...textSizeStyle(fontSize(13), fontSize(19))
+      ...ui.text(theme.muted, 13, 19)
     },
     captchaHintRow: {
       flexDirection: 'row',
@@ -134,9 +121,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     },
     captchaHintText: {
       flex: 1,
-      color: theme.muted,
-      fontFamily,
-      ...textSizeStyle(fontSize(13), fontSize(19))
+      ...ui.text(theme.muted, 13, 19)
     },
     captchaReadyText: {
       color: accentColor,
@@ -164,24 +149,16 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       gap: 2
     },
     otherMethodsHeading: {
-      color: theme.muted,
-      fontFamily,
-      ...textSizeStyle(fontSize(13), fontSize(18)),
+      ...ui.text(theme.muted, 13, 18),
       fontWeight: '500',
       marginBottom: 4
     },
     otpWaitContent: { gap: 10 },
     otpWaitTitle: {
-      color: theme.ink,
-      fontFamily,
-      ...textSizeStyle(fontSize(16)),
+      ...ui.text(theme.ink, 16),
       fontWeight: '600'
     },
-    otpWaitBody: {
-      color: theme.muted,
-      fontFamily,
-      ...textSizeStyle(fontSize(13), fontSize(19))
-    },
+    otpWaitBody: ui.text(theme.muted, 13, 19),
     otpWaitActions: {
       gap: 10
     },
@@ -197,81 +174,55 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
   });
 }
 
-type CustomLoginFormViewProps = {
-  state: CustomLoginState;
-  accountValue: string;
-  secretValue: string;
-  credentialSaved: boolean;
-  credentialFillPending?: boolean;
-  proxyEnabled: boolean;
-  browserOtpBlockMessage?: string;
-  webViewBlockMessage?: string;
-  inlineCaptchaNonce: string;
-  inlineCaptchaSiteKey?: string;
-  inlineCaptchaResetTrigger?: number;
-  mountInlineCaptcha: boolean;
-  onAccountChange: (value: string) => void;
-  onSecretChange: (value: string) => void;
-  onFillSavedCredential: () => void;
-  onSelectYaohuoEngine: (engine: YaohuoCaptchaEngine) => void;
-  onInlineCaptchaToken: (payload: TurnstileCaptchaPayload) => void;
-  onInlineCaptchaExpired: () => void;
-  onInlineCaptchaError?: (error: CaptchaOnlyError) => void;
-  onInlineCaptchaReset?: () => void;
-  onInlineCaptchaMount?: () => () => void;
-  onSubmit: () => void;
-  onStartBrowserOtp?: () => void;
-  onReopenBrowserOtp?: () => void;
-  onSwitchBrowserOtpToGitHub?: () => void;
-  onCancelBrowserOtpWait?: () => void;
-  onStartGitHubOAuth?: () => void;
-  onOpenLegacyWebView: () => void;
-  onConfirmAmbiguousAccount?: () => void;
-  onRetryAmbiguousAccount?: () => void;
-};
+type LoginForm = Pick<
+  CustomLoginController,
+  | 'accountValue'
+  | 'secretValue'
+  | 'credentialSaved'
+  | 'credentialFillBusy'
+  | 'proxyEnabled'
+  | 'browserOtpBlockMessage'
+  | 'webViewBlockMessage'
+  | 'inlineCaptchaNonce'
+  | 'shouldMountInlineStage1'
+  | 'onAccountChange'
+  | 'onSecretChange'
+  | 'onFillSavedCredential'
+  | 'onSelectYaohuoEngine'
+  | 'onStage1Token'
+  | 'onStage1Expired'
+  | 'onStage1Error'
+  | 'onInlineCaptchaReset'
+  | 'onSubmitForm'
+  | 'onStartBrowserOtp'
+  | 'onReopenBrowserOtp'
+  | 'onSwitchBrowserOtpToGitHub'
+  | 'onCancelBrowserOtpWait'
+  | 'onOpenGitHubPathA'
+  | 'onOpenLegacyWebView'
+  | 'onConfirmAmbiguousAccount'
+  | 'onRetryAmbiguousAccount'
+>;
 
 export function CustomLoginFormView({
   state,
-  accountValue,
-  secretValue,
-  credentialSaved,
-  credentialFillPending = false,
-  proxyEnabled,
-  browserOtpBlockMessage,
-  webViewBlockMessage = '',
-  inlineCaptchaNonce,
-  inlineCaptchaSiteKey,
-  inlineCaptchaResetTrigger = 0,
-  mountInlineCaptcha,
-  onAccountChange,
-  onSecretChange,
-  onFillSavedCredential,
-  onSelectYaohuoEngine,
-  onInlineCaptchaToken,
-  onInlineCaptchaExpired,
-  onInlineCaptchaError,
-  onInlineCaptchaReset,
-  onInlineCaptchaMount,
-  onSubmit,
-  onStartBrowserOtp,
-  onReopenBrowserOtp,
-  onSwitchBrowserOtpToGitHub,
-  onCancelBrowserOtpWait,
-  onStartGitHubOAuth,
-  onOpenLegacyWebView,
-  onConfirmAmbiguousAccount,
-  onRetryAmbiguousAccount
-}: CustomLoginFormViewProps) {
+  form,
+  onInlineCaptchaMount
+}: {
+  state: CustomLoginState;
+  form: LoginForm;
+  onInlineCaptchaMount?: () => () => void;
+}) {
+  const { webViewBlockMessage, browserOtpBlockMessage, inlineCaptchaNonce, accountValue, secretValue } = form;
   const { styles, theme } = useReaderThemeStyles(createStyles);
   const [secretVisible, setSecretVisible] = useState(false);
   const [inlineContainerWidth, setInlineContainerWidth] = useState<number>();
   const [inlineStatus, setInlineStatus] = useState<InlineWidgetStatus>({ kind: 'loading' });
   const [localResetTrigger, setLocalResetTrigger] = useState(0);
-  const effectiveResetTrigger = inlineCaptchaResetTrigger + localResetTrigger;
 
   useEffect(() => {
     setInlineStatus({ kind: 'loading' });
-  }, [state.site, state.yaohuoEngine, state.inlineCaptchaGeneration, effectiveResetTrigger]);
+  }, [state.site, state.yaohuoEngine, state.inlineCaptchaGeneration, localResetTrigger]);
 
   const handleInlineSlotLayout = (event: LayoutChangeEvent) => {
     const nextWidth = Math.round(event.nativeEvent.layout.width);
@@ -325,18 +276,18 @@ export function CustomLoginFormView({
             style={styles.primaryButton}
             onPress={() => {
               Keyboard.dismiss();
-              onSwitchBrowserOtpToGitHub?.();
+              form.onSwitchBrowserOtpToGitHub();
             }}
           />
           <AppButton
             testID="browser-otp-reopen"
             label="重新打开浏览器"
-            disabled={proxyEnabled || Boolean(browserBlockMessage)}
+            disabled={form.proxyEnabled || Boolean(browserBlockMessage)}
             icon={ExternalLink}
             variant="primary"
             size="lg"
             style={styles.primaryButton}
-            onPress={() => onReopenBrowserOtp?.()}
+            onPress={form.onReopenBrowserOtp}
           />
           <AppButton
             testID="browser-otp-cancel"
@@ -344,7 +295,7 @@ export function CustomLoginFormView({
             variant="default"
             size="lg"
             style={styles.primaryButton}
-            onPress={() => onCancelBrowserOtpWait?.()}
+            onPress={form.onCancelBrowserOtpWait}
           />
         </View>
       </View>
@@ -404,14 +355,14 @@ export function CustomLoginFormView({
         ? state.site === 'yaohuo'
           ? '验证加载较慢。可以稍候或切换验证方式。'
           : '验证加载较慢。可以稍候或重试。'
-        : inlineStatus.kind === 'loading' && mountInlineCaptcha && !webViewBlockMessage
+        : inlineStatus.kind === 'loading' && form.shouldMountInlineStage1 && !webViewBlockMessage
           ? '正在加载人机验证…'
           : '';
 
   const handlePrimarySubmit = () => {
     if (!canPressSubmit) return;
     Keyboard.dismiss();
-    onSubmit();
+    form.onSubmitForm();
   };
 
   return (
@@ -431,31 +382,25 @@ export function CustomLoginFormView({
               message: `当前读取到的账号为 @${ambiguousUser.username}。由于登录前账号基线未能核实，请确认这是你要使用的账号，或重新登录。`
             }}
           >
-            {onConfirmAmbiguousAccount || onRetryAmbiguousAccount ? (
-              <View style={styles.ambiguousActions}>
-                {onConfirmAmbiguousAccount ? (
-                  <AppButton
-                    testID="confirm-ambiguous-account-button"
-                    label={`确认使用 @${ambiguousUser.username}`}
-                    icon={CheckCircle2}
-                    variant="primary"
-                    style={styles.ambiguousAction}
-                    disabled={isBusy}
-                    onPress={onConfirmAmbiguousAccount}
-                  />
-                ) : null}
-                {onRetryAmbiguousAccount ? (
-                  <AppButton
-                    testID="retry-ambiguous-account-button"
-                    label="重新登录"
-                    variant="default"
-                    style={styles.ambiguousAction}
-                    disabled={isBusy}
-                    onPress={onRetryAmbiguousAccount}
-                  />
-                ) : null}
-              </View>
-            ) : null}
+            <View style={styles.ambiguousActions}>
+              <AppButton
+                testID="confirm-ambiguous-account-button"
+                label={`确认使用 @${ambiguousUser.username}`}
+                icon={CheckCircle2}
+                variant="primary"
+                style={styles.ambiguousAction}
+                disabled={isBusy}
+                onPress={form.onConfirmAmbiguousAccount}
+              />
+              <AppButton
+                testID="retry-ambiguous-account-button"
+                label="重新登录"
+                variant="default"
+                style={styles.ambiguousAction}
+                disabled={isBusy}
+                onPress={form.onRetryAmbiguousAccount}
+              />
+            </View>
           </AuthNoticeBox>
         </View>
       ) : state.notice ? (
@@ -465,7 +410,7 @@ export function CustomLoginFormView({
       ) : null}
 
       <View style={styles.credentialsSection}>
-        {credentialSaved ? (
+        {form.credentialSaved ? (
           <View style={styles.savedCredentialRow} testID="saved-credential-row">
             <View style={styles.savedCredentialCopy}>
               <KeyRound size={17} strokeWidth={1.8} color={theme.primary} accessible={false} />
@@ -478,9 +423,9 @@ export function CustomLoginFormView({
               accessibilityHint="将本站已保存的账号和密码填入表单"
               variant="primary"
               style={styles.savedCredentialFillButton}
-              loading={credentialFillPending}
-              disabled={isBusy || credentialFillPending}
-              onPress={onFillSavedCredential}
+              loading={form.credentialFillBusy}
+              disabled={isBusy || form.credentialFillBusy}
+              onPress={form.onFillSavedCredential}
             />
           </View>
         ) : null}
@@ -491,7 +436,7 @@ export function CustomLoginFormView({
             icon={UserRound}
             placeholder="输入账号"
             value={accountValue}
-            onChangeText={onAccountChange}
+            onChangeText={form.onAccountChange}
             autoCapitalize="none"
             autoCorrect={false}
             autoComplete="username"
@@ -506,7 +451,7 @@ export function CustomLoginFormView({
             icon={LockKeyhole}
             placeholder="输入密码"
             value={secretValue}
-            onChangeText={onSecretChange}
+            onChangeText={form.onSecretChange}
             secureTextEntry={state.phase === 'captcha_popup_stage1' || !secretVisible}
             autoCapitalize="none"
             autoCorrect={false}
@@ -539,7 +484,7 @@ export function CustomLoginFormView({
             testIDPrefix="yaohuo-captcha-engine"
             onChange={(value) => {
               if (value === 'cloudflare' || value === 'engagelab' || value === 'aliyun') {
-                onSelectYaohuoEngine(value);
+                form.onSelectYaohuoEngine(value);
               }
             }}
           />
@@ -548,18 +493,17 @@ export function CustomLoginFormView({
         {inlineProvider === 'turnstile' ? (
           <>
             <View style={styles.inlineCaptchaSlot} onLayout={handleInlineSlotLayout} testID="inline-turnstile-slot">
-              {mountInlineCaptcha && !webViewBlockMessage ? (
+              {form.shouldMountInlineStage1 && !webViewBlockMessage ? (
                 <CaptchaOnlyWebView
                   key={`${state.site}:turnstile:${state.inlineCaptchaGeneration}:${inlineCaptchaNonce}`}
                   site={state.site}
                   provider="turnstile"
                   nonce={inlineCaptchaNonce}
-                  siteKey={inlineCaptchaSiteKey}
                   theme={theme.dark ? 'dark' : 'light'}
                   locale="zh-cn"
                   containerWidth={inlineContainerWidth}
                   action={state.site === 'yaohuo' ? 'login' : undefined}
-                  resetTrigger={effectiveResetTrigger}
+                  resetTrigger={localResetTrigger}
                   height={72}
                   testID="inline-turnstile-webview"
                   onStatus={(status) => {
@@ -568,16 +512,16 @@ export function CustomLoginFormView({
                   onToken={(payload) => {
                     if (payload.provider === 'turnstile') {
                       setInlineStatus({ kind: 'ready' });
-                      onInlineCaptchaToken(payload);
+                      form.onStage1Token(payload);
                     }
                   }}
                   onExpired={() => {
                     setInlineStatus({ kind: 'ready' });
-                    onInlineCaptchaExpired();
+                    form.onStage1Expired();
                   }}
                   onError={(error) => {
                     setInlineStatus({ kind: 'error', reason: error.reason, message: error.message });
-                    onInlineCaptchaError?.(error);
+                    form.onStage1Error(error.message);
                   }}
                   onWebViewMount={onInlineCaptchaMount}
                 />
@@ -617,7 +561,7 @@ export function CustomLoginFormView({
                         inlineStatus.kind === 'error' && REMOUNT_ERROR_REASONS.has(inlineStatus.reason);
                       setInlineStatus({ kind: 'loading' });
                       if (needsRemount) {
-                        onInlineCaptchaReset?.();
+                        form.onInlineCaptchaReset();
                       } else {
                         setLocalResetTrigger((value) => value + 1);
                       }
@@ -663,12 +607,12 @@ export function CustomLoginFormView({
               valueBelow
               value={
                 browserOtpBlockMessage ||
-                (proxyEnabled ? '系统浏览器无法使用应用内代理，暂不可用' : '支持 GitHub 和通行密钥')
+                (form.proxyEnabled ? '系统浏览器无法使用应用内代理，暂不可用' : '支持 GitHub 和通行密钥')
               }
-              disabled={proxyEnabled || Boolean(browserOtpBlockMessage || webViewBlockMessage) || isBusy}
+              disabled={form.proxyEnabled || Boolean(browserOtpBlockMessage || webViewBlockMessage) || isBusy}
               onPress={() => {
                 Keyboard.dismiss();
-                onStartBrowserOtp?.();
+                form.onStartBrowserOtp();
               }}
             />
             <View style={styles.divider} />
@@ -681,7 +625,7 @@ export function CustomLoginFormView({
               disabled={isBusy}
               onPress={() => {
                 Keyboard.dismiss();
-                onStartGitHubOAuth?.();
+                form.onOpenGitHubPathA();
               }}
             />
             <View style={styles.divider} />
@@ -694,7 +638,7 @@ export function CustomLoginFormView({
           disabled={isBusy}
           onPress={() => {
             Keyboard.dismiss();
-            onOpenLegacyWebView();
+            form.onOpenLegacyWebView();
           }}
         />
       </View>

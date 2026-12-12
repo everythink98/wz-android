@@ -60,16 +60,11 @@ export function LoginWebViewAction({
 
 export type InlineLoginWebView = { presented: boolean; bottom?: number };
 
-type LoginWebViewSurfaceProps = {
+type LoginWebViewProps = {
   actions?: ReactNode;
-  backAction?: ReactNode;
   children: ReactNode;
-  closeTestID?: string;
-  containerTestID?: string;
-  edges?: ComponentProps<typeof SafeAreaView>['edges'];
   error?: string;
   footer?: ReactNode;
-  headerTestID?: string;
   loading: boolean;
   loadingText: string;
   primaryAction?: ReactNode;
@@ -78,6 +73,14 @@ type LoginWebViewSurfaceProps = {
   subtitle?: string;
   title: string;
   onClose: () => void;
+};
+
+type LoginWebViewSurfaceProps = LoginWebViewProps & {
+  backAction?: ReactNode;
+  closeTestID?: string;
+  containerTestID?: string;
+  edges?: ComponentProps<typeof SafeAreaView>['edges'];
+  headerTestID?: string;
 };
 
 export function LoginWebViewSurface({
@@ -163,58 +166,21 @@ export function LoginWebViewSurface({
   );
 }
 
-export function LoginWebViewModal({
-  actions,
-  children,
-  error,
-  footer,
-  inline,
-  loading,
-  loadingText,
-  showContentWhileLoading = false,
-  primaryAction,
-  refreshAction,
-  title,
-  subtitle = '',
-  visible,
-  onClose
-}: {
-  actions?: ReactNode;
-  children: ReactNode;
-  error?: string;
-  footer?: ReactNode;
+type LoginWebViewModalProps = LoginWebViewProps & {
   inline?: InlineLoginWebView;
-  loading: boolean;
-  loadingText: string;
-  showContentWhileLoading?: boolean;
-  primaryAction?: ReactNode;
-  refreshAction?: ReactNode;
-  title: string;
-  subtitle?: string;
   visible: boolean;
-  onClose: () => void;
-}) {
-  const { styles, theme } = useReaderThemeStyles(createLoginWebViewStyles);
+};
 
+export function LoginWebViewModal({ inline, visible, ...surface }: LoginWebViewModalProps) {
+  const { styles, theme } = useReaderThemeStyles(createLoginWebViewStyles);
+  const { loading, showContentWhileLoading = false, onClose } = surface;
   const loadingBackground = loading && showContentWhileLoading ? { backgroundColor: 'transparent' } : undefined;
   const page = (
     <LoginWebViewSurface
-      actions={actions}
+      {...surface}
       closeTestID={inline ? 'linuxdo-read-recovery-close' : undefined}
       edges={inline?.bottom !== undefined ? ['top'] : undefined}
-      error={error}
-      footer={footer}
-      loading={loading}
-      loadingText={loadingText}
-      primaryAction={primaryAction}
-      refreshAction={refreshAction}
-      showContentWhileLoading={showContentWhileLoading}
-      subtitle={subtitle}
-      title={title}
-      onClose={onClose}
-    >
-      {children}
-    </LoginWebViewSurface>
+    />
   );
   if (inline) {
     const presented = visible && inline.presented;

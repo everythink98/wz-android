@@ -12,8 +12,8 @@ import { createSearchStyles } from '@/features/search/styles';
 import { createFeedStyles } from '@/features/feed/styles';
 import { createTopicStyles, createTopicTableStyles } from '@/features/topic/styles';
 import { createUserStyles } from '@/features/user/styles';
-import { createAccountHostStyles } from '@/features/account/accountHostStyles';
-import { createMoreStyles } from '@/features/more/styles';
+import { hiddenBrowserStyles } from '@/features/account/accountHostStyles';
+import { createMoreScreenStyles } from '@/features/more/styles';
 import { createNotificationStyles } from '@/features/notifications/styles';
 import { createScreenTopBarStyles } from '@/ui/controls/ScreenTopBar';
 
@@ -148,7 +148,7 @@ describe('Android reader theme safety rails', () => {
 
   it('aligns appearance choices within accessible touch targets', () => {
     const theme = createTheme(settings);
-    const styles = createMoreStyles(theme, settings);
+    const styles = createMoreScreenStyles(theme, settings);
     expect(styles.appearanceChoiceRow.flexDirection).toBe('row');
     expect(styles.appearanceChoiceRow.minHeight).toBeGreaterThanOrEqual(48);
     expect(styles.appearanceDropdownItem.minHeight).toBeGreaterThanOrEqual(48);
@@ -170,17 +170,14 @@ describe('Android reader theme safety rails', () => {
   });
 
   it('keeps hidden WebView hosts non-visible', () => {
-    const theme = createTheme(settings);
-    const accountHostStyles = createAccountHostStyles(theme, resolveReaderStyleSettings(settings));
-
-    expect(accountHostStyles.hiddenBrowserWebViewHost).toMatchObject({
+    expect(hiddenBrowserStyles.host).toMatchObject({
       position: 'absolute',
       width: 1,
       height: 1,
       overflow: 'hidden',
       opacity: 0
     });
-    expect(accountHostStyles.hiddenBrowserWebView).toMatchObject({
+    expect(hiddenBrowserStyles.webView).toMatchObject({
       flex: 0,
       width: 1,
       height: 1,
@@ -207,7 +204,7 @@ describe('Android reader theme safety rails', () => {
     expect(replyTitle).toMatchObject({ fontSize: 22, lineHeight: 32 });
   });
 
-  it('scales search and source labels as interface text and poll and system-event content as reading text', () => {
+  it('scales search labels as interface text and poll and system-event content as reading text', () => {
     const theme = createTheme(settings);
     const typography = { ...settings, uiFontFamily: 'system' as const, uiFontScale: 1.4, fontScale: 0.85 };
     expect(createSearchStyles(theme, typography)).toMatchObject({
@@ -217,12 +214,7 @@ describe('Android reader theme safety rails', () => {
       searchGroupMetaText: { fontSize: 17, lineHeight: 24 },
       searchGroupActionText: { fontSize: 17, lineHeight: 24 }
     });
-    expect(createUserStyles(theme, typography).topicSourceBadge).toMatchObject({
-      fontFamily: 'sans-serif',
-      fontSize: 15,
-      lineHeight: 22
-    });
-    expect(createMoreStyles(theme, typography)).toMatchObject({
+    expect(createMoreScreenStyles(theme, typography)).toMatchObject({
       proxyCurrentLabel: { fontFamily: 'sans-serif', fontSize: 15, lineHeight: 20 },
       proxyAddLabel: { fontFamily: 'sans-serif', fontSize: 21 }
     });

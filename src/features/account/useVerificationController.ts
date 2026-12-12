@@ -15,6 +15,7 @@ import {
   type DiagnosticOutcome,
   type DiagnosticTrace
 } from '@/platform/diagnostics/diagnosticPolicy';
+import { initializeRef } from '@/ui/hooks/initializeRef';
 import { useCommittedRef, useCommitRefValue } from '@/ui/hooks/useCommittedRef';
 import { shouldOpenLoginWebViewUrl } from '@/platform/network/loginWebViewNavigation';
 import { startCloudflareEgressProbe } from '@/platform/network/cloudflareEgressDiagnostics';
@@ -23,6 +24,7 @@ import {
   type LinuxDoLoginPage
 } from '@/platform/network/linuxDoLoginInitialization';
 import type { Fetcher } from '@/platform/network/request';
+import { getQueryEntry } from '@/platform/query/queryEntry';
 import { appQueryClient } from '@/platform/query/serverState';
 import type { AccountReconcileResult, LinuxDoReadResumeOutcome } from '@/domain/session/sessionContracts';
 import type { LinuxDoVerificationRecovery, LinuxDoVerificationRequest } from '@/platform/query/readRecovery';
@@ -81,6 +83,14 @@ function probeDocumentKey(probe: LinuxDoDocumentState['probe']) {
 
 function queryUpdateStamp(query: { state: { errorUpdateCount: number; dataUpdateCount?: number } }) {
   return `${query.state.errorUpdateCount}:${query.state.dataUpdateCount ?? 0}`;
+}
+
+function createRecoveryCancellations() {
+  return {
+    targets: new WeakSet<LinuxDoVerificationRecovery>(),
+    dismissedGroups: new WeakSet<object>(),
+    dismissedQueries: new WeakMap<object, string>()
+  };
 }
 
 function parseTrustedLinuxDoPathname(url?: string) {
@@ -282,15 +292,7 @@ function linuxDoRecoveryAllowsAnonymousAccess(recovery: LinuxDoVerificationRecov
 function isActiveRecoveryQuery(recovery: LinuxDoVerificationRecovery) {
   if ('kind' in recovery) return recovery.isCurrent();
   if (recovery.isCurrent) return recovery.isCurrent();
-  return (
-    appQueryClient
-      .getQueryCache()
-      .find({
-        queryKey: recovery.queryKey,
-        exact: true
-      })
-      ?.isActive() === true
-  );
+  return getQueryEntry(appQueryClient, recovery.queryKey)?.isActive() === true;
 }
 
 function markReadingRecovery(
@@ -384,30 +386,31 @@ export function useVerificationController({
   const standaloneVerification = useRef(false);
   const linuxDoEgressSequenceRef = useRef(0);
   const postChallengeWaitTokenRef = useRef(0);
-  const linuxDoDocumentRef = useRef<LinuxDoDocumentState>({
+  const linuxDoDocumentRef = useRef<LinuxDoDocumentState>(null);
+  initializeRef(linuxDoDocumentRef, () => ({
     automatic: { phase: 'unarmed' },
     mainSiteEntered: false,
     observation: { phase: 'unobserved' },
     probe: { phase: 'empty' },
     retiredDocumentInstances: new Set()
-  });
+  }));
   const linuxDoInitializationConfirmedRef = useRef(false);
   const linuxDoTerminalWebViewSessionRef = useRef<number | null>(null);
   const recoverySessionRef = useRef<RecoverySession | null>(null);
-  const canceledQueriesRef = useRef(new WeakMap<object, string>());
-  const dismissedRecoveryGroups = useRef(new WeakSet<object>());
+  const cancellations = useRef<ReturnType<typeof createRecoveryCancellations>>(null);
+  initializeRef(cancellations, createRecoveryCancellations);
   const recoveryRouteFocused = useCallback(() => {
     const routeKey = recoverySessionRef.current?.routeKey;
     return !routeKey || isRecoveryRouteFocused?.(routeKey) !== false;
   }, [isRecoveryRouteFocused]);
-  const linuxDoCanceledRecoveriesRef = useRef(new WeakSet<LinuxDoVerificationRecovery>());
   const linuxDoActiveCheckRef = useRef<LinuxDoCheckOwner | null>(null);
   const checkLinuxDoCookieRef = useRef<() => Promise<void>>(async () => undefined);
-  const linuxDoCloseRef = useRef<LinuxDoCloseHandoff>({
+  const linuxDoCloseRef = useRef<LinuxDoCloseHandoff>(null);
+  initializeRef<LinuxDoCloseHandoff>(linuxDoCloseRef, () => ({
     closing: { phase: 'idle' },
     request: { phase: 'empty' },
     timer: null
-  });
+  }));
   const onQueuedLinuxDoLoginCanceledRef = useCommittedRef(onQueuedLinuxDoLoginCanceled);
   const changeLinuxDoPanelRef = useRef<(visible: boolean, startAtChallenge?: boolean) => boolean>(() => false);
   const showLinuxDoVerificationRef = useRef<
@@ -539,8 +542,8 @@ export function useVerificationController({
   );
 
   const cancelRecoveryTarget = useCallback((target: { recovery: LinuxDoVerificationRecovery }) => {
-    if (linuxDoCanceledRecoveriesRef.current.has(target.recovery)) return;
-    linuxDoCanceledRecoveriesRef.current.add(target.recovery);
+    if (cancellations.current.targets.has(target.recovery)) return;
+    cancellations.current.targets.add(target.recovery);
     if ('kind' in target.recovery) target.recovery.cancel();
     else {
       if (target.recovery.cancel) target.recovery.cancel();
@@ -1030,9 +1033,9 @@ export function useVerificationController({
       const cancelOnClose = (target: { recovery: LinuxDoVerificationRecovery }) => {
         const { recovery } = target;
         if (userDismissed && !('kind' in recovery)) {
-          if (recovery.dismissalGroup) dismissedRecoveryGroups.current.add(recovery.dismissalGroup);
-          const query = appQueryClient.getQueryCache().find({ queryKey: recovery.queryKey, exact: true });
-          if (query) canceledQueriesRef.current.set(query, queryUpdateStamp(query));
+          if (recovery.dismissalGroup) cancellations.current.dismissedGroups.add(recovery.dismissalGroup);
+          const query = getQueryEntry(appQueryClient, recovery.queryKey);
+          if (query) cancellations.current.dismissedQueries.set(query, queryUpdateStamp(query));
         }
         cancelRecoveryTarget(target);
       };
@@ -1134,7 +1137,7 @@ export function useVerificationController({
           return;
         }
         const recovery = queued.request && 'resume' in queued.request ? queued.request : undefined;
-        if (recovery && (linuxDoCanceledRecoveriesRef.current.has(recovery) || !isActiveRecoveryQuery(recovery))) {
+        if (recovery && (cancellations.current.targets.has(recovery) || !isActiveRecoveryQuery(recovery))) {
           finishDiagnosticTrace(queued.trace, 'stale', { source: 'linuxdo', reason: 'stale' });
           queued.resolve(false);
           return;
@@ -1299,22 +1302,22 @@ export function useVerificationController({
       )
         return true;
       if (recovery) {
-        if (linuxDoCanceledRecoveriesRef.current.has(recovery) || !isActiveRecoveryQuery(recovery)) return false;
+        if (cancellations.current.targets.has(recovery) || !isActiveRecoveryQuery(recovery)) return false;
         if ('kind' in recovery && recovery.isExpired?.()) {
           recovery.cancel();
-          linuxDoCanceledRecoveriesRef.current.add(recovery);
+          cancellations.current.targets.add(recovery);
           notify('待同步阅读记录已过期或失效，本次未补发。');
           return false;
         }
         const id = 'kind' in recovery ? 'reading:' + recovery.batchId : hashKey(recovery.queryKey);
         if (!('kind' in recovery) && recovery.dismissalGroup) {
-          if (recovery.explicit) dismissedRecoveryGroups.current.delete(recovery.dismissalGroup);
-          else if (dismissedRecoveryGroups.current.has(recovery.dismissalGroup)) return false;
+          if (recovery.explicit) cancellations.current.dismissedGroups.delete(recovery.dismissalGroup);
+          else if (cancellations.current.dismissedGroups.has(recovery.dismissalGroup)) return false;
         }
         if (!('kind' in recovery) && !recovery.explicit) {
-          const query = appQueryClient.getQueryCache().find({ queryKey: recovery.queryKey, exact: true });
-          if (query && canceledQueriesRef.current.get(query) === queryUpdateStamp(query)) return false;
-          if (query) canceledQueriesRef.current.delete(query);
+          const query = getQueryEntry(appQueryClient, recovery.queryKey);
+          if (query && cancellations.current.dismissedQueries.get(query) === queryUpdateStamp(query)) return false;
+          if (query) cancellations.current.dismissedQueries.delete(query);
         }
         const session = recoverySessionRef.current;
         if (session && (!session.routeKey || session.routeKey === routeKey)) {
@@ -1740,8 +1743,7 @@ export function useVerificationController({
             if (outcome === 'failed') {
               if ('kind' in target.recovery) target.error = target.recovery.failureMessage;
               else {
-                const error = appQueryClient.getQueryCache().find({ queryKey: target.recovery.queryKey, exact: true })
-                  ?.state?.error;
+                const error = getQueryEntry(appQueryClient, target.recovery.queryKey)?.state.error;
                 if (error) target.error = errorMessage(error);
               }
             }

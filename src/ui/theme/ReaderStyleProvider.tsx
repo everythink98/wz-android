@@ -14,16 +14,20 @@ export type ReaderStyleContextValue = {
 };
 
 type StyleFactory<T> = (theme: ReaderTheme, settings: ReaderStyleSettings) => T;
-const ReaderStyleContext = createContext<
-  (ReaderStyleContextValue & { styles: WeakMap<StyleFactory<unknown>, unknown> }) | null
->(null);
+type ThemedStyles<T> = ReaderStyleContextValue & { styles: T };
+type StyleCache = WeakMap<StyleFactory<unknown>, ThemedStyles<unknown>>;
+
+const ReaderStyleContext = createContext<(ReaderStyleContextValue & { cache: StyleCache }) | null>(null);
 const paperSettings = { rippleEffectEnabled: false };
 
 export function ReaderStyleProvider({ children, value }: { children: ReactNode; value: ReaderStyleContextValue }) {
-  const { uiFontFamily, uiFontScale } = value.settings;
-  const context = useMemo(() => ({ ...value, styles: new WeakMap<StyleFactory<unknown>, unknown>() }), [value]);
+  const { settings, theme } = value;
+  const { uiFontFamily, uiFontScale } = settings;
+  const context = useMemo(() => {
+    const cache: StyleCache = new WeakMap();
+    return { settings, theme, cache };
+  }, [settings, theme]);
   const paperTheme = useMemo(() => {
-    const theme = value.theme;
     const base = theme.dark ? DarkTheme : LightTheme;
     const fontSize = createUiFontSizer({ uiFontScale });
     const fontFamily = fontFamilyValue(uiFontFamily);
@@ -58,7 +62,7 @@ export function ReaderStyleProvider({ children, value }: { children: ReactNode; 
         error: theme.danger
       }
     };
-  }, [uiFontFamily, uiFontScale, value.theme]);
+  }, [uiFontFamily, uiFontScale, theme]);
   return (
     <ReaderStyleContext.Provider value={context}>
       <PaperProvider theme={paperTheme} settings={paperSettings}>
@@ -73,7 +77,11 @@ export function useReaderThemeStyles<T>(createStyles: StyleFactory<T>) {
   if (!context) {
     throw new Error('ReaderStyleProvider is required');
   }
-  if (!context.styles.has(createStyles))
-    context.styles.set(createStyles, createStyles(context.theme, context.settings));
-  return { settings: context.settings, styles: context.styles.get(createStyles) as T, theme: context.theme };
+  const cached = context.cache.get(createStyles);
+  if (cached) return cached as ThemedStyles<T>;
+
+  const { settings, theme } = context;
+  const result = { settings, styles: createStyles(theme, settings), theme };
+  context.cache.set(createStyles, result);
+  return result;
 }

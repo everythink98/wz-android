@@ -16,11 +16,35 @@ import {
   normalizeInitialAuthBaseline,
   reduceCustomLoginState,
   type CustomLoginEvent,
+  type CustomLoginSite,
   type InitialAuthBaseline,
   type LoginSubmissionReceipt
 } from './customLoginMachine';
 
-function makeUser(site: 'linuxdo' | 'nodeseek' | 'yaohuo', id: string, username: string): UserIdentity {
+function anonymousBaseline(site: CustomLoginSite): InitialAuthBaseline {
+  return { site, status: 'anonymous', identityTrust: 'none', identityKey: `${site}:anonymous` };
+}
+
+function confirmedBaseline(site: CustomLoginSite, userId: string, username: string): InitialAuthBaseline {
+  return { site, status: 'logged-in', identityTrust: 'confirmed', identityKey: `${site}:${userId}`, userId, username };
+}
+
+function preparedAccountForm(sessionId: string, baseline: InitialAuthBaseline) {
+  const initial = createCustomLoginState({ sessionId, site: baseline.site, entryMode: 'account', baseline });
+  return reduceCustomLoginState(initial, { type: 'prepare-ready', sessionId });
+}
+
+function submitLinuxDoForm(ids: { sessionId: string; attemptId: string }, token: string) {
+  const form = preparedAccountForm(ids.sessionId, anonymousBaseline('linuxdo'));
+  const popup = reduceCustomLoginState(form, { type: 'submit-form', ...ids, enteredAccount: 'alice' });
+  return reduceCustomLoginState(popup, {
+    type: 'captcha-popup-succeeded',
+    ...ids,
+    captchaPayload: { provider: 'hcaptcha', token, obtainedAt: 1000 }
+  });
+}
+
+function makeUser(site: CustomLoginSite, id: string, username: string): UserIdentity {
   return {
     source: site,
     id,
@@ -31,7 +55,7 @@ function makeUser(site: 'linuxdo' | 'nodeseek' | 'yaohuo', id: string, username:
 }
 
 function makeLoggedInReconcile(
-  site: 'linuxdo' | 'nodeseek' | 'yaohuo',
+  site: CustomLoginSite,
   user: UserIdentity,
   status: 'same' | 'changed' | 'anonymous' = 'changed'
 ): AccountReconcileResult {
@@ -113,7 +137,7 @@ describe('customLoginMachine baseline & outcome evaluation', () => {
         site,
         sessionId: ids.sessionId,
         entryMode: 'account',
-        baseline: { site, status: 'anonymous', identityTrust: 'none', identityKey: 'linuxdo:anonymous' },
+        baseline: anonymousBaseline(site),
         linuxDoInitialization: 'pending'
       });
       const form = reduceCustomLoginState(initial, { type: 'prepare-ready', sessionId: ids.sessionId });
@@ -155,7 +179,7 @@ describe('customLoginMachine baseline & outcome evaluation', () => {
         site,
         sessionId: 'session',
         entryMode: 'account',
-        baseline: { site, status: 'anonymous', identityTrust: 'none', identityKey: site + ':anonymous' }
+        baseline: anonymousBaseline(site)
       });
       const ids = { sessionId: 'session', attemptId: 'submitted' };
       const receipt = { kind: 'credential-submit' as const, site, enteredAccount: 'alice' };
@@ -307,14 +331,7 @@ describe('customLoginMachine baseline & outcome evaluation', () => {
   });
 
   it('ignores reconciled.status same vs changed and confirms switch A -> B when cache already wrote B (Section 8.2 #5)', () => {
-    const baselineA: InitialAuthBaseline = {
-      site: 'linuxdo',
-      status: 'logged-in',
-      identityTrust: 'confirmed',
-      identityKey: 'linuxdo:1',
-      userId: '1',
-      username: 'alice'
-    };
+    const baselineA = confirmedBaseline('linuxdo', '1', 'alice');
     const userB = makeUser('linuxdo', '2', 'bob');
     const otpReceipt: LoginSubmissionReceipt = { kind: 'otp-redirected', site: 'linuxdo' };
 
@@ -332,14 +349,7 @@ describe('customLoginMachine baseline & outcome evaluation', () => {
   });
 
   it('returns still-previous-account when switching A -> B fails uncertainly or via otp-redirected and still reads A', () => {
-    const baselineA: InitialAuthBaseline = {
-      site: 'linuxdo',
-      status: 'logged-in',
-      identityTrust: 'confirmed',
-      identityKey: 'linuxdo:1',
-      userId: '1',
-      username: 'alice'
-    };
+    const baselineA = confirmedBaseline('linuxdo', '1', 'alice');
     const userA = makeUser('linuxdo', '1', 'alice');
 
     for (const receipt of [
@@ -361,14 +371,7 @@ describe('customLoginMachine baseline & outcome evaluation', () => {
   });
 
   it('returns confirmed-reauth when baseline is A, actual is A, and receipt explicitly matches A', () => {
-    const baselineA: InitialAuthBaseline = {
-      site: 'yaohuo',
-      status: 'logged-in',
-      identityTrust: 'confirmed',
-      identityKey: 'yaohuo:42',
-      userId: '42',
-      username: 'alice'
-    };
+    const baselineA = confirmedBaseline('yaohuo', '42', 'alice');
     const userA = makeUser('yaohuo', '42', 'alice');
 
     expect(
@@ -387,14 +390,7 @@ describe('customLoginMachine baseline & outcome evaluation', () => {
       )
     ).toMatchObject({ kind: 'confirmed-reauth', confirmed: true, actualUser: userA });
 
-    const linuxBaseline: InitialAuthBaseline = {
-      site: 'linuxdo',
-      status: 'logged-in',
-      identityTrust: 'confirmed',
-      identityKey: 'linuxdo:7',
-      userId: '7',
-      username: 'charlie'
-    };
+    const linuxBaseline = confirmedBaseline('linuxdo', '7', 'charlie');
     const charlie = makeUser('linuxdo', '7', 'charlie');
     expect(
       evaluateLoginOutcome(
@@ -406,14 +402,7 @@ describe('customLoginMachine baseline & outcome evaluation', () => {
 
     // Real getLinuxDoCurrentUserIdentity sets actualUser.id === username while /session.json returns numeric user.id (#27)
     const runtimeLinuxUser = makeUser('linuxdo', 'alice', 'alice');
-    const runtimeLinuxBaseline: InitialAuthBaseline = {
-      site: 'linuxdo',
-      status: 'logged-in',
-      identityTrust: 'confirmed',
-      identityKey: 'linuxdo:alice',
-      userId: 'alice',
-      username: 'alice'
-    };
+    const runtimeLinuxBaseline = confirmedBaseline('linuxdo', 'alice', 'alice');
     expect(
       evaluateLoginOutcome(
         runtimeLinuxBaseline,
@@ -483,12 +472,7 @@ describe('customLoginMachine baseline & outcome evaluation', () => {
   });
 
   it('handles confirmed-login from logged-out baseline, discourse-session mismatch, still-logged-out, and unknown/stale reconcile', () => {
-    const loggedOutBaseline: InitialAuthBaseline = {
-      site: 'linuxdo',
-      status: 'anonymous',
-      identityTrust: 'none',
-      identityKey: 'linuxdo:anonymous'
-    };
+    const loggedOutBaseline = anonymousBaseline('linuxdo');
     const alice = makeUser('linuxdo', '10', 'alice');
 
     expect(
@@ -543,14 +527,7 @@ describe('customLoginMachine baseline & outcome evaluation', () => {
 
 describe('customLoginMachine explicit transitions & guards', () => {
   it('enforces LIVE-ACCOUNT-02: inline Turnstile ready never auto-submits without explicit submit-form', () => {
-    const baseline: InitialAuthBaseline = {
-      site: 'nodeseek',
-      status: 'anonymous',
-      identityTrust: 'none',
-      identityKey: 'nodeseek:anonymous'
-    };
-    let state = createCustomLoginState({ sessionId: 's1', site: 'nodeseek', entryMode: 'account', baseline });
-    state = reduceCustomLoginState(state, { type: 'prepare-ready', sessionId: 's1' });
+    let state = preparedAccountForm('s1', anonymousBaseline('nodeseek'));
     expect(state.phase).toBe('custom_form');
     expect(canSubmitCustomLoginForm(state)).toBe(false);
     expect(getCustomLoginInlineProvider('nodeseek', state.yaohuoEngine)).toBe('turnstile');
@@ -602,14 +579,7 @@ describe('customLoginMachine explicit transitions & guards', () => {
   });
 
   it('resets inline Turnstile when switching Yaohuo engine and drives Aliyun V3 popup -> Stage 2 -> verifying -> confirmed', () => {
-    const baseline: InitialAuthBaseline = {
-      site: 'yaohuo',
-      status: 'anonymous',
-      identityTrust: 'none',
-      identityKey: 'yaohuo:anonymous'
-    };
-    let state = createCustomLoginState({ sessionId: 'y1', site: 'yaohuo', entryMode: 'account', baseline });
-    state = reduceCustomLoginState(state, { type: 'prepare-ready', sessionId: 'y1' });
+    let state = preparedAccountForm('y1', anonymousBaseline('yaohuo'));
 
     // Cloudflare inline ready
     state = reduceCustomLoginState(state, {
@@ -696,21 +666,7 @@ describe('customLoginMachine explicit transitions & guards', () => {
   });
 
   it('tracks linux.do Path B OTP preparation, redemption, session_init, authoritative confirmation, and independent revokeStatus', () => {
-    const baselineA: InitialAuthBaseline = {
-      site: 'linuxdo',
-      status: 'logged-in',
-      identityTrust: 'confirmed',
-      identityKey: 'linuxdo:1',
-      userId: '1',
-      username: 'alice'
-    };
-    let state = createCustomLoginState({
-      sessionId: 'ld-1',
-      site: 'linuxdo',
-      entryMode: 'account',
-      baseline: baselineA
-    });
-    state = reduceCustomLoginState(state, { type: 'prepare-ready', sessionId: 'ld-1' });
+    let state = preparedAccountForm('ld-1', confirmedBaseline('linuxdo', '1', 'alice'));
 
     // Blocked when proxy is enabled
     const blockedByProxy = reduceCustomLoginState(state, {
@@ -815,8 +771,7 @@ describe('customLoginMachine explicit transitions & guards', () => {
     }
   });
 
-  it('guards against stale (sessionId, attemptId) callbacks and supports cold-start OTP, 2FA, GitHub OAuth, CF recovery, and ambiguous account confirmation', () => {
-    // 1. CF emergency recovery goes straight from preparing -> legacy_webview and cannot switch back to custom_form
+  it('opens CF recovery directly in the legacy WebView and blocks returning to the form', () => {
     let cfState = createCustomLoginState({
       sessionId: 'cf-1',
       site: 'linuxdo',
@@ -827,8 +782,9 @@ describe('customLoginMachine explicit transitions & guards', () => {
     expect(cfState.phase).toBe('legacy_webview');
     const blockedBack = reduceCustomLoginState(cfState, { type: 'legacy-webview-back-to-form', sessionId: 'cf-1' });
     expect(blockedBack.phase).toBe('legacy_webview');
+  });
 
-    // 2. Cold-start OTP restores persisted baseline and supports ambiguous explicit confirmation
+  it('ignores stale cold-start OTP callbacks and confirms only the approved ambiguous account', () => {
     let coldState = createCustomLoginState({
       sessionId: 'cold-1',
       site: 'linuxdo',
@@ -888,31 +844,14 @@ describe('customLoginMachine explicit transitions & guards', () => {
     });
     expect(coldState.phase).toBe('confirmed');
     if (coldState.phase === 'confirmed') expect(coldState.confirmedUser).toEqual(bob);
+  });
 
-    // 3. linux.do 2FA method toggle + GitHub OAuth path + cancel
-    let ld2fa = createCustomLoginState({
-      sessionId: 'ld-2',
-      site: 'linuxdo',
-      entryMode: 'account',
-      baseline: { site: 'linuxdo', status: 'anonymous', identityTrust: 'none', identityKey: 'linuxdo:anonymous' }
-    });
-    ld2fa = reduceCustomLoginState(ld2fa, { type: 'prepare-ready', sessionId: 'ld-2' });
-    ld2fa = reduceCustomLoginState(ld2fa, {
-      type: 'submit-form',
-      sessionId: 'ld-2',
-      attemptId: 'ld-att-1',
-      enteredAccount: 'alice'
-    });
-    ld2fa = reduceCustomLoginState(ld2fa, {
-      type: 'captcha-popup-succeeded',
-      sessionId: 'ld-2',
-      attemptId: 'ld-att-1',
-      captchaPayload: { provider: 'hcaptcha', token: 'hc-tok', obtainedAt: 1000 }
-    });
-    ld2fa = reduceCustomLoginState(ld2fa, {
+  it('uses the selected two-factor method and ignores a successful receipt after cancellation', () => {
+    const ids = { sessionId: 'ld-2', attemptId: 'ld-att-1' };
+    const submitted = submitLinuxDoForm(ids, 'hc-tok');
+    let ld2fa = reduceCustomLoginState(submitted, {
       type: 'stage2-require-2fa',
-      sessionId: 'ld-2',
-      attemptId: 'ld-att-1',
+      ...ids,
       challenge: { site: 'linuxdo', enteredAccount: 'alice', availableMethods: [1, 2], defaultMethod: 1 }
     });
     expect(ld2fa.phase).toBe('two_factor');
@@ -938,17 +877,8 @@ describe('customLoginMachine explicit transitions & guards', () => {
     ).toBe(cancelled);
   });
 
-  it('covers GitHub OAuth, legacy WebView unconfirmed return, Stage 2 rejection/redirect/discourse-session, OTP wait controls, and inline invalidation', () => {
-    const anonLinux = {
-      site: 'linuxdo' as const,
-      status: 'anonymous' as const,
-      identityTrust: 'none' as const,
-      identityKey: 'linuxdo:anonymous'
-    };
-
-    // 1. GitHub OAuth Path A: custom_form -> github_oauth -> session_init -> verifying -> confirmed
-    let gh = createCustomLoginState({ sessionId: 'gh-1', site: 'linuxdo', entryMode: 'account', baseline: anonLinux });
-    gh = reduceCustomLoginState(gh, { type: 'prepare-ready', sessionId: 'gh-1' });
+  it('confirms GitHub OAuth once session initialization and identity verification complete', () => {
+    let gh = preparedAccountForm('gh-1', anonymousBaseline('linuxdo'));
     gh = reduceCustomLoginState(gh, { type: 'start-github-oauth', sessionId: 'gh-1', attemptId: 'gh-att' });
     expect(gh.phase).toBe('github_oauth');
     gh = reduceCustomLoginState(gh, { type: 'github-oauth-landed', sessionId: 'gh-1', attemptId: 'gh-att' });
@@ -963,20 +893,10 @@ describe('customLoginMachine explicit transitions & guards', () => {
       reconciled: makeLoggedInReconcile('linuxdo', alice, 'changed')
     });
     expect(gh.phase).toBe('confirmed');
+  });
 
-    // 2. Legacy WebView verifying unconfirmed returns to legacy_webview (NOT custom_form)
-    let legacy = createCustomLoginState({
-      sessionId: 'leg-1',
-      site: 'nodeseek',
-      entryMode: 'account',
-      baseline: {
-        site: 'nodeseek',
-        status: 'anonymous',
-        identityTrust: 'none',
-        identityKey: 'nodeseek:anonymous'
-      }
-    });
-    legacy = reduceCustomLoginState(legacy, { type: 'prepare-ready', sessionId: 'leg-1' });
+  it('returns to the legacy WebView when identity verification still finds a logged-out session', () => {
+    let legacy = preparedAccountForm('leg-1', anonymousBaseline('nodeseek'));
     legacy = reduceCustomLoginState(legacy, { type: 'open-legacy-webview', sessionId: 'leg-1', attemptId: 'leg-att' });
     expect(legacy.phase).toBe('legacy_webview');
     legacy = reduceCustomLoginState(legacy, {
@@ -997,27 +917,15 @@ describe('customLoginMachine explicit transitions & guards', () => {
     });
     expect(legacy.phase).toBe('legacy_webview');
     expect(legacy.lastOutcome?.kind).toBe('still-logged-out');
+  });
 
-    // 3. Stage 2 rejection resets inline captcha generation; redirect-legacy moves to legacy_webview; discourse-session goes to session_init
-    let s2 = createCustomLoginState({ sessionId: 's2-1', site: 'linuxdo', entryMode: 'account', baseline: anonLinux });
-    s2 = reduceCustomLoginState(s2, { type: 'prepare-ready', sessionId: 's2-1' });
-    s2 = reduceCustomLoginState(s2, {
-      type: 'submit-form',
-      sessionId: 's2-1',
-      attemptId: 's2-a1',
-      enteredAccount: 'alice'
-    });
-    s2 = reduceCustomLoginState(s2, {
-      type: 'captcha-popup-succeeded',
-      sessionId: 's2-1',
-      attemptId: 's2-a1',
-      captchaPayload: { provider: 'hcaptcha', token: 'hc-1', obtainedAt: 1000 }
-    });
+  it('routes Stage 2 rejection, Discourse success and a legacy challenge to their respective surfaces', () => {
+    const ids = { sessionId: 's2-1', attemptId: 's2-a1' };
+    const s2 = submitLinuxDoForm(ids, 'hc-1');
     const genBeforeReject = s2.inlineCaptchaGeneration;
     const rejected = reduceCustomLoginState(s2, {
       type: 'stage2-rejected',
-      sessionId: 's2-1',
-      attemptId: 's2-a1',
+      ...ids,
       receipt: { kind: 'rejected', site: 'linuxdo', message: '用户名或密码错误' }
     });
     expect(rejected.phase).toBe('custom_form');
@@ -1026,29 +934,22 @@ describe('customLoginMachine explicit transitions & guards', () => {
 
     const discourseOk = reduceCustomLoginState(s2, {
       type: 'stage2-discourse-session-ok',
-      sessionId: 's2-1',
-      attemptId: 's2-a1',
+      ...ids,
       receipt: { kind: 'discourse-session', site: 'linuxdo', userId: '1', username: 'alice' }
     });
     expect(discourseOk.phase).toBe('session_init');
 
     const redirectLegacy = reduceCustomLoginState(s2, {
       type: 'stage2-redirect-legacy',
-      sessionId: 's2-1',
-      attemptId: 's2-a1',
+      ...ids,
       reason: 'cf-challenge',
       message: '请过盾'
     });
     expect(redirectLegacy.phase).toBe('legacy_webview');
+  });
 
-    // 4. Browser OTP wait controls: reopen, switch-github, cancel-wait, and otp-rejected
-    let otp = createCustomLoginState({
-      sessionId: 'otp-2',
-      site: 'linuxdo',
-      entryMode: 'account',
-      baseline: anonLinux
-    });
-    otp = reduceCustomLoginState(otp, { type: 'prepare-ready', sessionId: 'otp-2' });
+  it('reopens browser OTP with a fresh attempt and supports switching to GitHub or cancelling', () => {
+    let otp = preparedAccountForm('otp-2', anonymousBaseline('linuxdo'));
     otp = reduceCustomLoginState(otp, {
       type: 'start-browser-otp',
       sessionId: 'otp-2',
@@ -1063,8 +964,10 @@ describe('customLoginMachine explicit transitions & guards', () => {
     expect(reduceCustomLoginState(otp, { type: 'browser-otp-cancel-wait', sessionId: 'otp-2' }).phase).toBe(
       'custom_form'
     );
+  });
 
-    // Cold-start preparing -> browser_otp_prepare -> browser_otp_redeem -> browser-otp-rejected -> custom_form
+  it('restores the cold-start OTP baseline and returns to the form on redemption failure', () => {
+    const anonLinux = anonymousBaseline('linuxdo');
     let coldPrep = createCustomLoginState({
       sessionId: 'cp-1',
       site: 'linuxdo',
@@ -1093,15 +996,10 @@ describe('customLoginMachine explicit transitions & guards', () => {
     });
     expect(coldPrep.phase).toBe('custom_form');
     expect(coldPrep.notice).toEqual({ tone: 'error', message: 'OTP 凭证已失效' });
+  });
 
-    // 5. Inline Turnstile invalidation returns inline_ready -> form_idle without remounting unless remount: true (#30)
-    let ns = createCustomLoginState({
-      sessionId: 'ns-inv',
-      site: 'nodeseek',
-      entryMode: 'account',
-      baseline: { site: 'nodeseek', status: 'anonymous', identityTrust: 'none', identityKey: 'nodeseek:anonymous' }
-    });
-    ns = reduceCustomLoginState(ns, { type: 'prepare-ready', sessionId: 'ns-inv' });
+  it('invalidates inline Turnstile without remounting unless requested (#30)', () => {
+    let ns = preparedAccountForm('ns-inv', anonymousBaseline('nodeseek'));
     const initialInlineGen = ns.inlineCaptchaGeneration;
     ns = reduceCustomLoginState(ns, {
       type: 'inline-captcha-ready',

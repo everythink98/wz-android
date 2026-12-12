@@ -38,8 +38,8 @@ export function notificationImageOriginalSource(
 
 export function notificationImagePreviewDescriptors(detail: NotificationDetail | undefined, baseUrl: string) {
   const descriptors: ForumImagePreviewDescriptor[] = [];
-  for (const html of [detail?.contentHtml, ...(detail?.messages?.map((message) => message.contentHtml) || [])]) {
-    if (!html) continue;
+  const collect = (html?: string) => {
+    if (!html || !/img|forum-sticker/i.test(html)) return;
     for (const image of parseHtml(html).querySelectorAll('img, forum-sticker')) {
       const attributes = image.attributes;
       if (image.rawTagName !== 'forum-sticker' && !isForumStickerImage(attributes) && isInlineForumImage(attributes))
@@ -50,6 +50,8 @@ export function notificationImagePreviewDescriptors(detail: NotificationDetail |
       );
       if (descriptor) descriptors.push(descriptor);
     }
-  }
+  };
+  collect(detail?.contentHtml);
+  for (const message of detail?.messages ?? []) collect(message.contentHtml);
   return descriptors;
 }

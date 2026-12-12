@@ -1,24 +1,22 @@
 import { StyleSheet } from 'react-native';
 import {
-  createUiFontSizer,
+  createUiTypography,
   readerRadii,
   type ReaderStyleSettings,
   type ReaderTheme,
   alphaColor,
-  fontFamilyValue,
   textSizeStyle
 } from '@/ui/theme/tokens';
 
 export function createMoreSiteSettingStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const fontFamily = fontFamilyValue(settings.uiFontFamily);
-  const fontSize = createUiFontSizer(settings);
+  const ui = createUiTypography(settings);
   return StyleSheet.create({
     row: { paddingVertical: 0, paddingRight: 0 },
     rowContainer: { alignItems: 'center', minHeight: 64, marginVertical: 0 },
     rowContent: { paddingLeft: 0, paddingRight: 12, minWidth: 0 },
-    title: { color: theme.ink, fontFamily, ...textSizeStyle(fontSize(14), fontSize(20)), fontWeight: '500' },
-    description: { color: theme.muted, fontFamily, ...textSizeStyle(fontSize(12), fontSize(18)) },
-    input: { backgroundColor: theme.surface, fontFamily, ...textSizeStyle(fontSize(14)) },
+    title: { ...ui.text(theme.ink, 14, 20), fontWeight: '500' },
+    description: ui.text(theme.muted, 12, 18),
+    input: { backgroundColor: theme.surface, fontFamily: ui.fontFamily, ...textSizeStyle(ui.size(14)) },
     divider: { backgroundColor: theme.line, marginVertical: 4 },
     actions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingVertical: 4 },
     action: { minHeight: 48, justifyContent: 'center' },
@@ -34,8 +32,7 @@ export function createMoreSiteSettingStyles(theme: ReaderTheme, settings: Reader
 }
 
 export function createMoreAccountStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const fontSize = createUiFontSizer(settings);
-  const appFontFamily = fontFamilyValue(settings.uiFontFamily);
+  const ui = createUiTypography(settings);
   const levelRiskSafe = theme.dark ? '#78D69C' : '#2F7D4C';
   return StyleSheet.create({
     levelSummary: {
@@ -61,9 +58,7 @@ export function createMoreAccountStyles(theme: ReaderTheme, settings: ReaderStyl
     },
 
     levelTitle: {
-      color: theme.ink,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(18), fontSize(24)),
+      ...ui.text(theme.ink, 18, 24),
       fontWeight: '600',
       letterSpacing: 0
     },
@@ -77,9 +72,7 @@ export function createMoreAccountStyles(theme: ReaderTheme, settings: ReaderStyl
     },
     levelBadge: {
       overflow: 'hidden',
-      color: theme.primary,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(11), fontSize(16)),
+      ...ui.text(theme.primary, 11, 16),
       fontWeight: '700',
       backgroundColor: theme.surface,
       borderColor: alphaColor(theme.primary, theme.dark ? 0.22 : 0.16),
@@ -104,9 +97,7 @@ export function createMoreAccountStyles(theme: ReaderTheme, settings: ReaderStyl
       borderBottomColor: theme.primary
     },
     levelTabText: {
-      color: theme.muted,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(13), fontSize(18)),
+      ...ui.text(theme.muted, 13, 18),
       fontWeight: '500'
     },
     levelTabTextActive: {
@@ -127,16 +118,12 @@ export function createMoreAccountStyles(theme: ReaderTheme, settings: ReaderStyl
     },
     levelRequirementLabel: {
       flex: 1,
-      color: theme.ink,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(13), fontSize(18)),
+      ...ui.text(theme.ink, 13, 18),
       fontWeight: '600'
     },
     levelRequirementValue: {
       flexShrink: 1,
-      color: theme.muted,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(12), fontSize(17)),
+      ...ui.text(theme.muted, 12, 17),
       fontWeight: '600',
       fontVariant: ['tabular-nums'],
       textAlign: 'right'
@@ -183,9 +170,7 @@ export function createMoreAccountStyles(theme: ReaderTheme, settings: ReaderStyl
     },
     levelChangeText: {
       flexShrink: 1,
-      color: theme.primary,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(12), fontSize(17)),
+      ...ui.text(theme.primary, 12, 17),
       fontWeight: '600',
       textAlign: 'right'
     },
@@ -233,15 +218,11 @@ export function createMoreAccountStyles(theme: ReaderTheme, settings: ReaderStyl
       paddingVertical: 8
     },
     levelStatLabel: {
-      color: theme.muted,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(11), fontSize(15)),
+      ...ui.text(theme.muted, 11, 15),
       fontWeight: '500'
     },
     levelStatValue: {
-      color: theme.ink,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(15), fontSize(20)),
+      ...ui.text(theme.ink, 15, 20),
       fontWeight: '700',
       fontVariant: ['tabular-nums']
     },

@@ -317,35 +317,14 @@ export function loadPendingLinuxDoOtpAuth(now = Date.now()) {
 }
 
 export function claimPendingLinuxDoOtpAuth(attemptId: string, now = Date.now()) {
-  return operations.run(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY, async () => {
-    const trace = beginDiagnosticTrace('session', 'clear', { source: 'linuxdo', store: 'account-session' });
-    const targetAttemptId = requiredString(attemptId);
-    if (!targetAttemptId) {
-      finishDiagnosticTrace(trace, 'noop', { source: 'linuxdo', state: 'unchanged', reason: 'invalid_request' });
-      return false;
-    }
-    try {
-      const raw = await AsyncStorage.getItem(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY);
-      const record = parsePendingLinuxDoOtpAuth(raw);
-      if (!record || record.attemptId !== targetAttemptId || isPendingLinuxDoOtpAuthExpired(record, now)) {
-        finishDiagnosticTrace(trace, 'stale', {
-          source: 'linuxdo',
-          state: 'unchanged',
-          reason: record && record.attemptId !== targetAttemptId ? 'superseded' : 'stale'
-        });
-        return false;
-      }
-      await AsyncStorage.removeItem(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY);
-      finishDiagnosticTrace(trace, 'success', { source: 'linuxdo', state: 'cleared' });
-      return true;
-    } catch (error) {
-      finishDiagnosticTrace(trace, 'failure', { source: 'linuxdo', reason: 'storage_error', state: 'failed' });
-      throw error;
-    }
-  });
+  return removeMatchingOtpAuth(attemptId, { kind: 'claim', now });
 }
 
 export function clearPendingLinuxDoOtpAuthIfMatch(attemptId: string) {
+  return removeMatchingOtpAuth(attemptId, { kind: 'clear' });
+}
+
+function removeMatchingOtpAuth(attemptId: string, action: { kind: 'claim'; now: number } | { kind: 'clear' }) {
   return operations.run(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY, async () => {
     const trace = beginDiagnosticTrace('session', 'clear', { source: 'linuxdo', store: 'account-session' });
     const targetAttemptId = requiredString(attemptId);
@@ -357,11 +336,16 @@ export function clearPendingLinuxDoOtpAuthIfMatch(attemptId: string) {
       const raw = await AsyncStorage.getItem(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY);
       const record = parsePendingLinuxDoOtpAuth(raw);
       if (!record || record.attemptId !== targetAttemptId) {
-        finishDiagnosticTrace(trace, 'noop', {
+        const claiming = action.kind === 'claim';
+        finishDiagnosticTrace(trace, claiming ? 'stale' : 'noop', {
           source: 'linuxdo',
           state: 'unchanged',
-          reason: record ? 'superseded' : 'missing_target'
+          reason: record ? 'superseded' : claiming ? 'stale' : 'missing_target'
         });
+        return false;
+      }
+      if (action.kind === 'claim' && isPendingLinuxDoOtpAuthExpired(record, action.now)) {
+        finishDiagnosticTrace(trace, 'stale', { source: 'linuxdo', state: 'unchanged', reason: 'stale' });
         return false;
       }
       await AsyncStorage.removeItem(PENDING_LINUXDO_OTP_AUTH_STORAGE_KEY);

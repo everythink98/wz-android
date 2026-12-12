@@ -1,3 +1,4 @@
+import { lastTopicPage } from '../../helpers/topicPage';
 import { projectTestAccountSessions, testAccountUser } from '../../helpers/accountSessions';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import type { FlashListProps } from '@shopify/flash-list';
@@ -384,9 +385,7 @@ async function renderSearchJourney(source: 'v2ex' | 'linuxdo') {
     })
   );
   const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ page }) =>
-    page === 2
-      ? { items: [second], errors: {}, hasMore: false, nextPage: null }
-      : { items: [first], errors: {}, hasMore: true, nextPage: 2 }
+    page === 2 ? lastTopicPage([second]) : { items: [first], errors: {}, hasMore: true, nextPage: 2 }
   );
   const readGateway = {
     getReadPlan: (site: Source, operation: ForumReadOperation) =>
@@ -675,7 +674,7 @@ describe('Search state', () => {
           nextPage: null
         };
       }
-      if (page === 2) return { items: [linuxTopic, tail], errors: {}, hasMore: false, nextPage: null };
+      if (page === 2) return lastTopicPage([linuxTopic, tail]);
       return { items: [linuxTopic, linuxTopic], errors: {}, hasMore: true, nextPage: 2, continuation };
     });
     const runtime = createSearchRouteRuntime({
@@ -755,7 +754,7 @@ describe('Search state', () => {
     const readGateway = {
       getReadPlan: (source: Source, operation: ForumReadOperation) =>
         routeReadPlan(source, operation, enabledSources, sessionViewModels),
-      searchTopics: jest.fn(async () => ({ items: [linuxTopic], errors: {}, hasMore: false, nextPage: null })),
+      searchTopics: jest.fn(async () => lastTopicPage([linuxTopic])),
       searchSemanticTopics,
       searchTagOptions: jest.fn(async () => []),
       searchUserOptions: jest.fn(async () => [])
@@ -944,7 +943,7 @@ describe('Search state', () => {
     const readGateway = {
       getReadPlan: (source: Source, operation: ForumReadOperation) =>
         routeReadPlan(source, operation, enabledSources, sessionViewModels),
-      searchTopics: jest.fn(async () => ({ items: [], errors: {}, hasMore: false, nextPage: null })),
+      searchTopics: jest.fn(async () => lastTopicPage([])),
       searchTagOptions: jest.fn(async () => []),
       searchUserOptions: jest.fn(async () => [])
     } as unknown as ReadGateway;
@@ -989,7 +988,7 @@ describe('Search state', () => {
       .fn<ReadGateway['searchTopics']>()
       .mockResolvedValueOnce({ items: [first], errors: {}, hasMore: true, nextPage: 2 })
       .mockResolvedValueOnce({ items: [second], errors: {}, hasMore: true, nextPage: 3 })
-      .mockResolvedValue({ items: [third], errors: {}, hasMore: false, nextPage: null });
+      .mockResolvedValue(lastTopicPage([third]));
     const readGateway = {
       getReadPlan: (source: Source, operation: ForumReadOperation) =>
         routeReadPlan(source, operation, enabledSources, sessionViewModels),
@@ -1065,11 +1064,11 @@ describe('Search state', () => {
     const searchTopicsA = jest
       .fn<ReadGateway['searchTopics']>()
       .mockResolvedValueOnce({ items: [first], errors: {}, hasMore: true, nextPage: 2 })
-      .mockResolvedValue({ items: [second], errors: {}, hasMore: false, nextPage: null });
+      .mockResolvedValue(lastTopicPage([second]));
     const searchTopicsB = jest
       .fn<ReadGateway['searchTopics']>()
       .mockResolvedValueOnce({ items: [replacementFirst], errors: {}, hasMore: true, nextPage: 2 })
-      .mockResolvedValue({ items: [replacementSecond], errors: {}, hasMore: false, nextPage: null });
+      .mockResolvedValue(lastTopicPage([replacementSecond]));
     const routeRuntime = (id: string, epoch: number, searchTopics: ReadGateway['searchTopics']) => {
       const sessionViewModels = projectTestAccountSessions(
         createSiteSessionStates({
@@ -1194,7 +1193,7 @@ describe('Search state', () => {
             signal?.removeEventListener('abort', abort);
           }
         })
-        .mockResolvedValue({ items: [second], errors: {}, hasMore: false, nextPage: null });
+        .mockResolvedValue(lastTopicPage([second]));
       const readGateway = {
         getReadPlan: (source: Source, operation: ForumReadOperation) =>
           routeReadPlan(source, operation, enabledSources, sessionViewModels),
@@ -1405,25 +1404,20 @@ describe('Search state', () => {
       if (source === 'yaohuo') {
         throw Object.assign(new Error(loginMessage), { kind: 'login-required' as const });
       }
-      return {
-        items: [
-          {
-            ...firstTopic,
-            source: 'v2ex',
-            id: `${source}-route-result`,
-            title: 'V2EX 公开搜索正常结算',
-            url: 'https://www.v2ex.com/t/route-result'
-          }
-        ],
-        errors: {},
-        hasMore: false,
-        nextPage: null
-      };
+      return lastTopicPage([
+        {
+          ...firstTopic,
+          source: 'v2ex',
+          id: `${source}-route-result`,
+          title: 'V2EX 公开搜索正常结算',
+          url: 'https://www.v2ex.com/t/route-result'
+        }
+      ]);
     });
     const readGateway = {
       getReadPlan: (source: Source, operation: ForumReadOperation) =>
         routeReadPlan(source, operation, enabledSources, sessionViewModels),
-      searchSemanticTopics: jest.fn(async () => ({ items: [], errors: {}, hasMore: false, nextPage: null })),
+      searchSemanticTopics: jest.fn(async () => lastTopicPage([])),
       searchTagOptions: jest.fn(async () => []),
       searchTopics,
       searchUserOptions: jest.fn(async () => [])
@@ -1510,9 +1504,9 @@ describe('Search state', () => {
     const readGateway = {
       getReadPlan: (source: Source, operation: ForumReadOperation) =>
         routeReadPlan(source, operation, enabledSources, sessionViewModels, true),
-      searchSemanticTopics: jest.fn(async () => ({ items: [], errors: {}, hasMore: false, nextPage: null })),
+      searchSemanticTopics: jest.fn(async () => lastTopicPage([])),
       searchTagOptions,
-      searchTopics: jest.fn(async () => ({ items: [], errors: {}, hasMore: false, nextPage: null })),
+      searchTopics: jest.fn(async () => lastTopicPage([])),
       searchUserOptions: jest.fn(async () => [])
     } as unknown as ReadGateway;
     const runtime = createSearchRouteRuntime({
@@ -1762,7 +1756,7 @@ describe('Search state', () => {
       .fn<ReadGateway['searchTopics']>()
       .mockResolvedValueOnce({ items: [firstTopic], errors: {}, hasMore: true, nextPage: 2 })
       .mockImplementationOnce(() => pending.promise)
-      .mockResolvedValueOnce({ items: [secondTopic], errors: {}, hasMore: false, nextPage: null });
+      .mockResolvedValueOnce(lastTopicPage([secondTopic]));
     const readGateway = {
       getReadPlan: (source: Source, operation: ForumReadOperation) =>
         routeReadPlan(source, operation, enabledSources, sessionViewModels),

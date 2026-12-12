@@ -21,6 +21,7 @@ import {
   markAndroidNotificationPermissionRequestStarted,
   NOTIFICATION_STORAGE_KEY,
   normalizeNotificationState,
+  notificationWorkerStore,
   readNotificationDeliveryScope,
   recordNotificationDelivery,
   recordNotificationSnapshot,
@@ -31,11 +32,30 @@ import {
   setSourceNotificationIntent
 } from './notificationStore';
 import * as sourceCatalog from '@/domain/forum/sourceCatalog';
-import type { ChatDeliveryState, ChatWork } from '@/domain/notifications/chatDelivery';
+import {
+  prepareChatDelivery,
+  type ChatDeliveryState,
+  type ChatThreadConfirmation,
+  type ChatWork
+} from '@/domain/notifications/chatDelivery';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 
 beforeEach(() => storage.clear());
 const legacyNodeSeekScope = { identityKey: 'nodeseek:7', deliveryGeneration: 0 };
+
+function storedNodeSeekDelivery(notificationIdentifier?: string) {
+  const state = defaultNotificationState();
+  state.globalEnabled = true;
+  state.sources.nodeseek = {
+    ...state.sources.nodeseek,
+    intentEnabled: true,
+    identityKey: legacyNodeSeekScope.identityKey,
+    baselineReady: true,
+    deliveredIds: ['old'],
+    ...(notificationIdentifier ? { notificationIdentifier } : {})
+  };
+  return state;
+}
 
 describe('chat delivery persistence', () => {
   const source = 'linuxdo';
@@ -60,6 +80,7 @@ describe('chat delivery persistence', () => {
   it.each([
     { title: 'known anchor before the candidate', id: 88, order: [89, 88], createdAtMs: time, outcome: 'deliver' },
     { title: 'known anchor after the candidate', id: 91, order: [91, 89], createdAtMs: time, outcome: 'absorb' },
+    { title: 'newer clock between two anchors', id: 91, order: [89, 91, 90], createdAtMs: time + 1, outcome: 'absorb' },
     { title: 'equal time and no surviving anchor', id: 91, order: [91], createdAtMs: time, outcome: 'defer' },
     { title: 'missing time after a surviving anchor', id: 91, order: [90, 91], outcome: 'deliver' },
     { title: 'later time and no surviving anchor', id: 88, order: [88], createdAtMs: time + 1000, outcome: 'deliver' },
@@ -90,6 +111,32 @@ describe('chat delivery persistence', () => {
 
     expect(result.newIds).toEqual(outcome === 'deliver' ? [chatId] : []);
     expect(result.state.deliveredIds.includes(chatId)).toBe(outcome !== 'defer');
+  });
+
+  it('rechecks later confirmations and ledger changes against the same channel history', () => {
+    const pending: ChatWork = {
+      target: { kind: 'thread', channelId: '73', threadId: '8', messageId: 91 },
+      rule: { kind: 'after-baseline', anchor, cutoffSecond: Math.floor(time / 1000) - 1 }
+    };
+    const previous = { ...baseline, chat: { ...ready, pending: [pending] } };
+    const confirmations = new Map<number, ChatThreadConfirmation>();
+    const chat = prepareChatDelivery({
+      window: { kind: 'complete' },
+      notifications: [],
+      channels: new Map([
+        ['71', { coverage: 'bounded', messages: [{ id: 92, status: 'unread', createdAtMs: time + 1 }] }]
+      ]),
+      tails: new Map(),
+      confirmations
+    });
+
+    expect(advanceNotificationDelivery(previous, scope.identityKey, [], { chat }).newIds).toEqual(['chat-message:92']);
+    confirmations.set(91, { status: 'confirmed', order: [90, 91] });
+    expect(advanceNotificationDelivery(previous, scope.identityKey, [], { chat }).newIds).toEqual(['chat-message:92']);
+    confirmations.set(91, { status: 'confirmed', createdAtMs: time, order: [90, 91] });
+    const confirmed = advanceNotificationDelivery(previous, scope.identityKey, [], { chat });
+    expect(confirmed.newIds).toEqual(['chat-message:91', 'chat-message:92']);
+    expect(advanceNotificationDelivery(confirmed.state, scope.identityKey, [], { chat }).newIds).toEqual([]);
   });
 
   it('commits tail completion and quiet IDs together, then restores the exact pending work on rollback', async () => {
@@ -192,6 +239,28 @@ describe('chat delivery persistence', () => {
 });
 
 describe('notification delivery state', () => {
+  it('reads through every guard and validates changes, corruption and recovery independently of public loads', async () => {
+    const guard = notificationWorkerStore.createGuardReader();
+    const state = storedNodeSeekDelivery();
+    const reads = vi.mocked(AsyncStorage.getItem).mock.calls.length;
+    storage.set(NOTIFICATION_STORAGE_KEY, JSON.stringify(state));
+    const checked = await guard();
+    expect(checked).toEqual(state);
+    Reflect.set(checked.sources.nodeseek, 'deliveryGeneration', 42);
+    const other = await loadNotificationState();
+    other.sources.nodeseek.intentEnabled = false;
+    await expect(guard()).resolves.toEqual(state);
+
+    storage.set(NOTIFICATION_STORAGE_KEY, '{');
+    await expect(guard()).rejects.toMatchObject({ reason: 'invalid_response' });
+    await expect(guard()).rejects.toMatchObject({ reason: 'invalid_response' });
+    state.sources.nodeseek.deliveryGeneration = 1;
+    const legacy = { ...state, hasOptedIn: true, androidPermissionRequestStarted: undefined };
+    storage.set(NOTIFICATION_STORAGE_KEY, JSON.stringify(legacy));
+    await expect(guard()).resolves.toEqual({ ...legacy, androidPermissionRequestStarted: true });
+    expect(vi.mocked(AsyncStorage.getItem).mock.calls).toHaveLength(reads + 6);
+  });
+
   it.each(['[]', 'null', '{}', '{"version":2,"sources":{}}', '{"version":1,"sources":[]}'])(
     'preserves an unreadable stored envelope on initialization and mutation (%s)',
     async (raw) => {
@@ -327,6 +396,13 @@ describe('notification delivery state', () => {
     expect(next.newIds[0]).toBe('c');
     expect(next.state.deliveredIds).toHaveLength(200);
     expect(advanceNotificationDelivery(next.state, 'nodeseek:7', ['c', 'a']).newIds).toEqual([]);
+  });
+
+  it('retains the first 200 distinct valid IDs when normalizing a ledger with duplicates and invalid entries', () => {
+    const ids = Array.from({ length: 210 }, (_, index) => 'reply:' + index);
+    const deliveredIds = [null, '', 'x'.repeat(257), ...ids.flatMap((id) => [id, id])];
+    const state = normalizeNotificationState({ sources: { nodeseek: { deliveredIds } } });
+    expect(state.sources.nodeseek.deliveredIds).toEqual(ids.slice(0, 200));
   });
 
   it('silently resets the baseline when the account identity changes', () => {
@@ -630,15 +706,7 @@ describe('notification delivery state', () => {
   });
 
   it('releases a failed delivery so the same remote id remains retryable', async () => {
-    const state = defaultNotificationState();
-    state.globalEnabled = true;
-    state.sources.nodeseek = {
-      ...state.sources.nodeseek,
-      intentEnabled: true,
-      identityKey: 'nodeseek:7',
-      baselineReady: true,
-      deliveredIds: ['old']
-    };
+    const state = storedNodeSeekDelivery();
     await saveNotificationState(state);
 
     const first = await recordNotificationDelivery(
@@ -664,16 +732,7 @@ describe('notification delivery state', () => {
   });
 
   it('atomically commits delivered ids with the native-acked identifier', async () => {
-    const state = defaultNotificationState();
-    state.globalEnabled = true;
-    state.sources.nodeseek = {
-      ...state.sources.nodeseek,
-      intentEnabled: true,
-      identityKey: 'nodeseek:7',
-      baselineReady: true,
-      deliveredIds: ['old'],
-      notificationIdentifier: 'old-id'
-    };
+    const state = storedNodeSeekDelivery('old-id');
     await saveNotificationState(state);
 
     const committed = await recordNotificationDelivery(
@@ -734,16 +793,7 @@ describe('notification delivery state', () => {
   );
 
   it('does not let a stale compound rollback overwrite a newer delivery', async () => {
-    const state = defaultNotificationState();
-    state.globalEnabled = true;
-    state.sources.nodeseek = {
-      ...state.sources.nodeseek,
-      intentEnabled: true,
-      identityKey: 'nodeseek:7',
-      baselineReady: true,
-      deliveredIds: ['old'],
-      notificationIdentifier: 'old-id'
-    };
+    const state = storedNodeSeekDelivery('old-id');
     await saveNotificationState(state);
 
     const first = await recordNotificationDelivery(
@@ -773,16 +823,7 @@ describe('notification delivery state', () => {
   it.each(['expected ids', 'previous identifier'] as const)(
     'returns computed ids without compensation when the %s do not match',
     async (mismatch) => {
-      const state = defaultNotificationState();
-      state.globalEnabled = true;
-      state.sources.nodeseek = {
-        ...state.sources.nodeseek,
-        intentEnabled: true,
-        identityKey: 'nodeseek:7',
-        baselineReady: true,
-        deliveredIds: ['old'],
-        notificationIdentifier: 'old-id'
-      };
+      const state = storedNodeSeekDelivery('old-id');
       await saveNotificationState(state);
 
       const declined = await recordNotificationDelivery(
@@ -873,15 +914,7 @@ describe('notification delivery state', () => {
   });
 
   it('rejects a failed durable commit and leaves the same delivery retryable', async () => {
-    const state = defaultNotificationState();
-    state.globalEnabled = true;
-    state.sources.nodeseek = {
-      ...state.sources.nodeseek,
-      intentEnabled: true,
-      identityKey: 'nodeseek:7',
-      baselineReady: true,
-      deliveredIds: ['old']
-    };
+    const state = storedNodeSeekDelivery();
     await saveNotificationState(state);
     const failure = new Error('storage unavailable');
     vi.mocked(AsyncStorage.setItem).mockRejectedValueOnce(failure);

@@ -168,15 +168,15 @@ export function quotedPostReferenceKey(reference: QuotedPostReference) {
 }
 
 export function quotedPostsForSource(reply: Pick<Reply, 'quotedPosts'>, source: Source | undefined) {
+  const quotes = reply.quotedPosts?.filter((quote) => quote.reference.source === source) ?? [];
+  if (quotes.length < 2) return quotes;
   const counts = new Map<string, number>();
-  return (reply.quotedPosts || [])
-    .filter((quote) => quote.reference.source === source)
-    .map((quote) => {
-      const key = quotedPostReferenceKey(quote.reference);
-      const occurrence = counts.get(key) ?? 0;
-      counts.set(key, occurrence + 1);
-      return occurrence ? { ...quote, occurrence } : quote;
-    });
+  return quotes.map((quote) => {
+    const key = quotedPostReferenceKey(quote.reference);
+    const occurrence = counts.get(key) ?? 0;
+    counts.set(key, occurrence + 1);
+    return occurrence ? { ...quote, occurrence } : quote;
+  });
 }
 
 export function replyForQuotedPost(

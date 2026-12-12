@@ -1,16 +1,8 @@
 import { StyleSheet } from 'react-native';
-import {
-  createUiFontSizer,
-  readerRadii,
-  type ReaderStyleSettings,
-  type ReaderTheme,
-  fontFamilyValue,
-  textSizeStyle
-} from '@/ui/theme/tokens';
+import { createUiTypography, readerRadii, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
 
 export function createLibraryStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const appFontFamily = fontFamilyValue(settings.uiFontFamily);
-  const fontSize = createUiFontSizer(settings);
+  const ui = createUiTypography(settings);
   return StyleSheet.create({
     content: {
       flex: 1,
@@ -25,23 +17,11 @@ export function createLibraryStyles(theme: ReaderTheme, settings: ReaderStyleSet
       gap: 10,
       minHeight: 44
     },
-    menuIcon: {
-      alignItems: 'center',
-      justifyContent: 'center',
-      width: 30,
-      height: 30
-    },
     menuLabel: {
-      color: theme.ink,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(15)),
+      ...ui.text(theme.ink, 15),
       fontWeight: '600'
     },
-    meta: {
-      color: theme.muted,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(12), fontSize(17))
-    },
+    meta: ui.text(theme.muted, 12, 17),
 
     toolbarRow: {
       alignItems: 'center',
@@ -70,10 +50,8 @@ export function createLibraryStyles(theme: ReaderTheme, settings: ReaderStyleSet
       paddingLeft: 8
     },
     categoryFilterButtonText: {
-      color: theme.dark ? theme.primary : theme.primaryStrong,
+      ...ui.text(theme.dark ? theme.primary : theme.primaryStrong, 12),
       flexShrink: 1,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(12)),
       fontWeight: '600'
     },
     categoryFilterButtonTextDisabled: {
@@ -116,9 +94,7 @@ export function createLibraryStyles(theme: ReaderTheme, settings: ReaderStyleSet
       paddingVertical: 6
     },
     libraryInlineActionText: {
-      color: theme.ink,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(12)),
+      ...ui.text(theme.ink, 12),
       fontWeight: '500'
     },
     libraryActionGlyph: { width: 18, height: 18 },
@@ -130,9 +106,7 @@ export function createLibraryStyles(theme: ReaderTheme, settings: ReaderStyleSet
       width: 48
     },
     librarySectionTitle: {
-      color: theme.muted,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(12)),
+      ...ui.text(theme.muted, 12),
       fontWeight: '600',
       letterSpacing: 0,
       paddingHorizontal: 16,

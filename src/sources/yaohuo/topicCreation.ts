@@ -8,7 +8,7 @@ import type {
   YaohuoTopicKind
 } from '@/domain/forum/topicComposer';
 import { validateTopicDraft } from '@/domain/forum/topicComposer';
-import { fetchWithTimeout, withUploadTransport, type Fetcher } from '@/platform/network/request';
+import { fetchWithTimeout, withUploadTransport } from '@/platform/network/request';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { appendFileToFormData } from '@/sources/imageUpload';
 import { YAOHUO_ACTION_HEADERS } from './actionClient';
@@ -22,8 +22,8 @@ import {
   yaohuoReceiptTip
 } from './protocol';
 import { yaohuoLoginRequirementReason } from './sessionParser';
+import { findTopicForm, readTopicFormPage, setTopicContent, topicFormLimits, type TopicFormOptions } from './topicForm';
 
-type Options = { fetcher: Fetcher; userAgent: string; signal?: AbortSignal };
 const PATHS: Record<YaohuoTopicKind, string> = {
   normal: '/bbs/book_view_add.aspx',
   gift: '/bbs/book_view_sendmoney.aspx',
@@ -33,38 +33,8 @@ const PATHS: Record<YaohuoTopicKind, string> = {
 };
 const UNKNOWN = '妖火未返回明确发布结果，请到原站核对后再操作';
 
-async function readPage(path: string, { fetcher, userAgent, signal }: Options) {
-  const url = requireYaohuoRequestUrl(path);
-  const response = await fetchWithTimeout(
-    url,
-    withBrowserFetchIntent(
-      {
-        method: 'GET',
-        headers: {
-          ...YAOHUO_ACTION_HEADERS,
-          'user-agent': await resolveWebViewUserAgent(userAgent, signal),
-          'cache-control': 'no-cache'
-        }
-      },
-      { owner: 'write', priority: 'write' }
-    ),
-    { fetcher, signal }
-  );
-  const html = await response.text();
-  if (yaohuoLoginRequirementReason(html, response.url))
-    throw Object.assign(new Error('请重新检测妖火登录后发帖'), { source: 'yaohuo', loginRequired: true });
-  if (!response.ok) throw new Error(`妖火发帖表单读取失败：HTTP ${response.status}`);
-  if (response.url) requireYaohuoRequestUrl(response.url);
-  return { root: parseHtml(html), url };
-}
-
-function numberAttribute(root: ReturnType<typeof parseHtml>, selector: string, attribute: string) {
-  const value = Number(root.querySelector(selector)?.getAttribute(attribute));
-  return Number.isSafeInteger(value) && value > 0 ? value : undefined;
-}
-
-export async function loadYaohuoTopicCreationContext(options: Options): Promise<TopicCreationContext> {
-  const entry = await readPage('/wapindex.aspx?classid=206', options);
+export async function loadYaohuoTopicCreationContext(options: TopicFormOptions): Promise<TopicCreationContext> {
+  const entry = await readTopicFormPage('create', '/wapindex.aspx?classid=206', options);
   const seen = new Set<string>();
   const categories = entry.root.querySelectorAll('a[href]').flatMap((link) => {
     try {
@@ -79,32 +49,37 @@ export async function loadYaohuoTopicCreationContext(options: Options): Promise<
     }
   });
   if (!categories.length) throw new Error('妖火未返回可发帖版块，请在原站检查发帖权限');
-  const first = await readPage(`${PATHS.normal}?classid=${categories[0]!.id}`, options);
+  const first = await readTopicFormPage('create', `${PATHS.normal}?classid=${categories[0]!.id}`, options);
   if (!first.root.querySelector('input[name="book_title"]')) throw new Error('妖火未返回发帖表单');
   const kinds: YaohuoTopicKind[] = ['normal'];
+  const available = new Set<string>();
+  for (const link of first.root.querySelectorAll('a[href]')) {
+    try {
+      const url = new URL(requireYaohuoRequestUrl(link.getAttribute('href') || '', first.url));
+      available.add(url.pathname.toLowerCase());
+    } catch {
+      // Only same-site links supply posting options.
+    }
+  }
   for (const kind of ['gift', 'poll', 'resources'] as const) {
-    if (
-      first.root.querySelectorAll('a[href]').some((link) => {
-        try {
-          return (
-            new URL(requireYaohuoRequestUrl(link.getAttribute('href') || '', first.url)).pathname.toLowerCase() ===
-            PATHS[kind]
-          );
-        } catch {
-          return false;
-        }
-      })
-    )
-      kinds.push(kind);
+    if (available.has(PATHS[kind])) kinds.push(kind);
   }
   let allowedFileExtensions: string[] = [];
   if (kinds.includes('resources')) {
-    const resources = await readPage(`${PATHS.resources}?classid=${categories[0]!.id}&num=1`, options);
+    const resources = await readTopicFormPage(
+      'create',
+      `${PATHS.resources}?classid=${categories[0]!.id}&num=1`,
+      options
+    );
     const link = resources.root
       .querySelectorAll('a[href]')
       .find((item) => /book_view_addfile\.aspx/i.test(item.getAttribute('href') || ''));
     if (link) {
-      const files = await readPage(requireYaohuoRequestUrl(link.getAttribute('href') || '', resources.url), options);
+      const files = await readTopicFormPage(
+        'create',
+        requireYaohuoRequestUrl(link.getAttribute('href') || '', resources.url),
+        options
+      );
       const parsedExtensions = parseYaohuoAllowedFileExtensions(files.root);
       if (parsedExtensions.length) {
         allowedFileExtensions = parsedExtensions;
@@ -117,10 +92,11 @@ export async function loadYaohuoTopicCreationContext(options: Options): Promise<
     categories,
     kinds,
     allowedFileExtensions,
-    titleMin: numberAttribute(first.root, '[name="book_title"]', 'minlength') ?? 5,
-    titleMax: numberAttribute(first.root, '[name="book_title"]', 'maxlength') ?? 50,
-    bodyMin: numberAttribute(first.root, '[name="book_content"]', 'minlength') ?? 15,
-    bodyMax: numberAttribute(first.root, '[name="book_content"]', 'maxlength')
+    ...topicFormLimits(
+      'create',
+      first.root.querySelector('[name="book_title"]'),
+      first.root.querySelector('[name="book_content"]')
+    )
   };
 }
 
@@ -138,11 +114,10 @@ function postingResult(html: string, response: Response, input: CreateTopicInput
   )
     return { status: 'unknown', message: UNKNOWN };
   const tip = yaohuoReceiptTip(root);
-  const fullText = textContentFromHtml(html);
-  const plainReceipt = !root.querySelector(
-    'a[href], nav, form, article, blockquote, .bbscontent, .recontent, .listdata'
-  );
-  const message = tip ? elementText(tip) : plainReceipt && fullText.length <= 120 ? fullText : '';
+  const plainReceipt =
+    !tip && !root.querySelector('a[href], nav, form, article, blockquote, .bbscontent, .recontent, .listdata');
+  const fullText = plainReceipt ? textContentFromHtml(html) : '';
+  const message = tip ? elementText(tip) : fullText.length <= 120 ? fullText : '';
   const hasRejection = /失败|权限不足|请勿重复|重复提交|错误|禁止|无权|不允许|不能为空|不足|最少|最多/.test(message);
   if (hasRejection && /(?:发表|发帖|发布)(?:新帖|帖子|主题)?成功|等待审核|待审核/.test(message))
     return { status: 'unknown', message: UNKNOWN };
@@ -173,7 +148,7 @@ function postingResult(html: string, response: Response, input: CreateTopicInput
 export async function createYaohuoTopic({
   input,
   ...options
-}: Options & { input: CreateTopicInput }): Promise<CreateTopicResult> {
+}: TopicFormOptions & { input: CreateTopicInput }): Promise<CreateTopicResult> {
   const { draft, body } = input;
   if (draft.source !== 'yaohuo' || !/^\d+$/.test(draft.categoryId) || !draft.title.trim() || !body.trim())
     throw new Error('妖火发帖内容或版块不正确');
@@ -184,26 +159,12 @@ export async function createYaohuoTopic({
       : draft.kind === 'resources'
         ? draft.resources.length
         : draft.attachments.filter((file) => file.kind === 'yaohuo-file').length;
-  const page = await readPage(
+  const page = await readTopicFormPage(
+    'create',
     `${path}?classid=${encodeURIComponent(draft.categoryId)}${draft.kind === 'resources' ? `&num=${count}` : ''}`,
     options
   );
-  const form = page.root.querySelectorAll('form').find((candidate) => {
-    try {
-      return (
-        new URL(
-          requireYaohuoRequestUrl(candidate.getAttribute('action') || page.url, page.url)
-        ).pathname.toLowerCase() === path &&
-        candidate.getAttribute('method')?.toLowerCase() === 'post' &&
-        candidate.querySelector('[name="classid"]')?.getAttribute('value') === draft.categoryId &&
-        Boolean(candidate.querySelector('[name="book_title"]')) &&
-        Boolean(candidate.querySelector('[name="book_content"]'))
-      );
-    } catch {
-      return false;
-    }
-  });
-  if (!form) throw new Error('妖火未返回匹配的发帖表单，请刷新后重试');
+  const { form, action, title, body: content } = findTopicForm(page, path, { classId: draft.categoryId });
   const errors = validateTopicDraft(
     { ...draft, body },
     {
@@ -211,21 +172,16 @@ export async function createYaohuoTopic({
       categories: [{ id: draft.categoryId, name: '' }],
       kinds: [draft.kind],
       allowedFileExtensions: parseYaohuoAllowedFileExtensions(form),
-      titleMin: numberAttribute(form, '[name="book_title"]', 'minlength') ?? 5,
-      titleMax: numberAttribute(form, '[name="book_title"]', 'maxlength') ?? 50,
-      bodyMin: numberAttribute(form, '[name="book_content"]', 'minlength') ?? 15,
-      bodyMax: numberAttribute(form, '[name="book_content"]', 'maxlength')
+      ...topicFormLimits('create', title, content)
     }
   );
   if (Object.keys(errors).length) throw new Error(Object.values(errors).join('；'));
-  const action = requireYaohuoRequestUrl(form.getAttribute('action') || page.url, page.url);
   const fields = new URLSearchParams();
   for (const field of form.querySelectorAll('input[type="hidden"]')) {
     const name = field.getAttribute('name');
     if (name && !field.hasAttribute('disabled')) fields.append(name, field.getAttribute('value') || '');
   }
-  fields.set('book_title', draft.title.trim());
-  fields.set('book_content', body.replace(/\r\n?/g, '\n').replace(/\n/g, '\r\n'));
+  setTopicContent(fields, draft.title.trim(), body);
   const submit = form.querySelector('button[type="submit"][name], input[type="submit"][name]');
   if (submit) fields.set(submit.getAttribute('name')!, submit.getAttribute('value') || '');
   if (draft.kind === 'normal') fields.set('sendmoney', draft.reward.trim());
@@ -234,15 +190,15 @@ export async function createYaohuoTopic({
     fields.set('freemoney', gift.total.trim());
     fields.set('freerule2', gift.perPerson.trim());
   }
-  if (draft.kind === 'poll') {
+  if (draft.kind === 'poll' || draft.kind === 'resources') {
     fields.set('displayNum', String(count));
     fields.set('num', String(count));
+  }
+  if (draft.kind === 'poll') {
     fields.delete('vote');
     draft.poll.options.forEach((option) => fields.append('vote', option.trim()));
   }
   if (draft.kind === 'resources') {
-    fields.set('displayNum', String(count));
-    fields.set('num', String(count));
     for (const resource of draft.resources) {
       fields.append('file_title', resource.title.trim());
       fields.append('file_url', resource.url.trim());
@@ -251,7 +207,7 @@ export async function createYaohuoTopic({
       fields.append('file_info', resource.description);
     }
   }
-  let requestBody: string | FormData = fields.toString();
+  let requestBody: string | FormData;
   if (draft.kind === 'files') {
     if (count < 1 || count > 9 || form.getAttribute('enctype')?.toLowerCase() !== 'multipart/form-data')
       throw new Error('妖火文件表单不正确，或文件数量超出 1–9 个');
@@ -263,6 +219,8 @@ export async function createYaohuoTopic({
       multipart.append('book_file_info', file.description);
     }
     requestBody = multipart;
+  } else {
+    requestBody = fields.toString();
   }
   const init = withBrowserFetchIntent(
     {

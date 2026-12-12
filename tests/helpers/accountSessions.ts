@@ -7,6 +7,18 @@ import {
   type SiteSessionViewModels
 } from '@/domain/session/siteSessionState';
 import type { UserProfile } from '@/domain/forum/models';
+import type { ReadGateway } from '@/sources/readGateway';
+
+export function authenticatedReadPlan(cacheScope = 'authenticated:0'): ReadGateway['getReadPlan'] {
+  return (source, operation) => ({
+    source,
+    operation,
+    state: 'ready',
+    lane: 'authenticated',
+    transport: 'managed-session',
+    cacheScope
+  });
+}
 
 export function testAccountUser(source: keyof SiteSessionStates): UserProfile {
   return { source, id: '123', username: 'fixture-user', url: `https://account.invalid/${source}/123`, topics: [] };

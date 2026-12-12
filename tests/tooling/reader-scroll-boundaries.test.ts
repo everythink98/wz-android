@@ -4,6 +4,7 @@ import { expect, it, vi } from 'vitest';
 async function runFixture({
   expandedByRunner = true,
   runner = 'reader',
+  avd = runner === 'reader' ? 'WZ_Pixel_API_35' : 'WZ_Performance_Isolated_20261201',
   push,
   body = new Error('snapshot failed'),
   remote,
@@ -12,6 +13,7 @@ async function runFixture({
 }: {
   expandedByRunner?: boolean;
   runner?: 'reader' | 'topic';
+  avd?: string;
   push?: { error: unknown };
   body?: unknown;
   remote?: { error: unknown };
@@ -22,8 +24,7 @@ async function runFixture({
   let snapshots = 0;
   const remoteFiles = new Set<string>();
   const exec = vi.fn((_command: string, args: readonly string[]) => {
-    if (args.includes('emu'))
-      return runner === 'reader' ? 'WZ_Pixel_API_35\nOK\n' : 'WZ_Performance_Isolated_20261201\nOK\n';
+    if (args.includes('emu')) return `${avd}\nOK\n`;
     if (args.includes('getprop')) return '35';
     if (args.includes('push')) {
       remoteFiles.add(args.at(-1)!);
@@ -55,7 +56,6 @@ async function runFixture({
     prepareDeviceEvidence: vi.fn(),
     runAgentDevice: device
   }));
-  vi.doMock('../../scripts/touch-trace.mjs', () => ({ compileTouchTrace: vi.fn(), touchTraceTimes: vi.fn() }));
   let outcome: { kind: 'passed' } | { kind: 'failed'; error: unknown } = { kind: 'passed' };
   try {
     process.argv = [process.execPath, `scripts/check-${runner}-scroll-boundaries.mjs`, 'fixture', 'fixture-output'];
@@ -68,11 +68,20 @@ async function runFixture({
     vi.unstubAllEnvs();
     vi.doUnmock('node:child_process');
     vi.doUnmock('../../scripts/agent-device-runtime.mjs');
-    vi.doUnmock('../../scripts/touch-trace.mjs');
     vi.resetModules();
   }
   return { outcome, exec, device, body, remoteFiles };
 }
+
+it.each(['reader', 'topic'] as const)(
+  '%s rejects an unrelated emulator before uploading or interacting with the app',
+  async (runner) => {
+    const result = await runFixture({ runner, avd: 'unrelated' });
+    expect(result.outcome).toMatchObject({ kind: 'failed', error: { code: 'ERR_ASSERTION' } });
+    expect(result.exec.mock.calls.some(([, args]) => args.includes('push'))).toBe(false);
+    expect(result.device).not.toHaveBeenCalled();
+  }
+);
 
 it.each(['reader', 'topic'] as const)(
   '%s cleans the partially pushed file after an ADB transfer failure',

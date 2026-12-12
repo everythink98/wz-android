@@ -168,7 +168,7 @@ export function LibraryRoute() {
     }
     return 0;
   }, [historyPageLoaded, counts.history, runtime.enabledSources, historyKeys]);
-  const readingAttempts = useRef(new Set<string>());
+  const [readingAttempts] = useState(() => new Set<string>());
   const readingScope = runtime.readingGateway?.reading?.scope();
   useEffect(() => {
     if (!active || !readingScope || !runtime.readingGateway || collection === 'followedUsers') return;
@@ -178,14 +178,14 @@ export function LibraryRoute() {
       const { topic } = record;
       if (topic.source !== 'linuxdo' || runtime.reader.data.history[`linuxdo:${topic.id}`]) continue;
       const key = `${readingScope}:${topic.id}`;
-      if (readingAttempts.current.has(key)) continue;
-      readingAttempts.current.add(key);
+      if (readingAttempts.has(key)) continue;
+      readingAttempts.add(key);
       ids.push(topic.id);
     }
     if (!ids.length) return;
     // Returning only republishes local records; previously attempted IDs never trigger a return fetch.
     void runtime.readingGateway.getReadingBatch(ids).catch(() => undefined);
-  }, [active, collection, readingScope, records, runtime.readingGateway, runtime.reader.data.history]);
+  }, [active, collection, readingAttempts, readingScope, records, runtime.readingGateway, runtime.reader.data.history]);
   const loadMore = useCallback(
     (tab: LibraryTab) => {
       if (tab !== libraryTab || !visit.isCurrent()) return;

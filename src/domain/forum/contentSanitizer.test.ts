@@ -1,8 +1,22 @@
 import { describe, expect, it, vi } from 'vitest';
+import { withHtmlDecodedInputBudget } from '../../../tests/helpers/htmlWorkBudget';
 import { parseHtml } from './html';
 import { sanitizeContentHtml } from './contentSanitizer';
 
 describe('picture sources in forum posts', () => {
+  it('decodes only caption candidates and respects word boundaries across nested metadata', () => {
+    const prose = `<article>${'ordinary text &amp; other text '.repeat(2000)}</article>`;
+    const caption = '<div>图<span>片</span>60&#48;<br>×400 1.5 MB</div>';
+    const size = '<div class="meta"> 1 <em>KB</em></div>';
+    const metadata = `<div class="meta">12×34${size}</div>`;
+    const ordinary = `<div class="meta">12×34${size}x</div>`;
+    const html = `${prose}<figure><img src="/proof.png">${caption}</figure>${metadata}${ordinary}`;
+
+    const { result } = withHtmlDecodedInputBudget(128, () => sanitizeContentHtml(html, 'https://example.org/'));
+
+    expect(result).toBe(`${prose}<figure><img src="https://example.org/proof.png"></figure>${ordinary}`);
+  });
+
   it('round-trips the original title and href without turning parts of unusual attribute names into attributes', () => {
     const input = `<a data-note!title='annotation' TITLE='Visible "title"' HREF='/topic?x=1&amp;y=2'>link</a>`;
     const output = sanitizeContentHtml(input, 'https://example.org/');
@@ -255,6 +269,31 @@ describe('forum content sanitizer media referrer policy', () => {
     expect(video?.getAttribute('data-stream-type')).toBe('hls');
   });
 
+  it('pairs the first trusted sticker source with its PNG and isolates nested video sources', () => {
+    const sticker =
+      '<video class="sticker">' +
+      '<source src="https://unexpected.invalid/static/image/sticker/a.webm">' +
+      '<source src="/static/image/sticker/ac/02.MOV?size=20&amp;mode=1#clip">' +
+      '<source src="/static/image/sticker/ac/03.mp4"></video>';
+    const root = parseHtml(
+      sanitizeContentHtml(
+        sticker +
+          `<video>${sticker}<source src="/fallback.mp4"></video>` +
+          '<video src="/main.mp4"><source src="/unused.mp4" type="application/x-mpegurl"></video>',
+        'https://www.nodeseek.com/post-1-1'
+      )
+    );
+    const first = root.querySelector('forum-video-sticker');
+    expect(first?.getAttribute('src')).toBe(
+      'https://www.nodeseek.com/static/image/sticker/ac/02.MOV?size=20&mode=1#clip'
+    );
+    expect(first?.getAttribute('data-fallback-src')).toBe('https://www.nodeseek.com/static/image/sticker/ac/02.png');
+    expect(root.querySelectorAll('forum-video').map((node) => node.attributes)).toEqual([
+      { src: 'https://www.nodeseek.com/fallback.mp4' },
+      { src: 'https://www.nodeseek.com/main.mp4' }
+    ]);
+  });
+
   it('removes an unsafe video poster without removing the playable source', () => {
     const html = sanitizeContentHtml(
       '<video src="https://cdn.example/video.mp4" poster="javascript:alert(1)"></video>',
@@ -296,6 +335,17 @@ describe('forum content sanitizer media referrer policy', () => {
     expect(html).toContain('visible after');
     expect(html).not.toContain('hidden attribute content');
     expect(html).not.toContain('hidden display content');
+  });
+
+  it('keeps long gaps and mixed-case CSS priority suffixes consistent for display, alignment and colors', () => {
+    const gap = ' '.repeat(16_384);
+    const result = sanitizeContentHtml(
+      `<p style="display:${gap}NoNe${gap}!IMPORTANT">hide</p>` +
+        `<p style="text-align:${gap}RigHT;color:${gap}ReD;background-color:#012 !ImPoRtant">keep</p>` +
+        '<p style="display:none ! important;text-align:Center !important!important;color:red !important invalid">visible</p>',
+      'https://example.org/'
+    );
+    expect(result).toBe('<p style="text-align: right; color: ReD; background-color: #012">keep</p><p>visible</p>');
   });
 
   it('preserves only safe GFM table alignment values', () => {

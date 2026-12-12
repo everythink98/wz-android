@@ -6,11 +6,7 @@ vi.mock('expo-secure-store', () => ({
 }));
 import { emptyTopicDraft, type CreateTopicInput } from '@/domain/forum/topicComposer';
 import { createLinuxDoTopic, loadLinuxDoTopicCreationContext, searchLinuxDoTopicTags } from './topicCreation';
-
-function withResponseUrl(response: Response, url: string) {
-  Object.defineProperty(response, 'url', { value: url, configurable: true });
-  return response;
-}
+import { withResponseUrl } from '../../../tests/helpers/linuxDoComposerResponses';
 
 it('routes an explicit current-session logout from topic rule discovery to account recheck', async () => {
   const fetcher = async (url: string) =>

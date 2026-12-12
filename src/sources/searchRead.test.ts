@@ -6,6 +6,7 @@ vi.mock('expo-secure-store', () => ({
   deleteItemAsync: vi.fn(async () => undefined)
 }));
 
+import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { searchTopics } from './searchRead';
 
 describe('search read', () => {
@@ -23,8 +24,33 @@ describe('search read', () => {
           );
         }
       });
-    expect((await read(['keep first', 'keep excluded'])).items.map((item) => item.title)).toEqual(['keep first']);
-    await expect(read(['<span class="post-flag">置顶</span>'])).rejects.toThrow('搜索结果缺少标题');
+    const blank = '<span class="post-flag">置顶</span>';
+    const result = await read(['keep first', blank, 'keep excluded']);
+    expect(result.items.map((item) => item.title)).toEqual(['keep first']);
+    expect(sourceDiagnosticSummary(result)).toMatchObject({ missingTitleCount: 1, hasDegradation: true });
+    await expect(read([blank])).rejects.toThrow('搜索结果缺少标题');
+  });
+
+  it('keeps partial SOV2EX hits, timeout and raw page position when one title is blank', async () => {
+    const result = await searchTopics({
+      source: 'v2ex',
+      query: 'match',
+      limit: 2,
+      fetcher: async () =>
+        Response.json({
+          hits: [{ _source: { id: 1, title: '  ' } }, { _source: { id: 2, title: 'match' } }],
+          timed_out: true,
+          total: 3
+        })
+    });
+    expect(result).toMatchObject({ items: [{ id: '2' }], timedOut: true, hasMore: true, nextPage: 2 });
+    expect(sourceDiagnosticSummary(result)).toMatchObject({
+      candidateCount: 2,
+      validCount: 1,
+      droppedCount: 1,
+      missingTitleCount: 1,
+      isParseEmpty: false
+    });
   });
 
   it.each(['v2ex', 'linuxdo'] as const)(

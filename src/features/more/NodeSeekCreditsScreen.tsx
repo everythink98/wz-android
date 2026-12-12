@@ -6,19 +6,12 @@ import { errorMessage } from '@/platform/network/errors';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { EmptyText, LoadingState } from '@/ui/controls/FeedbackStates';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import {
-  createUiFontSizer,
-  type ReaderStyleSettings,
-  fontFamilyValue,
-  type ReaderTheme,
-  textSizeStyle
-} from '@/ui/theme/tokens';
+import { createUiTypography, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
 import type { CreditDay } from './nodeSeekCredits';
 import type { useNodeSeekCredits } from './useNodeSeekCredits';
 
 function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const fontFamily = fontFamilyValue(settings.uiFontFamily);
-  const size = createUiFontSizer(settings);
+  const ui = createUiTypography(settings);
   return StyleSheet.create({
     list: { flex: 1, backgroundColor: theme.surface },
     content: { paddingHorizontal: 20, paddingBottom: 16 },
@@ -28,25 +21,21 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       borderBottomColor: theme.line,
       borderBottomWidth: StyleSheet.hairlineWidth
     },
-    title: { fontFamily, color: theme.ink, ...textSizeStyle(size(14)), fontWeight: '600' },
-    summarySlot: { minHeight: size(40), justifyContent: 'center' },
+    title: { ...ui.text(theme.ink, 14), fontWeight: '600' },
+    summarySlot: { minHeight: ui.size(40), justifyContent: 'center' },
     total: {
-      fontFamily,
-      color: theme.ink,
-      ...textSizeStyle(size(32), size(40)),
+      ...ui.text(theme.ink, 32, 40),
       fontWeight: '700',
       fontVariant: ['tabular-nums']
     },
     value: {
-      fontFamily,
-      color: theme.ink,
-      ...textSizeStyle(size(16)),
+      ...ui.text(theme.ink, 16),
       fontWeight: '600',
       fontVariant: ['tabular-nums']
     },
-    text: { fontFamily, color: theme.ink, ...textSizeStyle(size(14), size(21)), flexShrink: 1 },
-    meta: { fontFamily, color: theme.muted, ...textSizeStyle(size(12), size(18)), fontVariant: ['tabular-nums'] },
-    error: { fontFamily, color: theme.danger, ...textSizeStyle(size(13), size(19)) },
+    text: { ...ui.text(theme.ink, 14, 21), flexShrink: 1 },
+    meta: { ...ui.text(theme.muted, 12, 18), fontVariant: ['tabular-nums'] },
+    error: ui.text(theme.danger, 13, 19),
     day: { gap: 4, paddingTop: 24, paddingBottom: 8 },
     entry: { gap: 6, paddingVertical: 14, borderBottomColor: theme.line, borderBottomWidth: StyleSheet.hairlineWidth },
     row: { flexDirection: 'row', alignItems: 'center', gap: 12, flexWrap: 'wrap', justifyContent: 'space-between' },
@@ -59,8 +48,13 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
 
 type CreditRow =
   { kind: 'day'; key: string; day: CreditDay } | { kind: 'entry'; key: string; entry: NodeSeekCreditEntry };
+
+function signedChange(value: number) {
+  return value > 0 ? `+${value}` : String(value);
+}
+
 function totals(day: CreditDay) {
-  return `收入 ${day.income} · 支出 ${day.expense} · 净变化 ${day.net > 0 ? '+' : ''}${day.net}`;
+  return `收入 ${day.income} · 支出 ${day.expense} · 净变化 ${signedChange(day.net)}`;
 }
 
 export function NodeSeekCreditsScreen({
@@ -76,14 +70,15 @@ export function NodeSeekCreditsScreen({
 }: ReturnType<typeof useNodeSeekCredits>) {
   const { styles } = useReaderThemeStyles(createStyles);
   const currencyLabel = currency === 'coin' ? '鸡腿' : '星辰';
-  const rows = useMemo(
-    () =>
-      summary.days.flatMap<CreditRow>((day) => [
-        { kind: 'day', key: `day:${day.day}`, day },
-        ...day.entries.map((entry, index) => ({ kind: 'entry' as const, key: `${day.day}:${index}`, entry }))
-      ]),
-    [summary.days]
-  );
+  const { days, today } = summary;
+  const rows = useMemo(() => {
+    const rows: CreditRow[] = [];
+    for (const day of days) {
+      rows.push({ kind: 'day', key: `day:${day.day}`, day });
+      day.entries.forEach((entry, index) => rows.push({ kind: 'entry', key: `${day.day}:${index}`, entry }));
+    }
+    return rows;
+  }, [days]);
   return (
     <FlatList
       overScrollMode="never"
@@ -100,8 +95,8 @@ export function NodeSeekCreditsScreen({
             <Text style={styles.title}>今日净变化</Text>
             {currency === 'coin' ? (
               <Text style={styles.meta}>
-                {summary.today.complete
-                  ? `签到 ${summary.today.attendanceIncome > 0 ? '+' : ''}${summary.today.attendanceIncome}`
+                {today.complete
+                  ? `签到 ${signedChange(today.attendanceIncome)}`
                   : busy
                     ? '签到收益统计中'
                     : '签到收益待补齐'}
@@ -109,17 +104,13 @@ export function NodeSeekCreditsScreen({
             ) : null}
           </View>
           <View style={styles.summarySlot}>
-            <Text testID="credits-today-summary" style={summary.today.complete ? styles.total : styles.text}>
-              {summary.today.complete
-                ? `${summary.today.net > 0 ? '+' : ''}${summary.today.net}`
-                : busy
-                  ? '统计中'
-                  : '待补齐'}
+            <Text testID="credits-today-summary" style={today.complete ? styles.total : styles.text}>
+              {today.complete ? signedChange(today.net) : busy ? '统计中' : '待补齐'}
             </Text>
           </View>
           <View style={styles.breakdown}>
-            <Text style={styles.meta}>收入 {summary.today.complete ? summary.today.income : '—'}</Text>
-            <Text style={styles.meta}>支出 {summary.today.complete ? summary.today.expense : '—'}</Text>
+            <Text style={styles.meta}>收入 {today.complete ? today.income : '—'}</Text>
+            <Text style={styles.meta}>支出 {today.complete ? today.expense : '—'}</Text>
           </View>
           {!summary.consistent ? <Text style={styles.meta}>流水有更新，请刷新后统计</Text> : null}
           {summary.consistent && !summary.ordered && hasMore ? <Text style={styles.meta}>记录待补齐</Text> : null}
@@ -140,35 +131,38 @@ export function NodeSeekCreditsScreen({
           <EmptyText text={loaded ? `暂无${currencyLabel}流水` : '流水未读取，请刷新重试'} />
         )
       }
-      renderItem={({ item }) =>
-        item.kind === 'day' ? (
-          <View style={styles.day}>
-            <View style={styles.row}>
-              <Text style={styles.title}>{item.day.day}</Text>
-              {currency === 'coin' && item.day.complete && item.day.attendanceIncome > 0 ? (
-                <Text style={styles.meta}>签到 +{item.day.attendanceIncome}</Text>
-              ) : null}
+      renderItem={({ item }) => {
+        if (item.kind === 'day')
+          return (
+            <View style={styles.day}>
+              <View style={styles.row}>
+                <Text style={styles.title}>{item.day.day}</Text>
+                {currency === 'coin' && item.day.complete && item.day.attendanceIncome > 0 ? (
+                  <Text style={styles.meta}>签到 +{item.day.attendanceIncome}</Text>
+                ) : null}
+              </View>
+              <Text style={styles.meta}>{item.day.complete ? totals(item.day) : '当日记录待补齐'}</Text>
             </View>
-            <Text style={styles.meta}>{item.day.complete ? totals(item.day) : '当日记录待补齐'}</Text>
-          </View>
-        ) : (
+          );
+        const { entry } = item;
+        const date = formatDateTime(entry.createdAt);
+        return (
           <View style={styles.entry}>
             <View style={styles.row}>
-              <Text style={styles.text}>{item.entry.reason}</Text>
-              <Text style={[styles.value, item.entry.change >= 0 ? styles.income : styles.expense]}>
-                {item.entry.change > 0 ? '+' : ''}
-                {item.entry.change}
+              <Text style={styles.text}>{entry.reason}</Text>
+              <Text style={[styles.value, entry.change >= 0 ? styles.income : styles.expense]}>
+                {signedChange(entry.change)}
               </Text>
             </View>
             <View style={styles.row}>
-              <Text accessibilityLabel={formatDateTime(item.entry.createdAt)} style={styles.meta}>
-                {formatDateTime(item.entry.createdAt).slice(11)}
+              <Text accessibilityLabel={date} style={styles.meta}>
+                {date.slice(11)}
               </Text>
-              <Text style={styles.meta}>余额 {item.entry.balance}</Text>
+              <Text style={styles.meta}>余额 {entry.balance}</Text>
             </View>
           </View>
-        )
-      }
+        );
+      }}
       ListFooterComponent={
         <View style={styles.footer}>
           {hasMore ? (

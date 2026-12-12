@@ -144,6 +144,38 @@ class DiagnosticLogStoreTest {
     assertEquals(store.rotationCount, restored.rotationCount)
   }
 
+  @Test fun rotatesOnEncodedBytesAcrossBatchesAndKeepsWholeLines() {
+    val directory = temporary.newFolder()
+    fun reopen() = DiagnosticLogStore(directory, "js", { 1000L }, segmentBytes = 8, segmentCount = 2)
+    val store = reopen()
+    store.append(listOf("中\n\n"))
+    store.append(listOf("abc", "x".repeat(8), "😀", "ab"))
+    assertEquals("中\nabc\n😀\nab\n", store.read())
+    assertEquals(1L, store.droppedCount)
+    assertEquals(0L, store.rotationCount)
+    val restored = reopen()
+    restored.append(listOf("c", "d"))
+    assertEquals("😀\nab\nc\nd\n", restored.read())
+    assertEquals(1L, restored.rotationCount)
+  }
+
+  @Test fun failedExpiryStillCountsAgainstCapacityAndNeverLeaksIntoReads() {
+    val directory = temporary.newFolder()
+    val expired = File(directory, "js-0-0.jsonl")
+    assertTrue(expired.mkdir())
+    val blocker = File(expired, "keep")
+    assertTrue(blocker.createNewFile())
+    File(directory, "js-100-0.jsonl").writeText("recent\n")
+    val store = DiagnosticLogStore(directory, "js", { 100L }, segmentCount = 1, retentionMs = 50)
+    assertEquals("recent\n", store.read())
+    assertEquals(2L, store.readFailureCount)
+    assertEquals(0L, store.expiredSegmentCount)
+    assertEquals(0L, store.rotationCount)
+    assertTrue(blocker.delete())
+    assertEquals("recent\n", store.read())
+    assertEquals(1L, store.expiredSegmentCount)
+  }
+
   @Test fun expiresByCreationTimeEvenWhenTheLastWriteIsRecent() {
     val directory = temporary.newFolder()
     var now = 1000L

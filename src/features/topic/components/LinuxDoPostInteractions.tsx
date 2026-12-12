@@ -310,12 +310,35 @@ function BoostBubble({
   );
 }
 
+function measureBoostRows(boosts: DiscourseBoost[], boxes: Record<number, LayoutRectangle>) {
+  if (!boosts.every((boost) => boxes[boost.id])) return;
+  const measured = boosts.map((boost) => boxes[boost.id]);
+  const rowTops = [...new Set(measured.map((box) => Math.round(box.y)))].sort((a, b) => a - b);
+  const fifthRow = rowTops[4];
+  if (fifthRow === undefined) return { overflow: undefined };
+
+  const visible = measured.filter((box) => Math.round(box.y) < fifthRow);
+  const lastRow = visible.filter((box) => Math.round(box.y) === rowTops[3]);
+  const top = Math.min(...lastRow.map((box) => box.y));
+  const bottom = Math.max(...lastRow.map((box) => box.y + box.height));
+  return {
+    overflow: {
+      fifthRow,
+      height: Math.max(...visible.map((box) => box.y + box.height)),
+      actions: {
+        left: Math.max(...lastRow.map((box) => box.x + box.width)) + 6,
+        top: Math.max(0, (top + bottom - 40) / 2)
+      }
+    }
+  };
+}
+
 export function LinuxDoBoosts({ post }: { post: Post }) {
   const context = useContext(Context);
   const listContext = useFlashListContext();
   const reduceMotion = useReducedMotion();
   const { styles, theme, settings } = useReaderThemeStyles(createStyles);
-  const boosts = post.siteExtension?.boosts || [];
+  const boosts = post.siteExtension?.boosts;
   const postId = post.commentId;
   const [layout, setLayout] = useState<{
     postId: number | undefined;
@@ -329,48 +352,32 @@ export function LinuxDoBoosts({ post }: { post: Post }) {
     to: number;
     progress: number;
   } | null>(null);
-  const progress = useRef(new Animated.Value(0)).current;
   const animation = useRef<Animated.CompositeAnimation | null>(null);
   const updateProgress = useLatestCallback((value: number) => {
     setTransition((current) => (current ? { ...current, progress: value } : current));
   });
-  useEffect(() => {
-    const listener = progress.addListener(({ value }) => updateProgress(value));
-    return () => {
-      animation.current?.stop();
-      progress.removeListener(listener);
-    };
-  }, [progress, updateProgress]);
   useEffect(() => () => animation.current?.stop(), [postId]);
+  const measured = useMemo(
+    () =>
+      boosts?.length && layout.postId === postId && layout.width > 0
+        ? measureBoostRows(boosts, layout.boxes)
+        : undefined,
+    [boosts, layout, postId]
+  );
   if (layout.postId !== postId) {
     setLayout({ postId, boxes: {}, width: 0, height: 0 });
     setTransition(null, true);
   }
-  if (!boosts.length || !post.commentId) return null;
-  const expanded = context?.expandedBoosts.has(post.commentId) === true;
+  if (!boosts?.length || !postId) return null;
+  const expanded = context?.expandedBoosts.has(postId) === true;
   const expanding = expanded && transition?.postId === postId ? transition : null;
-  const measured = layout.postId === postId && layout.width > 0 && boosts.every((boost) => layout.boxes[boost.id]);
-  const rowTops = measured
-    ? [...new Set(boosts.map((boost) => Math.round(layout.boxes[boost.id].y)))].sort((a, b) => a - b)
-    : [];
-  const fifthRow = rowTops[4];
-  const collapsed = !expanded && fifthRow !== undefined;
+  const overflow = measured?.overflow;
+  const collapsed = !expanded && overflow !== undefined;
   const boost = boostControlState(context?.decisionFor({ action: 'boost', target: post }));
   const actionsWidth = boost === 'hidden' ? 40 : 80;
-  const previewBoxes =
-    fifthRow === undefined
-      ? []
-      : boosts.map((boost) => layout.boxes[boost.id]).filter((box) => Math.round(box.y) < fifthRow);
-  const lastRow = previewBoxes.filter((box) => Math.round(box.y) === rowTops[3]);
-  const lastRowTop = Math.min(...lastRow.map((box) => box.y));
-  const lastRowBottom = Math.max(...lastRow.map((box) => box.y + box.height));
-  const actionsLeft = Math.max(...lastRow.map((box) => box.x + box.width)) + 6;
-  const inlineActions =
-    lastRow.length > 0 && actionsLeft + actionsWidth <= layout.width
-      ? { left: actionsLeft, top: Math.max(0, (lastRowTop + lastRowBottom - 40) / 2) }
-      : null;
+  const inlineActions = overflow && overflow.actions.left + actionsWidth <= layout.width ? overflow.actions : null;
   const previewHeight = collapsed
-    ? Math.max(...previewBoxes.map((box) => box.y + box.height), inlineActions ? inlineActions.top + 40 : 0)
+    ? Math.max(overflow.height, inlineActions ? inlineActions.top + 40 : 0)
     : !expanded && !measured
       ? Math.min(4, boosts.length) * (Math.max(32, Math.round(18 * settings.uiFontScale) + 6) + 6) - 6
       : undefined;
@@ -386,13 +393,13 @@ export function LinuxDoBoosts({ post }: { post: Post }) {
         pointerEvents={hidden ? 'none' : 'auto'}
         accessibilityElementsHidden={hidden}
         importantForAccessibility={hidden ? 'no-hide-descendants' : 'auto'}
-        onPress={() => context?.openBoostComposer(post.commentId!)}
+        onPress={() => context?.openBoostComposer(postId)}
       >
         <Rocket size={16} color={theme.muted} />
       </Pressable>
     ) : null;
   return (
-    <View testID={`post-boosts-${post.commentId}`}>
+    <View testID={`post-boosts-${postId}`}>
       <View
         style={[
           styles.boostViewport,
@@ -400,7 +407,7 @@ export function LinuxDoBoosts({ post }: { post: Post }) {
             ? { height: expanding.from + (expanding.to - expanding.from) * expanding.progress }
             : { maxHeight: previewHeight }
         ]}
-        testID={`post-boost-viewport-${post.commentId}`}
+        testID={`post-boost-viewport-${postId}`}
       >
         <View
           style={styles.bubbles}
@@ -416,8 +423,8 @@ export function LinuxDoBoosts({ post }: { post: Post }) {
             <BoostBubble
               key={boost.id}
               boost={boost}
-              postId={post.commentId!}
-              hidden={collapsed && Math.round(layout.boxes[boost.id].y) >= fifthRow}
+              postId={postId}
+              hidden={collapsed && Math.round(layout.boxes[boost.id].y) >= overflow.fifthRow}
               onLayout={({ nativeEvent: { layout: box } }) =>
                 setLayout((current) => {
                   if (current.postId !== postId) return current;
@@ -439,7 +446,7 @@ export function LinuxDoBoosts({ post }: { post: Post }) {
       </View>
       {collapsed || expanding ? (
         <View
-          testID={`post-boost-actions-${post.commentId}`}
+          testID={`post-boost-actions-${postId}`}
           style={[
             styles.boostFooter,
             inlineActions && { position: 'absolute', ...inlineActions, width: actionsWidth, height: 40, marginTop: 0 },
@@ -460,14 +467,13 @@ export function LinuxDoBoosts({ post }: { post: Post }) {
             onPress={() => {
               if (!collapsed || previewHeight === undefined || animation.current) return;
               listContext?.getRef()?.prepareForLayoutAnimationRender();
-              if (!reduceMotion) {
-                setTransition({ postId: post.commentId!, from: previewHeight, to: layout.height, progress: 0 });
-                progress.setValue(0);
-              }
-              context?.expandBoosts(post.commentId!);
+              if (!reduceMotion) setTransition({ postId, from: previewHeight, to: layout.height, progress: 0 });
+              context?.expandBoosts(postId);
               listContext?.layout();
               if (!reduceMotion) {
                 // Commit each height step together with FlashList's following cell positions.
+                const progress = new Animated.Value(0);
+                const listener = progress.addListener(({ value }) => updateProgress(value));
                 animation.current = Animated.timing(progress, {
                   toValue: 1,
                   duration: 200,
@@ -476,6 +482,7 @@ export function LinuxDoBoosts({ post }: { post: Post }) {
                   isInteraction: false
                 });
                 animation.current.start(({ finished }) => {
+                  progress.removeListener(listener);
                   animation.current = null;
                   if (finished) setTransition(null);
                 });
@@ -549,6 +556,17 @@ function useReactionPicker() {
   return { picker: snapshot.picker, reactionBusy: snapshot.request !== null, open, close, choose };
 }
 
+function useInteractionPost(topic: TopicDetail | null, replies: Reply[], postId?: number) {
+  return useMemo(() => {
+    if (!postId) return undefined;
+    // When pages overlap, the last occurrence takes precedence.
+    for (let i = replies.length - 1; i >= 0; i--) {
+      if (replies[i].commentId === postId) return replies[i];
+    }
+    return topic?.commentId === postId ? topic : undefined;
+  }, [topic, replies, postId]);
+}
+
 export function LinuxDoPostInteractionsProvider({
   active,
   scopeKey,
@@ -589,16 +607,9 @@ export function LinuxDoPostInteractionsProvider({
   const expandBoosts = useCallback((postId: number) => {
     setExpandedBoosts((current) => (current.has(postId) ? current : new Set([...current, postId])));
   }, []);
-  const posts = useMemo(
-    () =>
-      new Map(
-        [...(topic ? [topic] : []), ...replies].flatMap((post) =>
-          post.commentId ? [[post.commentId, post] as const] : []
-        )
-      ),
-    [replies, topic]
-  );
-  const currentBoostTarget = actions.boostComposer ? posts.get(actions.boostComposer.postId) : undefined;
+  const boostPostId = actions.boostComposer?.postId;
+  const currentBoostTarget = useInteractionPost(topic, replies, boostPostId);
+  const currentPost = useInteractionPost(topic, replies, picker?.postId);
   // Keep the draft painted while the shared panel finishes its closing animation.
   const [presentedBoost, setPresentedBoost] = useState<{
     scopeKey: string;
@@ -618,7 +629,6 @@ export function LinuxDoPostInteractionsProvider({
   const boostAvailable = !!currentBoostTarget && (!!boostDecision?.allowed || boostDecision?.reason === 'pending');
   const boostVisible = active && !!actions.boostComposer && boostAvailable;
   const boostTarget = currentBoostTarget || presentedBoost?.target;
-  const boostPostId = actions.boostComposer?.postId;
   const closeBoost = actions.closeBoostComposer;
   useLayoutEffect(() => {
     if (active && boostPostId !== undefined && !boostAvailable) closeBoost(boostPostId);
@@ -626,7 +636,6 @@ export function LinuxDoPostInteractionsProvider({
   useEffect(() => {
     if (boostVisible && !inputRef.current?.isFocused()) inputRef.current?.focus();
   }, [boostVisible]);
-  const currentPost = picker ? posts.get(picker.postId) : undefined;
   useLayoutEffect(() => {
     if (picker && !currentPost) closeReactionPicker();
   }, [closeReactionPicker, currentPost, picker]);
@@ -652,15 +661,11 @@ export function LinuxDoPostInteractionsProvider({
     close();
     actions.verifyLinuxDoInteractionConfig(errorMessage(error));
   };
-  useEffect(() => {
-    closeReactionPicker();
-    setEmojiPickerOpen(false);
-    setEmojiQuery('');
-  }, [active, scopeKey, closeReactionPicker]);
+  useEffect(() => closeReactionPicker(), [active, scopeKey, closeReactionPicker]);
   useEffect(() => {
     setEmojiPickerOpen(false);
     setEmojiQuery('');
-  }, [actions.boostComposer?.postId]);
+  }, [active, scopeKey, boostPostId]);
   const openReactions = useCallback(
     (postId: number, event?: GestureResponderEvent) => {
       openReactionPicker({
@@ -709,19 +714,19 @@ export function LinuxDoPostInteractionsProvider({
       expandBoosts
     ]
   );
-  const emojiNames = useMemo(() => Object.keys(emojiUrls), [emojiUrls]);
-  const filteredEmojis = useMemo(
-    () => emojiNames.filter((id) => id.includes(emojiQuery.toLowerCase().trim())),
-    [emojiNames, emojiQuery]
-  );
+  const emojiNames = useMemo(() => (emojiPickerOpen ? Object.keys(emojiUrls) : []), [emojiPickerOpen, emojiUrls]);
+  const filteredEmojis = useMemo(() => {
+    const query = emojiQuery.toLowerCase().trim();
+    return query ? emojiNames.filter((id) => id.includes(query)) : emojiNames;
+  }, [emojiNames, emojiQuery]);
   const content = actions.boostComposer?.content ?? presentedBoost?.composer.content ?? '';
-  const stats = discourseBoostStats(content, emojiNames);
+  const stats = discourseBoostStats(content, emojiUrls);
   const unknown = boostTarget?.siteExtension?.interactionUnconfirmed === true;
   const canReact = currentPost && actions.decisionFor({ action: 'like', target: currentPost }).allowed;
   const chooseReaction = (id: string) => choosePickerReaction(id, actions.reactToPost);
   const addEmoji = (id: string) => {
     const next = content + (content ? ' ' : '') + `:${id}:`;
-    if (!discourseBoostStats(next, emojiNames).valid) return;
+    if (!discourseBoostStats(next, emojiUrls).valid) return;
     actions.changeBoostContent(next);
     setEmojiPickerOpen(false);
     inputRef.current?.focus();

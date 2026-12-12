@@ -32,7 +32,6 @@ export function createDiscoursePolicyOperation({
   return {
     owns,
     cancel,
-    cancelRun,
     cancelConfirmation(run: PolicyRun) {
       if (state?.phase === 'confirming' && owns(run)) cancelRun(run);
     },

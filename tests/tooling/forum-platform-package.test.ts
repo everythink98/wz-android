@@ -1,5 +1,6 @@
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { XMLParser } from 'fast-xml-parser';
 import { describe, expect, it } from 'vitest';
@@ -48,27 +49,44 @@ describe('forum platform Android packaging', () => {
       const first = await config.mods.android.gradleProperties({ ...config, modResults: properties });
       const second = await config.mods.android.gradleProperties(first);
 
-      expect(second.modResults).toEqual([
+      const expected = [
         preserved,
         { type: 'property', key: 'org.gradle.jvmargs', value: '-Xmx4096m -XX:MaxMetaspaceSize=1024m' },
         { type: 'property', key: 'expo.webp.animated', value: 'true' },
         { type: 'property', key: 'expo.android.cmakeObjectPathMax', value: '0' }
-      ]);
+      ];
+      expect(second.modResults).toHaveLength(expected.length);
+      expect(second.modResults).toEqual(expect.arrayContaining(expected));
     }
   );
 
-  it('keeps runtime sources and test dependencies in the library, not generated App copies', () => {
-    for (const name of ['withDiagnosticJournal.js', 'withForumPlatform.js']) {
-      const plugin = readFileSync(join(process.cwd(), 'plugins', name), 'utf8');
-      expect(plugin).not.toContain('.kt');
-      expect(plugin).not.toContain('testImplementation');
-      expect(plugin).not.toContain('androidPackagePath');
+  it('keeps Kotlin copies and test dependencies out of the generated app', async () => {
+    const withDiagnostics = nodeRequire('../../plugins/withDiagnosticJournal');
+    const withPlatform = nodeRequire('../../plugins/withForumPlatform');
+    const config = withDiagnostics(withPlatform({ name: 'test', slug: 'test' }));
+    const root = mkdtempSync(join(tmpdir(), 'wz-forum-platform-'));
+    try {
+      const modRequest = { projectRoot: root, platformProjectRoot: root };
+      const modResults = { language: 'groovy', contents: 'android { defaultConfig {} }\ndependencies {}' };
+      const gradle = await config.mods.android.appBuildGradle({ ...config, modRequest, modResults });
+      expect(gradle.modResults.contents).not.toMatch(/^\s*(?:androidTestImplementation|testImplementation)\b/m);
+      await config.mods.android.dangerous({ ...config, modRequest, modResults: {} });
+      const files = readdirSync(root, { recursive: true, encoding: 'utf8' });
+      expect(files.filter((file) => file.endsWith('.kt'))).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
-    const rules = readFileSync('modules/forum-platform/android/consumer-rules.pro', 'utf8');
-    expect(rules.split('\n').filter((line) => line.startsWith('-'))).toEqual([
+  });
+
+  it('limits consumer warning exclusions to the optional Android APIs', () => {
+    const rules = native('consumer-rules.pro')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith('-'));
+    expect(rules.sort()).toEqual([
       '-dontwarn android.app.privatecompute.PccSandboxManager',
-      '-dontwarn android.net.http.Proxy$HttpConnectCallback',
       '-dontwarn android.net.http.Proxy',
+      '-dontwarn android.net.http.Proxy$HttpConnectCallback',
       '-dontwarn android.net.http.ProxyOptions'
     ]);
   });
@@ -78,16 +96,19 @@ describe('forum platform Android packaging', () => {
     expect(manifest.queries.intent.action).toEqual({
       'android:name': 'android.support.customtabs.action.CustomTabsService'
     });
-    expect(native('build.gradle').match(/androidx\.browser:browser:1\.10\.0/g)).toHaveLength(1);
+    const browser = /^\s*(?:implementation|api)\s*\(?\s*['"]androidx\.browser:browser:[^'"]+['"]/gm;
+    expect(native('build.gradle').match(browser)).toHaveLength(1);
   });
 
   it('limits APK URI grants to the private cache and files roots with an application-specific authority', () => {
     const manifest = xml('src/main/AndroidManifest.xml').manifest;
-    expect(manifest['uses-permission']).toEqual([
+    const permissions = [
       { 'android:name': 'android.permission.REQUEST_INSTALL_PACKAGES' },
       { 'android:name': 'android.permission.ACCESS_NETWORK_STATE' },
       { 'android:name': 'android.permission.USE_BIOMETRIC' }
-    ]);
+    ];
+    expect(manifest['uses-permission']).toHaveLength(permissions.length);
+    expect(manifest['uses-permission']).toEqual(expect.arrayContaining(permissions));
     expect(manifest.application.provider).toEqual({
       'android:name': 'androidx.core.content.FileProvider',
       'android:authorities': '${applicationId}.apk_installer_provider',

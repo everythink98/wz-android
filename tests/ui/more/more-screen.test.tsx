@@ -1,5 +1,5 @@
 import { nativeHostMocks } from '../nativeHostMocks';
-import { projectTestAccountSessions } from '../../helpers/accountSessions';
+import { authenticatedReadPlan, projectTestAccountSessions } from '../../helpers/accountSessions';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, fireEvent, render, waitFor, within } from '../render';
 import { renderHook as renderNativeHook } from '@testing-library/react-native';
@@ -489,10 +489,38 @@ type MoreScreenOverrides = {
   };
 };
 
+function nodeSeekOverviewUser() {
+  return { source: 'nodeseek' as const, id: '42', username: 'alice', url: 'https://www.nodeseek.com/space/42' };
+}
+
+function nodeSeekSessions(currentUser: ReturnType<typeof nodeSeekOverviewUser>) {
+  return projectTestAccountSessions(
+    createSiteSessionStates({
+      nodeseek: { site: 'nodeseek', status: 'logged-in', isVerifying: false, cookieSummary: [], currentUser }
+    })
+  );
+}
+
+function linuxDoProps(linuxDoLevel: Partial<MoreScreenProps['account']['center']['linuxDoLevel']> = {}) {
+  return moreProps({
+    account: {
+      enabledSessionSources: ['linuxdo'],
+      read: { sessions: authorizedLinuxDoSessions },
+      center: { linuxDoLevel }
+    }
+  });
+}
+
+function unavailableRead(message: string) {
+  return async () => {
+    throw new Error(message);
+  };
+}
+
 function moreProps(overrides: MoreScreenOverrides = {}): MoreScreenProps {
   const account: MoreScreenProps['account'] = {
     active: overrides.account?.active ?? true,
-    enabledSessionSources: ['nodeseek', 'linuxdo', 'yaohuo'],
+    enabledSessionSources: overrides.account?.enabledSessionSources ?? ['nodeseek', 'linuxdo', 'yaohuo'],
     read: {
       sessionEpochs: initialForumSessionEpochs,
       gateway: {
@@ -503,30 +531,14 @@ function moreProps(overrides: MoreScreenOverrides = {}): MoreScreenProps {
           reason: 'login-required',
           cacheScope: 'blocked:login-required'
         }),
-        getUserDetails: async () => {
-          throw new Error('资料未提供');
-        },
-        getNodeSeekAccountOverview: async () => {
-          throw new Error('资料未提供');
-        },
-        getYaohuoAccountOverview: async () => {
-          throw new Error('资料未提供');
-        },
-        getNodeSeekAttendanceBoard: async () => {
-          throw new Error('签到状态未提供');
-        },
-        getNodeSeekCredits: async () => {
-          throw new Error('流水未提供');
-        },
-        getNodeSeekStardustCredits: async () => {
-          throw new Error('星辰流水未提供');
-        },
-        getLinuxDoCreditAccount: async () => {
-          throw new Error('LDC 余额未提供');
-        },
-        getLinuxDoCreditTransactions: async () => {
-          throw new Error('LDC 明细未提供');
-        }
+        getUserDetails: unavailableRead('资料未提供'),
+        getNodeSeekAccountOverview: unavailableRead('资料未提供'),
+        getYaohuoAccountOverview: unavailableRead('资料未提供'),
+        getNodeSeekAttendanceBoard: unavailableRead('签到状态未提供'),
+        getNodeSeekCredits: unavailableRead('流水未提供'),
+        getNodeSeekStardustCredits: unavailableRead('星辰流水未提供'),
+        getLinuxDoCreditAccount: unavailableRead('LDC 余额未提供'),
+        getLinuxDoCreditTransactions: unavailableRead('LDC 明细未提供')
       },
       sessions: sessionViewModels,
       statusBusy: false,
@@ -540,10 +552,14 @@ function moreProps(overrides: MoreScreenOverrides = {}): MoreScreenProps {
         connectSilently: jest.fn<() => void>(),
         busy: false
       },
-      command: jest.fn<MoreScreenProps['account']['center']['command']>(async (command) => {
-        if (command.type === 'refresh')
-          await Promise.all((['nodeseek', 'linuxdo', 'yaohuo'] as const).map((site) => command.onSiteChecked?.(site)));
-      }),
+      command:
+        overrides.account?.center?.command ??
+        jest.fn<MoreScreenProps['account']['center']['command']>(async (command) => {
+          if (command.type === 'refresh')
+            await Promise.all(
+              (['nodeseek', 'linuxdo', 'yaohuo'] as const).map((site) => command.onSiteChecked?.(site))
+            );
+        }),
       credentials: {
         summaries: emptyCredentialSummaries(),
         pendingFillSite: null,
@@ -571,8 +587,7 @@ function moreProps(overrides: MoreScreenOverrides = {}): MoreScreenProps {
         observeBoard: jest.fn(),
         checkIn: jest.fn(),
         ...overrides.account?.center?.nodeSeek
-      },
-      ...(overrides.account?.center?.command ? { command: overrides.account.center.command } : {})
+      }
     },
     surfaces: {
       closeAll: jest.fn(),
@@ -580,10 +595,7 @@ function moreProps(overrides: MoreScreenOverrides = {}): MoreScreenProps {
       nodeseek: false,
       yaohuo: false,
       ...overrides.account?.surfaces
-    },
-    ...(overrides.account?.enabledSessionSources
-      ? { enabledSessionSources: overrides.account.enabledSessionSources }
-      : {})
+    }
   };
   return {
     account,
@@ -1432,18 +1444,9 @@ describe('More screen state and actions', () => {
   ])(
     'does not send a queued $label after a warm deep link and sends a fresh choice once',
     async ({ label, random }) => {
-      const user = {
-        source: 'nodeseek' as const,
-        id: '42',
-        username: 'alice',
-        url: 'https://www.nodeseek.com/space/42'
-      };
+      const user = nodeSeekOverviewUser();
       const ticket = { source: user.source, identityKey: 'nodeseek:42', sessionEpoch: 0 };
-      const sessions = projectTestAccountSessions(
-        createSiteSessionStates({
-          nodeseek: { site: 'nodeseek', status: 'logged-in', isVerifying: false, cookieSummary: [], currentUser: user }
-        })
-      );
+      const sessions = nodeSeekSessions(user);
       const props = moreProps({ account: { read: { sessions } } });
       const fetcher = jest.fn<Fetcher>(async (_input, init) => {
         prepareRequestToSend(init);
@@ -1461,14 +1464,7 @@ describe('More screen state and actions', () => {
       });
       props.account.read.gateway = {
         ...props.account.read.gateway,
-        getReadPlan: (source, operation) => ({
-          source,
-          operation,
-          state: 'ready',
-          lane: 'authenticated',
-          transport: 'managed-session',
-          cacheScope: 'authenticated:0'
-        }),
+        getReadPlan: authenticatedReadPlan(),
         getUserDetails: async () => user,
         getNodeSeekAccountOverview: async () => ({ source: 'nodeseek', userId: user.id, profile: user, coin: 5 }),
         getNodeSeekAttendanceBoard: readAttendance
@@ -1727,9 +1723,7 @@ describe('More screen state and actions', () => {
   );
 
   it('shows the separate LDC balance in the LinuxDo profile and opens its income and expense records', async () => {
-    const props = moreProps({
-      account: { enabledSessionSources: ['linuxdo'], read: { sessions: authorizedLinuxDoSessions } }
-    });
+    const props = linuxDoProps();
     const getBalance = jest.fn<MoreScreenProps['account']['read']['gateway']['getLinuxDoCreditAccount']>(async () => ({
       userId: '7',
       username: 'alice',
@@ -1739,14 +1733,7 @@ describe('More screen state and actions', () => {
     const getTransactions = jest.fn<MoreScreenProps['account']['read']['gateway']['getLinuxDoCreditTransactions']>();
     props.account.read.gateway = {
       ...props.account.read.gateway,
-      getReadPlan: (source, operation) => ({
-        source,
-        operation,
-        state: 'ready',
-        lane: 'authenticated',
-        transport: 'managed-session',
-        cacheScope: 'authenticated:ldc-profile'
-      }),
+      getReadPlan: authenticatedReadPlan('authenticated:ldc-profile'),
       getLinuxDoCreditAccount: getBalance,
       getLinuxDoCreditTransactions: getTransactions
     };
@@ -1792,14 +1779,7 @@ describe('More screen state and actions', () => {
     }));
     props.account.read.gateway = {
       ...props.account.read.gateway,
-      getReadPlan: (source, operation) => ({
-        source,
-        operation,
-        state: 'ready',
-        lane: 'authenticated',
-        transport: 'managed-session',
-        cacheScope: 'authenticated:tab'
-      }),
+      getReadPlan: authenticatedReadPlan('authenticated:tab'),
       getLinuxDoCreditAccount: getBalance
     };
     const view = await render(<MoreScreen {...props} />);
@@ -1812,19 +1792,10 @@ describe('More screen state and actions', () => {
   });
 
   it('requests background LDC connection and shows loading until that attempt releases the account barrier', async () => {
-    const props = moreProps({
-      account: { enabledSessionSources: ['linuxdo'], read: { sessions: authorizedLinuxDoSessions } }
-    });
+    const props = linuxDoProps();
     props.account.read.gateway = {
       ...props.account.read.gateway,
-      getReadPlan: (source, operation) => ({
-        source,
-        operation,
-        state: 'ready',
-        lane: 'authenticated',
-        transport: 'managed-session',
-        cacheScope: 'authenticated:ldc-profile'
-      }),
+      getReadPlan: authenticatedReadPlan('authenticated:ldc-profile'),
       getLinuxDoCreditAccount: async () => {
         throw new LinuxDoCreditError('authorization-required', '请先连接 LDC');
       }
@@ -1856,13 +1827,7 @@ describe('More screen state and actions', () => {
   it.each(['collapsed', 'inactive'] as const)(
     'pauses a retained pending level indicator while %s and resumes it without another read',
     async (hidden) => {
-      const props = moreProps({
-        account: {
-          enabledSessionSources: ['linuxdo'],
-          read: { sessions: authorizedLinuxDoSessions },
-          center: { linuxDoLevel: { busy: true } }
-        }
-      });
+      const props = linuxDoProps({ busy: true });
       const view = await render(<MoreScreen {...props} />);
       const animatingIndicators = () =>
         view.root?.queryAll(
@@ -1917,13 +1882,7 @@ describe('More screen state and actions', () => {
           totalCount: connect.requirements.length
         }
       : summary;
-    const props = moreProps({
-      account: {
-        enabledSessionSources: ['linuxdo'],
-        read: { sessions: authorizedLinuxDoSessions },
-        center: { linuxDoLevel: { profile } }
-      }
-    });
+    const props = linuxDoProps({ profile });
     const view = await render(<MoreScreen {...props} />);
     expect(view.getByText(heading)).toBeTruthy();
     expect(view.queryByLabelText('查看 Connect 官方进度')).toBeNull();
@@ -1953,13 +1912,7 @@ describe('More screen state and actions', () => {
 
   it('refreshes level details through the unified account action only after the user expands them', async () => {
     const refreshLevel = jest.fn();
-    const props = moreProps({
-      account: {
-        enabledSessionSources: ['linuxdo'],
-        read: { sessions: authorizedLinuxDoSessions },
-        center: { linuxDoLevel: { error: '等级读取失败', refresh: refreshLevel } }
-      }
-    });
+    const props = linuxDoProps({ error: '等级读取失败', refresh: refreshLevel });
     const view = await render(<MoreScreen {...props} />);
 
     expect(view.queryByLabelText('重试等级', { includeHiddenElements: true })).toBeNull();
@@ -2018,13 +1971,7 @@ describe('More screen state and actions', () => {
     const error = 'Connect 当前登录会话不可用，请重试等级。';
     const profile = buildDiscourseLevelProfileFromSummary({ username: 'alice', trust_level: 3, days_visited: 42 });
     const refresh = jest.fn();
-    const props = moreProps({
-      account: {
-        enabledSessionSources: ['linuxdo'],
-        read: { sessions: authorizedLinuxDoSessions },
-        center: { linuxDoLevel: { error, profile, refresh } }
-      }
-    });
+    const props = linuxDoProps({ error, profile, refresh });
     const view = await render(<MoreScreen {...props} />);
     await fireEvent.press(view.getByText('linux.do 等级'));
     expect(view.getByText(error)).toBeTruthy();
@@ -2104,14 +2051,7 @@ describe('More screen state and actions', () => {
       });
       props.account.read.gateway = {
         ...props.account.read.gateway,
-        getReadPlan: (source, operation) => ({
-          source,
-          operation,
-          state: 'ready',
-          lane: 'authenticated',
-          transport: 'managed-session',
-          cacheScope: 'authenticated:metrics'
-        }),
+        getReadPlan: authenticatedReadPlan('authenticated:metrics'),
         getUserDetails,
         getNodeSeekAccountOverview: getOverview,
         getNodeSeekAttendanceBoard: getBoard
@@ -2202,7 +2142,6 @@ describe('More screen state and actions', () => {
         boardUpdatedAt: 0,
         busy: false,
         error: null,
-        updatedAt: 0,
         refresh: async () => undefined,
         retryOverview: async () => undefined,
         retryAttendance: async () => undefined
@@ -2264,7 +2203,6 @@ describe('More screen state and actions', () => {
       boardUpdatedAt: 0,
       busy: true,
       error: null,
-      updatedAt: 0,
       refresh: async () => undefined,
       retryOverview: async () => undefined,
       retryAttendance: async () => undefined
@@ -2345,7 +2283,7 @@ describe('More screen state and actions', () => {
   });
 
   it('shows targeted retries only for failed data and never resubmits attendance', async () => {
-    const user = { source: 'nodeseek' as const, id: '42', username: 'alice', url: 'https://www.nodeseek.com/space/42' };
+    const user = nodeSeekOverviewUser();
     const profile = { ...user, topicCount: 1 };
     const getUserDetails = jest.fn(async () => profile).mockRejectedValueOnce(new Error('主页读取失败'));
     const getOverview = jest
@@ -2357,30 +2295,13 @@ describe('More screen state and actions', () => {
     const props = moreProps({
       account: {
         read: {
-          sessions: projectTestAccountSessions(
-            createSiteSessionStates({
-              nodeseek: {
-                site: 'nodeseek',
-                status: 'logged-in',
-                isVerifying: false,
-                cookieSummary: [],
-                currentUser: user
-              }
-            })
-          )
+          sessions: nodeSeekSessions(user)
         }
       }
     });
     props.account.read.gateway = {
       ...props.account.read.gateway,
-      getReadPlan: (source, operation) => ({
-        source,
-        operation,
-        state: 'ready',
-        lane: 'authenticated',
-        transport: 'managed-session',
-        cacheScope: 'authenticated:0'
-      }),
+      getReadPlan: authenticatedReadPlan(),
       getUserDetails,
       getNodeSeekAccountOverview: getOverview,
       getNodeSeekAttendanceBoard: getAttendance
@@ -2416,19 +2337,8 @@ describe('More screen state and actions', () => {
   });
 
   it('cancels the old identity read and never displays its balance after switching accounts', async () => {
-    const user = { source: 'nodeseek' as const, id: '42', username: 'alice', url: 'https://www.nodeseek.com/space/42' };
-    const accountSessions = (id: string) =>
-      projectTestAccountSessions(
-        createSiteSessionStates({
-          nodeseek: {
-            site: 'nodeseek',
-            status: 'logged-in',
-            isVerifying: false,
-            cookieSummary: [],
-            currentUser: { ...user, id }
-          }
-        })
-      );
+    const user = nodeSeekOverviewUser();
+    const accountSessions = (id: string) => nodeSeekSessions({ ...user, id });
     let finishOldRead: ((value: NodeSeekAccountOverview) => void) | undefined;
     let oldSignal: AbortSignal | undefined;
     const oldRead = new Promise<NodeSeekAccountOverview>((resolve) => {
@@ -2444,14 +2354,7 @@ describe('More screen state and actions', () => {
     const props = moreProps({ account: { read: { sessions: accountSessions('42') } } });
     props.account.read.gateway = {
       ...props.account.read.gateway,
-      getReadPlan: (source, operation) => ({
-        source,
-        operation,
-        state: 'ready',
-        lane: 'authenticated',
-        transport: 'managed-session',
-        cacheScope: 'authenticated'
-      }),
+      getReadPlan: authenticatedReadPlan('authenticated'),
       getUserDetails: async ({ id }) => ({ ...user, id }),
       getNodeSeekAccountOverview: getOverview,
       getNodeSeekAttendanceBoard: async ({ userId }) => ({
@@ -2522,30 +2425,13 @@ describe('More screen state and actions', () => {
     const props = moreProps({
       account: {
         read: {
-          sessions: projectTestAccountSessions(
-            createSiteSessionStates({
-              nodeseek: {
-                site: 'nodeseek',
-                status: 'logged-in',
-                isVerifying: false,
-                cookieSummary: [],
-                currentUser: user
-              }
-            })
-          )
+          sessions: nodeSeekSessions(user)
         }
       }
     });
     props.account.read.gateway = {
       ...props.account.read.gateway,
-      getReadPlan: (source, operation) => ({
-        source,
-        operation,
-        state: 'ready',
-        lane: 'authenticated',
-        transport: 'managed-session',
-        cacheScope: 'authenticated:0'
-      }),
+      getReadPlan: authenticatedReadPlan(),
       getUserDetails,
       getNodeSeekAccountOverview,
       getNodeSeekAttendanceBoard
@@ -2664,19 +2550,10 @@ describe('More screen state and actions', () => {
     async (replyCount) => {
       const user = authorizedLinuxDoSessions.linuxdo.currentUser;
       if (!user) throw new Error('Fixture requires a confirmed linux.do user');
-      const props = moreProps({
-        account: { enabledSessionSources: ['linuxdo'], read: { sessions: authorizedLinuxDoSessions } }
-      });
+      const props = linuxDoProps();
       props.account.read.gateway = {
         ...props.account.read.gateway,
-        getReadPlan: (source, operation) => ({
-          source,
-          operation,
-          state: 'ready',
-          lane: 'authenticated',
-          transport: 'managed-session',
-          cacheScope: 'authenticated:0'
-        }),
+        getReadPlan: authenticatedReadPlan(),
         getUserDetails: async () => ({ ...user, topicCount: 3, replyCount, likesReceived: 9, timeRead: 120 })
       };
       const settings = { ...readerData.settings, fontScale: 1.6 };
@@ -2704,19 +2581,10 @@ describe('More screen state and actions', () => {
   it('keeps the linux.do reply metric reachable when the reply count is unavailable', async () => {
     const user = authorizedLinuxDoSessions.linuxdo.currentUser;
     if (!user) throw new Error('Fixture requires a confirmed linux.do user');
-    const props = moreProps({
-      account: { enabledSessionSources: ['linuxdo'], read: { sessions: authorizedLinuxDoSessions } }
-    });
+    const props = linuxDoProps();
     props.account.read.gateway = {
       ...props.account.read.gateway,
-      getReadPlan: (source, operation) => ({
-        source,
-        operation,
-        state: 'ready',
-        lane: 'authenticated',
-        transport: 'managed-session',
-        cacheScope: 'authenticated:0'
-      }),
+      getReadPlan: authenticatedReadPlan(),
       getUserDetails: async () => ({ ...user, topicCount: 3 })
     };
     const view = await render(<MoreScreen {...props} />);

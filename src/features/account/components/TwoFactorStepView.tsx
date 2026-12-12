@@ -10,13 +10,7 @@ import { AppButton } from '@/ui/controls/ButtonControls';
 import { MenuButton } from '@/ui/controls/ExpandableControls';
 import { AuthNoticeBox } from '@/ui/controls/FeedbackStates';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import {
-  createUiFontSizer,
-  fontFamilyValue,
-  textSizeStyle,
-  type ReaderStyleSettings,
-  type ReaderTheme
-} from '@/ui/theme/tokens';
+import { createUiTypography, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
 import { LoginField, LoginFields, loginFormInsets, LoginVerificationOptions, toAuthNotice } from './LoginFormLayout';
 
 const NODESEEK_TOTP_COUNTDOWN_SECONDS = 30;
@@ -26,8 +20,7 @@ function nodeSeekCountdown(): number {
 }
 
 function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const fontFamily = fontFamilyValue(settings.uiFontFamily);
-  const fontSize = createUiFontSizer(settings);
+  const ui = createUiTypography(settings);
   return StyleSheet.create({
     container: {
       alignSelf: 'center',
@@ -42,30 +35,20 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       gap: 4
     },
     heading: {
-      color: theme.ink,
-      fontFamily,
-      ...textSizeStyle(fontSize(23), fontSize(30)),
+      ...ui.text(theme.ink, 23, 30),
       fontWeight: '700'
     },
-    description: {
-      color: theme.muted,
-      fontFamily,
-      ...textSizeStyle(fontSize(14), fontSize(20))
-    },
+    description: ui.text(theme.muted, 14, 20),
     methodBlock: {
       gap: 8
     },
     fieldLabel: {
-      color: theme.ink,
-      fontFamily,
-      ...textSizeStyle(fontSize(13)),
+      ...ui.text(theme.ink, 13),
       fontWeight: '500'
     },
     codeSection: { gap: 8 },
     countdownText: {
-      color: theme.muted,
-      fontFamily,
-      ...textSizeStyle(fontSize(13), fontSize(19)),
+      ...ui.text(theme.muted, 13, 19),
       fontVariant: ['tabular-nums']
     },
     primaryButton: {
@@ -77,9 +60,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       gap: 6
     },
     fallbackHeading: {
-      color: theme.muted,
-      fontFamily,
-      ...textSizeStyle(fontSize(12)),
+      ...ui.text(theme.muted, 12),
       fontWeight: '500'
     }
   });

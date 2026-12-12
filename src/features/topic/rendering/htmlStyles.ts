@@ -1,9 +1,8 @@
 import { StyleSheet } from 'react-native';
 import { type ReadingTypography, fontFamilyValue, LINK_COLOR, type ReaderTheme } from '@/ui/theme/tokens';
+import type { ForumContentPart } from '@/domain/forum/topicContentSplit';
 
-export type ContentContinuation = 'only' | 'first' | 'middle' | 'last';
-
-export function contentBoundaryForContinuation(continuation: ContentContinuation) {
+export function contentBoundaryForContinuation(continuation: ForumContentPart) {
   return {
     trimLeading: continuation === 'middle' || continuation === 'last',
     trimTrailing: continuation === 'first' || continuation === 'middle'

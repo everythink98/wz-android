@@ -14,6 +14,7 @@ import {
   type QueryState,
   type UseInfiniteQueryOptions
 } from '@tanstack/react-query';
+import { getQueryEntry, waitForQueryFetch } from './queryEntry';
 
 export type FirstPageInfiniteQueryOptions<Page, Cursor> = Pick<
   UseInfiniteQueryOptions<Page, Error, InfiniteData<Page, Cursor>, QueryKey, Cursor>,
@@ -43,13 +44,11 @@ export function useFirstPageInfiniteQuery<Page, Cursor>(options: FirstPageInfini
       const owner = current.current;
       if (!owner) throw new CancelledError();
       const { queryKey, queryFn, initialPageParam, getNextPageParam, structuralSharing } = owner;
-      const cacheEntry = (key: QueryKey) =>
-        client.getQueryCache().get(client.defaultQueryOptions({ queryKey: key }).queryHash);
-      const entry = cacheEntry(queryKey);
+      const entry = getQueryEntry(client, queryKey);
       if (entry && entry.state.fetchStatus !== 'idle' && entry.state.fetchMeta?.fetchMore) {
         await client.cancelQueries({ queryKey, exact: true });
         const active = current.current;
-        if (!active?.enabled || active.subscribed === false || cacheEntry(active.queryKey) !== entry)
+        if (!active?.enabled || active.subscribed === false || getQueryEntry(client, active.queryKey) !== entry)
           throw new CancelledError();
       }
       const data = await client.fetchInfiniteQuery({
@@ -86,27 +85,15 @@ async function resumeRead<Data>(
   signal: AbortSignal | undefined,
   load: (query: Query<Data>, guard: GuardRead) => Promise<unknown> | 'settled' | undefined
 ): Promise<ExactReadOutcome> {
-  const findQuery = () => client.getQueryCache().find<Data>({ queryKey, exact: true });
-  const query = findQuery();
+  const cache = client.getQueryCache();
+  const query = getQueryEntry<Data>(client, queryKey);
   if (!query || signal?.aborted || !ownsRead()) return { kind: 'stale' };
-  const current = () => !signal?.aborted && ownsRead() && findQuery() === query;
+  const current = () => !signal?.aborted && ownsRead() && cache.get(query.queryHash) === query;
   const fetchStatus = () => query.state.fetchStatus;
   while (fetchStatus() !== 'idle') {
     const inFlight = fetchStatus() === 'fetching' ? query.promise : undefined;
     if (!inFlight) return { kind: 'stale' };
-    await new Promise<void>((resolve) => {
-      const done = () => {
-        unsubscribe();
-        signal?.removeEventListener('abort', done);
-        resolve();
-      };
-      const unsubscribe = client.getQueryCache().subscribe((event) => {
-        if (event.query === query && (event.type === 'removed' || fetchStatus() !== 'fetching')) done();
-      });
-      signal?.addEventListener('abort', done, { once: true });
-      if (fetchStatus() !== 'fetching') done();
-      else void inFlight.then(done, done);
-    });
+    await waitForQueryFetch(client, query, signal, inFlight);
     if (!current() || (fetchStatus() !== 'idle' && query.promise === inFlight)) return { kind: 'stale' };
   }
   let recoveryFetch: typeof query.promise | null;

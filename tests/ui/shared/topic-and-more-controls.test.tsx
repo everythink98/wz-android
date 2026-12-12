@@ -11,9 +11,10 @@ import { ReadingSettingsScreen } from '@/features/more/ReadingSettingsScreen';
 import { TopicMenu } from '@/features/topic/components/TopicMenu';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { NavigationBackdropProvider, NavigationBackdropTarget, NavigationGlass } from '@/ui/navigation/NavigationGlass';
-import { createTheme } from '@/ui/theme/tokens';
+import { createTheme, resolveReaderStyleSettings } from '@/ui/theme/tokens';
 import { localReaderFontCatalog } from '@/ui/theme/useReaderFonts';
-import { createTestStyles as createStyles } from '../styleFixture';
+import { createMoreScreenStyles } from '@/features/more/styles';
+import { createTopicStyles } from '@/features/topic/styles';
 import { createQueryTestWrapper, QueryTestWrapper } from '../QueryTestWrapper';
 import {
   downloadableReaderFonts,
@@ -65,7 +66,9 @@ jest.mock('@react-native-community/slider', () => {
 
 const readerData = createEmptyReaderData();
 const theme = createTheme(readerData.settings);
-const styles = createStyles(theme, readerData.settings, 800);
+const styles = createMoreScreenStyles(theme, resolveReaderStyleSettings(readerData.settings));
+
+const appearanceProps = { settings: readerData.settings, showSettingsPanel: true, styles, theme };
 
 describe('Topic and More controls', () => {
   beforeEach(() => {
@@ -289,7 +292,7 @@ describe('Topic and More controls', () => {
         </NavigationBackdropTarget>
         <TopicMenu
           visible
-          styles={styles}
+          styles={createTopicStyles(theme, resolveReaderStyleSettings(readerData.settings))}
           topicUrl={topicUrl}
           onOpenOriginal={onOpenOriginal}
           onOpenReadingSettings={onOpenReadingSettings}
@@ -333,16 +336,9 @@ describe('Topic and More controls', () => {
       callback(20, 160, 225, 210);
     });
     const onUpdateSettings = jest.fn();
-    const view = await render(
-      <AppearancePanel
-        settings={readerData.settings}
-        showSettingsPanel
-        styles={styles}
-        theme={theme}
-        onUpdateSettings={onUpdateSettings}
-      />,
-      { wrapper: QueryTestWrapper }
-    );
+    const view = await render(<AppearancePanel {...appearanceProps} onUpdateSettings={onUpdateSettings} />, {
+      wrapper: QueryTestWrapper
+    });
 
     try {
       expect(view.getByRole('radio', { name: '主题，浅色', checked: true })).toBeVisible();
@@ -386,16 +382,9 @@ describe('Topic and More controls', () => {
     const onUpdateSettings = jest.fn();
     const wasOnline = onlineManager.isOnline();
     onlineManager.setOnline(false);
-    const view = await render(
-      <AppearancePanel
-        settings={readerData.settings}
-        showSettingsPanel
-        styles={styles}
-        theme={theme}
-        onUpdateSettings={onUpdateSettings}
-      />,
-      { wrapper: QueryTestWrapper }
-    );
+    const view = await render(<AppearancePanel {...appearanceProps} onUpdateSettings={onUpdateSettings} />, {
+      wrapper: QueryTestWrapper
+    });
     try {
       await fireEvent.press(view.getByTestId('appearance-reading-font-dropdown'));
       await fireEvent.press(await view.findByRole('menuitem', { name: '新增字体' }));
@@ -421,13 +410,7 @@ describe('Topic and More controls', () => {
     const chooseFont = jest.mocked(pickLocalReaderFont).mockReturnValueOnce(operation.promise);
     const update = jest.fn();
     const appearance = (active: boolean) => (
-      <AppearancePanel
-        settings={readerData.settings}
-        showSettingsPanel={active}
-        styles={styles}
-        theme={theme}
-        onUpdateSettings={update}
-      />
+      <AppearancePanel {...appearanceProps} showSettingsPanel={active} onUpdateSettings={update} />
     );
     const view = await render(appearance(true), { wrapper: QueryTestWrapper });
     try {
@@ -467,10 +450,8 @@ describe('Topic and More controls', () => {
     const wasOnline = onlineManager.isOnline();
     const appearance = (fontFamily = readerData.settings.fontFamily) => (
       <AppearancePanel
+        {...appearanceProps}
         settings={{ ...readerData.settings, fontFamily }}
-        showSettingsPanel
-        styles={styles}
-        theme={theme}
         onUpdateSettings={onUpdateSettings}
       />
     );
@@ -603,16 +584,9 @@ describe('Topic and More controls', () => {
       .mockRejectedValueOnce(new Error('字体下载失败，请重试。'))
       .mockResolvedValueOnce({ family: font.family, name: font.name });
     const onUpdateSettings = jest.fn();
-    const view = await render(
-      <AppearancePanel
-        settings={readerData.settings}
-        showSettingsPanel
-        styles={styles}
-        theme={theme}
-        onUpdateSettings={onUpdateSettings}
-      />,
-      { wrapper: QueryTestWrapper }
-    );
+    const view = await render(<AppearancePanel {...appearanceProps} onUpdateSettings={onUpdateSettings} />, {
+      wrapper: QueryTestWrapper
+    });
     try {
       await fireEvent.press(view.getByLabelText('阅读字体，思源黑体'));
       await fireEvent.press(await view.findByRole('menuitem', { name: 'Inter，安装' }));
@@ -637,16 +611,9 @@ describe('Topic and More controls', () => {
     const picker = jest.mocked(pickLocalReaderFont).mockResolvedValueOnce({ family: font.family, name: font.name });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const onUpdateSettings = jest.fn();
-    const view = await render(
-      <AppearancePanel
-        settings={readerData.settings}
-        showSettingsPanel
-        styles={styles}
-        theme={theme}
-        onUpdateSettings={onUpdateSettings}
-      />,
-      { wrapper: createQueryTestWrapper(client) }
-    );
+    const view = await render(<AppearancePanel {...appearanceProps} onUpdateSettings={onUpdateSettings} />, {
+      wrapper: createQueryTestWrapper(client)
+    });
     try {
       await fireEvent.press(view.getByLabelText('阅读字体，思源黑体'));
       await fireEvent.press(await view.findByRole('menuitem', { name: 'Inter，安装' }));
@@ -681,16 +648,9 @@ describe('Topic and More controls', () => {
     const download = jest.mocked(downloadReaderFont).mockResolvedValueOnce(stored);
     const client = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity, retry: false } } });
     const onUpdateSettings = jest.fn();
-    const view = await render(
-      <AppearancePanel
-        settings={readerData.settings}
-        showSettingsPanel
-        styles={styles}
-        theme={theme}
-        onUpdateSettings={onUpdateSettings}
-      />,
-      { wrapper: createQueryTestWrapper(client) }
-    );
+    const view = await render(<AppearancePanel {...appearanceProps} onUpdateSettings={onUpdateSettings} />, {
+      wrapper: createQueryTestWrapper(client)
+    });
     try {
       await fireEvent.press(view.getByLabelText('阅读字体，思源黑体'));
       await fireEvent.press(await view.findByRole('menuitem', { name: 'Inter' }));
@@ -709,16 +669,9 @@ describe('Topic and More controls', () => {
 
   it('previews font-scale dragging and commits the setting once on completion', async () => {
     const onUpdateSettings = jest.fn();
-    const view = await render(
-      <AppearancePanel
-        settings={readerData.settings}
-        showSettingsPanel
-        styles={styles}
-        theme={theme}
-        onUpdateSettings={onUpdateSettings}
-      />,
-      { wrapper: QueryTestWrapper }
-    );
+    const view = await render(<AppearancePanel {...appearanceProps} onUpdateSettings={onUpdateSettings} />, {
+      wrapper: QueryTestWrapper
+    });
 
     const slider = view.getByTestId('appearance-reading-font-scale-slider');
     await act(async () => slider.props.onValueChange(1.15));
@@ -745,10 +698,8 @@ describe('Topic and More controls', () => {
     const onUpdateSettings = jest.fn();
     const view = await render(
       <AppearancePanel
+        {...appearanceProps}
         settings={{ ...readerData.settings, [setting]: 1.05 }}
-        showSettingsPanel
-        styles={styles}
-        theme={theme}
         onUpdateSettings={onUpdateSettings}
       />,
       { wrapper: QueryTestWrapper }

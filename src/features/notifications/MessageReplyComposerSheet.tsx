@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ComponentRef, type Ref } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
-import type { Source } from '@/domain/forum/models';
+import type { ForumNotification, NotificationDetail } from '@/domain/notifications/models';
 import type { DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
 import { YaohuoReplyComposer } from '@/ui/composer/YaohuoReplyComposer';
 import { AppButton } from '@/ui/controls/ButtonControls';
@@ -18,8 +18,7 @@ import type {
   ComposerSubmissionSettlement,
   PendingNodeSeekPoll
 } from '@/domain/forum/structuredComposer';
-import type { LinuxDoTemplate } from '@/domain/forum/topicComposer';
-import type { LinuxDoPollCapabilities } from '@/domain/forum/linuxDoPoll';
+import type { LinuxDoComposerServices } from '@/ui/composer/useComposerHostActionBridge';
 import type { UploadProgressEvent } from '@/platform/network/request';
 
 function createStyles(theme: ReaderTheme, _settings: ReaderStyleSettings) {
@@ -109,74 +108,60 @@ function ChatReplyEditor({
   );
 }
 
-export function MessageReplyComposerSheet({
-  busy,
-  uploadingImage = false,
-  closeRequestRef,
-  content,
-  conversationId,
-  dismissal,
-  editorEpoch,
-  disabledReason,
-  discourseEmojiUrls,
-  error,
-  format,
-  maxLength,
-  nodeSeekMemberId,
-  pendingNodeSeekPolls = [],
-  pendingImageMarkup,
-  routeActive = true,
-  source,
-  status,
-  uploadProgress,
-  onCancelUpload,
-  visible,
-  onBackAfterClose,
-  onChangeContent,
-  onClose,
-  onDismissPendingImage,
-  onInsertPendingImage,
-  onLoadLinuxDoPollCapabilities,
-  onResolveLinuxDoUpload,
-  onLoadLinuxDoTemplates,
-  onSnapshot,
-  onSubmit,
-  onUploadImage,
-  onUseLinuxDoTemplate
-}: {
-  busy: boolean;
-  uploadingImage?: boolean;
-  closeRequestRef?: Ref<ComposerCloseRequest>;
-  content: string;
-  conversationId: string;
-  dismissal?: ComposerDismissal;
-  editorEpoch?: number;
-  disabledReason?: string;
+export type MessageReplyProps = LinuxDoComposerServices & {
   discourseEmojiUrls?: DiscourseEmojiUrlMap;
-  error?: string;
-  format: 'markdown' | 'plain-text';
-  maxLength?: number;
   nodeSeekMemberId?: string;
-  pendingNodeSeekPolls?: PendingNodeSeekPoll[];
-  pendingImageMarkup?: string | null;
-  routeActive?: boolean;
-  source: Source;
-  status?: string;
-  uploadProgress?: UploadProgressEvent;
-  onCancelUpload?: () => void;
-  visible: boolean;
-  onBackAfterClose?: () => void;
-  onChangeContent: (content: string) => void;
-  onClose: () => void;
-  onDismissPendingImage?: () => void;
-  onInsertPendingImage?: (selection?: { start: number; end: number }) => unknown;
-  onSubmit: (snapshot?: ComposerSnapshot, settleSubmission?: ComposerSubmissionSettlement) => unknown;
-  onSnapshot?: (snapshot: ComposerSnapshot) => void;
-  onUploadImage?: (selection?: { start: number; end: number }) => unknown;
-  onLoadLinuxDoPollCapabilities?: () => Promise<LinuxDoPollCapabilities>;
-  onResolveLinuxDoUpload?: (shortUrl: string) => Promise<string>;
-  onLoadLinuxDoTemplates?: () => Promise<LinuxDoTemplate[]>;
-  onUseLinuxDoTemplate?: (id: string) => Promise<void>;
+  replyBusy?: boolean;
+  replyUploading?: boolean;
+  replyUploadProgress?: UploadProgressEvent;
+  onCancelReplyUpload?: () => void;
+  replyCloseRequestRef?: Ref<ComposerCloseRequest>;
+  replySessionEpoch?: number;
+  replyContent?: string;
+  replyPendingNodeSeekPolls?: PendingNodeSeekPoll[];
+  replyError?: string;
+  replyStatus?: string;
+  pendingReplyImageMarkup?: string | null;
+  replyVisible?: boolean;
+  onBackAfterReplyClose?: () => void;
+  onReplyClose?: () => void;
+  onReplyContentChange?: (content: string) => void;
+  onReplySnapshot?: (snapshot: ComposerSnapshot) => void;
+  onSubmitReply?: (snapshot?: ComposerSnapshot, settleSubmission?: ComposerSubmissionSettlement) => unknown;
+  onUploadReplyImage?: (selection?: { start: number; end: number }) => unknown;
+  onInsertPendingReplyImage?: (selection?: { start: number; end: number }) => unknown;
+  onDismissPendingReplyImage?: () => void;
+};
+
+export function MessageReplyComposerSheet({
+  target: { source, id: conversationId, format, disabledReason, maxLength },
+  dismissal,
+  routeActive,
+  replyBusy: busy = false,
+  replyUploading: uploadingImage = false,
+  replyCloseRequestRef: closeRequestRef,
+  replyContent: content = '',
+  replySessionEpoch: editorEpoch,
+  replyError: error,
+  replyPendingNodeSeekPolls: pendingNodeSeekPolls = [],
+  pendingReplyImageMarkup: pendingImageMarkup,
+  replyStatus: status,
+  replyUploadProgress: uploadProgress,
+  onCancelReplyUpload: onCancelUpload,
+  replyVisible: visible = false,
+  onBackAfterReplyClose: onBackAfterClose,
+  onReplyContentChange: onChangeContent = () => undefined,
+  onReplyClose: onClose = () => undefined,
+  onDismissPendingReplyImage: onDismissPendingImage,
+  onInsertPendingReplyImage: onInsertPendingImage,
+  onReplySnapshot: onSnapshot,
+  onSubmitReply: onSubmit = () => undefined,
+  onUploadReplyImage: onUploadImage,
+  ...structuredProps
+}: MessageReplyProps & {
+  target: Pick<ForumNotification, 'source' | 'id'> & NonNullable<NotificationDetail['reply']>;
+  dismissal: ComposerDismissal;
+  routeActive: boolean;
 }) {
   const { styles, theme } = useReaderThemeStyles(createStyles);
   const structured = format === 'markdown' && (source === 'linuxdo' || source === 'nodeseek');
@@ -204,6 +189,9 @@ export function MessageReplyComposerSheet({
   useEffect(() => {
     if (!routeActive && visible) close();
   }, [close, openingKey, routeActive, visible]);
+  const handleOpenChange = (open: boolean) => {
+    if (!open) close();
+  };
   return (
     <ComposerBottomSheet
       active={routeActive}
@@ -216,14 +204,13 @@ export function MessageReplyComposerSheet({
       presentation={presentation}
       visible={visible}
       onBackDuringClose={onBackAfterClose ? backDuringClose : undefined}
-      onOpenChange={(open) => {
-        if (!open) close();
-      }}
+      onOpenChange={handleOpenChange}
       onPresentationChange={setPresentation}
     >
       {(focusSignal, awaitKeyboardSettled) =>
         structured ? (
           <StructuredReplyComposer
+            {...structuredProps}
             key={editorEpoch}
             ref={structuredRef}
             actionBusy={busy}
@@ -231,11 +218,9 @@ export function MessageReplyComposerSheet({
             closeLabel="取消"
             content={content}
             disabledReason={disabledReason}
-            discourseEmojiUrls={discourseEmojiUrls}
             error={closeError ?? error}
             focusSignal={focusSignal}
             intent={{ kind: 'private-message', site: source, conversationId }}
-            nodeSeekMemberId={nodeSeekMemberId}
             pendingNodeSeekPolls={pendingNodeSeekPolls}
             presentation={presentation}
             status={status}
@@ -244,12 +229,7 @@ export function MessageReplyComposerSheet({
             submitLabel="发送回复"
             title="回复私信"
             visible={visible && routeActive && !closing}
-            onLoadLinuxDoPollCapabilities={onLoadLinuxDoPollCapabilities}
-            onResolveLinuxDoUpload={onResolveLinuxDoUpload}
-            onLoadLinuxDoTemplates={onLoadLinuxDoTemplates}
-            onOpenChange={(open) => {
-              if (!open) close();
-            }}
+            onOpenChange={handleOpenChange}
             onCloseWithConfirmedDraft={closeWithConfirmedDraft}
             onPendingBodyChange={onPendingBodyChange}
             onPresentationChange={setPresentation}
@@ -260,7 +240,6 @@ export function MessageReplyComposerSheet({
             onSubmit={onSubmit}
             onUploadImage={onUploadImage ? () => onUploadImage() : undefined}
             awaitKeyboardSettled={awaitKeyboardSettled}
-            onUseLinuxDoTemplate={onUseLinuxDoTemplate}
           />
         ) : source === 'linuxdo' && format === 'plain-text' ? (
           <ChatReplyEditor

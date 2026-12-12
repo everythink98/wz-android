@@ -365,20 +365,34 @@ function LoginFormScenario({ site, twoFactor }: { site: SessionSite; twoFactor?:
         ) : (
           <CustomLoginFormView
             state={state}
-            accountValue=""
-            secretValue=""
-            credentialSaved
-            proxyEnabled={false}
-            inlineCaptchaNonce=""
-            mountInlineCaptcha={false}
-            onAccountChange={noop}
-            onSecretChange={noop}
-            onFillSavedCredential={noop}
-            onSelectYaohuoEngine={noop}
-            onInlineCaptchaToken={noop}
-            onInlineCaptchaExpired={noop}
-            onSubmit={noop}
-            onOpenLegacyWebView={noop}
+            form={{
+              accountValue: '',
+              secretValue: '',
+              credentialSaved: true,
+              credentialFillBusy: false,
+              proxyEnabled: false,
+              browserOtpBlockMessage: '',
+              webViewBlockMessage: '',
+              inlineCaptchaNonce: '',
+              shouldMountInlineStage1: false,
+              onAccountChange: noop,
+              onSecretChange: noop,
+              onFillSavedCredential: noop,
+              onSelectYaohuoEngine: noop,
+              onStage1Token: noop,
+              onStage1Expired: noop,
+              onStage1Error: noop,
+              onInlineCaptchaReset: noop,
+              onSubmitForm: noop,
+              onStartBrowserOtp: noop,
+              onReopenBrowserOtp: noop,
+              onSwitchBrowserOtpToGitHub: noop,
+              onCancelBrowserOtpWait: noop,
+              onOpenGitHubPathA: noop,
+              onOpenLegacyWebView: noop,
+              onConfirmAmbiguousAccount: noopAsync,
+              onRetryAmbiguousAccount: noop
+            }}
           />
         )}
       </ScrollView>

@@ -310,18 +310,16 @@ describe('Topic card visible behavior', () => {
   });
 
   it('spends the tag limit on distinct tags beyond the displayed category', async () => {
-    const view = await render(
+    const tags = ['开发调优', 'Android', ' android ', '测试', '回归', '第四个标签'];
+    const card = (category?: string) => (
       <TopicCard
         showSource={false}
         readerState={{ favorite: false, listDensity: 'standard', read: false }}
-        topic={{
-          ...topic,
-          tags: ['开发调优', 'Android', ' android ', '测试', '回归', '第四个标签'],
-          isAiGenerated: true
-        }}
+        topic={{ ...topic, category, tags, isAiGenerated: true }}
         onOpenTopic={jest.fn()}
       />
     );
+    const view = await render(card(topic.category));
 
     expect(view.getAllByText('开发调优')).toHaveLength(1);
     expect(view.getByText('Android')).toBeTruthy();
@@ -331,6 +329,12 @@ describe('Topic card visible behavior', () => {
     expect(view.getByText('+1')).toBeTruthy();
     expect(view.getByText('需 Lv2')).toBeTruthy();
     expect(view.getByText('✦ AI')).toBeTruthy();
+
+    await view.rerender(card('新分区'));
+    expect(view.getByText('开发调优')).toBeTruthy();
+    expect(view.queryByText('回归')).toBeNull();
+    expect(view.getByText('+2')).toBeTruthy();
+    expect(view.getByRole('button', { name: /新分区.*开发调优，Android，测试，\+2/ })).toBeTruthy();
   });
 
   it('gives colliding tag labels distinct foregrounds and backgrounds in the topic list', async () => {
@@ -537,6 +541,7 @@ describe('App theme propagation to real topic cards', () => {
     );
     expect(view.getByText(topic.title)).toHaveStyle({ fontSize: 22, fontFamily: 'WzNotoSansSC' });
     expect(view.getByText('alice · LV 2')).toHaveStyle({ fontSize: 11, fontFamily: 'sans-serif' });
+    expect(view.getByText('linux.do')).toHaveStyle({ fontSize: 9, lineHeight: 14, fontFamily: 'sans-serif' });
   });
 
   it.each(['network', 'content-sources', 'equivalent-object'] as const)(

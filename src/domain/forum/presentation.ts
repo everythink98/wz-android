@@ -8,27 +8,30 @@ export function sourceLabel(source: Source | FeedSource) {
   return sourceCatalog[source].label;
 }
 
+export function sourceFilterItems(sources: readonly Source[]) {
+  const values: FeedSource[] = ['all', ...sources];
+  return values.map((value) => ({ value, label: sourceLabel(value) }));
+}
+
+function accessLevelDigits(text: string) {
+  return (
+    text.match(/(?:lv|level)\s*(?:of\s+|[:：#-]\s*)?(\d+)/i)?.[1] ||
+    text.match(/trust level\s*(\d+)/i)?.[1] ||
+    text.match(/等级(?:达到|达|至少|要求|需|需要|不低于|高于|大于)?\s*(\d+)/i)?.[1] ||
+    text.match(/需要[^。；\n]{0,24}(\d+)\s*级[^。；\n]{0,16}(?:查看|阅读|才能|才可|以上)/i)?.[1]
+  );
+}
+
 export function forumAccessRequirementText(requirement?: AccessRequirement) {
-  if (!requirement) {
-    return '';
-  }
-  if (requirement.type === 'level') {
-    const text = requirement.detail || '';
-    const level =
-      text.match(/(?:lv|level)\s*(?:of\s+|[:：#-]\s*)?(\d+)/i)?.[1] ||
-      text.match(/trust level\s*(\d+)/i)?.[1] ||
-      text.match(/等级(?:达到|达|至少|要求|需|需要|不低于|高于|大于)?\s*(\d+)/i)?.[1] ||
-      text.match(/需要[^。；\n]{0,24}(\d+)\s*级[^。；\n]{0,16}(?:查看|阅读|才能|才可|以上)/i)?.[1];
-    if (level) {
-      return `需 Lv${level}`;
-    }
-  }
-  return requirement.label;
+  if (!requirement) return '';
+  const level = requirement.type === 'level' && accessLevelDigits(requirement.detail || '');
+  return level ? `需 Lv${level}` : requirement.label;
 }
 
 export function accessRequirementLevelValue(requirement?: AccessRequirement) {
-  const match = forumAccessRequirementText(requirement).match(/^需 Lv(\d+)$/i);
-  return match ? Number(match[1]) : 0;
+  if (!requirement) return 0;
+  const level = requirement.type === 'level' && accessLevelDigits(requirement.detail || '');
+  return Number(level || requirement.label.match(/^需 Lv(\d+)$/i)?.[1] || 0);
 }
 
 export function accessRequirementSpecificity(requirement?: AccessRequirement) {
@@ -44,6 +47,14 @@ export function accessRequirementSpecificity(requirement?: AccessRequirement) {
   return 1;
 }
 
+function twoDigits(value: number) {
+  return String(value).padStart(2, '0');
+}
+
+export function formatLocalDate(date: Date) {
+  return `${date.getFullYear()}-${twoDigits(date.getMonth() + 1)}-${twoDigits(date.getDate())}`;
+}
+
 export function formatDateTime(value?: string) {
   if (!value) {
     return '';
@@ -52,7 +63,7 @@ export function formatDateTime(value?: string) {
   if (Number.isNaN(date.getTime())) {
     return value;
   }
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')} ${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+  return `${formatLocalDate(date)} ${twoDigits(date.getHours())}:${twoDigits(date.getMinutes())}`;
 }
 
 function formatRelativeTime(value?: string) {
@@ -87,9 +98,6 @@ export function topicListDisplayTimeText(topic: {
 }
 
 export function dateTime(value?: string) {
-  if (!value) {
-    return 0;
-  }
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? 0 : date.getTime();
+  const time = value ? Date.parse(value) : 0;
+  return Number.isFinite(time) ? time : 0;
 }

@@ -95,6 +95,24 @@ test('rejects network I/O globals in domain models', () => {
   assert.ok(analyzeArchitecture(srcDir).issues.some((issue) => issue.code === 'domain-io'));
 });
 
+test('distinguishes local names and record fields from global network references', () => {
+  const srcDir = architectureFixture({
+    'domain/fields.ts': 'type Stats = { fetch: number }; export const count = (record: Stats) => record.fetch;',
+    'domain/local.ts': 'export const double = (fetch: number) => fetch * 2;',
+    'domain/shadow.ts': 'export const count = (window: { fetch: number }) => window.fetch;',
+    'domain/record.ts': 'export const count = ({ fetch: value }: Record<string, number>) => value;',
+    'domain/client.ts': 'export const request = globalThis.fetch;',
+    'domain/destructure.ts': 'const { fetch } = globalThis; export { fetch };',
+    'domain/globals.ts': 'export const transport = { fetch };'
+  });
+  const errors = analyzeArchitecture(srcDir).issues.filter((issue) => issue.code === 'domain-io');
+  assert.deepEqual(errors.map(({ message }) => message.split(' ')[0]).sort(), [
+    'domain/client.ts',
+    'domain/destructure.ts',
+    'domain/globals.ts'
+  ]);
+});
+
 test('checks both directions of a dependency that crosses a CommonJS module', () => {
   const srcDir = architectureFixture({
     'domain/identity.cjs': "module.exports = require('@/ui/card');",
@@ -397,7 +415,30 @@ test('keeps source-string contracts in tooling instead of behavior suites', () =
   assert.match(issues[0].message, /tests\/integration\/source-contract\.test\.ts/);
 });
 
-test('rejects fs.readFileSync in all UI tests including visual-scenario-contract', () => {
+test('allows data fixtures in behavior tests without allowing production source reads', () => {
+  const srcDir = architectureFixture(
+    {},
+    {
+      'tests/ui/fixture.test.ts':
+        "import { readFileSync as read } from 'node:fs'; read('tests/fixtures/book.json', 'utf8');",
+      'tests/integration/svg.test.ts':
+        "import * as fs from 'node:fs'; import path from 'node:path'; fs.readFileSync(path.join(__dirname, '../fixtures/example.svg'));",
+      'tests/ui/unused.test.ts': "import { readFile } from 'node:fs/promises';",
+      'tests/ui/shadow.test.ts': "import { readFile as read } from 'fs'; const run = (read: () => void) => read();",
+      'tests/ui/indirect.test.ts':
+        "import * as fs from 'fs'; const load = fs.readFileSync; load('src/app/AppComposition.tsx');",
+      'tests/integration/source.test.ts':
+        "import { readFile as read } from 'node:fs/promises'; read('tests/fixtures/../../src/app/AppRoutes.tsx');"
+    }
+  );
+  const issues = analyzeArchitecture(srcDir).issues.filter((issue) => issue.code === 'behavior-test-source-read');
+  assert.deepEqual(issues.map(({ message }) => message.split(' ')[0]).sort(), [
+    'tests/integration/source.test.ts',
+    'tests/ui/indirect.test.ts'
+  ]);
+});
+
+test('rejects reading project documentation in UI tests including visual-scenario-contract', () => {
   const owner = 'tests/ui/visual/visual-scenario-contract.test.tsx';
   const read =
     "import { readFileSync } from 'node:fs'; import path from 'node:path'; const map = readFileSync(path.resolve(__dirname, '../../../docs/product-map.md'), 'utf8');";

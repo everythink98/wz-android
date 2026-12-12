@@ -1,6 +1,9 @@
 import type { DiscourseFeedFilter, Topic } from '@/domain/forum/models';
-import { accessRequirementFromObject, accessRequirementFromText } from '@/domain/forum/accessRequirements';
-import { accessRequirementLevelValue, accessRequirementSpecificity } from '@/domain/forum/presentation';
+import {
+  accessRequirementFromObject,
+  accessRequirementFromText,
+  compareAccessRequirements
+} from '@/domain/forum/accessRequirements';
 import { sourceCatalog } from '@/domain/forum/sourceCatalog';
 import { isRecord } from '@/domain/forum/html';
 import { discourseAvatarUrl } from '@/sources/discourse/content';
@@ -73,31 +76,7 @@ export function preferredLinuxDoAccessRequirement(
   topicRequirement?: Topic['accessRequirement'],
   categoryRequirement?: Topic['accessRequirement']
 ) {
-  if (!topicRequirement) {
-    return categoryRequirement;
-  }
-  if (!categoryRequirement) {
-    return topicRequirement;
-  }
-  const topicSpecificity = accessRequirementSpecificity(topicRequirement);
-  const categorySpecificity = accessRequirementSpecificity(categoryRequirement);
-  if (categorySpecificity > topicSpecificity) {
-    return categoryRequirement;
-  }
-  if (categorySpecificity < topicSpecificity) {
-    return topicRequirement;
-  }
-  if (topicRequirement.type === 'level' && categoryRequirement.type === 'level') {
-    const topicLevel = accessRequirementLevelValue(topicRequirement);
-    const categoryLevel = accessRequirementLevelValue(categoryRequirement);
-    if (!topicLevel && categoryLevel) {
-      return categoryRequirement;
-    }
-    if (topicLevel && categoryLevel && categoryLevel > topicLevel) {
-      return categoryRequirement;
-    }
-  }
-  return topicRequirement;
+  return compareAccessRequirements(categoryRequirement, topicRequirement) > 0 ? categoryRequirement : topicRequirement;
 }
 
 export function linuxDoFeedPath(filter: DiscourseFeedFilter = 'latest') {

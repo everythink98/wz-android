@@ -5,21 +5,44 @@ import type { SiteSessionViewModels } from './siteSessionState';
 
 type AuthPromptSurface = 'search' | 'read' | 'action';
 type AuthNoticeTone = 'neutral' | 'warning' | 'danger';
-type AuthNoticeKind =
-  | 'anonymous'
-  | 'identity-unavailable'
-  | 'logged-in'
-  | 'verified'
-  | 'login-required'
-  | 'login-expired'
-  | 'verification-required';
+const noticeTones = {
+  anonymous: 'neutral',
+  'identity-unavailable': 'warning',
+  'logged-in': 'neutral',
+  verified: 'neutral',
+  'login-required': 'warning',
+  'login-expired': 'danger',
+  'verification-required': 'warning'
+} satisfies Record<string, AuthNoticeTone>;
+
+const googleSearchNotice = '未登录搜索将在 Google 页面打开。';
+const accountMessages = {
+  nodeseek: {
+    loggedIn: 'NodeSeek 已登录。',
+    expired: 'NodeSeek 登录已失效，请重新登录。',
+    verification: '需要完成 NodeSeek 验证后继续。'
+  },
+  linuxdo: {
+    loggedIn: 'linux.do 已登录。',
+    expired: 'linux.do 登录已失效，请重新登录。',
+    verification: 'linux.do 需要完成验证后继续。'
+  },
+  yaohuo: {
+    loggedIn: '妖火已登录。',
+    expired: '妖火登录已失效，请重新登录。',
+    verification: '妖火需要完成访问验证。'
+  }
+};
+
+type AuthNoticeKind = keyof typeof noticeTones;
 export type AuthNotice = {
   kind: AuthNoticeKind;
   message: string;
   tone: AuthNoticeTone;
 };
-function notice(kind: AuthNoticeKind, message: string, tone: AuthNoticeTone): AuthNotice {
-  return { kind, message, tone };
+
+function notice(kind: AuthNoticeKind, message: string): AuthNotice {
+  return { kind, message, tone: noticeTones[kind] };
 }
 
 export function authNoticeForSource(
@@ -27,107 +50,60 @@ export function authNoticeForSource(
   sessions: SiteSessionViewModels,
   surface: AuthPromptSurface
 ): AuthNotice | null {
-  if (source === 'all' || source === 'v2ex') {
-    return null;
-  }
+  if (source === 'all' || source === 'v2ex') return null;
   const session = sessions[source];
+  const search = surface === 'search';
   if (session.identityTrust === 'unknown') {
     const label = sourceCatalog[source].label;
-    const accountLabel = source === 'nodeseek' || source === 'linuxdo' ? `${label} ` : label;
-    if (surface === 'search' && forumReadOperationIsPublic(source, 'search')) {
-      const searchMode = source === 'linuxdo' || source === 'nodeseek' ? 'Google 搜索页面' : '匿名搜索';
+    const accountLabel = source === 'yaohuo' ? label : `${label} `;
+    if (search && forumReadOperationIsPublic(source, 'search')) {
+      const searchMode = source === 'yaohuo' ? '匿名搜索' : 'Google 搜索页面';
       return notice(
         'identity-unavailable',
-        `${accountLabel}账号状态暂不可确认，本次使用 ${searchMode}；可在账号中心重试核对。`,
-        'warning'
+        `${accountLabel}账号状态暂不可确认，本次使用 ${searchMode}；可在账号中心重试核对。`
       );
     }
     if (surface === 'read' && forumReadOperationIsPublic(source, 'topic')) {
       return notice(
         'identity-unavailable',
-        `${accountLabel}账号状态暂不可确认，本次使用匿名读取；写入暂不可用，可在账号中心重试核对。`,
-        'warning'
+        `${accountLabel}账号状态暂不可确认，本次使用匿名读取；写入暂不可用，可在账号中心重试核对。`
       );
     }
-    return notice(
-      'identity-unavailable',
-      surface === 'action'
-        ? `${accountLabel}账号状态暂不可确认，写入暂不可用，可在账号中心重试核对。`
-        : `${accountLabel}账号状态暂不可确认，暂不能读取或写入，可在账号中心重试核对。`,
-      'warning'
-    );
+    const unavailable = surface === 'action' ? '写入暂不可用' : '暂不能读取或写入';
+    return notice('identity-unavailable', `${accountLabel}账号状态暂不可确认，${unavailable}，可在账号中心重试核对。`);
   }
-  if (source === 'nodeseek') {
-    if (session.status === 'logged-in') {
-      return notice('logged-in', surface === 'search' ? '已登录搜索。' : 'NodeSeek 已登录。', 'neutral');
-    }
-    if (session.status === 'verified') {
-      return notice(
-        'verified',
-        surface === 'search' ? '未登录搜索将在 Google 页面打开。' : '已通过访问验证，登录后可使用完整能力。',
-        'neutral'
-      );
-    }
-    if (session.status === 'verification-required' || session.status === 'verifying') {
-      return notice('verification-required', '需要完成 NodeSeek 验证后继续。', 'warning');
-    }
-    if (session.status === 'expired') {
+
+  const { status } = session;
+  const messages = accountMessages[source];
+  const nodeSeekSearch = source === 'nodeseek' && search;
+  switch (status) {
+    case 'logged-in':
+      return notice('logged-in', nodeSeekSearch ? '已登录搜索。' : messages.loggedIn);
+    case 'expired':
       return notice(
         'login-expired',
-        surface === 'search' ? 'NodeSeek 登录已失效；搜索将在 Google 页面打开。' : 'NodeSeek 登录已失效，请重新登录。',
-        'danger'
+        nodeSeekSearch ? 'NodeSeek 登录已失效；搜索将在 Google 页面打开。' : messages.expired
       );
-    }
-    return notice(
-      'login-required',
-      surface === 'search' ? '未登录搜索将在 Google 页面打开。' : '请先在“更多”里登录并检测 NodeSeek Cookie。',
-      'warning'
-    );
+    case 'verification-required':
+    case 'verifying':
+      return notice('verification-required', messages.verification);
   }
-  if (source === 'yaohuo') {
-    if (session.status === 'logged-in') {
-      return notice('logged-in', '妖火已登录。', 'neutral');
-    }
-    if (session.status === 'expired') {
-      return notice('login-expired', '妖火登录已失效，请重新登录。', 'danger');
-    }
-    if (session.status === 'verification-required' || session.status === 'verifying') {
-      return notice('verification-required', '妖火需要完成访问验证。', 'warning');
-    }
-    return notice('login-required', '妖火需要登录后使用此功能。', 'warning');
+
+  if (source === 'yaohuo') return notice('login-required', '妖火需要登录后使用此功能。');
+  if (status === 'verified') {
+    const hint = source === 'nodeseek' ? '已通过访问验证，登录后可使用完整能力。' : '已通过访问验证，登录后可互动。';
+    return notice('verified', search ? googleSearchNotice : hint);
   }
-  if (session.status === 'logged-in') {
-    return notice('logged-in', 'linux.do 已登录。', 'neutral');
+  if (source === 'nodeseek') {
+    return notice('login-required', search ? googleSearchNotice : '请先在“更多”里登录并检测 NodeSeek Cookie。');
   }
-  if (session.status === 'verified') {
-    return notice(
-      'verified',
-      surface === 'search' ? '未登录搜索将在 Google 页面打开。' : '已通过访问验证，登录后可互动。',
-      'neutral'
-    );
-  }
-  if (session.status === 'verification-required' || session.status === 'verifying') {
-    return notice('verification-required', 'linux.do 需要完成验证后继续。', 'warning');
-  }
-  if (session.status === 'expired') {
-    return notice('login-expired', 'linux.do 登录已失效，请重新登录。', 'danger');
-  }
-  return notice(
-    'anonymous',
-    surface === 'search' ? '未登录搜索将在 Google 页面打开。' : '匿名可阅读，登录后才能互动。',
-    'neutral'
-  );
+  return notice('anonymous', search ? googleSearchNotice : '匿名可阅读，登录后才能互动。');
 }
 
 export function authNoticeForSourceError(error: SourceErrorInfo): AuthNotice | null {
-  if (error.kind === 'login-expired') {
-    return notice('login-expired', error.message, 'danger');
-  }
-  if (error.kind === 'login-required') {
-    return notice('login-required', error.message, 'warning');
-  }
-  if (error.kind === 'verification-required') {
-    return notice('verification-required', error.message, 'warning');
+  const { kind } = error;
+  if (kind === 'login-expired' || kind === 'login-required' || kind === 'verification-required') {
+    return notice(kind, error.message);
   }
   return null;
 }

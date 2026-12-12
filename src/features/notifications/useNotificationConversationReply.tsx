@@ -29,12 +29,11 @@ import {
 import { prepareForumReplySubmission } from '@/platform/query/forumReplySubmission';
 import { UNKNOWN_UPLOAD_MESSAGE } from '@/platform/network/uploadOutcome';
 import { confirmUploadRetry } from '@/ui/composer/UploadFeedback';
-import type { DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
-import { retryEmojiCatalog } from '@/sources/emojiCatalog';
+import { EMPTY_DISCOURSE_EMOJI_URLS } from '@/domain/forum/discourseReactions';
+import { discourseEmojiQuery } from '@/sources/emojiCatalog';
 import { MAX_REPLY_IMAGE_UPLOAD_BYTES, normalizeReplyImageAsset } from '@/sources/imageUpload';
 import { currentNodeImageApiKeyGeneration } from '@/platform/storage/nodeImageCredentials';
 import { NODEIMAGE_API_KEY_UNAVAILABLE_MESSAGE } from '@/sources/nodeImageUploadAccess';
-import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import type { ComposerCloseRequest } from '@/ui/sheets/useComposerDismissal';
 import type { NotificationDetailScreen } from './NotificationDetailScreen';
 import { refreshAfterNotificationWrite, type NotificationRouteRuntimeValue } from './NotificationRouteRuntime';
@@ -90,7 +89,7 @@ export function useNotificationConversationReply({
   const gateway = runtime.gateway;
   const refreshSnapshots = runtime.refreshSnapshots;
 
-  const composerControllersRef = useRef(new Set<AbortController>());
+  const [composerControllers] = useState(() => new Set<AbortController>());
 
   const [replyContent, setReplyContent] = useState('');
   const replyContentRef = useRef('');
@@ -105,46 +104,34 @@ export function useNotificationConversationReply({
   const replyVisible = openReplyFormat !== null;
   const replyCloseRequest = useRef<ComposerCloseRequest>(null);
   const navigationRoute = useContext(NavigationRouteContext);
-  const replyScopeRef = useCommittedRef({ canAccessSource, identityKey, itemId: item.id, replySessionEpoch });
   const {
+    reply,
     busy: replyBusy,
     uploading: replyUploading,
-    uploadProgress: replyUploadProgress,
-    hasOperation: hasReplyOperation,
-    owns: ownsReply,
-    beginSend: beginReplySend,
-    beginUpload: beginReplyUpload,
-    reportUploadProgress: reportReplyUploadProgress,
-    confirmed: confirmReply,
-    finish: finishReply,
-    beginConfirmation: beginReplyConfirmation,
-    cancelChangedDraft,
-    consumeConfirmation: consumeReplyConfirmation,
-    cancelConfirmation: cancelReplyConfirmation,
-    cancel: cancelReply
-  } = useNotificationReplyOperation(() => replyScopeRef.current);
+    uploadProgress: replyUploadProgress
+  } = useNotificationReplyOperation({ canAccessSource, identityKey, itemId: item.id, replySessionEpoch });
   const changeReplyContent = useCallback(
     (content: string) => {
-      cancelChangedDraft(content);
+      reply.cancelChangedDraft(content);
       replyDraftRevisionRef.current += 1;
       replyContentRef.current = content;
       setReplyContent(content);
     },
-    [cancelChangedDraft]
+    [reply]
   );
 
   useEffect(
-    () => cancelReplyConfirmation,
-    [cancelReplyConfirmation, routeFocused, canAccessSource, identityKey, item.id, replySessionEpoch]
+    () => reply.cancelConfirmation,
+    [reply, routeFocused, canAccessSource, identityKey, item.id, replySessionEpoch]
   );
   useEffect(
     () =>
       focusManager.subscribe((focused) => {
         if (focused) return;
-        cancelReplyConfirmation();
-        cancelReply('sending');
+        reply.cancelConfirmation();
+        reply.cancel('sending');
       }),
-    [cancelReply, cancelReplyConfirmation]
+    [reply]
   );
   const replyTargetKey = notificationReplyTarget(item, detailQuery.data?.notification.actor.id ?? item.actor.id);
   const uploadReceiptKey = useMemo(
@@ -167,24 +154,13 @@ export function useNotificationConversationReply({
     isDiscourseSource(item.source)
       ? item.source
       : null;
-  const discourseEmojiQuery = useQuery({
-    queryKey: forumQueryKeys.emojiUrls(discourseEmojiSource),
-    gcTime: Infinity,
-    enabled: Boolean(discourseEmojiSource),
-    queryFn: ({ signal }) =>
-      discourseEmojiSource
-        ? retryEmojiCatalog(
-            () => runtime.composer.getDiscourseEmojiUrls({ source: discourseEmojiSource, signal }),
-            signal
-          )
-        : Promise.resolve({} as DiscourseEmojiUrlMap)
-  });
-  const discourseEmojiUrls = discourseEmojiSource ? discourseEmojiQuery.data || {} : {};
+  const emojiQuery = useQuery(discourseEmojiQuery(discourseEmojiSource, runtime.composer.getDiscourseEmojiUrls));
+  const discourseEmojiUrls = (discourseEmojiSource && emojiQuery.data) ?? EMPTY_DISCOURSE_EMOJI_URLS;
   const cancelComposerRequests = useCallback(() => {
-    cancelReply();
-    composerControllersRef.current.forEach((controller) => controller.abort());
-    composerControllersRef.current.clear();
-  }, [cancelReply]);
+    reply.cancel();
+    composerControllers.forEach((controller) => controller.abort());
+    composerControllers.clear();
+  }, [composerControllers, reply]);
   useEffect(
     () => () => {
       cancelComposerRequests();
@@ -211,17 +187,17 @@ export function useNotificationConversationReply({
   const runComposerRequest = useCallback(
     async <T,>(operation: (signal: AbortSignal) => Promise<T>) => {
       const controller = new AbortController();
-      composerControllersRef.current.add(controller);
+      composerControllers.add(controller);
       try {
         return await operation(controller.signal);
       } catch (error) {
         if (!controller.signal.aborted) showDetailVerification(error);
         throw error;
       } finally {
-        composerControllersRef.current.delete(controller);
+        composerControllers.delete(controller);
       }
     },
-    [showDetailVerification]
+    [composerControllers, showDetailVerification]
   );
   const resolveLinuxDoUpload = useCallback(
     (shortUrl: string) => runComposerRequest((signal) => gateway.resolveLinuxDoUpload(shortUrl, identityKey, signal)),
@@ -260,7 +236,7 @@ export function useNotificationConversationReply({
         !routeFocused ||
         !focusManager.isFocused() ||
         !canAccessSource ||
-        hasReplyOperation() ||
+        reply.hasOperation() ||
         !submittedContent.trim() ||
         submittedSnapshot?.validationIssues.length ||
         !detailQuery.data?.reply ||
@@ -280,7 +256,7 @@ export function useNotificationConversationReply({
       );
       if (submission.phase === 'sending') return;
       const send = () => {
-        const run = beginReplySend({ identityKey, itemId: item.id, replySessionEpoch }, submission);
+        const run = reply.beginSend({ identityKey, itemId: item.id, replySessionEpoch }, submission);
         if (!run) return Promise.resolve();
         const { controller, dispatchState, settle } = run;
         setReplyError('');
@@ -296,21 +272,17 @@ export function useNotificationConversationReply({
           )
           .then(async (result) => {
             settle(result.confirmed ? 'confirmed' : 'uncertain');
-            if (!ownsReply(controller)) return;
+            if (!reply.owns(controller)) return;
             if (!result.confirmed) {
               setReplyError(result.message || '原站未确认发送成功，请刷新会话后确认。');
               return;
             }
-            confirmReply(controller);
-            const isCurrent = () =>
-              !controller.signal.aborted &&
-              ownsReply(controller) &&
-              replyScopeRef.current.canAccessSource &&
-              replyScopeRef.current.identityKey === identityKey &&
-              replyScopeRef.current.itemId === item.id &&
-              replyScopeRef.current.replySessionEpoch === replySessionEpoch;
+            reply.confirmed(controller);
             const complete = () => {
-              if (!isCurrent() || (!settleSubmission && replyDraftRevisionRef.current !== submittedDraftRevision))
+              if (
+                !reply.owns(controller) ||
+                (!settleSubmission && replyDraftRevisionRef.current !== submittedDraftRevision)
+              )
                 return false;
               replyDraftRevisionRef.current += 1;
               replyContentRef.current = '';
@@ -321,10 +293,10 @@ export function useNotificationConversationReply({
               setOpenReplyFormat(null);
               return true;
             };
-            if (!isCurrent()) return;
+            if (!reply.owns(controller)) return;
             if (settleSubmission) await settleSubmission(complete);
             else complete();
-            if (!isCurrent()) return;
+            if (!reply.owns(controller)) return;
             runtime.notify('回复已发送');
             await refreshAfterNotificationWrite(
               queryClient,
@@ -339,29 +311,28 @@ export function useNotificationConversationReply({
               (error.serverRejected === true ||
                 error.reason === 'http-401' ||
                 (error.serverRejected !== false && isDefinitiveHttpRejection(error.status)));
-            settle(dispatchState.mayHaveSent && !rejected ? 'uncertain' : 'failed');
-            if (!ownsReply(controller)) return;
+            const uncertain = dispatchState.mayHaveSent && !rejected;
+            settle(uncertain ? 'uncertain' : 'failed');
+            if (!reply.owns(controller)) return;
             if (linuxDoPrivateTopic && isRecord(error) && error.reason === 'private-topic-now-public')
               void detailQuery.refetch();
             setReplyError(
-              dispatchState.mayHaveSent && !rejected
-                ? `发送结果未确认，可能已发送，请先核对会话。${errorMessage(error)}`
-                : errorMessage(error)
+              uncertain ? `发送结果未确认，可能已发送，请先核对会话。${errorMessage(error)}` : errorMessage(error)
             );
             showDetailVerification(error);
           })
           .finally(() => {
-            finishReply(controller);
+            reply.finish(controller);
           });
       };
       if (submission.phase !== 'uncertain') {
         return send();
       }
-      const confirmation = beginReplyConfirmation(submittedContent);
+      const confirmation = reply.beginConfirmation(submittedContent);
       if (!confirmation) return;
-      const confirmCurrent = () => consumeReplyConfirmation(confirmation);
+      const confirmCurrent = () => reply.consumeConfirmation(confirmation);
       const dismissConfirmation = () => {
-        if (confirmCurrent()) confirmation.complete();
+        if (confirmCurrent()) confirmation.resolve();
       };
       Alert.alert(
         '私信可能已发送',
@@ -378,19 +349,19 @@ export function useNotificationConversationReply({
               if (!confirmCurrent()) return;
               if (replyCloseRequest.current) replyCloseRequest.current(runAfterReplyClose);
               else runAfterReplyClose();
-              confirmation.complete();
+              confirmation.resolve();
             }
           },
           {
             text: '仍要重发',
             onPress: () => {
-              if (confirmCurrent()) void send().then(confirmation.complete, confirmation.fail);
+              if (confirmCurrent()) void send().then(confirmation.resolve, confirmation.reject);
             }
           }
         ],
         { onDismiss: dismissConfirmation }
       );
-      return confirmation.completed;
+      return confirmation.promise;
     },
     [
       canAccessSource,
@@ -402,20 +373,13 @@ export function useNotificationConversationReply({
       queryClient,
       refreshSnapshots,
       replyContent,
-      replyScopeRef,
+      reply,
       replySessionEpoch,
       replyTargetKey,
       routeFocused,
       detailQuery,
       runtime,
-      hasReplyOperation,
-      ownsReply,
-      beginReplySend,
-      confirmReply,
-      finishReply,
       showDetailVerification,
-      beginReplyConfirmation,
-      consumeReplyConfirmation,
       runAfterReplyClose
     ]
   );
@@ -458,7 +422,7 @@ export function useNotificationConversationReply({
       if (
         !ownsFocus() ||
         !canAccessSource ||
-        hasReplyOperation() ||
+        reply.hasOperation() ||
         Boolean(pendingUploadedImage) ||
         !supportsImageUpload ||
         detailQuery.data?.reply?.disabledReason
@@ -470,13 +434,10 @@ export function useNotificationConversationReply({
         return undefined;
       }
       const startedRevision = replyDraftRevisionRef.current;
-      const controller = beginReplyUpload({ identityKey, itemId: item.id, replySessionEpoch });
+      const controller = reply.beginUpload({ identityKey, itemId: item.id, replySessionEpoch });
       if (!controller) return undefined;
       const receipt = createUploadReceiptAttempt(queryClient, uploadReceiptKey);
-      const ownsReceipt = () => {
-        const scope = replyScopeRef.current;
-        return scope.identityKey === identityKey && scope.replySessionEpoch === replySessionEpoch;
-      };
+      const ownsReceipt = () => reply.ownsReceipt(identityKey, replySessionEpoch);
       const stopRoute = navigation.addListener?.('blur', () => controller.abort());
       const stopPreparing = focusManager.subscribe((focused) => {
         if (!focused) controller.abort();
@@ -544,7 +505,7 @@ export function useNotificationConversationReply({
                   ...(item.source === 'yaohuo' ? { yaohuoBed: bed } : {}),
                   beforeSend: assertCurrent,
                   dispatchState,
-                  onProgress: (progress) => reportReplyUploadProgress(controller, progress),
+                  onProgress: (progress) => reply.reportUploadProgress(controller, progress),
                   signal: controller.signal
                 });
                 assertCurrent();
@@ -578,7 +539,7 @@ export function useNotificationConversationReply({
       } finally {
         stopPreparing();
         stopRoute?.();
-        finishReply(controller);
+        reply.finish(controller);
       }
     },
     [
@@ -591,12 +552,8 @@ export function useNotificationConversationReply({
       item.target,
       linuxDoPrivateTopic,
       runtime.composer,
-      hasReplyOperation,
-      beginReplyUpload,
-      finishReply,
+      reply,
       queryClient,
-      replyScopeRef,
-      reportReplyUploadProgress,
       pendingUploadedImage,
       uploadReceiptKey,
       navigation,
@@ -610,7 +567,7 @@ export function useNotificationConversationReply({
     replyBusy,
     replyUploading,
     replyUploadProgress,
-    onCancelReplyUpload: () => cancelReply('uploading'),
+    onCancelReplyUpload: () => reply.cancel('uploading'),
     replyCloseRequestRef: replyCloseRequest,
     pendingReplyTarget:
       canAccessSource && openReplyFormat

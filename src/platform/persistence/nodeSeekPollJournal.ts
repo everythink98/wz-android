@@ -1,4 +1,9 @@
-import { createSqliteExecutor } from '@/platform/storage/sqliteExecutor';
+import {
+  createSqliteExecutor,
+  requireSqliteTables,
+  SQLITE_PRAGMAS,
+  sqliteUserVersion
+} from '@/platform/storage/sqliteExecutor';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { openDatabaseAsync, type SQLiteDatabase } from 'expo-sqlite';
 
@@ -10,9 +15,7 @@ type NodeSeekPollJournalEntry = {
 
 const KEY_PREFIX = 'wz:composer:nodeseek-polls:';
 const DATABASE_NAME = 'composer-journal.db';
-type PollJournalConnection = { kind: 'cold' } | { kind: 'retained'; db: SQLiteDatabase };
-let connection: PollJournalConnection = { kind: 'cold' };
-const { enqueue, transaction, assertUsable } = createSqliteExecutor(
+const { enqueue, transaction, assertUsable, retainConnection } = createSqliteExecutor(
   '投票事务状态不明，请重新启动后核对。',
   '投票事务无法确认，已阻止重复创建。'
 );
@@ -47,23 +50,26 @@ function validEntry(value: unknown): value is NodeSeekPollJournalEntry {
   );
 }
 
+async function hasJournalSchema(db: SQLiteDatabase) {
+  const version = await sqliteUserVersion(db);
+  if (version && version !== 1) throw new Error('投票事务版本无法识别，未修改原记录。');
+  return version === 1;
+}
+
 async function connect() {
   const db = await openDatabaseAsync(DATABASE_NAME, { useNewConnection: true });
   try {
-    await db.execAsync('PRAGMA busy_timeout = 3000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
-    const version = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
-    if (!version?.user_version)
+    await db.execAsync(SQLITE_PRAGMAS);
+    if (!(await hasJournalSchema(db))) {
       await transaction(db, true, async () => {
-        const current = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
-        if (!current?.user_version) await db.execAsync(schema);
-        else if (current.user_version !== 1) throw new Error('投票事务版本无法识别，未修改原记录。');
+        if (!(await hasJournalSchema(db))) await db.execAsync(schema);
       });
-    else if (version.user_version !== 1) throw new Error('投票事务版本无法识别，未修改原记录。');
-    const tables = await db.getAllAsync<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table'");
-    if (
-      ['nodeseek_poll_journal', 'nodeseek_poll_migration'].some((name) => !tables.some((table) => table.name === name))
-    )
-      throw new Error('投票事务数据库不完整，已阻止重复创建。');
+    }
+    await requireSqliteTables(
+      db,
+      ['nodeseek_poll_journal', 'nodeseek_poll_migration'],
+      '投票事务数据库不完整，已阻止重复创建。'
+    );
     return db;
   } catch (error) {
     await db.closeAsync();
@@ -71,28 +77,16 @@ async function connect() {
   }
 }
 
-async function database() {
-  assertUsable();
-  if (connection.kind === 'retained') return connection.db;
-  // Public operations share the executor queue, so initialization cannot overlap.
-  const db = await connect();
-  connection = { kind: 'retained', db };
-  return db;
-}
+const database = retainConnection(connect);
 
-async function readLegacyEntries(identityKey: string) {
-  const raw = await AsyncStorage.getItem(storageKey(identityKey));
-  if (raw === null) return [];
-  const parsed: unknown = JSON.parse(raw);
-  if (
-    !Array.isArray(parsed) ||
-    parsed.length > 32 ||
-    !parsed.every(validEntry) ||
-    new Set(parsed.map((entry) => entry.localId)).size !== parsed.length
-  ) {
-    throw new Error('NodeSeek 投票事务记录已损坏，已阻止重复创建投票');
+async function readLegacyEntries(key: string) {
+  const raw = await AsyncStorage.getItem(key);
+  const parsed: unknown = raw === null ? [] : JSON.parse(raw);
+  if (Array.isArray(parsed) && parsed.length <= 32 && parsed.every(validEntry)) {
+    const entries = new Map(parsed.map((entry) => [entry.localId, entry]));
+    if (entries.size === parsed.length) return entries;
   }
-  return parsed;
+  throw new Error('NodeSeek 投票事务记录已损坏，已阻止重复创建投票');
 }
 
 async function readEntries(db: SQLiteDatabase, identityKey: string) {
@@ -117,22 +111,20 @@ async function readEntry(db: SQLiteDatabase, identityKey: string, localId: strin
 async function accountDatabase(identityKey: string) {
   const key = storageKey(identityKey);
   const db = await database();
-  let migration = await db.getFirstAsync<{ status: string }>(
-    'SELECT status FROM nodeseek_poll_migration WHERE identity_key=?',
-    identityKey
-  );
-  let expected: NodeSeekPollJournalEntry[] | undefined;
-  if (!migration) {
-    expected = await readLegacyEntries(identityKey);
-    await transaction(db, true, async () => {
+  const readMigration = () =>
+    db.getFirstAsync<{ status: string }>(
+      'SELECT status FROM nodeseek_poll_migration WHERE identity_key=?',
+      identityKey
+    );
+  let migration = await readMigration();
+  const expected = migration ? undefined : await readLegacyEntries(key);
+  if (expected) {
+    migration = await transaction(db, true, async () => {
       // Another connection may have finished this account while legacy storage was read.
-      migration = await db.getFirstAsync<{ status: string }>(
-        'SELECT status FROM nodeseek_poll_migration WHERE identity_key=?',
-        identityKey
-      );
-      if (migration) return;
+      const current = await readMigration();
+      if (current) return current;
       if ((await readEntries(db, identityKey)).length) throw new Error('投票事务迁移记录缺失，未重置原记录。');
-      for (const entry of expected!) {
+      for (const entry of expected.values()) {
         await db.runAsync(
           'INSERT INTO nodeseek_poll_journal(identity_key, local_id, fingerprint, remote_id) VALUES (?, ?, ?, ?)',
           identityKey,
@@ -145,7 +137,7 @@ async function accountDatabase(identityKey: string) {
         "INSERT INTO nodeseek_poll_migration(identity_key, status) VALUES (?, 'cleanup_pending')",
         identityKey
       );
-      migration = { status: 'cleanup_pending' };
+      return { status: 'cleanup_pending' };
     });
   }
   if (!migration || !['ready', 'cleanup_pending'].includes(migration.status))
@@ -154,18 +146,13 @@ async function accountDatabase(identityKey: string) {
     const verification = await connect();
     try {
       const entries = await readEntries(verification, identityKey);
-      if (
-        expected?.some(
-          (entry) =>
-            !entries.some(
-              (actual) =>
-                actual.localId === entry.localId &&
-                actual.fingerprint === entry.fingerprint &&
-                (entry.remoteId === null || actual.remoteId === entry.remoteId)
-            )
-        )
-      ) {
-        throw new Error('投票事务迁移核对失败，未清理旧记录。');
+      if (expected?.size) {
+        for (const { localId, fingerprint, remoteId } of entries) {
+          const legacy = expected.get(localId);
+          if (legacy?.fingerprint === fingerprint && (legacy.remoteId === null || legacy.remoteId === remoteId))
+            expected.delete(localId);
+        }
+        if (expected.size) throw new Error('投票事务迁移核对失败，未清理旧记录。');
       }
     } finally {
       await verification.closeAsync();

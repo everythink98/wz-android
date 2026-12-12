@@ -18,6 +18,7 @@ import {
   applyNetworkProxy,
   createEmptyNetworkProxyState,
   createNetworkProxyProfile,
+  enabledNetworkProxyProfile,
   loadNetworkProxyState,
   networkProxySummary,
   networkProxyWebViewBlockMessage,
@@ -129,6 +130,13 @@ describe('network proxy settings', () => {
     expect(next.activeId).toBeNull();
     expect(next.profiles).toEqual([]);
     expect(networkProxySummary(next)).toBe('未启用');
+  });
+
+  it('selects only a matching profile while proxy mode is enabled', () => {
+    const state = { enabled: true, activeId: socksProfile.id, profiles: [socksProfile] };
+    expect(enabledNetworkProxyProfile(state)).toEqual(socksProfile);
+    expect(enabledNetworkProxyProfile({ ...state, enabled: false })).toBeNull();
+    expect(enabledNetworkProxyProfile({ ...state, activeId: 'missing' })).toBeNull();
   });
 
   it('does not leave enabled state without an active profile', () => {

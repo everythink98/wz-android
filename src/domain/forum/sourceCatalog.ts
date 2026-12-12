@@ -72,6 +72,10 @@ export const sourceValues = (Object.keys(sourceCatalog) as Source[]).sort(
   (left, right) => sourceCatalog[left].sortOrder - sourceCatalog[right].sortOrder
 );
 
+export function sourcesInCatalogOrder(sources: readonly Source[]) {
+  return sourceValues.filter((source) => sources.includes(source));
+}
+
 const forumHosts = sourceValues.map((source) => ({
   source,
   rootHost: new URL(sourceCatalog[source].baseUrl).hostname.replace(/^www\./, '')

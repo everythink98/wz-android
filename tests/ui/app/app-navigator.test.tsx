@@ -28,9 +28,9 @@ import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import type { Screen } from '@/ui/navigation/types';
 import type { MoreBadgeState } from '@/ui/navigation/moreBadge';
 import { NavigationBackdropTarget } from '@/ui/navigation/NavigationGlass';
-import { createTheme } from '@/ui/theme/tokens';
+import { createTheme, fontFamilyValue } from '@/ui/theme/tokens';
 import { act, fireEvent, render, waitFor, within } from '../render';
-import { createTestStyles as createStyles } from '../styleFixture';
+import { createAppStyles } from '@/app/styles';
 
 jest.mock('lucide-react-native', () => {
   const Icon = () => null;
@@ -48,7 +48,11 @@ jest.mock('lucide-react-native', () => {
 
 const readerData = createEmptyReaderData();
 const theme = createTheme(readerData.settings);
-const styles = createStyles(theme, readerData.settings, 800);
+const styles = createAppStyles(
+  theme,
+  fontFamilyValue(readerData.settings.uiFontFamily),
+  readerData.settings.uiFontScale ?? 1
+);
 const topicA = topic('A');
 const topicB = topic('B');
 const user: UserReference = { source: 'linuxdo', id: '7', username: 'alice', url: 'https://linux.do/u/alice' };
@@ -819,7 +823,11 @@ describe('App navigator UI state', () => {
     const view = await renderNavigator();
 
     const searchTab = view.getByTestId('main-tab-search');
-    expect(searchTab.props.android_ripple).toBeUndefined();
+    const expectNoRipple = (button: typeof searchTab) => {
+      expect(button.props.nativeForegroundAndroid?.type).not.toBe('RippleAndroid');
+      expect(button.props.nativeBackgroundAndroid?.type).not.toBe('RippleAndroid');
+    };
+    expectNoRipple(searchTab);
     expect(searchTab.props.hoverEffect).toBeUndefined();
 
     await act(async () => {
@@ -833,8 +841,7 @@ describe('App navigator UI state', () => {
     expect(view.queryByLabelText('返回')).toBeNull();
 
     const settingsButton = view.getByLabelText('消息通知设置');
-    expect(settingsButton.props.android_ripple).toBeUndefined();
-    expect(settingsButton.props.style).not.toEqual(expect.any(Function));
+    expectNoRipple(settingsButton);
     await fireEvent.press(settingsButton);
     await waitFor(() => expect(view.getByText('消息设置页面')).toBeTruthy());
     const settingsHeader = view.container.queryAll(
@@ -842,8 +849,7 @@ describe('App navigator UI state', () => {
     )[0];
     expect(settingsHeader?.props.hideShadow).toBe(true);
     const backButton = view.getByLabelText('返回');
-    expect(backButton.props.android_ripple).toBeUndefined();
-    expect(backButton.props.style).not.toEqual(expect.any(Function));
+    expectNoRipple(backButton);
     await fireEvent.press(backButton);
     expect(navigationRef.getCurrentRoute()?.name).toBe('notifications');
   });

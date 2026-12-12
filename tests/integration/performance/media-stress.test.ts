@@ -243,31 +243,34 @@ describe('media preparation and lifecycle under synthetic pressure', () => {
       await sample(`image-metadata:10000:active-subscriptions:${activeCount}`, () => {
         const prefix = `https://media.invalid/metadata-${round++}`;
         const sources = Array.from({ length: 10_000 }, (_, index) => ({ uri: `${prefix}/${index}.webp` }));
+        const identities = sources.map(originalImageDisplayIdentity);
         let notifications = 0;
-        const releases = sources
+        const releases = identities
           .slice(0, activeCount)
-          .map((source) => subscribeOriginalImageIdentity(originalImageDisplayIdentity(source), () => notifications++));
+          .map((identity) => subscribeOriginalImageIdentity(identity, () => notifications++));
         try {
           let maximumPixels = 0;
           for (const [index, source] of sources.entries()) {
-            markOriginalImageDisplayed(source);
+            markOriginalImageDisplayed(identities[index]);
             rememberImageDisplayDimensions(source.uri, { height: 10_000 + index, width: 1_080 });
             const target = previewBitmapDecodeTarget({ height: 10_000 + index, width: 1_080 }, 4);
             maximumPixels = Math.max(maximumPixels, target.width * target.height);
           }
           expect(maximumPixels).toBeLessThanOrEqual(PREVIEW_BITMAP_MAX_PIXELS);
           expect(notifications).toBe(activeCount);
-          expect(sources.slice(0, activeCount).every((source) => originalImageDisplayRevision(source) === 1)).toBe(
-            true
-          );
+          expect(
+            identities.slice(0, activeCount).every((identity) => originalImageDisplayRevision(identity) === 1)
+          ).toBe(true);
           expect(sources.map((source) => cachedImageDisplayDimensions(source.uri)).filter(Boolean)).toHaveLength(2_048);
         } finally {
           releases.forEach((release) => release());
         }
-        expect(sources.filter((source) => originalImageDisplayRevision(source) > 0)).toHaveLength(512);
-        sources.slice(-512).forEach(markOriginalImageDisplayed);
+        expect(identities.filter((identity) => originalImageDisplayRevision(identity) > 0)).toHaveLength(512);
+        identities.slice(-512).forEach(markOriginalImageDisplayed);
         expect(notifications).toBe(activeCount);
-        expect(sources.slice(0, activeCount).every((source) => originalImageDisplayRevision(source) === 0)).toBe(true);
+        expect(identities.slice(0, activeCount).every((identity) => originalImageDisplayRevision(identity) === 0)).toBe(
+          true
+        );
       });
     },
     60_000

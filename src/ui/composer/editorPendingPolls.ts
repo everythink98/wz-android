@@ -1,13 +1,14 @@
 import { Node as TiptapNode, mergeAttributes, type Editor as TiptapEditor } from '@tiptap/core';
 import {
+  NODESEEK_PENDING_POLL_PREFIX as pendingPollPrefix,
+  NODESEEK_PENDING_POLL_SUFFIX as suffix,
   nodeSeekPendingPollIdFromToken,
   nodeSeekPendingPollToken,
   type nodeSeekPendingPollTokenRanges,
   normalizePendingNodeSeekPoll,
   type PendingNodeSeekPoll
 } from '@/domain/forum/structuredComposer';
-
-export const pendingPollPrefix = '<!-- wz:nodeseek-poll:';
+import { markdownBlockStart } from './markdownBlockStart';
 
 export function createPendingNodeSeekPollNode(pendingPolls: ReadonlyMap<string, PendingNodeSeekPoll>) {
   return TiptapNode.create({
@@ -56,9 +57,8 @@ export function createPendingNodeSeekPollNode(pendingPolls: ReadonlyMap<string, 
     markdownTokenizer: {
       name: 'pendingNodeSeekPoll',
       level: 'block',
-      start: (source) => source.indexOf(pendingPollPrefix),
+      start: markdownBlockStart(pendingPollPrefix),
       tokenize(source) {
-        const suffix = ' -->';
         if (!source.startsWith(pendingPollPrefix)) return undefined;
         const end = source.indexOf(suffix);
         if (end < 0) return undefined;

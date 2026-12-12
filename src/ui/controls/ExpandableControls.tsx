@@ -70,7 +70,6 @@ function createExpandableStyles(theme: ReaderTheme, settings: ReaderStyleSetting
     row: { marginVertical: 0, alignItems: 'center', gap: 10 },
     content: { paddingLeft: 0, paddingVertical: 0, minWidth: 0 },
     body: { gap: 10, paddingTop: 8 },
-    flex: { flex: 1 },
     meta: {
       color: theme.muted,
       fontFamily,

@@ -17,7 +17,7 @@ import type { NodeSeekAttendanceBoard } from '@/domain/forum/accountData';
 import { createSiteSessionStates, type SessionSite, type SiteSessionStatus } from '@/domain/session/siteSessionState';
 import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
-import { createTestStyles as createStyles } from '../styleFixture';
+import { createMoreScreenStyles } from '@/features/more/styles';
 
 let mockLoginWebViewProps: Record<string, any> = {};
 let mockLoginWebViewMountCount = 0;
@@ -110,7 +110,7 @@ jest.mock('react-native-webview', () => {
 
 const readerData = createEmptyReaderData();
 const theme = createTheme(readerData.settings);
-const styles = createStyles(theme, readerData.settings, 800);
+const styles = createMoreScreenStyles(theme, resolveReaderStyleSettings(readerData.settings));
 const accountHostStyles = createAccountHostStyles(theme, resolveReaderStyleSettings(readerData.settings));
 
 function session(site: SessionSite, status: SiteSessionStatus) {

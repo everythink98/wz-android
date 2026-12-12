@@ -1,6 +1,6 @@
-import type { AccessRequirement, DiscourseTopicReading, Topic } from '@/domain/forum/models';
+import type { DiscourseTopicReading, Topic } from '@/domain/forum/models';
 import { mergeTopics } from '@/domain/forum/feed';
-import { accessRequirementLevelValue, accessRequirementSpecificity } from '@/domain/forum/presentation';
+import { shouldUpdateAccessRequirement } from '@/domain/forum/accessRequirements';
 
 type LinuxDoResponseReadingEvidence = {
   scope: string;
@@ -292,22 +292,19 @@ export function stripLinuxDoTopicReading(topic: Topic): Topic {
 
 export function mergeTopicsWithLinuxDoMetadata(current: Topic[], incoming: Topic[]): Topic[] {
   const merged = mergeTopics(current, incoming);
-  const candidatesByLinuxDoId = new Map<string, Topic[]>();
-  for (const topic of [...current, ...incoming]) {
-    if (topic.source !== 'linuxdo') continue;
-    const list = candidatesByLinuxDoId.get(topic.id);
-    if (list) list.push(topic);
-    else candidatesByLinuxDoId.set(topic.id, [topic]);
+  const byId = new Map<string, Topic>();
+  for (const page of [current, incoming]) {
+    for (const topic of page) {
+      if (topic.source !== 'linuxdo') continue;
+      const earlier = byId.get(topic.id);
+      byId.set(topic.id, earlier ? applyFeedTopicUpdate(earlier, topic) : topic);
+    }
   }
+  if (!byId.size) return merged;
   for (let index = 0; index < merged.length; index++) {
     const topic = merged[index]!;
     if (topic.source !== 'linuxdo') continue;
-    const group = candidatesByLinuxDoId.get(topic.id);
-    if (!group?.length) continue;
-    let resolved = group[0]!;
-    for (let groupIndex = 1; groupIndex < group.length; groupIndex++) {
-      resolved = applyFeedTopicUpdate(resolved, group[groupIndex]!);
-    }
+    const resolved = byId.get(topic.id)!;
     if (topic.duplicateSources?.length && !resolved.duplicateSources?.length) {
       const withDuplicateSources: Topic = { ...resolved, duplicateSources: topic.duplicateSources };
       setLinuxDoResponseReadingEvidence(withDuplicateSources, readingEvidenceForTopic(resolved));
@@ -357,24 +354,6 @@ export function linuxDoTopicRequiresReadingConfirmation(value: unknown, expected
     return false;
   }
   return expectedScope === undefined || evidence.scope === expectedScope;
-}
-
-export function shouldUpdateAccessRequirement(current?: AccessRequirement, incoming?: AccessRequirement) {
-  if (!incoming) return false;
-  if (!current) return true;
-  const currentSpecificity = accessRequirementSpecificity(current);
-  const incomingSpecificity = accessRequirementSpecificity(incoming);
-  if (incomingSpecificity !== currentSpecificity) return incomingSpecificity > currentSpecificity;
-  if (current.type === 'level' && incoming.type === 'level') {
-    const currentLevel = accessRequirementLevelValue(current);
-    const incomingLevel = accessRequirementLevelValue(incoming);
-    if (currentLevel !== incomingLevel) {
-      if (!currentLevel) return Boolean(incomingLevel);
-      if (!incomingLevel) return false;
-      return incomingLevel > currentLevel;
-    }
-  }
-  return current.label !== incoming.label || current.detail !== incoming.detail;
 }
 
 export function recordLinuxDoFeedReading(topic: Topic, raw: Record<string, unknown>, scope: string | null) {

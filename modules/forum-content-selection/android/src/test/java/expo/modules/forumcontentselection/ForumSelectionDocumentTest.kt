@@ -56,6 +56,33 @@ class ForumSelectionDocumentTest {
   }
 
   @Test
+  fun `changing the manifest resets the range and follows reordered replaced and removed rows`() {
+    val document = ForumSelectionDocument()
+    val first = row("one", "native1", "one")
+    val second = row("two", "native2", "two")
+    val third = row("three", "native3", "three")
+    val initial = mutableListOf(first, second, third)
+    assertEquals(ForumSelectionUpdate.Applied, document.replace("a", initial))
+    assertTrue(document.selectAll("reply:42"))
+    val old = requireNotNull(document.selection())
+    initial.clear()
+    val changed = row("one", "other", "changed", "")
+    assertEquals(ForumSelectionUpdate.Applied, document.replace("b", listOf(third, changed)))
+    assertNull(document.selection())
+    assertFalse(document.select(old.start, old.end))
+    assertNull(document.rowForNativeId("native1"))
+    assertNull(document.rowForNativeId("native2"))
+    assertEquals(changed, document.rowForNativeId("other"))
+    assertTrue(document.selectAll("reply:42"))
+    assertEquals("three\nchanged", document.copySelection())
+    assertEquals(
+      ForumSelectionUpdate.Invalid(ForumSelectionFailure.InvalidSelectionToken),
+      document.replace("c", listOf(third, changed.copy(selectionToken = "{}")))
+    )
+    assertFalse(document.isEnabled)
+  }
+
+  @Test
   fun `rejects duplicate mapping and reused revision with different rows`() {
     val document = ForumSelectionDocument()
     assertEquals(ForumSelectionUpdate.Applied, document.replace("r1", listOf(row("one", "same", "one"))))
@@ -339,6 +366,36 @@ class ForumSelectionDocumentTest {
       )
     )
     assertEquals("A", document.copySelection())
+  }
+
+  @Test
+  fun `reverse handles clip each owner and keep a media-only middle owner`() {
+    val document = ForumSelectionDocument()
+    val first = ForumSelectionRowDefinition(
+      "reply:42", "first", "first-native",
+      """{"version":1,"owners":[
+        {"text":"skip","tape":[],"trailing":[]},
+        {"text":"AB","tape":[],"trailing":[]},
+        {"text":"","tape":[{"at":0,"text":"[media]"}],"trailing":[]}
+      ]}"""
+    )
+    val last = row("last", "last-native", "CD")
+    val foreign = row("other", "other-native", "EF").copy(documentId = "other")
+    assertEquals(ForumSelectionUpdate.Applied, document.replace("r", listOf(first, last, foreign)))
+    val before = ForumSelectionAffinity.Upstream
+    val after = ForumSelectionAffinity.Downstream
+    val low = requireNotNull(document.anchor("reply:42", "first", 1, 1, after))
+    val high = requireNotNull(document.anchor("reply:42", "last", 0, 1, before))
+    assertTrue(document.select(high, low))
+    assertEquals(ForumSelectionRange(low, high), document.normalizedSelection())
+    assertEquals("B[media]C", document.copySelection())
+    assertNull(document.selectedSlice("reply:42", "first", 0))
+    assertEquals(ForumOwnerSelectionSlice(1, after, 2, after), document.selectedSlice("reply:42", "first", 1))
+    assertEquals(ForumOwnerSelectionSlice(0, before, 0, after), document.selectedSlice("reply:42", "first", 2))
+    assertEquals(ForumOwnerSelectionSlice(0, before, 1, before), document.selectedSlice("reply:42", "last", 0))
+    assertNull(document.selectedSlice("other", "other", 0))
+    assertTrue(document.select(low, low))
+    assertNull(document.selectedSlice("reply:42", "first", 1))
   }
 
   @Test

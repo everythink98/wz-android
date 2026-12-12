@@ -1,42 +1,35 @@
 import { StyleSheet, StatusBar as NativeStatusBar } from 'react-native';
 import {
-  createUiFontSizer,
+  createUiTypography,
   readerRadii,
   type ReaderStyleSettings,
   type ReaderTheme,
   alphaColor,
-  fontFamilyValue,
   textSizeStyle
 } from '@/ui/theme/tokens';
 import { createMoreAccountStyles } from './accountStyles';
 import { createLoginWebViewStyles } from '@/ui/navigation/loginWebViewStyles';
 
-export function createMoreStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const appFontFamily = fontFamilyValue(settings.uiFontFamily);
-  const fontSize = createUiFontSizer(settings);
+export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
+  const ui = createUiTypography(settings);
+  const { actions, errorBox, errorText, loginWebViewHeader, loginWebViewTitle } = createLoginWebViewStyles(
+    theme,
+    settings
+  );
   return StyleSheet.create({
+    ...createMoreAccountStyles(theme, settings),
+    actions,
+    errorBox,
+    errorText,
+    loginWebViewHeader,
+    loginWebViewTitle,
     buttonText: {
-      color: theme.ink,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(13)),
+      ...ui.text(theme.ink, 13),
       fontWeight: '600'
     },
     content: {
       flex: 1,
       backgroundColor: theme.surface
-    },
-    errorBox: {
-      gap: 8,
-      backgroundColor: theme.surface2,
-      borderColor: theme.line,
-      borderRadius: readerRadii.surface,
-      borderWidth: StyleSheet.hairlineWidth,
-      padding: 12
-    },
-    errorText: {
-      color: theme.danger,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(13), fontSize(19))
     },
     flex: {
       flex: 1
@@ -64,72 +57,28 @@ export function createMoreStyles(theme: ReaderTheme, settings: ReaderStyleSettin
     },
     libraryShortcutLabel: {
       color: theme.ink,
-      fontFamily: appFontFamily,
+      fontFamily: ui.fontFamily,
       ...textSizeStyle(Math.round(13 * settings.uiFontScale)),
       fontWeight: '500'
     },
     input: {
       minHeight: 48
     },
-    loginWebViewHeader: {
-      alignItems: 'center',
-      borderBottomColor: theme.line,
-      borderBottomWidth: StyleSheet.hairlineWidth,
-      flexDirection: 'row',
-      gap: 12,
-      justifyContent: 'space-between',
-      paddingHorizontal: 16,
-      paddingVertical: 10
-    },
-    loginWebViewModal: {
-      flex: 1,
-      backgroundColor: theme.background
-    },
-    loginWebViewTitle: {
-      color: theme.ink,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(16)),
-      fontWeight: '700'
-    },
     proxyCurrentLabel: {
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(11), fontSize(14)),
+      fontFamily: ui.fontFamily,
+      ...textSizeStyle(ui.size(11), ui.size(14)),
       fontWeight: '600'
     },
     proxyAddLabel: {
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(15)),
+      fontFamily: ui.fontFamily,
+      ...textSizeStyle(ui.size(15)),
       fontWeight: '600'
     },
-    menuButton: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      gap: 10,
-      minHeight: 44
-    },
-    menuIcon: {
-      alignItems: 'center',
-      justifyContent: 'center',
-      width: 30,
-      height: 30
-    },
     menuLabel: {
-      color: theme.ink,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(15)),
+      ...ui.text(theme.ink, 15),
       fontWeight: '500'
     },
-    meta: {
-      color: theme.muted,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(12), fontSize(17))
-    },
-    panelTitle: {
-      color: theme.ink,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(15)),
-      fontWeight: '600' as const
-    },
+    meta: ui.text(theme.muted, 12, 17),
     searchFilterActions: {
       alignItems: 'center',
       flexDirection: 'row',
@@ -145,13 +94,6 @@ export function createMoreStyles(theme: ReaderTheme, settings: ReaderStyleSettin
     searchFilterBodyInner: {
       gap: 14,
       paddingBottom: 4
-    },
-    sectionTitle: {
-      color: theme.ink,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(Math.round(20 * settings.uiFontScale)),
-      fontWeight: '600',
-      paddingVertical: 8
     },
     stack: {
       gap: 10,
@@ -206,18 +148,12 @@ export function createMoreStyles(theme: ReaderTheme, settings: ReaderStyleSettin
       width: 32
     },
     updateVersionMeta: {
-      color: theme.muted,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(12), fontSize(17)),
+      ...ui.text(theme.muted, 12, 17),
       fontVariant: ['tabular-nums']
     },
-    updateNotes: {
-      color: theme.ink,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(13), fontSize(20))
-    },
+    updateNotes: ui.text(theme.ink, 13, 20),
     updateNotesHeading: {
-      ...textSizeStyle(fontSize(14), fontSize(20)),
+      ...textSizeStyle(ui.size(14), ui.size(20)),
       fontWeight: '600',
       marginTop: 6,
       marginBottom: 6
@@ -259,11 +195,11 @@ export function createMoreStyles(theme: ReaderTheme, settings: ReaderStyleSettin
     updateIntegratedActionText: {
       flexShrink: 1,
       color: theme.ink,
-      fontFamily: appFontFamily,
-      fontSize: fontSize(14),
+      fontFamily: ui.fontFamily,
+      fontSize: ui.size(14),
       fontWeight: '600',
       includeFontPadding: false,
-      lineHeight: fontSize(20)
+      lineHeight: ui.size(20)
     },
     updateIntegratedRight: {
       alignItems: 'flex-end',
@@ -275,10 +211,10 @@ export function createMoreStyles(theme: ReaderTheme, settings: ReaderStyleSettin
       textAlign: 'right',
       includeFontPadding: false,
       color: theme.ink,
-      fontFamily: appFontFamily,
-      fontSize: fontSize(14),
+      fontFamily: ui.fontFamily,
+      fontSize: ui.size(14),
       fontWeight: '600',
-      lineHeight: fontSize(19),
+      lineHeight: ui.size(19),
       fontVariant: ['tabular-nums']
     },
     updateProgressMeta: {
@@ -286,9 +222,9 @@ export function createMoreStyles(theme: ReaderTheme, settings: ReaderStyleSettin
       textAlign: 'right',
       includeFontPadding: false,
       color: alphaColor(theme.ink, 0.9),
-      fontFamily: appFontFamily,
-      fontSize: fontSize(11),
-      lineHeight: fontSize(16),
+      fontFamily: ui.fontFamily,
+      fontSize: ui.size(11),
+      lineHeight: ui.size(16),
       fontVariant: ['tabular-nums']
     },
     backupActions: {
@@ -305,9 +241,7 @@ export function createMoreStyles(theme: ReaderTheme, settings: ReaderStyleSettin
       paddingTop: 12
     },
     appearanceGroupLabel: {
-      color: theme.muted,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(12), fontSize(18)),
+      ...ui.text(theme.muted, 12, 18),
       fontWeight: '600',
       marginBottom: 2
     },
@@ -373,9 +307,9 @@ export function createMoreStyles(theme: ReaderTheme, settings: ReaderStyleSettin
     },
     appearanceOptionLabel: {
       color: theme.muted,
-      fontFamily: appFontFamily,
-      fontSize: fontSize(12),
-      lineHeight: fontSize(17),
+      fontFamily: ui.fontFamily,
+      fontSize: ui.size(12),
+      lineHeight: ui.size(17),
       fontWeight: '500',
       includeFontPadding: false
     },
@@ -390,9 +324,7 @@ export function createMoreStyles(theme: ReaderTheme, settings: ReaderStyleSettin
     appearanceSwitch: { minWidth: 48, minHeight: 48 },
     appearanceSettingLabel: {
       flexShrink: 1,
-      color: theme.ink,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(14), fontSize(20)),
+      ...ui.text(theme.ink, 14, 20),
       fontWeight: '500'
     },
     appearanceFontSetting: { paddingVertical: 0 },
@@ -420,9 +352,7 @@ export function createMoreStyles(theme: ReaderTheme, settings: ReaderStyleSettin
     appearanceFontFieldOpen: { borderColor: theme.primary },
     appearanceFontFieldValue: {
       flexShrink: 1,
-      color: theme.ink,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(14), fontSize(20)),
+      ...ui.text(theme.ink, 14, 20),
       fontWeight: '500'
     },
     appearanceDropdown: { backgroundColor: theme.surface },
@@ -439,9 +369,7 @@ export function createMoreStyles(theme: ReaderTheme, settings: ReaderStyleSettin
     appearanceFontOptionSelected: { backgroundColor: theme.primarySoft, borderRadius: readerRadii.control },
     appearanceFontTitles: { flex: 1, minWidth: 0, gap: 2 },
     appearanceFontMeta: {
-      color: theme.muted,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(12), fontSize(17)),
+      ...ui.text(theme.muted, 12, 17),
       flexShrink: 1
     },
     appearanceFontAction: {
@@ -465,11 +393,7 @@ export function createMoreStyles(theme: ReaderTheme, settings: ReaderStyleSettin
       borderRadius: 2,
       backgroundColor: theme.line
     },
-    appearanceError: {
-      color: theme.danger,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(13), fontSize(20))
-    },
+    appearanceError: ui.text(theme.danger, 13, 20),
     appearanceFontScaleBlock: {
       paddingTop: 4,
       paddingBottom: 3
@@ -482,9 +406,7 @@ export function createMoreStyles(theme: ReaderTheme, settings: ReaderStyleSettin
       minHeight: 26
     },
     appearanceFontScaleValue: {
-      color: theme.ink,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(13), fontSize(18)),
+      ...ui.text(theme.ink, 13, 18),
       fontWeight: '600',
       fontVariant: ['tabular-nums']
     },
@@ -531,17 +453,6 @@ export function createMoreStyles(theme: ReaderTheme, settings: ReaderStyleSettin
       minWidth: 0
     }
   });
-}
-
-export type MoreStyles = ReturnType<typeof createMoreStyles>;
-
-export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  return Object.assign(
-    {},
-    createMoreStyles(theme, settings),
-    createMoreAccountStyles(theme, settings),
-    createLoginWebViewStyles(theme, settings)
-  );
 }
 
 export type MoreScreenStyles = ReturnType<typeof createMoreScreenStyles>;

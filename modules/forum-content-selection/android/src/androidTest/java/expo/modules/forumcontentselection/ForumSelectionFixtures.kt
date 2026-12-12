@@ -9,6 +9,7 @@ import com.facebook.react.bridge.JavaScriptContextHolder
 import com.facebook.react.bridge.JavaScriptModule
 import com.facebook.react.bridge.NativeModule
 import com.facebook.react.bridge.ReactApplicationContext
+import com.facebook.react.bridge.RuntimeExecutor
 import com.facebook.react.bridge.UIManager
 import com.facebook.react.turbomodule.core.interfaces.CallInvokerHolder
 import expo.modules.core.ModuleRegistry
@@ -84,6 +85,8 @@ internal class SelectionTestReactContext(context: Context) : ReactApplicationCon
   override fun hasCatalystInstance(): Boolean = false
 
   override fun hasReactInstance(): Boolean = false
+
+  override fun getRuntimeExecutor(): RuntimeExecutor? = null
 
   override fun destroy() = Unit
 

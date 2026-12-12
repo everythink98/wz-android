@@ -4,6 +4,7 @@ import {
   discourseReactionPreview
 } from '@/domain/forum/discourseInteractions';
 import { canToggleDiscourseLike } from '@/domain/forum/discourseReactions';
+import { mapChanged } from '@/domain/forum/mapChanged';
 import type { Reply, TopicDetail } from '@/domain/forum/models';
 import { topicActionStateKey } from '@/domain/forum/topicActionState';
 import { topicKey } from '@/domain/reader/readerData';
@@ -86,11 +87,11 @@ export function useDiscoursePostActions({
         current
           ? {
               ...update(current),
-              replies: current.replies.map(update)
+              replies: mapChanged(current.replies, update)
             }
           : current
       );
-      keys.replyKeys.forEach((key) => updateReplyCache(queryClient, key, (replies) => replies.map(update)));
+      keys.replyKeys.forEach((key) => updateReplyCache(queryClient, key, (replies) => mapChanged(replies, update)));
     },
     [queryClient]
   );
@@ -147,14 +148,14 @@ export function useDiscoursePostActions({
       const cachedOpening = queryClient.getQueryData<TopicDetail>(keys.detailKey);
       const cachedReplies = queryClient.getQueryData<ReplyCache>(keys.repliesKey);
       const opening = cachedOpening || view.topicDetail;
-      const target =
-        opening.commentId === postId
-          ? opening
-          : cachedReplies?.pages.flatMap((page) => page.items).find((reply) => reply.commentId === postId) ||
-            cachedOpening?.replies.find((reply) => reply.commentId === postId) ||
-            (!cachedOpening && !cachedReplies
-              ? view.topicReplies.find((reply) => reply.commentId === postId)
-              : undefined);
+      if (opening.commentId === postId) return { opening, target: opening };
+      const matches = (post: Reply) => post.commentId === postId;
+      for (const page of cachedReplies?.pages ?? []) {
+        const target = page.items.find(matches);
+        if (target) return { opening, target };
+      }
+      const fallback = cachedOpening ? cachedOpening.replies : !cachedReplies ? view.topicReplies : undefined;
+      const target = fallback?.find(matches);
       return target ? { opening, target } : null;
     },
     [cacheKeys, currentViewRef, queryClient]
@@ -378,7 +379,7 @@ export function useDiscoursePostActions({
               readGateway.getEmojiUrls({ source: 'linuxdo' })
             ]);
             assertWritableTicket(ticket);
-            if (!config.boostsEnabled || !discourseBoostStats(intent.content, Object.keys(emojis)).valid)
+            if (!config.boostsEnabled || !discourseBoostStats(intent.content, emojis).valid)
               throw new Error('加电最多 16 个字符、5 个表情，请检查内容');
             request = { type: 'create-boost', postId, content: intent.content };
           } else request = { type: 'delete-boost', boostId: intent.boostId };

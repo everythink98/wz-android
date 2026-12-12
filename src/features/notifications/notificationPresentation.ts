@@ -11,14 +11,15 @@ export function notificationErrorAction(error?: SourceErrorInfo) {
   return actionLabels[notificationReadAction(error)];
 }
 
-export function sortNotifications(items: ForumNotification[]) {
+export function sortNotifications(items: Iterable<ForumNotification>) {
   const known: { item: ForumNotification; time: number }[] = [];
   const unknown: ForumNotification[] = [];
   for (const item of items) {
     if (item.createdAt === null) unknown.push(item);
     else known.push({ item, time: Date.parse(item.createdAt) });
   }
-  return [...known.sort((left, right) => right.time - left.time).map(({ item }) => item), ...unknown];
+  known.sort((left, right) => right.time - left.time);
+  return known.map(({ item }) => item).concat(unknown);
 }
 
 export function notificationAccessibilityLabel(item: ForumNotification, title = notificationTitleText(item)) {

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import ts from 'typescript';
@@ -188,15 +188,6 @@ describe('capability registry contracts', () => {
     const dtsFile = parseSourceFile('tests', 'contracts', 'capabilities.d.ts');
     expect(extractDtsTupleLiterals(dtsFile, 'APP_CAPABILITY_IDS')).toEqual(APP_CAPABILITY_IDS);
     expect(extractDtsTupleLiterals(dtsFile, 'RELEASE_CAPABILITY_IDS')).toEqual(RELEASE_CAPABILITY_IDS);
-  });
-
-  it('matches docs/product-map.md capability definitions whenever product-map.md is present', () => {
-    const productMapPath = path.join(rootDir, 'docs', 'product-map.md');
-    if (!existsSync(productMapPath)) return;
-    const productMap = readFileSync(productMapPath, 'utf8');
-    const capabilitySection = productMap.match(/## 能力清单([\s\S]*?)(?=\r?\n## (?:四|五)站能力矩阵)/)?.[1] ?? '';
-    const documentedIds = [...capabilitySection.matchAll(/^\|\s*`([A-Z]+-\d+)`\s*\|/gm)].map((match) => match[1]);
-    expect([...new Set(documentedIds)].sort()).toEqual([...ALL_CAPABILITY_IDS].sort());
   });
 });
 

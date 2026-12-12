@@ -35,7 +35,7 @@ import {
 } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { runForumSourceReadAggregateAttempt, runForumSourceReadAttempt } from './forumSourceReadAttempt';
 import {
-  dispatchSourceRead,
+  unsupportedSourceRead,
   collectSourceResults,
   READ_PREPARATION_BUDGET_MS,
   readWithinAggregateSourceBudget,
@@ -286,22 +286,22 @@ function readSourceFeed({
       timeoutMs
     });
   }
-  return dispatchSourceRead(source, {
-    nodeseek: () => getNodeSeekFeed({ ...options, feedFilter: feedFilter as NodeSeekFeedFilter | undefined }),
-    v2ex: () => getV2exFeed({ ...options, feedFilter: feedFilter as V2exFeedFilter | undefined }),
-    yaohuo: () =>
-      getYaohuoFeedDirect({
-        category,
-        categories: options.categories,
-        page,
-        cursor,
-        scope: options.yaohuoScope,
-        limit,
-        yaohuoFetcher: fetcher,
-        signal,
-        timeoutMs
-      })
-  });
+  if (source === 'nodeseek')
+    return getNodeSeekFeed({ ...options, feedFilter: feedFilter as NodeSeekFeedFilter | undefined });
+  if (source === 'v2ex') return getV2exFeed({ ...options, feedFilter: feedFilter as V2exFeedFilter | undefined });
+  if (source === 'yaohuo')
+    return getYaohuoFeedDirect({
+      category,
+      categories: options.categories,
+      page,
+      cursor,
+      scope: options.yaohuoScope,
+      limit,
+      yaohuoFetcher: fetcher,
+      signal,
+      timeoutMs
+    });
+  return unsupportedSourceRead(source);
 }
 
 export async function getFeed({
@@ -718,10 +718,9 @@ export function getSourceCategories({
     return getLinuxDoCategories({ linuxDoAccess: discourseAuth, fetcher, signal, timeoutMs });
   }
   const options = { authenticated: nodeSeekAuthenticated, fetcher, nodeSeekUserAgent, signal, timeoutMs };
-  return dispatchSourceRead(source, {
-    nodeseek: () => getNodeSeekCategories(options),
-    v2ex: () => getV2exCategories({ ...options, v2exNodeDirectory })
-  });
+  if (source === 'nodeseek') return getNodeSeekCategories(options);
+  if (source === 'v2ex') return getV2exCategories({ ...options, v2exNodeDirectory });
+  return unsupportedSourceRead(source);
 }
 
 export { applyFeedTopicUpdate };

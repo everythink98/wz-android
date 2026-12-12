@@ -212,7 +212,7 @@ export function NodeSeekLoginHost({
               page.fail(event.nativeEvent.description);
               retireDocument();
             }}
-            renderError={() => <View style={styles.webViewErrorPlaceholder} />}
+            renderError={() => <View style={styles.webView} />}
             onRenderProcessGone={() => {
               if (!page.isCurrent()) return;
               page.rendererGone();

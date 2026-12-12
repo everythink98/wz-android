@@ -2,7 +2,7 @@ import { useTopicAttachmentUploadController } from './useTopicAttachmentUploadCo
 import { useUntouchedTopicEditRebase } from './useUntouchedTopicEditRebase';
 import { nodeSeekTopicActions } from '@/sources/topicActionGateway';
 import { loadTopicCreationRules, publishTopic, saveTopicEdit, searchLinuxDoTopicTags } from '@/sources/topicPublishing';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Alert, AppState } from 'react-native';
 import { focusManager, useQueryClient } from '@tanstack/react-query';
 import { forumQueryKeys, linuxDoPollCapabilitiesQuery } from '@/platform/query/serverState';
@@ -68,8 +68,12 @@ import { TopicDraftConflictError, useTopicDraftPersistence } from './useTopicDra
 import { useTopicComposerOperation } from './useTopicComposerOperation';
 import { useTopicDraftHydration } from './useTopicDraftHydration';
 import { useTopicDraftContext } from './useTopicDraftContext';
+import { isAcceptedCreation, isUnresolvedSubmission, sameDraftItems, savedThisRevision } from './topicDraftState';
 
 const SOURCES: TopicCreationSource[] = ['nodeseek', 'linuxdo', 'yaohuo'];
+const NO_ERRORS: Record<string, string> = {};
+const PARTIAL_SAVE_MESSAGE = '部分修改已保存，请核对剩余修改后继续';
+const REVIEW_SUBMISSION_MESSAGE = '请先核对上次保存结果';
 function confirm(title: string, message: string, label = '确定', cancelLabel = '取消') {
   return new Promise<boolean>((resolve) =>
     Alert.alert(
@@ -182,34 +186,40 @@ export function useTopicComposerController({
   const mounted = useRef(true);
   const [error, setError] = useState('');
 
-  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [errors, setErrors] = useState(NO_ERRORS);
 
   const [attempt, setAttempt] = useState<TopicSubmissionAttempt | null>(null);
   const attemptRef = useRef<TopicSubmissionAttempt | null>(null);
   const [draftSites, setDraftSites] = useState<Partial<Record<TopicCreationSource, boolean>>>({});
+  const markDraftSite = useCallback((site: TopicCreationSource, saved: boolean) => {
+    setDraftSites((previous) => (previous[site] === saved ? previous : { ...previous, [site]: saved }));
+  }, []);
 
   const installAttempt = useCallback((value: TopicSubmissionAttempt | null) => {
     attemptRef.current = value;
     if (mounted.current) setAttempt(value);
   }, []);
-  const showReconciledAttempt = useCallback(
-    (receipt: TopicSubmissionAttempt) => {
-      if (
-        !mounted.current ||
-        draftRef.current?.id !== receipt.draftId ||
-        siteSessionIdentityKey(runtimeRef.current.sessions[receipt.source]) !== receipt.identityKey
-      )
-        return;
-      const completed = receipt.status === 'saved' || receipt.status === 'posted' || receipt.status === 'enqueued';
-      if (completed) completedSubmission.current = receipt;
-      installAttempt(receipt);
-      setError(
-        completed
-          ? ''
-          : receipt.result?.message || (receipt.status === 'partial' ? '部分修改已保存，请核对剩余修改后继续' : '')
+  // A late receipt may still update a mounted draft while its route is in the background.
+  const isMountedDraft = useCallback(
+    (owner: TopicDraft | TopicSubmissionAttempt) => {
+      const id = 'draftId' in owner ? owner.draftId : owner.id;
+      return (
+        mounted.current &&
+        draftRef.current?.id === id &&
+        siteSessionIdentityKey(runtimeRef.current.sessions[owner.source]) === owner.identityKey
       );
     },
-    [installAttempt, runtimeRef]
+    [runtimeRef]
+  );
+  const showReconciledAttempt = useCallback(
+    (receipt: TopicSubmissionAttempt) => {
+      if (!isMountedDraft(receipt)) return;
+      const completed = receipt.status === 'saved' || isAcceptedCreation(receipt.status);
+      if (completed) completedSubmission.current = receipt;
+      installAttempt(receipt);
+      setError(completed ? '' : receipt.result?.message || (receipt.status === 'partial' ? PARTIAL_SAVE_MESSAGE : ''));
+    },
+    [installAttempt, isMountedDraft]
   );
   const {
     busy,
@@ -231,8 +241,7 @@ export function useTopicComposerController({
     restorationFailed: reportDraftRestorationFailure,
     conflict: reportDraftConflict,
     retire: retireDraft,
-    fresh: markFreshDraft,
-    discarded: markDraftDiscarded,
+    reset: resetDraftPersistence,
     recordSnapshot,
     snapshotIssue
   } = useTopicDraftPersistence({
@@ -240,22 +249,15 @@ export function useTopicComposerController({
     isMounted: () => mounted.current,
     completedSubmissionId: (value) =>
       completedSubmission.current?.draftId === value.id ? completedSubmission.current.id : undefined,
-    onSaved: (site) => setDraftSites((previous) => ({ ...previous, [site]: true }))
+    onSaved: (site) => markDraftSite(site, true)
   });
 
   const session = source ? runtime.sessions[source] : null;
   const identityKey = session ? siteSessionIdentityKey(session) : '';
   const enabled = Boolean(source && runtime.enabledSources.includes(source));
+  const sessionEpoch = source ? runtime.sessionEpochs[source] : 0;
   useEffect(() => {
-    if (
-      attempt?.status === 'saved' &&
-      draft?.edit &&
-      attempt.draftId === draft.id &&
-      attempt.revision === draft.revision &&
-      pageFocused &&
-      enabled &&
-      draft.identityKey === identityKey
-    )
+    if (draft?.edit && savedThisRevision(draft, attempt) && pageFocused && enabled && draft.identityKey === identityKey)
       onEdited?.(draft.source, draft.edit.topicId);
   }, [attempt, draft, pageFocused, enabled, identityKey, onEdited]);
 
@@ -304,7 +306,7 @@ export function useTopicComposerController({
       if (next === current) return;
       installDraft({ ...next, revision: current.revision + 1, updatedAt: Date.now() });
       markDraftEdited();
-      setErrors({});
+      setErrors(NO_ERRORS);
     },
     [canChangeDraft, installDraft, runtimeRef, markDraftEdited]
   );
@@ -314,9 +316,8 @@ export function useTopicComposerController({
       const current = draftRef.current;
       if (!current || (draftId && current.id !== draftId)) return;
       recordSnapshot(current.id, snapshot.validationIssues);
-      if (current.edit && snapshot.revision === 0) return;
       if (snapshot.revision === 0) {
-        if (current.mode === snapshot.mode) return;
+        if (current.edit || current.mode === snapshot.mode) return;
         if (!hasSavedDraft(current.id) && current.revision === 0) {
           installDraft({ ...current, mode: snapshot.mode });
           return;
@@ -332,7 +333,7 @@ export function useTopicComposerController({
       }
       const contentChanged =
         current.body !== snapshot.markdown ||
-        JSON.stringify(current.pendingNodeSeekPolls) !== JSON.stringify(snapshot.pendingNodeSeekPolls);
+        !sameDraftItems(current.pendingNodeSeekPolls, snapshot.pendingNodeSeekPolls);
       if (!contentChanged && current.mode === snapshot.mode) return;
       const next = {
         ...current,
@@ -350,9 +351,13 @@ export function useTopicComposerController({
       );
       markDraftEdited();
       if (contentChanged)
-        setErrors((previous) =>
-          Object.fromEntries(Object.entries(previous).filter(([key]) => key !== 'body' && key !== 'poll'))
-        );
+        setErrors((previous) => {
+          if (previous === NO_ERRORS) return previous;
+          const next = { ...previous };
+          delete next.body;
+          delete next.poll;
+          return Object.keys(next).length ? next : NO_ERRORS;
+        });
     },
     [hasSavedDraft, installDraft, markDraftEdited, recordSnapshot]
   );
@@ -426,7 +431,10 @@ export function useTopicComposerController({
       })
     )
       .then((rows) => {
-        if (alive) setDraftSites(Object.fromEntries(rows));
+        if (alive)
+          setDraftSites((previous) =>
+            rows.every(([site, saved]) => previous[site] === saved) ? previous : Object.fromEntries(rows)
+          );
       })
       .catch(() => undefined);
     return () => {
@@ -444,24 +452,24 @@ export function useTopicComposerController({
     return () => listener.remove();
   }, [persist]);
 
+  const ownsVisibleDraft = useCallback(
+    (value: TopicDraft) =>
+      sourceRef.current === value.source && targetRef.current === topicDraftTarget(value) && isMountedDraft(value),
+    [isMountedDraft, sourceRef, targetRef]
+  );
   const isLocalOwner = useCallback(
     (value: TopicDraft, ticket?: WritableSessionTicket) => {
       const currentRuntime = runtimeRef.current;
-      const current = draftRef.current;
       return (
-        mounted.current &&
+        ownsVisibleDraft(value) &&
         activeRef.current &&
         (isRouteFocused?.() ?? true) &&
-        sourceRef.current === value.source &&
-        targetRef.current === topicDraftTarget(value) &&
-        current?.id === value.id &&
-        current.identityKey === value.identityKey &&
+        draftRef.current?.identityKey === value.identityKey &&
         currentRuntime.enabledSources.includes(value.source) &&
-        siteSessionIdentityKey(currentRuntime.sessions[value.source]) === value.identityKey &&
         (!ticket || currentRuntime.isWritableSessionTicketCurrent(ticket))
       );
     },
-    [activeRef, isRouteFocused, runtimeRef, sourceRef, targetRef]
+    [activeRef, isRouteFocused, ownsVisibleDraft, runtimeRef]
   );
   const assertOwner = useCallback(
     (value: TopicDraft, ticket?: WritableSessionTicket) => {
@@ -611,7 +619,7 @@ export function useTopicComposerController({
     recoverInitialEditRead
   } = useTopicDraftHydration({
     scope: { source, identityKey, target, editTopicId },
-    sessionEpoch: source ? runtime.sessionEpochs[source] : 0,
+    sessionEpoch,
     getDraft: () => draftRef.current,
     waitForPendingUpload: () => pendingUpload(),
     flush: () => flush('travel'),
@@ -636,10 +644,10 @@ export function useTopicComposerController({
       cancelRemoteLift();
       setError('');
       resetDraftContext();
-      setErrors({});
+      setErrors(NO_ERRORS);
     },
     restored: (result) => {
-      if (!result.draft) {
+      if (!result) {
         retainBaseline(null);
         cancelRemoteLift();
         installDraft(null);
@@ -664,7 +672,7 @@ export function useTopicComposerController({
       }
       installAttempt(result.attempt);
       if (result.attempt?.status === 'partial' && result.attempt.draftId === result.draft.id)
-        setError(result.attempt.result?.message || '部分修改已保存，请核对剩余修改后继续');
+        setError(result.attempt.result?.message || PARTIAL_SAVE_MESSAGE);
     },
     failed: (cause) => {
       setError(errorMessage(cause));
@@ -688,7 +696,7 @@ export function useTopicComposerController({
     identityKey,
     target,
     draft,
-    sessionEpoch: source ? runtime.sessionEpochs[source] : 0,
+    sessionEpoch,
     canRead:
       !loading &&
       pageFocused &&
@@ -749,7 +757,6 @@ export function useTopicComposerController({
       }
     }
   });
-  const sessionEpoch = source ? runtime.sessionEpochs[source] : 0;
   const captureLinuxDoVerification = useCallback(() => {
     const ownsFocus = captureConfirmationFocus();
     const linuxDoEpoch = runtimeRef.current.sessionEpochs.linuxdo;
@@ -789,13 +796,12 @@ export function useTopicComposerController({
     removeAttachment
   } = useTopicAttachmentUploadController({
     active,
-    ownerKey: JSON.stringify([source, identityKey, target, sessionEpoch, enabled]),
+    owner: { source, identityKey, target, sessionEpoch, enabled },
     captureConfirmationFocus,
     mounted,
     draftRef,
     editorRef,
-    sourceRef,
-    targetRef,
+    ownsVisibleDraft,
     runtimeRef,
     context,
     editContext,
@@ -815,6 +821,18 @@ export function useTopicComposerController({
   useLayoutEffect(() => {
     if (remoteLift) validateRemoteLift(remoteLift.request);
   }, [draft, enabled, identityKey, pageFocused, remoteLift, sessionEpoch, target, validateRemoteLift]);
+
+  const retirePublishedDraft = useCallback(
+    (value: TopicDraft, leaving = false) => {
+      retainBaseline(null);
+      retireDraft(value.id);
+      if (leaving) return;
+      installDraft(emptyTopicDraft(value.source, value.identityKey));
+      resetDraftPersistence('fresh');
+      markDraftSite(value.source, false);
+    },
+    [installDraft, markDraftSite, resetDraftPersistence, retainBaseline, retireDraft]
+  );
 
   const wasFocusedRef = useRef(pageFocused);
   const refocusReceiptRunRef = useRef(0);
@@ -836,36 +854,23 @@ export function useTopicComposerController({
       currentDraft.identityKey !== identityKey
     )
       return;
-    const checkedSource = source;
-    const checkedIdentityKey = identityKey;
     const checkedTarget = topicDraftTarget(currentDraft);
     const checkedDraftId = currentDraft.id;
     const runId = ++refocusReceiptRunRef.current;
-    void readTopicSubmissionAttempt(checkedSource, checkedIdentityKey, checkedTarget)
+    void readTopicSubmissionAttempt(source, identityKey, checkedTarget)
       .then((persisted) => {
         if (
           !mounted.current ||
           refocusReceiptRunRef.current !== runId ||
           operationSubmitting() ||
-          sourceRef.current !== checkedSource ||
-          siteSessionIdentityKey(runtimeRef.current.sessions[checkedSource]) !== checkedIdentityKey
+          sourceRef.current !== source ||
+          siteSessionIdentityKey(runtimeRef.current.sessions[source]) !== identityKey
         )
           return;
         const liveDraft = draftRef.current;
         if (!liveDraft || liveDraft.id !== checkedDraftId || topicDraftTarget(liveDraft) !== checkedTarget) return;
         const currentAttempt = attemptRef.current;
-        const currentUnresolved = currentAttempt?.status === 'sending' || currentAttempt?.status === 'unknown';
-        const persistedUnresolved = persisted?.status === 'sending' || persisted?.status === 'unknown';
-        const clearWait = () => {
-          if (!currentUnresolved) return;
-          const staleMessage = currentAttempt.result?.message;
-          installAttempt(null);
-          setError((previous) =>
-            previous === '请先核对上次保存结果' || (staleMessage && previous === staleMessage) ? '' : previous
-          );
-          if (hasBaseline(liveDraft)) reloadContext();
-        };
-        if (persistedUnresolved) {
+        if (isUnresolvedSubmission(persisted)) {
           if (
             currentAttempt?.id !== persisted.id ||
             currentAttempt.status !== persisted.status ||
@@ -874,55 +879,41 @@ export function useTopicComposerController({
             installAttempt(persisted);
           return;
         }
-        if (!persisted) {
-          clearWait();
+        if (persisted?.draftId !== liveDraft.id) {
+          if (!isUnresolvedSubmission(currentAttempt)) return;
+          const staleMessage = currentAttempt.result?.message;
+          installAttempt(null);
+          setError((previous) =>
+            previous === REVIEW_SUBMISSION_MESSAGE || (staleMessage && previous === staleMessage) ? '' : previous
+          );
+          if (hasBaseline(liveDraft)) reloadContext();
           return;
         }
-        if (persisted.draftId === liveDraft.id) {
-          if (currentAttempt?.id === persisted.id && currentAttempt.status === persisted.status) return;
-          if (
-            persisted.status === 'saved' &&
-            liveDraft.edit?.confirmedAttemptId === persisted.id &&
-            persisted.revision !== liveDraft.revision
-          ) {
-            if (currentUnresolved) installAttempt(null);
-            return;
-          }
-          if (
-            persisted.status === 'partial' ||
-            (persisted.status === 'saved' && persisted.revision !== liveDraft.revision)
-          ) {
-            const updated = applyTopicEditReceipt(liveDraft, persisted);
-            if (updated !== liveDraft) installDraft(updated);
-          }
-          showReconciledAttempt(persisted);
-          if (
-            (persisted.status === 'posted' || persisted.status === 'enqueued') &&
-            liveDraft.revision === persisted.revision
-          ) {
-            retainBaseline(null);
-            retireDraft(liveDraft.id);
-            installDraft(emptyTopicDraft(liveDraft.source, liveDraft.identityKey));
-            markFreshDraft();
-            setDraftSites((previous) => ({ ...previous, [liveDraft.source]: false }));
-          }
+        if (currentAttempt?.id === persisted.id && currentAttempt.status === persisted.status) return;
+        const savedOtherRevision = persisted.status === 'saved' && persisted.revision !== liveDraft.revision;
+        if (savedOtherRevision && liveDraft.edit?.confirmedAttemptId === persisted.id) {
+          if (isUnresolvedSubmission(currentAttempt)) installAttempt(null);
           return;
         }
-        clearWait();
+        if (persisted.status === 'partial' || savedOtherRevision) {
+          const updated = applyTopicEditReceipt(liveDraft, persisted);
+          if (updated !== liveDraft) installDraft(updated);
+        }
+        showReconciledAttempt(persisted);
+        if (isAcceptedCreation(persisted.status) && liveDraft.revision === persisted.revision)
+          retirePublishedDraft(liveDraft);
       })
       .catch(() => undefined);
   }, [
     identityKey,
     hasBaseline,
-    retainBaseline,
+    retirePublishedDraft,
     installAttempt,
     installDraft,
     loading,
-    markFreshDraft,
     operationSubmitting,
     pageFocused,
     reloadContext,
-    retireDraft,
     runtimeRef,
     showReconciledAttempt,
     source,
@@ -1016,14 +1007,7 @@ export function useTopicComposerController({
 
   const submit = useCallback(async () => {
     if (hasAttachmentWork() || loading || currentRemoteLift.current) return;
-    if (
-      editTopicId &&
-      (!editContext ||
-        (attempt?.status === 'saved' &&
-          attempt.draftId === draftRef.current?.id &&
-          attempt.revision === draftRef.current.revision))
-    )
-      return;
+    if (editTopicId && (!editContext || savedThisRevision(draftRef.current, attempt))) return;
     const run = beginOperation('submitting');
     if (!run) return;
     const showVerification = captureLinuxDoVerification();
@@ -1040,24 +1024,20 @@ export function useTopicComposerController({
         if (!value?.edit) return;
         const previous = await readTopicSubmissionAttempt(value.source, value.identityKey, topicDraftTarget(value));
         assertOwner(value);
-        if (
-          previous?.draftId === value.id &&
-          previous.status === 'saved' &&
-          previous.revision === draftRef.current?.revision
-        ) {
+        if (savedThisRevision(draftRef.current, previous)) {
           installAttempt(previous);
           return;
         }
-        if (previous && previous.status !== 'sending' && previous.status !== 'unknown')
-          value = await applyConfirmedEdit(value, previous);
+        const unresolved = isUnresolvedSubmission(previous);
+        if (previous && !unresolved) value = await applyConfirmedEdit(value, previous);
         if (!value.edit) return;
         if (!hasTopicEditChanges(value)) {
           runtimeRef.current.notify('没有需要保存的修改');
           return;
         }
-        if (previous?.status === 'unknown' || previous?.status === 'sending') {
+        if (unresolved) {
           installAttempt(previous);
-          throw new Error('请先核对上次保存结果');
+          throw new Error(REVIEW_SUBMISSION_MESSAGE);
         }
       }
       const rules = editing?.rules ?? context;
@@ -1245,13 +1225,14 @@ export function useTopicComposerController({
         });
       }
       const receipt = topicSubmissionWithReceipt(acknowledged, result);
-      const published = result.status === 'posted' || result.status === 'enqueued';
-      if (published || result.status === 'saved') completedSubmission.current = receipt;
+      const published = isAcceptedCreation(result.status);
+      const completed = published || result.status === 'saved';
+      if (completed) completedSubmission.current = receipt;
       if (!(await settleTopicSubmissionAttempt(acknowledged, result))) {
         showReconciledAttempt(await readReconciledAttempt(acknowledged));
         return;
       }
-      if (published || result.status === 'saved') {
+      if (completed) {
         const current = draftRef.current;
         if (current?.id === value.id ? current.revision === value.revision : published)
           await Promise.allSettled(value.attachments.map((file) => removeTopicDraftAttachmentFile(sentDraft, file)));
@@ -1260,25 +1241,12 @@ export function useTopicComposerController({
           await flushDraft({ accept: acceptSnapshot });
         }
       } else if (editing) await applyConfirmedEdit(value, receipt);
-      if (
-        !mounted.current ||
-        draftRef.current?.id !== value.id ||
-        siteSessionIdentityKey(runtimeRef.current.sessions[value.source]) !== value.identityKey
-      )
-        return;
+      if (!isMountedDraft(value)) return;
       installAttempt(receipt);
       if (result.status === 'saved') runtimeRef.current.notify(result.message);
       else if (published) {
         const canNavigate = activeRef.current && runtimeRef.current.enabledSources.includes(value.source);
-        if (draftRef.current.revision === value.revision) {
-          retainBaseline(null);
-          retireDraft(value.id);
-          if (!canNavigate) {
-            installDraft(emptyTopicDraft(value.source, value.identityKey));
-            markFreshDraft();
-            setDraftSites((previous) => ({ ...previous, [value.source]: false }));
-          }
-        }
+        if (draftRef.current?.revision === value.revision) retirePublishedDraft(value, canNavigate);
         if (!canNavigate) return;
         runtimeRef.current.notify(result.message);
         if (result.status === 'posted' && result.topic) onPosted(result.topic);
@@ -1290,13 +1258,7 @@ export function useTopicComposerController({
     } catch (cause) {
       if (recorded) {
         showReconciledAttempt(await receiptAfterFailure(recorded, dispatchState.mayHaveSent, cause, received));
-      } else if (
-        mounted.current &&
-        owner &&
-        draftRef.current?.id === owner.id &&
-        siteSessionIdentityKey(runtimeRef.current.sessions[owner.source]) === owner.identityKey
-      )
-        setError(errorMessage(cause));
+      } else if (owner && isMountedDraft(owner)) setError(errorMessage(cause));
       if (
         owner?.source === 'linuxdo' &&
         !received &&
@@ -1310,7 +1272,7 @@ export function useTopicComposerController({
     loading,
     hasAttachmentWork,
     currentRemoteLift,
-    retainBaseline,
+    retirePublishedDraft,
     editTopicId,
     editContext,
     attempt,
@@ -1329,10 +1291,8 @@ export function useTopicComposerController({
     flushDraft,
     acceptSnapshot,
     activeRef,
-    retireDraft,
+    isMountedDraft,
     installAttempt,
-    installDraft,
-    markFreshDraft,
     onPosted,
     onAccepted,
     queryClient,
@@ -1357,12 +1317,11 @@ export function useTopicComposerController({
     if (!ownsFocus()) return;
     const run = beginOperation('travel');
     if (!run) return;
+    const ownsAccount = () =>
+      draftRef.current?.source === attempt.source &&
+      siteSessionIdentityKey(runtimeRef.current.sessions[attempt.source]) === attempt.identityKey;
     try {
-      if (
-        draftRef.current?.source !== attempt.source ||
-        siteSessionIdentityKey(runtimeRef.current.sessions[attempt.source]) !== attempt.identityKey
-      )
-        throw new Error('站点或账号已变化，请重新核对当前草稿');
+      if (!ownsAccount()) throw new Error('站点或账号已变化，请重新核对当前草稿');
       if (editTopicId) {
         // Keep the durable checkpoint until its confirmed baseline is safely in the draft.
         const recorded = await readTopicSubmissionAttempt(attempt.source, attempt.identityKey, target);
@@ -1373,21 +1332,12 @@ export function useTopicComposerController({
         if (value?.id === recorded.draftId) await applyConfirmedEdit(value, recorded);
       }
       if (!ownsFocus()) return;
-      if (
-        draftRef.current?.source !== attempt.source ||
-        siteSessionIdentityKey(runtimeRef.current.sessions[attempt.source]) !== attempt.identityKey
-      )
-        throw new Error('站点或账号已变化，请重新核对当前草稿');
+      if (!ownsAccount()) throw new Error('站点或账号已变化，请重新核对当前草稿');
       if (!(await acknowledgeTopicSubmissionAttempt(attempt.source, attempt.identityKey, attempt.id, target))) {
         showReconciledAttempt(await readReconciledAttempt(attempt));
         return;
       }
-      if (
-        !mounted.current ||
-        draftRef.current?.source !== attempt.source ||
-        siteSessionIdentityKey(runtimeRef.current.sessions[attempt.source]) !== attempt.identityKey
-      )
-        return;
+      if (!mounted.current || !ownsAccount()) return;
       installAttempt(null);
       setError('');
       if (hasBaseline(draftRef.current)) reloadContext();
@@ -1441,13 +1391,13 @@ export function useTopicComposerController({
       retireDraft(value.id);
       if (draftRef.current?.id === value.id) {
         setError('');
-        setErrors({});
+        setErrors(NO_ERRORS);
         if (value.edit) {
           installDraft(null);
           onAccepted();
         } else installDraft(emptyTopicDraft(value.source, value.identityKey));
-        markDraftDiscarded();
-        setDraftSites((previous) => ({ ...previous, [value.source]: false }));
+        resetDraftPersistence('discarded');
+        markDraftSite(value.source, false);
       }
       for (const file of value.attachments) await removeTopicDraftAttachmentFile(value, file);
     } catch (cause) {
@@ -1463,7 +1413,8 @@ export function useTopicComposerController({
     hasAttachmentWork,
     retainBaseline,
     installDraft,
-    markDraftDiscarded,
+    markDraftSite,
+    resetDraftPersistence,
     onAccepted,
     cancelRemoteLift,
     releaseOperation,
@@ -1558,10 +1509,11 @@ export function useTopicComposerController({
     sessionEpoch === replacement.sessionEpoch
       ? replacement
       : undefined;
+  const hasChanges = useMemo(() => Boolean(draft?.edit && hasTopicEditChanges(draft)), [draft]);
   return {
     editing: Boolean(editTopicId),
     editContext,
-    hasChanges: draft ? hasTopicEditChanges(draft) : false,
+    hasChanges,
     source,
     draft,
     context,
@@ -1615,7 +1567,7 @@ export function useTopicComposerController({
       }
     },
     rebaseEdit: async () => {
-      if (!editContext || attempt?.status === 'unknown' || attempt?.status === 'sending') return false;
+      if (!editContext || isUnresolvedSubmission(attempt)) return false;
       const run = beginOperation('rebasing');
       if (!run) return false;
       try {

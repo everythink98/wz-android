@@ -2,9 +2,8 @@ import {
   isNotificationSource,
   isSessionSource,
   sourceCatalog,
+  sourcesInCatalogOrder,
   sourceValues,
-  type NotificationSource,
-  type SessionSource,
   type Source
 } from '@/domain/forum/sourceCatalog';
 
@@ -89,40 +88,20 @@ export function normalizeContentSourcePreferences(
   return normalized;
 }
 
-export function projectContentSourcePreferences(
-  value: unknown,
-  settled = true
-): {
-  orderedSources: Source[];
-  enabledSources: Source[];
-  sessionSources: SessionSource[];
-  notificationSources: NotificationSource[];
-} {
-  if (!settled) {
-    return {
-      orderedSources: [],
-      enabledSources: [],
-      sessionSources: [],
-      notificationSources: []
-    };
+export function projectContentSourcePreferences(value: unknown, settled = true) {
+  const orderedSources: Source[] = [];
+  const enabledSources: Source[] = [];
+  if (settled) {
+    for (const { source, enabled } of normalizeContentSourcePreferences(value)) {
+      orderedSources.push(source);
+      if (enabled) enabledSources.push(source);
+    }
   }
-  const orderedSources = normalizeContentSourcePreferences(value);
-  const enabledSources = orderedSources
-    .filter((preference) => preference.enabled)
-    .map((preference) => preference.source);
   return {
-    orderedSources: orderedSources.map((preference) => preference.source),
+    orderedSources,
     enabledSources,
+    enabledSourcesKey: sourcesInCatalogOrder(enabledSources).join(','),
     sessionSources: enabledSources.filter(isSessionSource),
     notificationSources: enabledSources.filter(isNotificationSource)
   };
-}
-
-export function canonicalEnabledSourcesKey(value: unknown) {
-  const enabledSources = new Set(
-    normalizeContentSourcePreferences(value)
-      .filter((preference) => preference.enabled)
-      .map((preference) => preference.source)
-  );
-  return sourceValues.filter((source) => enabledSources.has(source)).join(',');
 }

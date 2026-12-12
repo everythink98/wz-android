@@ -5,7 +5,7 @@ import { describe, expect, it, jest } from '@jest/globals';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { accountQueryKeys, forumQueryKeys } from '@/platform/query/serverState';
 import { cleanupContentSourceQueries, useContentSourceQueryCleanup } from '@/app/useContentSourceQueryCleanup';
-import { canonicalEnabledSourcesKey } from '@/domain/reader/contentSourcePreferences';
+import { projectContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
 import type { Source } from '@/domain/forum/models';
 
 function pendingRead(onAbort: () => void) {
@@ -26,10 +26,12 @@ describe('content source query cleanup', () => {
   it('keeps initial caches and advances the previous scope through disable and reenable', async () => {
     const client = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity, retry: false } } });
     const sources = ['v2ex', 'linuxdo', 'nodeseek', 'yaohuo'] as const;
-    const allKey = canonicalEnabledSourcesKey(sources.map((source) => ({ source, enabled: true })));
-    const disabledKey = canonicalEnabledSourcesKey(
+    const allKey = projectContentSourcePreferences(
+      sources.map((source) => ({ source, enabled: true }))
+    ).enabledSourcesKey;
+    const disabledKey = projectContentSourcePreferences(
       sources.map((source) => ({ source, enabled: source !== 'linuxdo' }))
-    );
+    ).enabledSourcesKey;
     const linuxDo = forumQueryKeys.topic({
       source: 'linuxdo',
       topicId: 'scope-hook',
@@ -75,10 +77,7 @@ describe('content source query cleanup', () => {
   it('bounds cached queries and pending reads across repeated source disable and enable cycles', async () => {
     const client = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity, retry: false } } });
     const sources = ['v2ex', 'linuxdo', 'nodeseek', 'yaohuo'] as const;
-    const allSources = {
-      enabledSources: sources,
-      enabledSourcesKey: canonicalEnabledSourcesKey(sources.map((source) => ({ source, enabled: true })))
-    };
+    const allSources = projectContentSourcePreferences(sources.map((source) => ({ source, enabled: true })));
     const siteCaches = sources.map((source) => ({
       source,
       accountKey: accountQueryKeys.snapshot(source),
@@ -96,12 +95,9 @@ describe('content source query cleanup', () => {
     try {
       for (let round = 0; round < 20; round++) {
         const disabled = siteCaches[round % sources.length];
-        const nextSources = {
-          enabledSources: sources.filter((source) => source !== disabled.source),
-          enabledSourcesKey: canonicalEnabledSourcesKey(
-            sources.map((source) => ({ source, enabled: source !== disabled.source }))
-          )
-        };
+        const nextSources = projectContentSourcePreferences(
+          sources.map((source) => ({ source, enabled: source !== disabled.source }))
+        );
         const nextAggregate = aggregateKeys(nextSources.enabledSourcesKey);
         siteCaches.forEach(({ source, accountKey, entries }) => {
           client.setQueryData(accountKey, `${source} canonical account`);

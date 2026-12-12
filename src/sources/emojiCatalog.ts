@@ -1,6 +1,21 @@
 import { isCanceledRequest } from '@/platform/network/errors';
 import { RequestCanceledError } from '@/platform/network/request';
-import type { DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
+import { queryOptions } from '@tanstack/react-query';
+import { EMPTY_DISCOURSE_EMOJI_URLS, type DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
+import type { DiscourseSource } from '@/domain/forum/sourceCatalog';
+import { forumQueryKeys } from '@/platform/query/serverState';
+import type { ReadGateway } from './readGateway';
+
+export function discourseEmojiQuery(source: DiscourseSource | null, read: ReadGateway['getEmojiUrls'], active = true) {
+  return queryOptions({
+    queryKey: forumQueryKeys.emojiUrls(source),
+    gcTime: Infinity,
+    enabled: active && Boolean(source),
+    subscribed: active,
+    queryFn: ({ signal }) =>
+      source ? retryEmojiCatalog(() => read({ source, signal }), signal) : Promise.resolve(EMPTY_DISCOURSE_EMOJI_URLS)
+  });
+}
 
 type EmojiCatalogRetry =
   | { phase: 'reading'; nextDelayMs: number }

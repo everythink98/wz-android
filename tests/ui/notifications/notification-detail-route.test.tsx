@@ -4,6 +4,8 @@ import {
   mockDetailNavigationProps,
   mockHistoricalHtmlRender,
   notification,
+  notificationDetailTree,
+  detailNavigation,
   type FocusTestStackParamList,
   FocusTestStack,
   linuxDoDetailTree,
@@ -480,20 +482,13 @@ describe('notification detail route', () => {
           }
         )
       } satisfies NotificationRouteRuntimeValue;
-      const tree = () => (
-        <NotificationRouteRuntimeProvider value={runtime}>
-          <NavigationContainer>
-            <NotificationDetailRoute
-              navigation={{ navigate: jest.fn(), setOptions: jest.fn() } as never}
-              route={{
-                key: 'detail',
-                name: 'NotificationDetail',
-                params: { notification: item, identityKey: 'linuxdo:7' }
-              }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>
-      );
+      const tree = () =>
+        notificationDetailTree(runtime, {
+          notification: item,
+          identityKey: 'linuxdo:7',
+          key: 'detail',
+          navigation: { navigate: jest.fn(), setOptions: jest.fn() }
+        });
       const view = await render(tree(), { wrapper: QueryTestWrapper });
       try {
         await waitFor(() => expect(view.getByText('去验证')).toBeTruthy());
@@ -2517,21 +2512,10 @@ describe('notification detail route', () => {
       readUnreadSnapshot: jest.fn()
     } as unknown as NotificationRouteRuntimeValue['gateway'];
     const runtime = routeRuntime(gateway);
-    const navigation = { navigate: jest.fn(), setParams: jest.fn(), isFocused: () => true };
+    const navigation = detailNavigation();
 
     const view = await render(
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <NotificationDetailRoute
-            navigation={navigation as never}
-            route={{
-              key: 'notification-detail',
-              name: 'NotificationDetail',
-              params: { notification, identityKey: 'nodeseek:old-account' }
-            }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
+      notificationDetailTree(runtime, { notification, identityKey: 'nodeseek:old-account', navigation }),
       { wrapper: QueryTestWrapper }
     );
 
@@ -2559,20 +2543,13 @@ describe('notification detail route', () => {
       }),
       markRead: jest.fn()
     } as unknown as NotificationRouteRuntimeValue['gateway'];
-    const navigation = { navigate: jest.fn(), setParams: jest.fn(), isFocused: () => true };
+    const navigation = detailNavigation();
     const view = await render(
-      <NotificationRouteRuntimeProvider value={routeRuntime(gateway)}>
-        <NavigationContainer>
-          <NotificationDetailRoute
-            navigation={navigation as never}
-            route={{
-              key: 'notification-detail',
-              name: 'NotificationDetail',
-              params: { notification: item, identityKey: 'nodeseek:new-account' }
-            }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
+      notificationDetailTree(routeRuntime(gateway), {
+        notification: item,
+        identityKey: 'nodeseek:new-account',
+        navigation
+      }),
       { wrapper: QueryTestWrapper }
     );
 
@@ -2615,20 +2592,9 @@ describe('notification detail route', () => {
       identityKeys: { linuxdo: 'linuxdo:alice' },
       identitySignature: 'linuxdo:alice'
     } as NotificationRouteRuntimeValue;
-    const navigation = { navigate: jest.fn(), setParams: jest.fn(), isFocused: () => true };
+    const navigation = detailNavigation();
     const view = await render(
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <NotificationDetailRoute
-            navigation={navigation as never}
-            route={{
-              key: 'notification-detail',
-              name: 'NotificationDetail',
-              params: { notification: item, identityKey: 'linuxdo:alice' }
-            }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
+      notificationDetailTree(runtime, { notification: item, identityKey: 'linuxdo:alice', navigation }),
       { wrapper: QueryTestWrapper }
     );
 
@@ -2669,20 +2635,9 @@ describe('notification detail route', () => {
       identityKeys: { linuxdo: 'linuxdo:alice' },
       identitySignature: 'linuxdo:alice'
     };
-    const navigation = { navigate: jest.fn(), setParams: jest.fn(), isFocused: () => true };
+    const navigation = detailNavigation();
     const view = await render(
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <NotificationDetailRoute
-            navigation={navigation as never}
-            route={{
-              key: 'notification-detail',
-              name: 'NotificationDetail',
-              params: { notification: item, identityKey: 'linuxdo:alice' }
-            }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
+      notificationDetailTree(runtime, { notification: item, identityKey: 'linuxdo:alice', navigation }),
       { wrapper: QueryTestWrapper }
     );
 
@@ -2737,20 +2692,9 @@ describe('notification detail route', () => {
         identityKeys: { linuxdo: 'linuxdo:alice' },
         identitySignature: 'linuxdo:alice'
       } as NotificationRouteRuntimeValue;
-      const navigation = { navigate: jest.fn(), setParams: jest.fn(), isFocused: () => true };
+      const navigation = detailNavigation();
       const view = await render(
-        <NotificationRouteRuntimeProvider value={runtime}>
-          <NavigationContainer>
-            <NotificationDetailRoute
-              navigation={navigation as never}
-              route={{
-                key: 'notification-detail',
-                name: 'NotificationDetail',
-                params: { notification: item, identityKey: 'linuxdo:alice' }
-              }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>,
+        notificationDetailTree(runtime, { notification: item, identityKey: 'linuxdo:alice', navigation }),
         { wrapper: QueryTestWrapper }
       );
 
@@ -2803,20 +2747,9 @@ describe('notification detail route', () => {
       identityKeys: { yaohuo: 'yaohuo:7' },
       identitySignature: 'yaohuo:7'
     } satisfies NotificationRouteRuntimeValue;
-    const navigation = { navigate: jest.fn(), setParams: jest.fn(), isFocused: () => true };
+    const navigation = detailNavigation();
     const view = await render(
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <NotificationDetailRoute
-            navigation={navigation as never}
-            route={{
-              key: 'detail',
-              name: 'NotificationDetail',
-              params: { notification: item, identityKey: 'yaohuo:7' }
-            }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
+      notificationDetailTree(runtime, { notification: item, identityKey: 'yaohuo:7', key: 'detail', navigation }),
       { wrapper: QueryTestWrapper }
     );
 
@@ -2889,20 +2822,9 @@ describe('notification detail route', () => {
       identityKeys: { yaohuo: 'yaohuo:7' },
       identitySignature: 'yaohuo:7'
     } as NotificationRouteRuntimeValue;
-    const navigation = { navigate: jest.fn(), setParams: jest.fn(), isFocused: () => true };
+    const navigation = detailNavigation();
     const view = await render(
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <NotificationDetailRoute
-            navigation={navigation as never}
-            route={{
-              key: 'notification-detail',
-              name: 'NotificationDetail',
-              params: { notification: item, identityKey: 'yaohuo:7' }
-            }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
+      notificationDetailTree(runtime, { notification: item, identityKey: 'yaohuo:7', navigation }),
       { wrapper: QueryTestWrapper }
     );
 
@@ -2939,24 +2861,13 @@ describe('notification detail route', () => {
       markRead: jest.fn()
     } as unknown as NotificationRouteRuntimeValue['gateway'];
     const runtime = routeRuntime(gateway);
-    const navigation = { navigate: jest.fn(), setParams: jest.fn(), isFocused: () => true };
+    const navigation = detailNavigation();
     const rejection = Promise.reject(new Error('browser unavailable'));
     void rejection.catch(() => undefined);
     const openBrowserAsync = jest.spyOn(WebBrowser, 'openBrowserAsync').mockReturnValue(rejection);
     try {
       const view = await render(
-        <NotificationRouteRuntimeProvider value={runtime}>
-          <NavigationContainer>
-            <NotificationDetailRoute
-              navigation={navigation as never}
-              route={{
-                key: 'notification-detail',
-                name: 'NotificationDetail',
-                params: { notification: item, identityKey: 'nodeseek:new-account' }
-              }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>,
+        notificationDetailTree(runtime, { notification: item, identityKey: 'nodeseek:new-account', navigation }),
         { wrapper: QueryTestWrapper }
       );
 
@@ -3100,16 +3011,9 @@ describe('notification detail route', () => {
       loadDetail,
       markRead: jest.fn()
     } as unknown as NotificationRouteRuntimeValue['gateway']);
-    const navigation = { navigate: jest.fn(), setParams: jest.fn(), isFocused: () => true };
+    const navigation = detailNavigation();
     const view = await render(
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <NotificationDetailRoute
-            navigation={navigation as never}
-            route={{ key: 'stable-comment', name: 'NotificationDetail', params: { notification: item, identityKey } }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
+      notificationDetailTree(runtime, { notification: item, identityKey, key: 'stable-comment', navigation }),
       { wrapper: QueryTestWrapper }
     );
     const more = await waitFor(() => view.getByRole('button', { name: '继续查找' }));
@@ -3160,21 +3064,9 @@ describe('notification detail route', () => {
       loadDetail,
       markRead: jest.fn()
     } as unknown as NotificationRouteRuntimeValue['gateway']);
-    const navigation = { navigate: jest.fn(), setParams: jest.fn(), isFocused: () => true };
-    const tree = (current: ForumNotification) => (
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <NotificationDetailRoute
-            navigation={navigation as never}
-            route={{
-              key: 'changing-detail',
-              name: 'NotificationDetail',
-              params: { notification: current, identityKey }
-            }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>
-    );
+    const navigation = detailNavigation();
+    const tree = (current: ForumNotification) =>
+      notificationDetailTree(runtime, { notification: current, identityKey, key: 'changing-detail', navigation });
     const view = await render(tree(item), { wrapper: QueryTestWrapper });
     await waitFor(() => expect(view.getByRole('button', { name: '继续查找' })).toBeTruthy());
     await view.rerender(tree(other));
@@ -3225,7 +3117,7 @@ describe('notification detail route', () => {
       name: 'NotificationDetail' as const,
       params: { notification, identityKey: 'nodeseek:new-account' }
     };
-    const navigation = { navigate: jest.fn(), setParams: jest.fn(), isFocused: () => true };
+    const navigation = detailNavigation();
     const screen = () => (
       <NotificationRouteRuntimeProvider value={runtime}>
         <NavigationContainer>

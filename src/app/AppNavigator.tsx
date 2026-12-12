@@ -107,6 +107,16 @@ function QuietTabBarButton(
   );
 }
 
+type MainTabsProps = {
+  moreBadgeState: MoreBadgeState;
+  FeedRouteComponent: ComponentType;
+  getNotificationsRoute: () => ComponentType<NotificationsTabProps>;
+  getMoreRoute: () => ComponentType;
+  getSearchRoute: () => ComponentType;
+  styles: AppStyles;
+  onBottomTabBarLayout?: (event: LayoutChangeEvent) => void;
+};
+
 function MainTabsHost({
   moreBadgeState,
   FeedRouteComponent,
@@ -115,15 +125,7 @@ function MainTabsHost({
   getSearchRoute,
   styles,
   onBottomTabBarLayout
-}: {
-  moreBadgeState: MoreBadgeState;
-  FeedRouteComponent: ComponentType;
-  getNotificationsRoute: () => ComponentType<NotificationsTabProps>;
-  getMoreRoute: () => ComponentType;
-  getSearchRoute: () => ComponentType;
-  styles: AppStyles;
-  onBottomTabBarLayout?: (event: LayoutChangeEvent) => void;
-}) {
+}: MainTabsProps) {
   const bottom = useContext(SafeAreaInsetsContext)?.bottom;
   return (
     <NavigationBackdropProvider>
@@ -201,20 +203,19 @@ function MainTabsHost({
   );
 }
 
+type StackRoute<Name extends keyof RootStackParamList> = () => ComponentType<
+  NativeStackScreenProps<RootStackParamList, Name>
+>;
+
 export const AppNavigator = memo(function AppNavigator({
-  moreBadgeState,
   navigationTheme,
-  FeedRouteComponent,
   getLibraryRoute,
-  getMoreRoute,
   getNotificationDetailRoute,
   getNotificationSettingsRoute,
-  getNotificationsRoute,
   getReadingSettingsRoute,
   getNetworkSettingsRoute,
   getNodeSeekCreditsRoute,
   getLinuxDoCreditRoute,
-  getSearchRoute,
   getTopicRoute,
   getTopicComposerRoute,
   getUserRoute,
@@ -222,29 +223,22 @@ export const AppNavigator = memo(function AppNavigator({
   theme,
   onReady,
   onScreenChange,
-  onBottomTabBarLayout
-}: {
-  moreBadgeState: MoreBadgeState;
+  ...tabs
+}: MainTabsProps & {
   navigationTheme: Theme;
-  FeedRouteComponent: ComponentType;
   getLibraryRoute: () => ComponentType;
-  getMoreRoute: () => ComponentType;
-  getNotificationDetailRoute: () => ComponentType<NativeStackScreenProps<RootStackParamList, 'NotificationDetail'>>;
-  getNotificationSettingsRoute: () => ComponentType<NativeStackScreenProps<RootStackParamList, 'NotificationSettings'>>;
-  getNotificationsRoute: () => ComponentType<NotificationsTabProps>;
+  getNotificationDetailRoute: StackRoute<'NotificationDetail'>;
+  getNotificationSettingsRoute: StackRoute<'NotificationSettings'>;
   getReadingSettingsRoute: () => ComponentType;
-  getNetworkSettingsRoute: () => ComponentType<NativeStackScreenProps<RootStackParamList, 'NetworkSettings'>>;
-  getNodeSeekCreditsRoute: () => ComponentType<NativeStackScreenProps<RootStackParamList, 'NodeSeekCredits'>>;
-  getLinuxDoCreditRoute: () => ComponentType<NativeStackScreenProps<RootStackParamList, 'LinuxDoCredit'>>;
-  getSearchRoute: () => ComponentType;
-  getTopicRoute: () => ComponentType<NativeStackScreenProps<RootStackParamList, 'Topic'>>;
-  getTopicComposerRoute: () => ComponentType<NativeStackScreenProps<RootStackParamList, 'TopicComposer'>>;
-  getUserRoute: () => ComponentType<NativeStackScreenProps<RootStackParamList, 'User'>>;
-  styles: AppStyles;
+  getNetworkSettingsRoute: StackRoute<'NetworkSettings'>;
+  getNodeSeekCreditsRoute: StackRoute<'NodeSeekCredits'>;
+  getLinuxDoCreditRoute: StackRoute<'LinuxDoCredit'>;
+  getTopicRoute: StackRoute<'Topic'>;
+  getTopicComposerRoute: StackRoute<'TopicComposer'>;
+  getUserRoute: StackRoute<'User'>;
   theme: ReaderTheme;
   onReady: () => void;
   onScreenChange: (screen: Screen, routeKey: string) => void;
-  onBottomTabBarLayout?: (event: LayoutChangeEvent) => void;
 }) {
   const publishCurrentScreen = () => {
     const route = currentAppRoute();
@@ -294,15 +288,7 @@ export const AppNavigator = memo(function AppNavigator({
           <Stack.Screen name="MainTabs">
             {() => (
               <ScreenContext.Provider value={MainTabScreen}>
-                <MainTabsHost
-                  moreBadgeState={moreBadgeState}
-                  FeedRouteComponent={FeedRouteComponent}
-                  getNotificationsRoute={getNotificationsRoute}
-                  getMoreRoute={getMoreRoute}
-                  getSearchRoute={getSearchRoute}
-                  styles={styles}
-                  onBottomTabBarLayout={onBottomTabBarLayout}
-                />
+                <MainTabsHost {...tabs} styles={styles} />
               </ScreenContext.Provider>
             )}
           </Stack.Screen>

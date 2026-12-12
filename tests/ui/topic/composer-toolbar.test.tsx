@@ -178,6 +178,19 @@ describe('Composer native toolbar', () => {
     }
   );
 
+  it('uses the latest action and picker callbacks when the visible buttons stay the same', async () => {
+    const first = props({ site: 'yaohuo', onPickAttachment: jest.fn() });
+    const view = await render(<ComposerToolbar {...first} />);
+    const next = { ...first, onAction: jest.fn(), onPickAttachment: jest.fn() };
+    await view.rerender(<ComposerToolbar {...next} />);
+    await fireEvent.press(view.getByRole('button', { name: '添加附件' }));
+    await fireEvent.press(view.getByRole('button', { name: 'UBB 工具' }));
+    expect(next.onPickAttachment).toHaveBeenCalledTimes(1);
+    expect(next.onAction).toHaveBeenCalledWith('format');
+    expect(first.onPickAttachment).not.toHaveBeenCalled();
+    expect(first.onAction).not.toHaveBeenCalled();
+  });
+
   it('blocks unavailable state, host-disabled actions and duplicate upload taps', async () => {
     const p = props({ state: null });
     const view = await render(<ComposerToolbar {...p} />);

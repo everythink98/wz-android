@@ -8,6 +8,7 @@ import {
 } from './topicContentHtml';
 import { parseHtml } from './html';
 import { HTMLElement } from 'node-html-parser';
+import { withHtmlDecodedInputBudget } from '../../../tests/helpers/htmlWorkBudget';
 
 describe('Android topic content HTML', () => {
   it.each([
@@ -59,6 +60,32 @@ describe('Android topic content HTML', () => {
     expect(root.toString()).toBe(html);
     expect(decoded).toBeLessThan(depth * 16);
   });
+  it('skips text indexing for external links and indexes inline NodeSeek links only once', () => {
+    const body = '<p>正文 &amp; text</p>'.repeat(256);
+    const external = parseHtml(body + '<p><a href="https://example.com/post-2-1#3">#3</a></p>');
+    const ordinary = parseHtml(body + '<p><a href="/post-2-1">#3</a> <a href="/member">@alice</a></p>');
+    const internal = parseHtml(body + '<p>see <a href="/post-2-1#3">#3</a></p>');
+    const mark = (root: HTMLElement) =>
+      withHtmlDecodedInputBudget(body.length * 2, () =>
+        markNodeSeekReplyReferenceNodes(root, 'https://www.nodeseek.com')
+      );
+    expect(mark(external)).toEqual({ result: false, units: 0 });
+    expect(mark(ordinary)).toEqual({ result: false, units: 0 });
+    const { result, units } = mark(internal);
+    expect(result).toBe(true);
+    expect(internal.querySelector('.forum-floor-link')?.text).toBe('#3');
+    expect(units).toBeLessThanOrEqual(body.length);
+  });
+
+  it('rechecks inline references in the rewritten tail of a leading reference', () => {
+    const root = parseHtml(
+      '<p><a href="/member?t=alice">@alice</a> <a href="/post-2-1#3">#3</a> see <a href="/post-2-1#4">#4</a></p>'
+    );
+    expect(markNodeSeekReplyReferenceNodes(root, 'https://www.nodeseek.com')).toBe(true);
+    expect(root.querySelector(FORUM_REPLY_REFERENCE_TAG)?.getAttribute('data-floor')).toBe('#3');
+    expect(root.querySelectorAll('.forum-floor-link').map((link) => link.text)).toEqual(['#4']);
+  });
+
   it('replaces wide leading reply references without copying the siblings for each paragraph', () => {
     const count = 512;
     const root = parseHtml(
@@ -81,6 +108,15 @@ describe('Android topic content HTML', () => {
     expect(root.querySelectorAll(FORUM_REPLY_REFERENCE_TAG)).toHaveLength(count);
     expect(root.textContent).toBe('tail'.repeat(count));
     expect(copied).toBeLessThan(count * 32 + 10_000);
+  });
+  it('keeps untouched siblings around V2EX references and removes supplied reference attributes', () => {
+    const root = parseHtml(
+      '<p>before <em>inline</em> @alice #2 after <b>end</b></p><pre data-forum-reply-floor="8">@fake #8</pre>'
+    );
+    markV2exReplyReferenceNodes(root, '123');
+    expect(root.querySelector('p')?.textContent).toBe('before inline @alice #2 after end');
+    expect(root.querySelectorAll('[data-forum-reply-floor]').map((link) => link.textContent)).toEqual(['#2']);
+    expect(root.querySelector('pre')?.textContent).toBe('@fake #8');
   });
   it('rebuilds a large explicit-reference parent once and preserves text order', () => {
     const text = Array.from({ length: 2_000 }, (_, index) => `@alice # ${index + 1} `).join('');

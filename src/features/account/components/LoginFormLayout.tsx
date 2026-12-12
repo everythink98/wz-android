@@ -7,8 +7,7 @@ import { IconButton } from '@/ui/controls/ButtonControls';
 import { PillRail } from '@/ui/controls/SelectionControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import {
-  createUiFontSizer,
-  fontFamilyValue,
+  createUiTypography,
   readerRadii,
   textSizeStyle,
   type ReaderStyleSettings,
@@ -28,8 +27,7 @@ export function toAuthNotice(notice: CustomLoginNotice): AuthNotice {
 export const loginFormInsets = { maxWidth: 480, horizontal: 20 };
 
 function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const fontFamily = fontFamilyValue(settings.uiFontFamily);
-  const size = createUiFontSizer(settings);
+  const ui = createUiTypography(settings);
   return StyleSheet.create({
     header: {
       alignSelf: 'center',
@@ -46,9 +44,9 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     compactHeader: { paddingTop: 4, paddingBottom: 6 },
     headerWithBack: { paddingLeft: 8, gap: 2 },
     titleBlock: { flex: 1, minWidth: 0, gap: 4 },
-    title: { color: theme.ink, fontFamily, ...textSizeStyle(size(28), size(34)), fontWeight: '700' },
-    compactTitle: { ...textSizeStyle(size(17), size(23)), fontWeight: '600' },
-    subtitle: { color: theme.muted, fontFamily, ...textSizeStyle(size(13), size(18)) },
+    title: { ...ui.text(theme.ink, 28, 34), fontWeight: '700' },
+    compactTitle: { ...textSizeStyle(ui.size(17), ui.size(23)), fontWeight: '600' },
+    subtitle: ui.text(theme.muted, 13, 18),
     fields: {
       borderColor: theme.line,
       borderWidth: StyleSheet.hairlineWidth,
@@ -61,18 +59,14 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     fieldCaption: { flexDirection: 'row', alignItems: 'center', gap: 6 },
     fieldLabel: {
       flexShrink: 1,
-      color: theme.muted,
-      fontFamily,
-      ...textSizeStyle(size(13), size(18)),
+      ...ui.text(theme.muted, 13, 18),
       fontWeight: '500'
     },
     input: {
       minHeight: 48,
       paddingHorizontal: 0,
       paddingVertical: 8,
-      color: theme.ink,
-      fontFamily,
-      ...textSizeStyle(size(16), size(22))
+      ...ui.text(theme.ink, 16, 22)
     },
     fieldAccessory: { alignSelf: 'flex-end', marginRight: -8 }
   });

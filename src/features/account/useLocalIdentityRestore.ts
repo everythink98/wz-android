@@ -53,16 +53,16 @@ export function useLocalIdentityRestore({
   enabledSources: readonly SessionSite[];
   notify: (message: string) => void;
 }) {
-  const [state, setState] = useState<IdentityState>({
+  const [state, setState] = useState<IdentityState>(() => ({
     userAgents: { nodeseek: '', linuxdo: '' },
     restoration: { phase: 'requested-agents', attempt: 0 },
     feedback: 'none'
-  });
+  }));
   const stateRef = useRef(state);
   const enabledSourcesRef = useCommittedRef(enabledSources);
   const readyRef = useCommittedRef(ready);
   const notifyRef = useCommittedRef(notify);
-  const gates = useRef({ nodeseek: createCredentialWriteGate(), linuxdo: createCredentialWriteGate() });
+  const [gates] = useState(() => ({ nodeseek: createCredentialWriteGate(), linuxdo: createCredentialWriteGate() }));
   const writes = useRef<Partial<Record<UserAgentSite, Promise<unknown>>>>({});
   const publish = useCallback((update: (current: IdentityState) => IdentityState) => {
     const next = update(stateRef.current);
@@ -83,13 +83,11 @@ export function useLocalIdentityRestore({
   const commitUserAgent = useCallback(
     (site: UserAgentSite, value: string) => {
       setUserAgent(site, value);
-      const write = replaceCredentialWrite(gates.current[site], () =>
-        SecureStore.setItemAsync(storageKey(site), value)
-      );
+      const write = replaceCredentialWrite(gates[site], () => SecureStore.setItemAsync(storageKey(site), value));
       writes.current[site] = write;
       void write.catch(() => undefined);
     },
-    [setUserAgent]
+    [gates, setUserAgent]
   );
   const restoration = state.restoration;
   const { attempt } = restoration;
@@ -126,7 +124,7 @@ export function useLocalIdentityRestore({
       const current = stateRef.current.restoration;
       return !run.owner.aborted && current.phase === 'reading-agents' && current.run === run;
     };
-    const generations = { nodeseek: gates.current.nodeseek.generation, linuxdo: gates.current.linuxdo.generation };
+    const generations = { nodeseek: gates.nodeseek.generation, linuxdo: gates.linuxdo.generation };
     void withAbortableTimeout(
       () =>
         Promise.all([
@@ -137,9 +135,9 @@ export function useLocalIdentityRestore({
     )
       .then(([nodeSeekUserAgent, linuxDoUserAgent]) => {
         if (!isCurrent()) return;
-        if (generations.nodeseek === 0 && gates.current.nodeseek.generation === 0)
+        if (generations.nodeseek === 0 && gates.nodeseek.generation === 0)
           setUserAgent('nodeseek', sanitizeWebViewUserAgent(nodeSeekUserAgent ?? ''));
-        if (generations.linuxdo === 0 && gates.current.linuxdo.generation === 0)
+        if (generations.linuxdo === 0 && gates.linuxdo.generation === 0)
           setUserAgent('linuxdo', sanitizeWebViewUserAgent(linuxDoUserAgent ?? ''));
         publish((current) => ({
           ...current,
@@ -161,7 +159,7 @@ export function useLocalIdentityRestore({
         notifyRef.current(RESTORE_ERROR);
       });
     return () => controller.abort();
-  }, [attempt, notifyRef, publish, setUserAgent]);
+  }, [attempt, gates, notifyRef, publish, setUserAgent]);
 
   useEffect(() => {
     if (!ready || !agentsReady || !migrationRequest) return;
@@ -212,7 +210,7 @@ export function useLocalIdentityRestore({
         enabledSources: run.sources,
         isCurrent,
         restoreUserAgent: async (site, legacyUserAgent) => {
-          const gate = gates.current[site];
+          const gate = gates[site];
           const currentAgent = getUserAgent(site);
           if (isCurrent() && (!currentAgent || gate.generation > 0)) {
             const userAgent = currentAgent || sanitizeWebViewUserAgent(legacyUserAgent);
@@ -277,6 +275,7 @@ export function useLocalIdentityRestore({
     agentsReady,
     enabledSources,
     enabledSourcesRef,
+    gates,
     getUserAgent,
     migrationRequest,
     notifyRef,

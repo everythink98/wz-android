@@ -1243,7 +1243,7 @@ describe('Feed loading', () => {
     await fireEvent(carousel, 'layout', {
       nativeEvent: { layout: { x: 0, y: 0, width: size.width, height: size.height } }
     });
-    expect(view.getByLabelText('轮播帖，第 1 条，共 2 条')).toBeTruthy();
+    const dots = view.getByLabelText('轮播帖，第 1 条，共 2 条');
     expect(view.queryByLabelText('上一条轮播帖')).toBeNull();
     expect(view.queryByLabelText('下一条轮播帖')).toBeNull();
     const pinnedCard = view.getByRole('button', { name: new RegExp(first.title) });
@@ -1251,7 +1251,7 @@ describe('Feed loading', () => {
     expect(within(pinnedCard).getByText('轮播标签')).toBeTruthy();
     expect(within(pinnedCard).getByText(first.title)).toHaveProp('numberOfLines', 1);
     expect(within(pinnedCard).getByText(first.title)).toHaveProp('ellipsizeMode', 'tail');
-    expect(pinnedCard).toHaveStyle({ height: size.height });
+    expect(pinnedCard).toHaveStyle({ height: size.height - StyleSheet.flatten(dots.props.style).height });
     await fireEvent.press(pinnedCard);
     expect(onOpenTopic).toHaveBeenCalledWith(first);
     expect(within(view.getByTestId('feed-topic-first')).getByText(regular.title)).toHaveProp('numberOfLines', 2);
@@ -1260,6 +1260,29 @@ describe('Feed loading', () => {
     expect(view.getByTestId('feed-topic-carousel')).toBeTruthy();
     await view.rerender(renderFeed(false, [regular], { ...props, feedSource: 'all' }));
     expect(view.queryByTestId('feed-topic-carousel')).toBeNull();
+  });
+
+  it('schedules NodeSeek autoplay only while the feed is focused and motion is enabled', async () => {
+    const schedule = jest.spyOn(global, 'setTimeout');
+    const cancel = jest.spyOn(global, 'clearTimeout');
+    const first = { ...topic, source: 'nodeseek' as const, id: '91', title: '第一条置顶帖' };
+    const second = { ...first, id: '90', title: '第二条置顶帖' };
+    const props = { feedSource: 'nodeseek' as const, carouselTopics: [first, second] };
+    const rows = [{ ...first, id: '10', title: '普通主题' }];
+    const screen = (active: boolean) => renderFeed(false, rows, { ...props, active });
+    const view = await render(screen(false));
+    expect(schedule).not.toHaveBeenCalledWith(expect.any(Function), 4000);
+    await view.rerender(screen(true));
+    expect(schedule).toHaveBeenCalledWith(expect.any(Function), 4000);
+    const lastSlideTimer = schedule.mock.calls.findLastIndex(([, delay]) => delay === 4000);
+    const timer = schedule.mock.results[lastSlideTimer]!.value;
+    cancel.mockClear();
+    await view.rerender(screen(false));
+    expect(cancel.mock.calls).toContainEqual([timer]);
+    schedule.mockClear();
+    mockReducedMotion = true;
+    await view.rerender(screen(true));
+    expect(schedule).not.toHaveBeenCalledWith(expect.any(Function), 4000);
   });
 
   it('keeps a distant source-bar target lightweight until its data arrives', async () => {

@@ -37,15 +37,17 @@ describe('Discourse boost limits', () => {
     });
   });
   it('counts custom emoji shortcodes and Unicode clusters as visible characters', () => {
-    expect(discourseBoostStats('前排 :bili_057: 👨‍👩‍👧‍👦 👍🏽 🇨🇳', ['bili_057'])).toEqual({
+    const emojis = { bili_057: '/emoji/bili_057.png' };
+    expect(discourseBoostStats('前排 :bili_057: 👨‍👩‍👧‍👦 👍🏽 🇨🇳', emojis)).toEqual({
       length: 10,
       emojiCount: 4,
       valid: true
     });
-    expect(discourseBoostStats('e\u0301'.repeat(16), [])).toEqual({ length: 16, emojiCount: 0, valid: true });
-    expect(discourseBoostStats('好'.repeat(17), []).valid).toBe(false);
-    expect(discourseBoostStats(':bili_057:'.repeat(6), ['bili_057']).valid).toBe(false);
-    expect(discourseBoostStats('   ', []).valid).toBe(false);
-    expect(discourseBoostStats(':unknown:', []).length).toBe(9);
+    expect(discourseBoostStats('e\u0301'.repeat(16), emojis)).toEqual({ length: 16, emojiCount: 0, valid: true });
+    expect(discourseBoostStats('好'.repeat(17), emojis).valid).toBe(false);
+    expect(discourseBoostStats(':bili_057:'.repeat(6), emojis).valid).toBe(false);
+    expect(discourseBoostStats('   ', emojis).valid).toBe(false);
+    expect(discourseBoostStats(':unknown:', emojis).length).toBe(9);
+    expect(discourseBoostStats(':constructor:', emojis).emojiCount).toBe(0);
   });
 });

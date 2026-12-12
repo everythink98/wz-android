@@ -35,11 +35,8 @@ jest.mock('@/ui/navigation/LoginWebViewModal', () => {
     }
   };
 });
-jest.mock('@/features/account/components/LinuxDoVerifyModal', () => ({
-  MemoizedLinuxDoVerifyModal: () => null
-}));
 
-import { AccountHost } from '@/features/account/AccountHost';
+import { NodeImageAuthModal } from '@/features/account/components/NodeImageAuthModal';
 import { NodeSeekLoginHost } from '@/features/account/components/NodeSeekLoginHost';
 
 it('probes a NodeSeek login form already loaded before fill mode changes', async () => {
@@ -79,7 +76,33 @@ it('probes a NodeSeek login form already loaded before fill mode changes', async
   await view.unmount();
 });
 
-describe('AccountHost NodeImage authorization boundary', () => {
+describe('NodeImage authorization boundary', () => {
+  function modalProps() {
+    return {
+      panel: {
+        close: jest.fn(),
+        document: {
+          injectedJavaScript: 'session-script',
+          key: '1:nodeimage-session',
+          url: 'https://www.nodeimage.com/'
+        },
+        error: '',
+        fail: jest.fn(),
+        handleMessage: jest.fn(),
+        loading: false,
+        setLoading: jest.fn(),
+        visible: true,
+        webViewRef: createRef<WebView>()
+      },
+      onNavigation: jest.fn(() => false),
+      styles: createAccountHostStyles(
+        createTheme({ theme: 'light' }),
+        resolveReaderStyleSettings(createEmptyReaderData().settings)
+      ),
+      webViewBlockMessage: ''
+    } satisfies ComponentProps<typeof NodeImageAuthModal>;
+  }
+
   beforeEach(() => {
     nodeImageWebViewMounts = 0;
     nodeImageWebViewProps = {};
@@ -87,51 +110,8 @@ describe('AccountHost NodeImage authorization boundary', () => {
   });
 
   it('mounts one authorization script and removes it while WebViews are blocked', async () => {
-    const baseProps = {
-      checking: false,
-      closeNodeImageAuthPanel: jest.fn(),
-      credentialFillAttempt: 0,
-      credentialFillPending: false,
-      handleCredentialLoginFormMessage: jest.fn(() => false),
-      handleLinuxDoMessage: jest.fn(),
-      handleLinuxDoNavigation: jest.fn(() => false),
-      handleNodeImageAuthMessage: jest.fn(),
-      handleNodeImageAuthNavigation: jest.fn(() => false),
-      linuxDoCredentialSaved: false,
-      linuxDoLoginFormMode: false,
-      linuxDoSession: createAccountSessionViewModel(createAccountSessionSnapshot('linuxdo')),
-      linuxDoWebViewError: '',
-      linuxDoWebViewKey: 0,
-      linuxDoWebViewRef: createRef<WebView>(),
-      loadingLinuxDoPage: false,
-      loadingNodeImageAuthPage: false,
-      mountLinuxDoWebView: false,
-      nodeImageAuthDocument: {
-        injectedJavaScript: 'session-script',
-        key: '1:nodeimage-session',
-        url: 'https://www.nodeimage.com/'
-      },
-      nodeImageAuthError: '',
-      nodeImageAuthWebViewRef: createRef<WebView>(),
-      requestLinuxDoCredentialFill: jest.fn(),
-      resetLinuxDoWebView: jest.fn(),
-      setLinuxDoWebViewErrorForSession: jest.fn(),
-      setLoadingLinuxDoPageForSession: jest.fn(),
-      setLoadingNodeImageAuthPage: jest.fn(),
-      failNodeImageAuthPage: jest.fn(),
-      showLinuxDoPanel: false,
-      showNodeImageAuthPanel: true,
-      styles: createAccountHostStyles(
-        createTheme({ theme: 'light' }),
-        resolveReaderStyleSettings(createEmptyReaderData().settings)
-      ),
-      webViewBlockMessage: '',
-      nodeImageWebViewBlockMessage: '',
-      changeLinuxDoPanel: jest.fn(),
-      checkLinuxDoCookie: jest.fn(),
-      clearLinuxDoCookie: jest.fn()
-    } satisfies ComponentProps<typeof AccountHost>;
-    const view = await render(<AccountHost {...baseProps} />);
+    const baseProps = modalProps();
+    const view = await render(<NodeImageAuthModal {...baseProps} />);
 
     expect(nodeImageWebViewProps.source).toEqual({ uri: 'https://www.nodeimage.com/' });
     expect(StyleSheet.flatten(nodeImageWebViewProps.style)).toMatchObject({
@@ -145,15 +125,18 @@ describe('AccountHost NodeImage authorization boundary', () => {
     const historyChange = nodeImageWebViewProps.onLoadStart as
       ((event: { nativeEvent: { url: string; loading: boolean } }) => void) | undefined;
     await act(() => historyChange?.({ nativeEvent: { url: 'https://www.nodeimage.com/#done', loading: false } }));
-    expect(baseProps.setLoadingNodeImageAuthPage).not.toHaveBeenCalled();
+    expect(baseProps.panel.setLoading).not.toHaveBeenCalled();
 
     await view.rerender(
-      <AccountHost
+      <NodeImageAuthModal
         {...baseProps}
-        nodeImageAuthDocument={{
-          injectedJavaScript: 'connect-script',
-          key: '1:nodeseek-cauth',
-          url: 'https://www.nodeseek.com/connect?target=NodeImage'
+        panel={{
+          ...baseProps.panel,
+          document: {
+            injectedJavaScript: 'connect-script',
+            key: '1:nodeseek-cauth',
+            url: 'https://www.nodeseek.com/connect?target=NodeImage'
+          }
         }}
       />
     );
@@ -165,12 +148,15 @@ describe('AccountHost NodeImage authorization boundary', () => {
     expect(nodeImageWebViewMounts).toBe(2);
 
     await view.rerender(
-      <AccountHost
+      <NodeImageAuthModal
         {...baseProps}
-        nodeImageAuthDocument={{
-          injectedJavaScript: 'verify-script',
-          key: '1:nodeimage-verify',
-          url: 'https://www.nodeimage.com/'
+        panel={{
+          ...baseProps.panel,
+          document: {
+            injectedJavaScript: 'verify-script',
+            key: '1:nodeimage-verify',
+            url: 'https://www.nodeimage.com/'
+          }
         }}
       />
     );
@@ -181,64 +167,37 @@ describe('AccountHost NodeImage authorization boundary', () => {
     expect(nodeImageModalProps.refreshAction).toBeUndefined();
     expect(nodeImageModalProps.actions).toBeUndefined();
 
-    await view.rerender(<AccountHost {...baseProps} webViewBlockMessage="linux.do 登录会话保存失败" />);
-    expect(view.getByTestId('nodeimage-webview', { includeHiddenElements: true })).toBeTruthy();
     const mountsBeforeProxyBlock = nodeImageWebViewMounts;
-    await view.rerender(<AccountHost {...baseProps} nodeImageWebViewBlockMessage="代理状态切换中" />);
+    await view.rerender(<NodeImageAuthModal {...baseProps} webViewBlockMessage="代理状态切换中" />);
     expect(nodeImageModalProps.error).toBe('代理状态切换中');
     expect(view.queryByTestId('nodeimage-webview', { includeHiddenElements: true })).toBeNull();
     expect(nodeImageWebViewMounts).toBe(mountsBeforeProxyBlock);
   });
 
-  it('does not invoke failure callback on onMainFrameLoadStart and forwards real load/renderer errors (#9)', async () => {
-    const failNodeImageAuth = jest.fn();
-    const setLoadingNodeImageAuthPage = jest.fn();
-    const view = await render(
-      <AccountHost
-        checking={false}
-        closeNodeImageAuthPanel={jest.fn()}
-        credentialFillAttempt={0}
-        credentialFillPending={false}
-        handleCredentialLoginFormMessage={jest.fn(() => false)}
-        handleLinuxDoMessage={jest.fn()}
-        handleLinuxDoNavigation={jest.fn(() => false)}
-        handleNodeImageAuthMessage={jest.fn()}
-        handleNodeImageAuthNavigation={jest.fn(() => false)}
-        linuxDoCredentialSaved={false}
-        linuxDoLoginFormMode={false}
-        linuxDoSession={createAccountSessionViewModel(createAccountSessionSnapshot('linuxdo'))}
-        linuxDoWebViewError=""
-        linuxDoWebViewKey={0}
-        linuxDoWebViewRef={createRef<WebView>()}
-        loadingLinuxDoPage={false}
-        loadingNodeImageAuthPage={false}
-        mountLinuxDoWebView={false}
-        nodeImageAuthDocument={{
-          injectedJavaScript: 'session-script',
-          key: '1:nodeimage-session',
-          url: 'https://www.nodeimage.com/'
-        }}
-        nodeImageAuthError=""
-        nodeImageAuthWebViewRef={createRef<WebView>()}
-        requestLinuxDoCredentialFill={jest.fn()}
-        resetLinuxDoWebView={jest.fn()}
-        setLinuxDoWebViewErrorForSession={jest.fn()}
-        setLoadingLinuxDoPageForSession={jest.fn()}
-        setLoadingNodeImageAuthPage={setLoadingNodeImageAuthPage}
-        failNodeImageAuthPage={failNodeImageAuth}
-        showLinuxDoPanel={false}
-        showNodeImageAuthPanel
-        styles={createAccountHostStyles(
-          createTheme({ theme: 'light' }),
-          resolveReaderStyleSettings(createEmptyReaderData().settings)
-        )}
-        webViewBlockMessage=""
-        nodeImageWebViewBlockMessage=""
-        changeLinuxDoPanel={jest.fn()}
-        checkLinuxDoCookie={jest.fn()}
-        clearLinuxDoCookie={jest.fn()}
-      />
+  it('keeps an early failure through the first matching frame start and ignores retired documents', async () => {
+    const props = modalProps();
+    const { panel } = props;
+    const view = await render(<NodeImageAuthModal {...props} />);
+    const url = panel.document.url;
+    const onError = nodeImageWebViewProps.onError as (event: { nativeEvent: { url: string } }) => void;
+    const onStart = nodeImageWebViewProps.onMainFrameLoadStart as (event: { nativeEvent: { url: string } }) => void;
+    await act(() => onError({ nativeEvent: { url } }));
+    await act(() => onStart({ nativeEvent: { url: url + '#redirect' } }));
+    expect(panel.setLoading.mock.calls).toEqual([[false]]);
+    await act(() => onStart({ nativeEvent: { url } }));
+    expect(panel.setLoading.mock.calls).toEqual([[false], [true]]);
+    await view.rerender(
+      <NodeImageAuthModal {...props} panel={{ ...panel, document: { ...panel.document, key: 'next' } }} />
     );
+    await act(() => onError({ nativeEvent: { url } }));
+    expect(panel.fail).toHaveBeenCalledTimes(1);
+    expect(panel.setLoading).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not invoke failure callback on onMainFrameLoadStart and forwards real load/renderer errors (#9)', async () => {
+    const props = modalProps();
+    const { fail: failNodeImageAuth, setLoading: setLoadingNodeImageAuthPage } = props.panel;
+    const view = await render(<NodeImageAuthModal {...props} />);
 
     const onMainFrameLoadStart = nodeImageWebViewProps.onMainFrameLoadStart as (event: {
       nativeEvent: { url: string; loading: boolean };

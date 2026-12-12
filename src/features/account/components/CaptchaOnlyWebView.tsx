@@ -71,10 +71,6 @@ function createStyles(theme: ReaderTheme) {
     webView: {
       flex: 1,
       backgroundColor: 'transparent'
-    },
-    errorPlaceholder: {
-      flex: 1,
-      backgroundColor: 'transparent'
     }
   });
 }
@@ -218,7 +214,7 @@ export function CaptchaOnlyWebView({
         onError={handleWebViewError}
         onRenderProcessGone={handleRenderProcessGone}
         style={styles.webView}
-        renderError={() => <View style={styles.errorPlaceholder} />}
+        renderError={() => <View style={styles.webView} />}
       />
     </View>
   );

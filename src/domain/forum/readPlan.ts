@@ -53,31 +53,33 @@ export function aggregateForumReadPlan(
   operation: ForumReadOperation,
   sites: readonly ForumReadPlan[]
 ): AggregateForumReadPlan {
-  const scopes = new Map(sites.map((site) => [site.source, site.cacheScope]));
+  const scopes = new Map<Source, string>();
+  for (const site of sites) scopes.set(site.source, `${site.source}:${site.cacheScope}`);
   return {
     source: 'all',
     operation,
     sites,
     cacheScope: sourceValues
-      .flatMap((source) => (scopes.has(source) ? [`${source}:${scopes.get(source)}`] : []))
+      .map((source) => scopes.get(source))
+      .filter(Boolean)
       .join(',')
   };
 }
 
+const commonPublicOperations: ReadonlySet<ForumReadOperation> = new Set([
+  'categories',
+  'feed',
+  'search',
+  'topic',
+  'replies',
+  'reply',
+  'user-profile'
+]);
+
 const publicOperations: Record<Source, ReadonlySet<ForumReadOperation>> = {
-  v2ex: new Set(['categories', 'feed', 'search', 'topic', 'replies', 'reply', 'user-profile']),
-  linuxdo: new Set([
-    'categories',
-    'feed',
-    'search',
-    'topic',
-    'replies',
-    'reply',
-    'emoji',
-    'interaction-config',
-    'user-profile'
-  ]),
-  nodeseek: new Set(['categories', 'feed', 'search', 'topic', 'replies', 'reply', 'user-profile']),
+  v2ex: commonPublicOperations,
+  nodeseek: commonPublicOperations,
+  linuxdo: new Set([...commonPublicOperations, 'emoji', 'interaction-config']),
   yaohuo: new Set()
 };
 
@@ -89,14 +91,10 @@ function blocked(reason: Extract<ReadDecision, { state: 'blocked' }>['reason']):
   return { state: 'blocked', reason, cacheScope: `blocked:${reason}` };
 }
 
-function publicTransport(
-  source: Source,
-  operation: ForumReadOperation
-): Extract<ForumReadPlan, { state: 'ready' }>['transport'] {
-  if (source === 'linuxdo' || source === 'nodeseek') {
-    return operation === 'search' ? 'none' : 'native-clearance-only';
-  }
-  return 'native-no-cookie';
+function publicRead(source: Source, operation: ForumReadOperation): ReadDecision {
+  const clearance = source === 'linuxdo' || source === 'nodeseek';
+  const transport = clearance ? (operation === 'search' ? 'none' : 'native-clearance-only') : 'native-no-cookie';
+  return { state: 'ready', lane: 'public', transport, cacheScope: 'public:omit' };
 }
 
 export function resolveForumReadPlan(
@@ -117,13 +115,8 @@ function readDecision(
   if (!enabled || session?.sourceEnabled === false) return blocked('source-disabled');
   if (session && session.source !== source) return blocked('capability-unavailable');
   if (!isSessionSource(source)) {
-    return publicOperations[source].has(operation)
-      ? {
-          state: 'ready',
-          lane: 'public',
-          transport: publicTransport(source, operation),
-          cacheScope: 'public:omit'
-        }
+    return forumReadOperationIsPublic(source, operation)
+      ? publicRead(source, operation)
       : blocked('capability-unavailable');
   }
   const handoffBlocksRead = session?.authSurfaceOpen && !session.foregroundReadDuringHandoff;
@@ -139,14 +132,7 @@ function readDecision(
     return { state: 'ready', lane: 'local', transport: 'none', cacheScope: 'local' };
   }
   if (!session) return blocked('identity-pending');
-  if (publicOperations[source].has(operation)) {
-    return {
-      state: 'ready',
-      lane: 'public',
-      transport: publicTransport(source, operation),
-      cacheScope: 'public:omit'
-    };
-  }
+  if (forumReadOperationIsPublic(source, operation)) return publicRead(source, operation);
   if (handoffBlocksRead) return blocked('identity-pending');
   if (session.identityTrust === 'unknown') return blocked('identity-unavailable');
   return blocked('login-required');

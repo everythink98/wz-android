@@ -11,7 +11,7 @@ export type BrowserFetchQueueRequest = {
   reject: (error: Error) => void;
 };
 
-type BrowserFetchRequestView = {
+export type BrowserFetchRequestView = {
   id: number;
   url: string;
   userAgent?: string;

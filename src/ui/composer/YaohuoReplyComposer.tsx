@@ -10,7 +10,7 @@ import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import {
   createReaderFontSizer,
-  createUiFontSizer,
+  createUiTypography,
   readerRadii,
   type ReaderStyleSettings,
   alphaColor,
@@ -27,8 +27,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
   const neutral = theme.dark ? '#ffffff' : '#000000';
   const neutralSurface = alphaColor(neutral, theme.dark ? 0.06 : 0.035);
   const neutralBorder = alphaColor(neutral, theme.dark ? 0.12 : 0.09);
-  const uiFontSize = createUiFontSizer(settings);
-  const uiFontFamily = fontFamilyValue(settings.uiFontFamily);
+  const ui = createUiTypography(settings);
   return StyleSheet.create({
     composer: { gap: 10, paddingHorizontal: 16, paddingTop: 14, width: '100%' },
     titleRow: {
@@ -37,7 +36,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       justifyContent: 'space-between',
       minHeight: 40
     },
-    title: { flex: 1, color: theme.ink, fontFamily: uiFontFamily, ...textSizeStyle(uiFontSize(15)), fontWeight: '600' },
+    title: { flex: 1, ...ui.text(theme.ink, 15), fontWeight: '600' },
     input: {
       backgroundColor: theme.surface,
       borderColor: neutralBorder,
@@ -54,13 +53,9 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     },
     actions: { alignItems: 'center', flexDirection: 'row', gap: 8, justifyContent: 'flex-end' },
     actionsWithTools: { justifyContent: 'space-between' },
-    disabledReason: {
-      color: theme.muted,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(12), uiFontSize(18))
-    },
-    error: { color: theme.danger, fontFamily: uiFontFamily, ...textSizeStyle(uiFontSize(12), uiFontSize(18)) },
-    status: { color: theme.muted, fontFamily: uiFontFamily, ...textSizeStyle(uiFontSize(12), uiFontSize(18)) },
+    disabledReason: ui.text(theme.muted, 12, 18),
+    error: ui.text(theme.danger, 12, 18),
+    status: ui.text(theme.muted, 12, 18),
     pendingImageBanner: {
       alignItems: 'center',
       backgroundColor: neutralSurface,
@@ -75,10 +70,8 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       paddingVertical: 8
     },
     pendingImageText: {
-      color: theme.ink,
-      flexShrink: 1,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(12), uiFontSize(18))
+      ...ui.text(theme.ink, 12, 18),
+      flexShrink: 1
     },
     pendingImageActions: { alignItems: 'center', flexDirection: 'row', gap: 6 }
   });

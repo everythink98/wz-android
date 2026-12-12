@@ -1,16 +1,9 @@
+import { inlineErrorStyles } from '@/ui/theme/noticeStyles';
 import { StyleSheet, StatusBar as NativeStatusBar } from 'react-native';
-import {
-  createUiFontSizer,
-  readerRadii,
-  type ReaderStyleSettings,
-  type ReaderTheme,
-  fontFamilyValue,
-  textSizeStyle
-} from '@/ui/theme/tokens';
+import { createUiTypography, readerRadii, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
 
 export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const appFontFamily = fontFamilyValue(settings.uiFontFamily);
-  const fontSize = createUiFontSizer(settings);
+  const ui = createUiTypography(settings);
   const filterLabelWidth = Math.round(92 * settings.uiFontScale);
   return StyleSheet.create({
     button: {
@@ -34,36 +27,18 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
       borderColor: 'transparent'
     },
     buttonText: {
-      color: theme.ink,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(13)),
+      ...ui.text(theme.ink, 13),
       fontWeight: '600'
     },
     content: {
       flex: 1,
       backgroundColor: theme.surface
     },
-    errorBox: {
-      gap: 8,
-      backgroundColor: theme.surface2,
-      borderColor: theme.line,
-      borderRadius: readerRadii.surface,
-      borderWidth: StyleSheet.hairlineWidth,
-      padding: 12
-    },
-    errorText: {
-      color: theme.danger,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(13), fontSize(19))
-    },
+    ...inlineErrorStyles(theme, ui),
     flex: {
       flex: 1
     },
-    meta: {
-      color: theme.muted,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(12), fontSize(17))
-    },
+    meta: ui.text(theme.muted, 12, 17),
     searchFilterActions: {
       alignItems: 'center',
       flexDirection: 'row',
@@ -91,7 +66,7 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
     },
     searchFilterTitle: {
       color: theme.ink,
-      fontFamily: appFontFamily,
+      fontFamily: ui.fontFamily,
       fontSize: Math.round(19 * settings.uiFontScale),
       lineHeight: Math.round(25 * settings.uiFontScale),
       fontWeight: '700',
@@ -99,7 +74,7 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
     },
     searchFilterSite: {
       color: theme.muted,
-      fontFamily: appFontFamily,
+      fontFamily: ui.fontFamily,
       fontSize: Math.round(13 * settings.uiFontScale),
       lineHeight: Math.round(18 * settings.uiFontScale),
       includeFontPadding: false
@@ -145,7 +120,7 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
       minWidth: 0,
       minHeight: 48,
       color: theme.ink,
-      fontFamily: appFontFamily,
+      fontFamily: ui.fontFamily,
       fontSize: 15 * settings.uiFontScale,
       lineHeight: 22 * settings.uiFontScale,
       includeFontPadding: false,
@@ -196,16 +171,12 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
       backgroundColor: 'transparent'
     },
     searchFilterEntryText: {
-      color: theme.ink,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(13), fontSize(18)),
+      ...ui.text(theme.ink, 13, 18),
       fontWeight: '600'
     },
     searchFilterEntrySummary: {
       flex: 1,
-      color: theme.muted,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(12), fontSize(17)),
+      ...ui.text(theme.muted, 12, 17),
       fontWeight: '500'
     },
     searchFilterEntrySummaryActive: {
@@ -214,7 +185,7 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
     },
     searchFilterLabel: {
       color: theme.ink,
-      fontFamily: appFontFamily,
+      fontFamily: ui.fontFamily,
       fontSize: Math.round(14 * settings.uiFontScale),
       fontWeight: '600',
       lineHeight: Math.round(20 * settings.uiFontScale),
@@ -230,7 +201,7 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
     searchFilterRowInvalid: { borderBottomColor: theme.danger },
     searchFilterFieldError: {
       color: theme.danger,
-      fontFamily: appFontFamily,
+      fontFamily: ui.fontFamily,
       fontSize: Math.round(12 * settings.uiFontScale),
       lineHeight: Math.round(17 * settings.uiFontScale),
       includeFontPadding: false,
@@ -257,7 +228,7 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
       minWidth: 0,
       minHeight: 48,
       color: theme.ink,
-      fontFamily: appFontFamily,
+      fontFamily: ui.fontFamily,
       fontSize: Math.round(14 * settings.uiFontScale),
       lineHeight: Math.round(20 * settings.uiFontScale),
       includeFontPadding: false,
@@ -274,7 +245,7 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
       flex: 1,
       minWidth: 0,
       color: theme.muted,
-      fontFamily: appFontFamily,
+      fontFamily: ui.fontFamily,
       fontSize: Math.round(14 * settings.uiFontScale),
       lineHeight: Math.round(20 * settings.uiFontScale),
       includeFontPadding: false,
@@ -312,7 +283,7 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
     searchFilterSegmentText: {
       flex: 1,
       color: theme.ink,
-      fontFamily: appFontFamily,
+      fontFamily: ui.fontFamily,
       fontSize: Math.round(13 * settings.uiFontScale),
       fontWeight: '600',
       includeFontPadding: false,
@@ -344,7 +315,7 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
     },
     searchFilterDetail: {
       color: theme.muted,
-      fontFamily: appFontFamily,
+      fontFamily: ui.fontFamily,
       fontSize: Math.round(12 * settings.uiFontScale),
       includeFontPadding: false,
       lineHeight: Math.round(17 * settings.uiFontScale)
@@ -369,15 +340,11 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
       gap: 10
     },
     searchGroupTitleText: {
-      color: theme.ink,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(16), fontSize(18)),
+      ...ui.text(theme.ink, 16, 18),
       fontWeight: '700'
     },
     searchGroupMetaText: {
-      color: theme.muted,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(12), fontSize(17)),
+      ...ui.text(theme.muted, 12, 17),
       fontWeight: '500'
     },
     searchGroupAction: {
@@ -386,9 +353,7 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
       gap: 2
     },
     searchGroupActionText: {
-      color: theme.primary,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(12), fontSize(17)),
+      ...ui.text(theme.primary, 12, 17),
       fontWeight: '600'
     },
     searchGroupChevron: {
@@ -444,9 +409,7 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
     },
     removableChipText: {
       flex: 1,
-      color: theme.ink,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(fontSize(14), fontSize(20)),
+      ...ui.text(theme.ink, 14, 20),
       fontWeight: '500',
       minWidth: 0
     },

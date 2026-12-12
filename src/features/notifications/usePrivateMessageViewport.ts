@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import type { NotificationDetail } from '@/domain/notifications/models';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 
@@ -10,19 +10,23 @@ export function usePrivateMessageViewport(
   visible: boolean,
   sessionEpoch: number | undefined
 ) {
-  const layouts = useRef(new Map<string, Layout>());
+  const [layouts] = useState(() => new Map<string, Layout>());
   const viewport = useRef<Layout>({ y: 0, height: 0 });
   const layoutFrame = useRef<number | null>(null);
   const active = Boolean(onVisible && visible);
   const measure = useLatestCallback(() => {
     if (!active || !onVisible) return;
     const { y, height } = viewport.current;
-    const floors = (messages ?? []).flatMap((message) => {
-      const layout = layouts.current.get(message.id);
-      if (!height || !layout || !message.postNumber || layout.height <= 0) return [];
-      const visibleHeight = Math.min(y + height, layout.y + layout.height) - Math.max(y, layout.y);
-      return visibleHeight >= Math.min(height, layout.height) / 2 ? [message.postNumber] : [];
-    });
+    const floors: number[] = [];
+    if (height && messages) {
+      const bottom = y + height;
+      for (const message of messages) {
+        const layout = layouts.get(message.id);
+        if (!layout || !message.postNumber || layout.height <= 0) continue;
+        const visibleHeight = Math.min(bottom, layout.y + layout.height) - Math.max(y, layout.y);
+        if (visibleHeight >= Math.min(height, layout.height) / 2) floors.push(message.postNumber);
+      }
+    }
     onVisible(floors);
   });
   const layoutChanged = useLatestCallback(() => {
@@ -43,12 +47,15 @@ export function usePrivateMessageViewport(
   }, [active, layoutChanged, onVisible]);
   useLayoutEffect(() => {
     if (!onVisible) return;
-    const present = new Set(messages?.map((message) => message.id));
-    for (const key of layouts.current.keys()) if (!present.has(key)) layouts.current.delete(key);
+    if (layouts.size) {
+      const present = new Set<string>();
+      for (const message of messages ?? []) present.add(message.id);
+      for (const key of layouts.keys()) if (!present.has(key)) layouts.delete(key);
+    }
     layoutChanged();
-  }, [layoutChanged, messages, onVisible, sessionEpoch]);
+  }, [layoutChanged, layouts, messages, onVisible, sessionEpoch]);
   const messageLayout = useLatestCallback((id: string, layout: Layout) => {
-    layouts.current.set(id, layout);
+    layouts.set(id, layout);
     layoutChanged();
   });
   const viewportHeight = useLatestCallback((height: number) => {

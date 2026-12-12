@@ -13,6 +13,7 @@ import {
   isRecord,
   parseHtml,
   parsePositiveInteger,
+  sortTopicsByCreatedAt,
   textExcerptFromPlainText,
   toIsoString
 } from '@/domain/forum/html';
@@ -62,53 +63,6 @@ export function nodeSeekCurrentUserFromConfig(value: unknown): UserIdentity | nu
   return nodeSeekCurrentUserFromRecord(value.user);
 }
 
-function sortNodeSeekUserTopics(topics: Topic[]) {
-  return topics
-    .map((topic, index) => ({ topic, index, time: Date.parse(topic.createdAt || '') }))
-    .sort((left, right) => {
-      const leftTimed = Number.isFinite(left.time);
-      const rightTimed = Number.isFinite(right.time);
-      if (leftTimed && rightTimed) {
-        return right.time - left.time;
-      }
-      if (leftTimed !== rightTimed) {
-        return leftTimed ? -1 : 1;
-      }
-      return left.index - right.index;
-    })
-    .map((item) => item.topic);
-}
-
-function normalizeNodeSeekUserReply(
-  raw: Record<string, unknown>,
-  username: string,
-  userId: string,
-  avatar?: string
-): UserReplyActivity | null {
-  const topicId = String(raw.post_id || raw.postId || raw.id || '').trim();
-  const topicTitle = String(raw.title || raw.titleText || '').trim();
-  if (!topicId || !topicTitle) {
-    return null;
-  }
-  const floor = parsePositiveInteger(raw.floor_id || raw.floor);
-  const excerpt = textExcerptFromPlainText(raw.text || raw.content || raw.markdown || raw.comment || '');
-  const topicUrl = safeNodeSeekTopicUrl(topicId, raw.url || `/post-${topicId}-1`);
-  return {
-    source: 'nodeseek',
-    id: `${topicId}:${floor || 0}:${excerpt}`,
-    topicId,
-    topicTitle,
-    topicUrl,
-    url: topicUrl,
-    author: username,
-    authorId: userId,
-    authorUrl: nodeSeekSpaceUrl(userId),
-    ...(avatar ? { authorAvatar: avatar } : {}),
-    ...(floor ? { floor } : {}),
-    ...(excerpt ? { excerpt } : {})
-  };
-}
-
 export function parseNodeSeekCurrentUserRoot(
   root: ReturnType<typeof parseHtml>,
   { allowUidText = false }: { allowUidText?: boolean } = {}
@@ -117,11 +71,10 @@ export function parseNodeSeekCurrentUserRoot(
   const explicitUserLink =
     root.querySelector('a.Username[href*="/space/"]') || root.querySelector('.Username a[href*="/space/"]');
   const explicitUserId = explicitUserLink?.getAttribute('href')?.match(/\/space\/(\d+)/i)?.[1] || '';
-  const spaceLinks = root
-    .querySelectorAll('a[href*="/space/"]')
-    .filter((link) => /\/space\/\d+/i.test(link.getAttribute('href') || ''));
   const spaceLink = uid
-    ? spaceLinks.find((link) => link.getAttribute('href')?.match(/\/space\/(\d+)/i)?.[1] === uid)
+    ? root
+        .querySelectorAll('a[href*="/space/"]')
+        .find((link) => link.getAttribute('href')?.match(/\/space\/(\d+)/i)?.[1] === uid)
     : explicitUserLink;
   const id = (uid && spaceLink ? uid : '') || explicitUserId;
   if (!id) {
@@ -278,18 +231,36 @@ export function parseNodeSeekUserDetails(requestedId: string, user: Record<strin
   );
 }
 
+function userActivityPage(candidateCount: number, validCount: number, total: number | undefined, page: number) {
+  const hasMore =
+    validCount > 0 &&
+    (total === undefined ? candidateCount >= USER_ACTIVITY_PAGE_SIZE : page * USER_ACTIVITY_PAGE_SIZE < total);
+  return {
+    hasMore,
+    nextCursor: hasMore ? String(page + 1) : null,
+    summary: {
+      parserVariant: 'api-user' as const,
+      candidateCount,
+      validCount,
+      droppedCount: Math.max(0, candidateCount - validCount),
+      isExpectedEmpty: candidateCount === 0
+    }
+  };
+}
+
 export function parseNodeSeekUserTopics(
   profile: UserDetails,
   discussions: unknown[],
   cursorPage: number
 ): UserTopicsPage {
   const { id: requestedId, username, avatar, topicCount } = profile;
-  const topics = discussions.filter(isRecord).map((discussion) => {
+  const topics: Topic[] = [];
+  let authorUrl: string | undefined;
+  for (const discussion of discussions) {
+    if (!isRecord(discussion)) continue;
     const topicId = String(discussion.post_id || discussion.postId || discussion.id || '').trim();
     const title = String(discussion.title || discussion.titleText || '').trim();
-    if (!topicId || !title) {
-      return null;
-    }
+    if (!topicId || !title) continue;
     const createdAt = nodeSeekCreatedAt(discussion);
     const accessRequirement = accessRequirementFromObject(discussion);
     const categoryId =
@@ -308,14 +279,15 @@ export function parseNodeSeekUserTopics(
     const excerpt = textExcerptFromPlainText(
       discussion.text || discussion.content || discussion.markdown || discussion.excerpt || ''
     );
-    return {
-      source: 'nodeseek' as const,
+    authorUrl ??= nodeSeekSpaceUrl(requestedId);
+    topics.push({
+      source: 'nodeseek',
       id: topicId,
       title,
       author: username,
       authorAvatar: avatar,
       authorId: requestedId,
-      authorUrl: nodeSeekSpaceUrl(requestedId),
+      authorUrl,
       url: safeNodeSeekTopicUrl(topicId, `/post-${topicId}-1`),
       createdAt,
       ...(categoryId ? { categoryId } : {}),
@@ -324,24 +296,12 @@ export function parseNodeSeekUserTopics(
       viewCount: parseViewCount(discussion.views || discussion.viewCount),
       ...(excerpt ? { excerpt } : {}),
       ...(accessRequirement ? { accessRequirement } : {})
-    };
-  });
-  const visibleTopics = sortNodeSeekUserTopics(topics.filter((topic) => topic !== null));
-
-  const hasMoreTopics =
-    visibleTopics.length > 0 &&
-    (topicCount === undefined
-      ? discussions.length >= USER_ACTIVITY_PAGE_SIZE
-      : cursorPage * USER_ACTIVITY_PAGE_SIZE < topicCount);
+    });
+  }
+  const page = userActivityPage(discussions.length, topics.length, topicCount, cursorPage);
   return annotateSourceDiagnosticSummary(
-    { topics: visibleTopics, hasMoreTopics, nextTopicsCursor: hasMoreTopics ? String(cursorPage + 1) : null },
-    {
-      parserVariant: 'api-user',
-      candidateCount: discussions.length,
-      validCount: visibleTopics.length,
-      droppedCount: Math.max(0, discussions.length - visibleTopics.length),
-      isExpectedEmpty: discussions.length === 0
-    }
+    { topics: sortTopicsByCreatedAt(topics), hasMoreTopics: page.hasMore, nextTopicsCursor: page.nextCursor },
+    page.summary
   );
 }
 
@@ -351,26 +311,45 @@ export function parseNodeSeekUserReplies(
   cursorPage: number
 ): UserRepliesPage {
   const { id, username, avatar, replyCount } = profile;
-  const replies = comments
-    .filter(isRecord)
-    .map((comment) => normalizeNodeSeekUserReply(comment, username, id, avatar))
-    .filter((reply): reply is UserReplyActivity => reply !== null);
-  const hasMoreReplies =
-    replies.length > 0 &&
-    (replyCount === undefined
-      ? comments.length >= USER_ACTIVITY_PAGE_SIZE
-      : cursorPage * USER_ACTIVITY_PAGE_SIZE < replyCount);
-  return annotateSourceDiagnosticSummary(
-    { replies, hasMoreReplies, nextRepliesCursor: hasMoreReplies ? String(cursorPage + 1) : null },
-    {
-      parserVariant: 'api-user',
-      candidateCount: comments.length,
-      validCount: replies.length,
-      droppedCount: Math.max(0, comments.length - replies.length),
-      isExpectedEmpty: comments.length === 0,
-      missingFloorCount: comments.filter(
-        (comment) => isRecord(comment) && !parsePositiveInteger(comment.floor_id || comment.floor)
-      ).length
+  const replies: UserReplyActivity[] = [];
+  const dropped: Record<string, unknown>[] = [];
+  let missingFloorCount = 0;
+  let authorUrl: string | undefined;
+  for (const raw of comments) {
+    if (!isRecord(raw)) continue;
+    const topicId = String(raw.post_id || raw.postId || raw.id || '').trim();
+    const topicTitle = String(raw.title || raw.titleText || '').trim();
+    if (!topicId || !topicTitle) {
+      dropped.push(raw);
+      continue;
     }
+    const floor = parsePositiveInteger(raw.floor_id || raw.floor);
+    if (!floor) missingFloorCount++;
+    const excerpt = textExcerptFromPlainText(raw.text || raw.content || raw.markdown || raw.comment || '');
+    const topicUrl = safeNodeSeekTopicUrl(topicId, raw.url || `/post-${topicId}-1`);
+    authorUrl ??= nodeSeekSpaceUrl(id);
+    replies.push({
+      source: 'nodeseek',
+      id: `${topicId}:${floor || 0}:${excerpt}`,
+      topicId,
+      topicTitle,
+      topicUrl,
+      url: topicUrl,
+      author: username,
+      authorId: id,
+      authorUrl,
+      ...(avatar ? { authorAvatar: avatar } : {}),
+      ...(floor ? { floor } : {}),
+      ...(excerpt ? { excerpt } : {})
+    });
+  }
+  // Invalid rows still contribute to diagnostics, after normalizing the visible replies.
+  for (const raw of dropped) {
+    if (!parsePositiveInteger(raw.floor_id || raw.floor)) missingFloorCount++;
+  }
+  const page = userActivityPage(comments.length, replies.length, replyCount, cursorPage);
+  return annotateSourceDiagnosticSummary(
+    { replies, hasMoreReplies: page.hasMore, nextRepliesCursor: page.nextCursor },
+    { ...page.summary, missingFloorCount }
   );
 }

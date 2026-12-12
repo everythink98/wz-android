@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { HTMLElement } from 'node-html-parser';
 
+import { withHtmlDecodedInputBudget } from '../../../tests/helpers/htmlWorkBudget';
 import { parseHtml } from './html';
 import {
   FORUM_BOUNDED_INLINE_IMAGE_ATTRIBUTE,
@@ -129,6 +130,23 @@ describe('forum content media normalization', () => {
       undefined,
       'standalone'
     ]);
+  });
+
+  it('stops decoding a mixed line and starts a fresh image line after a break', () => {
+    const root = parseHtml(
+      '<p>before ' +
+        '<em>text &amp; more</em>'.repeat(2048) +
+        '<img src="/small.png" alt="&lt;i&gt; &amp;copy; &#x1F603;"><br>' +
+        '&nbsp;<span><img src="/large.png"></span>&#x09;</p>'
+    );
+    const { result } = withHtmlDecodedInputBudget(64, () => normalizeForumContentMediaNodes(root));
+
+    expect(result.previewImages).toEqual([{ source: '/small.png', alt: '<i> &copy; 😃' }, { source: '/large.png' }]);
+    const inline = root.querySelector('forum-inline-image')!;
+    expect(inline.innerHTML).toBe('&lt;i&gt; &amp;copy; 😃');
+    expect(inline.firstChild?.parentNode).toBe(inline);
+    expect(inline.firstChild?.range).toEqual([0, inline.innerHTML.length]);
+    expect(root.querySelector('span > img')?.getAttribute('data-forum-flow-image-context')).toBe('standalone');
   });
 
   it('scans nested image containers with linear work while preserving their authored anchors', () => {

@@ -5,21 +5,21 @@ jest.mock('@/features/notifications/MessageReplyComposerSheet', () => {
   const ReactModule = require('react') as typeof React;
   const { Text, TextInput, View } = require('react-native') as typeof import('react-native');
   const Stub = ({
-    busy,
-    content,
+    replyBusy: busy,
+    replyContent: content = '',
     discourseEmojiUrls,
-    error,
-    pendingImageMarkup,
-    status,
-    visible,
-    onChangeContent,
-    onClose,
-    onDismissPendingImage,
-    onInsertPendingImage,
+    replyError: error,
+    pendingReplyImageMarkup: pendingImageMarkup,
+    replyStatus: status,
+    replyVisible: visible,
+    onReplyContentChange: onChangeContent = () => undefined,
+    onReplyClose: onClose = () => undefined,
+    onDismissPendingReplyImage: onDismissPendingImage,
+    onInsertPendingReplyImage: onInsertPendingImage,
     onLoadLinuxDoPollCapabilities,
     onLoadLinuxDoTemplates,
-    onSubmit,
-    onUploadImage,
+    onSubmitReply: onSubmit = () => undefined,
+    onUploadReplyImage: onUploadImage,
     onUseLinuxDoTemplate
   }: React.ComponentProps<
     typeof import('@/features/notifications/MessageReplyComposerSheet').MessageReplyComposerSheet

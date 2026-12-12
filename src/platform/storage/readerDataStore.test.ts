@@ -5,7 +5,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createEmptyReaderData, MAX_HISTORY_RECORDS, topicKey, type ReaderData } from '@/domain/reader/readerData';
+import {
+  createEmptyReaderData,
+  MAX_DELETED_RECORDS,
+  MAX_HISTORY_RECORDS,
+  topicKey,
+  type ReaderData
+} from '@/domain/reader/readerData';
 import { MAX_BACKUP_JSON_BYTES } from '@/domain/reader/readerBackup';
 import type { Topic, UserDetails } from '@/domain/forum/models';
 import type { ReaderCollection, ReaderCommand } from '@/domain/reader/readerRecordState';
@@ -241,26 +247,23 @@ afterEach(() => {
 });
 
 describe('reader data storage authority', () => {
-  it.each(['regular', 'recovery'] as const)('normalizes each imported avatar once during %s import', async (mode) => {
+  it.each(['regular', 'recovery'] as const)('stores only portable avatar URLs during %s import', async (mode) => {
     const store = await reopen();
     if (mode === 'regular') await store.loadReaderState();
     const data = createEmptyReaderData();
+    const expected: Record<string, string> = {};
     for (let i = 1; i <= 64; i++) {
-      const item = { ...topic, id: String(i), authorAvatar: 'https://cdn.example.com/avatar.png?private=discard' };
+      const avatar = `https://cdn.example.com/avatar-${i % 2}.png`;
+      const item = { ...topic, id: String(i), authorAvatar: `${avatar}?private=discard#photo` };
       data.history[topicKey(item)] = { topic: item, savedAt: at };
+      expected[topicKey(item)] = avatar;
     }
-    const normalized = vi.spyOn(URL.prototype, 'username', 'set');
-    try {
-      const state = await store.importReaderDataBackup(JSON.stringify(data), mode === 'recovery');
-      expect(state.counts.history).toBe(64);
-      const row = inspect<{ value: string }>(
-        "SELECT value FROM reader_records WHERE kind='history' AND key='nodeseek:1'"
-      );
-      expect(JSON.parse(row.value).topic.authorAvatar).toBe('https://cdn.example.com/avatar.png');
-      expect(normalized).toHaveBeenCalledTimes(64);
-    } finally {
-      normalized.mockRestore();
-    }
+    const state = await store.importReaderDataBackup(JSON.stringify(data), mode === 'recovery');
+    expect(state.counts.history).toBe(64);
+    const row = inspect<{ valuesJson: string }>(
+      "SELECT json_group_object(key, json_extract(value, '$.topic.authorAvatar')) AS valuesJson FROM reader_records WHERE kind='history'"
+    );
+    expect(JSON.parse(row.valuesJson)).toEqual(expected);
   });
 
   it.each(['exported', 'empty'] as const)(
@@ -602,23 +605,68 @@ describe('reader data storage authority', () => {
     seed(data);
     const store = await reopen();
     await store.loadReaderState();
+    const db = harness.connections[0]!;
+    const changes = () => Number(db.prepare('SELECT total_changes() AS n').get()!.n);
+    const before = changes();
     harness.queries = [];
     const change = await store.commitReaderCommand({ type: 'clear-history', at });
     const work = harness.queries.length;
+    const writes = changes() - before;
     expect(change.membership).toHaveLength(MAX_HISTORY_RECORDS);
     expect(change.counts).toEqual({ history: 0 });
     const reopened = await reopen();
     const saved: ReaderData = JSON.parse(await reopened.exportReaderDataBackup());
     expect(saved.history).toEqual({});
     expect(saved.favorites).toEqual(data.favorites);
-    const expectedKeys = Object.keys(data.history).sort().slice(0, 1000);
+    const expectedKeys = Object.keys(data.history).sort().slice(0, MAX_DELETED_RECORDS);
     expect(Object.keys(saved.deletedRecords.history)).toEqual(expectedKeys);
     expect(Object.values(saved.deletedRecords.history).every((value) => value === at)).toBe(true);
     expect(inspect<{ bytes: number }>('SELECT bytes FROM reader_meta').bytes).toBe(
       Buffer.byteLength(JSON.stringify(saved), 'utf8')
     );
-    expect(work).toBeLessThan(1000);
+    // Remove the records, persist the retained markers and update metadata and counts.
+    expect(writes).toBeLessThanOrEqual(MAX_HISTORY_RECORDS + MAX_DELETED_RECORDS + 2);
+    expect(work).toBeLessThanOrEqual(30);
   });
+
+  it.each(['clear-history', 'delete'] as const)(
+    'preserves prior marker ordinals and newer deletions across the %s retention boundary',
+    async (type) => {
+      const data = createEmptyReaderData();
+      for (let i = 0; i < MAX_DELETED_RECORDS + 12; i++) {
+        const id = String(i);
+        data.history[`nodeseek:${id}`] = { topic: { ...topic, id }, savedAt: at };
+      }
+      const keys = Object.keys(data.history).sort();
+      if (type === 'delete') keys.reverse();
+      const older = '2026-09-09T00:00:00.000Z';
+      const newer = '2026-09-11T00:00:00.000Z';
+      const existing = keys.at(-1)!;
+      data.deletedRecords.history = { 'v2ex:old': older, 'v2ex:recent': newer, [existing]: older, 'linuxdo:tie': at };
+      seed(data);
+      const store = await reopen();
+      await store.loadReaderState();
+      harness.queries = [];
+      const change = await store.commitReaderCommand(
+        type === 'delete' ? { type, collection: 'history', keys: ['missing', ...keys, keys[0]!], at } : { type, at }
+      );
+      expect(harness.queries.length).toBeLessThanOrEqual(30);
+      expect(change.membership.map(({ key }) => key)).toEqual(keys);
+      const saved: ReaderData = JSON.parse(await (await reopen()).exportReaderDataBackup());
+      const markers = saved.deletedRecords.history;
+      expect(Object.keys(markers)).toEqual([
+        'v2ex:recent',
+        existing,
+        'linuxdo:tie',
+        ...keys.slice(0, MAX_DELETED_RECORDS - 3)
+      ]);
+      expect(markers['v2ex:recent']).toBe(newer);
+      expect(markers[existing]).toBe(at);
+      expect(inspect<{ bytes: number }>('SELECT bytes FROM reader_meta').bytes).toBe(
+        Buffer.byteLength(JSON.stringify(saved))
+      );
+    }
+  );
 
   it('rolls back a failed bulk deletion and preserves duplicate, missing and existing tombstone semantics', async () => {
     const data = createEmptyReaderData();
@@ -1182,6 +1230,33 @@ describe('reader data storage authority', () => {
       expect((await (await reopen()).loadReaderState()).counts.followedUsers).toBe(1);
     }
   );
+
+  it('rolls back and retries private-topic cleanup across batches of followed users', async () => {
+    const data = createEmptyReaderData();
+    const ids = Array.from({ length: 151 }, (_, index) => `reader${index}`);
+    for (const id of ids) {
+      data.followedUsers[`linuxdo:${id}`] = {
+        user: { source: 'linuxdo', id, username: id, url: `/u/${id}`, topics: [privateRecord.topic] },
+        followedAt: at
+      };
+    }
+    await seedPrivateRecord(data);
+    const last = () => inspect("SELECT value, ordinal, bytes FROM reader_records WHERE key='linuxdo:reader150'");
+    const before = last();
+    const store = await reopen();
+    harness.fail.push('UPDATE reader_meta SET bytes');
+    await expect(store.loadReaderState()).rejects.toThrow('injected storage failure');
+    expect(last()).toEqual(before);
+    expect(inspect('PRAGMA user_version')).toEqual({ user_version: 1 });
+
+    harness.queries = [];
+    expect((await store.loadReaderState()).counts.followedUsers).toBe(ids.length);
+    expect(harness.queries.filter((sql) => /UPDATE reader_records/.test(sql))).toHaveLength(2);
+    const saved: ReaderData = JSON.parse(await store.exportReaderDataBackup());
+    const users = Object.values(saved.followedUsers).map((record) => record.user);
+    expect(users.map((user) => user.id)).toEqual(ids);
+    expect(users.every((user) => user.topics.length === 0)).toBe(true);
+  });
 
   it('excludes all copies of a private topic while following a user and removes a matching local favorite during backup restore', async () => {
     const store = await reopen();
@@ -1930,6 +2005,21 @@ describe('reader data storage authority', () => {
     expect(harness.queries.filter((sql) => /\bvalue\b|json_valid|json_type/i.test(sql))).toEqual([]);
   });
 
+  it('checks backup counts in a single record scan and refuses to merge over a count mismatch', async () => {
+    const store = await reopen();
+    await store.commitReaderCommand({ type: 'visit', topic, at });
+    harness.queries = [];
+    const backup = await store.exportReaderDataBackup();
+    expect(harness.queries.filter((sql) => /FROM reader_records\b/.test(sql))).toHaveLength(1);
+
+    const db = harness.connections[0]!;
+    db.exec("UPDATE reader_counts SET records=0 WHERE kind='history'");
+    const before = db.prepare('SELECT total_changes() AS n').get();
+    await expect(store.exportReaderDataBackup()).rejects.toThrow('数量核对失败');
+    await expect(store.importReaderDataBackup(backup)).rejects.toThrow('数量核对失败');
+    expect(db.prepare('SELECT total_changes() AS n').get()).toEqual(before);
+  });
+
   it('reads the unfiltered first page in a single query without counting records', async () => {
     const store = await reopen();
     await store.loadReaderState();
@@ -1985,6 +2075,35 @@ describe('reader data storage authority', () => {
     expect(harness.queries).toHaveLength(3); // BEGIN, page, COMMIT.
   });
 
+  it('merges category keys and legacy labels once in cursor order across both indexes', async () => {
+    const data = createEmptyReaderData();
+    const category = 'nodeseek:dev';
+    const ids = Array.from({ length: 55 }, (_, i) => String(i));
+    for (const [i, id] of ids.entries()) {
+      const item = {
+        ...topic,
+        id,
+        categoryId: i % 3 === 0 ? 'other' : 'dev',
+        category: i % 3 === 1 ? 'Dev' : category
+      };
+      data.history[topicKey(item)] = { topic: item, savedAt: i < 52 ? at : '2025-01-01T00:00:00Z' };
+    }
+    data.history['linuxdo:1'] = { topic: { ...topic, source: 'linuxdo', category }, savedAt: at };
+    seed(data);
+    const store = await reopen();
+    const request = { collection: 'history', sources: ['nodeseek'], source: 'all', category } as const;
+    const first = await store.queryReaderPage(request);
+    const next = await store.queryReaderPage({ ...request, after: first.next });
+    expect([...first.records, ...next.records].map((record) => 'topic' in record && record.topic.id)).toEqual(ids);
+    expect(next.next).toBeUndefined();
+    const plan = harness.pagePlans.at(-1)!;
+    for (const index of ['reader_category_order', 'reader_category_label']) {
+      expect(plan.some((detail) => detail.includes(index) && detail.includes('time=? AND ordinal>?'))).toBe(true);
+      expect(plan.some((detail) => detail.includes(index) && detail.includes('time<?'))).toBe(true);
+    }
+    await expect(store.queryReaderPage({ ...request, source: 'linuxdo' })).resolves.toEqual({ records: [] });
+  });
+
   it('updates history and existing favorite summary atomically while preserving favorite time', async () => {
     const store = await reopen();
     await store.loadReaderState();
@@ -2002,7 +2121,7 @@ describe('reader data storage authority', () => {
     expect(snapshot.favorites['nodeseek:1'].topic.replyCount).toBe(10);
   });
 
-  it('reads each prior record once per mutation, including records confirmed missing', async () => {
+  it('reads prior records and deletion markers in one round trip per mutation, even when absent', async () => {
     const store = await reopen();
     await store.loadReaderState();
     const user: UserDetails = {
@@ -2011,24 +2130,24 @@ describe('reader data storage authority', () => {
       username: 'alice',
       url: 'https://www.nodeseek.com/space/1'
     };
-    const commands: { command: ReaderCommand; reads: number }[] = [
-      { command: { type: 'favorite', topic, enabled: true, at }, reads: 3 },
-      { command: { type: 'follow', user, enabled: true, at }, reads: 2 },
-      { command: { type: 'visit', topic, at }, reads: 3 },
-      { command: { type: 'topic-summary', topic: { ...topic, replyCount: 10 } }, reads: 2 },
-      { command: { type: 'favorite', topic, enabled: false, at }, reads: 2 },
-      { command: { type: 'follow', user, enabled: false, at }, reads: 2 },
-      { command: { type: 'favorite', topic, enabled: false, at }, reads: 1 },
-      { command: { type: 'follow', user, enabled: false, at }, reads: 1 },
-      { command: { type: 'favorite', topic, enabled: true, at }, reads: 3 },
-      { command: { type: 'follow', user, enabled: true, at }, reads: 2 },
-      { command: { type: 'visit', topic, at }, reads: 3 }
+    const commands: ReaderCommand[] = [
+      { type: 'favorite', topic, enabled: true, at },
+      { type: 'follow', user, enabled: true, at },
+      { type: 'visit', topic, at },
+      { type: 'topic-summary', topic: { ...topic, replyCount: 10 } },
+      { type: 'favorite', topic, enabled: false, at },
+      { type: 'follow', user, enabled: false, at },
+      { type: 'favorite', topic, enabled: false, at },
+      { type: 'follow', user, enabled: false, at },
+      { type: 'favorite', topic, enabled: true, at },
+      { type: 'follow', user, enabled: true, at },
+      { type: 'visit', topic, at }
     ];
-    for (const { command, reads } of commands) {
+    for (const command of commands) {
       harness.queries = [];
       await store.commitReaderCommand(command);
       const recordReads = harness.queries.filter((sql) => /^SELECT\b.*\bFROM reader_(?:records|deleted)\b/is.test(sql));
-      expect(recordReads).toHaveLength(reads);
+      expect(recordReads).toHaveLength(1);
       const snapshot = await store.exportReaderDataBackup();
       expect(inspect<{ bytes: number }>('SELECT bytes FROM reader_meta').bytes).toBe(Buffer.byteLength(snapshot));
     }
@@ -2190,13 +2309,17 @@ describe('reader data storage authority', () => {
       data.history[topicKey(item)] = { topic: item, savedAt: at };
     }
     data.deletedRecords.favorites['v2ex:7'] = at;
+    data.deletedRecords.favorites['v2ex:测试"\\😀'] = at;
     await store.importReaderDataBackup(JSON.stringify(data));
     const backup = await store.exportReaderDataBackup();
     const db = harness.connections[0]!;
     const changes = () => Number(db.prepare('SELECT total_changes() AS n').get()!.n);
     const before = changes();
+    harness.queries = [];
     await store.importReaderDataBackup(backup);
     expect(changes() - before).toBe(0);
+    // One metadata row for the merge and one for the resulting membership.
+    expect(harness.queries.filter((sql) => /FROM reader_meta\b/.test(sql)).length).toBeLessThanOrEqual(2);
 
     const incoming: ReaderData = JSON.parse(backup);
     incoming.history['nodeseek:70']!.savedAt = '2026-09-11T00:00:00.000Z';

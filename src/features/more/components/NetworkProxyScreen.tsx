@@ -1,6 +1,6 @@
 import { AppTextInput as TextInput } from '@/ui/controls/InputControls';
 import { recordUserInteraction } from '@/platform/network/userPresence';
-import type { MoreStyles } from '../styles';
+import type { MoreScreenStyles } from '../styles';
 import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { NavigationContext } from '@react-navigation/native';
 import {
@@ -103,7 +103,7 @@ export function NetworkProxyScreen({
   applyStatus: string;
   confirmedState?: NetworkProxyState;
   proxyState: NetworkProxyState;
-  styles: MoreStyles;
+  styles: MoreScreenStyles;
   theme: ReaderTheme;
   onClose: () => void;
   onDeleteProfile: (id: string) => Promise<void>;
@@ -559,7 +559,7 @@ function ProxyInput({
   placeholder?: string;
   secureTextEntry?: boolean;
   style?: object;
-  styles: MoreStyles;
+  styles: MoreScreenStyles;
   theme: ReaderTheme;
   value: string;
   onChangeText: (value: string) => void;

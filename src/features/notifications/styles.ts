@@ -1,7 +1,7 @@
 import { StyleSheet } from 'react-native';
 import {
   createReaderFontSizer,
-  createUiFontSizer,
+  createUiTypography,
   readerRadii,
   type ReaderStyleSettings,
   alphaColor,
@@ -14,8 +14,7 @@ import {
 export function createNotificationStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
   const fontFamily = fontFamilyValue(settings.fontFamily);
   const scaled = createReaderFontSizer(settings);
-  const uiFontSize = createUiFontSizer(settings);
-  const uiFontFamily = fontFamilyValue(settings.uiFontFamily);
+  const ui = createUiTypography(settings);
   return StyleSheet.create({
     screen: { flex: 1, backgroundColor: theme.surface },
     listContent: { flexGrow: 1, backgroundColor: theme.surface, paddingBottom: 24 },
@@ -40,12 +39,10 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
     unreadControl: { minHeight: 44, alignItems: 'center', flexDirection: 'row', gap: 7 },
 
     controlLabel: {
-      color: theme.ink,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(13), uiFontSize(20)),
+      ...ui.text(theme.ink, 13, 20),
       fontWeight: '500'
     },
-    controlMeta: { color: theme.muted, fontFamily: uiFontFamily, ...textSizeStyle(uiFontSize(11), uiFontSize(16)) },
+    controlMeta: ui.text(theme.muted, 11, 16),
     sourceNotice: {
       gap: 6,
       borderBottomColor: theme.line,
@@ -55,9 +52,7 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
     },
     noticeGroup: { marginHorizontal: 16, marginTop: 12, marginBottom: 8 },
     noticeTitle: {
-      color: theme.ink,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(16)),
+      ...ui.text(theme.ink, 16),
       fontWeight: '600',
       marginBottom: 4
     },
@@ -72,14 +67,12 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
     },
     noticeCopy: { flex: 1, minWidth: 0, gap: 3 },
     noticeSite: {
-      color: theme.ink,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(14), uiFontSize(20)),
+      ...ui.text(theme.ink, 14, 20),
       fontWeight: '500'
     },
     sourceErrorText: { flex: 1 },
-    noticeText: { color: theme.muted, fontFamily: uiFontFamily, ...textSizeStyle(uiFontSize(12), uiFontSize(18)) },
-    errorText: { color: theme.danger, fontFamily: uiFontFamily, ...textSizeStyle(uiFontSize(12), uiFontSize(18)) },
+    noticeText: ui.text(theme.muted, 12, 18),
+    errorText: ui.text(theme.danger, 12, 18),
     row: {
       minHeight: 78,
       alignItems: 'flex-start',
@@ -102,35 +95,27 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
     actorRow: { alignItems: 'center', flexDirection: 'row', gap: 6 },
     actorText: {
       flex: 1,
-      color: theme.ink,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(13), uiFontSize(18))
+      ...ui.text(theme.ink, 13, 18)
     },
     actorName: { fontWeight: '500' },
     actionText: { color: theme.muted, fontWeight: '400' },
     unreadLabel: {
-      color: theme.primary,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(11), uiFontSize(16)),
+      ...ui.text(theme.primary, 11, 16),
       fontWeight: '600'
     },
     title: { color: theme.ink, fontFamily, ...textSizeStyle(scaled(15), scaled(22)), fontWeight: '500' },
     titleUnread: { fontWeight: '600' },
     preview: { color: theme.muted, fontFamily, ...textSizeStyle(scaled(13), scaled(20)) },
-    meta: { color: theme.muted, fontFamily: uiFontFamily, ...textSizeStyle(uiFontSize(11), uiFontSize(16)) },
+    meta: ui.text(theme.muted, 11, 16),
     centeredState: { alignItems: 'center', gap: 10, paddingHorizontal: 28, paddingVertical: 40 },
     stateActions: { alignItems: 'center', justifyContent: 'center', flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
     stateTitle: {
-      color: theme.ink,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(15)),
+      ...ui.text(theme.ink, 15),
       fontWeight: '600',
       textAlign: 'center'
     },
     stateText: {
-      color: theme.muted,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(13), uiFontSize(20)),
+      ...ui.text(theme.muted, 13, 20),
       textAlign: 'center'
     },
     footer: { minHeight: 56, alignItems: 'center', justifyContent: 'center', gap: 8, padding: 12 },
@@ -160,12 +145,10 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
     },
     settingBody: { flex: 1, minWidth: 0, gap: 2 },
     settingLabel: {
-      color: theme.ink,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(15), uiFontSize(21)),
+      ...ui.text(theme.ink, 15, 21),
       fontWeight: '600'
     },
-    settingMeta: { color: theme.muted, fontFamily: uiFontFamily, ...textSizeStyle(uiFontSize(12), uiFontSize(18)) },
+    settingMeta: ui.text(theme.muted, 12, 18),
     permissionBox: {
       gap: 8,
       backgroundColor: theme.surface2,
@@ -188,9 +171,7 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
     },
     conversationContextText: {
       flex: 1,
-      color: theme.muted,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(11), uiFontSize(16))
+      ...ui.text(theme.muted, 11, 16)
     },
     conversationOriginal: {
       gap: 6,
@@ -213,13 +194,11 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
     detailActorRow: { minHeight: 48, alignItems: 'center', flexDirection: 'row', gap: 10 },
     detailActorBody: { flex: 1, minWidth: 0, gap: 1 },
     detailActorName: {
-      color: theme.ink,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(13), uiFontSize(19)),
+      ...ui.text(theme.ink, 13, 19),
       fontWeight: '600'
     },
     detailTitle: { color: theme.ink, fontFamily, ...textSizeStyle(scaled(18), scaled(26)), fontWeight: '700' },
-    detailMeta: { color: theme.muted, fontFamily: uiFontFamily, ...textSizeStyle(uiFontSize(12), uiFontSize(18)) },
+    detailMeta: ui.text(theme.muted, 12, 18),
     detailBody: {
       color: theme.ink,
       fontFamily,
@@ -247,16 +226,12 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
     noticeReplyAction: { backgroundColor: theme.primarySoft },
     noticeActionLabel: {
       flexShrink: 1,
-      color: theme.ink,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(12), uiFontSize(18)),
+      ...ui.text(theme.ink, 12, 18),
       fontWeight: '600'
     },
     noticeReplyActionLabel: { color: theme.dark ? theme.primary : theme.primaryStrong },
     conversationNotice: {
-      color: theme.muted,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(12), uiFontSize(18)),
+      ...ui.text(theme.muted, 12, 18),
       textAlign: 'center'
     },
     detailViewport: { flex: 1 },
@@ -304,16 +279,10 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
     messageMetaUnknown: { justifyContent: 'center' },
     messageAuthor: {
       flexShrink: 1,
-      color: theme.muted,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(11), uiFontSize(16)),
+      ...ui.text(theme.muted, 11, 16),
       fontWeight: '500'
     },
-    messageMetaText: {
-      color: theme.muted,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(11), uiFontSize(16))
-    },
+    messageMetaText: ui.text(theme.muted, 11, 16),
     messageBody: {
       color: theme.ink,
       fontFamily,
@@ -342,9 +311,7 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
     replyLauncherBody: { flex: 1, minWidth: 0, alignItems: 'center', flexDirection: 'row', gap: 8 },
     replyLauncherTitle: {
       flex: 1,
-      color: theme.muted,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(14), uiFontSize(20))
+      ...ui.text(theme.muted, 14, 20)
     },
     replyLauncherDraftText: {
       color: theme.ink
@@ -352,18 +319,14 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
     replyLauncherBadge: {
       backgroundColor: theme.primarySoft,
       borderRadius: readerRadii.badge,
-      color: theme.primary,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(11), uiFontSize(16)),
+      ...ui.text(theme.primary, 11, 16),
       fontWeight: '600',
       overflow: 'hidden',
       paddingHorizontal: 6,
       paddingVertical: 2
     },
     replyDisabledReason: {
-      color: theme.muted,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(uiFontSize(11), uiFontSize(16)),
+      ...ui.text(theme.muted, 11, 16),
       marginTop: 5
     },
     readFailure: {

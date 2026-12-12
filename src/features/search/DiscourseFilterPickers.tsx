@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { skipToken, useQuery } from '@tanstack/react-query';
+import { skipToken, useQuery, type QueryKey } from '@tanstack/react-query';
 import { Text, View } from 'react-native';
 import type { DiscourseTagOption, DiscourseUserOption } from '@/domain/forum/models';
 import type { DiscourseSource } from '@/domain/forum/sourceCatalog';
@@ -22,7 +22,7 @@ type SearchUserCandidatesRequest = {
   term: string;
 };
 
-type CandidateReads = {
+export type CandidateReads = {
   sessionEpochs: ForumSessionEpochs;
   readPlanScopes: { tags: string; users: string };
   searchDiscourseTags: (
@@ -32,6 +32,19 @@ type CandidateReads = {
     options: SearchUserCandidatesRequest & { signal?: AbortSignal }
   ) => Promise<DiscourseUserOption[]>;
 };
+
+function useCandidateQuery<Request extends object, Item>(
+  queryKey: QueryKey,
+  request: Request | null,
+  search: (options: Request & { signal: AbortSignal }) => Promise<Item[]>
+) {
+  const query = useQuery({
+    queryKey,
+    subscribed: request !== null,
+    queryFn: request ? ({ signal }) => search({ ...request, signal }) : skipToken
+  });
+  return { error: query.isError, loading: query.isFetching, options: query.data || [], retry: query.refetch };
+}
 
 export function useSearchCandidateQueries({
   sessionEpochs,
@@ -60,31 +73,9 @@ export function useSearchCandidateQueries({
     source: userRequest?.source || 'linuxdo',
     term: userRequest?.term || ''
   });
-  const tagCandidatesQuery = useQuery<DiscourseTagOption[]>({
-    queryKey: tagQueryKey,
-    subscribed: enabled && tagRequest !== null,
-    queryFn: enabled && tagRequest ? ({ signal }) => searchDiscourseTags({ ...tagRequest, signal }) : skipToken
-  });
-  const userCandidatesQuery = useQuery<DiscourseUserOption[]>({
-    queryKey: userQueryKey,
-    subscribed: enabled && userRequest !== null,
-    queryFn: enabled && userRequest ? ({ signal }) => searchDiscourseUsers({ ...userRequest, signal }) : skipToken
-  });
-
-  return {
-    tags: {
-      error: tagCandidatesQuery.isError,
-      loading: tagCandidatesQuery.isFetching,
-      options: tagCandidatesQuery.data || [],
-      retry: tagCandidatesQuery.refetch
-    },
-    users: {
-      error: userCandidatesQuery.isError,
-      loading: userCandidatesQuery.isFetching,
-      options: userCandidatesQuery.data || [],
-      retry: userCandidatesQuery.refetch
-    }
-  };
+  const tags = useCandidateQuery(tagQueryKey, enabled ? tagRequest : null, searchDiscourseTags);
+  const users = useCandidateQuery(userQueryKey, enabled ? userRequest : null, searchDiscourseUsers);
+  return { tags, users };
 }
 
 export function useDiscourseFilterPickers({

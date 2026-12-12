@@ -1,9 +1,10 @@
+import type { LinuxDoTemplate } from '@/domain/forum/topicComposer';
 import type { LinuxDoPollCapabilities } from '@/domain/forum/linuxDoPoll';
 
 type Work = { kind: 'idle' } | { kind: 'pending'; request: Promise<unknown> } | { kind: 'retired' };
 type PollResult =
   { kind: 'empty' } | { kind: 'loaded'; value: LinuxDoPollCapabilities } | { kind: 'failed'; error: string };
-type PollSnapshot = Readonly<{ value: LinuxDoPollCapabilities | null; busy: boolean; error: string }>;
+export type PollSnapshot = Readonly<{ value: LinuxDoPollCapabilities | null; busy: boolean; error: string }>;
 
 export function createEditorPollCapabilities() {
   let work: Work = { kind: 'idle' };
@@ -49,12 +50,11 @@ export function createEditorPollCapabilities() {
   };
 }
 
-type Template = { id: string; title: string; content: string };
-type TemplateSnapshot = Readonly<{ templates: Template[]; busy: boolean }>;
+type TemplateSnapshot = Readonly<{ templates: LinuxDoTemplate[]; busy: boolean }>;
 
 export function createEditorTemplateCatalog() {
   let work: Work = { kind: 'idle' };
-  let templates: Template[] = [];
+  let templates: LinuxDoTemplate[] = [];
   let snapshot: TemplateSnapshot = { templates, busy: false };
   const owns = (request: Promise<unknown>) => work.kind === 'pending' && work.request === request;
   return {
@@ -67,7 +67,7 @@ export function createEditorTemplateCatalog() {
     begin(request: Promise<unknown>) {
       work = { kind: 'pending', request };
     },
-    received(request: Promise<unknown>, next: Template[]) {
+    received(request: Promise<unknown>, next: LinuxDoTemplate[]) {
       if (owns(request)) templates = next;
     },
     settled(request: Promise<unknown>) {

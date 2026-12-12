@@ -1,4 +1,3 @@
-import type { TopicDetail } from '@/domain/forum/models';
 import type { NodeSeekStardustReceive } from '@/domain/forum/structuredComposer';
 import { nodeSeekUserIdForSession, siteSessionIdentityKey } from '@/domain/session/siteSessionState';
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
@@ -19,7 +18,6 @@ import { type NodeSeekTopicAction, nodeSeekTopicActions } from '@/sources/topicA
 import { isConfirmedNodeSeekAction } from '@/sources/topicInteractions';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useCallback, useState } from 'react';
-import { isNodeSeekActionTopic } from './actionHelpers';
 import { createStardustPayments } from './stardustPayments';
 import { confirmNodeSeekStardustPayment } from './topicActionConfirmation';
 import { HandledMutationError, isRawUnauthorized, writeDeliveryOutcome } from './topicActionDelivery';
@@ -42,7 +40,7 @@ export function useTopicStardust({
   const [stardustPayments] = useState(createStardustPayments);
   const stardustPayer = siteSessionIdentityKey(siteSessionViewModels.nodeseek);
   const stardustReadScope =
-    active && isNodeSeekActionTopic(actionTopic)
+    active && actionTopic?.source === 'nodeseek'
       ? JSON.stringify([actionTopic.id, stardustPayer, sessionEpochs.nodeseek])
       : null;
   const stardustScopeRef = useCommittedRef(stardustReadScope);
@@ -121,7 +119,7 @@ export function useTopicStardust({
       const trace = beginDiagnosticTrace('topic', 'stardust-payment', {
         ...(actionTopic ? { source: actionTopic.source } : {})
       });
-      if (!isNodeSeekActionTopic(actionTopic)) {
+      if (actionTopic?.source !== 'nodeseek') {
         finishDiagnosticTrace(trace, 'blocked', { reason: 'not_ready' });
         notify('当前主题不支持 Stardust');
         return 'failed';
@@ -142,7 +140,7 @@ export function useTopicStardust({
         outcome = 'canceled';
         throw new HandledMutationError('已取消付款', 'canceled', 'canceled');
       };
-      await executeMutation(actionTopic as TopicDetail, {
+      await executeMutation(actionTopic, {
         actionKey: 'stardust-payment',
         busy: true,
         decision: { action: 'pay' },

@@ -14,6 +14,7 @@ import { TopicComposerScreen } from './TopicComposerScreen';
 import { isCancelledError, useQueryClient } from '@tanstack/react-query';
 import type { TopicCreationSource } from '@/domain/forum/topicComposer';
 import { siteSessionIdentityKey } from '@/domain/session/siteSessionState';
+import { getQueryEntry, markQueryStale } from '@/platform/query/queryEntry';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 
@@ -75,7 +76,7 @@ export function TopicComposerRoute({ route, navigation }: NativeStackScreenProps
         topicId,
         readPlanScope: plan.cacheScope
       });
-      const topicCache = queryClient.getQueryCache().find<TopicDetail>({ queryKey: detailKey, exact: true });
+      const topicCache = getQueryEntry<TopicDetail>(queryClient, detailKey);
       const previous = topicCache?.state.data;
       if (plan.state === 'ready' && plan.lane === 'authenticated' && topicCache && previous) {
         // linux.do's settled visit observer intentionally disables automatic detail refetches.
@@ -132,8 +133,7 @@ export function TopicComposerRoute({ route, navigation }: NativeStackScreenProps
             }
           });
       }
-      if (plan.state === 'ready' && plan.lane === 'authenticated')
-        void queryClient.invalidateQueries({ queryKey: detailKey, exact: true, refetchType: 'none' });
+      if (plan.state === 'ready' && plan.lane === 'authenticated') markQueryStale(queryClient, detailKey);
       void queryClient.invalidateQueries({
         predicate: ({ queryKey }) => {
           if (queryKey[0] !== 'forum' || (queryKey[1] !== source && queryKey[1] !== 'all')) return false;

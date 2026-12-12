@@ -1,4 +1,4 @@
-import type { Reply, TopicDetail, TopicPoll } from '@/domain/forum/models';
+import type { Reply, Topic, TopicDetail, TopicPoll } from '@/domain/forum/models';
 import type { InteractionType } from '@/domain/forum/topicActionState';
 import { sourceSupportsTopicAction, type TopicActionCapability } from '@/domain/forum/sourceCatalog';
 import type { SiteSessionViewModel } from '@/domain/session/siteSessionState';
@@ -84,7 +84,7 @@ export function decideTopicAction({
   pending?: boolean;
   reply?: Reply;
   targetPresent?: boolean;
-  topic: TopicDetail | null;
+  topic: Topic | null;
 }): TopicActionDecision {
   if (!topic?.id) return { allowed: false, reason: 'missing-target' };
   if (action === 'policy' ? topic.source !== 'linuxdo' : !sourceSupportsTopicAction(topic.source, action)) {

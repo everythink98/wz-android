@@ -22,8 +22,8 @@ import type { FeedSource, Topic, UserProfile, UserReference } from '@/domain/for
 import { topicKey, type FollowedUserRecord, type TopicRecord } from '@/domain/reader/readerData';
 import { type LibraryTab } from '@/domain/forum/feed';
 import type { libraryCategoryFilterItems } from './model/libraryFilters';
-import { formatDateTime, sourceLabel } from '@/domain/forum/presentation';
-import { sourceCatalog, sourceValues, type Source } from '@/domain/forum/sourceCatalog';
+import { formatDateTime, sourceFilterItems, sourceLabel } from '@/domain/forum/presentation';
+import { sourcesInCatalogOrder, type Source } from '@/domain/forum/sourceCatalog';
 import type { TopicListItemStateSource } from '@/domain/forum/topicListItemState';
 import { type ReaderTheme } from '@/ui/theme/tokens';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
@@ -254,18 +254,8 @@ export const LibraryScreen = memo(function LibraryScreen({
     tab: 'favorites' | 'history';
     placement: ViewStyle;
   } | null>(null);
-  const enabledSourceOrderKey = enabledSources.join('|');
-  const enabledMembershipKey = sourceValues.filter((source) => enabledSources.includes(source)).join('|');
-  const sourceItems = useMemo(
-    () => [
-      { value: 'all', label: '全部' },
-      ...(enabledSourceOrderKey ? (enabledSourceOrderKey.split('|') as Source[]) : []).map((source) => ({
-        value: source,
-        label: sourceCatalog[source].label
-      }))
-    ],
-    [enabledSourceOrderKey]
-  );
+  const enabledMembershipKey = sourcesInCatalogOrder(enabledSources).join('|');
+  const sourceItems = useMemo(() => sourceFilterItems(enabledSources), [enabledSources]);
   const userRecords = followedUsers;
   const categoryLabel =
     categoryItems.find((item) => item.value === categoryFilter)?.label || categoryItems[0]?.label || '全部';

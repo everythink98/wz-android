@@ -10,7 +10,14 @@ import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnost
 import type { DiagnosticFields } from '@/platform/diagnostics/diagnosticPolicy';
 
 export const discourseReadingQueryKey = (scope: string | null) => ['linuxdo-reading', scope] as const;
+
+const MAX_BATCH_AGE_MS = 100_000;
+const MAX_BATCH_TIME_MS = 60_000;
+const MAX_FLOOR_TIME_MS = 360_000;
+const IDLE_TIMEOUT_MS = 180_000;
+const RETRY_DELAYS_MS = [5_000, 10_000, 20_000, 40_000];
 let readingBatchSequence = 0;
+
 export interface ReadingBatch {
   topicId: string;
   topicTime: number;
@@ -53,6 +60,13 @@ type RecoveryExecution = { phase: 'available' } | { phase: 'claimed' } | { phase
 type ReadingRecoveryAttempt = { batch: PendingBatch; handle: LinuxDoReadingRecovery; execution: RecoveryExecution };
 type ReadingRecoveryGate =
   { phase: 'open' } | { phase: 'paused' } | { phase: 'verification'; attempt: ReadingRecoveryAttempt };
+
+function sameFloorOrder(onscreen: ReadonlyMap<number, number>, floors: readonly number[]) {
+  if (onscreen.size !== floors.length) return false;
+  let index = 0;
+  for (const floor of onscreen.keys()) if (floors[index++] !== floor) return false;
+  return true;
+}
 
 /** Query owns observable facts; the bounded queue owns only unacknowledged increments. */
 export function createDiscourseReadingRuntime({
@@ -117,20 +131,22 @@ export function createDiscourseReadingRuntime({
       [topicId]: entry
     }));
   };
-  const pending = (topicId: string) =>
-    recoveryAttempt()?.batch.topicId === topicId ||
-    queue.some((batch) => batch.topicId === topicId) ||
-    activeFlight()?.batch.topicId === topicId ||
-    [...sessions].some((session) => session.topicId === topicId && session.pending());
   const startRequest = (): ReadingRequest => ({ scope: scope(), sequence: ++sequence, localVersion });
   const observe = (snapshots: readonly DiscourseTopicReading[], request: ReadingRequest) => {
     if (!snapshots.length || !request.scope || scope() !== request.scope || disposed) return;
     const key = discourseReadingQueryKey(request.scope);
     const current = queryClient.getQueryData<DiscourseReadingState>(key) || EMPTY_DISCOURSE_READING_STATE;
+    const pending = new Set<string>();
+    const recovery = recoveryAttempt();
+    const flight = activeFlight();
+    if (recovery) pending.add(recovery.batch.topicId);
+    if (flight) pending.add(flight.batch.topicId);
+    for (const batch of queue) pending.add(batch.topicId);
+    for (const session of sessions) if (session.pending()) pending.add(session.topicId);
     let updated: Record<string, DiscourseReadingState[string]> | undefined;
     for (const snapshot of snapshots) {
       const previous = (updated ?? current)[snapshot.topicId];
-      const next = mergeDiscourseReading(previous, snapshot, request, Boolean(pending(snapshot.topicId)));
+      const next = mergeDiscourseReading(previous, snapshot, request, pending.has(snapshot.topicId));
       if (next === previous) continue;
       updated ??= { ...current };
       updated[snapshot.topicId] = next;
@@ -175,14 +191,15 @@ export function createDiscourseReadingRuntime({
         batchAgeMs: Math.max(0, now() - batch.born),
         recovery: recovering,
         beforePost: () => {
-          if (now() - batch.born > 100000 || (recovering && !appActive)) throw deferredBatch;
+          if (now() - batch.born > MAX_BATCH_AGE_MS || (recovering && !appActive)) throw deferredBatch;
         }
       }
     );
     if (disposed || scope() !== batch.scope || controller.signal.aborted) return;
     const current = state()[batch.topicId];
     if (!current) return;
-    const highest = Math.max(current.server.lastReadPostNumber || 0, ...Object.keys(batch.timings).map(Number));
+    let highest = current.server.lastReadPostNumber || 0;
+    for (const floor of Object.keys(batch.timings)) highest = Math.max(highest, Number(floor));
     publish(batch.topicId, {
       ...current,
       visited: true,
@@ -190,12 +207,15 @@ export function createDiscourseReadingRuntime({
       requestSequence: ++sequence
     });
   };
+  const honorRetryAfter = (delay: number | undefined) => {
+    if (delay !== undefined && Number.isFinite(delay) && delay > 0)
+      sendNotBefore = Math.max(sendNotBefore, now() + delay);
+  };
   const retry = (batch: PendingBatch, error: unknown) => {
     const failure = error as { safeToRetry?: boolean; retryAfterMs?: number } | null;
-    if (failure?.safeToRetry && Number.isFinite(failure.retryAfterMs) && failure.retryAfterMs! > 0)
-      sendNotBefore = Math.max(sendNotBefore, now() + failure.retryAfterMs!);
-    const delay = [5000, 10000, 20000, 40000][batch.attempts];
-    if (failure?.safeToRetry && delay !== undefined && now() - batch.born < 100000)
+    if (failure?.safeToRetry) honorRetryAfter(failure.retryAfterMs);
+    const delay = RETRY_DELAYS_MS[batch.attempts];
+    if (failure?.safeToRetry && delay !== undefined && now() - batch.born < MAX_BATCH_AGE_MS)
       queue.push({ ...batch, attempts: batch.attempts + 1, due: now() + Math.max(delay, failure.retryAfterMs || 0) });
   };
   const requireVerification = (batch: PendingBatch, error: unknown) => {
@@ -203,7 +223,7 @@ export function createDiscourseReadingRuntime({
       kind: 'reading',
       batchId: batch.id,
       isCurrent: () => !disposed && scope() === batch.scope && recoveryAttempt() === attempt,
-      isExpired: () => now() - batch.born > 100000,
+      isExpired: () => now() - batch.born > MAX_BATCH_AGE_MS,
       cancel: () => {
         if (!ownRecovery.isCurrent()) return;
         record(batch, 'canceled');
@@ -227,12 +247,15 @@ export function createDiscourseReadingRuntime({
                 if (attempt.execution === waiting) attempt.execution = { phase: 'claimed' };
                 resolve();
               };
-              const timer = setTimeout(complete, Math.min(remaining, Math.max(0, 100001 - (now() - batch.born))));
+              const timer = setTimeout(
+                complete,
+                Math.min(remaining, Math.max(0, MAX_BATCH_AGE_MS + 1 - (now() - batch.born)))
+              );
               const waiting: RecoveryExecution = { phase: 'waiting', cancel: complete };
               attempt.execution = waiting;
             });
           if (!ownRecovery.isCurrent() || !appActive) return 'stale';
-          if (now() - batch.born > 100000) {
+          if (now() - batch.born > MAX_BATCH_AGE_MS) {
             record(batch, 'expired');
             unpause();
             pump();
@@ -251,15 +274,13 @@ export function createDiscourseReadingRuntime({
           } catch (error) {
             if (!ownRecovery.isCurrent() || controller.signal.aborted) return 'stale';
             if (error === deferredBatch) {
-              const expired = now() - batch.born > 100000;
+              const expired = now() - batch.born > MAX_BATCH_AGE_MS;
               record(batch, expired ? 'expired' : 'paused');
               if (expired) unpause();
               return 'stale';
             }
             if ((error as { reason?: string }).reason === 'cloudflare') {
-              const retryAfter = (error as { retryAfterMs?: number }).retryAfterMs;
-              if (Number.isFinite(retryAfter) && retryAfter! > 0)
-                sendNotBefore = Math.max(sendNotBefore, now() + retryAfter!);
+              honorRetryAfter((error as { retryAfterMs?: number }).retryAfterMs);
               record(batch, 'blocked');
               return 'verification-required';
             }
@@ -279,20 +300,22 @@ export function createDiscourseReadingRuntime({
     const attempt: ReadingRecoveryAttempt = { batch, handle: ownRecovery, execution: { phase: 'available' } };
     recoveryGate = { phase: 'verification', attempt };
     sessions.forEach((session) => session.foreground(false));
-    const delay = (error as { retryAfterMs?: number }).retryAfterMs;
-    if (Number.isFinite(delay) && delay! > 0) sendNotBefore = Math.max(sendNotBefore, now() + delay!);
+    honorRetryAfter((error as { retryAfterMs?: number }).retryAfterMs);
     record(batch, 'paused');
     if (appActive) onVerificationRequired?.(ownRecovery);
   };
   const pump = () => {
     clearWake();
+    if (!queue.length) return;
+    let earliest = Infinity;
     queue = queue.filter((batch) => {
-      const current = now() - batch.born <= 100000 && batch.scope === scope();
-      if (!current) record(batch, scope() !== batch.scope ? 'stale' : 'expired');
+      const current = now() - batch.born <= MAX_BATCH_AGE_MS && batch.scope === scope();
+      if (current) earliest = Math.min(earliest, batch.due);
+      else record(batch, scope() !== batch.scope ? 'stale' : 'expired');
       return current;
     });
     if (disposed || paused() || activeFlight() || (!foreground && backgroundAllowance <= 0) || !queue.length) return;
-    const nextDue = Math.max(sendNotBefore, Math.min(...queue.map((batch) => batch.due)));
+    const nextDue = Math.max(sendNotBefore, earliest);
     if (nextDue > now()) {
       if (foreground) transport = { phase: 'scheduled', timer: setTimeout(pump, Math.max(1, nextDue - now())) };
       return;
@@ -373,49 +396,47 @@ export function createDiscourseReadingRuntime({
         paused() ||
         phase !== 'active' ||
         !foreground ||
-        time - lastInteraction >= 180000 ||
+        time - lastInteraction >= IDLE_TIMEOUT_MS ||
         diff <= 0 ||
         diff > 2000
       )
         return;
-      if (topicTime && (topicTime + diff > 60000 || time - bufferStart > 60000)) seal();
-      const eligible = [...onscreen].filter(
-        ([floor, since]) => time - since >= 1000 && (totals.get(floor) || 0) < 360000
-      );
+      if (topicTime && (topicTime + diff > MAX_BATCH_TIME_MS || time - bufferStart > MAX_BATCH_TIME_MS)) seal();
+      const visible = onscreen;
+      const eligible: number[] = [];
+      for (const [floor, since] of visible) {
+        if (time - since >= 1000 && (totals.get(floor) || 0) < MAX_FLOOR_TIME_MS) eligible.push(floor);
+      }
       if (!eligible.length) return;
       if (!topicTime) bufferStart = time - diff;
-      let current = state()[topicId] || mergeDiscourseReading(undefined, { topicId }, startRequest(), false);
-      let readPosts = current.readPosts;
-      let changed = false;
-      for (const [floor, since] of eligible) {
-        const increment = Math.min(diff, time - since, 360000 - (totals.get(floor) || 0));
-        totals.set(floor, (totals.get(floor) || 0) + increment);
+      const current = state()[topicId] || mergeDiscourseReading(undefined, { topicId }, startRequest(), false);
+      let { readPosts, highestKnown } = current;
+      let nextAnchor: ReadingAnchor | undefined;
+      for (const floor of eligible) {
+        const total = totals.get(floor) || 0;
+        const increment = Math.min(diff, time - visible.get(floor)!, MAX_FLOOR_TIME_MS - total);
+        totals.set(floor, total + increment);
         timings[floor] = (timings[floor] || 0) + increment;
+        if (floor === anchor?.floor) nextAnchor = anchor;
+        highestKnown = Math.max(highestKnown, floor);
         if (!readPosts[floor]) {
           if (readPosts === current.readPosts) readPosts = { ...readPosts };
           readPosts[floor] = true;
-          changed = true;
           bufferContent = 'new';
         }
       }
       topicTime += diff;
-      const nextAnchor =
-        anchor && eligible.some(([floor]) => floor === anchor!.floor) ? anchor : { floor: eligible[0][0] };
-      if (JSON.stringify(current.anchor) !== JSON.stringify(nextAnchor)) changed = true;
-      if (changed) {
-        current = {
-          ...current,
-          readPosts,
-          anchor: nextAnchor,
-          highestKnown: Math.max(current.highestKnown, ...eligible.map(([floor]) => floor)),
-          localVersion: ++localVersion
-        };
-        publish(topicId, current);
+      nextAnchor ??= { floor: eligible[0] };
+      if (
+        readPosts !== current.readPosts ||
+        (current.anchor !== nextAnchor && JSON.stringify(current.anchor) !== JSON.stringify(nextAnchor))
+      ) {
+        publish(topicId, { ...current, readPosts, anchor: nextAnchor, highestKnown, localVersion: ++localVersion });
       }
       if (
         sealSchedule.phase === 'first' ||
         (bufferContent === 'new' && time - sealSchedule.at >= 5000) ||
-        time - bufferStart >= 60000
+        time - bufferStart >= MAX_BATCH_TIME_MS
       )
         seal();
       pump();
@@ -429,7 +450,9 @@ export function createDiscourseReadingRuntime({
     const resume = () => {
       if (phase !== 'active') return;
       lastTick = lastInteraction = now();
-      onscreen = new Map([...onscreen.keys()].map((floor) => [floor, now()]));
+      const resumed = new Map<number, number>();
+      for (const floor of onscreen.keys()) resumed.set(floor, now());
+      onscreen = resumed;
       if (foreground && !timer) timer = setInterval(tick, 1000);
     };
     const owner = {
@@ -458,13 +481,19 @@ export function createDiscourseReadingRuntime({
     sessions.add(owner);
     return {
       visible(floors, nextAnchor) {
-        const changed =
-          floors.some((floor) => !onscreen.has(floor)) || [...onscreen.keys()].some((floor) => !floors.includes(floor));
-        if (changed) tick();
-        const time = now();
+        if (sameFloorOrder(onscreen, floors)) {
+          anchor = nextAnchor;
+          return;
+        }
         const next = new Map<number, number>();
-        for (const floor of floors)
-          if (Number.isSafeInteger(floor) && floor > 0) next.set(floor, onscreen.get(floor) ?? time);
+        let entered = false;
+        floors.forEach((floor) => {
+          if (!onscreen.has(floor)) entered = true;
+          if (Number.isSafeInteger(floor) && floor > 0) next.set(floor, 0);
+        });
+        if (entered || next.size !== onscreen.size) tick();
+        const time = now();
+        for (const floor of next.keys()) next.set(floor, onscreen.get(floor) ?? time);
         onscreen = next;
         anchor = nextAnchor;
       },
@@ -482,7 +511,7 @@ export function createDiscourseReadingRuntime({
         }
       },
       interact() {
-        if (now() - lastInteraction >= 180000) lastTick = now();
+        if (now() - lastInteraction >= IDLE_TIMEOUT_MS) lastTick = now();
         lastInteraction = now();
       },
       end() {
@@ -494,6 +523,16 @@ export function createDiscourseReadingRuntime({
         sessions.delete(owner);
       }
     };
+  };
+  const stopReadingSessions = () => {
+    cancelRecoveryWait();
+    const recovery = recoveryAttempt();
+    if (recovery) record(recovery.batch, 'stale');
+    recoveryGate = { phase: 'open' };
+    sessions.forEach((session) => session.stop());
+    sessions.clear();
+    activeFlight()?.controller.abort();
+    queue = [];
   };
   return {
     state,
@@ -528,14 +567,7 @@ export function createDiscourseReadingRuntime({
     },
     sessionChanged() {
       if (scope() === currentScope) return;
-      cancelRecoveryWait();
-      const recovery = recoveryAttempt();
-      if (recovery) record(recovery.batch, 'stale');
-      recoveryGate = { phase: 'open' };
-      sessions.forEach((session) => session.stop());
-      sessions.clear();
-      activeFlight()?.controller.abort();
-      queue = [];
+      stopReadingSessions();
       sendNotBefore = 0;
       clearWake();
       if (currentScope) queryClient.removeQueries({ queryKey: discourseReadingQueryKey(currentScope), exact: true });
@@ -543,14 +575,7 @@ export function createDiscourseReadingRuntime({
     },
     dispose() {
       disposed = true;
-      cancelRecoveryWait();
-      const recovery = recoveryAttempt();
-      if (recovery) record(recovery.batch, 'stale');
-      recoveryGate = { phase: 'open' };
-      sessions.forEach((session) => session.stop());
-      sessions.clear();
-      activeFlight()?.controller.abort();
-      queue = [];
+      stopReadingSessions();
       clearWake();
     }
   };

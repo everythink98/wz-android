@@ -16,7 +16,7 @@ import { forumAccessRequirementText, sourceLabel, topicListDisplayTimeText } fro
 import { highlightTextParts } from '@/ui/text/highlight';
 import {
   createReaderFontSizer,
-  createUiFontSizer,
+  createUiTypography,
   readerRadii,
   type ReaderStyleSettings,
   sourceBadgeColorStyle,
@@ -60,9 +60,16 @@ type TopicCardProps = {
 };
 
 function topicCardPropsAreEqual(previous: TopicCardProps, next: TopicCardProps) {
+  if (previous.topic !== next.topic || previous.highlightQuery !== next.highlightQuery) return false;
+  const previousState = previous.readerState;
+  const nextState = next.readerState;
   return (
+    (previousState === nextState ||
+      (previousState.favorite === nextState.favorite &&
+        previousState.read === nextState.read &&
+        previousState.hasNewReplies === nextState.hasNewReplies &&
+        previousState.listDensity === nextState.listDensity)) &&
     previous.carouselLayout === next.carouselLayout &&
-    previous.highlightQuery === next.highlightQuery &&
     previous.hideReplyCount === next.hideReplyCount &&
     previous.matchedReplyAuthor === next.matchedReplyAuthor &&
     previous.showPinned === next.showPinned &&
@@ -70,12 +77,7 @@ function topicCardPropsAreEqual(previous: TopicCardProps, next: TopicCardProps) 
     previous.renderTrailingAction === next.renderTrailingAction &&
     previous.scene === next.scene &&
     previous.onOpenTopic === next.onOpenTopic &&
-    previous.testID === next.testID &&
-    previous.readerState.favorite === next.readerState.favorite &&
-    previous.readerState.read === next.readerState.read &&
-    previous.readerState.hasNewReplies === next.readerState.hasNewReplies &&
-    previous.readerState.listDensity === next.readerState.listDensity &&
-    previous.topic === next.topic
+    previous.testID === next.testID
   );
 }
 
@@ -89,10 +91,10 @@ type HighlightedTextProps = Pick<
 };
 
 function HighlightedText({ highlightStyle, query, text, ...props }: HighlightedTextProps) {
-  const parts = useMemo(() => highlightTextParts(text, query), [query, text]);
+  const parts = useMemo(() => (query ? highlightTextParts(text, query) : null), [query, text]);
   return (
     <Text {...props}>
-      {parts.some((part) => part.highlighted)
+      {parts?.some((part) => part.highlighted)
         ? parts.map((part, index) => (
             <Text key={index} style={part.highlighted ? highlightStyle : undefined}>
               {part.text}
@@ -101,6 +103,22 @@ function HighlightedText({ highlightStyle, query, text, ...props }: HighlightedT
         : text}
     </Text>
   );
+}
+
+function topicCardTags(tags: Topic['tags'], category: string, theme: ReaderTheme) {
+  const visible: string[] = [];
+  let hidden = 0;
+  if (!tags?.length) return { visible, hidden };
+  const seen = new Set([category.toLowerCase()]);
+  for (const tag of tags) {
+    const label = tag.trim().toLowerCase();
+    if (!label || seen.has(label)) continue;
+    seen.add(label);
+    if (visible.length < TOPIC_CARD_TAG_LIMIT) visible.push(tag);
+    else hidden += 1;
+  }
+  // Hidden labels still participate in collision resolution for the visible colors.
+  return { visible, hidden, colors: visible.length ? topicTagColorStyles(tags, theme) : undefined };
 }
 
 type FirstLineCenter = { typographyKey: string; center: number };
@@ -184,17 +202,9 @@ export function TopicCard({
     .join(' · ');
   const duplicateSourceText = topic.duplicateSources?.length ? `同链：${topic.duplicateSources.join('、')}` : '';
   const category = topic.category?.trim() || '';
-  const seenTagLabels = new Set([category.toLowerCase()]);
-  const distinctTags = (topic.tags || []).filter((tag) => {
-    const label = tag.trim().toLowerCase();
-    if (seenTagLabels.has(label)) return false;
-    seenTagLabels.add(label);
-    return Boolean(label);
-  });
-  const visibleTopicTags = distinctTags.slice(0, TOPIC_CARD_TAG_LIMIT);
-  const tagColors = useMemo(() => topicTagColorStyles(topic.tags ?? [], theme), [theme, topic.tags]);
-  const hiddenTopicTagCount = distinctTags.length - visibleTopicTags.length;
+  const tags = useMemo(() => topicCardTags(topic.tags, category, theme), [category, theme, topic.tags]);
   const accessRequirementText = forumAccessRequirementText(topic.accessRequirement);
+  const sourceText = showSource ? sourceLabel(topic.source) : '';
   const time = topicListDisplayTimeText(topic);
   const pinned = showPinned && topic.pinned === true;
   const showMetadata = Boolean(
@@ -204,11 +214,11 @@ export function TopicCard({
     topic.isAiGenerated ||
     category ||
     accessRequirementText ||
-    distinctTags.length
+    tags.visible.length
   );
-  const showReplyCount = !hideReplyCount && typeof topic.replyCount === 'number';
-  const showViewCount = typeof topic.viewCount === 'number';
-  const showStats = Boolean(readerState.hasNewReplies || showReplyCount || showViewCount);
+  const replyLabel = !hideReplyCount && typeof topic.replyCount === 'number' ? `回复 ${topic.replyCount}` : '';
+  const viewLabel = typeof topic.viewCount === 'number' ? `浏览 ${topic.viewCount}` : '';
+  const showStats = Boolean(readerState.hasNewReplies || replyLabel || viewLabel);
   const trailingAction = renderTrailingAction?.(topic);
   const showExcerpt = !carouselLayout && readerState.listDensity === 'loose';
   const metadataItemStyle = carouselLayout && styles.topicCarouselMetadataItem;
@@ -217,19 +227,19 @@ export function TopicCard({
     topic.title,
     readerState.read ? '已读' : '未读',
     pinned ? '置顶' : '',
-    showSource ? sourceLabel(topic.source) : '',
+    sourceText,
     topic.isAiGenerated ? 'AI' : '',
     category,
     accessRequirementText,
-    ...visibleTopicTags,
-    hiddenTopicTagCount ? '+' + hiddenTopicTagCount : '',
+    ...tags.visible,
+    tags.hidden ? '+' + tags.hidden : '',
     showExcerpt ? topic.excerpt : '',
     authorMeta,
     time,
     duplicateSourceText,
     readerState.hasNewReplies ? '有新回复' : '',
-    showReplyCount ? '回复 ' + topic.replyCount : '',
-    showViewCount ? '浏览 ' + topic.viewCount : ''
+    replyLabel,
+    viewLabel
   ]
     .filter(Boolean)
     .join('，');
@@ -243,6 +253,22 @@ export function TopicCard({
     query: highlightQuery
   };
   const useNativeStatsIcons = Platform.OS === 'android' && scene === 'history';
+  function renderStat(icon: 'reply' | 'view', label: string) {
+    if (!label) return null;
+    const Icon = icon === 'reply' ? MessageCircle : Eye;
+    return (
+      <View style={styles.topicStatItem}>
+        {useNativeStatsIcons ? (
+          <NativeListIcon accessible={false} icon={icon} color={theme.muted} style={styles.topicStatIcon} />
+        ) : (
+          <Icon size={14} color={theme.muted} strokeWidth={1.9} accessible={false} />
+        )}
+        <Text accessibilityLabel={label} style={styles.topicStatText} numberOfLines={1}>
+          {icon === 'reply' ? topic.replyCount : topic.viewCount}
+        </Text>
+      </View>
+    );
+  }
   const footer = (
     <View style={[styles.topicFooterRow, carouselLayout?.footer]}>
       <View style={styles.topicAuthorChip}>
@@ -275,30 +301,8 @@ export function TopicCard({
               有新回复
             </Text>
           ) : null}
-          {showReplyCount ? (
-            <View style={styles.topicStatItem}>
-              {useNativeStatsIcons ? (
-                <NativeListIcon accessible={false} icon="reply" color={theme.muted} style={styles.topicStatIcon} />
-              ) : (
-                <MessageCircle size={14} color={theme.muted} strokeWidth={1.9} accessible={false} />
-              )}
-              <Text accessibilityLabel={`回复 ${topic.replyCount}`} style={styles.topicStatText} numberOfLines={1}>
-                {topic.replyCount}
-              </Text>
-            </View>
-          ) : null}
-          {showViewCount ? (
-            <View style={styles.topicStatItem}>
-              {useNativeStatsIcons ? (
-                <NativeListIcon accessible={false} icon="view" color={theme.muted} style={styles.topicStatIcon} />
-              ) : (
-                <Eye size={14} color={theme.muted} strokeWidth={1.9} accessible={false} />
-              )}
-              <Text accessibilityLabel={`浏览 ${topic.viewCount}`} style={styles.topicStatText} numberOfLines={1}>
-                {topic.viewCount}
-              </Text>
-            </View>
-          ) : null}
+          {renderStat('reply', replyLabel)}
+          {renderStat('view', viewLabel)}
         </View>
       ) : null}
     </View>
@@ -327,7 +331,7 @@ export function TopicCard({
             ) : null}
             {showSource ? (
               <Text style={[styles.topicSourceBadge, sourceBadgeColorStyle(topic.source, theme)]} numberOfLines={1}>
-                {sourceLabel(topic.source)}
+                {sourceText}
               </Text>
             ) : null}
             {topic.isAiGenerated ? (
@@ -345,8 +349,8 @@ export function TopicCard({
                 {accessRequirementText}
               </Text>
             ) : null}
-            {visibleTopicTags.map((tag, index) => {
-              const colors = tagColors(tag);
+            {tags.visible.map((tag, index) => {
+              const colors = tags.colors?.(tag);
               return (
                 <View key={getMappingKey(tag, index)} style={[styles.topicTagPill, metadataItemStyle, colors]}>
                   <Text style={[styles.topicTagText, { color: colors?.color }]} numberOfLines={1}>
@@ -355,9 +359,9 @@ export function TopicCard({
                 </View>
               );
             })}
-            {hiddenTopicTagCount ? (
+            {tags.hidden ? (
               <Text style={styles.topicTagMoreText} numberOfLines={1}>
-                +{hiddenTopicTagCount}
+                +{tags.hidden}
               </Text>
             ) : null}
           </View>
@@ -491,8 +495,9 @@ export function TopicListPlaceholder({
 }
 
 function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const fontFamily = fontFamilyValue(settings.uiFontFamily);
-  const fontSize = createUiFontSizer(settings);
+  const { size: fontSize, text } = createUiTypography(settings);
+  const badgeText = text(theme.muted, 11, 16);
+  const statText = text(theme.muted, 12, 17);
   const readingFontFamily = fontFamilyValue(settings.fontFamily);
   const readingFontSize = createReaderFontSizer(settings);
   const { padding: densityPadding, gap: densityGap } = topicListSpacing[settings.listDensity];
@@ -526,14 +531,11 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     },
     topicCarouselMetadataItem: { flexShrink: 1 },
     topicSourceBadge: {
+      ...badgeText,
       maxWidth: '100%',
       overflow: 'hidden',
       color: theme.ink,
-      fontFamily,
-      fontSize: fontSize(11),
-      fontWeight: '600',
-      includeFontPadding: false,
-      lineHeight: fontSize(16)
+      fontWeight: '600'
     },
     topicPinnedBadge: {
       flexDirection: 'row',
@@ -546,23 +548,15 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     },
     topicPinnedLabel: { color: theme.dark ? theme.primary : theme.primaryStrong },
     topicCategoryBadge: {
+      ...badgeText,
       maxWidth: '100%',
       overflow: 'hidden',
-      color: theme.muted,
-      fontFamily,
-      fontSize: fontSize(11),
-      fontWeight: '500',
-      includeFontPadding: false,
-      lineHeight: fontSize(16)
+      fontWeight: '500'
     },
     timeText: {
+      ...statText,
       flexShrink: 0,
       maxWidth: '65%',
-      color: theme.muted,
-      fontFamily,
-      fontSize: fontSize(12),
-      lineHeight: fontSize(17),
-      includeFontPadding: false,
       fontVariant: ['tabular-nums']
     },
     cardTitle: {
@@ -589,14 +583,11 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     },
     highlightText: { color: theme.dark ? theme.primary : theme.primaryStrong, fontWeight: '700' },
     topicAccessBadge: {
+      ...badgeText,
       maxWidth: '100%',
       overflow: 'hidden',
       color: theme.danger,
-      fontFamily,
-      fontSize: fontSize(11),
       fontWeight: '600',
-      includeFontPadding: false,
-      lineHeight: fontSize(16),
       backgroundColor: alphaColor(theme.danger, theme.dark ? 0.16 : 0.08),
       borderColor: alphaColor(theme.danger, 0.34),
       borderRadius: readerRadii.badge,
@@ -635,22 +626,12 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     topicAuthorTextGroup: { flex: 1, minWidth: 0, gap: 2 },
     topicByline: { alignItems: 'baseline', flexDirection: 'row', gap: 8 },
     topicAuthorName: {
+      ...text(theme.muted, 13, 18),
       flexShrink: 1,
       minWidth: 0,
-      color: theme.muted,
-      fontFamily,
-      fontSize: fontSize(13),
-      lineHeight: fontSize(18),
-      fontWeight: '500',
-      includeFontPadding: false
+      fontWeight: '500'
     },
-    topicDuplicateSources: {
-      color: theme.muted,
-      fontFamily,
-      fontSize: fontSize(12),
-      lineHeight: fontSize(17),
-      includeFontPadding: false
-    },
+    topicDuplicateSources: statText,
     topicStatGroup: {
       flexShrink: 0,
       maxWidth: '100%',
@@ -663,13 +644,9 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     topicStatItem: { flexShrink: 1, minWidth: 0, alignItems: 'center', flexDirection: 'row', gap: 4 },
     topicStatIcon: { width: 14, height: 14 },
     topicStatText: {
+      ...statText,
       flexShrink: 1,
-      color: theme.muted,
-      fontFamily,
-      fontSize: fontSize(12),
       fontWeight: '400',
-      includeFontPadding: false,
-      lineHeight: fontSize(17),
       fontVariant: ['tabular-nums']
     },
     topicTagPill: {
@@ -680,23 +657,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       paddingHorizontal: 7,
       paddingVertical: 2
     },
-    topicTagText: {
-      color: theme.muted,
-      fontFamily,
-      fontSize: fontSize(11),
-      fontWeight: '500',
-      includeFontPadding: false,
-      lineHeight: fontSize(16),
-      textAlignVertical: 'center'
-    },
-    topicTagMoreText: {
-      color: theme.muted,
-      fontFamily,
-      fontSize: fontSize(11),
-      fontWeight: '600',
-      includeFontPadding: false,
-      lineHeight: fontSize(16),
-      textAlignVertical: 'center'
-    }
+    topicTagText: { ...badgeText, fontWeight: '500', textAlignVertical: 'center' },
+    topicTagMoreText: { ...badgeText, fontWeight: '600', textAlignVertical: 'center' }
   });
 }

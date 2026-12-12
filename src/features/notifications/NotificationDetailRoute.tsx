@@ -12,7 +12,7 @@ import { focusManager, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { dispatchTopicRoute } from '@/ui/navigation/appRouteActions';
 import type { Topic, TopicLocationTarget, UserReference } from '@/domain/forum/models';
-import type { PrivateTopicTimings } from '@/domain/notifications/models';
+import type { ForumNotification, PrivateTopicTimings } from '@/domain/notifications/models';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { parseForumTopicLink } from '@/domain/forum/links';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
@@ -21,6 +21,7 @@ import { errorMessage } from '@/platform/network/errors';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { openHttpUrl } from '@/ui/navigation/openHttpUrl';
+import { getQueryEntry } from '@/platform/query/queryEntry';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import {
   captureDiscoursePolicyRead,
@@ -46,6 +47,23 @@ import {
 import { useNotificationConversationReply } from './useNotificationConversationReply';
 
 type NotificationDetailRouteProps = NativeStackScreenProps<RootStackParamList, 'NotificationDetail'>;
+
+const historyReadFailure = {
+  earlier: '更早消息读取失败',
+  later: '更新消息读取失败',
+  reset: '重新读取会话失败'
+};
+
+function notificationReplyLocation({ source, target }: ForumNotification) {
+  if (target.type !== 'topic-post') return;
+  const postId = Number(target.postId);
+  const commentId = Number.isSafeInteger(postId) && postId > 0 ? postId : undefined;
+  if (!commentId && !target.postNumber) return;
+  return topicLocationForReply(source, {
+    ...(commentId ? { commentId } : {}),
+    ...(target.postNumber ? { floor: target.postNumber } : {})
+  });
+}
 
 export function NotificationDetailRoute({ navigation, route }: NotificationDetailRouteProps) {
   const runtime = useNotificationRouteRuntime();
@@ -73,18 +91,15 @@ function EnabledNotificationDetailRoute({
   runtime
 }: NotificationDetailRouteProps & { runtime: NotificationRouteRuntimeValue }) {
   const queryClient = useQueryClient();
-  const item = route.params.notification;
-  const chatConversation = item.target.type === 'chat-channel';
-  const canMarkRead = item.target.type !== 'chat-thread';
-  const identityKey = route.params.identityKey;
+  const { notification: item, identityKey } = route.params;
+  const target = item.target;
+  const chatConversation = target.type === 'chat-channel';
+  const canMarkRead = target.type !== 'chat-thread';
   const currentIdentityKey = runtime.identityKeys[item.source];
   const replySessionEpoch = runtime.sessionEpochs[item.source];
-  const linuxDoPrivateTopic = item.source === 'linuxdo' && item.target.type === 'private-conversation';
+  const linuxDoPrivateTopic = item.source === 'linuxdo' && target.type === 'private-conversation';
   const privateTopicReceipt =
-    linuxDoPrivateTopic &&
-    !item.remoteReadId &&
-    item.target.type === 'private-conversation' &&
-    item.id === `private-topic:${item.target.conversationId}`;
+    linuxDoPrivateTopic && !item.remoteReadId && item.id === `private-topic:${target.conversationId}`;
   const canAccessSource = currentIdentityKey === identityKey && runtime.activeSources.includes(item.source);
   const accessError =
     currentIdentityKey && currentIdentityKey !== identityKey
@@ -99,14 +114,21 @@ function EnabledNotificationDetailRoute({
   const publishMark = useCallback(() => setMarkPhase(readReceipt.phase), [readReceipt]);
   const routeFocused = useIsFocused();
   const appFocused = useSyncExternalStore(focusManager.subscribe, () => focusManager.isFocused());
-  const nodeSeekConversation = item.source === 'nodeseek' && item.target.type === 'private-conversation';
+  const nodeSeekConversation = item.source === 'nodeseek' && target.type === 'private-conversation';
   const [markMessage, setMarkMessage] = useState('');
-  const detailRecoveryScopeRef = useCommittedRef({ runtime, routeFocused, itemId: item.id, source: item.source });
+  const detailScopeRef = useCommittedRef({
+    runtime,
+    routeFocused,
+    itemId: item.id,
+    source: item.source,
+    canAccessSource,
+    sessionEpoch: replySessionEpoch
+  });
   const showDetailVerification = useCallback(
     (error: unknown) => {
       if (item.source !== 'linuxdo' || !isLinuxDoCloudflareError(error)) return;
       const isCurrent = () => {
-        const scope = detailRecoveryScopeRef.current;
+        const scope = detailScopeRef.current;
         return (
           navigation.isFocused() &&
           focusManager.isFocused() &&
@@ -118,7 +140,7 @@ function EnabledNotificationDetailRoute({
       };
       if (isCurrent()) void openAccountSurface('linuxdo', errorMessage(error), { kind: 'website', isCurrent });
     },
-    [identityKey, item.id, item.source, navigation, openAccountSurface, detailRecoveryScopeRef, replySessionEpoch]
+    [identityKey, item.id, item.source, navigation, openAccountSurface, detailScopeRef, replySessionEpoch]
   );
 
   const [policyError, setPolicyError] = useState('');
@@ -127,7 +149,6 @@ function EnabledNotificationDetailRoute({
   const [historyView, setHistoryView] = useState(historyFlow.snapshot);
   const { history: messageHistory, busy: historyBusy, error: historyError } = historyView;
   const publishHistory = useCallback(() => setHistoryView(historyFlow.snapshot), [historyFlow]);
-  const historyScopeRef = useCommittedRef({ canAccessSource, routeFocused, sessionEpoch: replySessionEpoch });
   useLayoutEffect(() => {
     historyFlow.observedCommit(messageHistory);
     publishHistory();
@@ -166,7 +187,7 @@ function EnabledNotificationDetailRoute({
     return () => {
       // The observer switches its query after effects clean up. Keep any other open copy of this detail.
       queueMicrotask(() => {
-        const query = queryClient.getQueryCache().find({ queryKey: detailQueryKey, exact: true });
+        const query = getQueryEntry(queryClient, detailQueryKey);
         if (!(query?.state.error instanceof NodeSeekNotificationSearchIncomplete) || query.getObserversCount() > 0)
           return;
         if (query.state.data !== undefined) queryClient.setQueryData(detailQueryKey, query.state.data);
@@ -178,7 +199,7 @@ function EnabledNotificationDetailRoute({
   const policyAccount = item.source === 'linuxdo' ? { identityKey, sessionEpoch: replySessionEpoch } : undefined;
   const policyState = useDiscoursePolicyState(policyAccount);
   const readDetailPage = async (signal: AbortSignal, search?: NodeSeekNotificationSearchIncomplete) => {
-    const topicId = item.target.type === 'topic' || item.target.type === 'topic-post' ? item.target.topicId : undefined;
+    const topicId = target.type === 'topic' || target.type === 'topic-post' ? target.topicId : undefined;
     const observe =
       policyAccount && topicId ? captureDiscoursePolicyRead(queryClient, policyAccount, topicId, true) : undefined;
     const detail = await (linuxDoPrivateTopic
@@ -258,7 +279,7 @@ function EnabledNotificationDetailRoute({
     const intent = detailRecoveries.begin();
     if (!intent) return;
     const surfaceCurrent = () => {
-      const latest = detailRecoveryScopeRef.current;
+      const latest = detailScopeRef.current;
       return (
         detailRecoveries.current(intent) &&
         latest.itemId === item.id &&
@@ -270,9 +291,8 @@ function EnabledNotificationDetailRoute({
       );
     };
     const current = () =>
-      surfaceCurrent() && detailRecoveryScopeRef.current.runtime.sessionEpochs[item.source] === replySessionEpoch;
-    const exactCurrent = () =>
-      current() && detailRecoveryScopeRef.current.runtime.identityKeys[item.source] === identityKey;
+      surfaceCurrent() && detailScopeRef.current.runtime.sessionEpochs[item.source] === replySessionEpoch;
+    const exactCurrent = () => current() && detailScopeRef.current.runtime.identityKeys[item.source] === identityKey;
     const recovery: ReadRecovery = {
       queryKey: detailQueryKey,
       explicit: true,
@@ -307,7 +327,7 @@ function EnabledNotificationDetailRoute({
             });
             return 'stale';
           }
-          if (signal) detailRecoveryScopeRef.current.runtime.clearReadBlock(item.source, replySessionEpoch);
+          if (signal) detailScopeRef.current.runtime.clearReadBlock(item.source, replySessionEpoch);
           if (result.kind === 'failed') {
             const info = sourceErrorFromUnknown(item.source, result.error);
             runtime.reportReadError(item.source, info, replySessionEpoch);
@@ -395,59 +415,64 @@ function EnabledNotificationDetailRoute({
   const policyRecord = policy ? policyState[policy.postId] : undefined;
   const policyMarker = policyRecord?.phase === 'awaiting-readback' ? policyRecord.receipt : undefined;
   const policyBlocked = policy ? selectDiscoursePolicyWriteBlock(policyState, policy) : undefined;
-  const historyRequestCurrent = useCallback(
-    (controller: AbortController, sessionEpoch: number) =>
-      historyFlow.owns(controller) &&
-      !controller.signal.aborted &&
-      historyScopeRef.current.canAccessSource &&
-      historyScopeRef.current.routeFocused &&
-      historyScopeRef.current.sessionEpoch === sessionEpoch &&
-      focusManager.isFocused(),
-    [historyScopeRef, historyFlow]
-  );
   const loadMessageHistory = useLatestCallback(
-    async (direction: 'earlier' | 'later', tailRefresh?: NonNullable<ReturnType<typeof historyFlow.beginLater>>) => {
+    async (direction: 'earlier' | 'later' | 'reset', tailRefresh?: ReturnType<typeof historyFlow.latest>) => {
+      if (!canAccessSource || !routeFocused || !focusManager.isFocused()) return;
       const history = historyFlow.committed;
-      if (
-        !history ||
-        history.sessionEpoch !== replySessionEpoch ||
-        !canAccessSource ||
-        !routeFocused ||
-        !focusManager.isFocused()
-      )
-        return;
+      if (direction !== 'reset' && (!history || history.sessionEpoch !== replySessionEpoch)) return;
       const request =
-        tailRefresh ??
-        (direction === 'earlier'
-          ? historyFlow.beginEarlier(history.sessionEpoch)
-          : historyFlow.beginLater(history.sessionEpoch));
+        direction === 'reset'
+          ? historyFlow.beginReset()
+          : (tailRefresh ?? historyFlow.beginPage(direction, replySessionEpoch));
       if (!request) return;
-      const controller = request.controller;
+      const { controller } = request;
+      const current = () => {
+        const scope = detailScopeRef.current;
+        return (
+          historyFlow.owns(controller) &&
+          scope.canAccessSource &&
+          scope.routeFocused &&
+          scope.sessionEpoch === replySessionEpoch &&
+          focusManager.isFocused()
+        );
+      };
       publishHistory();
       try {
-        const notification = item.source === 'yaohuo' ? (detailQuery.data?.notification ?? item) : item;
-        if (direction === 'earlier') {
-          const page = await gateway.loadEarlierMessages(
-            notification,
-            request.cursor,
-            identityKey,
-            controller.signal,
-            ...((linuxDoPrivateTopic ? [history.sessionEpoch] : []) as [number?])
+        if (request.kind === 'reset') {
+          const result = await detailQuery.refetch();
+          if (!current()) return;
+          if (result.error) throw result.error;
+          if (!result.data?.messages || !result.data.messageHistory) return;
+          const { messages, messageHistory } = result.data;
+          historyFlow.receivedReset(
+            controller,
+            replySessionEpoch,
+            messages,
+            messageHistory.olderCursor,
+            messageHistory.newerCursor
           );
-          if (!historyRequestCurrent(controller, history.sessionEpoch)) return;
-          historyFlow.receivedEarlier(controller, page);
         } else {
-          const page = await gateway.loadLaterMessages(notification, request.cursor, identityKey, controller.signal);
-          if (!historyRequestCurrent(controller, history.sessionEpoch)) return;
-          historyFlow.receivedLater(controller, page);
+          const notification = item.source === 'yaohuo' ? (detailQuery.data?.notification ?? item) : item;
+          if (request.kind === 'earlier') {
+            const page = await gateway.loadEarlierMessages(
+              notification,
+              request.cursor,
+              identityKey,
+              controller.signal,
+              ...((linuxDoPrivateTopic ? [replySessionEpoch] : []) as [number?])
+            );
+            if (!current()) return;
+            historyFlow.receivedEarlier(controller, page);
+          } else {
+            const page = await gateway.loadLaterMessages(notification, request.cursor, identityKey, controller.signal);
+            if (!current()) return;
+            historyFlow.receivedLater(controller, page);
+          }
         }
         publishHistory();
       } catch (error) {
-        if (historyRequestCurrent(controller, history.sessionEpoch)) {
-          historyFlow.failed(
-            controller,
-            `${direction === 'earlier' ? '更早' : '更新'}消息读取失败：${errorMessage(error)}`
-          );
+        if (current()) {
+          historyFlow.failed(controller, `${historyReadFailure[request.kind]}：${errorMessage(error)}`);
           publishHistory();
           showDetailVerification(error);
         }
@@ -485,37 +510,6 @@ function EnabledNotificationDetailRoute({
     replySessionEpoch,
     routeFocused
   ]);
-  const resetMessageHistory = useLatestCallback(async () => {
-    if (!canAccessSource || !routeFocused || !focusManager.isFocused()) return;
-    const request = historyFlow.beginReset();
-    if (!request) return;
-    const controller = request.controller;
-    publishHistory();
-    try {
-      const result = await detailQuery.refetch();
-      if (!historyRequestCurrent(controller, replySessionEpoch)) return;
-      if (result.error) throw result.error;
-      if (result.data?.messages && result.data.messageHistory) {
-        historyFlow.receivedReset(
-          controller,
-          replySessionEpoch,
-          result.data.messages,
-          result.data.messageHistory.olderCursor,
-          result.data.messageHistory.newerCursor
-        );
-        publishHistory();
-      }
-    } catch (error) {
-      if (historyRequestCurrent(controller, replySessionEpoch)) {
-        historyFlow.failed(controller, '重新读取会话失败：' + errorMessage(error));
-        publishHistory();
-        showDetailVerification(error);
-      }
-    } finally {
-      historyFlow.finished(controller);
-      publishHistory();
-    }
-  });
   const displayDetail = useMemo(() => {
     const detail = detailQuery.data;
     return detail?.messageHistory && messageHistory?.sessionEpoch === replySessionEpoch
@@ -523,7 +517,7 @@ function EnabledNotificationDetailRoute({
           ...detail,
           messages: messageHistory.messages,
           messageHistory: {
-            olderCursor: messageHistory.olderCursor,
+            olderCursor: messageHistory.earlier.cursor,
             ...(messageHistory.later ? { newerCursor: messageHistory.later.cursor } : {})
           }
         }
@@ -725,30 +719,24 @@ function EnabledNotificationDetailRoute({
     routeFocused,
     readReceipt
   ]);
-  const fallbackTopic =
-    item.target.type === 'topic' || item.target.type === 'topic-post' ? parseForumTopicLink(item.target.url) : null;
   const detailTopic = !detailQuery.isError && detailQuery.data?.topic;
   const convertedTopic =
     canAccessSource &&
-    item.source === 'linuxdo' &&
-    item.target.type === 'private-conversation' &&
+    linuxDoPrivateTopic &&
     detailQuery.error &&
     'reason' in detailQuery.error &&
     detailQuery.error.reason === 'private-topic-now-public' &&
     'topicId' in detailQuery.error &&
-    detailQuery.error.topicId === item.target.conversationId
-      ? parseForumTopicLink(`https://linux.do/t/${item.target.conversationId}`)
+    detailQuery.error.topicId === target.conversationId
+      ? parseForumTopicLink(`https://linux.do/t/${target.conversationId}`)
       : null;
-  const targetTopic = detailTopic || convertedTopic || (fallbackTopic ? { ...fallbackTopic, title: item.title } : null);
-  const targetCommentId = item.target.type === 'topic-post' ? Number(item.target.postId) : 0;
-  const location =
-    item.target.type === 'topic-post' &&
-    ((Number.isSafeInteger(targetCommentId) && targetCommentId > 0) || item.target.postNumber)
-      ? topicLocationForReply(item.source, {
-          ...(Number.isSafeInteger(targetCommentId) && targetCommentId > 0 ? { commentId: targetCommentId } : {}),
-          ...(item.target.postNumber ? { floor: item.target.postNumber } : {})
-        })
-      : undefined;
+  const targetUrl = target.type === 'topic' || target.type === 'topic-post' ? target.url : undefined;
+  const targetTopic = useMemo(() => {
+    const resolved = detailTopic || convertedTopic;
+    if (resolved || !targetUrl) return resolved;
+    const fallback = parseForumTopicLink(targetUrl);
+    return fallback ? { ...fallback, title: item.title } : null;
+  }, [detailTopic, convertedTopic, targetUrl, item.title]);
   const openExternalUrl = useCallback(
     (url: string) => {
       if (navigation.isFocused()) return openHttpUrl(url, notify, WebBrowser.openBrowserAsync);
@@ -836,16 +824,17 @@ function EnabledNotificationDetailRoute({
   const openTopic = useLatestCallback((linkedTopic?: Topic, linkedLocation?: TopicLocationTarget) => {
     if (!navigation.isFocused()) return;
     const topic = linkedTopic || targetTopic;
-    if (topic)
-      dispatchTopicRoute(() =>
-        navigation.navigate('Topic', {
-          topic:
-            !linkedTopic && topic.source === 'linuxdo' && topic.isPrivateMessage
-              ? { ...topic, privateMessageScope: { identityKey, sessionEpoch: replySessionEpoch } }
-              : topic,
-          location: linkedTopic ? linkedLocation : location
-        })
-      );
+    if (!topic) return;
+    const location = linkedTopic ? linkedLocation : notificationReplyLocation(item);
+    dispatchTopicRoute(() =>
+      navigation.navigate('Topic', {
+        topic:
+          !linkedTopic && topic.source === 'linuxdo' && topic.isPrivateMessage
+            ? { ...topic, privateMessageScope: { identityKey, sessionEpoch: replySessionEpoch } }
+            : topic,
+        location
+      })
+    );
   });
   return (
     <>
@@ -878,7 +867,7 @@ function EnabledNotificationDetailRoute({
         historyBusy={historyBusy}
         historyError={historyError}
         onLoadEarlierMessages={
-          messageHistory?.blocked
+          messageHistory?.earlier.blocked
             ? undefined
             : () => {
                 void loadMessageHistory('earlier');
@@ -892,7 +881,7 @@ function EnabledNotificationDetailRoute({
               }
         }
         onResetMessageHistory={() => {
-          void resetMessageHistory();
+          void loadMessageHistory('reset');
         }}
         policyBusy={policyBusy}
         policyDisabled={!canAccessSource || !routeFocused || detailQuery.isError || Boolean(policyBlocked)}

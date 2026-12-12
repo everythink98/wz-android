@@ -22,6 +22,7 @@ import { createReadGateway, type ReadGateway } from '@/sources/readGateway';
 import { applyPollVoteToReplies, applyPollVoteToTopic } from '@/domain/forum/topicActionState';
 import { resolveForumReadPlan } from '@/domain/forum/readPlan';
 import { parseForumTopicLink } from '@/domain/forum/links';
+import * as quotedPosts from '@/domain/forum/quotedPosts';
 import type { RepliesResponse, Reply, TopicLocationTarget, Source, Topic, TopicDetail } from '@/domain/forum/models';
 import { createSessionReadPlan } from '../sessionReadPlan';
 import type { SessionSource } from '@/domain/forum/sourceCatalog';
@@ -72,6 +73,10 @@ type TestReadGateway = Omit<Partial<ReadGateway>, 'getTopic' | 'getReplies' | 'g
 
 type ReplyRequest = Parameters<TestGetReplies>[0];
 type NodeSeekHandoff = 'closed' | 'open' | 'resuming';
+
+function replyPageGateway(detail: TopicDetail, getReplies: TestGetReplies): TestReadGateway {
+  return { getTopic: jest.fn<TestGetTopic>(async () => detail), getReplies };
+}
 
 function nodeSeekHandoffPlan(handoff: () => NodeSeekHandoff): ReadGateway['getReadPlan'] {
   return (source, operation) =>
@@ -1077,34 +1082,39 @@ describe('topic query controller', () => {
     const bodyContent = reply.preparedContent.contentPlan.rows[0];
     if (bodyContent?.type !== 'codeBlock') throw new Error('Expected one production code block');
     const decisionFor = jest.fn(() => ({ allowed: false, reason: 'login-required' }) as const);
+    const row = { type: 'reply', key: 'comment:10', reply, replyFloor: 1, bodyContent } as const;
     const props: ComponentProps<typeof MemoizedReplyItem> = {
-      actionBusy: false,
-      bodyContent,
-      decisionFor,
-      contentWidth: 360,
-      expandedQuotes: {},
-      loadedQuotedReplies: {},
-      loadingQuotedFloors: {},
-      onTogglePollSelection: jest.fn(),
-      pollSelections: {},
-      query: '',
-      reply,
-      replyFloor: 1,
-      repliesByFloor: new Map([[1, reply]]),
-      source: 'nodeseek',
-      styles: createTopicStyles(theme, resolveReaderStyleSettings(settings)),
-      theme,
-      topicId: firstTopic.id,
-      topicStateKey: 'nodeseek:1',
-      onInteract: jest.fn(),
-      onDeleteReply: jest.fn(),
-      onEditReply: jest.fn(),
-      onLocateReply: hook.result.current.controller.locateReply,
-      onOpenTopic: jest.fn(),
-      onOpenUser: jest.fn(),
-      onReplyToFloor: commands.composer.replyToFloor,
-      onVotePoll: jest.fn(),
-      onToggleReplyQuote: hook.result.current.controller.toggleReplyQuote
+      row,
+      display: {
+        contentWidth: 360,
+        query: '',
+        source: 'nodeseek',
+        styles: createTopicStyles(theme, resolveReaderStyleSettings(settings)),
+        theme,
+        topicId: firstTopic.id,
+        topicStateKey: 'nodeseek:1'
+      },
+      actions: {
+        actionBusy: false,
+        decisionFor,
+        onTogglePollSelection: jest.fn(),
+        onInteract: jest.fn(),
+        onDeleteReply: jest.fn(),
+        onEditReply: jest.fn(),
+        onLocateReply: hook.result.current.controller.locateReply,
+        onOpenTopic: jest.fn(),
+        onOpenUser: jest.fn(),
+        onReplyToFloor: commands.composer.replyToFloor,
+        onVotePoll: jest.fn(),
+        onToggleReplyQuote: hook.result.current.controller.toggleReplyQuote
+      },
+      quotes: {
+        expandedQuotes: {},
+        loadedQuotedReplies: {},
+        loadingQuotedFloors: {},
+        repliesByFloor: new Map([[1, reply]])
+      },
+      pollSelections: {}
     };
     // The reply row checks its available actions during render.
     const control = await render(<MemoizedReplyItem {...props} />);
@@ -1114,14 +1124,11 @@ describe('topic query controller', () => {
       decisionFor.mockClear();
       for (const draft of ['first draft', 'second draft', 'third draft']) {
         await act(async () => hook.result.current.session.commands.composer.changeContent(draft));
-        await control.rerender(
-          <MemoizedReplyItem
-            {...props}
-            onLocateReply={hook.result.current.controller.locateReply}
-            onReplyToFloor={hook.result.current.session.commands.composer.replyToFloor}
-            onToggleReplyQuote={hook.result.current.controller.toggleReplyQuote}
-          />
-        );
+        const { controller, session } = hook.result.current;
+        expect(controller.locateReply).toBe(props.actions.onLocateReply);
+        expect(controller.toggleReplyQuote).toBe(props.actions.onToggleReplyQuote);
+        expect(session.commands.composer.replyToFloor).toBe(props.actions.onReplyToFloor);
+        await control.rerender(<MemoizedReplyItem {...props} />);
         expect(decisionFor).not.toHaveBeenCalled();
       }
       expect(control.getByText('original reply')).toBeTruthy();
@@ -1147,7 +1154,9 @@ describe('topic query controller', () => {
       );
       const changedBody = changed.preparedContent.contentPlan.rows[0];
       if (changedBody?.type !== 'codeBlock') throw new Error('Expected one changed code block');
-      await control.rerender(<MemoizedReplyItem {...props} reply={changed} bodyContent={changedBody} />);
+      await control.rerender(
+        <MemoizedReplyItem {...props} row={{ ...row, reply: changed, bodyContent: changedBody }} />
+      );
       expect(control.getByText('changed reply')).toBeTruthy();
       expect(decisionFor).toHaveBeenCalled();
     } finally {
@@ -3253,10 +3262,7 @@ describe('topic query controller', () => {
     };
     const getReplies = jest.fn<TestGetReplies>();
     const hook = await renderTopicController({
-      readGateway: {
-        getTopic: jest.fn<TestGetTopic>(async () => detail),
-        getReplies
-      }
+      readGateway: replyPageGateway(detail, getReplies)
     });
 
     await waitFor(() => expect(hook.result.current.controller.topicReplies).toEqual([firstReply]));
@@ -3310,10 +3316,7 @@ describe('topic query controller', () => {
       totalCount: 5
     }));
     const hook = await renderTopicController({
-      readGateway: {
-        getTopic: jest.fn<TestGetTopic>(async () => detail),
-        getReplies
-      },
+      readGateway: replyPageGateway(detail, getReplies),
       topic
     });
 
@@ -3370,10 +3373,7 @@ describe('topic query controller', () => {
     });
     const recordedEvents = captureDiagnosticEvents();
     const hook = await renderTopicController({
-      readGateway: {
-        getTopic: jest.fn<TestGetTopic>(async () => detail),
-        getReplies
-      }
+      readGateway: replyPageGateway(detail, getReplies)
     });
 
     await waitFor(() => expect(hook.result.current.controller.topicReplies.map(({ floor }) => floor)).toEqual([1, 2]));
@@ -3533,10 +3533,7 @@ describe('topic query controller', () => {
       const pendingReplies = Promise.withResolvers<RepliesResponse>();
       const getReplies = jest.fn<TestGetReplies>(() => pendingReplies.promise);
       const hook = await renderTopicController({
-        readGateway: {
-          getTopic: jest.fn<TestGetTopic>(async () => detail),
-          getReplies
-        },
+        readGateway: replyPageGateway(detail, getReplies),
         topic
       });
 
@@ -3622,10 +3619,7 @@ describe('topic query controller', () => {
       totalCount: 147
     }));
     const hook = await renderTopicController({
-      readGateway: {
-        getTopic: jest.fn<TestGetTopic>(async () => detail),
-        getReplies
-      },
+      readGateway: replyPageGateway(detail, getReplies),
       topic
     });
 
@@ -3664,10 +3658,7 @@ describe('topic query controller', () => {
         throw new Error('V2EX 回复总数已变化，无法确认完整集合');
       });
       const hook = await renderTopicController({
-        readGateway: {
-          getTopic: jest.fn<TestGetTopic>(async () => detail),
-          getReplies
-        },
+        readGateway: replyPageGateway(detail, getReplies),
         topic
       });
 
@@ -3720,10 +3711,7 @@ describe('topic query controller', () => {
         totalCount: undefined
       }));
       const hook = await renderTopicController({
-        readGateway: {
-          getTopic: jest.fn<TestGetTopic>(async () => detail),
-          getReplies
-        },
+        readGateway: replyPageGateway(detail, getReplies),
         topic
       });
 
@@ -4021,10 +4009,7 @@ describe('topic query controller', () => {
         totalCount: 45
       });
     const hook = await renderTopicController({
-      readGateway: {
-        getTopic: jest.fn<TestGetTopic>(async () => detail),
-        getReplies
-      }
+      readGateway: replyPageGateway(detail, getReplies)
     });
 
     await waitFor(() => expect(hook.result.current.controller.topicDetail).toEqual(detail));
@@ -4122,10 +4107,7 @@ describe('topic query controller', () => {
       throw new Error('offline');
     });
     const hook = await renderTopicController({
-      readGateway: {
-        getTopic: jest.fn<TestGetTopic>(async () => detail),
-        getReplies
-      }
+      readGateway: replyPageGateway(detail, getReplies)
     });
 
     await act(async () => {
@@ -4275,10 +4257,7 @@ describe('topic query controller', () => {
       nextOffset: null
     }));
     const hook = await renderTopicController({
-      readGateway: {
-        getTopic: jest.fn<TestGetTopic>(async () => detail),
-        getReplies
-      }
+      readGateway: replyPageGateway(detail, getReplies)
     });
 
     await waitFor(() => expect(hook.result.current.controller.replyHasMore).toBe(true));
@@ -4456,10 +4435,7 @@ describe('topic query controller', () => {
       throw new Error(`unexpected page ${page}`);
     });
     const hook = await renderTopicController({
-      readGateway: {
-        getTopic: jest.fn<TestGetTopic>(async () => detail),
-        getReplies
-      },
+      readGateway: replyPageGateway(detail, getReplies),
       location: { kind: 'reply', target: { floor: 155 } }
     });
 
@@ -4554,7 +4530,7 @@ describe('topic query controller', () => {
       return { items: [firstReply], currentPage: 1, hasMore: true, nextPage: 2, nextOffset: 10 };
     });
     const hook = await renderTopicController({
-      readGateway: { getTopic: jest.fn<TestGetTopic>(async () => detail), getReplies }
+      readGateway: replyPageGateway(detail, getReplies)
     });
     let request: Promise<LinuxDoReadResumeOutcome> | undefined;
     try {
@@ -4809,10 +4785,7 @@ describe('topic query controller', () => {
       nextOffset: null
     }));
     const hook = await renderTopicController({
-      readGateway: {
-        getTopic: jest.fn<TestGetTopic>(async () => detail),
-        getReplies
-      },
+      readGateway: replyPageGateway(detail, getReplies),
       location: { kind: 'reply', target: { commentId: 31 } }
     });
 
@@ -4849,7 +4822,7 @@ describe('topic query controller', () => {
         };
       });
       const hook = await renderTopicController({
-        readGateway: { getTopic: jest.fn<TestGetTopic>(async () => detail), getReplies }
+        readGateway: replyPageGateway(detail, getReplies)
       });
       await waitFor(() => expect(hook.result.current.controller.topicDetail).toEqual(detail));
       let pending: Promise<unknown> | undefined;
@@ -4925,10 +4898,7 @@ describe('topic query controller', () => {
       nextOffset: 160
     }));
     const hook = await renderTopicController({
-      readGateway: {
-        getTopic: jest.fn<TestGetTopic>(async () => detail),
-        getReplies
-      },
+      readGateway: replyPageGateway(detail, getReplies),
       topic
     });
 
@@ -4986,10 +4956,7 @@ describe('topic query controller', () => {
       throw new Error('V2EX 目标楼层未找到');
     });
     const hook = await renderTopicController({
-      readGateway: {
-        getTopic: jest.fn<TestGetTopic>(async () => detail),
-        getReplies
-      },
+      readGateway: replyPageGateway(detail, getReplies),
       location: { kind: 'reply', target: { floor: 12 } },
       topic
     });
@@ -5104,10 +5071,7 @@ describe('topic query controller', () => {
     const pendingReplies = Promise.withResolvers<RepliesResponse>();
     const getReplies = jest.fn<TestGetReplies>(() => pendingReplies.promise);
     const hook = await renderTopicController({
-      readGateway: {
-        getTopic: jest.fn<TestGetTopic>(async () => detail),
-        getReplies
-      },
+      readGateway: replyPageGateway(detail, getReplies),
       location: { kind: 'reply', target: { floor: 2 } },
       topic
     });
@@ -5191,10 +5155,7 @@ describe('topic query controller', () => {
       throw new Error('来源未确认目标评论');
     });
     const hook = await renderTopicController({
-      readGateway: {
-        getTopic: jest.fn<TestGetTopic>(async () => detail),
-        getReplies
-      },
+      readGateway: replyPageGateway(detail, getReplies),
       location: { kind: 'reply', target: { floor: 99, commentId: 999 } }
     });
 
@@ -5346,10 +5307,7 @@ describe('topic query controller', () => {
     let sessionEpochs = initialForumSessionEpochs;
     const hook = await renderTopicController({
       getSessionEpochs: () => sessionEpochs,
-      readGateway: {
-        getTopic: jest.fn<TestGetTopic>(async () => detail),
-        getReplies
-      },
+      readGateway: replyPageGateway(detail, getReplies),
       location: { kind: 'reply', target: { floor: 90, commentId: 900 } },
       topic
     });
@@ -6477,6 +6435,36 @@ describe('topic query controller', () => {
       await act(() => pending.resolve(quoted));
       await second.unmount();
       await first.unmount();
+    }
+  });
+
+  it('looks through replies only to recover an expanded quote missing its request', async () => {
+    const topic = { ...firstTopic, source: 'linuxdo' as const, url: 'https://linux.do/t/1' };
+    const reference = { source: 'linuxdo' as const, topicId: '100', postNumber: 7 };
+    const restored = { ...reference, postNumber: 9 };
+    const replies = Array.from({ length: 1000 }, (_, index) => ({
+      ...firstReply,
+      floor: index + 2,
+      commentId: index + 10,
+      ...(index === 0 ? { quotedPosts: [{ reference }, { reference: restored }, { reference: restored }] } : {})
+    }));
+    const detail = { ...firstDetail, ...topic, replyCount: replies.length, replies };
+    const getReply = jest.fn<TestGetReply>(async ({ floor }) => ({ ...firstReply, floor }));
+    const readQuotes = jest.spyOn(quotedPosts, 'quotedPostsForSource');
+    try {
+      const hook = await renderTopicController({ topic, readGateway: { getTopic: async () => detail, getReply } });
+      await waitFor(() => expect(hook.result.current.controller.topicReplies).toHaveLength(replies.length));
+      await act(() => hook.result.current.controller.toggleReplyQuote({ replyKey: 'comment:10', reference }));
+      await waitFor(() => expect(hook.result.current.controller.loadedQuotedReplies['linuxdo:100:7']).toBeDefined());
+      expect(readQuotes).not.toHaveBeenCalled();
+
+      await act(() =>
+        hook.result.current.session.commands.quotes.changeExpanded('reply:comment:10:linuxdo:100:9:occurrence-1', true)
+      );
+      await waitFor(() => expect(hook.result.current.controller.loadedQuotedReplies['linuxdo:100:9']).toBeDefined());
+      expect(getReply.mock.calls.map(([request]) => request.floor)).toEqual([7, 9]);
+    } finally {
+      readQuotes.mockRestore();
     }
   });
 

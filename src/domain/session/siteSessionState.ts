@@ -48,23 +48,17 @@ export type SiteSessionViewModel = {
 };
 export type SiteSessionViewModels = Record<SessionSite, SiteSessionViewModel>;
 
+type SessionFacts = {
+  cookieSummary?: string[];
+  hasVerification?: boolean;
+  loggedIn?: boolean;
+  currentUser?: UserIdentity | null;
+  at?: string;
+};
+
 export type SiteSessionEvent =
-  | {
-      type: 'cookie-loaded';
-      cookieSummary?: string[];
-      hasVerification?: boolean;
-      loggedIn?: boolean;
-      currentUser?: UserIdentity | null;
-      at?: string;
-    }
-  | {
-      type: 'session-updated';
-      cookieSummary?: string[];
-      hasVerification?: boolean;
-      loggedIn?: boolean;
-      currentUser?: UserIdentity | null;
-      at?: string;
-    }
+  | ({ type: 'cookie-loaded' } & SessionFacts)
+  | ({ type: 'session-updated' } & SessionFacts)
   | { type: 'verification-required'; message?: string; at?: string }
   | { type: 'verification-started'; at?: string }
   | { type: 'authorization-started'; at?: string }
@@ -84,32 +78,18 @@ function cleanCookieSummary(cookieSummary: string[] = []) {
   return cookieSummary.map((item) => item.trim()).filter(Boolean);
 }
 
-function createSiteState(
-  site: SessionSite,
-  status: SiteSessionStatus,
-  cookieSummary: string[] = [],
-  lastVerifiedAt?: string
-): SiteSessionState {
-  return {
-    site,
-    status,
-    cookieSummary: cleanCookieSummary(cookieSummary),
-    isVerifying: status === 'verifying' || status === 'authorizing',
-    ...(lastVerifiedAt ? { lastVerifiedAt } : {})
-  };
+function anonymousSession(site: SessionSite): SiteSessionState {
+  return { site, status: 'anonymous', cookieSummary: [], isVerifying: false };
 }
 
 export function createSiteSessionStates(states?: Partial<SiteSessionStates>): SiteSessionStates {
-  return Object.fromEntries(
-    sessionSources.map((site) => [site, states?.[site] || createSiteState(site, 'anonymous')])
-  ) as SiteSessionStates;
+  const sessions = {} as SiteSessionStates;
+  for (const site of sessionSources) sessions[site] = states?.[site] || anonymousSession(site);
+  return sessions;
 }
 
 export function createAccountSessionSnapshot(site: SessionSite): AccountSessionSnapshot {
-  return {
-    ...createSiteState(site, 'anonymous'),
-    identityTrust: 'unknown'
-  };
+  return { ...anonymousSession(site), identityTrust: 'unknown' };
 }
 
 function hasValidAccountUser(session: Pick<SiteSessionState, 'currentUser' | 'site' | 'status'>) {
@@ -156,6 +136,7 @@ export function accountSessionSnapshotFromObservation(
       message: session.lastError || '账号状态缺少有效的当前用户'
     });
   }
+  let snapshot: AccountSessionSnapshot;
   if (session.status === 'logged-in') {
     const user = session.currentUser;
     const previousUser = previous.currentUser;
@@ -167,30 +148,21 @@ export function accountSessionSnapshotFromObservation(
       user.id === previousUser.id &&
       user.username === user.id &&
       previousUser.username !== user.id;
-    return {
-      ...session,
-      ...(knownName
-        ? {
-            currentUser: {
-              ...user,
-              username: previousUser.username,
-              displayName: previousUser.displayName || previousUser.username
-            }
-          }
-        : {}),
-      identityTrust: 'confirmed',
-      ...(previous.handoffPending ? { handoffPending: true } : {})
-    };
+    snapshot = { ...session, identityTrust: 'confirmed' };
+    if (knownName) {
+      snapshot.currentUser = {
+        ...user,
+        username: previousUser.username,
+        displayName: previousUser.displayName || previousUser.username
+      };
+    }
+  } else if (session.status === 'anonymous' || session.status === 'verified' || session.status === 'expired') {
+    snapshot = { ...session, currentUser: undefined, identityTrust: 'none' };
+  } else {
+    snapshot = { ...session, identityTrust: 'unknown' };
   }
-  if (session.status === 'anonymous' || session.status === 'verified' || session.status === 'expired') {
-    return {
-      ...session,
-      currentUser: undefined,
-      identityTrust: 'none',
-      ...(previous.handoffPending ? { handoffPending: true } : {})
-    };
-  }
-  return { ...session, identityTrust: 'unknown', ...(previous.handoffPending ? { handoffPending: true } : {}) };
+  if (previous.handoffPending) snapshot.handoffPending = true;
+  return snapshot;
 }
 
 export function accountSessionSnapshotFromEvent(
@@ -199,21 +171,17 @@ export function accountSessionSnapshotFromEvent(
 ): AccountSessionSnapshot {
   if (event.type === 'authorization-started' || event.type === 'verification-started') {
     const stage = previous.status === 'logged-in' ? previous : reduceSiteSessionState(previous, event);
-    return { ...previous, ...stage, isVerifying: true, lastError: undefined };
+    return { ...stage, identityTrust: previous.identityTrust, isVerifying: true, lastError: undefined };
   }
-  if (event.type === 'verification-required') {
-    return { ...previous, ...reduceSiteSessionState(previous, event) };
-  }
-  if (event.type === 'check-failed' || event.type === 'recovery-failed') {
+  if (event.type === 'verification-required' || event.type === 'check-failed' || event.type === 'recovery-failed') {
     return {
-      ...previous,
       ...reduceSiteSessionState(previous, event),
       identityTrust: event.type === 'check-failed' ? 'unknown' : previous.identityTrust
     };
   }
   if ((event.type === 'cookie-loaded' || event.type === 'session-updated') && event.loggedIn === undefined) {
     return {
-      ...reduceSiteSessionState(previous, { ...event, type: 'cookie-loaded' }),
+      ...stateWithObservedCredentials(previous, event),
       identityTrust: previous.identityTrust
     };
   }
@@ -223,7 +191,7 @@ export function accountSessionSnapshotFromEvent(
 }
 
 export function siteSessionStateFromEvents(site: SessionSite, events: SiteSessionEvent[]) {
-  return events.reduce<SiteSessionState>(reduceSiteSessionState, createSiteSessionStates()[site]);
+  return events.reduce<SiteSessionState>(reduceSiteSessionState, anonymousSession(site));
 }
 
 function currentUserForSite(site: SessionSite, currentUser: UserIdentity | null | undefined, loggedIn?: boolean) {
@@ -241,17 +209,8 @@ function currentUserForSite(site: SessionSite, currentUser: UserIdentity | null 
   };
 }
 
-function stateWithCookieFacts(
-  state: SiteSessionState,
-  event: {
-    cookieSummary?: string[];
-    hasVerification?: boolean;
-    loggedIn?: boolean;
-    currentUser?: UserIdentity | null;
-    at?: string;
-  }
-) {
-  const { cookieSummary, hasVerification, loggedIn, currentUser, at } = event;
+function stateWithCookieFacts(state: SiteSessionState, event: SessionFacts) {
+  const { cookieSummary, hasVerification, loggedIn = false, currentUser, at } = event;
   const nextCookieSummary = cleanCookieSummary(cookieSummary || state.cookieSummary);
   const status: SiteSessionStatus = loggedIn
     ? 'logged-in'
@@ -273,28 +232,18 @@ function stateWithCookieFacts(
     isVerifying: false,
     currentUser: nextCurrentUser,
     lastVerifiedAt: status === 'anonymous' || status === 'expired' ? state.lastVerifiedAt : at || state.lastVerifiedAt,
-    ...(status === 'expired' ? { lastError: state.lastError } : { lastError: undefined })
+    lastError: status === 'expired' ? state.lastError : undefined
   };
 }
 
-function stateWithObservedCredentials(
-  state: SiteSessionState,
-  event: {
-    cookieSummary?: string[];
-    hasVerification?: boolean;
-    at?: string;
-  }
-) {
+function stateWithObservedCredentials(state: SiteSessionState, event: SessionFacts) {
   if (state.status !== 'anonymous' && state.status !== 'verified') {
     return {
       ...state,
       cookieSummary: cleanCookieSummary(event.cookieSummary || state.cookieSummary)
     };
   }
-  return stateWithCookieFacts(state, {
-    ...event,
-    loggedIn: false
-  });
+  return stateWithCookieFacts(state, event);
 }
 
 export function reduceSiteSessionState(state: SiteSessionState, event: SiteSessionEvent): SiteSessionState {
@@ -304,35 +253,15 @@ export function reduceSiteSessionState(state: SiteSessionState, event: SiteSessi
   if (event.type === 'cookie-loaded' || event.type === 'session-updated') {
     return stateWithCookieFacts(state, event);
   }
-  if (event.type === 'verification-required') {
-    if (state.status === 'logged-in') {
-      return {
-        ...state,
-        isVerifying: false,
-        ...(event.message ? { lastError: event.message } : {})
-      };
+  if (event.type === 'verification-required' || event.type === 'verification-started') {
+    const isVerifying = event.type === 'verification-started';
+    const next = { ...state, isVerifying };
+    if (state.status !== 'logged-in') {
+      next.status = isVerifying ? 'verifying' : 'verification-required';
+      next.currentUser = undefined;
     }
-    return {
-      ...state,
-      status: 'verification-required',
-      isVerifying: false,
-      currentUser: undefined,
-      ...(event.message ? { lastError: event.message } : {})
-    };
-  }
-  if (event.type === 'verification-started') {
-    if (state.status === 'logged-in') {
-      return {
-        ...state,
-        isVerifying: true
-      };
-    }
-    return {
-      ...state,
-      status: 'verifying',
-      isVerifying: true,
-      currentUser: undefined
-    };
+    if (!isVerifying && event.message) next.lastError = event.message;
+    return next;
   }
   if (event.type === 'authorization-started') {
     return {
@@ -344,13 +273,9 @@ export function reduceSiteSessionState(state: SiteSessionState, event: SiteSessi
     };
   }
   if (event.type === 'login-expired') {
-    return {
-      ...state,
-      status: 'expired',
-      isVerifying: false,
-      currentUser: undefined,
-      ...(event.message ? { lastError: event.message } : {})
-    };
+    const expired: SiteSessionState = { ...state, status: 'expired', isVerifying: false, currentUser: undefined };
+    if (event.message) expired.lastError = event.message;
+    return expired;
   }
   if (event.type === 'check-failed' || event.type === 'recovery-failed') {
     return {
@@ -365,7 +290,7 @@ export function reduceSiteSessionState(state: SiteSessionState, event: SiteSessi
       lastError: event.message
     };
   }
-  return createSiteState(state.site, 'anonymous');
+  return anonymousSession(state.site);
 }
 
 export function isSiteVerificationReady(state: SiteSessionState) {
@@ -376,78 +301,56 @@ export function isSiteLoggedIn(state: SiteSessionState) {
   return state.status === 'logged-in';
 }
 
-function siteStatusLabel(state: SiteSessionState) {
-  if (state.status === 'logged-in') {
-    return '已登录';
-  }
-  if (state.status === 'verified') {
-    return '已验证';
-  }
-  if (state.status === 'verifying') {
-    return '验证中';
-  }
-  if (state.status === 'authorizing') {
-    return '授权中';
-  }
-  if (state.status === 'verification-required') {
-    return '需要验证';
-  }
-  if (state.status === 'expired') {
-    return '已失效';
-  }
-  return '未登录';
-}
+const statusLabels: Record<SiteSessionStatus, string> = {
+  anonymous: '未登录',
+  verified: '已验证',
+  'logged-in': '已登录',
+  'verification-required': '需要验证',
+  verifying: '验证中',
+  authorizing: '授权中',
+  expired: '已失效'
+};
 
-function siteSummaryLabel(state: SiteSessionState) {
-  const statusLabel = siteStatusLabel(state);
-  if (state.status === 'anonymous') {
-    return state.site === 'linuxdo' ? '匿名可用' : '未登录';
-  }
-  if (state.status === 'expired') {
-    return '已失效';
-  }
-  if (state.status === 'verification-required') {
-    return state.lastError || '需要验证';
-  }
-  return statusLabel;
+function sessionViewModel(
+  state: SiteSessionState,
+  access?: ReturnType<typeof accountSessionAccess>,
+  logoutPending?: true
+): SiteSessionViewModel {
+  const { status } = state;
+  const isLoggedIn = isSiteLoggedIn(state);
+  const statusLabel = Object.hasOwn(statusLabels, status) ? statusLabels[status] : statusLabels.anonymous;
+  let summaryLabel = statusLabel;
+  if (logoutPending) summaryLabel = '退出待确认';
+  else if (access?.identityTrust === 'unknown')
+    summaryLabel = state.lastError ? '本次核对失败，可重试' : '账号状态尚未核对';
+  else if (status === 'anonymous' && state.site === 'linuxdo') summaryLabel = '匿名可用';
+  else if (status === 'verification-required' && state.lastError) summaryLabel = state.lastError;
+
+  const view: SiteSessionViewModel = {
+    site: state.site,
+    status,
+    statusLabel,
+    summaryLabel,
+    cookieSummary: state.cookieSummary,
+    isVerified: isSiteVerificationReady(state),
+    isLoggedIn,
+    isVerifying: state.isVerifying,
+    canWrite: access ? access.canWrite : isLoggedIn,
+    identityTrust: access ? access.identityTrust : isLoggedIn ? 'confirmed' : 'none'
+  };
+  if (state.currentUser) view.currentUser = state.currentUser;
+  if (state.lastVerifiedAt) view.lastVerifiedAt = state.lastVerifiedAt;
+  if (state.lastError) view.lastError = state.lastError;
+  if (logoutPending) view.logoutPending = true;
+  return view;
 }
 
 export function createSiteSessionViewModel(state: SiteSessionState): SiteSessionViewModel {
-  const isLoggedIn = isSiteLoggedIn(state);
-  const isVerified = isSiteVerificationReady(state);
-  return {
-    site: state.site,
-    status: state.status,
-    statusLabel: siteStatusLabel(state),
-    summaryLabel: siteSummaryLabel(state),
-    cookieSummary: state.cookieSummary,
-    isVerified,
-    isLoggedIn,
-    isVerifying: state.isVerifying,
-    canWrite: isLoggedIn,
-    identityTrust: isLoggedIn ? 'confirmed' : 'none',
-    ...(state.currentUser ? { currentUser: state.currentUser } : {}),
-    ...(state.lastVerifiedAt ? { lastVerifiedAt: state.lastVerifiedAt } : {}),
-    ...(state.lastError ? { lastError: state.lastError } : {})
-  };
+  return sessionViewModel(state);
 }
 
 export function createAccountSessionViewModel(snapshot: AccountSessionSnapshot): SiteSessionViewModel {
-  const base = createSiteSessionViewModel(snapshot);
-  const access = accountSessionAccess(snapshot);
-  return {
-    ...base,
-    identityTrust: access.identityTrust,
-    canWrite: access.canWrite,
-    ...(snapshot.logoutPending ? { logoutPending: true as const } : {}),
-    summaryLabel: snapshot.logoutPending
-      ? '退出待确认'
-      : access.identityTrust === 'unknown'
-        ? snapshot.lastError
-          ? '本次核对失败，可重试'
-          : '账号状态尚未核对'
-        : base.summaryLabel
-  };
+  return sessionViewModel(snapshot, accountSessionAccess(snapshot), snapshot.logoutPending);
 }
 
 export function nodeSeekUserIdForSession(state: SiteSessionViewModel) {

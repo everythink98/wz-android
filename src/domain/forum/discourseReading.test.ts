@@ -22,6 +22,23 @@ describe('Discourse reading facts', () => {
       )
     ).toBeUndefined();
   });
+
+  it('skips unavailable floors and preserves the order of equally close resume targets', () => {
+    const first = { floor: 12, author: 'first', createdAt: '', contentHtml: 'a' };
+    const last = { ...first, author: 'last' };
+    const replies = [
+      { ...first, floor: 10, replyLocationConflict: 'floor' as const },
+      { ...first, floor: 11, systemAction: true },
+      { ...first, floor: 11, postType: 4 as const },
+      first,
+      { ...first, floor: 8 },
+      last
+    ];
+    expect(findReadingResumeReply(replies, 10)).toBe(first);
+    expect(findReadingResumeReply(replies, 12)).toBe(first);
+    expect(findReadingResumeReply(replies, 13)).toBe(last);
+  });
+
   it('keeps visited separate from new replies and preserves server evidence after local history is cleared', () => {
     const entry = mergeDiscourseReading(
       undefined,

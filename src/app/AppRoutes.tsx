@@ -52,40 +52,30 @@ const getNotificationSettingsRoute = () =>
   require('@/features/notifications/NotificationSettingsRoute')
     .NotificationSettingsRoute as typeof import('@/features/notifications/NotificationSettingsRoute').NotificationSettingsRoute;
 
-type NavigatorProps = ComponentProps<typeof AppNavigator>;
+type NavigatorProps = Pick<
+  ComponentProps<typeof AppNavigator>,
+  'moreBadgeState' | 'navigationTheme' | 'styles' | 'theme' | 'onReady' | 'onScreenChange' | 'onBottomTabBarLayout'
+>;
 
 export function AppRoutes({
   topicComposerRouteRuntime,
   feedRouteRuntime,
   libraryRouteRuntime,
-  moreBadgeState,
   moreRouteRuntime,
   notificationRouteRuntime,
-  navigationTheme,
   searchRouteRuntime,
-  styles,
-  theme,
   topicRouteRuntime,
   userRouteRuntime,
-  onReady,
-  onScreenChange,
-  onBottomTabBarLayout
-}: {
+  ...navigator
+}: NavigatorProps & {
   topicComposerRouteRuntime: TopicComposerRouteRuntimeValue;
   feedRouteRuntime: FeedRouteRuntimeValue;
   libraryRouteRuntime: LibraryRouteRuntimeValue;
-  moreBadgeState: NavigatorProps['moreBadgeState'];
   moreRouteRuntime: MoreRouteRuntimeValue;
   notificationRouteRuntime: NotificationRouteRuntimeValue;
-  navigationTheme: NavigatorProps['navigationTheme'];
   searchRouteRuntime: SearchRouteRuntimeValue;
-  styles: NavigatorProps['styles'];
-  theme: NavigatorProps['theme'];
   topicRouteRuntime: TopicRouteRuntimeValue;
   userRouteRuntime: UserRouteRuntimeValue;
-  onReady: NavigatorProps['onReady'];
-  onScreenChange: NavigatorProps['onScreenChange'];
-  onBottomTabBarLayout?: NavigatorProps['onBottomTabBarLayout'];
 }) {
   return (
     <TopicComposerRouteRuntimeProvider value={topicComposerRouteRuntime}>
@@ -97,8 +87,7 @@ export function AppRoutes({
                 <MoreRouteRuntimeProvider value={moreRouteRuntime}>
                   <NotificationRouteRuntimeProvider value={notificationRouteRuntime}>
                     <AppNavigator
-                      moreBadgeState={moreBadgeState}
-                      navigationTheme={navigationTheme}
+                      {...navigator}
                       FeedRouteComponent={FeedRoute}
                       getLibraryRoute={getLibraryRoute}
                       getMoreRoute={getMoreRoute}
@@ -113,11 +102,6 @@ export function AppRoutes({
                       getTopicRoute={getTopicRoute}
                       getTopicComposerRoute={getTopicComposerRoute}
                       getUserRoute={getUserRoute}
-                      styles={styles}
-                      theme={theme}
-                      onReady={onReady}
-                      onScreenChange={onScreenChange}
-                      onBottomTabBarLayout={onBottomTabBarLayout}
                     />
                   </NotificationRouteRuntimeProvider>
                 </MoreRouteRuntimeProvider>

@@ -5,16 +5,7 @@ type NativeReadNetworkModule = {
   readNetworkDiagnosticEvents?: () => Promise<unknown>;
 };
 
-type NativeReadNetworkOperation =
-  | 'install'
-  | 'request'
-  | 'rotate-read-runtime'
-  | 'cookie-response'
-  | 'cookie-request'
-  | 'cookie-persist'
-  | 'cookie-barrier';
-
-const operations = new Set<NativeReadNetworkOperation>([
+const operationNames = [
   'install',
   'request',
   'rotate-read-runtime',
@@ -22,7 +13,9 @@ const operations = new Set<NativeReadNetworkOperation>([
   'cookie-request',
   'cookie-persist',
   'cookie-barrier'
-]);
+] as const;
+type NativeReadNetworkOperation = (typeof operationNames)[number];
+const operations = new Set<string>(operationNames);
 const phases = new Set([
   'call-start',
   'request-config',
@@ -54,13 +47,6 @@ const phases = new Set([
   'drain',
   'finish'
 ]);
-const sources = new Set<Source>(sourceValues);
-const lanes = new Set(['forum', 'media']);
-const methods = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
-const addressFamilies = new Set(['ipv4', 'ipv6', 'ipv4,ipv6', 'unknown']);
-const protocols = new Set(['http/1.0', 'http/1.1', 'h2_prior_knowledge', 'h2', 'spdy/3.1', 'quic', 'unknown']);
-const proxyTypes = new Set(['direct', 'http', 'socks']);
-const tlsVersions = new Set(['TLSv1.3', 'TLSv1.2', 'TLSv1.1', 'TLSv1', 'SSLv3', 'unknown']);
 const outcomes = new Set(['success', 'failure', 'canceled', 'noop', 'rollback', 'retired']);
 const eventEnums = Object.entries({
   socketFailure: new Set(['reset', 'aborted', 'closed', 'refused', 'unreachable', 'timeout', 'broken_pipe', 'other']),
@@ -122,8 +108,26 @@ const eventEnums = Object.entries({
     'network_error',
     'unknown'
   ]),
-  imageContentType: new Set(['image', 'svg', 'html', 'other', 'unknown'])
+  imageContentType: new Set(['image', 'svg', 'html', 'other', 'unknown']),
+  source: new Set<Source>(sourceValues),
+  lane: new Set(['forum', 'media']),
+  method: new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']),
+  addressFamily: new Set(['ipv4', 'ipv6', 'ipv4,ipv6', 'unknown']),
+  protocol: new Set(['http/1.0', 'http/1.1', 'h2_prior_knowledge', 'h2', 'spdy/3.1', 'quic', 'unknown']),
+  proxyType: new Set(['direct', 'http', 'socks']),
+  tlsVersion: new Set(['TLSv1.3', 'TLSv1.2', 'TLSv1.1', 'TLSv1', 'SSLv3', 'unknown'])
 });
+const booleanKeys = [
+  'hasLoginCookie',
+  'hasDiscoursePresent',
+  'loginCookieChanged',
+  'cookieBarrierBlocked',
+  'hasCfClearance',
+  'hasStoredCfClearance',
+  'isCfClearanceCurrent',
+  'isLoginCookieCurrent',
+  'didCfClearanceChange'
+] as const;
 const identityKeys = [
   'userAgentHash',
   'callId',
@@ -174,16 +178,8 @@ function closedString(value: unknown, allowed: Set<string>) {
   return typeof value === 'string' && allowed.has(value) ? value : undefined;
 }
 
-function safeCount(value: unknown) {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 1_000_000_000
-    ? value
-    : undefined;
-}
-
-function safeTimestamp(value: unknown) {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 8_640_000_000_000_000
-    ? value
-    : undefined;
+function safeCount(value: unknown, maximum = 1_000_000_000) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= maximum ? value : undefined;
 }
 
 function safeIdentity(value: unknown) {
@@ -237,13 +233,14 @@ function nativeTraceId(operation: NativeReadNetworkOperation, input: Record<stri
 export function normalizeNativeReadNetworkDiagnosticEvents(value: unknown, maximumEvents?: number) {
   if (!Array.isArray(value)) return [];
   const candidates = maximumEvents === undefined ? value : value.slice(-maximumEvents);
-  return candidates.flatMap((candidate, index) => {
-    const input = record(candidate);
-    if (!input) return [];
+  const events: Record<string, string | number | boolean>[] = [];
+  for (let index = 0; index < candidates.length; index++) {
+    const input = record(candidates[index]);
+    if (!input) continue;
     const operation = closedString(input.operation, operations) as NativeReadNetworkOperation | undefined;
     const nativePhase = closedString(input.phase, phases);
-    const timeMs = safeTimestamp(input.timeMs);
-    if (!operation || !nativePhase || timeMs === undefined) return [];
+    const timeMs = safeCount(input.timeMs, 8_640_000_000_000_000);
+    if (!operation || !nativePhase || timeMs === undefined) continue;
 
     const output: Record<string, string | number | boolean> = {
       type: 'native-read-network',
@@ -261,13 +258,6 @@ export function normalizeNativeReadNetworkDiagnosticEvents(value: unknown, maxim
       outcome: eventOutcome(operation, nativePhase, input.outcome),
       durationMs: safeCount(input.elapsedMs) || 0
     };
-    const source = closedString(input.source, sources);
-    const lane = closedString(input.lane, lanes);
-    const method = closedString(input.method, methods);
-    const addressFamily = closedString(input.addressFamily, addressFamilies);
-    const networkProtocol = closedString(input.protocol, protocols);
-    const proxyType = closedString(input.proxyType, proxyTypes);
-    const tlsVersion = closedString(input.tlsVersion, tlsVersions);
     const errorType = safeErrorType(input.errorType);
     if (typeof input.appSessionId === 'string' && /^session-[a-z0-9]{1,16}-[a-z0-9]{1,16}$/.test(input.appSessionId))
       output.appSessionId = input.appSessionId;
@@ -291,30 +281,13 @@ export function normalizeNativeReadNetworkDiagnosticEvents(value: unknown, maxim
       output.mediaRef = input.mediaRef;
     for (const [key, allowed] of eventEnums) {
       const field = closedString(input[key], allowed);
-      if (field) output[key] = field;
+      if (field) output[key === 'protocol' ? 'networkProtocol' : key] = field;
     }
-    if (source) output.source = source;
-    if (lane) output.lane = lane;
-    if (method) output.method = method;
-    if (addressFamily) output.addressFamily = addressFamily;
-    if (networkProtocol) output.networkProtocol = networkProtocol;
-    if (proxyType) output.proxyType = proxyType;
-    if (tlsVersion) output.tlsVersion = tlsVersion;
     if (errorType) output.errorType = errorType;
     const socketLocalPort = safeCount(input.socketLocalPort);
     if (socketLocalPort !== undefined && socketLocalPort >= 1 && socketLocalPort <= 65535)
       output.socketLocalPort = socketLocalPort;
-    for (const key of [
-      'hasLoginCookie',
-      'hasDiscoursePresent',
-      'loginCookieChanged',
-      'cookieBarrierBlocked',
-      'hasCfClearance',
-      'hasStoredCfClearance',
-      'isCfClearanceCurrent',
-      'isLoginCookieCurrent',
-      'didCfClearanceChange'
-    ]) {
+    for (const key of booleanKeys) {
       if (typeof input[key] === 'boolean') output[key] = input[key];
     }
     for (const key of identityKeys) {
@@ -325,8 +298,9 @@ export function normalizeNativeReadNetworkDiagnosticEvents(value: unknown, maxim
       const count = safeCount(input[key]);
       if (count !== undefined) output[key] = count;
     }
-    return [output];
-  });
+    events.push(output);
+  }
+  return events;
 }
 
 export async function readNativeReadNetworkDiagnosticLines(

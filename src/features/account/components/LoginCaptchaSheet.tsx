@@ -5,14 +5,7 @@ import { Maximize2, Minimize2, X } from 'lucide-react-native';
 import { IconButton } from '@/ui/controls/ButtonControls';
 import { AuthNoticeBox } from '@/ui/controls/FeedbackStates';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import {
-  createUiFontSizer,
-  fontFamilyValue,
-  readerRadii,
-  textSizeStyle,
-  type ReaderStyleSettings,
-  type ReaderTheme
-} from '@/ui/theme/tokens';
+import { createUiTypography, readerRadii, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
 import { CaptchaOnlyWebView, type CaptchaOnlyWebViewProps } from './CaptchaOnlyWebView';
 
 type PopupProvider = Exclude<CaptchaOnlyWebViewProps['provider'], 'turnstile'>;
@@ -24,8 +17,7 @@ const providerLabels: Record<PopupProvider, string> = {
 };
 
 function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const fontFamily = fontFamilyValue(settings.uiFontFamily);
-  const size = createUiFontSizer(settings);
+  const ui = createUiTypography(settings);
   return StyleSheet.create({
     overlay: { ...StyleSheet.absoluteFill, justifyContent: 'flex-end' },
     backdrop: { ...StyleSheet.absoluteFill, backgroundColor: 'rgba(0, 0, 0, 0.32)' },
@@ -51,8 +43,8 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     },
     expandAction: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 48, paddingRight: 8 },
     headerCopy: { flex: 1, gap: 2 },
-    title: { color: theme.ink, fontFamily, ...textSizeStyle(size(16), size(22)), fontWeight: '600' },
-    status: { color: theme.muted, fontFamily, ...textSizeStyle(size(12), size(18)) },
+    title: { ...ui.text(theme.ink, 16, 22), fontWeight: '600' },
+    status: ui.text(theme.muted, 12, 18),
     blocked: { padding: 16 }
   });
 }

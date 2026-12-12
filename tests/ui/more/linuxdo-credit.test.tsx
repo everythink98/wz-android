@@ -1,3 +1,4 @@
+import { authenticatedReadPlan } from '../../helpers/accountSessions';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook, waitFor } from '@testing-library/react-native';
 import { createQueryTestWrapper } from '../QueryTestWrapper';
@@ -38,14 +39,7 @@ async function setup(transactions = true, active = true) {
     nextPage: page === 1 ? 2 : null
   }));
   const gateway: LinuxDoCreditGateway = {
-    getReadPlan: (source, operation) => ({
-      source,
-      operation,
-      state: 'ready',
-      lane: 'authenticated',
-      transport: 'managed-session',
-      cacheScope: 'authenticated:0'
-    }),
+    getReadPlan: authenticatedReadPlan(),
     getLinuxDoCreditAccount: getAccount,
     getLinuxDoCreditTransactions: getTransactions
   };

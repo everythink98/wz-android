@@ -460,14 +460,16 @@ internal fun sha256PosterFileName(
   digest.update(keyBytes)
   digest.update(byteArrayOf(0))
   digest.update(svgBytes)
-  digest.update(ByteBuffer.allocate(4).putInt(dimensions.width).array())
-  digest.update(ByteBuffer.allocate(4).putInt(dimensions.height).array())
-  val hex = buildString(64) {
+  digest.update(ByteBuffer.allocate(8).putInt(dimensions.width).putInt(dimensions.height).array())
+  return buildString(68) {
+    val hex = "0123456789abcdef"
     for (byte in digest.digest()) {
-      append(String.format(Locale.US, "%02x", byte.toInt() and 0xff))
+      val value = byte.toInt() and 0xff
+      append(hex[value ushr 4])
+      append(hex[value and 0x0f])
     }
+    append(".png")
   }
-  return hex + ".png"
 }
 
 internal fun validCachedPosterBounds(
@@ -482,22 +484,37 @@ internal fun validCachedPosterBounds(
     width.toLong() * height.toLong() <= MAX_POSTER_PIXELS
 
 private fun validCachedPoster(file: File, expected: PosterDimensions): Boolean {
-  if (!file.isFile || file.length() <= 0L || file.length() > MAX_POSTER_CACHE_BYTES) {
-    return false
-  }
+  if (!file.isFile || file.length() !in 1L..MAX_POSTER_CACHE_BYTES) return false
   val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
   BitmapFactory.decodeFile(file.absolutePath, options)
   return options.outMimeType.equals("image/png", ignoreCase = true) &&
     validCachedPosterBounds(options.outWidth, options.outHeight, expected)
 }
 
+private fun fitsSvgPosterBudget(sizes: LongArray): Boolean {
+  if (sizes.size > MAX_POSTER_CACHE_FILES) return false
+  var available = MAX_POSTER_CACHE_BYTES
+  for (size in sizes) {
+    if (size > available) return false
+    available -= size
+  }
+  return true
+}
+
 private fun pruneSvgPosterCache(cacheDir: File, protectedName: String?) {
-  val files = cacheDir.listFiles()?.toList().orEmpty()
-  files.filter { it.isFile && it.name.endsWith(".tmp") }.forEach { it.delete() }
-  val pngFiles = files.filter { it.isFile && it.name.endsWith(".png") }
-  val entries = pngFiles.map { SvgPosterCacheEntry(it.name, it.length(), it.lastModified()) }
+  val files = cacheDir.listFiles() ?: return
+  for (file in files) {
+    if (file.name.endsWith(".tmp") && file.isFile) file.delete()
+  }
+  val posters = files.filter { it.name.endsWith(".png") && it.isFile }
+  val sizes = LongArray(posters.size) { posters[it].length() }
+  if (fitsSvgPosterBudget(sizes)) return
+
+  val entries = posters.mapIndexed { index, file ->
+    SvgPosterCacheEntry(file.name, sizes[index], file.lastModified())
+  }
   val evictions = svgPosterCacheEntriesToEvict(entries, protectedName)
-  pngFiles.filter { it.name in evictions }.forEach { it.delete() }
+  for (file in posters) if (file.name in evictions) file.delete()
 }
 
 internal fun findCachedSvgPoster(outputFile: File, valid: (File) -> Boolean): Boolean {

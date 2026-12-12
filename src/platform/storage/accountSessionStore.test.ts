@@ -357,6 +357,17 @@ describe('pending linux.do OTP auth store', () => {
       claimPendingLinuxDoOtpAuth('attempt-b', attemptB.createdAt + PENDING_LINUXDO_OTP_AUTH_TTL_MS)
     ).resolves.toBe(false);
     expect(AsyncStorage.removeItem).not.toHaveBeenCalled();
+    await expect(clearPendingLinuxDoOtpAuthIfMatch('attempt-b')).resolves.toBe(true);
+    expect(asyncStorage.__store.size).toBe(0);
+  });
+
+  it('leaves the matching attempt available when removing it fails', async () => {
+    const pending = await savePendingLinuxDoOtpAuth(makePending());
+    const failure = new Error('storage unavailable');
+    vi.mocked(AsyncStorage.removeItem).mockRejectedValueOnce(failure);
+    await expect(claimPendingLinuxDoOtpAuth(pending.attemptId, pending.createdAt)).rejects.toBe(failure);
+    await expect(loadPendingLinuxDoOtpAuth(pending.createdAt)).resolves.toEqual(pending);
+    await expect(claimPendingLinuxDoOtpAuth(pending.attemptId, pending.createdAt)).resolves.toBe(true);
   });
 
   it('conditionally clears only a matching attemptId and never deletes a newer attempt B', async () => {

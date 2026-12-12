@@ -3,6 +3,8 @@ import {
   mockDetailNavigationProps,
   mockGetDocumentAsync,
   notification,
+  notificationDetailTree,
+  detailNavigation,
   type FocusTestStackParamList,
   FocusTestStack,
   linuxDoDetailTree,
@@ -34,6 +36,34 @@ import { COMPOSER_DRAFT, createComposerTransport } from '../composerSubmissionFi
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { act, fireEvent, render, waitFor } from '../render';
 
+function replyConversation(source: 'linuxdo' | 'nodeseek', id: string): ForumNotification {
+  return {
+    ...notification,
+    source,
+    id,
+    kind: 'private-message',
+    unread: false,
+    target: { type: 'private-conversation', conversationId: '9' }
+  };
+}
+
+function conversationGatewayDefaults(notification: ForumNotification) {
+  return {
+    getCategories: jest.fn(),
+    listAllPage: jest.fn(),
+    listPage: jest.fn(),
+    loadDetail: jest.fn(async () => ({
+      notification,
+      title: '私信详情',
+      messages: [],
+      reply: { format: 'markdown' as const }
+    })),
+    markAllRead: jest.fn(),
+    markRead: jest.fn(),
+    readUnreadSnapshot: jest.fn()
+  };
+}
+
 describe('notification reply route', () => {
   it('retries the private-message emoji catalog in place and reuses its success across composer mounts', async () => {
     jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
@@ -44,14 +74,7 @@ describe('notification reply route', () => {
     });
     appQueryClient.clear();
     try {
-      const privateNotification: ForumNotification = {
-        ...notification,
-        source: 'linuxdo',
-        id: 'message:emoji-cache',
-        kind: 'private-message',
-        unread: false,
-        target: { type: 'private-conversation', conversationId: '9' }
-      };
+      const privateNotification = replyConversation('linuxdo', 'message:emoji-cache');
       const gateway = {
         loadDetail: jest.fn(async () => ({
           notification: privateNotification,
@@ -76,18 +99,7 @@ describe('notification reply route', () => {
         identitySignature: 'linuxdo:alice'
       } as NotificationRouteRuntimeValue;
       const first = await render(
-        <NotificationRouteRuntimeProvider value={runtime}>
-          <NavigationContainer>
-            <NotificationDetailRoute
-              navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-              route={{
-                key: 'notification-detail',
-                name: 'NotificationDetail',
-                params: { notification: privateNotification, identityKey: 'linuxdo:alice' }
-              }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>,
+        notificationDetailTree(runtime, { notification: privateNotification, identityKey: 'linuxdo:alice' }),
         { wrapper: QueryTestWrapper }
       );
 
@@ -110,18 +122,11 @@ describe('notification reply route', () => {
       await act(async () => jest.advanceTimersByTimeAsync(31_001));
 
       const second = await render(
-        <NotificationRouteRuntimeProvider value={runtime}>
-          <NavigationContainer>
-            <NotificationDetailRoute
-              navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-              route={{
-                key: 'notification-detail-remount',
-                name: 'NotificationDetail',
-                params: { notification: privateNotification, identityKey: 'linuxdo:alice' }
-              }}
-            />
-          </NavigationContainer>
-        </NotificationRouteRuntimeProvider>,
+        notificationDetailTree(runtime, {
+          notification: privateNotification,
+          identityKey: 'linuxdo:alice',
+          key: 'notification-detail-remount'
+        }),
         { wrapper: QueryTestWrapper }
       );
 
@@ -151,14 +156,7 @@ describe('notification reply route', () => {
         .fn<NotificationRouteRuntimeValue['composer']['getDiscourseEmojiUrls']>()
         .mockReturnValueOnce(oldRead.promise)
         .mockReturnValueOnce(currentRead.promise);
-      const privateNotification: ForumNotification = {
-        ...notification,
-        source: 'linuxdo',
-        id: 'message:emoji-recovery',
-        kind: 'private-message',
-        unread: false,
-        target: { type: 'private-conversation', conversationId: '9' }
-      };
+      const privateNotification = replyConversation('linuxdo', 'message:emoji-recovery');
       const gateway = createNotificationGateway({
         adapters: {
           ...notificationAdapters,
@@ -238,14 +236,7 @@ describe('notification reply route', () => {
 
   it('binds LinuxDo composer requests to the route identity and aborts them on unmount', async () => {
     appQueryClient.clear();
-    const privateNotification: ForumNotification = {
-      ...notification,
-      source: 'linuxdo',
-      id: 'message:composer-access',
-      kind: 'private-message',
-      unread: false,
-      target: { type: 'private-conversation', conversationId: '9' }
-    };
+    const privateNotification = replyConversation('linuxdo', 'message:composer-access');
     const pending = () => new Promise<never>(() => undefined);
     const loadLinuxDoPollCapabilities = jest.fn((_identityKey: string, _signal: AbortSignal) => pending());
     const loadLinuxDoTemplates = jest.fn((_identityKey: string, _signal: AbortSignal) => pending());
@@ -269,18 +260,7 @@ describe('notification reply route', () => {
       identitySignature: 'linuxdo:alice'
     } as NotificationRouteRuntimeValue;
     const view = await render(
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <NotificationDetailRoute
-            navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{
-              key: 'notification-detail',
-              name: 'NotificationDetail',
-              params: { notification: privateNotification, identityKey: 'linuxdo:alice' }
-            }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
+      notificationDetailTree(runtime, { notification: privateNotification, identityKey: 'linuxdo:alice' }),
       { wrapper: QueryTestWrapper }
     );
 
@@ -418,48 +398,20 @@ describe('notification reply route', () => {
 
   it('opens a first conversation without writing and preserves failed or unconfirmed drafts until confirmation', async () => {
     appQueryClient.clear();
-    const privateNotification: ForumNotification = {
-      ...notification,
-      id: 'conversation:9',
-      kind: 'private-message',
-      unread: false,
-      target: { type: 'private-conversation', conversationId: '9' }
-    };
+    const privateNotification = replyConversation('nodeseek', 'conversation:9');
     const replyToConversation = jest
       .fn<() => Promise<{ confirmed: boolean; message?: string }>>()
       .mockRejectedValueOnce(new Error('发送失败'))
       .mockResolvedValueOnce({ confirmed: false, message: '原站未确认' })
       .mockResolvedValueOnce({ confirmed: true });
     const gateway = {
-      getCategories: jest.fn(),
-      listAllPage: jest.fn(),
-      listPage: jest.fn(),
-      loadDetail: jest.fn(async () => ({
-        notification: privateNotification,
-        title: '私信详情',
-        messages: [],
-        reply: { format: 'markdown' as const }
-      })),
-      markAllRead: jest.fn(),
-      markRead: jest.fn(),
-      readUnreadSnapshot: jest.fn(),
+      ...conversationGatewayDefaults(privateNotification),
       replyToConversation
     } as unknown as NotificationRouteRuntimeValue['gateway'];
     const runtime = routeRuntime(gateway);
     const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
     const view = await render(
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <NotificationDetailRoute
-            navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{
-              key: 'notification-detail',
-              name: 'NotificationDetail',
-              params: { notification: privateNotification, identityKey: 'nodeseek:new-account' }
-            }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>,
+      notificationDetailTree(runtime, { notification: privateNotification, identityKey: 'nodeseek:new-account' }),
       { wrapper: QueryTestWrapper }
     );
 
@@ -533,13 +485,7 @@ describe('notification reply route', () => {
     async (outcome) => {
       appQueryClient.clear();
       focusManager.setFocused(true);
-      const privateNotification: ForumNotification = {
-        ...notification,
-        id: 'conversation:9',
-        kind: 'private-message',
-        unread: false,
-        target: { type: 'private-conversation', conversationId: '9' }
-      };
+      const privateNotification = replyConversation('nodeseek', 'conversation:9');
       let attempts = 0;
       let privateAccessAllowed = true;
       const sentBodies: string[] = [];
@@ -667,43 +613,14 @@ describe('notification reply route', () => {
 
   it('preserves a private draft while identity is pending and clears it after a confirmed switch', async () => {
     appQueryClient.clear();
-    const privateNotification: ForumNotification = {
-      ...notification,
-      id: 'message:pending-draft',
-      kind: 'private-message',
-      unread: false,
-      target: { type: 'private-conversation', conversationId: '9' }
-    };
+    const privateNotification = replyConversation('nodeseek', 'message:pending-draft');
     const gateway = {
-      getCategories: jest.fn(),
-      listAllPage: jest.fn(),
-      listPage: jest.fn(),
-      loadDetail: jest.fn(async () => ({
-        notification: privateNotification,
-        title: '私信详情',
-        messages: [],
-        reply: { format: 'markdown' as const }
-      })),
-      markAllRead: jest.fn(),
-      markRead: jest.fn(),
-      readUnreadSnapshot: jest.fn(),
+      ...conversationGatewayDefaults(privateNotification),
       replyToConversation: jest.fn()
     } as unknown as NotificationRouteRuntimeValue['gateway'];
     const activeRuntime = routeRuntime(gateway);
-    const renderRoute = (runtime: NotificationRouteRuntimeValue) => (
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <NotificationDetailRoute
-            navigation={{ navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{
-              key: 'notification-detail',
-              name: 'NotificationDetail',
-              params: { notification: privateNotification, identityKey: 'nodeseek:new-account' }
-            }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>
-    );
+    const renderRoute = (runtime: NotificationRouteRuntimeValue) =>
+      notificationDetailTree(runtime, { notification: privateNotification, identityKey: 'nodeseek:new-account' });
     const view = await render(renderRoute(activeRuntime), { wrapper: QueryTestWrapper });
 
     await waitFor(() => expect(view.getByLabelText('发私信')).toBeTruthy());
@@ -731,13 +648,7 @@ describe('notification reply route', () => {
 
   it('aborts an in-flight private reply when the detail route loses focus', async () => {
     appQueryClient.clear();
-    const privateNotification: ForumNotification = {
-      ...notification,
-      id: 'message:blur',
-      kind: 'private-message',
-      unread: false,
-      target: { type: 'private-conversation', conversationId: '9' }
-    };
+    const privateNotification = replyConversation('nodeseek', 'message:blur');
     const replyToConversation = jest.fn(
       (_item: ForumNotification, _content: string, _identityKey: string, signal: AbortSignal) =>
         new Promise<never>((_resolve, reject) =>
@@ -745,18 +656,7 @@ describe('notification reply route', () => {
         )
     );
     const gateway = {
-      getCategories: jest.fn(),
-      listAllPage: jest.fn(),
-      listPage: jest.fn(),
-      loadDetail: jest.fn(async () => ({
-        notification: privateNotification,
-        title: '私信详情',
-        messages: [],
-        reply: { format: 'markdown' as const }
-      })),
-      markAllRead: jest.fn(),
-      markRead: jest.fn(),
-      readUnreadSnapshot: jest.fn(),
+      ...conversationGatewayDefaults(privateNotification),
       replyToConversation
     } as unknown as NotificationRouteRuntimeValue['gateway'];
     const navigationRef = createNavigationContainerRef<FocusTestStackParamList>();
@@ -855,30 +755,13 @@ describe('notification reply route', () => {
       assets: [{ uri: 'file:///reply.png', name: 'reply.png', mimeType: 'image/png', size: 512, lastModified: 0 }]
     };
     mockGetDocumentAsync.mockResolvedValueOnce(picked);
-    const privateNotification: ForumNotification = {
-      ...notification,
-      id: 'message:image',
-      kind: 'private-message',
-      unread: false,
-      target: { type: 'private-conversation', conversationId: '9' }
-    };
+    const privateNotification = replyConversation('nodeseek', 'message:image');
     const uploadReplyImage = jest.fn<NotificationRouteRuntimeValue['gateway']['uploadReplyImage']>(async () => ({
       markup: '![reply.png](https://img.example/reply.png)'
     }));
     const replyToConversation = jest.fn();
     const gateway = {
-      getCategories: jest.fn(),
-      listAllPage: jest.fn(),
-      listPage: jest.fn(),
-      loadDetail: jest.fn(async () => ({
-        notification: privateNotification,
-        title: '私信详情',
-        messages: [],
-        reply: { format: 'markdown' as const }
-      })),
-      markAllRead: jest.fn(),
-      markRead: jest.fn(),
-      readUnreadSnapshot: jest.fn(),
+      ...conversationGatewayDefaults(privateNotification),
       replyToConversation,
       uploadReplyImage
     } as unknown as NotificationRouteRuntimeValue['gateway'];
@@ -900,20 +783,12 @@ describe('notification reply route', () => {
       ensureNodeImageApiKey,
       ensureWritableSession
     };
-    const tree = (item: ForumNotification) => (
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <NotificationDetailRoute
-            navigation={{ isFocused: () => focused, navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{
-              key: 'notification-detail',
-              name: 'NotificationDetail',
-              params: { notification: item, identityKey: 'nodeseek:new-account' }
-            }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>
-    );
+    const tree = (item: ForumNotification) =>
+      notificationDetailTree(runtime, {
+        notification: item,
+        identityKey: 'nodeseek:new-account',
+        navigation: detailNavigation(() => focused)
+      });
     const view = await render(tree(privateNotification), { wrapper: QueryTestWrapper });
 
     await waitFor(() => expect(view.getByLabelText('发私信')).toBeTruthy());
@@ -1198,20 +1073,13 @@ describe('notification reply route', () => {
         }))
       }
     };
-    const tree = (item: ForumNotification) => (
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <NotificationDetailRoute
-            navigation={{ isFocused: () => true, navigate: jest.fn(), setParams: jest.fn() } as never}
-            route={{
-              key: 'notification-detail-yaohuo',
-              name: 'NotificationDetail',
-              params: { notification: item, identityKey: 'yaohuo:7' }
-            }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>
-    );
+    const tree = (item: ForumNotification) =>
+      notificationDetailTree(runtime, {
+        notification: item,
+        identityKey: 'yaohuo:7',
+        key: 'notification-detail-yaohuo',
+        navigation: detailNavigation()
+      });
     const view = await render(tree(yaohuoPm), { wrapper: QueryTestWrapper });
     try {
       await waitFor(() => expect(view.getByLabelText('回复私信')).toBeTruthy());
@@ -1349,21 +1217,14 @@ describe('notification reply route', () => {
         }))
       }
     };
-    const navigation = { isFocused: () => true, navigate: jest.fn(), setParams: jest.fn() } as never;
-    const renderRoute = (target: ForumNotification) => (
-      <NotificationRouteRuntimeProvider value={runtime}>
-        <NavigationContainer>
-          <NotificationDetailRoute
-            navigation={navigation}
-            route={{
-              key: 'notification-detail-yaohuo-limit',
-              name: 'NotificationDetail',
-              params: { notification: target, identityKey: 'yaohuo:7' }
-            }}
-          />
-        </NavigationContainer>
-      </NotificationRouteRuntimeProvider>
-    );
+    const navigation = detailNavigation();
+    const renderRoute = (target: ForumNotification) =>
+      notificationDetailTree(runtime, {
+        notification: target,
+        identityKey: 'yaohuo:7',
+        key: 'notification-detail-yaohuo-limit',
+        navigation
+      });
     const view = await render(renderRoute(yaohuoPm), { wrapper: QueryTestWrapper });
     try {
       await waitFor(() => expect(view.getByLabelText('回复私信')).toBeTruthy());

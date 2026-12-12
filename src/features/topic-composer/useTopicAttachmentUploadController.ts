@@ -11,7 +11,6 @@ import {
 import { Alert, Image } from 'react-native';
 import { focusManager } from '@tanstack/react-query';
 import {
-  topicDraftTarget,
   yaohuoFileBytePolicy,
   type TopicCreationContext,
   type TopicEditContext,
@@ -19,7 +18,6 @@ import {
   type TopicDraft,
   type TopicDraftAttachment
 } from '@/domain/forum/topicComposer';
-import { siteSessionIdentityKey } from '@/domain/session/siteSessionState';
 import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
 import { errorMessage } from '@/platform/network/errors';
 import { withPickedAttachmentCopies } from '@/platform/media/pickedAttachmentCopies';
@@ -54,20 +52,61 @@ import type { StructuredReplyComposerHandle } from '@/ui/composer/StructuredRepl
 import type { TopicComposerRouteRuntimeValue } from './TopicComposerRouteRuntime';
 import { uploadTopicAttachment, validateTopicAttachment } from './topicCreationActions';
 
+const FILE_LIMIT_MESSAGE = '文件帖最多选择 9 个文件';
+
 type AttachmentWork = {
   picker?: { abort: AbortController; phase: 'preparing' | 'selecting'; hostInsert: boolean };
   upload?: { abort: AbortController; phase: 'reviewing' | 'uploading'; promise: Promise<string | undefined> };
 };
 
+function needsUploadReview(files: TopicDraftAttachment[], attachments: TopicDraftAttachment[]) {
+  const requested = new Set(files.map((file) => file.uri));
+  for (const file of attachments) {
+    if (!requested.size) break;
+    // Match only the first draft entry for each URI, just like the upload loop.
+    if (requested.delete(file.uri) && file.status === 'unknown') return true;
+  }
+  return false;
+}
+
+function attachmentPickerOptions(
+  kind: TopicDraftAttachment['kind'],
+  context: TopicCreationContext,
+  attachments: TopicDraftAttachment[]
+) {
+  if (kind === 'yaohuo-file') {
+    const remainingFiles = 9 - attachments.filter((file) => file.kind === kind).length;
+    return {
+      remainingFiles,
+      options: {
+        type: '*/*',
+        multiple: true,
+        ...yaohuoFileBytePolicy,
+        maxFiles: Math.max(0, remainingFiles),
+        maxFilesMessage: FILE_LIMIT_MESSAGE
+      }
+    };
+  }
+  if (kind === 'video')
+    return { options: { type: 'video/*', multiple: false, maxBytes: MAX_YAOHUO_VIDEO_UPLOAD_BYTES, maxFiles: 1 } };
+  const image = kind === 'image';
+  const maxBytes =
+    context.source !== 'linuxdo'
+      ? MAX_REPLY_IMAGE_UPLOAD_BYTES
+      : image
+        ? Math.max(context.maxImageBytes, MAX_REPLY_IMAGE_UPLOAD_BYTES)
+        : context.maxAttachmentBytes;
+  return { options: { type: image ? 'image/*' : '*/*', multiple: true, maxBytes } };
+}
+
 export function useTopicAttachmentUploadController({
   active,
-  ownerKey,
+  owner: { source, identityKey, target, sessionEpoch, enabled },
   captureConfirmationFocus,
   mounted,
   draftRef,
   editorRef,
-  sourceRef,
-  targetRef,
+  ownsVisibleDraft,
   runtimeRef,
   context,
   editContext,
@@ -84,13 +123,18 @@ export function useTopicAttachmentUploadController({
   confirmOnCurrentRoute
 }: {
   active: boolean;
-  ownerKey: string;
+  owner: {
+    source: TopicCreationSource | null;
+    identityKey: string;
+    target: string;
+    sessionEpoch: number;
+    enabled: boolean;
+  };
   captureConfirmationFocus(): () => boolean;
   mounted: RefObject<boolean>;
   draftRef: RefObject<TopicDraft | null>;
   editorRef: RefObject<StructuredReplyComposerHandle | null>;
-  sourceRef: RefObject<TopicCreationSource | null>;
-  targetRef: RefObject<string>;
+  ownsVisibleDraft(value: TopicDraft): boolean;
   runtimeRef: RefObject<TopicComposerRouteRuntimeValue>;
   context: TopicCreationContext | null;
   editContext: TopicEditContext | null;
@@ -120,7 +164,10 @@ export function useTopicAttachmentUploadController({
     // The Android document picker owns the foreground while the user chooses a file.
     if (cause !== 'background' || picker?.phase !== 'selecting') picker?.abort.abort();
   }, []);
-  useLayoutEffect(() => () => cancelInterruptedWork('owner-changed'), [ownerKey, cancelInterruptedWork]);
+  useLayoutEffect(
+    () => () => cancelInterruptedWork('owner-changed'),
+    [source, identityKey, target, sessionEpoch, enabled, cancelInterruptedWork]
+  );
   useEffect(() => {
     if (!active) cancelInterruptedWork('route-left');
   }, [active, cancelInterruptedWork]);
@@ -180,19 +227,11 @@ export function useTopicAttachmentUploadController({
       if (!value || !context || context.source !== value.source) return Promise.resolve(undefined);
       if (value.edit && !editContext?.permissions.body) return Promise.resolve(undefined);
       const abort = new AbortController();
-      const requiresReview = files.some(
-        (file) => value.attachments.find((item) => item.uri === file.uri)?.status === 'unknown'
-      );
+      const requiresReview = needsUploadReview(files, value.attachments);
       const showVerification = captureLinuxDoVerification();
       const promise = (async () => {
         const markups: string[] = [];
         let pendingVerification: { message: string; ticket: WritableSessionTicket } | undefined;
-        const ownsVisibleDraft = () =>
-          mounted.current &&
-          sourceRef.current === value.source &&
-          targetRef.current === topicDraftTarget(value) &&
-          draftRef.current?.id === value.id &&
-          siteSessionIdentityKey(runtimeRef.current.sessions[value.source]) === value.identityKey;
         const updateFile = async (uri: string, patch: Partial<TopicDraftAttachment>) => {
           const current = draftRef.current;
           if (!current || current.id !== value.id || current.identityKey !== value.identityKey)
@@ -255,7 +294,7 @@ export function useTopicAttachmentUploadController({
                 yaohuoBed: bed,
                 signal: abort.signal,
                 onProgress: (event) => {
-                  if (!abort.signal.aborted && ownsVisibleDraft()) setAttachmentProgress({ uri: file.uri, event });
+                  if (!abort.signal.aborted && ownsVisibleDraft(value)) setAttachmentProgress({ uri: file.uri, event });
                 },
                 userAgent: access.userAgent,
                 fetcher: async (input, init) => {
@@ -291,22 +330,22 @@ export function useTopicAttachmentUploadController({
                 !confirmedMarkup &&
                 value.source === 'linuxdo' &&
                 sourceErrorFromUnknown('linuxdo', cause).kind === 'verification-required';
-              let receiptError = errorMessage(cause);
+              const detail = errorMessage(cause);
+              let receiptError = detail;
               if (unknown) {
                 receiptError =
                   (!canceled && !dispatchState.mayHaveSent) || isConfirmedUploadRejection(cause)
-                    ? `${receiptError}\n上次${UNKNOWN_UPLOAD_MESSAGE}`
+                    ? `${detail}\n上次${UNKNOWN_UPLOAD_MESSAGE}`
                     : UNKNOWN_UPLOAD_MESSAGE;
               }
-              const message =
-                verificationRequired && unknown ? `${errorMessage(cause)}；${UNKNOWN_UPLOAD_MESSAGE}` : receiptError;
+              const message = verificationRequired && unknown ? `${detail}；${UNKNOWN_UPLOAD_MESSAGE}` : receiptError;
               if (!confirmedMarkup)
                 await updateFile(file.uri, {
                   status: unknown ? 'unknown' : abort.signal.aborted ? 'queued' : 'failed',
                   error: abort.signal.aborted && !unknown ? undefined : receiptError
                 });
-              if ((!abort.signal.aborted || unknown) && ownsVisibleDraft())
-                setError(confirmedMarkup ? '附件已上传，可从上传记录再次插入：' + errorMessage(cause) : message);
+              if ((!abort.signal.aborted || unknown) && ownsVisibleDraft(value))
+                setError(confirmedMarkup ? '附件已上传，可从上传记录再次插入：' + detail : message);
               if (verificationRequired && !abort.signal.aborted)
                 pendingVerification = { message, ticket: access.ticket };
               break;
@@ -316,7 +355,7 @@ export function useTopicAttachmentUploadController({
             }
           }
         } catch (cause) {
-          if (!abort.signal.aborted && !(cause instanceof RequestCanceledError) && ownsVisibleDraft())
+          if (!abort.signal.aborted && !(cause instanceof RequestCanceledError) && ownsVisibleDraft(value))
             setError(errorMessage(cause));
         } finally {
           updateAttachmentWork({ picker: work.current.picker });
@@ -346,8 +385,7 @@ export function useTopicAttachmentUploadController({
       persist,
       requestAccess,
       runtimeRef,
-      sourceRef,
-      targetRef,
+      ownsVisibleDraft,
       editContext,
       operationIdle
     ]
@@ -384,43 +422,22 @@ export function useTopicAttachmentUploadController({
           if (picker.signal.aborted || !focusManager.isFocused()) throw new RequestCanceledError();
           if (!isLocalOwner(value, ticket)) throw new Error('站点或账号已变化，请重新确认后重试');
         };
-        const limits =
-          kind === 'yaohuo-file'
-            ? {
-                ...yaohuoFileBytePolicy,
-                maxFiles: Math.max(0, 9 - value.attachments.filter((file) => file.kind === kind).length),
-                maxFilesMessage: '文件帖最多选择 9 个文件'
-              }
-            : kind === 'video'
-              ? { maxBytes: MAX_YAOHUO_VIDEO_UPLOAD_BYTES, maxFiles: 1 }
-              : {
-                  maxBytes:
-                    context.source === 'linuxdo'
-                      ? kind === 'image'
-                        ? Math.max(context.maxImageBytes, MAX_REPLY_IMAGE_UPLOAD_BYTES)
-                        : context.maxAttachmentBytes
-                      : MAX_REPLY_IMAGE_UPLOAD_BYTES
-                };
+        const { remainingFiles, options } = attachmentPickerOptions(kind, context, value.attachments);
         if (picker.signal.aborted) return;
         job.phase = 'selecting';
         onPickerOpening?.();
         return await withPickedAttachmentCopies(
           {
-            type: kind === 'image' ? 'image/*' : kind === 'video' ? 'video/*' : '*/*',
-            signal: picker.signal,
-            multiple: kind !== 'video',
-            ...limits
+            ...options,
+            signal: picker.signal
           },
           async (selected) => {
             job.phase = 'preparing';
             assertPickerOwner();
             if (selected.canceled) return;
             if (!operationIdle()) throw new Error('正在保存或发布，请稍后重新选择文件');
-            if (
-              kind === 'yaohuo-file' &&
-              value.attachments.filter((file) => file.kind === kind).length + selected.assets.length > 9
-            )
-              throw new Error('文件帖最多选择 9 个文件');
+            if (remainingFiles !== undefined && selected.assets.length > remainingFiles)
+              throw new Error(FILE_LIMIT_MESSAGE);
             const added: TopicDraftAttachment[] = [];
             for (const asset of selected.assets) {
               let file: TopicDraftAttachment | undefined;

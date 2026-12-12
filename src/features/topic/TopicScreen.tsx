@@ -4,85 +4,48 @@ import { ActivityIndicator, KeyboardAvoidingView, Pressable, Text, View, type Vi
 import { SafeAreaView } from 'react-native-safe-area-context';
 import Animated from 'react-native-reanimated';
 import { useScrollActionVisibility } from '@/ui/hooks/useScrollActionVisibility';
-import type { FlashListRef } from '@shopify/flash-list';
 import { ChevronDown, ChevronLeft, MoreHorizontal, SquarePen, Star } from 'lucide-react-native';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { sourceLabel } from '@/domain/forum/presentation';
 import { topicWithAuthorFallback } from '@/domain/forum/userNavigation';
-import { isDiscourseSource, sourceSupportsTopicAction, type DiscourseSource } from '@/domain/forum/sourceCatalog';
-import type {
-  ReplyLocationTarget,
-  TopicLocationTarget,
-  SourceErrorInfo,
-  Topic,
-  TopicDetail,
-  UserReference
-} from '@/domain/forum/models';
-import type { ForumImagePreviewDescriptor } from '@/domain/forum/forumContentMedia';
-import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
+import { isDiscourseSource, sourceSupportsTopicAction } from '@/domain/forum/sourceCatalog';
+import type { ReplyLocationTarget, TopicLocationTarget, Topic, UserReference } from '@/domain/forum/models';
 import { authNoticeForSourceError } from '@/domain/session/siteSessionPrompts';
-import type { DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
-import { retryEmojiCatalog } from '@/sources/emojiCatalog';
+import { EMPTY_DISCOURSE_EMOJI_URLS } from '@/domain/forum/discourseReactions';
+import { discourseEmojiQuery } from '@/sources/emojiCatalog';
+import type { ReadGateway } from '@/sources/readGateway';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
-import { AuthNoticeBox, EmptyText } from '@/ui/controls/FeedbackStates';
+import { AuthNoticeBox } from '@/ui/controls/FeedbackStates';
 import { ScreenTopBar, ScreenTopBarActions, ScreenTopBarTitle } from '@/ui/controls/ScreenTopBar';
 import { NavigationBackdropTarget, NavigationGlass } from '@/ui/navigation/NavigationGlass';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { createTopicStyles } from './styles';
 import { ReplyComposerSheet } from './components/ReplyComposerSheet';
 import { ReplyFloorMenu } from './components/ReplyFloorMenu';
-import { TopicContentList } from './components/TopicContentList';
+import { TopicContentList, type TopicContentProps } from './components/TopicContentList';
 import { TopicMenu } from './components/TopicMenu';
 import { LinuxDoPostInteractionsProvider } from './components/LinuxDoPostInteractions';
 import { readableTopicError } from './model/topicError';
 import { isTopicAccessNotice } from './model/topicOpeningPresentation';
-import type { TopicActionsController } from './actions/useTopicActionsController';
-import type { useHtmlRenderingController } from './rendering/useHtmlRenderingController';
-import type { TopicListItem, TopicViewportFloor } from './model/topicListModel';
-import type { useTopicController } from './useTopicController';
-import type { TopicSessionController } from './useTopicSessionController';
+import type { TopicViewportFloor } from './model/topicListModel';
 
-const EMPTY_DISCOURSE_EMOJI_URLS: DiscourseEmojiUrlMap = {};
 const AnimatedSafeAreaView = Animated.createAnimatedComponent(SafeAreaView);
 
 export const TopicScreen = memo(function TopicScreen({
   active = true,
   composerRouteFocused = active,
   closeReplyComposerRequest,
-  actions,
-  article,
-  bodyMediaPaused = false,
   chrome,
-  currentNodeSeekUser,
-  html,
-  nodeSeekUserId,
-  onImagePreviewDescriptors,
-  read,
-  session,
-  location,
-  locationRequestId,
-  topicScrollRef
-}: {
-  active?: boolean;
+  ...contentProps
+}: TopicContentProps & {
   composerRouteFocused?: boolean;
   closeReplyComposerRequest?: RefObject<(() => void) | null>;
-  actions: TopicActionsController;
-  article: {
-    busy: boolean;
-    error: SourceErrorInfo | null;
-    topic: TopicDetail | null;
-    yaohuoBookmarked?: boolean;
-  };
-  bodyMediaPaused?: boolean;
   chrome: {
     editTopic?: () => void;
     favorite: boolean;
-    getDiscourseEmojiUrls: (options: {
-      signal?: AbortSignal;
-      source: DiscourseSource;
-    }) => Promise<DiscourseEmojiUrlMap>;
+    getDiscourseEmojiUrls: ReadGateway['getEmojiUrls'];
     back: () => void;
     openOriginal: (url: string) => void;
     openReadingSettings: () => void;
@@ -95,16 +58,8 @@ export const TopicScreen = memo(function TopicScreen({
     verifyLinuxDo: () => void;
     verifyNodeSeek: () => void;
   };
-  currentNodeSeekUser: SiteSessionViewModels['nodeseek']['currentUser'];
-  html: ReturnType<typeof useHtmlRenderingController> & { contentWidth: number; mediaSessionIdentity: string };
-  nodeSeekUserId: number | null;
-  onImagePreviewDescriptors: (descriptors: readonly ForumImagePreviewDescriptor[]) => void;
-  read: ReturnType<typeof useTopicController>;
-  session: TopicSessionController;
-  location?: TopicLocationTarget;
-  locationRequestId?: number;
-  topicScrollRef: RefObject<FlashListRef<TopicListItem> | null>;
 }) {
+  const { actions, article, html, nodeSeekUserId, read, session } = contentProps;
   const queryClient = useQueryClient();
   const onPageLayout = useStartupPageLayout();
   const { state, commands } = session;
@@ -119,7 +74,7 @@ export const TopicScreen = memo(function TopicScreen({
   const { styles, theme } = useReaderThemeStyles(createTopicStyles);
   const item = topicWithAuthorFallback(topic, selectedTopic) || selectedTopic;
   const itemSource = topic?.source;
-  const topicKey = `${item?.source}:${item?.id}`;
+  const topicKey = `${item.source}:${item.id}`;
   const [refresh, setRefresh] = useState<{ section: 'topic' | 'replies' } | null>(null);
   const refreshFlight = useRef<typeof refresh>(null);
   const [topicMenuOpen, setTopicMenuOpen] = useState(false);
@@ -166,23 +121,14 @@ export const TopicScreen = memo(function TopicScreen({
     });
   }, []);
   const discourseEmojiSource = isDiscourseSource(itemSource) ? itemSource : null;
-  const { data: discourseEmojiData, refetch: refetchDiscourseEmojiUrls } = useQuery({
-    queryKey: forumQueryKeys.emojiUrls(discourseEmojiSource),
-    gcTime: Infinity,
-    enabled: active && Boolean(discourseEmojiSource),
-    subscribed: active,
-    queryFn: ({ signal }) =>
-      discourseEmojiSource
-        ? retryEmojiCatalog(() => chrome.getDiscourseEmojiUrls({ source: discourseEmojiSource, signal }), signal)
-        : Promise.resolve(EMPTY_DISCOURSE_EMOJI_URLS)
-  });
-  const discourseEmojiUrls = discourseEmojiSource
-    ? discourseEmojiData || EMPTY_DISCOURSE_EMOJI_URLS
-    : EMPTY_DISCOURSE_EMOJI_URLS;
+  const { data: discourseEmojiData, refetch: refetchDiscourseEmojiUrls } = useQuery(
+    discourseEmojiQuery(discourseEmojiSource, chrome.getDiscourseEmojiUrls, active)
+  );
+  const discourseEmojiUrls = (discourseEmojiSource && discourseEmojiData) ?? EMPTY_DISCOURSE_EMOJI_URLS;
 
   useEffect(() => {
     setTopicMenuOpen(false);
-  }, [active, item?.id, item?.source]);
+  }, [active, item.id, item.source]);
   useLayoutEffect(() => {
     closeReplyJump();
     return () => {
@@ -207,7 +153,7 @@ export const TopicScreen = memo(function TopicScreen({
     return () => {
       refreshFlight.current = null;
     };
-  }, [active, html.mediaSessionIdentity, item?.id, item?.source, state.replyOrder]);
+  }, [active, html.mediaSessionIdentity, item.id, item.source, state.replyOrder]);
   const refreshSection = useCallback(
     async (section: 'topic' | 'replies') => {
       if (!active || refreshFlight.current) return;
@@ -230,14 +176,6 @@ export const TopicScreen = memo(function TopicScreen({
     },
     [active, chrome.refreshTopic, chrome.refreshReplies, discourseEmojiSource, queryClient, refetchDiscourseEmojiUrls]
   );
-
-  if (!item) {
-    return (
-      <View style={styles.topicScreenRoot} onLayout={onPageLayout}>
-        <EmptyText text="未选择主题" />
-      </View>
-    );
-  }
 
   const canWrite = Boolean(topic && decisionFor({ action: 'reply' }).allowed);
   const showReplyActions = canJumpToReply || canWrite;
@@ -324,30 +262,19 @@ export const TopicScreen = memo(function TopicScreen({
       >
         <NavigationBackdropTarget active={active} testID="topic-glass-content" topInset={topBarHeight}>
           <TopicContentList
+            {...contentProps}
             active={active}
-            actions={actions}
-            article={article}
-            bodyMediaPaused={bodyMediaPaused}
             readingPaused={topicMenuOpen || replyComposerOpen || showReplyJump}
             bottomContentInset={showReplyActions ? replyActionHeight + styles.replyActionPosition.bottom + 16 : 0}
             commentSearchFocused={commentSearchFocused}
-            currentNodeSeekUser={currentNodeSeekUser}
             discourseEmojiUrls={discourseEmojiUrls}
             headerError={headerError}
-            html={html}
-            nodeSeekUserId={nodeSeekUserId}
-            onImagePreviewDescriptors={onImagePreviewDescriptors}
             onCommentSearchFocusChange={setCommentSearchFocused}
             onOpenTopic={chrome.openTopic}
             onOpenUser={chrome.openUser}
             onScrollProgress={showReplyActions ? updateReplyActionForScroll : undefined}
             onViewportFloorChange={canJumpToReply ? onViewportFloorChange : undefined}
-            read={read}
             replyLocationRef={replyLocationRef}
-            session={session}
-            location={location}
-            locationRequestId={locationRequestId}
-            topicScrollRef={topicScrollRef}
           />
         </NavigationBackdropTarget>
       </KeyboardAvoidingView>

@@ -1,4 +1,4 @@
-import { useEffect, useReducer, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useReducer, useState, type FormEvent } from 'react';
 import {
   YAOHUO_EMOJI_CATEGORIES,
   yaohuoMediaUrl,
@@ -7,6 +7,12 @@ import {
 } from '@/domain/forum/yaohuoUbbDocument';
 import { YAOHUO_FACE_ITEMS, yaohuoFaceImageUrl } from './expressionCatalogs';
 import { EditorButton, EditorInput } from './tiptapUi';
+
+const emojiCategories = [...YAOHUO_EMOJI_CATEGORIES, { id: 'recent', label: '最近' }];
+
+function mediaMarkup(tag: 'img' | 'movie' | 'audio' | 'wymusic', value: string) {
+  return `[${tag}]${value}[/${tag}]`;
+}
 
 export type YaohuoPanelRequest = (
   action: 'load-yaohuo-emoji' | 'remember-yaohuo-emoji' | 'load-yaohuo-mentions' | 'select-yaohuo-face',
@@ -106,18 +112,26 @@ export function YaohuoFacePanel({
   face?: string;
 }) {
   const [error, setError] = useState('');
+  const faces = useMemo(
+    () =>
+      YAOHUO_FACE_ITEMS.filter((item) => !topic || item.value).map(({ label, value }) => ({
+        value,
+        emoji: { label, urls: value ? [yaohuoFaceImageUrl(value)] : [] }
+      })),
+    [topic]
+  );
   return (
     <>
       <div className="expression-grid emoji-grid yaohuo-face-grid">
-        {YAOHUO_FACE_ITEMS.filter((item) => !topic || item.value).map(({ label, value }) => (
+        {faces.map(({ value, emoji }) => (
           <EmojiButton
             key={value}
-            emoji={{ label, urls: value ? [yaohuoFaceImageUrl(value)] : [] }}
+            emoji={emoji}
             active={!topic && face === value}
             onSelect={(url) => {
               setError('');
               if (topic) {
-                if (url) insert('[img]' + url + '[/img]');
+                if (url) insert(mediaMarkup('img', url));
               } else {
                 void request('select-yaohuo-face', value).catch(() => setError('经典表情设置失败'));
               }
@@ -149,7 +163,7 @@ export function YaohuoEmojiPanel({
   return (
     <>
       <div className={floating ? 'category-rail' : 'yaohuo-panel-actions'} aria-label="表情分类">
-        {[...YAOHUO_EMOJI_CATEGORIES, { id: 'recent', label: '最近' }].map(({ id, label }) => (
+        {emojiCategories.map(({ id, label }) => (
           <EditorButton key={id} type="button" active={id === category} onClick={() => setCategory(id)}>
             {label}
           </EditorButton>
@@ -163,7 +177,7 @@ export function YaohuoEmojiPanel({
             onSelect={(url) => {
               if (!url) return;
               void request('remember-yaohuo-emoji', { ...emoji, urls: [url, ...emoji.urls] }).catch(() => undefined);
-              insert('[img]' + url + '[/img]');
+              insert(mediaMarkup('img', url));
             }}
           />
         ))}
@@ -183,12 +197,13 @@ export function YaohuoMentionPanel({
   getRaw: () => ReadonlySet<string>;
 }) {
   const [query, setQuery] = useState('');
+  const term = query.trim();
   const { items: results, feedback } = usePanelItems<YaohuoMention>(
     request,
     'load-yaohuo-mentions',
-    query.trim(),
-    query.trim() ? '未找到用户' : '暂无好友',
-    query.trim() ? 250 : 0
+    term,
+    term ? '未找到用户' : '暂无好友',
+    term ? 250 : 0
   );
   const selected = getRaw();
   return (
@@ -203,7 +218,7 @@ export function YaohuoMentionPanel({
       />
       {selected.size >= 4 ? <p className="hint">已提及 {selected.size} 人，最多 5 人</p> : null}
       {feedback}
-      <div className="yaohuo-panel-actions" aria-label={query.trim() ? '搜索结果' : '好友列表'}>
+      <div className="yaohuo-panel-actions" aria-label={term ? '搜索结果' : '好友列表'}>
         {results.map((user) => (
           <EditorButton
             key={user.id}
@@ -228,36 +243,37 @@ export function YaohuoMediaPanel({
   upload: () => void;
   insert: (value: string) => void;
 }) {
-  const tag = kind === 'video' ? 'movie' : 'img';
+  const video = kind === 'video';
   const [link, setLink] = useState(false);
   const [address, setAddress] = useState('');
   const [cover, setCover] = useState('');
   const [error, setError] = useState('');
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    const src = yaohuoMediaUrl(address.trim(), kind === 'image');
-    const poster = cover.trim() ? yaohuoMediaUrl(cover.trim()) : '';
+    const src = yaohuoMediaUrl(address.trim(), !video);
+    const coverAddress = cover.trim();
+    const poster = coverAddress ? yaohuoMediaUrl(coverAddress) : '';
     if (!src || poster === null) {
       setError('请输入有效的媒体地址');
       return;
     }
-    insert('[' + tag + ']' + src + (poster ? '|' + poster : '') + '[/' + tag + ']');
+    insert(mediaMarkup(video ? 'movie' : 'img', poster ? `${src}|${poster}` : src));
   };
   return link ? (
     <form
       className="builder-fields yaohuo-link-fields"
-      data-video={kind === 'video' || undefined}
+      data-video={video || undefined}
       onInput={() => setError('')}
       onSubmit={submit}
     >
       <EditorInput
         autoComplete="off"
-        aria-label={kind === 'video' ? '视频地址' : '图片地址'}
+        aria-label={video ? '视频地址' : '图片地址'}
         placeholder="https://"
         value={address}
         onChange={(event) => setAddress(event.target.value)}
       />
-      {kind === 'video' ? (
+      {video ? (
         <EditorInput
           aria-label="封面地址"
           placeholder="封面地址（可选）"
@@ -272,29 +288,37 @@ export function YaohuoMediaPanel({
   ) : (
     <div className="yaohuo-panel-actions">
       <EditorButton type="button" onClick={upload}>
-        {kind === 'video' ? '上传视频（50 MiB 以内）' : '上传图片'}
+        {video ? '上传视频（50 MiB 以内）' : '上传图片'}
       </EditorButton>
       <EditorButton type="button" onClick={() => setLink(true)}>
-        {kind === 'video' ? '填写视频链接' : '填写图片链接'}
+        {video ? '填写视频链接' : '填写图片链接'}
       </EditorButton>
     </div>
   );
 }
 
+// The prefix also determines the caret position for an empty selection.
 const textTools = [
-  ['b', '粗体'],
-  ['i', '斜体'],
-  ['u', '下划线'],
-  ['text', '文本']
+  ['粗体', '[b]', '[/b]'],
+  ['斜体', '[i]', '[/i]'],
+  ['下划线', '[u]', '[/u]'],
+  ['文本', '[text]', '[/text]']
 ] as const;
 const topicTools = [
-  ['strike', '删除线'],
-  ['code', '代码'],
-  ['md', 'Markdown'],
-  ['hr', '分隔线'],
-  ['center', '居中'],
-  ['left', '居左']
+  ...textTools,
+  ['删除线', '[strike]', '[/strike]'],
+  ['代码', '[code]\n', '\n[/code]'],
+  ['Markdown', '[md]\n', '\n[/md]'],
+  ['分隔线', '[hr]', ''],
+  ['居中', '[center]', ''],
+  ['居左', '[left]', '']
 ] as const;
+const linkFields = [
+  { tag: 'url', button: '链接', label: '链接地址' },
+  { tag: 'audio', button: '音频', label: '音频地址' }
+] as const;
+const topicFields = [...linkFields, { tag: 'wymusic', button: '网易云音乐', label: '歌曲 ID 或链接' }] as const;
+type LinkField = (typeof topicFields)[number];
 
 export function YaohuoToolsPanel({
   topic,
@@ -307,13 +331,13 @@ export function YaohuoToolsPanel({
   undo: () => void;
   redo: () => void;
 }) {
-  const [field, setField] = useState<'url' | 'audio' | 'wymusic'>();
+  const [field, setField] = useState<LinkField>();
   const [address, setAddress] = useState('');
   const [error, setError] = useState('');
-  const tools = topic ? [...textTools, ...topicTools] : textTools;
-  const fieldLabel = field === 'wymusic' ? '歌曲 ID 或链接' : field === 'url' ? '链接地址' : '音频地址';
-  const selectField = (next: typeof field) => {
-    if (next === field) return;
+  const tools = topic ? topicTools : textTools;
+  const fields = topic ? topicFields : linkFields;
+  const selectField = (next: LinkField) => {
+    if (next.tag === field?.tag) return;
     setField(next);
     setAddress('');
     setError('');
@@ -322,45 +346,34 @@ export function YaohuoToolsPanel({
     event.preventDefault();
     if (!field) return;
     const value = address.trim();
-    const input = field === 'wymusic' && /^\d+$/.test(value) ? value : yaohuoMediaUrl(value);
+    const input = field.tag === 'wymusic' && /^\d+$/.test(value) ? value : yaohuoMediaUrl(value);
     if (!input) {
-      setError('请输入有效的' + fieldLabel);
+      setError('请输入有效的' + field.label);
       return;
     }
-    if (field === 'url') {
+    if (field.tag === 'url') {
       transform((text) => '[url=' + input + ']' + (text || input) + '[/url]');
     } else {
-      transform('[' + field + ']' + input + '[/' + field + ']');
+      transform(mediaMarkup(field.tag, input));
     }
   };
   return (
     <>
       <div className="yaohuo-panel-actions">
-        {tools.map(([tag, label]) => (
+        {tools.map(([label, prefix, suffix]) => (
           <EditorButton
-            key={tag}
+            key={prefix}
             type="button"
-            onClick={() => {
-              const gap = tag === 'code' || tag === 'md' ? '\n' : '';
-              const prefix = '[' + tag + ']' + gap;
-              const suffix = tag === 'hr' || tag === 'center' || tag === 'left' ? '' : gap + '[/' + tag + ']';
-              transform((selected) => prefix + selected + suffix, prefix);
-            }}
+            onClick={() => transform((selected) => prefix + selected + suffix, prefix)}
           >
             {label}
           </EditorButton>
         ))}
-        <EditorButton type="button" onClick={() => selectField('url')}>
-          链接
-        </EditorButton>
-        <EditorButton type="button" onClick={() => selectField('audio')}>
-          音频
-        </EditorButton>
-        {topic ? (
-          <EditorButton type="button" onClick={() => selectField('wymusic')}>
-            网易云音乐
+        {fields.map((item) => (
+          <EditorButton key={item.tag} type="button" onClick={() => selectField(item)}>
+            {item.button}
           </EditorButton>
-        ) : null}
+        ))}
         <EditorButton type="button" onClick={undo}>
           撤销
         </EditorButton>
@@ -371,8 +384,8 @@ export function YaohuoToolsPanel({
       {field ? (
         <form className="builder-fields yaohuo-link-fields" onInput={() => setError('')} onSubmit={submit}>
           <EditorInput
-            aria-label={fieldLabel}
-            placeholder={fieldLabel}
+            aria-label={field.label}
+            placeholder={field.label}
             autoComplete="off"
             value={address}
             onChange={(event) => setAddress(event.target.value)}

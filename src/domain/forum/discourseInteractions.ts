@@ -1,5 +1,6 @@
 import { findClusterBreak } from '@codemirror/state';
 import type { Reply } from './models';
+import type { DiscourseEmojiUrlMap } from './discourseReactions';
 
 export type DiscourseInteractionPatch = Partial<
   Pick<Reply, 'currentUserReaction' | 'reactionSummary' | 'likeCount' | 'liked' | 'canLike' | 'siteExtension'>
@@ -38,11 +39,10 @@ export type DiscourseInteractionConfig = {
   maxBoostsPerPost: number;
 };
 
-export function discourseBoostStats(content: string, emojiNames: readonly string[]) {
-  const names = new Set(emojiNames);
+export function discourseBoostStats(content: string, emojiUrls: DiscourseEmojiUrlMap) {
   let emojiCount = 0;
   const text = content.trim().replace(/:([a-z0-9_+-]+)(?::t\d)?:/g, (shortcode, name: string) => {
-    if (!names.has(name)) return shortcode;
+    if (!Object.hasOwn(emojiUrls, name)) return shortcode;
     emojiCount += 1;
     return '\uFFFC';
   });

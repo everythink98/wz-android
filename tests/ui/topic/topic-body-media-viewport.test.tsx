@@ -4,67 +4,56 @@ import { useEffect } from 'react';
 import { prepareReplyContent } from '@/domain/forum/topicContentSplit';
 import type { TopicListItem } from '@/features/topic/model/topicListModel';
 import { buildAcceptedAnswerContentItems } from '@/features/topic/model/topicOpeningPresentation';
+import { sameMediaSequence } from '@/features/topic/media/mediaSequence';
 import { useTopicBodyMediaViewport } from '@/features/topic/media/useTopicBodyMediaViewport';
 
 describe('Topic body media viewport', () => {
-  it('does not compare unchanged dynamic-region members on repeated observations', async () => {
+  it('skips member reads for an unchanged media sequence', () => {
+    const read = jest.fn(() => 'answer:0');
+    const keys = ['answer:0'];
+    Object.defineProperty(keys, 0, { get: read });
+
+    expect(sameMediaSequence(keys, keys)).toBe(true);
+    expect(read).not.toHaveBeenCalled();
+    expect(sameMediaSequence(keys, ['replacement'])).toBe(false);
+  });
+
+  it('keeps the viewport stable without revisiting offscreen rows on repeated observations', async () => {
+    let renders = 0;
     const items: TopicListItem[] = Array.from({ length: 128 }, (_, index) => ({
       key: `answer:${index}`,
       type: 'topicAcceptedAnswer',
       content: [],
       preview: true
     }));
-    const hook = await renderHook(() => useTopicBodyMediaViewport({ items, sessionIdentity: 'stable-region' }));
-    const viewableItems = [{ item: items[64], index: 64, isViewable: true }];
-    await act(() => hook.result.current.observeViewableItems({ viewableItems }));
-    const every = jest.spyOn(Array.prototype, 'every');
-    try {
-      await act(() => hook.result.current.observeViewableItems({ viewableItems }));
-      expect(
-        every.mock.contexts.filter((value) => Array.isArray(value) && value.length === 128 && value[0] === 'answer:0')
-      ).toHaveLength(0);
-    } finally {
-      every.mockRestore();
-    }
-  });
-
-  it('does not rescan stable items for repeated viewport observations', async () => {
-    let renderCount = 0;
-    const items: TopicListItem[] = Array.from({ length: 128 }, (_, index) => ({
-      key: `row:${index}`,
-      type: 'topicPostlude'
-    }));
-    items[64] = { key: 'answer:64', type: 'topicAcceptedAnswer', content: [], preview: true };
-    const mapSpy = jest.spyOn(items, 'map');
-    const forEachSpy = jest.spyOn(items, 'forEach');
+    const first = items[0];
+    const readOffscreen = jest.fn(() => first);
+    Object.defineProperty(items, 0, { get: readOffscreen });
     const hook = await renderHook(() => {
       useEffect(() => {
-        renderCount += 1;
+        renders++;
       });
       return useTopicBodyMediaViewport({ items, sessionIdentity: 'topic:1' });
     });
     const target = items[64];
-    if (!target) throw new Error('viewport target missing');
-    const viewableItems = [{ index: 64, isViewable: true, item: target }];
+    const observe = () =>
+      act(() =>
+        hook.result.current.observeViewableItems({ viewableItems: [{ index: 64, isViewable: true, item: target }] })
+      );
 
-    await act(() => hook.result.current.observeViewableItems({ viewableItems }));
-    const scansAfterFirstObservation = {
-      forEach: forEachSpy.mock.calls.length,
-      map: mapSpy.mock.calls.length
-    };
-    const rendersAfterFirstObservation = renderCount;
-
-    expect(scansAfterFirstObservation.forEach + scansAfterFirstObservation.map).toBeGreaterThan(0);
+    await observe();
     expect(hook.result.current.visibleRowKeys).toEqual([target.key]);
-    expect(hook.result.current.viewportRowKeys).toContain(target.key);
+    const viewport = hook.result.current.viewportRowKeys;
+    expect(viewport).toContain(target.key);
+    const initialRenders = renders;
+    readOffscreen.mockClear();
 
-    await act(() => hook.result.current.observeViewableItems({ viewableItems }));
+    await observe();
 
-    expect({
-      forEach: forEachSpy.mock.calls.length,
-      map: mapSpy.mock.calls.length
-    }).toEqual(scansAfterFirstObservation);
-    expect(renderCount).toBe(rendersAfterFirstObservation);
+    expect(hook.result.current.viewportRowKeys).toEqual(viewport);
+    expect(hook.result.current.visibleRowKeys).toEqual([target.key]);
+    expect(readOffscreen).not.toHaveBeenCalled();
+    expect(renders).toBe(initialRenders);
   });
 
   it('preserves upward media prefetch through prepend and follows a later downward move', async () => {

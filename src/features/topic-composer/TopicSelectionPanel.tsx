@@ -96,13 +96,20 @@ export function TopicSelectionPanel({
   const { height } = useWindowDimensions();
   const { draft, context } = c;
   const { result: tagResult, rulesCurrent: tagRulesCurrent, error: tagSearchError } = tagSearch;
-  const categoryNames = useMemo(
-    () =>
-      new Map<string | undefined, string>(
-        context?.categories.map((category) => [category.id, category.name] as const).reverse()
-      ),
-    [context?.categories]
-  );
+  const input = query.trim();
+  const term = mode === 'categories' ? input.toLowerCase() : '';
+  const searching = Boolean(term);
+  const { categoryNames, searchNames } = useMemo(() => {
+    const categoryNames = new Map<string | undefined, string>();
+    const searchNames = new Map<string, string>();
+    if (mode === 'categories') {
+      for (const { id, name } of context?.categories ?? []) {
+        if (!categoryNames.has(id)) categoryNames.set(id, name);
+        if (searching) searchNames.set(name, name.toLocaleLowerCase());
+      }
+    }
+    return { categoryNames, searchNames };
+  }, [context?.categories, mode, searching]);
   if (mode === 'tags' && !draft?.categoryId) {
     return (
       <View style={styles.root}>
@@ -116,8 +123,9 @@ export function TopicSelectionPanel({
   const tags = draft?.source === 'linuxdo' ? draft.tags : [];
   const maxTags = context?.source === 'linuxdo' ? context.maxTags : 0;
   const categories = context?.categories || [];
-  const input = query.trim();
-  const term = input.toLowerCase();
+  const matchesCategory = (name?: string) => name !== undefined && searchNames.get(name)?.includes(term);
+  const queryTag = { name: input };
+  const matchesTag = (tag: TopicTag) => sameTopicTag(tag, queryTag);
   const changeTag = (tag: TopicTag) =>
     onChangeDraft((value) => {
       if (value.source !== 'linuxdo' || c.busy || value.categoryId !== draft?.categoryId) return value;
@@ -138,7 +146,8 @@ export function TopicSelectionPanel({
     input &&
     input.length <= (context.maxTagLength ?? 20) &&
     tags.length < maxTags &&
-    ![...tags, ...tagResult.tags].some((tag) => sameTopicTag(tag, { name: input }));
+    !tags.some(matchesTag) &&
+    !tagResult.tags.some(matchesTag);
   const loading = mode === 'tags' && tagSearch.loading;
   const requiredGroupHint =
     tagRulesCurrent && tagResult?.requiredGroup
@@ -147,11 +156,31 @@ export function TopicSelectionPanel({
   const showRequiredGroup =
     requiredGroupHint &&
     ![hint, error].some((message) => message?.replace(/\s/g, '') === requiredGroupHint.replace(/\s/g, ''));
+  const searchLabel = mode === 'categories' ? '搜索版块' : '搜索标签';
+  const CheckedIcon = mode === 'categories' ? CheckCircle2 : CheckSquare2;
+  const EmptyIcon = mode === 'categories' ? Circle : Square;
+  function optionProps(selected: boolean, disabled: boolean) {
+    const Icon = selected ? CheckedIcon : EmptyIcon;
+    return {
+      descriptionStyle: styles.muted,
+      titleNumberOfLines: 2,
+      titleStyle: [styles.text, selected && styles.selectedText, disabled && styles.disabledText],
+      accessibilityState: { checked: selected, disabled },
+      disabled,
+      style: [styles.row, selected && styles.selected],
+      containerStyle: styles.rowContainer,
+      right: () => (
+        <View style={styles.check}>
+          <Icon size={22} color={selected ? theme.primary : theme.muted} />
+        </View>
+      )
+    };
+  }
   return (
     <View style={[styles.root, { height: height * 0.62 }]}>
       <Searchbar
-        accessibilityLabel={mode === 'categories' ? '搜索版块' : '搜索标签'}
-        placeholder={mode === 'categories' ? '搜索版块' : '搜索标签'}
+        accessibilityLabel={searchLabel}
+        placeholder={searchLabel}
         searchAccessibilityLabel="搜索"
         clearAccessibilityLabel="清空搜索"
         icon={({ size, color }) => <Search size={size} color={color} />}
@@ -176,10 +205,8 @@ export function TopicSelectionPanel({
           style={styles.list}
           data={
             term
-              ? categories.filter((item) =>
-                  [item.name, categoryNames.get(item.parentId) || ''].some((name) =>
-                    name.toLocaleLowerCase().includes(term)
-                  )
+              ? categories.filter(
+                  (item) => matchesCategory(item.name) || matchesCategory(categoryNames.get(item.parentId))
                 )
               : categories
           }
@@ -197,26 +224,11 @@ export function TopicSelectionPanel({
               .join(' · ');
             return (
               <List.Item
+                {...optionProps(selected, disabled)}
                 title={item.name}
                 description={description || undefined}
-                titleNumberOfLines={2}
-                titleStyle={[styles.text, selected && styles.selectedText, disabled && styles.disabledText]}
-                descriptionStyle={styles.muted}
                 accessibilityRole="radio"
                 accessibilityLabel={`选择版块 ${item.name}`}
-                accessibilityState={{ checked: selected, disabled }}
-                disabled={disabled}
-                style={[styles.row, selected && styles.selected]}
-                containerStyle={styles.rowContainer}
-                right={() => (
-                  <View style={styles.check}>
-                    {selected ? (
-                      <CheckCircle2 size={22} color={theme.primary} />
-                    ) : (
-                      <Circle size={22} color={theme.muted} />
-                    )}
-                  </View>
-                )}
                 onPress={() => {
                   onChangeCategory(item.id);
                   onClose();
@@ -293,25 +305,13 @@ export function TopicSelectionPanel({
             renderItem={({ item }) => {
               const selected = tags.some((tag) => sameTopicTag(tag, item));
               const disabled = c.busy || (!selected && (item.disabled === true || tags.length >= maxTags));
-              const Icon = selected ? CheckSquare2 : Square;
               return (
                 <List.Item
+                  {...optionProps(selected, disabled)}
                   title={item.name}
                   description={item.disabledReason}
-                  descriptionStyle={styles.muted}
-                  titleStyle={[styles.text, selected && styles.selectedText, disabled && styles.disabledText]}
-                  titleNumberOfLines={2}
                   accessibilityRole="checkbox"
                   accessibilityLabel={`标签 ${item.name}`}
-                  accessibilityState={{ checked: selected, disabled }}
-                  disabled={disabled}
-                  style={[styles.row, selected && styles.selected]}
-                  containerStyle={styles.rowContainer}
-                  right={() => (
-                    <View style={styles.check}>
-                      <Icon size={22} color={selected ? theme.primary : theme.muted} />
-                    </View>
-                  )}
                   onPress={() => {
                     if (!disabled) changeTag({ id: item.id, name: item.name });
                   }}
@@ -323,11 +323,11 @@ export function TopicSelectionPanel({
                 <AppButton
                   icon={Plus}
                   variant="primary"
-                  accessibilityLabel={`创建标签“${query.trim()}”`}
-                  label={`创建标签“${query.trim()}”`}
+                  accessibilityLabel={`创建标签“${input}”`}
+                  label={`创建标签“${input}”`}
                   disabled={c.busy}
                   onPress={() => {
-                    changeTag({ name: query.trim() });
+                    changeTag(queryTag);
                     onQueryChange('');
                   }}
                 />

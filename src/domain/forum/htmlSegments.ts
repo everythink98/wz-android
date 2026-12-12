@@ -53,7 +53,6 @@ function isAttrNameChar(code: number) {
 }
 
 function scanAttrNameEnd(html: string, start: number, limit: number) {
-  if (start >= limit || !isAttrNameChar(html.charCodeAt(start))) return -1;
   let cursor = start;
   let hasWordChar = false;
   while (cursor < limit) {
@@ -132,197 +131,74 @@ function isRawTextTagBoundary(code: number) {
   return isAsciiWhitespace(code) || code === 47 || code === 62;
 }
 
-function scanRawTextEndTagEnd(html: string, afterTagName: number) {
-  // WHATWG HTML5 end-tag attribute scanner after an appropriate raw-text/script end tag name.
-  // 0: BeforeAttrName / SelfClosing, 1: AttrName, 2: AfterAttrName,
-  // 3: BeforeAttrValue, 4: DoubleQuoted, 5: SingleQuoted, 6: Unquoted.
-  let state = 0;
-  for (let cursor = afterTagName; cursor < html.length; cursor += 1) {
+function matchesRawTextName(html: string, start: number, tag: string) {
+  return matchesAsciiTagName(html, start, tag) && isRawTextTagBoundary(html.charCodeAt(start + tag.length));
+}
+
+function scanRawTextEndTag(html: string, start: number, tag: string): [number, number] | null {
+  // A quote only protects ">" when it starts an attribute value.
+  let state: 'beforeName' | 'name' | 'beforeValue' | 'unquoted' = 'beforeName';
+  for (let cursor = start + 2 + tag.length; cursor < html.length; cursor += 1) {
     const code = html.charCodeAt(cursor);
-    if (state === 0) {
-      if (code === 62) return cursor + 1;
-      if (code !== 47 && !isAsciiWhitespace(code)) state = 1;
-    } else if (state === 1) {
-      if (code === 62) return cursor + 1;
-      if (code === 61) state = 3;
-      else if (code === 47) state = 0;
-      else if (isAsciiWhitespace(code)) state = 2;
-    } else if (state === 2) {
-      if (code === 62) return cursor + 1;
-      if (code === 61) state = 3;
-      else if (code === 47) state = 0;
-      else if (!isAsciiWhitespace(code)) state = 1;
-    } else if (state === 3) {
-      if (code === 62) return cursor + 1;
-      if (code === 34) state = 4;
-      else if (code === 39) state = 5;
-      else if (!isAsciiWhitespace(code)) state = 6;
-    } else if (state === 4) {
-      if (code === 34) state = 0;
-    } else if (state === 5) {
-      if (code === 39) state = 0;
+    if (code === 62) return [start, cursor + 1];
+    if (isAsciiWhitespace(code)) {
+      if (state === 'unquoted') state = 'beforeName';
+      continue;
+    }
+    if (state === 'unquoted') continue;
+    if (state === 'beforeValue') {
+      if (code !== 34 && code !== 39) {
+        state = 'unquoted';
+        continue;
+      }
+      cursor = html.indexOf(code === 34 ? '"' : "'", cursor + 1);
+      if (cursor < 0) return null;
+      state = 'beforeName';
+    } else if (code === 47) {
+      state = 'beforeName';
+    } else if (state === 'name' && code === 61) {
+      state = 'beforeValue';
     } else {
-      if (code === 62) return cursor + 1;
-      if (isAsciiWhitespace(code)) state = 0;
+      state = 'name';
     }
   }
-  return -1;
+  return null;
 }
 
 function findRawTextCloseTag(html: string, from: number, tag: string): [number, number] | null {
-  let cursor = from;
-  while (cursor < html.length) {
-    const closeStart = html.indexOf('</', cursor);
-    if (closeStart < 0) return null;
-    const nameStart = closeStart + 2;
-    if (!matchesAsciiTagName(html, nameStart, tag)) {
-      cursor = nameStart;
-      continue;
-    }
-    const afterName = nameStart + tag.length;
-    if (afterName >= html.length || !isRawTextTagBoundary(html.charCodeAt(afterName))) {
-      cursor = afterName;
-      continue;
-    }
-    const end = scanRawTextEndTagEnd(html, afterName);
-    return end >= 0 ? [closeStart, end] : null;
+  let cursor = html.indexOf('</', from);
+  while (cursor >= 0) {
+    if (matchesRawTextName(html, cursor + 2, tag)) return scanRawTextEndTag(html, cursor, tag);
+    cursor = html.indexOf('</', cursor + 2);
   }
   return null;
 }
 
 function findScriptCloseTag(html: string, from: number): [number, number] | null {
-  // WHATWG HTML5 script data states:
-  // 0: Data, 1: Escaped, 2: EscapedDash, 3: EscapedDashDash,
-  // 4: DoubleEscaped, 5: DoubleEscapedDash, 6: DoubleEscapedDashDash.
-  let state = 0;
-  let cursor = from;
-  while (cursor < html.length) {
-    const code = html.charCodeAt(cursor);
-    if (state === 0) {
-      if (code === 60 && cursor + 1 < html.length) {
-        const next = html.charCodeAt(cursor + 1);
-        if (
-          next === 47 &&
-          matchesAsciiTagName(html, cursor + 2, 'script') &&
-          cursor + 8 < html.length &&
-          isRawTextTagBoundary(html.charCodeAt(cursor + 8))
-        ) {
-          const end = scanRawTextEndTagEnd(html, cursor + 8);
-          return end >= 0 ? [cursor, end] : null;
-        }
-        if (
-          next === 33 &&
-          cursor + 3 < html.length &&
-          html.charCodeAt(cursor + 2) === 45 &&
-          html.charCodeAt(cursor + 3) === 45
-        ) {
-          state = 3;
-          cursor += 4;
-          continue;
-        }
-      }
-      cursor += 1;
-      continue;
-    }
-    if (state === 1) {
-      if (code === 45) {
-        state = 2;
-        cursor += 1;
+  // Inside <!-- ... --> a nested <script> consumes its own closing tag.
+  // Both escaped modes end at "-->", including the overlapping case "<!-->".
+  let mode: 'data' | 'escaped' | 'doubleEscaped' = 'data';
+  for (let cursor = from; cursor < html.length; cursor += 1) {
+    if (mode === 'data') {
+      if (html.charCodeAt(cursor) !== 60) cursor = html.indexOf('<', cursor + 1);
+      if (cursor < 0) return null;
+      if (html.charCodeAt(cursor + 1) === 33 && html.startsWith('<!--', cursor)) {
+        mode = 'escaped';
+        cursor += '<!--'.length - 1;
         continue;
       }
-      if (code === 60 && cursor + 1 < html.length) {
-        const next = html.charCodeAt(cursor + 1);
-        if (
-          next === 47 &&
-          matchesAsciiTagName(html, cursor + 2, 'script') &&
-          cursor + 8 < html.length &&
-          isRawTextTagBoundary(html.charCodeAt(cursor + 8))
-        ) {
-          const end = scanRawTextEndTagEnd(html, cursor + 8);
-          return end >= 0 ? [cursor, end] : null;
-        }
-        if (
-          matchesAsciiTagName(html, cursor + 1, 'script') &&
-          cursor + 7 < html.length &&
-          isRawTextTagBoundary(html.charCodeAt(cursor + 7))
-        ) {
-          state = 4;
-          cursor += 8;
-          continue;
-        }
-      }
-      cursor += 1;
+    } else if (html.charCodeAt(cursor) !== 60) {
+      if (html.charCodeAt(cursor) === 62 && html.startsWith('-->', cursor - 2)) mode = 'data';
       continue;
     }
-    if (state === 2) {
-      if (code === 45) {
-        state = 3;
-        cursor += 1;
-      } else if (code === 60) {
-        state = 1;
-      } else {
-        state = 1;
-        cursor += 1;
-      }
-      continue;
-    }
-    if (state === 3) {
-      if (code === 45) {
-        cursor += 1;
-      } else if (code === 62) {
-        state = 0;
-        cursor += 1;
-      } else if (code === 60) {
-        state = 1;
-      } else {
-        state = 1;
-        cursor += 1;
-      }
-      continue;
-    }
-    if (state === 4) {
-      if (code === 45) {
-        state = 5;
-        cursor += 1;
-        continue;
-      }
-      if (
-        code === 60 &&
-        cursor + 1 < html.length &&
-        html.charCodeAt(cursor + 1) === 47 &&
-        matchesAsciiTagName(html, cursor + 2, 'script') &&
-        cursor + 8 < html.length &&
-        isRawTextTagBoundary(html.charCodeAt(cursor + 8))
-      ) {
-        state = 1;
-        cursor += 9;
-        continue;
-      }
-      cursor += 1;
-      continue;
-    }
-    if (state === 5) {
-      if (code === 45) {
-        state = 6;
-        cursor += 1;
-      } else if (code === 60) {
-        state = 4;
-      } else {
-        state = 4;
-        cursor += 1;
-      }
-      continue;
-    }
-    if (code === 45) {
-      cursor += 1;
-    } else if (code === 62) {
-      state = 0;
-      cursor += 1;
-    } else if (code === 60) {
-      state = 4;
-    } else {
-      state = 4;
-      cursor += 1;
+
+    if (html.charCodeAt(cursor + 1) === 47 && matchesRawTextName(html, cursor + 2, 'script')) {
+      if (mode !== 'doubleEscaped') return scanRawTextEndTag(html, cursor, 'script');
+      mode = 'escaped';
+      cursor += '</script'.length;
+    } else if (mode === 'escaped' && matchesRawTextName(html, cursor + 1, 'script')) {
+      mode = 'doubleEscaped';
+      cursor += '<script'.length;
     }
   }
   return null;
@@ -597,13 +473,17 @@ export function canonicalForumMarkupTag(tag: string, trailingUnquotedValueStart?
   const name = match[2].toLowerCase();
   if (name === 'script' || name === 'style' || name === 'forum-reply-reference') return '';
   if (match[1]) return `</${name}>`;
-  const attributes = new Map<string, string>();
+  const closing = trailingUnquotedValueStart === undefined && tag.endsWith('/>') ? '/>' : '>';
+  if (tag.length === match[0].length + closing.length && tag.endsWith(closing)) return `<${name}${closing}`;
+
+  const seen = new Set<string>();
+  let fields = '';
   visitHtmlTagAttributes(tag, (key, raw) => {
     // Only serialize names which the DOM parser reads as a single, complete attribute.
-    if (!/^[a-z][a-z\d._:-]*$/.test(key) || key in Object.prototype || attributes.has(key)) return;
-    attributes.set(key, raw.replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;'));
+    if (!/^[a-z][a-z\d._:-]*$/.test(key) || key in Object.prototype || seen.has(key)) return;
+    seen.add(key);
+    fields += ` ${key}`;
+    if (raw) fields += `="${raw.replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}"`;
   });
-  const fields = Array.from(attributes, ([key, raw]) => (raw ? ` ${key}="${raw}"` : ` ${key}`)).join('');
-  const closing = trailingUnquotedValueStart === undefined && tag.endsWith('/>') ? '/>' : '>';
   return `<${name}${fields}${closing}`;
 }

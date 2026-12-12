@@ -6,8 +6,8 @@ import * as KeyboardController from 'react-native-keyboard-controller';
 import { createEmptyNetworkProxyState, type NetworkProxyProfile } from '@/platform/network/networkProxy';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { NetworkProxyScreen } from '@/features/more/components/NetworkProxyScreen';
-import { createTheme } from '@/ui/theme/tokens';
-import { createTestStyles as createStyles } from '../styleFixture';
+import { createTheme, resolveReaderStyleSettings } from '@/ui/theme/tokens';
+import { createMoreScreenStyles } from '@/features/more/styles';
 
 let mockBottomInset = 0;
 jest.mock('react-native-safe-area-context', () => ({
@@ -31,7 +31,7 @@ jest.mock('lucide-react-native', () => {
 
 const readerData = createEmptyReaderData();
 const theme = createTheme(readerData.settings);
-const styles = createStyles(theme, readerData.settings, 800);
+const styles = createMoreScreenStyles(theme, resolveReaderStyleSettings(readerData.settings));
 const primaryProfile: NetworkProxyProfile = {
   id: 'proxy-primary',
   name: '公司代理',

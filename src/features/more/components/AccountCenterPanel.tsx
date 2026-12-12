@@ -2,6 +2,7 @@ import { recordUserInteraction } from '@/platform/network/userPresence';
 import type { MoreScreenStyles } from '../styles';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { initializeRef } from '@/ui/hooks/initializeRef';
 import { Alert, Keyboard, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { ChevronRight, KeyRound, LogIn, LogOut, RefreshCw, Settings2 } from 'lucide-react-native';
 import { List } from 'react-native-paper';
@@ -206,7 +207,8 @@ function CredentialEditor({
   const [account, setAccount] = useState('');
   const [password, setPassword] = useState('');
   const [keyboardAvoidingEnabled, setKeyboardAvoidingEnabled] = useState(false);
-  const lifetimeRef = useRef(new AbortController());
+  const lifetimeRef = useRef<AbortController>(null);
+  initializeRef(lifetimeRef, () => new AbortController());
   const editorRef = useRef(editorState);
   const callbacks = useCommittedRef({ active, onCommand });
   const editing = editorState.phase !== 'closed';
@@ -530,16 +532,19 @@ export function AccountCenterPanel({
   const [settingsState, setSettingsState] = useState<
     { phase: 'unvisited' } | { owner: string; phase: 'expanded' | 'collapsed' }
   >({ phase: 'unvisited' });
-  const availableViews = useMemo(
-    () => createSiteAccountViews(sessions, credentials, nodeSeekUserId),
-    [credentials, nodeSeekUserId, sessions]
-  );
-  const views = useMemo(() => {
-    const viewsBySite = new Map(availableViews.map((view) => [view.site, view]));
-    return enabledSessionSources
-      .map((site) => viewsBySite.get(site))
-      .filter((view): view is SiteAccountView => Boolean(view));
-  }, [availableViews, enabledSessionSources]);
+  const viewsBySite = useMemo(() => {
+    const bySite = new Map<SessionSite, SiteAccountView>();
+    for (const view of createSiteAccountViews(sessions, credentials, nodeSeekUserId)) bySite.set(view.site, view);
+    return bySite;
+  }, [credentials, nodeSeekUserId, sessions]);
+  const { views, summary } = useMemo(() => {
+    const views: SiteAccountView[] = [];
+    for (const site of enabledSessionSources) {
+      const view = viewsBySite.get(site);
+      if (view) views.push(view);
+    }
+    return { views, summary: views.length ? accountCenterSummary(views) : null };
+  }, [viewsBySite, enabledSessionSources]);
   const { styles: accountStyles } = useReaderThemeStyles(createAccountCenterStyles);
   const selectedView = views.find((view) => view.site === (selectedSite ?? expandedSite)) ?? views[0];
   const settingsOwner = selectedView ? `${selectedView.site}:${selectedView.user?.id ?? 'anonymous'}` : '';
@@ -547,26 +552,57 @@ export function AccountCenterPanel({
   const settingsExpanded = settingsVisited && settingsState.phase === 'expanded';
   if (settingsState.phase !== 'unvisited' && settingsState.owner !== settingsOwner)
     setSettingsState({ phase: 'unvisited' });
-  const headerContent = (
-    <View style={[accountStyles.header, styles.morePageInset]}>
-      <Text style={accountStyles.title}>我的</Text>
-      {views.length ? <Text style={styles.meta}>{accountCenterSummary(views)}</Text> : null}
-      {views.length ? (
-        <IconButton
-          ghost
-          iconOnly
-          iconSize={18}
-          icon={RefreshCw}
-          label={statusBusy ? '刷新中' : '刷新账号'}
-          disabled={!active && statusBusy}
-          loading={active && statusBusy}
-          onPress={() => void onCommand({ type: 'refresh' })}
-        />
-      ) : null}
-    </View>
-  );
+  // The portal publishes its children whenever their identity changes.
+  const header = useMemo(() => {
+    const content = (
+      <View style={[accountStyles.header, styles.morePageInset]}>
+        <Text style={accountStyles.title}>我的</Text>
+        {summary !== null ? <Text style={styles.meta}>{summary}</Text> : null}
+        {summary !== null ? (
+          <IconButton
+            ghost
+            iconOnly
+            iconSize={18}
+            icon={RefreshCw}
+            label={statusBusy ? '刷新中' : '刷新账号'}
+            disabled={!active && statusBusy}
+            loading={active && statusBusy}
+            onPress={() => void onCommand({ type: 'refresh' })}
+          />
+        ) : null}
+      </View>
+    );
+    return headerHostName ? <Portal hostName={headerHostName}>{content}</Portal> : content;
+  }, [accountStyles, active, headerHostName, onCommand, statusBusy, styles.meta, styles.morePageInset, summary]);
 
-  const header = headerHostName ? <Portal hostName={headerHostName}>{headerContent}</Portal> : headerContent;
+  const tabs = useMemo(
+    () =>
+      views.map((view) => {
+        const selected = selectedView?.site === view.site;
+        return (
+          <Pressable
+            key={view.site}
+            testID={`account-site-${view.site}`}
+            accessibilityRole="tab"
+            accessibilityLabel={`${view.label}，${view.statusLabel}${selected ? '，已选择' : ''}`}
+            accessibilityState={{ selected }}
+            style={accountStyles.siteTab}
+            onPress={() => {
+              if (selected) return;
+              if (selectedSite === undefined) setExpandedSite(view.site);
+              onSelectedSiteChange?.(view.site);
+              setSettingsState({ phase: 'unvisited' });
+            }}
+          >
+            <Text numberOfLines={1} style={[accountStyles.siteTabText, selected && accountStyles.siteTabTextSelected]}>
+              {view.label}
+            </Text>
+            {selected ? <View style={accountStyles.siteTabIndicator} /> : null}
+          </Pressable>
+        );
+      }),
+    [accountStyles, onSelectedSiteChange, selectedSite, selectedView, views]
+  );
 
   useEffect(() => {
     if (selectedSite !== undefined) return;
@@ -601,7 +637,10 @@ export function AccountCenterPanel({
   const primaryDisabled = !primary || waitingForForm;
   const loggedIn = selectedView.isLoggedIn;
   const siteSession = sessions[selectedView.site];
+  const loggingOut = logoutPendingSite !== null;
   const loggingOutHere = logoutPendingSite === selectedView.site;
+  const displayName = profile?.displayName || selectedView.identityLabel;
+  const selectedContent = siteContent[selectedView.site];
   const pairedActionStyle = [accountStyles.settingAction, accountStyles.pairedAction];
   const levelLabel = profile?.levelLabel || selectedView.user?.levelLabel;
   const identityStatus = levelLabel ? `${selectedView.statusLabel} · ${levelLabel}` : selectedView.statusLabel;
@@ -635,35 +674,7 @@ export function AccountCenterPanel({
     <View testID="my-account">
       {header}
       <View style={accountStyles.selectorRow}>
-        <View style={accountStyles.siteTabs}>
-          {views.map((view) => {
-            const selected = selectedView.site === view.site;
-            return (
-              <Pressable
-                key={view.site}
-                testID={`account-site-${view.site}`}
-                accessibilityRole="tab"
-                accessibilityLabel={`${view.label}，${view.statusLabel}${selected ? '，已选择' : ''}`}
-                accessibilityState={{ selected }}
-                style={accountStyles.siteTab}
-                onPress={() => {
-                  if (selected) return;
-                  if (selectedSite === undefined) setExpandedSite(view.site);
-                  onSelectedSiteChange?.(view.site);
-                  setSettingsState({ phase: 'unvisited' });
-                }}
-              >
-                <Text
-                  numberOfLines={1}
-                  style={[accountStyles.siteTabText, selected && accountStyles.siteTabTextSelected]}
-                >
-                  {view.label}
-                </Text>
-                {selected ? <View style={accountStyles.siteTabIndicator} /> : null}
-              </Pressable>
-            );
-          })}
-        </View>
+        <View style={accountStyles.siteTabs}>{tabs}</View>
       </View>
       <Pressable
         accessibilityRole={primary ? 'button' : undefined}
@@ -680,13 +691,13 @@ export function AccountCenterPanel({
           key={settingsOwner}
           large
           contentSource={selectedView.site}
-          name={profile?.displayName || selectedView.identityLabel}
+          name={displayName}
           uri={profile?.avatar || selectedView.user?.avatar}
         />
         <View style={accountStyles.siteOverviewCopy}>
           <View style={accountStyles.identityName}>
             <Text numberOfLines={2} style={[styles.menuLabel, accountStyles.siteTitle]}>
-              {selectedView.user ? profile?.displayName || selectedView.identityLabel : selectedView.label}
+              {selectedView.user ? displayName : selectedView.label}
             </Text>
             {primary ? <ChevronRight size={15} color={theme.muted} strokeWidth={1.8} /> : null}
           </View>
@@ -720,7 +731,7 @@ export function AccountCenterPanel({
                 icon={KeyRound}
                 variant="ghost"
                 style={accountStyles.savedAccountAction}
-                disabled={waitingForForm || Boolean(logoutPendingSite)}
+                disabled={waitingForForm || loggingOut}
                 onPress={() => {
                   setSettingsState({ phase: 'unvisited' });
                   void onCommand({ type: 'open-login-with-fill', site: selectedView.site });
@@ -736,7 +747,7 @@ export function AccountCenterPanel({
                   icon={RefreshCw}
                   style={pairedActionStyle}
                   loading={siteSession.isVerifying}
-                  disabled={Boolean(logoutPendingSite)}
+                  disabled={loggingOut}
                   onPress={() => void onCommand({ type: 'check-site', site: selectedView.site })}
                 />
                 {loggedIn ? (
@@ -744,7 +755,7 @@ export function AccountCenterPanel({
                     label="重新登录"
                     icon={LogIn}
                     style={pairedActionStyle}
-                    disabled={Boolean(logoutPendingSite)}
+                    disabled={loggingOut}
                     onPress={() => {
                       setSettingsState({ phase: 'unvisited' });
                       void onCommand({ type: 'open-login', site: selectedView.site });
@@ -765,7 +776,7 @@ export function AccountCenterPanel({
                   style={accountStyles.settingAction}
                   label={loggingOutHere ? '正在退出…' : '退出登录'}
                   loading={loggingOutHere}
-                  disabled={Boolean(logoutPendingSite)}
+                  disabled={loggingOut}
                   onPress={() => {
                     const { site, label } = selectedView;
                     Alert.alert(`退出 ${label}？`, '原站退出后会清除本机该站的登录 Cookie。', [
@@ -791,9 +802,7 @@ export function AccountCenterPanel({
       ) : null}
       <View style={[accountStyles.siteDetail, styles.morePageInset]}>
         <View style={accountStyles.accountPanel}>
-          {siteContent[selectedView.site] ? (
-            <View style={accountStyles.accountFeatures}>{siteContent[selectedView.site]}</View>
-          ) : null}
+          {selectedContent ? <View style={accountStyles.accountFeatures}>{selectedContent}</View> : null}
         </View>
       </View>
     </View>

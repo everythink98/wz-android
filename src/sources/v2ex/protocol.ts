@@ -1,3 +1,4 @@
+import type { HTMLElement } from 'node-html-parser';
 import { absoluteUrl } from '@/domain/forum/html';
 import { sourceCatalog } from '@/domain/forum/sourceCatalog';
 
@@ -45,4 +46,10 @@ export function safeV2exNodePath(category?: string) {
 export function v2exPageHrefFromOnclick(onclick?: string | null) {
   const match = String(onclick || '').match(/(?:window\.)?location\.href\s*=\s*(['"])([^'"]+)\1/i);
   return match?.[2]?.trim() || '';
+}
+
+export function v2exPageControlHref(control: HTMLElement) {
+  return control.rawTagName.toLowerCase() === 'a'
+    ? control.getAttribute('href') || ''
+    : v2exPageHrefFromOnclick(control.getAttribute('onclick'));
 }

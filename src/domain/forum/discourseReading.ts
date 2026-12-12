@@ -9,6 +9,11 @@ export function discourseReadingFromJson(raw: unknown): DiscourseTopicReading | 
   if (raw.archetype === 'private_message') return;
   if (!Object.hasOwn(raw, 'last_read_post_number') && !Object.hasOwn(raw, 'highest_post_number')) return;
   const posts = isRecord(raw.post_stream) && Array.isArray(raw.post_stream.posts) ? raw.post_stream.posts : [];
+  const readPostNumbers: number[] = [];
+  for (const post of posts) {
+    if (!isRecord(post) || post.read !== true || post.post_type === 4) continue;
+    if (nonNegativeInteger(post.post_number) && post.post_number > 0) readPostNumbers.push(post.post_number);
+  }
   return {
     topicId: String(raw.id),
     ...(raw.last_read_post_number === null || nonNegativeInteger(raw.last_read_post_number)
@@ -18,15 +23,7 @@ export function discourseReadingFromJson(raw: unknown): DiscourseTopicReading | 
       ? { highestPostNumber: raw.highest_post_number }
       : {}),
     ...(nonNegativeInteger(raw.unread_posts) ? { unreadPosts: raw.unread_posts } : {}),
-    readPostNumbers: posts.flatMap((post) =>
-      isRecord(post) &&
-      post.read === true &&
-      post.post_type !== 4 &&
-      nonNegativeInteger(post.post_number) &&
-      post.post_number > 0
-        ? [post.post_number]
-        : []
-    )
+    readPostNumbers
   };
 }
 
@@ -41,33 +38,47 @@ interface DiscourseReadingEntry {
 }
 
 export type DiscourseReadingState = Readonly<Record<string, DiscourseReadingEntry>>;
-export type DiscourseVisitedState = Readonly<Record<string, { visited: boolean; hasNewReplies?: boolean }>>;
-export function selectDiscourseVisited(state: DiscourseReadingState): DiscourseVisitedState {
-  return Object.fromEntries(
-    Object.entries(state).map(([id, entry]) => [
-      id,
-      {
-        visited: entry.visited,
-        hasNewReplies: entry.highestKnown > 0 && (entry.server.highestPostNumber || 0) > entry.highestKnown
-      }
-    ])
-  );
-}
+type ReadingBadge = Readonly<{ visited: boolean; hasNewReplies?: boolean }>;
+export type DiscourseVisitedState = Readonly<Record<string, ReadingBadge>>;
 export const EMPTY_DISCOURSE_READING_STATE: DiscourseReadingState = {};
 
+// Query observers can compare these four values by reference even as anchors move.
+function readingBadges(visited: boolean) {
+  return {
+    current: Object.freeze({ visited, hasNewReplies: false }),
+    updated: Object.freeze({ visited, hasNewReplies: true })
+  };
+}
+const visitedBadges = readingBadges(true);
+const unvisitedBadges = readingBadges(false);
+
+export function selectDiscourseVisited(state: DiscourseReadingState): DiscourseVisitedState {
+  return Object.fromEntries(
+    Object.keys(state).map((id) => {
+      const { visited, highestKnown, server } = state[id];
+      const badges = visited ? visitedBadges : unvisitedBadges;
+      const hasNewReplies = highestKnown > 0 && (server.highestPostNumber || 0) > highestKnown;
+      return [id, hasNewReplies ? badges.updated : badges.current];
+    })
+  );
+}
+
 export function findReadingResumeReply(replies: readonly Reply[], floor: number) {
-  const available = replies
-    .filter(
-      (reply) =>
-        Number.isSafeInteger(reply.floor) &&
-        reply.floor! > 1 &&
-        !reply.hidden &&
-        !reply.systemAction &&
-        reply.postType !== 4 &&
-        !reply.replyLocationConflict
-    )
-    .sort((a, b) => a.floor! - b.floor!);
-  return available.find((reply) => reply.floor! >= floor) || available.at(-1);
+  let successor: Reply | undefined;
+  let predecessor: Reply | undefined;
+  for (const reply of replies) {
+    const candidate = reply.floor;
+    if (candidate == null || !Number.isSafeInteger(candidate) || candidate <= 1) continue;
+    if (reply.hidden || reply.systemAction || reply.postType === 4 || reply.replyLocationConflict) continue;
+    if (candidate === floor) return reply;
+    // Keep the first successor and the last predecessor when floors tie.
+    if (candidate > floor) {
+      if (!successor || candidate < successor.floor!) successor = reply;
+    } else if (!predecessor || candidate >= predecessor.floor!) {
+      predecessor = reply;
+    }
+  }
+  return successor ?? predecessor;
 }
 
 export function readingResumeAnchor(entry: DiscourseReadingEntry | undefined): ReadingAnchor | undefined {

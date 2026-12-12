@@ -2,7 +2,7 @@ import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { composerHostMessages, postedMessages } from '../composerHostMessages';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { createRef, useState } from 'react';
+import { createRef, useState, type ComponentProps } from 'react';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { StructuredReplyComposer, type StructuredReplyComposerHandle } from '@/ui/composer/StructuredReplyComposer';
 import type {
@@ -22,6 +22,10 @@ import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { act, fireEvent, render, waitFor } from '../render';
 
+function composerProps(presentation: ComponentProps<typeof StructuredReplyComposer>['presentation'] = 'sheet') {
+  return { actionBusy: false, pendingNodeSeekPolls: [], presentation, visible: true, onSnapshot: jest.fn() };
+}
+
 function message(type: string, payload: unknown) {
   return { nativeEvent: { data: JSON.stringify({ type, payload }) } };
 }
@@ -33,17 +37,13 @@ describe('StructuredReplyComposer', () => {
     const failure = '读'.repeat(301);
     const view = await render(
       <StructuredReplyComposer
-        actionBusy={false}
+        {...composerProps()}
         content=""
         initialMode="rich"
         intent={{ kind: 'reply', site: 'linuxdo', topicId: '42' }}
-        pendingNodeSeekPolls={[]}
-        presentation="sheet"
-        visible
         onLoadLinuxDoTemplates={async () => {
           throw new Error(failure);
         }}
-        onSnapshot={jest.fn()}
       />
     );
     const web = view.getByTestId('structured-composer-webview');
@@ -67,15 +67,11 @@ describe('StructuredReplyComposer', () => {
   it('updates the Yaohuo classic face without replacing the editor or the draft', async () => {
     const tree = (face: string) => (
       <StructuredReplyComposer
-        actionBusy={false}
+        {...composerProps()}
         content="保留的正文"
         initialMode="rich"
         intent={{ kind: 'reply', site: 'yaohuo', topicId: '42' }}
-        pendingNodeSeekPolls={[]}
-        presentation="sheet"
-        visible
         yaohuoFace={face}
-        onSnapshot={jest.fn()}
       />
     );
     const view = await render(tree(''));
@@ -97,16 +93,12 @@ describe('StructuredReplyComposer', () => {
     const secondReplacement = { onReady: jest.fn() };
     const tree = (face: string, replacementDocument: { onReady(): void }) => (
       <StructuredReplyComposer
-        actionBusy={false}
+        {...composerProps()}
         content="保留的正文"
         initialMode="rich"
         intent={{ kind: 'reply', site: 'yaohuo', topicId: '42' }}
-        pendingNodeSeekPolls={[]}
-        presentation="sheet"
         replacementDocument={replacementDocument}
-        visible
         yaohuoFace={face}
-        onSnapshot={jest.fn()}
       />
     );
     const view = await render(tree('', firstReplacement));
@@ -133,15 +125,11 @@ describe('StructuredReplyComposer', () => {
   it('gives native upload feedback vertical padding when cancellation is unavailable', async () => {
     const view = await render(
       <StructuredReplyComposer
-        actionBusy={false}
+        {...composerProps()}
         content="正文"
         initialMode="rich"
         intent={{ kind: 'create-topic', site: 'yaohuo', draftId: 'draft' }}
-        pendingNodeSeekPolls={[]}
-        presentation="sheet"
-        visible
         uploadProgress={{ phase: 'waiting-response', indeterminate: true }}
-        onSnapshot={jest.fn()}
       />
     );
     const label = view.getByText('等待服务器响应…');
@@ -160,15 +148,11 @@ describe('StructuredReplyComposer', () => {
     const upload = Promise.withResolvers<void>();
     const view = await render(
       <StructuredReplyComposer
-        actionBusy={false}
+        {...composerProps()}
         content="正文"
         initialMode="rich"
         intent={intent}
-        pendingNodeSeekPolls={[]}
-        presentation="sheet"
-        visible
         status={UNKNOWN_UPLOAD_MESSAGE}
-        onSnapshot={jest.fn()}
         awaitKeyboardSettled={async () => {}}
         onUploadImage={() => upload.promise}
         uploadProgress={{ phase: 'uploading', fraction: 0.5, indeterminate: false }}
@@ -218,17 +202,13 @@ describe('StructuredReplyComposer', () => {
     const load = jest.fn((_query: string, _signal?: AbortSignal) => pending.promise);
     const tree = (readOnly = false) => (
       <StructuredReplyComposer
-        actionBusy={false}
+        {...composerProps()}
         readOnly={readOnly}
         content="正文"
         initialMode="rich"
         intent={{ kind: 'reply', site: 'yaohuo', topicId: '42' }}
-        pendingNodeSeekPolls={[]}
-        presentation="sheet"
-        visible
         onLoadYaohuoEmoji={load}
         onLoadYaohuoMentions={load}
-        onSnapshot={jest.fn()}
       />
     );
     const view = await render(tree());
@@ -300,13 +280,9 @@ describe('StructuredReplyComposer', () => {
       const used = jest.fn(async (_id: string) => undefined);
       const tree = (site: 'nodeseek' | 'linuxdo') => (
         <StructuredReplyComposer
-          actionBusy={false}
+          {...composerProps()}
           content=""
           intent={{ kind: 'reply', site, topicId: 'mode' }}
-          pendingNodeSeekPolls={[]}
-          presentation="sheet"
-          visible
-          onSnapshot={jest.fn()}
           onUseLinuxDoTemplate={used}
         />
       );
@@ -355,14 +331,10 @@ describe('StructuredReplyComposer', () => {
     try {
       const view = await render(
         <StructuredReplyComposer
-          actionBusy={false}
+          {...composerProps()}
           content=""
           initialMode="rich"
           intent={{ kind: 'reply', site: 'linuxdo', topicId: 'mode' }}
-          pendingNodeSeekPolls={[]}
-          presentation="sheet"
-          visible
-          onSnapshot={jest.fn()}
         />
       );
       const webView = view.getByTestId('structured-composer-webview');
@@ -391,15 +363,11 @@ describe('StructuredReplyComposer', () => {
     const ref = createRef<StructuredReplyComposerHandle>();
     const view = await render(
       <StructuredReplyComposer
-        actionBusy={false}
+        {...composerProps()}
         content=""
         initialMode="rich"
         intent={{ kind: 'reply', site: 'linuxdo', topicId: 'snapshots' }}
-        pendingNodeSeekPolls={[]}
-        presentation="sheet"
-        visible
         ref={ref}
-        onSnapshot={jest.fn()}
       />
     );
     const webView = view.getByTestId('structured-composer-webview');
@@ -446,14 +414,10 @@ describe('StructuredReplyComposer', () => {
     const used = jest.fn(async (_id: string) => undefined);
     const tree = (topicId: string) => (
       <StructuredReplyComposer
-        actionBusy={false}
+        {...composerProps()}
         content="正文"
         initialMode="rich"
         intent={{ kind: 'reply', site: 'linuxdo', topicId }}
-        pendingNodeSeekPolls={[]}
-        presentation="sheet"
-        visible
-        onSnapshot={jest.fn()}
         onUseLinuxDoTemplate={used}
       />
     );
@@ -494,7 +458,7 @@ describe('StructuredReplyComposer', () => {
         actionBusy={false}
         content="原正文"
         initialMode="source"
-        intent={{ kind: 'edit-reply', site: 'nodeseek', topicId: '4', commentId: '2', sourceMarkdown: '原正文' }}
+        intent={{ kind: 'edit-reply', site: 'nodeseek', topicId: '4', commentId: '2' }}
         pendingNodeSeekPolls={[]}
         presentation="sheet"
         visible
@@ -527,14 +491,10 @@ describe('StructuredReplyComposer', () => {
     const markdown = "$$\nE = mc^2\n$$\n$& $' $` <text>";
     const view = await render(
       <StructuredReplyComposer
-        actionBusy={false}
+        {...composerProps()}
         content={markdown}
         initialMode="source"
         intent={{ kind: 'reply', site: 'linuxdo', topicId: 'initial-dollars' }}
-        pendingNodeSeekPolls={[]}
-        presentation="sheet"
-        visible
-        onSnapshot={jest.fn()}
       />
     );
     const html: string = view.getByTestId('structured-composer-webview').props.source.html;
@@ -545,15 +505,11 @@ describe('StructuredReplyComposer', () => {
   it('updates and clears the NodeSeek member in the same ready editor document', async () => {
     const tree = (member?: string) => (
       <StructuredReplyComposer
-        actionBusy={false}
+        {...composerProps()}
         content="正文不变"
         initialMode="source"
         intent={{ kind: 'reply', site: 'nodeseek', topicId: 'member-switch' }}
         nodeSeekMemberId={member}
-        pendingNodeSeekPolls={[]}
-        presentation="sheet"
-        visible
-        onSnapshot={jest.fn()}
       />
     );
     const view = await render(tree('42'));
@@ -577,14 +533,10 @@ describe('StructuredReplyComposer', () => {
     jest.useFakeTimers();
     const ref = createRef<StructuredReplyComposerHandle>();
     const props = {
-      actionBusy: false,
+      ...composerProps(),
       content: '原正文',
       initialMode: 'rich' as const,
-      intent: { kind: 'reply' as const, site: 'nodeseek' as const, topicId: 'retained-old' },
-      pendingNodeSeekPolls: [],
-      presentation: 'sheet' as const,
-      visible: true,
-      onSnapshot: jest.fn()
+      intent: { kind: 'reply' as const, site: 'nodeseek' as const, topicId: 'retained-old' }
     };
     try {
       const view = await render(<StructuredReplyComposer {...props} ref={ref} />);
@@ -690,14 +642,10 @@ describe('StructuredReplyComposer', () => {
     const view = await render(
       <StructuredReplyComposer
         ref={ref}
-        actionBusy={false}
+        {...composerProps()}
         content="保留正文"
         initialMode="source"
         intent={{ kind: 'reply', site: 'linuxdo', topicId: 'snapshot-error' }}
-        pendingNodeSeekPolls={[]}
-        presentation="sheet"
-        visible
-        onSnapshot={jest.fn()}
       />
     );
     const webView = view.getByTestId('structured-composer-webview');
@@ -744,14 +692,10 @@ describe('StructuredReplyComposer', () => {
       const hidden = Promise.withResolvers<void>();
       const awaitKeyboardSettled = jest.fn(() => hidden.promise);
       const props = {
-        actionBusy: false,
+        ...composerProps(),
         content: '保留正文',
         initialMode: 'rich' as const,
         intent: { kind: 'reply' as const, site: 'linuxdo' as const, topicId: 'panel-handoff' },
-        pendingNodeSeekPolls: [],
-        presentation: 'sheet' as const,
-        visible: true,
-        onSnapshot: jest.fn(),
         awaitKeyboardSettled: outcome === 'missing-handoff' ? undefined : awaitKeyboardSettled
       };
       const view = await render(<StructuredReplyComposer {...props} />);
@@ -767,7 +711,7 @@ describe('StructuredReplyComposer', () => {
       await fireEvent(
         webView,
         'message',
-        message('REQUEST_HOST_ACTION', { requestId: 'panel-1', action: 'prepare-panel', data: { documentEpoch: 0 } })
+        message('REQUEST_HOST_ACTION', { requestId: 'panel-1', action: 'prepare-panel', documentEpoch: 0 })
       );
       if (outcome !== 'missing-handoff') {
         expect(awaitKeyboardSettled).toHaveBeenCalledTimes(1);
@@ -791,18 +735,56 @@ describe('StructuredReplyComposer', () => {
     }
   );
 
+  it('rejects missing or conflicting panel versions and accepts a legacy version for the current document', async () => {
+    const awaitKeyboardSettled = jest.fn(async () => undefined);
+    const view = await render(
+      <StructuredReplyComposer
+        {...composerProps()}
+        content=""
+        initialMode="rich"
+        intent={{ kind: 'reply', site: 'linuxdo', topicId: 'panel-handoff' }}
+        awaitKeyboardSettled={awaitKeyboardSettled}
+      />
+    );
+    const webView = view.getByTestId('structured-composer-webview');
+    await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+    const request = async (requestId: string, fields: object) => {
+      await fireEvent(
+        webView,
+        'message',
+        message('REQUEST_HOST_ACTION', { requestId, action: 'prepare-panel', ...fields })
+      );
+      for (const event of composerHostMessages(view)) {
+        if (
+          event.type === 'COMMAND' &&
+          event.payload.name === 'host-action-result' &&
+          event.payload.requestId === requestId
+        )
+          return event.payload;
+      }
+    };
+    expect((await request('missing', {}))?.error).toEqual(expect.any(String));
+    expect((await request('conflict', { documentEpoch: 0, data: { documentEpoch: 1 } }))?.error).toEqual(
+      expect.any(String)
+    );
+    expect(await request('stale', { documentEpoch: 1 })).toBeUndefined();
+    expect(awaitKeyboardSettled).not.toHaveBeenCalled();
+    expect(await request('legacy', { data: { documentEpoch: 0 } })).toEqual({
+      name: 'host-action-result',
+      requestId: 'legacy'
+    });
+    expect(awaitKeyboardSettled).toHaveBeenCalledTimes(1);
+    await view.unmount();
+  });
+
   it('discards a submission snapshot when the reply target changes on the same topic', async () => {
     const oldSubmit = jest.fn();
     const newSubmit = jest.fn();
     const props = {
-      actionBusy: false,
+      ...composerProps(),
       content: '待发送正文',
       initialMode: 'rich' as const,
-      intent: { kind: 'reply' as const, site: 'yaohuo' as const, topicId: 'same-topic' },
-      pendingNodeSeekPolls: [],
-      presentation: 'sheet' as const,
-      visible: true,
-      onSnapshot: jest.fn()
+      intent: { kind: 'reply' as const, site: 'yaohuo' as const, topicId: 'same-topic' }
     };
     const view = await render(<StructuredReplyComposer {...props} onSubmit={oldSubmit} />);
     const webView = view.getByTestId('structured-composer-webview');
@@ -974,14 +956,10 @@ describe('StructuredReplyComposer', () => {
 
   it('keeps editing tools beside the native footer and sends actions without moving editor focus', async () => {
     const props = {
-      actionBusy: false,
+      ...composerProps('fullscreen'),
       content: '保留正文和选区',
       initialMode: 'rich' as const,
-      intent: { kind: 'reply' as const, site: 'nodeseek' as const, topicId: 'native-tools' },
-      pendingNodeSeekPolls: [],
-      presentation: 'fullscreen' as const,
-      visible: true,
-      onSnapshot: jest.fn()
+      intent: { kind: 'reply' as const, site: 'nodeseek' as const, topicId: 'native-tools' }
     };
     const view = await render(<StructuredReplyComposer {...props} />);
     const webView = view.getByTestId('structured-composer-webview');
@@ -1035,15 +1013,11 @@ describe('StructuredReplyComposer', () => {
     const onSubmit = jest.fn();
     const view = await render(
       <StructuredReplyComposer
-        actionBusy={false}
+        {...composerProps()}
         content="待发送正文"
         initialMode="rich"
         intent={{ kind: 'reply', site: 'linuxdo', topicId: 'handoff' }}
-        pendingNodeSeekPolls={[]}
-        presentation="sheet"
-        visible
         submitLabel="发送回复"
-        onSnapshot={jest.fn()}
         onSubmit={onSubmit}
         onUploadImage={async () => undefined}
         awaitKeyboardSettled={() => hidden.promise}
@@ -1056,7 +1030,8 @@ describe('StructuredReplyComposer', () => {
       const request = message('REQUEST_HOST_ACTION', {
         requestId: 'upload-1',
         action: 'upload-image',
-        data: { uploadId: 'upload-anchor', documentEpoch: 0 }
+        documentEpoch: 0,
+        data: { uploadId: 'upload-anchor' }
       });
       await fireEvent(webView, 'message', request);
       expect(view.getByLabelText('发送回复')).toBeDisabled();
@@ -1073,15 +1048,11 @@ describe('StructuredReplyComposer', () => {
   it('accepts a body return only from the current ready, visible and writable editor', async () => {
     const onReturnToEditor = jest.fn();
     const props = {
-      actionBusy: false,
+      ...composerProps('embedded'),
       content: '保留正文',
       initialMode: 'rich' as const,
       intent: { kind: 'create-topic' as const, site: 'linuxdo' as const, draftId: 'return-draft' },
-      pendingNodeSeekPolls: [],
-      presentation: 'embedded' as const,
-      visible: true,
-      onReturnToEditor,
-      onSnapshot: jest.fn()
+      onReturnToEditor
     };
     const view = await render(<StructuredReplyComposer {...props} />);
     const webView = view.getByTestId('structured-composer-webview');
@@ -1106,14 +1077,10 @@ describe('StructuredReplyComposer', () => {
 
   it('consumes each focus request once and waits for a writable editor for a new request', async () => {
     const props = {
-      actionBusy: false,
+      ...composerProps('embedded'),
       content: '保留正文和光标',
       initialMode: 'rich' as const,
-      intent: { kind: 'create-topic' as const, site: 'linuxdo' as const, draftId: 'focus-draft' },
-      pendingNodeSeekPolls: [],
-      presentation: 'embedded' as const,
-      visible: true,
-      onSnapshot: jest.fn()
+      intent: { kind: 'create-topic' as const, site: 'linuxdo' as const, draftId: 'focus-draft' }
     };
     const view = await render(<StructuredReplyComposer {...props} focusSignal={1} />);
     const webView = view.getByTestId('structured-composer-webview');
@@ -1156,14 +1123,10 @@ describe('StructuredReplyComposer', () => {
       });
     const view = await render(
       <StructuredReplyComposer
-        actionBusy={false}
+        {...composerProps()}
         content="正文"
         initialMode="rich"
         intent={{ kind: 'reply', site: 'nodeseek', topicId: 'same-epoch' }}
-        pendingNodeSeekPolls={[]}
-        presentation="sheet"
-        visible
-        onSnapshot={jest.fn()}
         onSubmit={onSubmit}
       />
     );
@@ -1230,14 +1193,10 @@ describe('StructuredReplyComposer', () => {
       .mockReturnValueOnce(previous.promise)
       .mockReturnValueOnce(current.promise);
     const props = {
-      actionBusy: false,
+      ...composerProps(),
       content: '原正文',
       initialMode: 'rich' as const,
       intent: { kind: 'reply' as const, site: 'nodeseek' as const, topicId: 'old' },
-      pendingNodeSeekPolls: [],
-      presentation: 'sheet' as const,
-      visible: true,
-      onSnapshot: jest.fn(),
       onSubmit
     };
     const view = await render(<StructuredReplyComposer {...props} />);
@@ -1373,14 +1332,10 @@ describe('StructuredReplyComposer', () => {
   it('restores the initial draft before loadEnd and keeps the HTML stable while editing', async () => {
     const content = '已恢复的草稿 </script><script>window.unexpected=true</script>';
     const props = {
-      actionBusy: false,
+      ...composerProps('embedded'),
       content,
       initialMode: 'rich' as const,
-      intent: { kind: 'create-topic' as const, site: 'linuxdo' as const, draftId: 'entry-draft' },
-      pendingNodeSeekPolls: [],
-      presentation: 'embedded' as const,
-      visible: true,
-      onSnapshot: jest.fn()
+      intent: { kind: 'create-topic' as const, site: 'linuxdo' as const, draftId: 'entry-draft' }
     };
     const view = await render(<StructuredReplyComposer {...props} />);
     const webView = view.getByTestId('structured-composer-webview');
@@ -1407,13 +1362,9 @@ describe('StructuredReplyComposer', () => {
   it('reloads the current draft without replaying the document captured when the page opened', async () => {
     const ref = createRef<StructuredReplyComposerHandle>();
     const props = {
-      actionBusy: false,
+      ...composerProps('embedded'),
       initialMode: 'rich' as const,
-      intent: { kind: 'create-topic' as const, site: 'linuxdo' as const, draftId: 'reload-draft' },
-      pendingNodeSeekPolls: [],
-      presentation: 'embedded' as const,
-      visible: true,
-      onSnapshot: jest.fn()
+      intent: { kind: 'create-topic' as const, site: 'linuxdo' as const, draftId: 'reload-draft' }
     };
     const view = await render(<StructuredReplyComposer {...props} ref={ref} content="打开时的正文" />);
     const first = view.getByTestId('structured-composer-webview');
@@ -1437,14 +1388,10 @@ describe('StructuredReplyComposer', () => {
   it('acknowledges native upload placeholders without focusing and rejects a replaced document', async () => {
     const ref = createRef<StructuredReplyComposerHandle>();
     const props = {
-      actionBusy: false,
+      ...composerProps('embedded'),
       content: 'IME末字',
       initialMode: 'rich' as const,
-      intent: { kind: 'create-topic' as const, site: 'linuxdo' as const, draftId: 'upload-draft' },
-      pendingNodeSeekPolls: [],
-      presentation: 'embedded' as const,
-      visible: true,
-      onSnapshot: jest.fn()
+      intent: { kind: 'create-topic' as const, site: 'linuxdo' as const, draftId: 'upload-draft' }
     };
     const view = await render(<StructuredReplyComposer ref={ref} {...props} />);
     const webView = view.getByTestId('structured-composer-webview');
@@ -1625,14 +1572,10 @@ describe('StructuredReplyComposer', () => {
       const view = await render(
         <StructuredReplyComposer
           ref={ref}
-          actionBusy={false}
+          {...composerProps('embedded')}
           content="正文"
           initialMode="rich"
           intent={{ kind: 'create-topic', site: 'linuxdo', draftId: 'upload-recovery' }}
-          pendingNodeSeekPolls={[]}
-          presentation="embedded"
-          visible
-          onSnapshot={jest.fn()}
         />
       );
       const webView = view.getByTestId('structured-composer-webview');
@@ -1715,17 +1658,13 @@ describe('StructuredReplyComposer', () => {
       const view = await render(
         <StructuredReplyComposer
           ref={ref}
-          actionBusy={false}
+          {...composerProps('embedded')}
           content="正文"
           intent={
             kind === 'create-topic'
               ? { kind, site: 'nodeseek', draftId: 'picker-draft' }
               : { kind, site: 'nodeseek', topicId: '42' }
           }
-          pendingNodeSeekPolls={[]}
-          presentation="embedded"
-          visible
-          onSnapshot={jest.fn()}
         />
       );
       const webView = view.getByTestId('structured-composer-webview');
@@ -1768,13 +1707,9 @@ describe('StructuredReplyComposer', () => {
 
   it('replaces consecutive category templates in a topic draft without appending either template', async () => {
     const props = {
-      actionBusy: false,
+      ...composerProps('embedded'),
       initialMode: 'source' as const,
-      intent: { kind: 'create-topic' as const, site: 'linuxdo' as const, draftId: 'draft-templates' },
-      pendingNodeSeekPolls: [],
-      presentation: 'embedded' as const,
-      visible: true,
-      onSnapshot: jest.fn()
+      intent: { kind: 'create-topic' as const, site: 'linuxdo' as const, draftId: 'draft-templates' }
     };
     const view = await render(<StructuredReplyComposer {...props} content="模板甲" />);
     const webView = view.getByTestId('structured-composer-webview');
@@ -1799,17 +1734,13 @@ describe('StructuredReplyComposer', () => {
   it('restores an embedded topic draft and inserts attachments through the current selection', async () => {
     const ref = createRef<StructuredReplyComposerHandle>();
     const props = {
-      actionBusy: false,
+      ...composerProps('embedded'),
       content: '正文',
       initialMode: 'source' as const,
       intent: { kind: 'create-topic' as const, site: 'linuxdo' as const, draftId: 'draft-1' },
-      pendingNodeSeekPolls: [],
-      presentation: 'embedded' as const,
       footerActions: <Text>页面媒体操作</Text>,
-      visible: true,
       onTogglePreview: jest.fn(),
-      onPanelChange: jest.fn(),
-      onSnapshot: jest.fn()
+      onPanelChange: jest.fn()
     };
     const view = await render(<StructuredReplyComposer ref={ref} {...props} />);
     expect(view.queryByLabelText('发送回复')).toBeNull();
@@ -1878,20 +1809,16 @@ describe('StructuredReplyComposer', () => {
     try {
       const view = await render(
         <StructuredReplyComposer
-          actionBusy={false}
+          {...composerProps()}
           closeLabel="收起回复"
           discourseEmojiUrls={{}}
           focusSignal={0}
           intent={{ site: 'linuxdo', kind: 'reply', topicId: '12' }}
           content=""
-          pendingNodeSeekPolls={[]}
-          presentation="sheet"
           submitLabel="发送回复"
           title="回复"
-          visible
           onOpenChange={jest.fn()}
           onPresentationChange={jest.fn()}
-          onSnapshot={jest.fn()}
           onSubmit={jest.fn()}
         />
       );
@@ -1920,20 +1847,16 @@ describe('StructuredReplyComposer', () => {
     const view = await render(
       <StructuredReplyComposer
         ref={ref}
-        actionBusy={false}
+        {...composerProps()}
         closeLabel="收起回复"
         content="private draft"
         discourseEmojiUrls={{}}
         focusSignal={0}
         intent={{ kind: 'reply', site: 'linuxdo', topicId: '42' }}
-        pendingNodeSeekPolls={[]}
-        presentation="sheet"
         submitLabel="发送回复"
         title="回复"
-        visible
         onOpenChange={jest.fn()}
         onPresentationChange={jest.fn()}
-        onSnapshot={jest.fn()}
         onSubmit={jest.fn()}
       />
     );
@@ -1960,14 +1883,10 @@ describe('StructuredReplyComposer', () => {
       const view = await render(
         <StructuredReplyComposer
           ref={ref}
-          actionBusy={false}
+          {...composerProps()}
           content="重开仍保留的草稿"
           initialMode="source"
           intent={{ kind: 'reply', site: 'linuxdo', topicId: 'reload-timeout' }}
-          pendingNodeSeekPolls={[]}
-          presentation="sheet"
-          visible
-          onSnapshot={jest.fn()}
         />
       );
       const first = view.getByTestId('structured-composer-webview');
@@ -2001,14 +1920,10 @@ describe('StructuredReplyComposer', () => {
     const view = await render(
       <StructuredReplyComposer
         ref={ref}
-        actionBusy={false}
+        {...composerProps()}
         content="最后确认稿"
         initialMode="rich"
         intent={{ kind: 'reply', site: 'linuxdo', topicId: 'renderer-exit' }}
-        pendingNodeSeekPolls={[]}
-        presentation="sheet"
-        visible
-        onSnapshot={jest.fn()}
       />
     );
     const webView = view.getByTestId('structured-composer-webview');
@@ -2027,14 +1942,10 @@ describe('StructuredReplyComposer', () => {
   it('never restores confirmed Markdown from a different topic after renderer loss', async () => {
     const tree = (topicId: string) => (
       <StructuredReplyComposer
-        actionBusy={false}
+        {...composerProps()}
         content="相同初始正文"
         initialMode="source"
         intent={{ kind: 'reply', site: 'linuxdo', topicId }}
-        pendingNodeSeekPolls={[]}
-        presentation="sheet"
-        visible
-        onSnapshot={jest.fn()}
       />
     );
     const view = await render(tree('old-topic'));
@@ -2068,14 +1979,10 @@ describe('StructuredReplyComposer', () => {
   it('restores a just-confirmed NodeSeek poll with its Markdown after renderer loss', async () => {
     const view = await render(
       <StructuredReplyComposer
-        actionBusy={false}
+        {...composerProps()}
         content=""
         initialMode="source"
         intent={{ kind: 'reply', site: 'nodeseek', topicId: 'reload-poll' }}
-        pendingNodeSeekPolls={[]}
-        presentation="sheet"
-        visible
-        onSnapshot={jest.fn()}
       />
     );
     const first = view.getByTestId('structured-composer-webview');
@@ -2117,20 +2024,16 @@ describe('StructuredReplyComposer', () => {
     const recordedEvents = captureDiagnosticEvents();
     const view = await render(
       <StructuredReplyComposer
-        actionBusy={false}
+        {...composerProps()}
         closeLabel="收起回复"
         content="private draft"
         discourseEmojiUrls={{}}
         focusSignal={0}
         intent={{ kind: 'reply', site: 'linuxdo', topicId: '42' }}
-        pendingNodeSeekPolls={[]}
-        presentation="sheet"
         submitLabel="发送回复"
         title="回复"
-        visible
         onOpenChange={jest.fn()}
         onPresentationChange={jest.fn()}
-        onSnapshot={jest.fn()}
         onSubmit={jest.fn()}
       />
     );
@@ -2163,7 +2066,7 @@ describe('StructuredReplyComposer', () => {
         const view = await render(
           <StructuredReplyComposer
             ref={editor}
-            actionBusy={false}
+            {...composerProps()}
             content=""
             initialMode="rich"
             intent={
@@ -2171,10 +2074,6 @@ describe('StructuredReplyComposer', () => {
                 ? { kind, site: 'nodeseek', topicId: '42' }
                 : { kind, site: 'nodeseek', draftId: 'draft-42' }
             }
-            pendingNodeSeekPolls={[]}
-            presentation="sheet"
-            visible
-            onSnapshot={jest.fn()}
             onUploadImage={onUploadImage}
             awaitKeyboardSettled={awaitKeyboardSettled}
           />
@@ -2256,15 +2155,11 @@ describe('StructuredReplyComposer', () => {
       const onUploadImage = jest.fn(async () => undefined);
       const view = await render(
         <StructuredReplyComposer
-          actionBusy={false}
+          {...composerProps()}
           content="保留正文"
           initialMode="rich"
           intent={{ kind: 'reply', site: 'linuxdo', topicId: 'activation-recovery' }}
-          pendingNodeSeekPolls={[]}
-          presentation="sheet"
-          visible
           submitLabel="发送回复"
-          onSnapshot={jest.fn()}
           onSubmit={jest.fn()}
           onUploadImage={onUploadImage}
           awaitKeyboardSettled={async () => undefined}
@@ -2328,14 +2223,10 @@ describe('StructuredReplyComposer', () => {
       const onUploadImage = jest.fn();
       const view = await render(
         <StructuredReplyComposer
-          actionBusy={false}
+          {...composerProps()}
           content=""
           initialMode="rich"
           intent={{ kind: 'reply', site: 'nodeseek', topicId: '42' }}
-          pendingNodeSeekPolls={[]}
-          presentation="sheet"
-          visible
-          onSnapshot={jest.fn()}
           onUploadImage={onUploadImage}
           awaitKeyboardSettled={
             kind === 'missing'
@@ -2376,14 +2267,10 @@ describe('StructuredReplyComposer', () => {
     const settled = Promise.withResolvers<void>();
     const onUploadImage = jest.fn();
     const props = {
-      actionBusy: false,
+      ...composerProps(),
       content: '',
       initialMode: 'rich' as const,
       intent: { kind: 'reply' as const, site: 'nodeseek' as const, topicId: '42' },
-      pendingNodeSeekPolls: [],
-      presentation: 'sheet' as const,
-      visible: true,
-      onSnapshot: jest.fn(),
       onUploadImage,
       awaitKeyboardSettled: () => settled.promise
     };
@@ -2447,17 +2334,13 @@ describe('StructuredReplyComposer', () => {
     const onUploadImage = jest.fn(async () => undefined);
     const previousSubscriptions = jest.mocked(AppState.addEventListener).mock.calls.length;
     const props = {
-      actionBusy: false,
+      ...composerProps(),
       content: '保留正文',
       initialMode: 'rich' as const,
       intent:
         change === 'topic-background'
           ? { kind: 'create-topic' as const, site: 'nodeseek' as const, draftId: 'same-draft' }
           : { kind: 'reply' as const, site: 'nodeseek' as const, topicId: 'same-topic' },
-      pendingNodeSeekPolls: [],
-      presentation: 'sheet' as const,
-      visible: true,
-      onSnapshot: jest.fn(),
       onUploadImage,
       awaitKeyboardSettled: () => settled.promise
     };
@@ -2554,7 +2437,7 @@ describe('StructuredReplyComposer', () => {
       return upload.promise;
     });
     const props = {
-      actionBusy: false,
+      ...composerProps(),
       content: '保留正文',
       initialMode: 'rich' as const,
       intent: { kind, site: 'nodeseek' as const, topicId: 'picker-background', draftId: 'same-draft' },
@@ -2567,10 +2450,6 @@ describe('StructuredReplyComposer', () => {
           };
         }
       },
-      pendingNodeSeekPolls: [],
-      presentation: 'sheet' as const,
-      visible: true,
-      onSnapshot: jest.fn(),
       onUploadImage,
       awaitKeyboardSettled: async () => undefined
     };
@@ -2681,14 +2560,10 @@ describe('StructuredReplyComposer', () => {
       return uploaded.promise;
     });
     const props = {
-      actionBusy: false,
+      ...composerProps('embedded'),
       content: '保留正文',
       initialMode: 'source' as const,
       intent: { kind: 'create-topic' as const, site, draftId: 'same-draft' },
-      pendingNodeSeekPolls: [],
-      presentation: 'embedded' as const,
-      visible: true,
-      onSnapshot: jest.fn(),
       onUploadImage: onUpload,
       onUploadVideo: onUpload,
       awaitKeyboardSettled: async () => undefined
@@ -2762,7 +2637,7 @@ describe('StructuredReplyComposer', () => {
       });
       const markup = '[movie]https://example.com/clip.mp4[/movie]';
       const props = {
-        actionBusy: false,
+        ...composerProps('embedded'),
         content: '保留正文',
         initialMode: 'rich' as const,
         intent: { kind: 'create-topic' as const, site: 'yaohuo' as const, draftId: 'video-draft' },
@@ -2775,10 +2650,6 @@ describe('StructuredReplyComposer', () => {
             };
           }
         },
-        pendingNodeSeekPolls: [],
-        presentation: 'embedded' as const,
-        visible: true,
-        onSnapshot: jest.fn(),
         onUploadVideo,
         awaitKeyboardSettled: async () => undefined
       };
@@ -2884,22 +2755,18 @@ describe('StructuredReplyComposer', () => {
     }));
     const view = await render(
       <StructuredReplyComposer
-        actionBusy={false}
+        {...composerProps()}
         closeLabel="收起回复"
         content=""
         discourseEmojiUrls={{}}
         focusSignal={0}
         intent={{ kind: 'reply', site: 'linuxdo', topicId: '42' }}
-        pendingNodeSeekPolls={[]}
-        presentation="sheet"
         submitLabel="发送回复"
         title="回复"
-        visible
         onLoadLinuxDoPollCapabilities={onLoadLinuxDoPollCapabilities}
         onResolveLinuxDoUpload={onResolveLinuxDoUpload}
         onOpenChange={jest.fn()}
         onPresentationChange={jest.fn()}
-        onSnapshot={jest.fn()}
         onSubmit={jest.fn()}
       />
     );
@@ -2960,20 +2827,16 @@ describe('StructuredReplyComposer', () => {
     );
     const view = await render(
       <StructuredReplyComposer
-        actionBusy={false}
+        {...composerProps()}
         closeLabel="收起回复"
         content=""
         discourseEmojiUrls={discourseEmojiUrls}
         focusSignal={0}
         intent={{ kind: 'reply', site: 'linuxdo', topicId: '42' }}
-        pendingNodeSeekPolls={[]}
-        presentation="sheet"
         submitLabel="发送回复"
         title="回复"
-        visible
         onOpenChange={jest.fn()}
         onPresentationChange={jest.fn()}
-        onSnapshot={jest.fn()}
         onSubmit={jest.fn()}
       />
     );
@@ -2990,19 +2853,15 @@ describe('StructuredReplyComposer', () => {
 
   it('syncs a late LinuxDo emoji catalog without reinitializing the editor', async () => {
     const props = {
-      actionBusy: false,
+      ...composerProps(),
       closeLabel: '收起回复',
       content: 'draft',
       focusSignal: 0,
       intent: { kind: 'reply' as const, site: 'linuxdo' as const, topicId: '42' },
-      pendingNodeSeekPolls: [],
-      presentation: 'sheet' as const,
       submitLabel: '发送回复',
       title: '回复',
-      visible: true,
       onOpenChange: jest.fn(),
       onPresentationChange: jest.fn(),
-      onSnapshot: jest.fn(),
       onSubmit: jest.fn()
     };
     const view = await render(<StructuredReplyComposer {...props} discourseEmojiUrls={{}} />);
@@ -3159,16 +3018,12 @@ describe('StructuredReplyComposer', () => {
   it('keeps recoverable Bridge protocol faults out of content feedback', async () => {
     const diagnosticEvents = captureDiagnosticEvents();
     const props = {
-      actionBusy: false,
+      ...composerProps(),
       closeLabel: '关闭编辑',
       focusSignal: 0,
-      pendingNodeSeekPolls: [],
-      presentation: 'sheet' as const,
       submitLabel: '保存编辑',
-      visible: true,
       onOpenChange: jest.fn(),
       onPresentationChange: jest.fn(),
-      onSnapshot: jest.fn(),
       onSubmit: jest.fn()
     };
     const editor = (commentId: string, content: string) => (
@@ -3179,8 +3034,7 @@ describe('StructuredReplyComposer', () => {
           kind: 'edit-reply',
           site: 'nodeseek',
           topicId: '42',
-          commentId,
-          sourceMarkdown: content
+          commentId
         }}
         title={`编辑 #${commentId}`}
       />
@@ -3280,18 +3134,14 @@ describe('StructuredReplyComposer', () => {
     { kind: 'reply', site: 'linuxdo', topicId: '42', replyTo: { floor: 2, author: '楼友' } }
   ])('clears submitted content before reopening $site $kind and preserves unsent drafts', async (intent) => {
     const props = {
-      actionBusy: false,
+      ...composerProps(),
       closeLabel: '关闭私信',
       focusSignal: 0,
       intent,
-      pendingNodeSeekPolls: [],
-      presentation: 'sheet' as const,
       submitLabel: '发送私信',
       title: '回复私信',
-      visible: true,
       onOpenChange: jest.fn(),
       onPresentationChange: jest.fn(),
-      onSnapshot: jest.fn(),
       onSubmit: jest.fn()
     };
     const view = await render(<StructuredReplyComposer {...props} content="已发送正文" />);
@@ -3348,19 +3198,15 @@ describe('StructuredReplyComposer', () => {
   it('refreshes the confirmed character count when a snapshot arrives', async () => {
     const view = await render(
       <StructuredReplyComposer
-        actionBusy={false}
+        {...composerProps()}
         closeLabel="收起回复"
         content=""
         focusSignal={0}
-        intent={{ kind: 'edit-reply', site: 'nodeseek', topicId: '42', commentId: '9', sourceMarkdown: '' }}
-        pendingNodeSeekPolls={[]}
-        presentation="sheet"
+        intent={{ kind: 'edit-reply', site: 'nodeseek', topicId: '42', commentId: '9' }}
         submitLabel="保存编辑"
         title="编辑 #9"
-        visible
         onOpenChange={jest.fn()}
         onPresentationChange={jest.fn()}
-        onSnapshot={jest.fn()}
         onSubmit={jest.fn()}
       />
     );
@@ -3377,7 +3223,7 @@ describe('StructuredReplyComposer', () => {
     await waitFor(() => expect(view.getByText('0 字符')).toBeTruthy());
     await view.rerender(
       <StructuredReplyComposer
-        actionBusy={false}
+        {...composerProps()}
         closeLabel="收起回复"
         content="table markdown"
         focusSignal={0}
@@ -3385,17 +3231,12 @@ describe('StructuredReplyComposer', () => {
           kind: 'edit-reply',
           site: 'nodeseek',
           topicId: '42',
-          commentId: '9',
-          sourceMarkdown: 'table markdown'
+          commentId: '9'
         }}
-        pendingNodeSeekPolls={[]}
-        presentation="sheet"
         submitLabel="保存编辑"
         title="编辑 #9"
-        visible
         onOpenChange={jest.fn()}
         onPresentationChange={jest.fn()}
-        onSnapshot={jest.fn()}
         onSubmit={jest.fn()}
       />
     );

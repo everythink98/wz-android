@@ -22,6 +22,22 @@ class SvgRendererPolicyTest {
   }
 
   @Test
+  fun cacheMissCleansTemporaryFilesWhileLeavingUnrelatedEntriesAlone() {
+    val directory = java.nio.file.Files.createTempDirectory("svg-cache-test").toFile()
+    try {
+      val partial = directory.resolve(".partial.tmp").apply { writeText("incomplete") }
+      val existing = directory.resolve("ready.png").apply { writeText("fixture") }
+      val nested = directory.resolve("nested.tmp").apply { mkdir() }
+      assertFalse(findCachedSvgPoster(directory.resolve("missing.png")) { it.isFile })
+      assertFalse(partial.exists())
+      assertTrue(existing.isFile)
+      assertTrue(nested.isDirectory)
+    } finally {
+      directory.deleteRecursively()
+    }
+  }
+
+  @Test
   fun enforcesDecodedInputAndCacheKeyLimits() {
     validateDecodedSvgSize(ByteArray(MAX_SVG_BYTES))
     assertThrows(Exception::class.java) {
@@ -162,7 +178,7 @@ class SvgRendererPolicyTest {
     val same = sha256PosterFileName("svg-0123456789abcdef", "first".toByteArray(), dimensions)
     val changed = sha256PosterFileName("svg-0123456789abcdef", "second".toByteArray(), dimensions)
     assertEquals(first, same)
-    assertTrue(first.matches(Regex("[0-9a-f]{64}\\.png")))
+    assertEquals("f59a8c15b77e4c815c8a8898f3ec85a842563898dbab5ff26b17001b9e32d55e.png", first)
     assertFalse(first == changed)
 
     assertTrue(validCachedPosterBounds(320, 180, dimensions))
