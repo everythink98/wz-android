@@ -8,12 +8,26 @@ import com.facebook.react.internal.featureflags.ReactNativeFeatureFlagsForTests
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Before
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], manifest = Config.NONE)
 class ForumPlatformPackageTest {
+  private lateinit var context: BridgeReactContext
+
+  @Before
+  fun setUp() {
+    ReactNativeFeatureFlagsForTests.setUp()
+    context = BridgeReactContext(RuntimeEnvironment.getApplication())
+  }
+
   @Test
   fun networkAndSvgModulesRegisterLazilyWithTheirRequiredBridgeMethods() {
-    val context = BridgeReactContext(android.content.ContextWrapper(null))
     val packages = listOf(
       NetworkProxyPackage() to NetworkProxyModule::class.java,
       SvgRendererPackage() to SvgRendererModule::class.java
@@ -22,9 +36,17 @@ class ForumPlatformPackageTest {
       val modules = pkg.getReactModuleInfoProvider().getReactModuleInfos()
       assertEquals(setOf(module.simpleName), modules.keys)
       val info = modules.getValue(module.simpleName)
+      assertEquals(module.simpleName, info.name)
       assertEquals(module.name, info.className)
       assertFalse(info.needsEagerInit)
       assertNull(pkg.getModule("unregistered", context))
+      val instance = requireNotNull(pkg.getModule(info.name, context))
+      try {
+        assertEquals(module, instance.javaClass)
+        assertEquals(info.name, instance.name)
+      } finally {
+        instance.invalidate()
+      }
     }
     fun requireBridge(owner: Class<*>, name: String, vararg parameters: Class<*>) {
       val method = owner.getDeclaredMethod(name, *parameters)
@@ -39,12 +61,11 @@ class ForumPlatformPackageTest {
     requireBridge(NetworkProxyModule::class.java, "clearManagedLoginCookies", string, map, promise)
     requireBridge(SvgRendererModule::class.java, "renderPoster", string, string, timeout, promise)
     requireBridge(SvgRendererModule::class.java, "fetchSvgDocument", string, map, timeout, promise)
+    requireBridge(SvgRendererModule::class.java, "fetchAvatarSvgDocument", string, map, timeout, promise)
   }
 
   @Test
   fun registersEachNativeViewWithoutReplacingTheExistingImageView() {
-    ReactNativeFeatureFlagsForTests.setUp()
-    val context = BridgeReactContext(android.content.ContextWrapper(null))
     val registered = ForumPlatformPackage().createViewManagers(context).map { it.getName() }
     assertEquals(
       setOf(
@@ -61,8 +82,6 @@ class ForumPlatformPackageTest {
 
   @Test
   fun exposesEachExistingBridgeOnceWithoutEagerInitialization() {
-    ReactNativeFeatureFlagsForTests.setUp()
-    val context = BridgeReactContext(android.content.ContextWrapper(null))
     val platform = ForumPlatformPackage()
     val modules = platform.getReactModuleInfoProvider().getReactModuleInfos()
     assertEquals(

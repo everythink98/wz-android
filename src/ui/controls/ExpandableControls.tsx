@@ -56,6 +56,13 @@ function createExpandableStyles(theme: ReaderTheme, settings: ReaderStyleSetting
       borderRadius: 9,
       backgroundColor: theme.primarySoft
     },
+    quietMenuIcon: { width: 20, height: 20, backgroundColor: 'transparent' },
+    active: { color: theme.dark ? theme.primary : theme.primaryStrong },
+    quietRow: { gap: 12 },
+    quietTitle: { flexShrink: 0, maxWidth: '60%' },
+    quietChevron: { width: 18, height: 18, opacity: 1 },
+    quietTrailing: { flexShrink: 1, maxWidth: '75%', marginLeft: 'auto' },
+    quietBody: { paddingTop: 0, paddingBottom: 4 },
     menuLabel: {
       color: theme.ink,
       fontFamily,
@@ -158,6 +165,7 @@ export function MenuButton({
   label,
   nested = false,
   prominent = false,
+  quiet = false,
   testID,
   value = '',
   valueBelow = false,
@@ -171,6 +179,7 @@ export function MenuButton({
   label: string;
   nested?: boolean;
   prominent?: boolean;
+  quiet?: boolean;
   testID?: string;
   value?: string;
   valueBelow?: boolean;
@@ -185,7 +194,8 @@ export function MenuButton({
   const { styles, theme, settings } = useReaderThemeStyles(createExpandableStyles);
   const inlineValue = Boolean(value) && !nested && !valueBelow && systemFontScale * settings.uiFontScale <= 1.25;
   const Icon = icon;
-  const nestedActionColor = theme.primary;
+  const active = quiet && expanded;
+  const elementColor = active ? styles.active.color : nested ? theme.primary : theme.muted;
   const isDisabled = disabled || busy;
   return (
     <List.Item
@@ -195,10 +205,10 @@ export function MenuButton({
       accessibilityState={{ disabled: isDisabled, expanded, busy }}
       disabled={isDisabled}
       style={[styles.menuButton, nested && styles.nestedButton, isDisabled && styles.disabled]}
-      containerStyle={styles.row}
-      contentStyle={styles.content}
+      containerStyle={[styles.row, quiet && styles.quietRow]}
+      contentStyle={[styles.content, quiet && inlineValue && styles.quietTitle]}
       title={label}
-      titleStyle={[prominent ? styles.panelTitle : styles.menuLabel, nested && { color: nestedActionColor }]}
+      titleStyle={[prominent ? styles.panelTitle : styles.menuLabel, (active || nested) && { color: elementColor }]}
       titleNumberOfLines={0}
       description={inlineValue ? undefined : value || undefined}
       descriptionStyle={styles.meta}
@@ -207,30 +217,30 @@ export function MenuButton({
         nested || !Icon
           ? undefined
           : () => (
-              <View style={styles.menuIcon}>
-                <Icon size={19} color={theme.primary} strokeWidth={1.8} accessible={false} />
+              <View style={[styles.menuIcon, quiet && styles.quietMenuIcon]}>
+                <Icon
+                  size={quiet ? 20 : 19}
+                  color={quiet ? elementColor : theme.primary}
+                  strokeWidth={1.8}
+                  accessible={false}
+                />
               </View>
             )
       }
       right={() => (
-        <View style={styles.trailing}>
+        <View style={[styles.trailing, quiet && styles.quietTrailing]}>
           {inlineValue ? (
             <Text numberOfLines={2} style={[styles.meta, styles.trailingValue]}>
               {value}
             </Text>
           ) : null}
-          <View style={styles.menuChevron}>
+          <View style={[styles.menuChevron, quiet && styles.quietChevron]}>
             {busy ? (
               <ActivityIndicator size={16} color={theme.primary} accessible={false} />
             ) : expanded === undefined ? (
-              <ChevronRight
-                size={18}
-                color={nested ? nestedActionColor : theme.muted}
-                strokeWidth={1.8}
-                accessible={false}
-              />
+              <ChevronRight size={18} color={elementColor} strokeWidth={1.8} accessible={false} />
             ) : (
-              <DisclosureChevron expanded={expanded} color={nested ? nestedActionColor : theme.muted} />
+              <DisclosureChevron expanded={expanded} color={elementColor} />
             )}
           </View>
         </View>
@@ -271,11 +281,12 @@ export function ExpandablePanel({
         expanded={expanded}
         icon={icon}
         label={title}
+        quiet={quiet}
         prominent={!quiet}
         value={meta}
         onPress={() => onExpandedChange(!expanded)}
       />
-      <ExpandableContent expanded={expanded} fade={fadeContent} style={styles.body}>
+      <ExpandableContent expanded={expanded} fade={fadeContent} style={[styles.body, quiet && styles.quietBody]}>
         {children}
       </ExpandableContent>
     </View>

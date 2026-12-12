@@ -3,7 +3,7 @@ jest.mock('@/platform/storage/readerDataStore', () => ({
   queryReaderCategories: jest.fn(async () => []),
   queryReaderPage: jest.fn(async () => ({ records: [] }))
 }));
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { focusManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { createEmptyReaderState } from '@/domain/reader/readerRecordState';
 import { projectTestAccountSessions } from '../../helpers/accountSessions';
@@ -43,6 +43,7 @@ import { useSearchController } from '@/features/search/useSearchController';
 import { TopicRoute } from '@/features/topic/TopicRoute';
 import { TopicRouteRuntimeProvider, type TopicRouteRuntimeValue } from '@/features/topic/TopicRouteRuntime';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
+import { createAppQueryClient } from '@/platform/query/serverState';
 import { queryReaderCategories, queryReaderPage } from '@/platform/storage/readerDataStore';
 import type { ReadGateway } from '@/sources/readGateway';
 import { createTheme, fontFamilyValue } from '@/ui/theme/tokens';
@@ -108,6 +109,7 @@ function mockManagementEntry(label: string, onPress: () => void) {
 }
 
 let mockFeedScreenMountCount = 0;
+let mockFeedOffset = 0;
 let mockFeedLoadMoreCallbacks: ((() => void) | undefined)[] = [];
 let mockFeedOpenTopic: ((topic: Topic) => void) | undefined;
 let mockSearchOpenTopic: ((topic: Topic) => void) | undefined;
@@ -118,6 +120,7 @@ let mockMoreAccount: MoreRouteRuntimeValue['account'] | undefined;
 let mockMoreLibrary: MoreRouteRuntimeValue['library'] | undefined;
 let mockMoreThreshold = false;
 function MockFeedScreen({
+  scrollRef,
   feedHasMore,
   feedItems,
   feedSource,
@@ -126,6 +129,7 @@ function MockFeedScreen({
   onManageContentSources,
   onOpenTopic
 }: {
+  scrollRef?: React.Ref<{ getAbsoluteLastScrollOffset: () => number }>;
   feedHasMore?: boolean;
   feedItems?: Topic[];
   feedSource?: FeedSource;
@@ -135,6 +139,7 @@ function MockFeedScreen({
   onOpenTopic: (topic: Topic) => void;
 }) {
   const [mount] = React.useState(() => ++mockFeedScreenMountCount);
+  React.useImperativeHandle(scrollRef, () => ({ getAbsoluteLastScrollOffset: () => mockFeedOffset }), []);
   React.useLayoutEffect(() => {
     mockFeedLoadMoreCallbacks.push(onLoadMore);
     mockFeedOpenTopic = onOpenTopic;
@@ -423,12 +428,16 @@ type TestLinking = Pick<typeof Linking, 'addEventListener' | 'getInitialURL'>;
 
 function Navigator({
   feedRuntimeValue = feedRuntime,
+  queryClient,
   linking
 }: {
   feedRuntimeValue?: FeedRouteRuntimeValue;
+  queryClient?: QueryClient;
   linking?: TestLinking;
 }) {
-  const [client] = React.useState(() => new QueryClient({ defaultOptions: { queries: { gcTime: 0, retry: false } } }));
+  const [client] = React.useState(
+    () => queryClient ?? new QueryClient({ defaultOptions: { queries: { gcTime: 0, retry: false } } })
+  );
   const onReady = useAppDeepLinkNavigation(linking);
   return (
     <QueryClientProvider client={client}>
@@ -478,6 +487,7 @@ function mockUseRealFeedController() {
 describe('content-source management navigation', () => {
   beforeEach(() => {
     mockFeedScreenMountCount = 0;
+    mockFeedOffset = 0;
     mockFeedLoadMoreCallbacks = [];
     mockFeedOpenTopic = undefined;
     mockSearchOpenTopic = undefined;
@@ -738,6 +748,127 @@ describe('content-source management navigation', () => {
     await fireEvent.press(view.getByTestId('main-tab-feed'));
 
     await waitFor(() => expect(view.getByText('首页来源 all 挂载 2')).toBeTruthy());
+  });
+
+  describe('home list retention', () => {
+    const minute = 60_000;
+    const first = { ...disabledTopic, title: '第一页' };
+    const second = { ...first, id: '43', title: '第二页' };
+    const latest = { ...first, id: '44', title: '更新后的首页' };
+    let client: QueryClient;
+
+    beforeEach(() => {
+      mockUseRealFeedController();
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+      client = createAppQueryClient();
+    });
+
+    afterEach(async () => {
+      await cleanup();
+      client.clear();
+      focusManager.setFocused(undefined);
+      jest.useRealTimers();
+    });
+
+    const elapse = (ms: number) =>
+      act(async () => {
+        await jest.advanceTimersByTimeAsync(ms);
+      });
+
+    async function backgroundFor(ms: number) {
+      await act(() => focusManager.setFocused(false));
+      await elapse(ms);
+      await act(() => focusManager.setFocused(true));
+    }
+
+    async function openHome(getFeed: ReadGateway['getFeed']) {
+      const runtime = { ...feedRuntime, account: { ...feedRuntime.account, readGateway: { ...readGateway, getFeed } } };
+      return render(<Navigator feedRuntimeValue={runtime} queryClient={client} />);
+    }
+
+    it.each([
+      { background: 0, offset: 0, refresh: false },
+      { background: 30 * minute, offset: 0, refresh: false },
+      { background: 30 * minute + 1, offset: 0, refresh: true },
+      { background: 45 * minute, offset: 920, refresh: false }
+    ])(
+      'returns from Topic after a long read and $background ms in the background at offset $offset',
+      async ({ background, offset, refresh }) => {
+        const getFeed = jest
+          .fn<ReadGateway['getFeed']>()
+          .mockResolvedValueOnce({ items: [first], errors: {}, hasMore: true, nextPage: 2 })
+          .mockResolvedValueOnce({ items: [second], errors: {}, hasMore: true, nextPage: 3, nextCursor: 'continue' })
+          .mockResolvedValue({ ...emptyFeed, items: [latest] });
+        const view = await openHome(getFeed);
+        await waitFor(() => expect(view.getByText(first.title)).toBeTruthy());
+        await act(async () => {
+          await mockFeedLoadMoreCallbacks.at(-1)!();
+        });
+        await waitFor(() => expect(view.getByText(second.title)).toBeTruthy());
+        mockFeedOffset = offset;
+        await act(() => mockFeedOpenTopic!(second));
+        expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
+        await elapse(40 * minute);
+        if (background) await backgroundFor(background);
+        expect(getFeed).toHaveBeenCalledTimes(2);
+        await act(() => navigationRef.goBack());
+        await waitFor(() => expect(navigationRef.getCurrentRoute()?.name).toBe('feed'));
+        await waitFor(() => expect(view.getByText(refresh ? latest.title : second.title)).toBeTruthy());
+        expect(getFeed.mock.calls.map(([request]) => request.page)).toEqual(refresh ? [1, 2, 1] : [1, 2]);
+        expect(mockFeedScreenMountCount).toBe(1);
+        if (!refresh) {
+          await act(async () => {
+            await mockFeedLoadMoreCallbacks.at(-1)!();
+          });
+          expect(getFeed.mock.calls[2][0]).toMatchObject({ page: 3, cursor: 'continue' });
+        }
+      }
+    );
+
+    it('discards a slow automatic refresh when the reader starts scrolling and keeps the original cursor', async () => {
+      const delayed = Promise.withResolvers<FeedResponse>();
+      const getFeed = jest
+        .fn<ReadGateway['getFeed']>()
+        .mockResolvedValueOnce({ items: [first], errors: {}, hasMore: true, nextPage: 2, nextCursor: 'old' })
+        .mockReturnValueOnce(delayed.promise)
+        .mockResolvedValue({ ...emptyFeed, items: [second] });
+      const view = await openHome(getFeed);
+      await waitFor(() => expect(view.getByText(first.title)).toBeTruthy());
+      await backgroundFor(31 * minute);
+      expect(getFeed).toHaveBeenCalledTimes(2);
+      expect(view.getByText(first.title)).toBeTruthy();
+      mockFeedOffset = 120;
+      await act(() => delayed.resolve({ ...emptyFeed, items: [latest] }));
+      await waitFor(() => expect(client.isFetching()).toBe(0));
+      expect(view.queryByText(latest.title)).toBeNull();
+      await act(async () => {
+        await mockFeedLoadMoreCallbacks.at(-1)!();
+      });
+      expect(getFeed.mock.calls[2][0]).toMatchObject({ page: 2, cursor: 'old' });
+      await waitFor(() => expect(view.getByText(second.title)).toBeTruthy());
+    });
+
+    it('releases the old list and a failed first read after five minutes off screen', async () => {
+      const getFeed = jest
+        .fn<ReadGateway['getFeed']>()
+        .mockResolvedValueOnce({ ...emptyFeed, items: [first] })
+        .mockRejectedValueOnce(new Error('offline'))
+        .mockResolvedValue({ ...emptyFeed, items: [latest] });
+      const view = await openHome(getFeed);
+      await waitFor(() => expect(view.getByText(first.title)).toBeTruthy());
+      await fireEvent.press(view.getByTestId('feed-test-select-v2ex'));
+      await waitFor(() =>
+        expect(client.getQueryCache().find({ queryKey: ['forum', 'v2ex', 'feed'], exact: false })?.state.status).toBe(
+          'error'
+        )
+      );
+      await fireEvent.press(view.getByTestId('main-tab-more'));
+      await elapse(6 * minute);
+      expect(client.getQueryCache().findAll({ predicate: (q) => q.queryKey[2] === 'feed' })).toHaveLength(0);
+      await fireEvent.press(view.getByTestId('main-tab-feed'));
+      await waitFor(() => expect(view.getByText(latest.title)).toBeTruthy());
+      expect(getFeed.mock.calls.map(([request]) => request.source)).toEqual(['all', 'v2ex', 'v2ex']);
+    });
   });
 
   it('keeps trusted home items through source changes without reusing the old cursor', async () => {

@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   StackActions,
-  useFocusEffect,
   useIsFocused,
   useNavigation,
   useRoute,
@@ -20,11 +19,11 @@ import { dispatchFocusedRoute, useTopicListNavigation } from '@/ui/navigation/ap
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import type { LibraryListItem } from './libraryScreenItems';
 import { LibraryScreen } from './LibraryScreen';
-import { hashKey, useInfiniteQuery, useQuery } from '@tanstack/react-query';
+import { focusManager, hashKey, useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { queryReaderCategories, queryReaderPage } from '@/platform/storage/readerDataStore';
 import { readerLibraryQueryKeys } from '@/platform/query/serverState';
-import { useReadVisit } from '@/platform/query/useReadVisit';
-import type { ReaderCommand, ReaderPageRequest } from '@/domain/reader/readerRecordState';
+import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
+import type { ReaderPageRequest } from '@/domain/reader/readerRecordState';
 
 import { useReaderDataActionsController } from './useReaderDataActionsController';
 import { useLibraryRouteRuntime } from './LibraryRouteRuntime';
@@ -69,16 +68,7 @@ export function LibraryRoute() {
   const active = useIsFocused();
   const navigation = useNavigation();
   const route = useRoute<RouteProp<RootStackParamList, 'Library'>>();
-  const focusOwner = useRef<symbol | null>(null);
-  useFocusEffect(
-    useCallback(() => {
-      focusOwner.current = Symbol();
-      return () => {
-        focusOwner.current = null;
-      };
-    }, [])
-  );
-  const getFocusOwner = useCallback(() => (navigation.isFocused() ? focusOwner.current : null), [navigation]);
+  const appFocused = useSyncExternalStore(focusManager.subscribe, () => focusManager.isFocused());
   const listRef = useRef<FlashListRef<FollowedUserRecord | LibraryListItem> | null>(null);
   useScrollToTop(listRef);
   const [selection, setSelection] = useState(() => ({
@@ -86,17 +76,6 @@ export function LibraryRoute() {
     ...allLibraryFilters
   }));
   const libraryTab = selection.tab;
-  const commit = runtime.reader.commit;
-  const commitReaderData = useCallback(
-    (command: ReaderCommand) => {
-      if (getFocusOwner()) commit(command);
-    },
-    [commit, getFocusOwner]
-  );
-  const actions = useReaderDataActionsController({
-    commitReaderData,
-    readerDataRef: runtime.reader.dataRef
-  });
   const collection = libraryTab === 'users' ? 'followedUsers' : libraryTab;
   const requestedFilters = scopeLibraryFilters(selection, runtime.enabledSources);
   const requestFor = (candidate: ReaderPageRequest['collection']): Omit<ReaderPageRequest, 'after'> => ({
@@ -118,7 +97,12 @@ export function LibraryRoute() {
     queryKey,
     records
   } = libraryTab === 'favorites' ? favorites : libraryTab === 'history' ? history : users;
-  const visit = useReadVisit(canRead ? hashKey(queryKey) : null);
+  const visit = useScopedVisit(canRead && appFocused ? hashKey(queryKey) : null);
+  const isCurrentVisit = useCallback(
+    () => visit.isCurrent() && navigation.isFocused() && focusManager.isFocused(),
+    [navigation, visit]
+  );
+  const actions = useReaderDataActionsController({ reader: runtime.reader, notify: runtime.notify, isCurrentVisit });
   const currentPages = useCommittedRef(pages);
   // The full category scan shares the SQLite queue with the visible page.
   // A selected category still needs the catalog to recover when it disappears.
@@ -218,7 +202,7 @@ export function LibraryRoute() {
   return (
     <LibraryScreen
       active={active}
-      getFocusOwner={getFocusOwner}
+      isCurrentVisit={isCurrentVisit}
       categoryItems={categoryItems}
       onRetryCategories={categoryQuery.isError ? retryCategories : undefined}
       enabledSources={runtime.enabledSources}

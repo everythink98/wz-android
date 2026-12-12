@@ -10,7 +10,8 @@ import type { AppUpdatePhase, AppUpdateProgressSource } from '@/platform/update/
 import { recordUserInteraction } from '@/platform/network/userPresence';
 import { isHttpOrHttpsUrl } from '@/platform/media/imageRequestSource';
 import { CURRENT_APP_VERSION, formatAppUpdateDownloadProgress, sameAppUpdate } from '@/platform/update/appUpdate';
-import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
+import { SettingsAction } from './SettingsControls';
+import { IconButton } from '@/ui/controls/ButtonControls';
 import { ExpandablePanel } from '@/ui/controls/ExpandableControls';
 import { TOUCH_HIT_SLOP } from '@/ui/controls/touchTarget';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
@@ -168,6 +169,7 @@ function UpdateDownloadButton({
   const progress = updateProgress(artifact, liveProgress);
   const { label, icon: ActionIcon, run } = action;
   const mainDisabled = phase !== 'idle' && phase !== 'downloading';
+  const actionColor = progress ? theme.ink : theme.dark ? theme.primary : theme.primaryStrong;
 
   return (
     <Pressable
@@ -196,14 +198,14 @@ function UpdateDownloadButton({
       {progress?.percent != null ? (
         <UpdateProgressFill key={artifact?.update.sha256 ?? info?.sha256} percent={progress.percent} />
       ) : null}
-      <View style={styles.updateIntegratedContent}>
+      <View style={[styles.updateIntegratedContent, !progress && styles.updateCentered]}>
         <View style={styles.updateIntegratedLeft}>
           {visiblePending ? (
-            <ActivityIndicator accessible={false} size={18} color={theme.ink} />
+            <ActivityIndicator accessible={false} size={18} color={actionColor} />
           ) : (
-            <ActionIcon accessible={false} size={18} color={theme.ink} strokeWidth={1.9} />
+            <ActionIcon accessible={false} size={18} color={actionColor} strokeWidth={1.9} />
           )}
-          <Text style={styles.updateIntegratedActionText}>{visiblePending || label}</Text>
+          <Text style={[styles.updateIntegratedActionText, { color: actionColor }]}>{visiblePending || label}</Text>
         </View>
         {progress ? (
           <View style={styles.updateIntegratedRight}>
@@ -232,7 +234,7 @@ export function MoreUpdatePanel({ runtime }: { runtime: MoreUpdateCapabilities }
       <View style={styles.updateHeaderRow}>
         <View style={styles.updateIdentity}>
           <View style={styles.updateIconBadge}>
-            <Info size={17} color={theme.primary} strokeWidth={1.9} />
+            <Info size={20} color={theme.muted} strokeWidth={1.9} />
           </View>
           <View style={styles.flex}>
             <Text style={styles.menuLabel}>关于阅坛</Text>
@@ -266,8 +268,7 @@ export function MoreUpdatePanel({ runtime }: { runtime: MoreUpdateCapabilities }
         </Text>
       ) : null}
       {differentUpdate ? (
-        <AppButton
-          compact
+        <SettingsAction
           icon={Download}
           label={`下载 ${info.version} 并替换本地包`}
           disabled={busy}

@@ -34,7 +34,7 @@ type RemoteEditReplacementState = {
 
 export function useUntouchedTopicEditRebase(input: {
   isMounted(): boolean;
-  captureFocus(): () => boolean;
+  ownsFocus(): boolean;
   epoch(source: TopicCreationSource): number;
   ownsDraft(draft: TopicDraft): boolean;
   getDraft(): TopicDraft | null;
@@ -158,7 +158,7 @@ export function useUntouchedTopicEditRebase(input: {
     (input: Pick<RemoteEditReplacement, 'previous' | 'draft' | 'stored' | 'origin'>) => {
       const { origin } = input;
       const signal = origin.kind === 'rules' ? origin.signal : undefined;
-      const ownsFocus = owner.current.captureFocus();
+      const { ownsFocus } = owner.current;
       if (signal?.aborted || !ownsFocus()) return Promise.resolve(false);
       cancelRemoteLift();
       return new Promise<boolean>((resolve, reject) => {

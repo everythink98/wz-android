@@ -1,3 +1,4 @@
+import { hashKey } from '@tanstack/react-query';
 import type { NotificationSource } from '@/domain/forum/sourceCatalog';
 import { notificationPageCursor, type NotificationPageParam } from './notificationPagination';
 
@@ -69,13 +70,17 @@ function abortRetries(track: SourceTrack) {
   track.retries.clear();
 }
 
+export function sameNotificationList(current: readonly unknown[] | null | undefined, key: readonly unknown[]) {
+  return current === key || (current != null && hashKey(current) === hashKey(key));
+}
+
 function sourceBindingKey(
   scopeEpoch: number,
   source: NotificationSource,
   authority: NotificationSourceAuthority,
   filter: NotificationListReadFilter
 ) {
-  return JSON.stringify([
+  return hashKey([
     scopeEpoch,
     source,
     authority.identityKey,
@@ -112,7 +117,7 @@ export function createNotificationListReads() {
     access.focused &&
     access.appFocused &&
     access.ready &&
-    access.queryKey === ticket.filter.queryKey;
+    sameNotificationList(access.queryKey, ticket.filter.queryKey);
 
   const trackFor = (source: NotificationSource, bindingKey: string): SourceTrack => {
     const existing = tracks.get(source);

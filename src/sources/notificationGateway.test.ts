@@ -780,6 +780,25 @@ describe('notification gateway', () => {
     }
   );
 
+  it('rejects queued notification actions from an earlier login before reading the same account again', async () => {
+    const readAccess = vi.fn(() => {
+      throw new Error('stale action');
+    });
+    const gateway = createNotificationGateway({
+      readAccess,
+      privateAccessAllowed: () => true,
+      requestSessionEpoch: () => 2,
+      sourceAllowed: () => true
+    });
+    const stale = { reason: 'private-access-stale' };
+    await expect(gateway.markAllRead('nodeseek', 'nodeseek:1', undefined, 1)).rejects.toMatchObject(stale);
+    await expect(gateway.loadLaterMessages(historyItem, '2', 'linuxdo:7', undefined, 1)).rejects.toMatchObject(stale);
+    await expect(
+      gateway.setPolicyAcceptance(announcement, policy, true, 'linuxdo:7', undefined, undefined, 1)
+    ).rejects.toMatchObject(stale);
+    expect(readAccess).not.toHaveBeenCalled();
+  });
+
   it('rejects every direct source operation before access or adapter work when the source is disabled', async () => {
     const sourceAdapter = adapter('ok');
     sourceAdapter.markAllRead = vi.fn(async () => ({ confirmed: true }));

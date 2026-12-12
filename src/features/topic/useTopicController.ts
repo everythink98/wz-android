@@ -1,4 +1,4 @@
-import { useReadVisit } from '@/platform/query/useReadVisit';
+import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { NodeSeekReplySearchIncomplete, type NodeSeekReplySearchCursor } from '@/domain/forum/replySearchContinuation';
 import {
@@ -315,7 +315,7 @@ export function useTopicController({
     return forumQueryKeys.replies(topicQueryKey, order, repliesReadPlan.cacheScope, owner);
   }, [centeredWindowOrders, repliesReadPlan.cacheScope, replyOrder, replyWindowOwner, replyWindowScope, topicQueryKey]);
   const repliesQueryIdentity = hashKey(repliesQueryKey);
-  const { isCurrent: ownsReplyVisit } = useReadVisit(enabled && !selectedReadBlocked ? repliesQueryIdentity : null);
+  const { isCurrent: ownsReplyVisit } = useScopedVisit(enabled && !selectedReadBlocked ? repliesQueryIdentity : null);
   const {
     lifecycle: replyWindows,
     searchChoice: replySearchChoice,
@@ -345,7 +345,7 @@ export function useTopicController({
     selectedSource === 'nodeseek'
       ? JSON.stringify([selectedTopicKey, sessionEpochs.nodeseek, replyOrder, locationRequestId, location])
       : '';
-  const { isCurrent: ownsNodeSeekVisit } = useReadVisit(active && nodeSeekIntentKey ? nodeSeekIntentKey : null);
+  const { isCurrent: ownsNodeSeekVisit } = useScopedVisit(active && nodeSeekIntentKey ? nodeSeekIntentKey : null);
   const requestNodeSeekReadVerification = useCallback(
     (message: string, queryKey: ReadRecovery['queryKey'], intent: TopicReadIntent) => {
       const isCurrent = () => {

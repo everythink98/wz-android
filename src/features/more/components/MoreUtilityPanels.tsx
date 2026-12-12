@@ -8,7 +8,7 @@ import {
   type ReaderSettingsUpdate,
   type ReaderStatus
 } from '@/domain/reader/readerRecordState';
-import { AppButton } from '@/ui/controls/ButtonControls';
+import { SettingsAction } from './SettingsControls';
 import { ExpandablePanel, MenuButton } from '@/ui/controls/ExpandableControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { createMoreScreenStyles } from '../styles';
@@ -20,6 +20,9 @@ function appearanceSummary(settings: ReaderSettings) {
   const themeLabel = settings.theme === 'dark' ? '深色' : '浅色';
   const interfaceSize = Math.round((settings.uiFontScale ?? 1) * 100);
   const readingSize = Math.round(settings.fontScale * 100);
+  if ((settings.uiFontScale ?? 1) > 1.25) {
+    return `${themeLabel}\u2002界面${interfaceSize}%\u2002阅读${readingSize}%`;
+  }
   return `${themeLabel} ·\u00A0界\u2060面\u00A0${interfaceSize}% ·\u00A0阅\u2060读\u00A0${readingSize}%`;
 }
 
@@ -81,15 +84,15 @@ export function MoreUtilityPanels({
             accessibilityHint={
               tab === 'users' ? '查看本机关注的用户' : tab === 'history' ? '查看浏览历史' : '查看本机收藏的帖子'
             }
-            style={styles.libraryShortcut}
+            style={({ pressed }) => [styles.libraryShortcut, pressed && styles.shortcutPressed]}
             onPress={() => runtime.library.open(tab)}
           >
-            <Icon size={21} color={theme.primary} strokeWidth={1.7} />
+            <Icon size={19} color={theme.dark ? theme.primary : theme.primaryStrong} strokeWidth={1.8} />
             <Text style={styles.libraryShortcutLabel}>{label}</Text>
           </Pressable>
         ))}
       </View>
-      <View style={styles.settingsSection}>
+      <View>
         <ContentSourcesPanel
           expanded={contentSourcesExpanded}
           reorderable={readerStatus === 'ready'}
@@ -116,6 +119,7 @@ export function MoreUtilityPanels({
         </ExpandablePanel>
         <View style={styles.groupList}>
           <MenuButton
+            quiet
             testID="more-proxy"
             icon={Server}
             label="网络设置"
@@ -125,6 +129,7 @@ export function MoreUtilityPanels({
         </View>
         <View style={styles.groupList}>
           <MenuButton
+            quiet
             testID="more-diagnostics"
             accessibilityLabel={runtime.diagnostics.busy ? '问题诊断，正在生成' : '问题诊断'}
             icon={Bug}
@@ -152,29 +157,34 @@ export function MoreUtilityPanels({
           expanded={backupExpanded}
           onExpandedChange={setBackupExpanded}
         >
-          <View style={styles.stack}>
+          <View style={styles.backupActions}>
             {readerStatus !== 'recovery' ? (
               <Text style={styles.meta}>
                 恢复会合并收藏、关注、历史和删除记录。备份中明确保存的设置会覆盖对应本机设置，账号凭据和通知开关保持原值。
               </Text>
             ) : null}
-            <View style={styles.backupActions}>
-              <AppButton
-                testID="more-backup-export"
-                icon={Download}
-                label={operation === 'export' ? '导出中' : '导出备份文件'}
-                loading={operation === 'export'}
-                disabled={backupBusy || readerStatus !== 'ready'}
-                onPress={runtime.backup.exportFile}
-              />
-              <AppButton
-                testID="more-backup-import"
-                icon={RotateCcw}
-                label={operation === 'import' ? '恢复中' : '选择备份文件恢复'}
-                loading={operation === 'import'}
-                disabled={backupBusy || readerStatus === 'loading' || readerStatus === 'restart-required'}
-                onPress={runtime.backup.importFile}
-              />
+            <View style={styles.backupButtons}>
+              <View style={styles.backupButton}>
+                <SettingsAction
+                  tone="primary"
+                  testID="more-backup-export"
+                  icon={Download}
+                  label={operation === 'export' ? '导出中' : '导出备份文件'}
+                  loading={operation === 'export'}
+                  disabled={backupBusy || readerStatus !== 'ready'}
+                  onPress={runtime.backup.exportFile}
+                />
+              </View>
+              <View style={styles.backupButton}>
+                <SettingsAction
+                  testID="more-backup-import"
+                  icon={RotateCcw}
+                  label={operation === 'import' ? '恢复中' : '选择备份文件恢复'}
+                  loading={operation === 'import'}
+                  disabled={backupBusy || readerStatus === 'loading' || readerStatus === 'restart-required'}
+                  onPress={runtime.backup.importFile}
+                />
+              </View>
             </View>
           </View>
         </ExpandablePanel>

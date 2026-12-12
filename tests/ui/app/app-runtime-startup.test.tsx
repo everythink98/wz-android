@@ -4,6 +4,7 @@ import { createRoot } from 'test-renderer';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { useAppRuntime } from '@/app/useAppRuntime';
 import { AppComposition } from '@/app/AppComposition';
+import { AppNavigator } from '@/app/AppNavigator';
 import * as appRoutesModule from '@/app/AppRoutes';
 import { useAppStartupRuntime } from '@/app/useAppStartupRuntime';
 import { setStartupTimingRecorder, type StartupPhase } from '@/platform/diagnostics/startupTiming';
@@ -11,6 +12,14 @@ import { useInitialForegroundRuntime } from '@/app/useInitialForegroundRuntime';
 import type { ReaderData } from '@/domain/reader/readerData';
 import { createEmptyReaderState, type ReaderChange, type ReaderCommand } from '@/domain/reader/readerRecordState';
 import { useFeedController } from '@/features/feed/useFeedController';
+import { LibraryRoute } from '@/features/library/LibraryRoute';
+import { MoreRoute } from '@/features/more/MoreRoute';
+import { ReadingSettingsRoute } from '@/features/more/ReadingSettingsRoute';
+import { NetworkSettingsRoute } from '@/features/more/NetworkSettingsRoute';
+import { NodeSeekCreditsRoute } from '@/features/more/NodeSeekCreditsRoute';
+import { LinuxDoCreditRoute } from '@/features/more/LinuxDoCreditRoute';
+import { NotificationsRoute } from '@/features/notifications/NotificationRoute';
+import { SearchRoute } from '@/features/search/SearchRoute';
 import type { ReadGateway } from '@/sources/readGateway';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
 import React from 'react';
@@ -300,6 +309,7 @@ jest.mock('react-native-webview', () => {
 });
 
 jest.mock('@/app/useAppDiagnosticsRuntime', () => ({ useAppDiagnosticsRuntime: () => ({ metadata: {} }) }));
+jest.mock('@/app/AppNavigator', () => ({ AppNavigator: jest.fn(() => null) }));
 jest.mock('@/app/useAppBackHandler', () => ({ useAppBackHandler: jest.fn() }));
 jest.mock('@/app/useContentSourceQueryCleanup', () => ({ useContentSourceQueryCleanup: jest.fn() }));
 
@@ -331,6 +341,20 @@ describe('app runtime startup', () => {
     mockShowLinuxDoVerification.mockClear();
     mockUseAppUpdateRuntime.mockClear();
     mockCommitReader.mockReset();
+  });
+
+  it('resolves the deferred tabs and More destinations to their production routes', async () => {
+    const navigator = jest.mocked(AppNavigator).mockClear();
+    await render(<AppComposition />, { wrapper: QueryTestWrapper });
+    const routes = navigator.mock.calls.at(-1)![0];
+    expect(routes.getMoreRoute()).toBe(MoreRoute);
+    expect(routes.getSearchRoute()).toBe(SearchRoute);
+    expect(routes.getNotificationsRoute()).toBe(NotificationsRoute);
+    expect(routes.getLibraryRoute()).toBe(LibraryRoute);
+    expect(routes.getReadingSettingsRoute()).toBe(ReadingSettingsRoute);
+    expect(routes.getNetworkSettingsRoute()).toBe(NetworkSettingsRoute);
+    expect(routes.getNodeSeekCreditsRoute()).toBe(NodeSeekCreditsRoute);
+    expect(routes.getLinuxDoCreditRoute()).toBe(LinuxDoCreditRoute);
   });
 
   it('keeps unchanged warm catalogs out of the root commit when a reader regains focus', async () => {

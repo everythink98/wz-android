@@ -102,7 +102,7 @@ function attachmentPickerOptions(
 export function useTopicAttachmentUploadController({
   active,
   owner: { source, identityKey, target, sessionEpoch, enabled },
-  captureConfirmationFocus,
+  ownsFocus,
   mounted,
   draftRef,
   editorRef,
@@ -130,7 +130,7 @@ export function useTopicAttachmentUploadController({
     sessionEpoch: number;
     enabled: boolean;
   };
-  captureConfirmationFocus(): () => boolean;
+  ownsFocus(): boolean;
   mounted: RefObject<boolean>;
   draftRef: RefObject<TopicDraft | null>;
   editorRef: RefObject<StructuredReplyComposerHandle | null>;
@@ -186,7 +186,6 @@ export function useTopicAttachmentUploadController({
     const { picker, upload: pending } = work.current;
     if (!pending) return !picker;
     if (pending.phase === 'reviewing') return false;
-    const ownsFocus = captureConfirmationFocus();
     if (!ownsFocus()) return false;
     const choice = await new Promise<'wait' | 'cancel' | 'stay'>((resolve) =>
       Alert.alert(
@@ -204,7 +203,7 @@ export function useTopicAttachmentUploadController({
     if (choice === 'cancel' && work.current.upload === pending) pending.abort.abort();
     await pending.promise;
     return ownsFocus();
-  }, [captureConfirmationFocus]);
+  }, [ownsFocus]);
   const [attachmentPhase, setAttachmentPhase] = useState<
     'idle' | 'picking' | 'editor-picking' | 'reviewing' | 'uploading'
   >('idle');

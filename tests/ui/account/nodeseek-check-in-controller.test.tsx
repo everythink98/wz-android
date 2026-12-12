@@ -800,6 +800,46 @@ describe('NodeSeek account check-in controller', () => {
     expect(readAttendance).toHaveBeenCalledTimes(4);
   });
 
+  it.each(['epoch', 'identity', 'unmount'] as const)(
+    'ignores a queued check-in before looking up the new account after %s',
+    async (change) => {
+      const next = {
+        ...ticket,
+        identityKey: change === 'identity' ? 'nodeseek:8' : ticket.identityKey,
+        sessionEpoch: ticket.sessionEpoch + 1
+      };
+      const options = {
+        currentSessionTicket: ticket,
+        ensureWritableSession: jest.fn(async () => next),
+        readAttendance: jest.fn(async () => attendanceBoardForUser(change === 'identity' ? '8' : '7', true))
+      };
+      const { hook } = await renderController(options);
+      const queued = hook.result.current.checkIn;
+      if (change === 'unmount') await hook.unmount();
+      else {
+        options.currentSessionTicket = next;
+        await hook.rerender(undefined);
+      }
+      await act(async () => queued());
+      expect(options.ensureWritableSession).not.toHaveBeenCalled();
+      expect(options.readAttendance).not.toHaveBeenCalled();
+      if (change !== 'unmount') {
+        await act(async () => hook.result.current.checkIn(true));
+        expect(options.readAttendance).toHaveBeenCalledTimes(1);
+        expect(hook.result.current.state.kind).toBe('signed');
+      }
+    }
+  );
+
+  it('refuses to transfer a check-in to a newer session ticket returned during preparation', async () => {
+    const next = { ...ticket, sessionEpoch: ticket.sessionEpoch + 1 };
+    const { hook, readAttendance } = await renderController({ ensureWritableSession: async () => next });
+    await act(async () => hook.result.current.checkIn());
+    expect(readAttendance).not.toHaveBeenCalled();
+    expect(mockRunNodeSeekAction).not.toHaveBeenCalled();
+    expect(hook.result.current.busy).toBe(false);
+  });
+
   it('allows a new owner to submit while the old owner transport remains pending', async () => {
     const nextTicket = { ...ticket, identityKey: 'nodeseek:8', sessionEpoch: 4 };
     let activeTicket = ticket;
@@ -871,8 +911,9 @@ describe('NodeSeek account check-in controller', () => {
     });
     activeTicket = nextTicket;
     options.currentSessionTicket = nextTicket;
+    await hook.rerender(undefined);
+    expect(hook.result.current.busy).toBe(false);
     await act(async () => {
-      await hook.rerender(undefined);
       second = hook.result.current.checkIn(true);
     });
     await waitFor(() => expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1));

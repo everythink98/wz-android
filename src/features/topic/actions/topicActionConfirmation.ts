@@ -9,6 +9,7 @@ export function confirmTopicAction(
   onCancel?: () => void,
   style: AlertButton['style'] = 'destructive'
 ) {
+  // Each dialog settles one decision and its diagnostic. The mutation handles competing dialogs.
   let pending = true;
   const settle = (action?: () => void) => {
     if (!pending) return;

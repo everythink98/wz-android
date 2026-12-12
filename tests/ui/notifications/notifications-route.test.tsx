@@ -1168,7 +1168,7 @@ describe('notification list route', () => {
     }
   );
 
-  it.each(['source', 'category', 'unread', 'focus'] as const)(
+  it.each(['source', 'category', 'unread', 'focus', 'navigation dispatch', 'background'] as const)(
     'does not send from a mark-all confirmation opened before a change of %s',
     async (scope) => {
       jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
@@ -1191,6 +1191,7 @@ describe('notification list route', () => {
         readAccess: () => ({ identityKey: 'nodeseek:new-account', userId: 'new-account', fetcher: posts })
       });
       const runtime = routeRuntime(gateway);
+      const markAll = jest.spyOn(gateway, 'markAllRead');
       const navigation = createNavigationContainerRef<FocusTestStackParamList>();
       let confirm: AlertButton['onPress'];
       const alert = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
@@ -1223,11 +1224,18 @@ describe('notification list route', () => {
           await fireEvent.press(view.getByTestId('notification-category-all'));
         } else if (scope === 'unread') {
           await fireEvent(view.getByLabelText('只看未读'), 'valueChange', true);
+        } else if (scope === 'background') {
+          await act(async () => focusManager.setFocused(false));
+          await act(async () => focusManager.setFocused(true));
         } else {
-          await act(async () => navigation.navigate('Other'));
+          await act(async () => {
+            navigation.navigate('Other');
+            if (scope === 'navigation dispatch') previousConfirm();
+          });
           await act(async () => navigation.goBack());
         }
         await act(async () => previousConfirm());
+        expect(markAll).not.toHaveBeenCalled();
         expect(posts).not.toHaveBeenCalled();
         await act(async () => queuedMarkAll());
         expect(alert).toHaveBeenCalledTimes(1);
@@ -1235,13 +1243,85 @@ describe('notification list route', () => {
         expect(alert.mock.calls.at(-1)?.[1]).toContain('NodeSeek');
         await act(async () => confirm?.());
         await waitFor(() => expect(runtime.notify).toHaveBeenCalledWith('已按原站状态标记全部已读'));
+        expect(markAll).toHaveBeenCalledTimes(1);
         expect(posts).toHaveBeenCalledTimes(3);
       } finally {
+        focusManager.setFocused(true);
+        markAll.mockRestore();
         alert.mockRestore();
         await view.unmount();
       }
     }
   );
+
+  function nodeSeekListFixture() {
+    appQueryClient.clear();
+    const markAllRead = jest.fn(async () => ({ confirmed: true }));
+    const runtime = routeRuntime({
+      getCategories: async () => [{ id: 'all', label: '全部消息' }],
+      listPage: async () => ({ quality: 'complete', items: [notification], cursor: null, hasMore: false }),
+      markAllRead
+    } as unknown as NotificationRouteRuntimeValue['gateway']);
+    const navigate = jest.fn();
+    const tree = (value = runtime) => (
+      <NotificationRouteRuntimeProvider value={value}>
+        <NavigationContainer>
+          <NotificationsRoute
+            navigation={{ navigate, setParams: jest.fn(), isFocused: () => true } as never}
+            route={{ key: 'notifications', name: 'notifications', params: { source: 'nodeseek' } }}
+          />
+        </NavigationContainer>
+      </NotificationRouteRuntimeProvider>
+    );
+    return { runtime, tree, navigate, markAllRead };
+  }
+
+  it.each(['session', 'unmount'] as const)('rejects queued notification actions after %s', async (change) => {
+    const { runtime, tree, navigate } = nodeSeekListFixture();
+    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    const view = await render(tree(runtime), { wrapper: QueryTestWrapper });
+    try {
+      await waitFor(() => expect(view.getByText('全部已读')).toBeTruthy());
+      const previous = mockListNavigationProps;
+      if (change === 'session') {
+        await view.rerender(tree({ ...runtime, sessionEpochs: { ...runtime.sessionEpochs, nodeseek: 1 } }));
+      } else {
+        await view.unmount();
+      }
+      await act(async () => {
+        previous.onMarkAll();
+        previous.onItemPress(notification);
+        previous.onLoginSource('nodeseek');
+      });
+      expect(alert).not.toHaveBeenCalled();
+      expect(navigate).not.toHaveBeenCalled();
+      expect(runtime.openAccountSurface).not.toHaveBeenCalled();
+      if (change === 'session') {
+        await act(async () => mockListNavigationProps.onItemPress(notification));
+        expect(navigate).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      alert.mockRestore();
+      if (change === 'session') await view.unmount();
+    }
+  });
+
+  it('keeps a mark-all confirmation when only the navigation callbacks are recreated', async () => {
+    const { tree, markAllRead } = nodeSeekListFixture();
+    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    const view = await render(tree(), { wrapper: QueryTestWrapper });
+    try {
+      await fireEvent.press(await view.findByText('全部已读'));
+      const confirm = alert.mock.calls.at(-1)?.[2]?.find((button) => button.text === '确认')?.onPress;
+      expect(confirm).toBeDefined();
+      await view.rerender(tree());
+      await act(async () => confirm?.());
+      expect(markAllRead).toHaveBeenCalledTimes(1);
+    } finally {
+      alert.mockRestore();
+      await view.unmount();
+    }
+  });
 
   it('reopens mark-all confirmation after Android dismiss without letting stale callbacks cancel or double-submit', async () => {
     appQueryClient.clear();
@@ -1338,7 +1418,7 @@ describe('notification list route', () => {
     }
   });
 
-  it.each(['source', 'category', 'unread', 'focus'] as const)(
+  it.each(['source', 'category', 'unread', 'focus', 'background'] as const)(
     'releases mark-all busy on a change of %s and ignores the old settlement',
     async (scope) => {
       jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
@@ -1396,6 +1476,9 @@ describe('notification list route', () => {
           await fireEvent.press(view.getByTestId('notification-category-all'));
         } else if (scope === 'unread') {
           await fireEvent(view.getByLabelText('只看未读'), 'valueChange', true);
+        } else if (scope === 'background') {
+          await act(async () => focusManager.setFocused(false));
+          await act(async () => focusManager.setFocused(true));
         } else {
           await act(async () => navigation.navigate('Other'));
           await act(async () => navigation.goBack());
@@ -1417,6 +1500,7 @@ describe('notification list route', () => {
           pending.resolve({ confirmed: true });
           nextPending.resolve({ confirmed: true });
         });
+        focusManager.setFocused(true);
         alert.mockRestore();
         await view.unmount();
       }

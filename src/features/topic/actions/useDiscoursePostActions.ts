@@ -45,7 +45,7 @@ export function useDiscoursePostActions({
   ensureWritableSession,
   notify,
   cacheKeys,
-  captureConfirmation,
+  ownsActionVisit,
   assertWritableTicket,
   reportAccountError,
   executeMutation,
@@ -106,7 +106,7 @@ export function useDiscoursePostActions({
   );
 
   const verifyLinuxDoInteractionConfig = useCallback(
-    (message: string, isCurrent = captureConfirmation()) => {
+    (message: string, isCurrent = ownsActionVisit) => {
       if (!isCurrent()) return false;
       showLinuxDoVerification(message, {
         queryKey: linuxDoInteractionConfigQuery.queryKey,
@@ -120,7 +120,7 @@ export function useDiscoursePostActions({
       });
       return true;
     },
-    [captureConfirmation, linuxDoInteractionConfigQuery, queryClient, showLinuxDoVerification]
+    [ownsActionVisit, linuxDoInteractionConfigQuery, queryClient, showLinuxDoVerification]
   );
 
   const loadLinuxDoInteractionConfig = useCallback(
@@ -195,7 +195,6 @@ export function useDiscoursePostActions({
       }
       const controller = new AbortController();
       const scope = currentViewRef.current.scope;
-      const ownsRoute = captureConfirmation();
       const promise = (async () => {
         let ticket = suppliedTicket;
         try {
@@ -243,7 +242,7 @@ export function useDiscoursePostActions({
           return true;
         } catch (error) {
           if (!suppliedTicket && !controller.signal.aborted && isLinuxDoCloudflareError(error))
-            reportAccountError(error, ticket, trace, ownsRoute);
+            reportAccountError(error, ticket, trace, ownsActionVisit);
           const failure = mutationFailure(error);
           finishDiagnosticTrace(trace, controller.signal.aborted ? 'canceled' : failure.outcome, {
             source: 'linuxdo',
@@ -264,7 +263,7 @@ export function useDiscoursePostActions({
       currentViewRef,
       assertWritableTicket,
       cacheKeys,
-      captureConfirmation,
+      ownsActionVisit,
       ensureWritableSession,
       getLinuxDoPost,
       patchLinuxDoPost,
@@ -557,12 +556,12 @@ export function useDiscoursePostActions({
 
   const deleteBoost = useCallback(
     (postId: number, boostId: number) => {
-      const isCurrent = captureConfirmation();
+      if (!ownsActionVisit()) return;
       confirmTopicAction('删除加电？', '确认删除这条加电内容？', '删除', () => {
-        void mutateLinuxDoPost(postId, { kind: 'delete-boost', boostId }, isCurrent);
+        void mutateLinuxDoPost(postId, { kind: 'delete-boost', boostId }, ownsActionVisit);
       });
     },
-    [captureConfirmation, mutateLinuxDoPost]
+    [ownsActionVisit, mutateLinuxDoPost]
   );
   return {
     boostComposer,

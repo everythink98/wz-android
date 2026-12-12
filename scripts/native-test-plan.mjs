@@ -61,6 +61,7 @@ export const nativeTestTasks = {
     reports: 'modules/forum-platform/android/build/test-results/testDebugUnitTest',
     classes: [
       'DiagnosticLogStoreTest',
+      'DiagnosticProcessExitTest',
       'CredentialDeletionModuleTest',
       'ManagedCookieClearTest',
       'ManagedCookieResponsesTest',

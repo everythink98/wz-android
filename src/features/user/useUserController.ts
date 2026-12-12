@@ -1,4 +1,4 @@
-import { useReadVisit } from '@/platform/query/useReadVisit';
+import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
 import { claimReadError, getQueryEntry } from '@/platform/query/queryEntry';
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
@@ -219,8 +219,8 @@ export function useUserController({
   const refreshKey = useMemo(() => [...profileKey, 'refresh', refreshOwner] as const, [profileKey, refreshOwner]);
   const readScope = hashKey([profileKey, selectedNeedsResolution ? resolutionKey : null]);
   const recoveryScope = hashKey([selectedSource, selectedUser?.id, selectedUsername, profileSessionEpoch]);
-  const activeRecovery = useReadVisit(active ? recoveryScope : null);
-  const activeRead = useReadVisit(active ? readScope : null);
+  const activeRecovery = useScopedVisit(active ? recoveryScope : null);
+  const activeRead = useScopedVisit(active ? readScope : null);
   const refreshingRead = useRef<typeof activeRead | null>(null);
   const enabled = Boolean(canonicalUser && identity && active);
   const refreshQuery = useQuery<true>({ queryKey: refreshKey, queryFn: skipToken, enabled: false, subscribed: active });

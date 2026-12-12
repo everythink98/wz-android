@@ -64,6 +64,7 @@ function fixture(receiptOverrides: (launch: number) => Record<string, unknown> =
     token: '',
     mode: '',
     profile: '',
+    pidResults: [] as (string | Error)[],
     installs: 0,
     launches: 0
   };
@@ -104,7 +105,11 @@ function fixture(receiptOverrides: (launch: number) => Record<string, unknown> =
       [, state.profile, state.token] = launch.pathname.split('/');
       return '';
     }
-    if (operation === 'shell pidof com.wz.reader') return String(123 + state.launches);
+    if (operation === 'shell pidof com.wz.reader') {
+      const result = state.pidResults.shift();
+      if (result instanceof Error) throw result;
+      return result ?? String(123 + state.launches);
+    }
     if (operation === 'shell run-as com.wz.reader cat cache/reader-storage-proof.json')
       return JSON.stringify({
         token: state.token,
@@ -142,6 +147,36 @@ function journalFixture(receiptOverrides: (launch: number) => Record<string, unk
 }
 
 describe('reader storage proof installation boundary', () => {
+  const noProcess = Object.assign(new Error('pidof: no process'), { status: 1, stdout: '', stderr: '' });
+
+  it('waits for the first PID after am start without launching the storage operation twice', async () => {
+    const { state, output } = fixture();
+    state.avd = 'WZ_ReaderRecovery_API29_20261119';
+    state.sdk = '29';
+    state.pidResults.push(noProcess, '812', '812');
+    await import('../../scripts/run-reader-storage-device-proof.mjs');
+    expect(state.launches).toBe(1);
+    expect(JSON.parse(readFileSync(output, 'utf8')).results).toMatchObject([{ pid: '812', checkpoint: 'passed' }]);
+  });
+
+  it.each([
+    {
+      name: 'a disconnected device',
+      readings: [Object.assign(new Error('offline'), { status: 1, stdout: '', stderr: 'device offline' })]
+    },
+    { name: 'a command failure', readings: [Object.assign(new Error('error'), { status: 2, stdout: '', stderr: '' })] },
+    { name: 'a process that never starts', readings: [noProcess, noProcess] },
+    { name: 'multiple processes', readings: ['812 813'] },
+    { name: 'a lost process', readings: ['812', noProcess, '812'] },
+    { name: 'a replaced process', readings: ['812', '813'] }
+  ])('rejects $name instead of accepting a stale storage receipt', async ({ readings }) => {
+    const { state, output } = fixture();
+    state.pidResults.push(...readings);
+    await expect(import('../../scripts/run-reader-storage-device-proof.mjs')).rejects.toThrow();
+    expect(state.launches).toBe(1);
+    expect(existsSync(output)).toBe(false);
+  });
+
   it.each([
     ['wrong mode', { mode: 'seed' }],
     ['wrong profile', { profile: 'overbytes' }],

@@ -81,7 +81,7 @@ const mockReplaceMediaSource = jest.fn(function (
 ) {
   return this;
 });
-let mockVideoLayout = true;
+let mockVideoSurfaceReady = true;
 function createMockManualVideoPlayer(_source: unknown) {
   let released = false;
   let interval = 0;
@@ -289,11 +289,11 @@ jest.mock('expo', () => ({
 
 jest.mock('expo-video', () => ({
   createVideoPlayer: (source: unknown) => mockCreateVideoPlayer(source),
-  VideoView: (props: { onLayout?: (event: unknown) => void }) => {
+  VideoView: (props: { onVideoSurfaceReady?: () => void }) => {
     const ReactModule = require('react') as typeof React;
     ReactModule.useEffect(() => {
-      if (mockVideoLayout) props.onLayout?.({ nativeEvent: { layout: { width: 320, height: 180 } } });
-    }, [props.onLayout]);
+      if (mockVideoSurfaceReady) props.onVideoSurfaceReady?.();
+    }, [props.onVideoSurfaceReady]);
     return mockVideoView(props);
   }
 }));
@@ -749,7 +749,7 @@ describe('topic block image loading', () => {
     mockInlineImageGetSize.mockClear();
     mockInlineImageGetSize.mockImplementation(() => undefined);
     mockUseImage.mockClear();
-    mockVideoLayout = true;
+    mockVideoSurfaceReady = true;
     mockReplaceMediaSource.mockClear();
     mockCreateVideoPlayer.mockClear();
     mockVideoStatus = 'idle';
@@ -3575,8 +3575,8 @@ describe('topic block image loading', () => {
     expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1);
   });
 
-  it('loads only after a nonzero video layout and keeps the source through equivalent renders and fullscreen events', async () => {
-    mockVideoLayout = false;
+  it('waits for the native video surface and keeps the source through resize and fullscreen events', async () => {
+    mockVideoSurfaceReady = false;
     const mediaContext = { contentSource: 'yaohuo' as const, sessionIdentity: 'yaohuo:layout' };
     const tree = () => (
       <ForumContentVideo mediaContext={{ ...mediaContext }} src="https://cdn.example.com/layout.mp4" theme={theme} />
@@ -3585,22 +3585,23 @@ describe('topic block image loading', () => {
     await waitFor(() => expect(mockCreateVideoPlayer).toHaveBeenCalledTimes(1));
     const player = mockCreateVideoPlayer.mock.results[0]!.value as ReturnType<typeof createMockManualVideoPlayer>;
     expect(player.replaceAsync).not.toHaveBeenCalled();
-    const layout = (width: number, height: number) =>
-      act(() => {
-        const props = mockVideoView.mock.calls.at(-1)![0] as { onLayout: (event: unknown) => void };
-        props.onLayout({ nativeEvent: { layout: { width, height } } });
-      });
+    const view = () =>
+      mockVideoView.mock.calls.at(-1)![0] as {
+        onLayout?: (event: unknown) => void;
+        onVideoSurfaceReady: () => void;
+      };
     await act(() => player.emit('playToEnd'));
     expect(screen.root?.queryAll((instance) => instance.props.accessibilityRole === 'progressbar')).toHaveLength(1);
-    await layout(0, 180);
+    // Fabric can measure the row before the player is connected to its TextureView.
+    await act(() => view().onLayout?.({ nativeEvent: { layout: { width: 320, height: 180 } } }));
     expect(player.replaceAsync).not.toHaveBeenCalled();
-    await layout(320, 180);
+    await act(() => view().onVideoSurfaceReady());
     await waitFor(() => expect(player.replaceAsync).toHaveBeenCalledTimes(1));
     await screen.rerender(tree());
-    await layout(1080, 1920);
+    await act(() => view().onVideoSurfaceReady());
     await act(() => player.emit('fullscreenChange', { fullscreen: true }));
     await act(() => player.emit('fullscreenChange', { fullscreen: false }));
-    await layout(320, 180);
+    await act(() => view().onVideoSurfaceReady());
     expect(mockCreateVideoPlayer).toHaveBeenCalledTimes(1);
     expect(player.replaceAsync).toHaveBeenCalledTimes(1);
   });
@@ -3698,20 +3699,27 @@ describe('topic block image loading', () => {
     mockVideoStatus = 'loading';
     const screen = await render(tree('first'));
     await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1));
-    const frameForCurrentView = () =>
-      (mockVideoView.mock.calls.at(-1)?.[0] as { onFirstFrameRender: () => void }).onFirstFrameRender;
-    const oldFrame = frameForCurrentView();
+    const currentView = () =>
+      mockVideoView.mock.calls.at(-1)![0] as { onFirstFrameRender: () => void; onVideoSurfaceReady: () => void };
+    const oldView = currentView();
     mockVideoStatus = 'error';
     await screen.rerender(tree('first'));
     expect(screen.getByTestId('cover-first')).toBeTruthy();
     expect(screen.getByText('视频加载失败')).toBeTruthy();
 
     mockVideoStatus = 'loading';
+    mockVideoSurfaceReady = false;
     await screen.rerender(tree('second'));
-    await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(2));
-    await act(() => oldFrame());
+    await waitFor(() => expect(mockCreateVideoPlayer).toHaveBeenCalledTimes(2));
+    await act(() => oldView.onVideoSurfaceReady());
+    await act(() => currentView().onFirstFrameRender());
+    expect(mockReplaceMediaSource).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId('cover-second')).toBeTruthy();
-    await act(() => frameForCurrentView()());
+    await act(() => currentView().onVideoSurfaceReady());
+    await waitFor(() => expect(mockReplaceMediaSource).toHaveBeenCalledTimes(2));
+    await act(() => oldView.onFirstFrameRender());
+    expect(screen.getByTestId('cover-second')).toBeTruthy();
+    await act(() => currentView().onFirstFrameRender());
     expect(screen.queryByTestId('cover-second')).toBeNull();
   });
 
@@ -5189,7 +5197,7 @@ describe('topic block image loading', () => {
 
   it('takes playback permission from the replacement route session without rebuilding the native video', async () => {
     mockVideoStatus = 'readyToPlay';
-    mockVideoLayout = true;
+    mockVideoSurfaceReady = true;
     const player = createMockManualVideoPlayer(null);
     mockCreateVideoPlayer.mockReturnValueOnce(player);
     const first = new MediaPlaybackSession();

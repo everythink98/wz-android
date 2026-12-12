@@ -4,7 +4,7 @@ import { ChevronRight } from 'lucide-react-native';
 import { formatLinuxDoCreditAmount, type LinuxDoCreditAccount } from '@/domain/forum/linuxDoCredit';
 import { errorMessage } from '@/platform/network/errors';
 import { recordUserInteraction } from '@/platform/network/userPresence';
-import { AppButton } from '@/ui/controls/ButtonControls';
+import { SettingsAction } from './SettingsControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { createUiTypography, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
 
@@ -30,7 +30,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     },
     meta: ui.text(theme.muted, 12, 18),
     link: { flexDirection: 'row', alignItems: 'center', gap: 2, marginLeft: 'auto' },
-    linkText: ui.text(theme.primary, 12, 18),
+    linkText: ui.text(theme.dark ? theme.primary : theme.primaryStrong, 13, 18),
     error: ui.text(theme.danger, 13, 20),
     actions: { alignItems: 'flex-start' }
   });
@@ -108,11 +108,11 @@ export function LinuxDoCreditSummary({
       {visibleAccount && error ? <Text style={styles.meta}>显示上次读取的余额</Text> : null}
       {!busy && (webAction || (!visibleAccount && !error)) ? (
         <View style={styles.actions}>
-          <AppButton label={connectLabel} variant="primary" onPress={onConnect} />
+          <SettingsAction label={connectLabel} tone="primary" onPress={onConnect} />
         </View>
       ) : !busy && error ? (
         <View style={styles.actions}>
-          <AppButton label="重试读取余额" variant="ghost" onPress={onRefresh} />
+          <SettingsAction label="重试读取余额" onPress={onRefresh} />
         </View>
       ) : null}
     </View>

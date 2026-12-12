@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { Alert } from 'react-native';
-import { useFocusEffect, useNavigation } from '@react-navigation/native';
+import { useIsFocused, useNavigation } from '@react-navigation/native';
 import { errorMessage } from '@/platform/network/errors';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
 import { NotificationSettingsScreen } from './NotificationSettingsScreen';
 import { useNotificationRouteRuntime } from './NotificationRouteRuntime';
 import type { NotificationOperationOutcome } from './useNotificationsRuntime';
@@ -11,58 +12,47 @@ export function NotificationSettingsRoute() {
   const navigation = useNavigation();
   const runtime = useNotificationRouteRuntime();
   const latestRuntimeRef = useCommittedRef(runtime);
-  const mountedRef = useRef(true);
   const [busy, setBusy] = useState(false);
-  const running = useRef(false);
-  const focusedSettingsVisit = useRef<object | null>(null);
-  const pendingOptIn = useRef<object | null>(null);
-  useEffect(
+  const operation = useRef<{ phase: 'idle' | 'confirming' | 'running' }>({ phase: 'idle' });
+  const focused = useIsFocused();
+  const visit = useScopedVisit(focused ? 'settings' : null);
+  const current = useCallback(() => visit.isCurrent() && navigation.isFocused(), [navigation, visit]);
+  useLayoutEffect(
     () => () => {
-      mountedRef.current = false;
+      // Only the dialog belongs to this visit. An admitted settings write must finish before the next one.
+      if (operation.current.phase === 'confirming') operation.current = { phase: 'idle' };
     },
-    []
-  );
-  useFocusEffect(
-    useCallback(() => {
-      const visit = {};
-      focusedSettingsVisit.current = visit;
-      return () => {
-        if (focusedSettingsVisit.current === visit) focusedSettingsVisit.current = null;
-        pendingOptIn.current = null;
-      };
-    }, [])
+    [visit]
   );
   const run = useCallback(
-    (operation: (current: () => boolean) => Promise<unknown>) => {
-      const visit = focusedSettingsVisit.current;
-      if (!visit || running.current || !navigation.isFocused()) return;
-      const current = () => focusedSettingsVisit.current === visit && navigation.isFocused();
-      running.current = true;
+    (task: (current: () => boolean) => Promise<unknown>) => {
+      if (!current() || operation.current.phase !== 'idle') return;
+      operation.current = { phase: 'running' };
       setBusy(true);
-      void operation(current)
+      void task(current)
         .catch((error) => {
           if (current()) latestRuntimeRef.current.notify(errorMessage(error));
         })
         .finally(() => {
-          running.current = false;
-          if (mountedRef.current) setBusy(false);
+          operation.current = { phase: 'idle' };
+          setBusy(false);
         });
     },
-    [latestRuntimeRef, navigation]
+    [current, latestRuntimeRef]
   );
   const notifyPermissionOutcome = useCallback(
     (outcome: NotificationOperationOutcome, enabled: boolean) => {
-      if (!enabled || !mountedRef.current) return;
+      if (!enabled) return;
       if (outcome.status === 'invalidated') return;
       if (outcome.status === 'permission-read-failed') {
-        runtime.notify('系统通知权限读取失败，已保留你的设置，请重试通知初始化');
+        latestRuntimeRef.current.notify('系统通知权限读取失败，已保留你的设置，请重试通知初始化');
         return;
       }
       if (!outcome.granted) {
-        runtime.notify('系统通知权限未开启，已保留你的设置');
+        latestRuntimeRef.current.notify('系统通知权限未开启，已保留你的设置');
       }
     },
-    [runtime]
+    [latestRuntimeRef]
   );
   const toggleGlobal = useCallback(
     (enabled: boolean) => {
@@ -72,12 +62,12 @@ export function NotificationSettingsRoute() {
           if (current()) notifyPermissionOutcome(outcome, enabled);
         });
       if (enabled && !runtime.state.hasOptedIn) {
-        if (!navigation.isFocused() || pendingOptIn.current) return;
-        const confirmation = {};
-        pendingOptIn.current = confirmation;
+        if (!current() || operation.current.phase !== 'idle') return;
+        const confirmation = { phase: 'confirming' } as const;
+        operation.current = confirmation;
         const retire = () => {
-          if (pendingOptIn.current !== confirmation) return false;
-          pendingOptIn.current = null;
+          if (operation.current !== confirmation) return false;
+          operation.current = { phase: 'idle' };
           return true;
         };
         Alert.alert(
@@ -88,7 +78,7 @@ export function NotificationSettingsRoute() {
             {
               text: '继续',
               onPress: () => {
-                if (navigation.isFocused() && retire()) apply();
+                if (retire()) apply();
               }
             }
           ],
@@ -98,7 +88,7 @@ export function NotificationSettingsRoute() {
       }
       apply();
     },
-    [navigation, notifyPermissionOutcome, run, runtime]
+    [current, notifyPermissionOutcome, run, runtime]
   );
   return (
     <NotificationSettingsScreen
@@ -112,7 +102,7 @@ export function NotificationSettingsRoute() {
       sessions={runtime.sessions}
       state={runtime.state}
       onOpenSystemSettings={() => {
-        if (navigation.isFocused()) void runtime.openSystemSettings();
+        if (current()) void runtime.openSystemSettings();
       }}
       onRequestPermission={() =>
         run(async (current) => {

@@ -16,7 +16,8 @@ import {
 } from 'react-native';
 import { ArrowLeft, Check, Pencil, Plus, Trash2, X } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
+import { SettingsFormActions } from './SettingsControls';
+import { IconButton } from '@/ui/controls/ButtonControls';
 import { EmptyText } from '@/ui/controls/FeedbackStates';
 import { SettingRail } from '@/ui/controls/SelectionControls';
 import { KeyboardEvents, useKeyboardState } from 'react-native-keyboard-controller';
@@ -128,7 +129,7 @@ export function NetworkProxyScreen({
   const selecting = selectedIds.length > 0;
   const applying = applyStatus === 'applying';
   const shownState = applying ? (confirmedState ?? proxyState) : proxyState;
-  const accentColor = theme.primary;
+  const accentColor = theme.dark ? theme.primary : theme.primaryStrong;
   const accentSoftColor = alphaColor(theme.primary, theme.dark ? 0.14 : 0.06);
   const accentBorderColor = alphaColor(theme.primary, theme.dark ? 0.28 : 0.16);
   const cardColor = theme.surface;
@@ -330,7 +331,7 @@ export function NetworkProxyScreen({
       ) : null}
       <ScrollView
         overScrollMode="never"
-        style={[styles.flex, { backgroundColor: pageColor }]}
+        style={[styles.flex, { backgroundColor: cardColor }]}
         contentContainerStyle={proxyStyles.content}
       >
         <View style={[proxyStyles.card, { backgroundColor: cardColor }]}>
@@ -351,7 +352,10 @@ export function NetworkProxyScreen({
                 key={profile.id}
                 accessibilityRole="button"
                 accessibilityState={{ selected: active || selected }}
-                style={[proxyStyles.proxyRow, active && !selecting && { backgroundColor: accentSoftColor }]}
+                style={({ pressed }) => [
+                  proxyStyles.proxyRow,
+                  ((active && !selecting) || pressed) && { backgroundColor: accentSoftColor }
+                ]}
                 onLongPress={() => setSelectedIds([profile.id])}
                 onPress={() => chooseProfile(profile)}
               >
@@ -423,8 +427,10 @@ export function NetworkProxyScreen({
           <Pressable
             accessibilityRole="button"
             disabled={busy}
-            style={[
+            accessibilityState={{ disabled: busy }}
+            style={({ pressed }) => [
               proxyStyles.addRow,
+              (busy || pressed) && { opacity: 0.6 },
               proxyState.profiles.length ? { borderTopColor: theme.line, marginTop: 6 } : { borderTopWidth: 0 }
             ]}
             onPress={openCreate}
@@ -518,22 +524,13 @@ export function NetworkProxyScreen({
             />
           </View>
         </ScrollView>
-        <View style={styles.searchFilterActions}>
-          {draftMode === 'edit' ? (
-            <AppButton compact label="删除" variant="danger" disabled={busy} onPress={deleteDraftProfile} />
-          ) : null}
-          <View style={styles.flex} />
-          <AppButton compact label="取消" variant="ghost" disabled={busy} onPress={closeDraft} />
-          <AppButton
-            compact
-            minWidth={72}
-            label={busy ? '保存中' : '确定'}
-            loading={busy}
-            variant="solid"
-            disabled={busy}
-            onPress={saveDraft}
-          />
-        </View>
+        <SettingsFormActions
+          busy={busy}
+          confirmLabel="确定"
+          onDelete={draftMode === 'edit' ? deleteDraftProfile : undefined}
+          onCancel={closeDraft}
+          onConfirm={saveDraft}
+        />
       </ModalSheetFrame>
     </View>
   );
@@ -588,8 +585,8 @@ function ProxyInput({
 
 const proxyStyles = StyleSheet.create({
   content: {
-    gap: 8,
-    padding: 16
+    paddingHorizontal: 20,
+    paddingVertical: 8
   },
   errorBanner: {
     alignItems: 'center',
@@ -600,7 +597,7 @@ const proxyStyles = StyleSheet.create({
   },
   header: {
     borderBottomWidth: 0,
-    minHeight: 62
+    minHeight: 52
   },
   headerIcon: {
     alignItems: 'center',
@@ -613,10 +610,7 @@ const proxyStyles = StyleSheet.create({
     marginHorizontal: 8
   },
   card: {
-    borderRadius: readerRadii.surface,
-    overflow: 'hidden',
-    paddingHorizontal: 16,
-    paddingVertical: 14
+    paddingVertical: 4
   },
   proxyRow: {
     alignItems: 'center',
@@ -667,7 +661,7 @@ const proxyStyles = StyleSheet.create({
     gap: 8,
     minHeight: 48,
     paddingHorizontal: 0,
-    paddingVertical: 11
+    paddingVertical: 10
   },
   sheetBody: {
     gap: 12

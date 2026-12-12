@@ -1,6 +1,6 @@
 import { defaultDatabaseDirectory, openDatabaseAsync as openNativeDatabase } from 'expo-sqlite';
 import type { SQLiteOpenOptions } from 'expo-sqlite';
-import namespace from './namespace.json';
+import namespace from '../namespace.json';
 
 export { SQLiteDatabase } from 'expo-sqlite';
 
@@ -15,9 +15,9 @@ export function openDatabaseAsync(name: string, options?: SQLiteOpenOptions) {
   return openNativeDatabase(name, options, proofDatabaseDirectory());
 }
 
-export function openProofSidecar() {
+export function proofSidecarPath() {
   const suffix = '/files/SQLite';
   if (!defaultDatabaseDirectory?.endsWith(suffix)) throw new Error('Unexpected Android SQLite directory');
   const directory = defaultDatabaseDirectory.slice(0, -suffix.length) + '/databases';
-  return openNativeDatabase(namespace.sidecar, { useNewConnection: true }, directory);
+  return `${directory}/${namespace.sidecar}`;
 }

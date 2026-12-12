@@ -10,7 +10,7 @@ import { readNetworkLog, type NetworkLogEntry } from '@/platform/diagnostics/net
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
-import { createUiFontSizer, readerRadii, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
+import { createUiTypography, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
 import { errorMessage } from '@/platform/network/errors';
 import { sourceCatalog, sourceValues, type Source } from '@/domain/forum/sourceCatalog';
 import { checkForumConnectivity } from '@/sources/forumConnectivity';
@@ -33,26 +33,28 @@ const modeTitle = (mode?: NetworkMode) => modeRows.find((row) => row.id === mode
 type Runtime = MoreRouteRuntimeValue['proxy'];
 
 function createSettingsStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const font = createUiFontSizer(settings);
+  const ui = createUiTypography(settings);
+  const accent = theme.dark ? theme.primary : theme.primaryStrong;
   return StyleSheet.create({
-    page: { flex: 1, backgroundColor: theme.background },
-    content: { paddingHorizontal: 18, paddingTop: 16, paddingBottom: 32, gap: 22 },
-    group: { borderRadius: readerRadii.surface, backgroundColor: theme.surface, overflow: 'hidden' },
-    heading: { marginBottom: 8, marginHorizontal: 4, color: theme.muted, fontSize: font(13), fontWeight: '600' },
-    status: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, paddingVertical: 14, gap: 12 },
+    page: { flex: 1, backgroundColor: theme.surface },
+    content: { paddingHorizontal: 20, paddingTop: 14, paddingBottom: 32, gap: 16 },
+    group: { borderBottomColor: theme.line, borderBottomWidth: StyleSheet.hairlineWidth },
+    heading: { ...ui.text(accent, 13, 18), fontWeight: '600', marginBottom: 2 },
+    status: { flexDirection: 'row', alignItems: 'center', paddingVertical: 10, gap: 12 },
     row: {
-      minHeight: 52,
-      paddingHorizontal: 16,
-      paddingVertical: 12,
+      minHeight: 48,
+      paddingVertical: 10,
       flexDirection: 'row',
       alignItems: 'center',
       gap: 12
     },
-    rowCopy: { flex: 1, minWidth: 0, gap: 4 },
-    divider: { height: StyleSheet.hairlineWidth, marginHorizontal: 16, backgroundColor: theme.line },
-    title: { color: theme.ink, fontSize: font(15), fontWeight: '600' },
-    description: { color: theme.muted, fontSize: font(13), lineHeight: font(19) },
-    error: { color: theme.danger, fontSize: font(13), lineHeight: font(19) },
+    rowCopy: { flex: 1, minWidth: 0, gap: 2 },
+    divider: { height: StyleSheet.hairlineWidth, backgroundColor: theme.line },
+    title: { ...ui.text(theme.ink, 15, 21), fontWeight: '500' },
+    active: { color: accent },
+    pressed: { opacity: 0.6 },
+    description: ui.text(theme.muted, 13, 19),
+    error: ui.text(theme.danger, 13, 19),
     logToolbar: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -62,19 +64,18 @@ function createSettingsStyles(theme: ReaderTheme, settings: ReaderStyleSettings)
       borderBottomWidth: StyleSheet.hairlineWidth
     },
     logFilters: { flex: 1, minWidth: 0 },
-    logList: { paddingHorizontal: 16, paddingBottom: 24 },
-    logDay: { paddingTop: 18, paddingBottom: 6, color: theme.muted, fontWeight: '600', fontSize: font(13) },
+    logList: { paddingHorizontal: 20, paddingBottom: 24 },
+    logDay: { ...ui.text(accent, 13, 18), paddingTop: 16, paddingBottom: 4, fontWeight: '600' },
     logRow: {
       gap: 4,
-      paddingHorizontal: 14,
       paddingVertical: 10,
       backgroundColor: theme.surface,
       borderBottomColor: theme.line,
       borderBottomWidth: StyleSheet.hairlineWidth
     },
     logLine: { flexDirection: 'row', alignItems: 'baseline', gap: 10 },
-    logSite: { flex: 1, color: theme.ink, fontSize: font(14), fontWeight: '600' },
-    logTime: { color: theme.muted, fontSize: font(12), fontVariant: ['tabular-nums'] },
+    logSite: { flex: 1, ...ui.text(theme.ink, 14, 20), fontWeight: '600' },
+    logTime: { ...ui.text(theme.muted, 12, 17), fontVariant: ['tabular-nums'] },
     logFeedback: { marginHorizontal: 16, marginTop: 10 },
 
     logResult: { flexShrink: 1, textAlign: 'right' }
@@ -117,16 +118,16 @@ function ChoiceRow({
         accessibilityState={selected === undefined ? { disabled } : { checked: selected, disabled }}
         disabled={disabled}
         onPress={onPress}
-        style={styles.row}
+        style={({ pressed }) => [styles.row, (pressed || disabled) && styles.pressed]}
       >
         <View style={styles.rowCopy}>
-          <Text style={styles.title}>{title}</Text>
+          <Text style={[styles.title, selected && styles.active]}>{title}</Text>
           {description ? <Text style={styles.description}>{description}</Text> : null}
         </View>
         {selected === undefined ? (
           <ChevronRight size={18} color={theme.muted} />
         ) : (
-          <View style={{ width: 20 }}>{selected && <Check size={20} color={theme.primary} />}</View>
+          <View style={{ width: 20 }}>{selected && <Check size={20} color={styles.active.color} />}</View>
         )}
       </Pressable>
     </>

@@ -128,6 +128,9 @@ describe('notification list read manager', () => {
       cursor: 'ld-3'
     });
 
+    const rebuiltKey = [...aggregateFilter.queryKey.slice(0, -1), { unreadOnly: false, identityKey: 'ns:1|ld:2' }];
+    const sameList = accessFor('linuxdo:2', 0, { queryKey: rebuiltKey });
+    expect(reads.ownsSourceRead(retry, 'linuxdo', sameList)).toBe(true);
     expect(reads.ownsSourceRead(retry, 'linuxdo', accessFor('linuxdo:2', 0, { focused: false }))).toBe(false);
     expect(reads.ownsSourceRead(retry, 'linuxdo', accessFor('linuxdo:2', 0, { appFocused: false }))).toBe(false);
     expect(reads.ownsSourceRead(retry, 'linuxdo', accessFor('linuxdo:9', 0))).toBe(false);
@@ -138,6 +141,7 @@ describe('notification list read manager', () => {
 
     reads.invalidateScope();
     expect(retry.signal.aborted).toBe(true);
+    expect(reads.ownsSourceRead(retry, 'linuxdo', sameList)).toBe(false);
     expect(reads.ownsSourceRead(retry, 'linuxdo', accessFor('linuxdo:2', 0))).toBe(false);
   });
 

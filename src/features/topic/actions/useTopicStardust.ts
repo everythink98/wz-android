@@ -31,7 +31,7 @@ export function useTopicStardust({
   getNodeSeekUserAgent,
   notify,
   authenticatedFetcher,
-  captureConfirmation,
+  ownsActionVisit,
   executeMutation,
   runNodeSeekRequest,
   actionTopic
@@ -134,9 +134,8 @@ export function useTopicStardust({
         return 'failed';
       }
       let outcome: 'submitted' | 'canceled' | 'failed' | 'unknown' = 'failed';
-      const ownsConfirmation = captureConfirmation();
       const beforeSend = () => {
-        if (ownsConfirmation()) return;
+        if (ownsActionVisit()) return;
         outcome = 'canceled';
         throw new HandledMutationError('已取消付款', 'canceled', 'canceled');
       };
@@ -199,7 +198,7 @@ export function useTopicStardust({
       });
       return outcome;
     },
-    [captureConfirmation, executeMutation, notify, runNodeSeekRequest, actionTopic]
+    [ownsActionVisit, executeMutation, notify, runNodeSeekRequest, actionTopic]
   );
   return {
     stardustPayments,

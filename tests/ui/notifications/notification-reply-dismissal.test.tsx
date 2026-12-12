@@ -15,41 +15,84 @@ import { QueryTestWrapper } from '../QueryTestWrapper';
 import { act, fireEvent, render, waitFor } from '../render';
 import { composerHostMessages } from '../composerHostMessages';
 
+async function openConversationEditor() {
+  appQueryClient.clear();
+  const item: ForumNotification = {
+    ...notification,
+    source: 'linuxdo',
+    id: 'conversation:fixture',
+    kind: 'private-message',
+    unread: false,
+    target: { type: 'private-conversation', conversationId: '9' }
+  };
+  const detail = { notification: item, title: '会话', messages: [], reply: { format: 'markdown' as const } };
+  const loadDetail = jest.fn(async () => detail);
+  const reply = jest.fn(async () => ({ confirmed: false, message: '等待确认' }));
+  const runtime: NotificationRouteRuntimeValue = {
+    ...routeRuntime({
+      loadDetail,
+      replyToConversation: reply
+    } as unknown as NotificationRouteRuntimeValue['gateway']),
+    activeSources: ['linuxdo'],
+    identityKeys: { linuxdo: 'linuxdo:7' },
+    identitySignature: 'linuxdo:7'
+  };
+  const navigation = createNavigationContainerRef<FocusTestStackParamList>();
+  const view = await render(linuxDoDetailTree(runtime, item, navigation), { wrapper: QueryTestWrapper });
+  await fireEvent.press(await view.findByLabelText('回复私信'));
+  const webView = view.getByTestId('structured-composer-webview');
+  await fireEvent(webView, 'loadEnd');
+  await fireEvent(webView, 'message', {
+    nativeEvent: { data: JSON.stringify({ type: 'READY', payload: { documentEpoch: 0, revision: 0 } }) }
+  });
+
+  return { view, webView, navigation, loadDetail, reply, runtime, item };
+}
+
 describe('confirmed conversation draft dismissal', () => {
+  it('saves the closing snapshot while the conversation is covered and keeps the sheet closed on return', async () => {
+    const { view, webView, navigation, reply } = await openConversationEditor();
+    try {
+      const onMessage = webView.props.onMessage;
+      await act(() => navigation.navigate('Other'));
+      const request = composerHostMessages(view).findLast((event) => event.type === 'REQUEST_SNAPSHOT');
+      expect(request).toBeDefined();
+      await act(() =>
+        onMessage({
+          nativeEvent: {
+            data: JSON.stringify({
+              type: 'SNAPSHOT',
+              payload: {
+                documentEpoch: 0,
+                requestId: request?.payload.requestId,
+                snapshot: {
+                  markdown: '离开前的输入',
+                  revision: 1,
+                  mode: 'rich',
+                  isEmpty: false,
+                  validationIssues: [],
+                  pendingNodeSeekPolls: []
+                }
+              }
+            })
+          }
+        })
+      );
+      await act(() => navigation.goBack());
+      expect(mockDetailNavigationProps.replyVisible).toBe(false);
+      expect(mockDetailNavigationProps.replyContent).toBe('离开前的输入');
+      expect(reply).not.toHaveBeenCalled();
+    } finally {
+      await view.unmount();
+    }
+  });
+
   it.each(['keep', 'cancel', 'epoch', 'new-owner'] as const)(
     'checks a conversation exactly once after accepting the confirmed draft: %s',
     async (outcome) => {
-      appQueryClient.clear();
-      const item: ForumNotification = {
-        ...notification,
-        source: 'linuxdo',
-        id: 'conversation:fixture',
-        kind: 'private-message',
-        unread: false,
-        target: { type: 'private-conversation', conversationId: '9' }
-      };
-      const detail = { notification: item, title: '会话', messages: [], reply: { format: 'markdown' as const } };
-      const loadDetail = jest.fn(async () => detail);
-      const reply = jest.fn(async () => ({ confirmed: false, message: '等待确认' }));
-      const runtime: NotificationRouteRuntimeValue = {
-        ...routeRuntime({
-          loadDetail,
-          replyToConversation: reply
-        } as unknown as NotificationRouteRuntimeValue['gateway']),
-        activeSources: ['linuxdo'],
-        identityKeys: { linuxdo: 'linuxdo:7' },
-        identitySignature: 'linuxdo:7'
-      };
+      const { view, webView, navigation, loadDetail, reply, runtime, item } = await openConversationEditor();
       const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
-      const navigation = createNavigationContainerRef<FocusTestStackParamList>();
-      const view = await render(linuxDoDetailTree(runtime, item, navigation), { wrapper: QueryTestWrapper });
       try {
-        await fireEvent.press(await view.findByLabelText('回复私信'));
-        const webView = view.getByTestId('structured-composer-webview');
-        await fireEvent(webView, 'loadEnd');
-        await fireEvent(webView, 'message', {
-          nativeEvent: { data: JSON.stringify({ type: 'READY', payload: { documentEpoch: 0, revision: 0 } }) }
-        });
         await act(async () => mockDetailNavigationProps.onReplyContentChange?.('已确认草稿'));
         await act(async () => {
           await mockDetailNavigationProps.onSubmitReply?.();

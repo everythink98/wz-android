@@ -13,7 +13,8 @@ const harness = vi.hoisted(() => ({
   root: '',
   sandbox: '',
   failWrite: false,
-  interruptProbe: false,
+  crossDriverOpens: 0,
+  wrongBinding: false,
   processIdentity: 'process-' + 'b'.repeat(32),
   validBuild: true,
   nativeSidecar: ''
@@ -31,8 +32,23 @@ function storage(name: string) {
     }
   }
   return {
-    getItem: async (key: string) =>
-      withSidecar((db) => db.prepare('SELECT value FROM Storage WHERE key=?').get(key)?.value ?? null),
+    getItem: async (key: string) => {
+      const probe = !name && /^reader-storage-proof-binding:process-[a-f0-9]{32}:[a-f0-9]{32}$/u.test(key);
+      if (probe && harness.nativeSidecar !== namespace.sidecar) return null;
+      return withSidecar((db) => {
+        const row = db.prepare('SELECT value FROM Storage WHERE key=?').get(key);
+        if (probe) {
+          if (row) throw new Error('Occupied proof binding');
+          const file = harness.wrongBinding ? 'default' : namespace.sidecar;
+          return `${harness.sandbox}/databases/${file}:${key}`;
+        }
+        return row?.value ?? null;
+      });
+    },
+    removeItem: async (key: string) =>
+      withSidecar((db) => {
+        db.prepare('DELETE FROM Storage WHERE key=?').run(key);
+      }),
     getAllKeys: async () =>
       withSidecar((db) =>
         db
@@ -58,6 +74,7 @@ vi.mock('expo-sqlite', () => ({
   },
   deleteDatabaseAsync: async (name: string, directory = harness.root) => rmSync(path.join(directory, name)),
   openDatabaseAsync: async (name: string, _options?: unknown, directory = harness.root) => {
+    if (name === namespace.sidecar) harness.crossDriverOpens++;
     mkdirSync(directory, { recursive: true });
     const databasePath = directory + '/' + name;
     const db = new DatabaseSync(databasePath);
@@ -65,7 +82,6 @@ vi.mock('expo-sqlite', () => ({
       databasePath,
       execAsync: async (sql: string) => db.exec(sql),
       runAsync: async (sql: string, ...args: unknown[]) => {
-        if (harness.interruptProbe && sql.startsWith('DELETE FROM Storage')) throw new Error('interrupted probe');
         return db.prepare(sql).run(...sqliteParameters(args));
       },
       getFirstAsync: async (sql: string, ...args: unknown[]) => db.prepare(sql).get(...sqliteParameters(args)) ?? null,
@@ -110,18 +126,38 @@ beforeEach(() => {
   harness.nativeSidecar = namespace.sidecar;
   harness.validBuild = true;
   harness.failWrite = false;
-  harness.interruptProbe = false;
+  harness.crossDriverOpens = 0;
+  harness.wrongBinding = false;
   harness.processIdentity = 'process-' + 'b'.repeat(32);
   existingRecords(harness.root);
 });
-it('can seed after a process dies between probe insertion and removal without touching the original records', async () => {
+it('checks the same live Room database twice without opening its WAL with a second SQLite driver', async () => {
+  const { assertPrivateSidecar } = await import('../../dev/reader-storage-proof/asyncStorage');
+  const sidecar = storage(namespace.sidecar);
+  await assertPrivateSidecar('3'.repeat(32));
+  await assertPrivateSidecar('3'.repeat(32));
+  expect(harness.crossDriverOpens).toBe(0);
+  expect(await sidecar.getAllKeys()).toEqual([]);
+});
+it('rejects a mismatched native path before removing any interrupted challenge or seeding data', async () => {
+  const { seedReaderProof } = await import('../../dev/reader-storage-proof/seed');
+  const sidecar = storage(namespace.sidecar);
+  const key = 'reader-storage-proof-sidecar-challenge';
+  const previous = `v2:process-${'c'.repeat(32)}:${'7'.repeat(32)}`;
+  await sidecar.setMany({ [key]: previous });
+  harness.wrongBinding = true;
+  await expect(seedReaderProof(createEmptyReaderData(), '8'.repeat(32))).rejects.toThrow('outside the private');
+  expect(await sidecar.getItem(key)).toBe(previous);
+  expect(existsSync(path.join(harness.root, namespace.directory))).toBe(false);
+});
+it('can seed after an older process died between probe insertion and removal without touching original records', async () => {
   const { seedReaderProof } = await import('../../dev/reader-storage-proof/seed');
   const original = rows(harness.root);
-  harness.interruptProbe = true;
-  await expect(seedReaderProof(createEmptyReaderData(), '7'.repeat(32))).rejects.toThrow('interrupted probe');
-  harness.interruptProbe = false;
-  harness.processIdentity = 'process-' + 'c'.repeat(32);
+  const sidecar = storage(namespace.sidecar);
+  const key = 'reader-storage-proof-sidecar-challenge';
+  await sidecar.setMany({ [key]: `v2:process-${'c'.repeat(32)}:${'7'.repeat(32)}` });
   await seedReaderProof(createEmptyReaderData(), '8'.repeat(32));
+  expect(await sidecar.getItem(key)).toBeNull();
   expect(rows(harness.root)).toEqual(original);
 });
 it.each(['unrelated', `v2:process-${'b'.repeat(32)}:${'1'.repeat(32)}`])(
@@ -203,6 +239,26 @@ it.each(['empty', 'stale marker'])(
     expect(await storage('default').getAllKeys()).toEqual(previousKeys);
   }
 );
+it('rejects a mixed build before the first probe can create the default database', async () => {
+  const { seedReaderProof } = await import('../../dev/reader-storage-proof/seed');
+  harness.nativeSidecar = 'default';
+  const original = rows(harness.root);
+  await expect(seedReaderProof(createEmptyReaderData(), '9'.repeat(32))).rejects.toThrow('outside the private');
+  expect(existsSync(path.join(harness.sandbox, 'databases', 'default'))).toBe(false);
+  expect(existsSync(path.join(harness.root, namespace.directory))).toBe(false);
+  expect(rows(harness.root)).toEqual(original);
+});
+it('does not accept a stored binding value in place of a live private connection', async () => {
+  const { seedReaderProof } = await import('../../dev/reader-storage-proof/seed');
+  const token = 'a'.repeat(32);
+  const key = `reader-storage-proof-binding:${harness.processIdentity}:${token}`;
+  const value = `${harness.sandbox}/databases/${namespace.sidecar}:${key}`;
+  const sidecar = storage(namespace.sidecar);
+  await sidecar.setMany({ [key]: value });
+  await expect(seedReaderProof(createEmptyReaderData(), token)).rejects.toThrow('Occupied proof binding');
+  expect(await sidecar.getItem(key)).toBe(value);
+  expect(existsSync(path.join(harness.root, namespace.directory))).toBe(false);
+});
 it('rejects a mixed build even with stale private and default sidecar markers', async () => {
   const { seedReaderProof, ownerKey } = await import('../../dev/reader-storage-proof/seed');
   await storage(namespace.sidecar).setMany({ [ownerKey]: 'isolated' });

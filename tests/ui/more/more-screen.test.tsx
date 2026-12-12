@@ -46,6 +46,8 @@ import type { MainTabParamList, RootStackParamList } from '@/ui/navigation/appRo
 import { navigationRef } from '@/app/appNavigation';
 import { useAppDeepLinkNavigation } from '@/app/useAppDeepLinkNavigation';
 import { MoreRoute } from '@/features/more/MoreRoute';
+import * as nodeSeekPanels from '@/features/more/components/NodeSeekServicesPanel';
+import * as updatePanel from '@/features/more/components/MoreUpdatePanel';
 import { ReadingSettingsRoute } from '@/features/more/ReadingSettingsRoute';
 import { MoreRouteRuntimeProvider, type MoreRouteRuntimeValue } from '@/features/more/MoreRouteRuntime';
 import type { LocalReaderFont } from '@/domain/reader/readerFonts';
@@ -1158,21 +1160,26 @@ describe('More screen state and actions', () => {
       const launch =
         action === 'resume' ? runtime.update.resumeAppUpdateDownload : runtime.update.startAppUpdateDownload;
       const label = action === 'resume' ? '继续下载' : '下载并安装';
+      const panel = jest.spyOn(updatePanel, 'MoreUpdatePanel');
       const { view, followLink, dispose } = await renderWarmMore(({ children }) => (
         <MoreRouteRuntimeProvider value={runtime}>{children}</MoreRouteRuntimeProvider>
       ));
       try {
         const button = view.getByLabelText(label);
+        const queued = panel.mock.calls.at(-1)![0].runtime[action];
         await act(async () => {
           followLink();
           await fireEvent.press(button);
         });
         expect(launch).not.toHaveBeenCalled();
         await act(() => navigationRef.goBack());
+        await act(async () => queued());
+        expect(launch).not.toHaveBeenCalled();
         await fireEvent.press(view.getByLabelText(label));
         expect(launch).toHaveBeenCalledTimes(1);
       } finally {
         await dispose();
+        panel.mockRestore();
       }
     }
   );
@@ -1380,6 +1387,7 @@ describe('More screen state and actions', () => {
   it.each(['获取 / 恢复授权', '清除 Key', '保存 Key'] as const)(
     'ignores a queued NodeImage %s after opening a warm deep link and keeps a new action available',
     async (action) => {
+      const panel = jest.spyOn(nodeSeekPanels, 'NodeSeekServicesPanel');
       const fixtureKey = 'synthetic-local-credential';
       let savedKey: string | null = fixtureKey;
       const nativeDelete = jest.spyOn(SecureStore, 'deleteItemAsync').mockImplementation(async (storageKey) => {
@@ -1414,6 +1422,7 @@ describe('More screen state and actions', () => {
       }
       try {
         await showKeyAction();
+        const queued = panel.mock.calls.at(-1)![0];
         await act(async () => {
           followLink();
           await fireEvent.press(view.getByRole('button', { name: action, includeHiddenElements: true }));
@@ -1424,6 +1433,14 @@ describe('More screen state and actions', () => {
         expect(save).not.toHaveBeenCalled();
 
         await act(() => navigationRef.goBack());
+        await act(async () => {
+          if (action === '保存 Key') await queued.onSaveApiKey(fixtureKey);
+          else if (action === '清除 Key') queued.onClearApiKey();
+          else queued.onAuthorizeApiKey();
+        });
+        expect(nativeDelete).not.toHaveBeenCalled();
+        expect(authorize).not.toHaveBeenCalled();
+        expect(save).not.toHaveBeenCalled();
         await showKeyAction();
         await fireEvent.press(view.getByRole('button', { name: action }));
         if (action === '清除 Key') {
@@ -1433,6 +1450,7 @@ describe('More screen state and actions', () => {
         else expect(authorize).toHaveBeenCalledTimes(1);
       } finally {
         await dispose();
+        panel.mockRestore();
         nativeDelete.mockRestore();
       }
     }
@@ -1504,9 +1522,11 @@ describe('More screen state and actions', () => {
           </MoreRouteRuntimeProvider>
         );
       }
+      const panel = jest.spyOn(nodeSeekPanels, 'NodeSeekAttendancePanel');
       const { view, followLink, dispose } = await renderWarmMore(AttendanceRuntime);
       try {
         expect(await view.findByLabelText(label)).toBeEnabled();
+        const queued = panel.mock.calls.at(-1)![0].onCheckIn;
         await act(async () => {
           followLink();
           await fireEvent.press(view.getByLabelText(label, { includeHiddenElements: true }));
@@ -1514,6 +1534,8 @@ describe('More screen state and actions', () => {
         expect(fetcher).not.toHaveBeenCalled();
 
         await act(() => navigationRef.goBack());
+        await act(async () => queued(random));
+        expect(fetcher).not.toHaveBeenCalled();
         await fireEvent.press(await view.findByLabelText(label));
         await waitFor(() => expect(view.getByText('今日已签到 · 获得 2 鸡腿')).toBeTruthy());
         expect(fetcher).toHaveBeenCalledTimes(1);
@@ -1523,6 +1545,7 @@ describe('More screen state and actions', () => {
         );
       } finally {
         await dispose();
+        panel.mockRestore();
       }
     }
   );

@@ -17,7 +17,7 @@ import { type WritableSessionTicket, WritableSessionBlockedError } from '@/domai
 import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
 import { errorMessage } from '@/platform/network/errors';
-import { RequestCanceledError, withRequestBeforeSend } from '@/platform/network/request';
+import { withRequestBeforeSend } from '@/platform/network/request';
 import { markQueryStale } from '@/platform/query/queryEntry';
 import { prepareForumReplySubmission } from '@/platform/query/forumReplySubmission';
 import { forumWriteReceiptKeys } from '@/platform/query/serverState';
@@ -67,7 +67,6 @@ async function runReplyChange<Result>({
   ticket,
   actionKey,
   isCurrent,
-  canRetry = isCurrent,
   notify,
   send
 }: {
@@ -75,7 +74,6 @@ async function runReplyChange<Result>({
   ticket: WritableSessionTicket;
   actionKey: string;
   isCurrent: () => boolean;
-  canRetry?: () => boolean;
   notify: (message: string) => void;
   send: (delivery: TopicWriteDelivery, assertCurrent: () => void) => Promise<Result>;
 }) {
@@ -83,8 +81,7 @@ async function runReplyChange<Result>({
   const receiptKey = forumWriteReceiptKeys.replyChange(source, { identityKey, sessionEpoch, actionKey });
   const awaitingReceipt = queryClient.getQueryData(receiptKey) === 'unconfirmed';
   const assertCurrent = () => {
-    if (!isCurrent() || (awaitingReceipt && !canRetry()))
-      throw new HandledMutationError('回复操作已取消', 'canceled', 'canceled');
+    if (!isCurrent()) throw new HandledMutationError('回复操作已取消', 'canceled', 'canceled');
   };
   assertCurrent();
   if (awaitingReceipt) {
@@ -143,7 +140,7 @@ export function useTopicReplyActions({
   topicReplies,
   topicSession,
   executeMutation,
-  captureConfirmation,
+  ownsActionVisit,
   decisionFor,
   getReplyComposerIntent,
   assertReplyNotEnded,
@@ -208,7 +205,7 @@ export function useTopicReplyActions({
       const request = { commentId, controller: new AbortController() };
       pendingEditOpen.current = request;
       const revision = topicComposer.getDraftRevision();
-      const ownsFocus = cachedMarkdown ? undefined : captureConfirmation();
+      const ownsFocus = cachedMarkdown ? undefined : ownsActionVisit;
       const { author, authorId, authorUrl, contentHtml, createdAt } = reply;
       const cachedReply = cachedMarkdown ? undefined : { author, authorId, authorUrl, contentHtml, createdAt, floor };
       const ownsRequest = () =>
@@ -289,7 +286,7 @@ export function useTopicReplyActions({
       active,
       authenticatedFetcher,
       cacheKeys,
-      captureConfirmation,
+      ownsActionVisit,
       linuxDoUserAgent,
       requestAccountRecheck,
       showLinuxDoVerification,
@@ -343,22 +340,15 @@ export function useTopicReplyActions({
         }
       }
       const actionTopicKey = topicKey(actionTopic);
-      const ownsConfirmation = captureConfirmation();
-      let requiresLiveConfirmation = false;
-      const draftIsCurrent = () =>
-        getReplyComposerIntent() === replyComposerIntent && topicComposer.getDraftRevision() === submittedDraftRevision;
-      const canConfirm = () => ownsConfirmation() && draftIsCurrent();
-      const acceptConfirmation = () => {
-        if (!canConfirm()) return false;
-        requiresLiveConfirmation = true;
-        return true;
-      };
+      const canConfirm = () =>
+        ownsActionVisit() &&
+        getReplyComposerIntent() === replyComposerIntent &&
+        topicComposer.getDraftRevision() === submittedDraftRevision;
       const beforeSend = () => {
-        if (requiresLiveConfirmation && !ownsConfirmation())
-          throw new HandledMutationError('回复确认已取消', 'canceled', 'canceled');
+        if (!canConfirm()) throw new HandledMutationError('回复确认已取消', 'canceled', 'canceled');
       };
       const confirmReplacement = async (poll: PendingNodeSeekPoll) =>
-        canConfirm() && (await confirmNodeSeekPollReplacement(poll)) && acceptConfirmation();
+        canConfirm() && (await confirmNodeSeekPollReplacement(poll)) && canConfirm();
       const materializePolls = (ticket: WritableSessionTicket, beforeSend: () => void) =>
         materializeNodeSeekPolls({
           content,
@@ -404,8 +394,7 @@ export function useTopicReplyActions({
               ticket,
               actionKey,
               notify,
-              isCurrent: () => draftIsCurrent() && isWritableSessionTicketCurrent(ticket),
-              canRetry: canConfirm,
+              isCurrent: () => canConfirm() && isWritableSessionTicketCurrent(ticket),
               send: async (replyDelivery, assertCurrent) => {
                 if (actionTopic.source === 'nodeseek') {
                   const sentEditContent = await materializePolls(ticket, assertCurrent);
@@ -526,7 +515,7 @@ export function useTopicReplyActions({
             const confirmed =
               canConfirm() &&
               (await askTopicAction('上次回复可能已发送', '请先刷新原帖核对。仍要重发可能造成重复回复。', '仍要重发'));
-            if (!confirmed || !acceptConfirmation())
+            if (!confirmed || !canConfirm())
               throw new HandledMutationError('已取消重新发送回复', 'canceled', 'canceled');
           }
           const settleReceipt = submission.begin();
@@ -553,11 +542,7 @@ export function useTopicReplyActions({
                   delivery: replyDelivery,
                   beforeSend: () => {
                     beforeSend();
-                    if (files.length) {
-                      if (!ownsConfirmation() || getReplyComposerIntent() !== replyComposerIntent)
-                        throw new RequestCanceledError();
-                      assertReplyAttachmentFiles(files);
-                    }
+                    if (files.length) assertReplyAttachmentFiles(files);
                   }
                 }
               );
@@ -621,11 +606,11 @@ export function useTopicReplyActions({
                 (failure.reason === 'login_required' || failure.reason === 'verification_required')
                   ? '妖火返回登录或访问验证页，回复可能已发送，草稿已保留。请先刷新原帖核对，避免重复回复。'
                   : '回复可能已发送，草稿已保留。请先刷新原帖核对，避免重复回复。';
-              if (ownsConfirmation()) notify(message);
+              if (ownsActionVisit()) notify(message);
               if (isLinuxDoCloudflareError(error)) throw error;
               throw new HandledMutationError(message, 'failure', 'unconfirmed');
             }
-            if (error instanceof HandledMutationError && error.outcome === 'failure' && ownsConfirmation())
+            if (error instanceof HandledMutationError && error.outcome === 'failure' && ownsActionVisit())
               notify(error.message);
             throw error;
           }
@@ -665,7 +650,7 @@ export function useTopicReplyActions({
       assertReplyNotEnded,
       assertCurrentReplyEdit,
       cacheKeys,
-      captureConfirmation,
+      ownsActionVisit,
       executeMutation,
       materializeNodeSeekPolls,
       notify,
@@ -819,7 +804,10 @@ export function useTopicReplyActions({
         finishDiagnosticTrace(trace, 'blocked', { reason: 'not_ready' });
         return;
       }
-      const isCurrent = captureConfirmation();
+      if (!ownsActionVisit()) {
+        finishDiagnosticTrace(trace, 'canceled', { reason: 'canceled' });
+        return;
+      }
       confirmTopicAction(
         '删除回复',
         quote
@@ -833,11 +821,11 @@ export function useTopicReplyActions({
               (quote.attachments ? '同时删除 ' + quote.attachments + ' 个附件。' : '')
           : '确认删除这条回复？',
         '删除',
-        () => void deleteReplyConfirmed(reply, trace, isCurrent),
+        () => void deleteReplyConfirmed(reply, trace, ownsActionVisit),
         () => finishDiagnosticTrace(trace, 'canceled', { reason: 'canceled' })
       );
     },
-    [captureConfirmation, deleteReplyConfirmed, actionTopic, notify, openOriginalPage, siteSessionViewModels.yaohuo]
+    [ownsActionVisit, deleteReplyConfirmed, actionTopic, notify, openOriginalPage, siteSessionViewModels.yaohuo]
   );
   useEffect(() => {
     if (

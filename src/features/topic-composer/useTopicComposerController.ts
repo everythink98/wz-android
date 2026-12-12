@@ -35,7 +35,12 @@ import { siteSessionIdentityKey } from '@/domain/session/siteSessionState';
 import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { errorMessage } from '@/platform/network/errors';
-import { withRequestBeforeSend, type Fetcher, type RequestDispatchState } from '@/platform/network/request';
+import {
+  RequestCanceledError,
+  withRequestBeforeSend,
+  type Fetcher,
+  type RequestDispatchState
+} from '@/platform/network/request';
 import {
   acknowledgeTopicSubmissionAttempt,
   beginTopicSubmissionAttempt,
@@ -62,6 +67,7 @@ import type { LinuxDoPollCapabilities } from '@/domain/forum/linuxDoPoll';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import { forumResponseAccountFailure } from '@/sources/sessionFailure';
 import type { StructuredReplyComposerHandle } from '@/ui/composer/StructuredReplyComposer';
+import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import type { TopicComposerRouteRuntimeValue } from './TopicComposerRouteRuntime';
 import { TopicDraftConflictError, useTopicDraftPersistence } from './useTopicDraftPersistence';
@@ -154,28 +160,8 @@ export function useTopicComposerController({
   const target = editTopicId ? `edit:${editTopicId}` : 'create';
   const targetRef = useCommittedRef(target);
   const runtimeRef = useCommittedRef(runtime);
-  const activeRef = useCommittedRef(active);
   const appFocused = useSyncExternalStore(focusManager.subscribe, () => focusManager.isFocused());
   const pageFocused = active && appFocused;
-  const confirmationFocusOwner = useRef<object | null>(null);
-  useLayoutEffect(() => {
-    if (!active) return;
-    confirmationFocusOwner.current = {};
-    return () => {
-      confirmationFocusOwner.current = null;
-    };
-  }, [active]);
-  const captureConfirmationFocus = useCallback(() => {
-    const owner = confirmationFocusOwner.current;
-    return () => owner !== null && confirmationFocusOwner.current === owner && (!isRouteFocused || isRouteFocused());
-  }, [isRouteFocused]);
-  const confirmOnCurrentRoute = useCallback(
-    async (...args: Parameters<typeof confirm>) => {
-      const ownsFocus = captureConfirmationFocus();
-      return ownsFocus() && (await confirm(...args)) && ownsFocus();
-    },
-    [captureConfirmationFocus]
-  );
   const editorRef = useRef<StructuredReplyComposerHandle>(null);
   const [source, setSource] = useState<TopicCreationSource | null>(initialSource || null);
   const sourceRef = useCommittedRef(source);
@@ -256,6 +242,21 @@ export function useTopicComposerController({
   const identityKey = session ? siteSessionIdentityKey(session) : '';
   const enabled = Boolean(source && runtime.enabledSources.includes(source));
   const sessionEpoch = source ? runtime.sessionEpochs[source] : 0;
+  // Picking an attachment can pause the app without leaving its editor. A publish or discard must stay in the foreground.
+  const editorVisit = useScopedVisit(
+    active ? JSON.stringify([source, identityKey, target, sessionEpoch, enabled]) : null
+  );
+  const actionVisit = useScopedVisit(
+    pageFocused && runtime.appActive ? JSON.stringify([editorVisit.scope, draft?.id]) : null
+  );
+  const ownsFocus = useCallback(
+    () => actionVisit.isCurrent() && focusManager.isFocused() && isRouteFocused?.() !== false,
+    [actionVisit, isRouteFocused]
+  );
+  const confirmOnCurrentRoute = useCallback(
+    async (...args: Parameters<typeof confirm>) => ownsFocus() && (await confirm(...args)) && ownsFocus(),
+    [ownsFocus]
+  );
   useEffect(() => {
     if (draft?.edit && savedThisRevision(draft, attempt) && pageFocused && enabled && draft.identityKey === identityKey)
       onEdited?.(draft.source, draft.edit.topicId);
@@ -462,14 +463,18 @@ export function useTopicComposerController({
       const currentRuntime = runtimeRef.current;
       return (
         ownsVisibleDraft(value) &&
-        activeRef.current &&
+        editorVisit.isCurrent() &&
         (isRouteFocused?.() ?? true) &&
         draftRef.current?.identityKey === value.identityKey &&
         currentRuntime.enabledSources.includes(value.source) &&
-        (!ticket || currentRuntime.isWritableSessionTicketCurrent(ticket))
+        (!ticket ||
+          (ticket.source === value.source &&
+            ticket.identityKey === value.identityKey &&
+            ticket.sessionEpoch === sessionEpoch &&
+            currentRuntime.isWritableSessionTicketCurrent(ticket)))
       );
     },
-    [activeRef, isRouteFocused, ownsVisibleDraft, runtimeRef]
+    [editorVisit, isRouteFocused, ownsVisibleDraft, runtimeRef, sessionEpoch]
   );
   const assertOwner = useCallback(
     (value: TopicDraft, ticket?: WritableSessionTicket) => {
@@ -598,7 +603,7 @@ export function useTopicComposerController({
     reconcileRules
   } = useUntouchedTopicEditRebase({
     isMounted: () => mounted.current,
-    captureFocus: captureConfirmationFocus,
+    ownsFocus,
     epoch: (source) => runtimeRef.current.sessionEpochs[source],
     ownsDraft: (value) => isLocalOwner(value) && focusManager.isFocused(),
     getDraft: () => draftRef.current,
@@ -626,7 +631,6 @@ export function useTopicComposerController({
     persist,
     readEditContext,
     captureEditVerification: ({ identityKey, target, sessionEpoch }) => {
-      const ownsFocus = captureConfirmationFocus();
       return {
         isCurrent: () =>
           ownsFocus() &&
@@ -758,7 +762,6 @@ export function useTopicComposerController({
     }
   });
   const captureLinuxDoVerification = useCallback(() => {
-    const ownsFocus = captureConfirmationFocus();
     const linuxDoEpoch = runtimeRef.current.sessionEpochs.linuxdo;
     return (value: TopicDraft, message: string, ticket?: WritableSessionTicket) => {
       const isCurrent = () => {
@@ -781,7 +784,7 @@ export function useTopicComposerController({
           () => undefined
         );
     };
-  }, [assertOwner, captureConfirmationFocus, runtimeRef]);
+  }, [assertOwner, ownsFocus, runtimeRef]);
 
   const {
     hasAttachmentWork,
@@ -797,7 +800,7 @@ export function useTopicComposerController({
   } = useTopicAttachmentUploadController({
     active,
     owner: { source, identityKey, target, sessionEpoch, enabled },
-    captureConfirmationFocus,
+    ownsFocus,
     mounted,
     draftRef,
     editorRef,
@@ -939,7 +942,6 @@ export function useTopicComposerController({
 
   const travel = useCallback(
     async (next?: TopicCreationSource) => {
-      const ownsFocus = captureConfirmationFocus();
       if (next && (!ownsFocus() || editTopicId || next === source)) return false;
       if (editorRef.current?.hasPendingImageInsert?.()) {
         setError('图片正在选择或插入，请在完成后再离开编辑器');
@@ -976,7 +978,7 @@ export function useTopicComposerController({
       source,
       editTopicId,
       beginOperation,
-      captureConfirmationFocus,
+      ownsFocus,
       confirmOnCurrentRoute,
       flush,
       releaseOperation,
@@ -1006,7 +1008,7 @@ export function useTopicComposerController({
   );
 
   const submit = useCallback(async () => {
-    if (hasAttachmentWork() || loading || currentRemoteLift.current) return;
+    if (!ownsFocus() || hasAttachmentWork() || loading || currentRemoteLift.current) return;
     if (editTopicId && (!editContext || savedThisRevision(draftRef.current, attempt))) return;
     const run = beginOperation('submitting');
     if (!run) return;
@@ -1018,6 +1020,7 @@ export function useTopicComposerController({
     let received: TopicSubmissionReceipt | undefined;
     try {
       let value = await flush();
+      if (!ownsFocus()) return;
       let editing = editTopicId ? editContext : null;
       if (editing) {
         owner = value;
@@ -1056,8 +1059,10 @@ export function useTopicComposerController({
       if (Object.keys(validation).length) return;
 
       const access = await requestAccess(value, dispatchState);
+      if (!ownsFocus()) return;
       const sentDraft = value;
       const assertCurrent = () => {
+        if (!ownsFocus()) throw new RequestCanceledError();
         assertOwner(sentDraft, access.ticket);
         if (draftRef.current?.revision !== sentDraft.revision)
           throw new Error(editTopicId ? '草稿已更新，请确认后重试' : '草稿已更新，请确认最新内容后重新发布');
@@ -1245,7 +1250,7 @@ export function useTopicComposerController({
       installAttempt(receipt);
       if (result.status === 'saved') runtimeRef.current.notify(result.message);
       else if (published) {
-        const canNavigate = activeRef.current && runtimeRef.current.enabledSources.includes(value.source);
+        const canNavigate = ownsFocus() && runtimeRef.current.enabledSources.includes(value.source);
         if (draftRef.current?.revision === value.revision) retirePublishedDraft(value, canNavigate);
         if (!canNavigate) return;
         runtimeRef.current.notify(result.message);
@@ -1258,7 +1263,7 @@ export function useTopicComposerController({
     } catch (cause) {
       if (recorded) {
         showReconciledAttempt(await receiptAfterFailure(recorded, dispatchState.mayHaveSent, cause, received));
-      } else if (owner && isMountedDraft(owner)) setError(errorMessage(cause));
+      } else if (owner && ownsFocus() && isMountedDraft(owner)) setError(errorMessage(cause));
       if (
         owner?.source === 'linuxdo' &&
         !received &&
@@ -1290,7 +1295,7 @@ export function useTopicComposerController({
     showReconciledAttempt,
     flushDraft,
     acceptSnapshot,
-    activeRef,
+    ownsFocus,
     isMountedDraft,
     installAttempt,
     onPosted,
@@ -1300,7 +1305,6 @@ export function useTopicComposerController({
   ]);
 
   const acknowledgeUnknown = useCallback(async () => {
-    const ownsFocus = captureConfirmationFocus();
     if (
       !ownsFocus() ||
       operationSubmitting() ||
@@ -1348,7 +1352,7 @@ export function useTopicComposerController({
     }
   }, [
     attempt,
-    captureConfirmationFocus,
+    ownsFocus,
     hasBaseline,
     runtimeRef,
     editTopicId,
@@ -1363,7 +1367,6 @@ export function useTopicComposerController({
     releaseOperation
   ]);
   const discard = useCallback(async () => {
-    const ownsFocus = captureConfirmationFocus();
     if (!ownsFocus() || hasAttachmentWork() || !draftRef.current) return;
     const owner = draftRef.current;
     const run = beginOperation('travel');
@@ -1407,7 +1410,7 @@ export function useTopicComposerController({
     }
   }, [
     beginOperation,
-    captureConfirmationFocus,
+    ownsFocus,
     flush,
     hasSavedDraft,
     hasAttachmentWork,

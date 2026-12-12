@@ -27,7 +27,7 @@ export function useTopicEditorTools({
   showLinuxDoVerification,
   assertWritableTicket,
   authenticatedFetcher,
-  captureConfirmation,
+  ownsActionVisit,
   currentWritableTicket,
   reportAccountError,
   currentViewRef,
@@ -90,7 +90,6 @@ export function useTopicEditorTools({
         finishDiagnosticTrace(trace, 'blocked', { reason: 'not_ready' });
         throw new Error('当前入口不支持 LinuxDo 模板');
       }
-      const ownsRoute = captureConfirmation();
       let ticket: WritableSessionTicket | undefined;
       try {
         const owner = await ensureWritableSession('linuxdo');
@@ -116,8 +115,8 @@ export function useTopicEditorTools({
         );
         return result;
       } catch (error) {
-        reportAccountError(error, ticket, trace, ownsRoute);
-        if (!image && isLoginRequiredError(error) && ownsRoute()) showLinuxDoVerification(errorMessage(error));
+        reportAccountError(error, ticket, trace, ownsActionVisit);
+        if (!image && isLoginRequiredError(error) && ownsActionVisit()) showLinuxDoVerification(errorMessage(error));
         finishDiagnosticTrace(trace, 'failure', {
           ...(image ? {} : { source: 'linuxdo' }),
           reason: normalizeDiagnosticReason(error)
@@ -129,7 +128,7 @@ export function useTopicEditorTools({
       actionSource,
       assertWritableTicket,
       authenticatedFetcher,
-      captureConfirmation,
+      ownsActionVisit,
       ensureWritableSession,
       linuxDoUserAgent,
       reportAccountError,

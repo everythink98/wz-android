@@ -108,7 +108,7 @@ index 0000000..c1e7c95
 +# Hermes defines _WINDOWS before project() loads the Android toolchain on Windows hosts.
 +remove_definitions(-D_WINDOWS)
 diff --git a/node_modules/react-native/ReactAndroid/hermes-engine/build.gradle.kts b/node_modules/react-native/ReactAndroid/hermes-engine/build.gradle.kts
-index 0a1ea2a..45f459c 100644
+index 0a1ea2a..f0b0488 100644
 --- a/node_modules/react-native/ReactAndroid/hermes-engine/build.gradle.kts
 +++ b/node_modules/react-native/ReactAndroid/hermes-engine/build.gradle.kts
 @@ -103,7 +103,7 @@ val downloadHermes by
@@ -155,6 +155,21 @@ index 0a1ea2a..45f459c 100644
              "-DHERMES_BUILD_SHARED_JSI=True",
              "-DHERMES_RELEASE_VERSION=for RN ${version}",
              "-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=True",
+@@ -437,6 +437,14 @@ android {
+   prefab { create("hermesvm") { headers = prefabHeadersDir.absolutePath } }
+ }
+ 
++// AGP 9.2.1 writes this descriptor outside its declared task output. Without it
++// ReactAndroid imports hermesvm as a header-only library during Debug builds.
++tasks.configureEach {
++  if (name == "prefabDebugConfigurePackage") {
++    outputs.file(layout.buildDirectory.file("intermediates/prefab_package_configuration/prefab_publication.json/debug"))
++  }
++}
++
+ afterEvaluate {
+   if (!overrideHermesDir) {
+     // If you're not specifying a Hermes Path override, we want to
 diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/internal/featureflags/ReactNativeFeatureFlagsDefaults.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/internal/featureflags/ReactNativeFeatureFlagsDefaults.kt
 index c1c81a8..eb46023 100644
 --- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/internal/featureflags/ReactNativeFeatureFlagsDefaults.kt

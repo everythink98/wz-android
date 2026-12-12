@@ -268,7 +268,7 @@ export function routeRuntime(gateway: NotificationRouteRuntimeValue['gateway']):
       ensureWritableSession: jest.fn(async (source) => ({
         source,
         identityKey: `${source}:new-account`,
-        sessionEpoch: 1
+        sessionEpoch: 0
       })),
       getDiscourseEmojiUrls: jest.fn(async () => ({})),
       isWritableSessionTicketCurrent: jest.fn(() => true)

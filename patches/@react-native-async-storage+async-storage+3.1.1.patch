@@ -1,5 +1,5 @@
 diff --git a/node_modules/@react-native-async-storage/async-storage/android/src/main/kotlin/org/asyncstorage/legacy_storage/LegacyStorageSupplier.kt b/node_modules/@react-native-async-storage/async-storage/android/src/main/kotlin/org/asyncstorage/legacy_storage/LegacyStorageSupplier.kt
-index f6d97ee..4569c7b 100644
+index f6d97ee..a297f0f 100644
 --- a/node_modules/@react-native-async-storage/async-storage/android/src/main/kotlin/org/asyncstorage/legacy_storage/LegacyStorageSupplier.kt
 +++ b/node_modules/@react-native-async-storage/async-storage/android/src/main/kotlin/org/asyncstorage/legacy_storage/LegacyStorageSupplier.kt
 @@ -1,6 +1,7 @@
@@ -10,7 +10,16 @@ index f6d97ee..4569c7b 100644
  import android.util.Log
  import androidx.room.ColumnInfo
  import androidx.room.Dao
-@@ -36,8 +37,35 @@ data class Entry(
+@@ -22,6 +23,8 @@ import org.json.JSONObject
+ 
+ private const val DATABASE_VERSION = 2
+ private const val DATABASE_NAME = "AsyncStorage"
++private const val PROOF_DATABASE_NAME = "WzReaderStorageProofV2"
++private const val PROOF_BINDING_PREFIX = "reader-storage-proof-binding:"
+ private const val TABLE_NAME = "Storage"
+ private const val COLUMN_KEY = "key"
+ private const val COLUMN_VALUE = "value"
+@@ -36,8 +39,35 @@ data class Entry(
  internal interface StorageDao {
  
      @Transaction
@@ -47,7 +56,7 @@ index f6d97ee..4569c7b 100644
  
      @Transaction
      @Insert(onConflict = OnConflictStrategy.REPLACE)
-@@ -120,9 +148,15 @@ internal abstract class StorageDb : RoomDatabase() {
+@@ -121,9 +151,15 @@ internal abstract class StorageDb : RoomDatabase() {
          }
  
          private fun buildDatabase(context: Context): StorageDb {
@@ -59,9 +68,38 @@ index f6d97ee..4569c7b 100644
              val oldDbFile = context.getDatabasePath("RKStorage")
 -            val db = Room.databaseBuilder(context, StorageDb::class.java, DATABASE_NAME)
 -            if (oldDbFile.exists()) {
-+            val databaseName = if (privateProof) "WzReaderStorageProofV2" else DATABASE_NAME
++            val databaseName = if (privateProof) PROOF_DATABASE_NAME else DATABASE_NAME
 +            val db = Room.databaseBuilder(context, StorageDb::class.java, databaseName)
 +            if (!privateProof && oldDbFile.exists()) {
                  // migrate data from old database, if it exists
                  db.createFromFile(oldDbFile).addMigrations(MIGRATION_TO_NEXT)
              }
+@@ -147,7 +183,7 @@ interface AsyncStorageAccess {
+     suspend fun mergeValues(entries: List<Entry>)
+ }
+ 
+-class StorageSupplier internal constructor(db: StorageDb) : AsyncStorageAccess {
++class StorageSupplier internal constructor(private val db: StorageDb) : AsyncStorageAccess {
+     companion object {
+         fun getInstance(ctx: Context): AsyncStorageAccess {
+             return StorageSupplier(StorageDb.getDatabase(ctx))
+@@ -158,6 +194,19 @@ class StorageSupplier internal constructor(db: StorageDb) : AsyncStorageAccess {
+ 
+     override suspend fun getValues(keys: List<String>): List<Entry> {
++        val key = keys.singleOrNull()?.takeIf {
++            it.startsWith(PROOF_BINDING_PREFIX) &&
++                it.matches(Regex("${PROOF_BINDING_PREFIX}process-[a-f0-9]{32}:[a-f0-9]{32}"))
++        }
++        // Even the first DAO read can create the default database or migrate RKStorage.
++        if (key != null && db.openHelper.databaseName != PROOF_DATABASE_NAME) {
++            return listOf(Entry(key, null))
++        }
+         val values = access.getValues(keys)
++        if (key != null) {
++            check(values.isEmpty()) { "Occupied proof binding" }
++            val path = checkNotNull(db.openHelper.readableDatabase.path)
++            return listOf(Entry(key, "${java.io.File(path).canonicalPath}:$key"))
++        }
+         return keys.fold(values) { values, current ->
+             if (values.find { it.key == current } != null) {
+                 values

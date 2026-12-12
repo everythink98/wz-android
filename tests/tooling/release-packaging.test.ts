@@ -261,14 +261,8 @@ describe('Android release packaging guards', () => {
     expect(app.expo.plugins).toContain('./plugins/withForumPlatform');
     expect(networkPlugin).not.toContain('PreviewRegionImage');
     expect(previewPlugin).not.toMatch(/\b(?:NetworkProxyRuntime|NetworkProxyModule|okhttp3)\b/);
-    for (const required of [
-      'BitmapRegionDecoder',
-      'Build.VERSION.SDK_INT >= Build.VERSION_CODES.S',
-      'UIManagerHelper.getEventDispatcher(reactContext)',
-      'SourceSizeEvent(UIManagerHelper.getSurfaceId(this), id, size)'
-    ]) {
-      expect(previewPlugin).toContain(required);
-    }
+    // The device test observes the dispatched size and pixels. Keep the region-only decoder boundary here.
+    expect(previewPlugin).toContain('BitmapRegionDecoder');
     expect(previewPlugin).not.toContain('RCTEventEmitter');
     expect(previewPlugin).not.toContain('override fun createNativeModules(');
   });
@@ -278,13 +272,8 @@ describe('Android release packaging guards', () => {
     const plugin = readNativePlugin('svg');
 
     expect(app.expo.plugins).toContain('./plugins/withForumPlatform');
-    for (const required of [
-      'boundedSvgBytes(body.source(), maxBytes)',
-      'val call = NetworkProxyRuntime.imageCallFactory.newCall(',
-      'ImageRequestPurpose.SVG_PROBE'
-    ]) {
-      expect(plugin).toContain(required);
-    }
+    // The real chunked responses and request purpose are verified in SvgRendererInstrumentedTest.
+    expect(plugin).toContain('NetworkProxyRuntime.imageCallFactory');
     for (const forbidden of [
       'private val client by lazy { NetworkProxyRuntime.forumImageClient() }',
       'addJavascriptInterface',

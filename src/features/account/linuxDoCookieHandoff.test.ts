@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { isCancelledError } from '@tanstack/react-query';
+import { describe, expect, it, vi } from 'vitest';
 import { createLinuxDoCookieHandoff } from './linuxDoCookieHandoff';
 
 describe('LinuxDo Cookie handoff ownership', () => {
@@ -36,6 +37,65 @@ describe('LinuxDo Cookie handoff ownership', () => {
     credit.resolve();
     await completed;
     expect(settled).toBe(true);
+  });
+
+  it.each(['invalidateBarrier', 'cancelHandoff', 'release'] as const)(
+    'does not start a queued Credit check after %s or make a new close wait for it',
+    async (retire) => {
+      const cookies = createLinuxDoCookieHandoff();
+      const started = Promise.withResolvers<void>();
+      const native = Promise.withResolvers<void>();
+      const reconcile = vi.fn(async () => undefined);
+      const closed = cookies.close(() => {
+        started.resolve();
+        return native.promise;
+      });
+      cookies.reconcileCompanions(reconcile);
+      const first = cookies.settled().then(
+        () => 'completed',
+        (error) => (isCancelledError(error) ? 'canceled' : 'failed')
+      );
+      await started.promise;
+      cookies[retire]();
+      await cookies.close(async () => undefined);
+      const second = cookies.settled().then(
+        () => 'ready',
+        () => 'failed'
+      );
+      const independent = await Promise.race([
+        second,
+        new Promise<string>((resolve) => setImmediate(() => resolve('blocked')))
+      ]);
+      native.resolve();
+      await closed;
+      expect({ independent, first: await first, second: await second, checks: reconcile.mock.calls.length }).toEqual({
+        independent: 'ready',
+        first: 'canceled',
+        second: 'ready',
+        checks: 0
+      });
+    }
+  );
+
+  it('does not deliver a retired account result or release the new reconciliation', async () => {
+    const cookies = createLinuxDoCookieHandoff();
+    const previous = Promise.withResolvers<void>();
+    const current = Promise.withResolvers<void>();
+    await cookies.close(async () => undefined);
+    cookies.reconcileCompanions(() => previous.promise);
+    const retired = cookies.settled().catch(isCancelledError);
+    await Promise.resolve();
+    cookies.invalidateBarrier();
+    await cookies.close(async () => undefined);
+    cookies.reconcileCompanions(() => current.promise);
+    const resumed = vi.fn();
+    const settled = cookies.settled().then(resumed);
+    previous.resolve();
+    expect(await retired).toBe(true);
+    expect(resumed).not.toHaveBeenCalled();
+    current.resolve();
+    await settled;
+    expect(resumed).toHaveBeenCalledOnce();
   });
 
   it('does not unlock a new handoff when an older unmount wait completes', async () => {

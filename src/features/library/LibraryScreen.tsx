@@ -179,7 +179,7 @@ const LibraryViewportList = memo(function LibraryViewportList({
 
 export const LibraryScreen = memo(function LibraryScreen({
   active,
-  getFocusOwner,
+  isCurrentVisit,
   libraryTab,
   sourceFilter,
   categoryFilter,
@@ -208,7 +208,7 @@ export const LibraryScreen = memo(function LibraryScreen({
   onTabChange
 }: {
   active: boolean;
-  getFocusOwner?: () => symbol | null;
+  isCurrentVisit?: () => boolean;
   sourceFilter: FeedSource;
   categoryFilter: string;
   onSourceFilter: (source: FeedSource) => void;
@@ -387,42 +387,37 @@ export const LibraryScreen = memo(function LibraryScreen({
     ]
   );
   const selectCategory = useLatestCallback((value: string) => {
-    if (!active || getFocusOwner?.() === null) return;
+    if (!active || isCurrentVisit?.() === false) return;
     closeCategoryMenu();
     if (value === categoryFilter) return;
     setHistoryAnchor(undefined);
     onCategoryFilter(value);
     scrollLibraryToTop(libraryTab);
   });
-  const bindConfirmation = useCallback(
-    (action: () => void) => {
-      if (!getFocusOwner) return action;
-      const owner = getFocusOwner();
-      return () => {
-        if (owner && getFocusOwner() === owner) action();
-      };
-    },
-    [getFocusOwner]
-  );
-  const confirmRemoveFavorite = useCallback(
-    (topic: Topic) => {
-      Alert.alert('确定取消收藏吗？', topic.title || '这条收藏将从本机移除。', [
-        { text: '取消', style: 'cancel' },
-        { text: '确定', style: 'destructive', onPress: bindConfirmation(() => onRemove(topic, 'favorites')) }
-      ]);
-    },
-    [bindConfirmation, onRemove]
-  );
+  // The toolbar stays mounted. Each dialog retains the action from the visit that opened it.
+  const confirmRemoveFavorite = useLatestCallback((topic: Topic) => {
+    if (libraryTab !== 'favorites' || isCurrentVisit?.() === false) return;
+    Alert.alert('确定取消收藏吗？', topic.title || '这条收藏将从本机移除。', [
+      { text: '取消', style: 'cancel' },
+      { text: '确定', style: 'destructive', onPress: () => onRemove(topic, 'favorites') }
+    ]);
+  });
   const confirmClearHistory = useLatestCallback(() => {
-    if (libraryTab !== 'history' || historyCountToClear <= 0) return;
+    if (libraryTab !== 'history' || historyCountToClear <= 0 || isCurrentVisit?.() === false) return;
     Alert.alert(
       '清空历史？',
       `将清空所有来源的 ${historyCountToClear} 条本机历史记录，包括已停用来源。清空后无法恢复。`,
       [
         { text: '取消', style: 'cancel' },
-        { text: '清空', style: 'destructive', onPress: bindConfirmation(onClearHistory) }
+        { text: '清空', style: 'destructive', onPress: onClearHistory }
       ]
     );
+  });
+  const removeHistory = useLatestCallback((topic: Topic) => {
+    if (libraryTab === 'history') onRemove(topic, 'history');
+  });
+  const removeUser = useLatestCallback((user: UserProfile) => {
+    if (libraryTab === 'users') onRemoveUser(user);
   });
   const renderFavoriteTrailingAction = useCallback(
     (topic: Topic) => (
@@ -447,10 +442,10 @@ export const LibraryScreen = memo(function LibraryScreen({
         tone="danger"
         styles={styles}
         theme={theme}
-        onPress={() => onRemove(topic, 'history')}
+        onPress={() => removeHistory(topic)}
       />
     ),
-    [onRemove, styles, theme]
+    [removeHistory, styles, theme]
   );
   const renderTopicItem = useCallback(
     (item: LibraryListItem, tab: 'favorites' | 'history') => {
@@ -514,11 +509,11 @@ export const LibraryScreen = memo(function LibraryScreen({
           </View>
         </Pressable>
         <View style={styles.libraryUserAction}>
-          <LibraryRowAction label="取消关注" styles={styles} onPress={() => onRemoveUser(item.user)} />
+          <LibraryRowAction label="取消关注" styles={styles} onPress={() => removeUser(item.user)} />
         </View>
       </View>
     ),
-    [sourceFilter, onOpenUser, onRemoveUser, styles]
+    [sourceFilter, onOpenUser, removeUser, styles]
   );
 
   const renderHeader = useCallback(

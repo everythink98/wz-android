@@ -387,7 +387,7 @@ export function ContentSourcesPanel({
               useIdentityTransform={usePreferenceNativeOrder}
             >
               <View style={styles.contentSourceCopy}>
-                <Text style={styles.menuLabel}>{label}</Text>
+                <Text style={styles.appearanceSettingLabel}>{label}</Text>
               </View>
               <View style={styles.contentSourceActions}>
                 <Switch
@@ -395,7 +395,7 @@ export function ContentSourcesPanel({
                   accessibilityRole="switch"
                   accessibilityState={{ checked: preference.enabled }}
                   value={preference.enabled}
-
+                  style={styles.appearanceSwitch}
                   onValueChange={(enabled) => {
                     if (!expandedRef.current) return;
                     onChangeRef.current({ kind: 'set-source-enabled', source: preference.source, enabled });

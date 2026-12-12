@@ -2,22 +2,29 @@ package com.wz.reader
 
 import android.app.Application
 import android.app.Activity
+import android.app.PictureInPictureParams
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.os.Looper
 import android.view.LayoutInflater
+import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ImageView
+import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.SimpleBasePlayer
+import androidx.media3.common.VideoSize
 import expo.modules.kotlin.AppContext
 import expo.modules.kotlin.ModulesProvider
 import expo.modules.kotlin.modules.Module
@@ -25,6 +32,7 @@ import expo.modules.video.FullscreenPlayerActivity
 import expo.modules.video.VideoView
 import expo.modules.video.listeners.VideoManagerListener
 import expo.modules.video.managers.VideoManager
+import expo.modules.video.player.VideoPlayer
 import java.lang.reflect.Proxy
 import java.lang.ref.WeakReference
 import java.time.Duration
@@ -96,16 +104,38 @@ class FullscreenPlayerActivityEarlyExitTest {
   }
 
   @Test
+  fun inlineRecyclingDoesNotConfigurePictureInPictureUnlessRequested() {
+    val activity = Robolectric.buildActivity(PictureInPictureHost::class.java).setup().get()
+    shadowOf(activity.packageManager).setSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE, true)
+    withVideoView(activity) { view, _ ->
+      val root = FrameLayout(activity)
+      activity.setContentView(root)
+      root.addView(view)
+      root.removeView(view)
+      root.addView(view)
+      assertTrue("Inline views never opted into PiP: ${activity.updates}", activity.updates.isEmpty())
+
+      view.autoEnterPiP = true
+      assertTrue(activity.updates.last())
+      view.autoEnterPiP = false
+      assertFalse(activity.updates.last())
+      activity.updates.clear()
+      root.removeView(view)
+      assertTrue("PiP was already disabled", activity.updates.isEmpty())
+    }
+  }
+
+  class PictureInPictureHost : Activity() {
+    val updates = mutableListOf<Boolean>()
+    override fun setPictureInPictureParams(params: PictureInPictureParams) {
+      updates.add(params.isAutoEnterEnabled)
+    }
+  }
+
+  @Test
   fun onlyAnUnclaimedLaunchExpiresAndTheNextLaunchCanStillBeClaimed() {
     val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
-    val react = FullscreenTestReactContext(activity)
-    val context = AppContext(
-      object : ModulesProvider { override fun getModulesMap(): Map<Class<out Module>, String?> = emptyMap() },
-      expo.modules.core.ModuleRegistry(emptyList(), emptyList()), WeakReference(react)
-    )
-    VideoManager.onModuleCreated(context)
-    try {
-      val view = VideoView(react, context)
+    withVideoView(activity) { view, _ ->
       fun open(): String {
         view.enterFullscreen()
         assertTrue(view.isInFullscreen)
@@ -122,6 +152,157 @@ class FullscreenPlayerActivityEarlyExitTest {
       assertSame(view, claimed.videoView)
       assertNull(VideoManager.claimFullscreenHandoff(normal))
       view.exitFullscreen(restorePlayer = false)
+    }
+  }
+
+  @Test
+  fun enteringFullscreenKeepsTheDisplayedFrameWhenTheInlineRowDetachesBeforeActivityCreation() {
+    verifyDetachedEntry(hideBeforeClaim = false)
+  }
+
+  @Test
+  fun aSourceHiddenBeforeFullscreenClaimsTheRowDoesNotShowThePreviousFrame() {
+    verifyDetachedEntry(hideBeforeClaim = true)
+  }
+
+  private fun verifyDetachedEntry(hideBeforeClaim: Boolean) {
+    val host = Robolectric.buildActivity(Activity::class.java).setup().get()
+    withVideoView(host, useTextureView = true) { view, _ ->
+      val root = FrameLayout(host)
+      host.setContentView(root)
+      root.addView(view)
+      val inline = requireNotNull(view.findViewById<ViewGroup>(expo.modules.video.R.id.texture_player_view))
+      val owner = TransitionFixture(inline).install()
+      val bitmap = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLUE) }
+      // A previous paused return can still be covering the inline texture.
+      owner.image.setImageBitmap(bitmap)
+      view.shouldHideSurfaceView = false
+      assertTrue(owner.image.isAttachedToWindow)
+      view.enterFullscreen()
+      val intent = requireNotNull(shadowOf(host).nextStartedActivity)
+      if (hideBeforeClaim) view.shouldHideSurfaceView = true
+      root.removeView(view)
+      assertNull("The inline owner must have released its frame on detach", owner.image.drawable)
+
+      val controller = Robolectric.buildActivity(FullscreenPlayerActivity::class.java, intent)
+      try {
+        val activity = controller.create().get()
+        assertFalse(activity.isFinishing)
+        val target = activity.findViewById<ViewGroup>(expo.modules.video.R.id.player_view)
+        val overlay = TransitionFixture(target).overlay
+        if (hideBeforeClaim) {
+          assertEquals("Fullscreen must not resurrect a hidden source", 0, overlay.childCount)
+        } else {
+          assertEquals("The new Activity lost the frame already displayed at launch", 1, overlay.childCount)
+          val displayed = (overlay.getChildAt(0) as ImageView).drawable as BitmapDrawable
+          assertTrue(bitmap.sameAs(displayed.bitmap))
+        }
+      } finally {
+        controller.destroy()
+      }
+    }
+  }
+
+  @Test
+  fun losingTheFullscreenTextureDuringScaledReadbackStillRestoresTheInlinePlayer() {
+    val controller = Robolectric.buildActivity(Activity::class.java).setup()
+    val host = controller.get()
+    val inline = host.layoutInflater.inflate(expo.modules.video.R.layout.texture_player_view, null) as ViewGroup
+    val fullscreen = host.layoutInflater.inflate(expo.modules.video.R.layout.texture_player_view, null) as ViewGroup
+    val type = inline.javaClass
+    val bind = type.getMethod("setPlayer", Player::class.java)
+    val boundPlayer = type.getMethod("getPlayer")
+    val video = object : SimpleBasePlayer(Looper.getMainLooper()) {
+      override fun getState(): State = State.Builder()
+        .setPlaylist(listOf(MediaItemData.Builder("paused").build()))
+        .setPlaybackState(Player.STATE_READY)
+        .setVideoSize(VideoSize(320, 180))
+        .build()
+    }
+    var attempts = 0
+    val lost = object : TextureView(host) {
+      override fun isAvailable() = true
+      override fun getBitmap(width: Int, height: Int): Bitmap? {
+        attempts++
+        assertEquals(160, width)
+        assertEquals(90, height)
+        throw IllegalStateException("Texture was invalidated during readback")
+      }
+    }
+    try {
+      host.setContentView(inline)
+      (type.getMethod("getVideoSurfaceView").invoke(inline) as TextureView).layout(0, 0, 160, 90)
+      lost.layout(0, 0, 320, 180)
+      bind.invoke(fullscreen, video)
+      type.getDeclaredField("surfaceView").apply { isAccessible = true }.set(fullscreen, lost)
+      Class.forName("expo.modules.video.FullscreenPlayerActivityKt")
+        .getMethod("restoreInlinePlayerFrom", type, type, Player::class.java)
+        .invoke(null, inline, fullscreen, video)
+      assertEquals(1, attempts)
+      assertSame(video, boundPlayer.invoke(inline))
+      assertNull(boundPlayer.invoke(fullscreen))
+    } finally {
+      bind.invoke(inline, null)
+      bind.invoke(fullscreen, null)
+      controller.pause().stop().destroy()
+    }
+  }
+
+  @Test
+  fun switchingMediaOnTheSamePlayerDoesNotRecaptureThePreviousInlineOverlay() {
+    val host = Robolectric.buildActivity(Activity::class.java).setup().get()
+    withVideoView(host, useTextureView = true) { view, app ->
+      val player = VideoPlayer(host, app, null)
+      try {
+        // ExoPlayer is an implementation dependency. Only use the public Media3 Player interface.
+        val engine = VideoPlayer::class.java.getMethod("getPlayer").invoke(player) as Player
+        view.videoPlayer = player
+        host.setContentView(view)
+        engine.setMediaItem(MediaItem.fromUri("file:///first.mp4"))
+        val inline = requireNotNull(view.findViewById<ViewGroup>(expo.modules.video.R.id.texture_player_view))
+        val owner = TransitionFixture(inline).install()
+        owner.image.setImageBitmap(Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888))
+        view.shouldHideSurfaceView = false
+        view.enterFullscreen()
+
+        val next = MediaItem.fromUri("file:///second.mp4")
+        engine.setMediaItem(next)
+        assertEquals(next, engine.currentMediaItem)
+        assertFalse(view.shouldHideSurfaceView)
+        assertTrue("The stale overlay must still be readable", owner.image.drawable != null)
+        val controller = Robolectric.buildActivity(FullscreenPlayerActivity::class.java, shadowOf(host).nextStartedActivity)
+        try {
+          val activity = controller.create().get()
+          assertFalse(activity.isFinishing)
+          val target = activity.findViewById<ViewGroup>(expo.modules.video.R.id.player_view)
+          assertEquals("A changed item must not read back the previous overlay", 0, TransitionFixture(target).overlay.childCount)
+        } finally {
+          controller.destroy()
+          owner.release()
+        }
+      } finally {
+        player.changeVideoView(null)
+        view.videoPlayer = null
+        player.close()
+        shadowOf(Looper.getMainLooper()).idle()
+      }
+    }
+  }
+
+  private fun withVideoView(activity: Activity, useTextureView: Boolean = false, run: (VideoView, AppContext) -> Unit) {
+    val react = FullscreenTestReactContext(activity)
+    val context = AppContext(
+      object : ModulesProvider { override fun getModulesMap(): Map<Class<out Module>, String?> = emptyMap() },
+      expo.modules.core.ModuleRegistry(emptyList(), emptyList()), WeakReference(react)
+    )
+    VideoManager.onModuleCreated(context)
+    try {
+      val view = VideoView(react, context, useTextureView)
+      try {
+        run(view, context)
+      } finally {
+        VideoManager.unregisterVideoView(view)
+      }
     } finally {
       VideoManager.onModuleDestroyed(context)
       activity.finish()
@@ -190,7 +371,7 @@ class FullscreenPlayerActivityEarlyExitTest {
       owner.listener.onRenderedFirstFrame()
       assertEquals(1, owner.image.pendingFrames)
       assertSame(fixture.overlay, owner.image.parent)
-      assertEquals(1, fixture.removals(owner))
+      assertEquals(0, fixture.removals(owner))
 
       owner.image.advanceFrame()
       assertSame(fixture.overlay, owner.image.parent)
@@ -202,7 +383,7 @@ class FullscreenPlayerActivityEarlyExitTest {
       assertNull(owner.image.drawable)
       assertEquals(1, fixture.imageRemovals(owner.image))
       assertEquals(1, owner.image.clears)
-      assertEquals(2, fixture.removals(owner)) // Decoder unsubscribe, then terminal cleanup.
+      assertEquals(1, fixture.removals(owner))
 
       owner.listener.onRenderedFirstFrame()
       owner.listener.onPlayerError(frameError())
@@ -210,9 +391,45 @@ class FullscreenPlayerActivityEarlyExitTest {
       assertEquals(0, owner.image.pendingFrames)
       assertEquals(1, fixture.imageRemovals(owner.image))
       assertEquals(1, owner.image.clears)
-      assertEquals(2, fixture.removals(owner))
+      assertEquals(1, fixture.removals(owner))
     } finally {
       owner.release()
+    }
+  }
+
+  @Test
+  fun aNewMedia3ErrorBetweenDecodeAndCompositionReleasesTheOverlayImmediately() {
+    for (draws in 0..1) {
+      val fixture = TransitionFixture()
+      val player = object : SimpleBasePlayer(Looper.getMainLooper()) {
+        private var frame = false
+        private var failure: PlaybackException? = null
+        override fun getState(): State = State.Builder()
+          .setPlaylist(listOf(MediaItemData.Builder("sample").build()))
+          .setPlaybackState(if (failure == null) Player.STATE_READY else Player.STATE_IDLE)
+          .setPlayWhenReady(true, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+          .setNewlyRenderedFirstFrame(frame)
+          .setPlayerError(failure)
+          .build()
+
+        fun decode() { frame = true; invalidateState(); frame = false }
+        fun fail(error: PlaybackException) { failure = error; invalidateState() }
+      }
+      val owner = fixture.install(player)
+      try {
+        player.decode()
+        assertEquals(1, owner.image.pendingFrames)
+        repeat(draws) { owner.image.advanceFrame() }
+        assertSame(fixture.overlay, owner.image.parent)
+        player.fail(frameError())
+        assertNull("A new player error did not reach the handoff after $draws draws", owner.image.parent)
+        assertNull(owner.image.drawable)
+        owner.image.advanceFrame()
+        assertEquals(0, owner.image.pendingFrames)
+        assertEquals(1, owner.image.clears)
+      } finally {
+        owner.release()
+      }
     }
   }
 
@@ -232,7 +449,7 @@ class FullscreenPlayerActivityEarlyExitTest {
         assertNull(previous.image.drawable)
         assertEquals(1, fixture.imageRemovals(previous.image))
         assertEquals(1, previous.image.clears)
-        assertEquals(if (compositions < 0) 1 else 2, fixture.removals(previous))
+        assertEquals(1, fixture.removals(previous))
 
         val next = fixture.install().also { replacement = it }
         if (compositions >= 0) previous.image.advanceFrame()
@@ -277,7 +494,7 @@ class FullscreenPlayerActivityEarlyExitTest {
         assertEquals(0, owner.image.pendingFrames)
         assertEquals(1, fixture.imageRemovals(owner.image))
         assertEquals(1, owner.image.clears)
-        assertEquals(if (decoded) 2 else 1, fixture.removals(owner))
+        assertEquals(1, fixture.removals(owner))
       } finally {
         owner.release()
         if (field.get(activity) != null) controller.destroy()
@@ -287,11 +504,11 @@ class FullscreenPlayerActivityEarlyExitTest {
 
   private fun frameError() = PlaybackException("controlled frame failure", null, PlaybackException.ERROR_CODE_UNSPECIFIED)
 
-  private class TransitionFixture {
+  private class TransitionFixture(playerView: ViewGroup? = null) {
     // Media3 UI is an implementation dependency of expo-video. Exercise its actual target and overlay.
     private val context: Context = RuntimeEnvironment.getApplication()
     private val targetType = Class.forName("androidx.media3.ui.PlayerView").asSubclass(ViewGroup::class.java)
-    private val target = targetType.getConstructor(Context::class.java).newInstance(context)
+    private val target = playerView ?: targetType.getConstructor(Context::class.java).newInstance(context)
     val overlay = requireNotNull(targetType.getMethod("getOverlayFrameLayout").invoke(target) as? FrameLayout)
     private val removedImages = mutableListOf<View>()
     val added = mutableListOf<Player.Listener>()
@@ -314,7 +531,7 @@ class FullscreenPlayerActivityEarlyExitTest {
         override fun onChildViewRemoved(parent: View, child: View) { removedImages.add(child) }
       })
     }
-    fun install(): TransitionOwner {
+    fun install(player: Player = this.player): TransitionOwner {
       val image = CompositionImage(context)
       image.setImageDrawable(ColorDrawable(Color.BLUE))
       val type = Class.forName("expo.modules.video.FullscreenTransitionFrame")

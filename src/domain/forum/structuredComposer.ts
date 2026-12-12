@@ -122,7 +122,9 @@ export function nodeSeekPendingPollIdFromToken(value: string) {
   return localId || null;
 }
 
-export function nodeSeekPendingPollTokenRanges(markdown: string) {
+export type PendingPollText = Pick<string, 'length' | 'indexOf' | 'lastIndexOf' | 'slice'>;
+
+export function nodeSeekPendingPollTokenRanges(markdown: PendingPollText) {
   const ranges: { from: number; to: number; localId: string }[] = [];
   let cursor = 0;
   while (cursor < markdown.length) {

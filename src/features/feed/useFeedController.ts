@@ -1,8 +1,16 @@
-import { useReadVisit } from '@/platform/query/useReadVisit';
+import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { claimReadError } from '@/platform/query/queryEntry';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { hashKey, useQuery, useQueryClient, type InfiniteData, type Query, type QueryKey } from '@tanstack/react-query';
+import {
+  focusManager,
+  hashKey,
+  useQuery,
+  useQueryClient,
+  type InfiniteData,
+  type Query,
+  type QueryKey
+} from '@tanstack/react-query';
 import type { LinuxDoReadResumeOutcome } from '@/domain/session/sessionContracts';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
 import type { ReadGateway } from '@/sources/readGateway';
@@ -67,6 +75,7 @@ type FeedSnapshot = { read: FeedRead; data: InfiniteData<FeedPage> };
 
 const emptyFeedPages: FeedPage[] = [];
 const emptyMembership: ReaderView['history'] = {};
+const BACKGROUND_REFRESH_AFTER_MS = 30 * 60_000;
 
 type FeedSourceState = {
   hasMore: boolean;
@@ -240,8 +249,33 @@ export function feedOutcomeKind(
   return itemCount ? 'data' : 'empty';
 }
 
+// The app can resume while a topic still covers the Feed. Only the original list may use that resume.
+function useFeedResume(active: boolean, read: ReturnType<typeof useScopedVisit>, refresh: (since: number) => void) {
+  const onResume = useLatestCallback(refresh);
+  const [pending, setPending] = useState<{ read: typeof read; since: number }>();
+  useEffect(() => {
+    let since: number | undefined;
+    return focusManager.subscribe((focused) => {
+      if (!focused) {
+        since ??= Date.now();
+        return;
+      }
+      if (since !== undefined && Date.now() - since > BACKGROUND_REFRESH_AFTER_MS) {
+        setPending({ read, since });
+      }
+      since = undefined;
+    });
+  }, [read]);
+  useEffect(() => {
+    if (!pending || !active) return;
+    setPending(undefined);
+    if (pending.read.isCurrent()) onResume(pending.since);
+  }, [active, onResume, pending]);
+}
+
 export function useFeedController({
   active,
+  isAtTop,
   enabledSources: enabledFeedSources,
   enabledSourcesKey,
   feedLayoutKey = '',
@@ -258,6 +292,7 @@ export function useFeedController({
   readGateway
 }: {
   active: boolean;
+  isAtTop?: () => boolean;
   enabledSources: Source[];
   enabledSourcesKey: string;
   feedLayoutKey?: string;
@@ -405,8 +440,8 @@ export function useFeedController({
   const [feedSnapshot, setFeedSnapshot] = useState<FeedSnapshot>();
   const feedQueryHash = hashKey(feedQueryKey);
   const feedScope = hashKey([feedQueryHash, feedLayoutKey]);
-  const mountedFeedRead = useReadVisit(feedSourceRequestEnabled ? feedScope : null);
-  const activeFeedRead = useReadVisit(feedActive && feedSourceRequestEnabled ? feedScope : null);
+  const mountedFeedRead = useScopedVisit(feedSourceRequestEnabled ? feedScope : null);
+  const activeFeedRead = useScopedVisit(feedActive && feedSourceRequestEnabled ? feedScope : null);
   const feedForeground = useCommittedRef(feedActive && feedSourceRequestEnabled);
   const canPublishFeed = useCallback(
     () => mountedFeedRead.isCurrent() && feedForeground.current,
@@ -432,13 +467,14 @@ export function useFeedController({
       verification.retainBlocked(prior, p.page === 1 && !rejected);
   };
   const nodeSeekReadScope = hashKey([feedLayoutKey, categoryFilter, feedFilter, sessionEpochs.nodeseek]);
-  const nodeSeekRead = useReadVisit(
+  const nodeSeekRead = useScopedVisit(
     feedActive && feedSourceRequestEnabled && feedSource === 'nodeseek' ? nodeSeekReadScope : null
   );
   const feedOptions: FirstPageInfiniteQueryOptions<FeedPage, FeedPageParam> = {
     queryKey: feedQueryKey,
-    enabled: feedEnabled,
-    subscribed: feedActive,
+    // Keep the selected result and its pagination alive without fetching underneath a detail screen.
+    enabled: feedActive && feedEnabled,
+    subscribed: feedActive || (feedEnabled && queryClient.getQueryState(feedQueryKey)?.status === 'success'),
     retryOnMount: false,
     refetchOnMount: (query) => query.state.status !== 'error',
     initialPageParam: { page: 1 } satisfies FeedPageParam,
@@ -573,6 +609,34 @@ export function useFeedController({
     return () => refreshIntent.invalidate();
   }, [feedActive, feedLayoutKey, feedQueryHash, feedSourceRequestEnabled, publishRefresh, refreshIntent]);
   const mergedFeed = useMemo(() => mergeFeedPages(pages, feedSource), [feedSource, pages]);
+  const canRefreshInPlace = useLatestCallback(
+    () =>
+      feedEnabled &&
+      appliedReadingFilter === 'all' &&
+      !linuxDoVerificationActive &&
+      !nodeSeekVerificationActive &&
+      !refreshIntent.refreshing &&
+      focusManager.isFocused() &&
+      isAtTop?.() === true
+  );
+  useFeedResume(feedActive, mountedFeedRead, (since) => {
+    const state = queryClient.getQueryState(feedQueryKey);
+    if (
+      state?.status !== 'success' ||
+      state.fetchStatus !== 'idle' ||
+      state.isInvalidated ||
+      state.dataUpdatedAt > since ||
+      Object.keys(mergedFeed.errors).length
+    )
+      return;
+    // Check the position again on completion so a slow response cannot replace a list the reader has scrolled.
+    void resumeInfiniteQueryPage(
+      queryClient,
+      feedOptions,
+      { kind: 'first' },
+      () => activeFeedRead.isCurrent() && canRefreshInPlace()
+    );
+  });
   const lastPage = pages.at(-1);
   const failedFeedSources = useMemo(
     () =>

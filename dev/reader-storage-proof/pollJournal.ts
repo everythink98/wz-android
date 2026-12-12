@@ -39,7 +39,7 @@ const actionPoll = (localId: string) =>
     options: ['Synthetic option A', 'Synthetic option B']
   });
 const actionIdentity = (token: string) => `nodeseek:proof-${token}-transport`;
-let pendingAction: { settled: boolean; operation: Promise<unknown> } | undefined;
+let pendingAction: { settled: boolean } | undefined;
 
 // Exercise production action/request/journal seams, not a copy of the UI materializer.
 // The actual controller's claim/retry orchestration remains owned by its UI tests.
@@ -164,7 +164,7 @@ export async function exercisePollActionTransport(token: string) {
   const inflight = startAction('poll_action_pending', 'pending');
   check((await journal.claimNodeSeekPollJournalEntry(identity, inflight.poll)).claimed, 'Pending fixture claim failed');
   const operation = inflight.run();
-  const pending = { settled: false, operation };
+  const pending = { settled: false };
   pendingAction = pending;
   void operation.then(
     () => {

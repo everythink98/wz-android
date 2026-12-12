@@ -44,7 +44,7 @@ export function useTopicPollActions({
   getNodeSeekUserAgent,
   notify,
   executeMutation,
-  captureConfirmation,
+  ownsActionVisit,
   decisionFor,
   assertWritableTicket,
   authenticatedFetcher,
@@ -266,19 +266,22 @@ export function useTopicPollActions({
         await submit();
         return;
       }
-      const isCurrent = captureConfirmation();
+      if (!ownsActionVisit()) {
+        finishDiagnosticTrace(trace, 'canceled', { source: 'nodeseek', reason: 'canceled' });
+        return;
+      }
       confirmTopicAction(
         '确认提交投票？',
         '提交后不可修改。',
         '提交',
-        () => void submit(isCurrent),
+        () => void submit(ownsActionVisit),
         () => finishDiagnosticTrace(trace, 'canceled', { source: actionTopic.source, reason: 'canceled' })
       );
     },
     [
       applyPollResult,
       executeMutation,
-      captureConfirmation,
+      ownsActionVisit,
       decisionFor,
       notify,
       runLinuxDoRequest,
@@ -308,14 +311,17 @@ export function useTopicPollActions({
         });
         return;
       }
-      const isCurrent = captureConfirmation();
+      if (!ownsActionVisit()) {
+        finishDiagnosticTrace(trace, 'canceled', { source: 'nodeseek', reason: 'canceled' });
+        return;
+      }
       const submit = async () => {
         await executeMutation(actionTopic, {
           actionKey: `lock:${topicPollVoteActionKey(topicKey(actionTopic), poll)}`,
           busy: true,
           decision: { action: 'manage-poll', poll },
           trace,
-          isCurrent,
+          isCurrent: ownsActionVisit,
           task: async (ticket) => {
             const result = await writeNodeSeekPoll({
               kind: 'lock',
@@ -323,7 +329,7 @@ export function useTopicPollActions({
               request: nodeSeekTopicActions.lockPoll({ pollId }),
               trace,
               ticket,
-              isCurrent
+              isCurrent: ownsActionVisit
             });
             return {
               applyResult: () => {
@@ -348,7 +354,7 @@ export function useTopicPollActions({
         () => finishDiagnosticTrace(trace, 'canceled', { source: 'nodeseek', reason: 'canceled' })
       );
     },
-    [applyPollResult, decisionFor, executeMutation, captureConfirmation, notify, writeNodeSeekPoll, actionTopic]
+    [applyPollResult, decisionFor, executeMutation, ownsActionVisit, notify, writeNodeSeekPoll, actionTopic]
   );
   return { votePoll, lockNodeSeekPoll };
 }

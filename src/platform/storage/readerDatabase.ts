@@ -370,9 +370,9 @@ export async function readReaderCategories(
   });
 }
 
-export async function readReaderPage(sql: ReaderSql, request: ReaderPageRequest): Promise<ReaderPage> {
+export function readerPageQuery(request: ReaderPageRequest) {
   const sources = request.source === 'all' ? request.sources : request.sources.filter((s) => s === request.source);
-  if (!sources.length) return { records: [] };
+  if (!sources.length) return null;
   const params: Record<string, string | number> = { $kind: request.collection };
   let select = 'SELECT value, time, ordinal, key FROM reader_records WHERE kind = $kind';
   if (!sourceValues.every((source) => sources.includes(source))) {
@@ -400,9 +400,15 @@ export async function readReaderPage(sql: ReaderSql, request: ReaderPageRequest)
       `${query} AND time < $time`
     ]);
   }
+  return { query: `${branches.join(' UNION ALL ')} ORDER BY time DESC, ordinal ASC LIMIT 51`, params };
+}
+
+export async function readReaderPage(sql: ReaderSql, request: ReaderPageRequest): Promise<ReaderPage> {
+  const statement = readerPageQuery(request);
+  if (!statement) return { records: [] };
   const rows = await sql.getAllAsync<Pick<RecordRow, 'value' | 'time' | 'ordinal' | 'key'>>(
-    `${branches.join(' UNION ALL ')} ORDER BY time DESC, ordinal ASC LIMIT 51`,
-    params
+    statement.query,
+    statement.params
   );
   const page = rows.slice(0, 50);
   const last = page[page.length - 1];

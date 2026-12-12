@@ -429,12 +429,13 @@ export function createNotificationGateway({
       item: ForumNotification,
       cursor: string,
       expectedIdentityKey: string,
-      signal?: AbortSignal
+      signal?: AbortSignal,
+      expectedSessionEpoch?: number
     ): Promise<NotificationLaterMessagePage> {
       return runWithAccess(
         item.source,
         'notification-history',
-        { signal, expectedIdentityKey },
+        { signal, expectedIdentityKey, expectedSessionEpoch },
         (access, adapter) => {
           if (!adapter.loadLaterMessages) throw new Error('该来源暂不支持读取更新消息');
           if (!cursor) throw new Error('私信历史游标不正确');
@@ -450,12 +451,13 @@ export function createNotificationGateway({
       accepted: boolean,
       expectedIdentityKey: string,
       signal?: AbortSignal,
-      assertPolicyCurrent?: () => void
+      assertPolicyCurrent?: () => void,
+      expectedSessionEpoch?: number
     ) {
       return runWithAccess(
         item.source,
         'notification-policy',
-        { signal, expectedIdentityKey },
+        { signal, expectedIdentityKey, expectedSessionEpoch },
         async (access) => {
           if (
             item.source !== 'linuxdo' ||
@@ -598,11 +600,16 @@ export function createNotificationGateway({
       );
     },
 
-    async markAllRead(source: NotificationSource, expectedIdentityKey: string, signal?: AbortSignal) {
+    async markAllRead(
+      source: NotificationSource,
+      expectedIdentityKey: string,
+      signal?: AbortSignal,
+      expectedSessionEpoch?: number
+    ) {
       return runWithAccess(
         source,
         'notification-mark-all-read',
-        { signal, expectedIdentityKey },
+        { signal, expectedIdentityKey, expectedSessionEpoch },
         async (access, adapter) => {
           const markAllRead = adapter.markAllRead;
           return markAllRead ? markAllRead(access) : { confirmed: false, message: '该站点需要逐条打开消息' };

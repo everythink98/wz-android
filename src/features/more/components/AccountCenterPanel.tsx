@@ -4,8 +4,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode }
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { initializeRef } from '@/ui/hooks/initializeRef';
 import { Alert, Keyboard, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
-import { ChevronRight, KeyRound, LogIn, LogOut, RefreshCw, Settings2 } from 'lucide-react-native';
-import { List } from 'react-native-paper';
+import { ChevronRight, KeyRound, RefreshCw, Settings2, User } from 'lucide-react-native';
 import { AppTextInput as TextInput } from '@/ui/controls/InputControls';
 import { CredentialVaultError, type CredentialSummaries } from '@/platform/storage/credentialVault';
 import type { CredentialSite } from '@/domain/session/sessionContracts';
@@ -21,18 +20,18 @@ import {
   textSizeStyle
 } from '@/ui/theme/tokens';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
-import { DisclosureChevron, ExpandableContent } from '@/ui/controls/ExpandableControls';
+import { IconButton } from '@/ui/controls/ButtonControls';
+import { ExpandableContent } from '@/ui/controls/ExpandableControls';
 import { ModalSheetFrame, ModalSheetHeader } from '@/ui/controls/ModalSheetFrame';
 import { Portal } from '@gorhom/portal';
-import { createMoreSiteSettingStyles } from '../accountStyles';
+import { createSettingsStyles } from '../settingsStyles';
 import { accountCenterSummary, createSiteAccountViews, type SiteAccountView } from '../accountCenter';
+import { SettingsAction, SettingsDisclosure, SettingsFormActions, SiteSettingRow } from './SettingsControls';
 
 type CommandHandler = (command: AccountCenterCommand) => void | Promise<void>;
-type AccountCenterStyles = ReturnType<typeof createAccountCenterStyles>;
 
 function createAccountCenterStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const actionColor = theme.primary;
+  const actionColor = theme.dark ? theme.primary : theme.primaryStrong;
   const fontSize = createUiFontSizer(settings);
   return StyleSheet.create({
     header: { alignItems: 'center', flexDirection: 'row', gap: 8, minHeight: 52 },
@@ -54,27 +53,13 @@ function createAccountCenterStyles(theme: ReaderTheme, settings: ReaderStyleSett
       flexDirection: 'row',
       minWidth: 0
     },
-    settingsButton: {
-      alignItems: 'center',
-      flex: 1,
-      flexDirection: 'row',
-      gap: 6,
-      justifyContent: 'center',
-      minHeight: 48,
-      paddingHorizontal: 8
-    },
     settingsRow: {
       borderTopColor: theme.line,
       borderTopWidth: StyleSheet.hairlineWidth,
       flexDirection: 'row'
     },
-    settingsBody: {
-      borderTopColor: theme.line,
-      borderTopWidth: StyleSheet.hairlineWidth,
-      gap: 8,
-      paddingTop: 8,
-      paddingBottom: 8
-    },
+    settingsBody: { paddingTop: 2, paddingBottom: 6 },
+    sessionActions: { paddingTop: 4 },
     siteTab: {
       alignItems: 'center',
       flex: 1,
@@ -97,7 +82,7 @@ function createAccountCenterStyles(theme: ReaderTheme, settings: ReaderStyleSett
       fontWeight: '500'
     },
     siteTabTextSelected: {
-      color: theme.primary,
+      color: actionColor,
       fontWeight: '600'
     },
     siteDetail: {
@@ -111,10 +96,10 @@ function createAccountCenterStyles(theme: ReaderTheme, settings: ReaderStyleSett
     siteOverview: {
       alignItems: 'center',
       flexDirection: 'row',
-      gap: 14,
+      gap: 10,
       paddingHorizontal: 0,
-      paddingTop: 16,
-      paddingBottom: 16
+      paddingTop: 12,
+      paddingBottom: 12
     },
     siteOverviewCopy: {
       flex: 1,
@@ -129,10 +114,11 @@ function createAccountCenterStyles(theme: ReaderTheme, settings: ReaderStyleSett
     },
     siteTitle: {
       flexShrink: 1,
-      fontSize: fontSize(20),
+      ...textSizeStyle(fontSize(17)),
       fontWeight: '600',
       textAlign: 'left'
     },
+    userTitle: textSizeStyle(fontSize(20)),
     identityMeta: {
       fontSize: fontSize(12),
       lineHeight: fontSize(17),
@@ -144,24 +130,6 @@ function createAccountCenterStyles(theme: ReaderTheme, settings: ReaderStyleSett
       paddingHorizontal: 0,
       paddingTop: 0
     },
-    secondaryActions: {
-      borderTopColor: theme.line,
-      borderTopWidth: StyleSheet.hairlineWidth,
-      flexDirection: 'row',
-      flexWrap: 'wrap',
-      gap: 8,
-      paddingTop: 12
-    },
-    settingAction: { minHeight: 48, justifyContent: 'center' },
-    pairedAction: { minWidth: '46%', flexGrow: 1 },
-    savedAccountAction: { alignSelf: 'flex-start', minHeight: 48, justifyContent: 'center' },
-    logoutRow: {
-      borderTopColor: theme.line,
-      borderTopWidth: StyleSheet.hairlineWidth,
-      marginTop: 4,
-      paddingTop: 12,
-      paddingBottom: 4
-    },
     accountFeatures: {
       borderTopColor: theme.line,
       borderTopWidth: StyleSheet.hairlineWidth,
@@ -169,9 +137,7 @@ function createAccountCenterStyles(theme: ReaderTheme, settings: ReaderStyleSett
       paddingHorizontal: 0,
       paddingVertical: 2
     },
-    actionTextQuiet: {
-      color: actionColor
-    }
+    loginAction: { minWidth: 68, maxWidth: '45%', paddingHorizontal: 8 }
   });
 }
 
@@ -190,19 +156,16 @@ function CredentialEditor({
   active,
   site,
   view,
-  accountStyles,
   styles,
   onCommand
 }: {
   active: boolean;
   site: CredentialSite;
   view: SiteAccountView;
-  accountStyles: AccountCenterStyles;
   styles: MoreScreenStyles;
   onCommand: CommandHandler;
 }) {
   const { height } = useWindowDimensions();
-  const { styles: settingStyles } = useReaderThemeStyles(createMoreSiteSettingStyles);
   const [editorState, setEditorState] = useState<CredentialEditorState>({ phase: 'closed' });
   const [account, setAccount] = useState('');
   const [password, setPassword] = useState('');
@@ -241,7 +204,6 @@ function CredentialEditor({
 
   const openEditor = () => {
     if (!callbacks.current.active || lifetimeRef.current.signal.aborted) return;
-    recordUserInteraction();
     transitionEditor({ phase: 'editing', opening: { owner: lifetimeRef.current.signal } });
   };
 
@@ -360,43 +322,25 @@ function CredentialEditor({
     ]);
   };
 
+  const { state, hasCredential, protection } = view.credential;
+  const action = state === 'invalidated' ? '重新设置' : hasCredential ? '管理' : '设置';
+  const description =
+    state === 'invalidated'
+      ? '需要重新设置'
+      : hasCredential
+        ? `已设置 · ${protection === 'biometric' ? '用户身份认证' : 'Android 本机加密'}`
+        : undefined;
+
   return (
-    <View style={accountStyles.section}>
-      <List.Item
+    <>
+      <SiteSettingRow
         testID="account-credential-row"
-        title="登录信息"
-        accessible={false}
+        icon={User}
+        label="登录信息"
+        description={description}
+        value={action}
+        accessibilityHint={`${description ? `${description}，` : ''}${action}${view.label}的登录信息`}
         onPress={openEditor}
-        description={
-          view.credential.state === 'invalidated'
-            ? '需要重新设置'
-            : view.credential.hasCredential
-              ? `已设置 · ${view.credential.protection === 'biometric' ? '用户身份认证' : 'Android 本机加密'}`
-              : undefined
-        }
-        style={settingStyles.row}
-        containerStyle={settingStyles.rowContainer}
-        contentStyle={settingStyles.rowContent}
-        titleStyle={settingStyles.title}
-        descriptionStyle={settingStyles.description}
-        descriptionNumberOfLines={2}
-        right={
-          !editing
-            ? () => (
-                <AppButton
-                  style={settingStyles.action}
-                  label={
-                    view.credential.state === 'invalidated'
-                      ? '重新设置'
-                      : view.credential.hasCredential
-                        ? '管理'
-                        : '设置'
-                  }
-                  onPress={openEditor}
-                />
-              )
-            : undefined
-        }
       />
       <ModalSheetFrame
         backdropLabel={`关闭${view.label}登录信息设置`}
@@ -431,7 +375,7 @@ function CredentialEditor({
             autoCapitalize="none"
             autoComplete="off"
             autoCorrect={false}
-            style={settingStyles.input}
+            style={styles.input}
             value={account}
             onFocus={() => setKeyboardAvoidingEnabled(true)}
             onChange={recordUserInteraction}
@@ -446,45 +390,23 @@ function CredentialEditor({
             autoComplete="off"
             autoCorrect={false}
             secureTextEntry
-            style={settingStyles.input}
+            style={styles.input}
             value={password}
             onFocus={() => setKeyboardAvoidingEnabled(true)}
             onChange={recordUserInteraction}
             onChangeText={setPassword}
           />
         </ScrollView>
-        <View style={styles.searchFilterActions}>
-          {view.credential.state !== 'missing' ? (
-            <AppButton
-              compact
-              variant="danger"
-              accessibilityLabel="删除"
-              label="删除"
-              disabled={busy}
-              onPress={confirmDelete}
-            />
-          ) : null}
-          <View style={styles.flex} />
-          <AppButton
-            compact
-            variant="ghost"
-            accessibilityLabel="取消"
-            label="取消"
-            disabled={busy}
-            onPress={closeEditor}
-          />
-          <AppButton
-            compact
-            variant="solid"
-            accessibilityLabel={busy ? '保存中' : '保存'}
-            label={busy ? '保存中' : '保存'}
-            loading={busy}
-            disabled={busy || !account.trim() || !password}
-            onPress={() => void persist()}
-          />
-        </View>
+        <SettingsFormActions
+          busy={busy}
+          confirmLabel="保存"
+          disabled={!account.trim() || !password}
+          onDelete={view.credential.state !== 'missing' ? confirmDelete : undefined}
+          onCancel={closeEditor}
+          onConfirm={() => void persist()}
+        />
       </ModalSheetFrame>
-    </View>
+    </>
   );
 }
 
@@ -546,6 +468,7 @@ export function AccountCenterPanel({
     return { views, summary: views.length ? accountCenterSummary(views) : null };
   }, [viewsBySite, enabledSessionSources]);
   const { styles: accountStyles } = useReaderThemeStyles(createAccountCenterStyles);
+  const { styles: settingStyles } = useReaderThemeStyles(createSettingsStyles);
   const selectedView = views.find((view) => view.site === (selectedSite ?? expandedSite)) ?? views[0];
   const settingsOwner = selectedView ? `${selectedView.site}:${selectedView.user?.id ?? 'anonymous'}` : '';
   const settingsVisited = settingsState.phase !== 'unvisited' && settingsState.owner === settingsOwner;
@@ -639,9 +562,10 @@ export function AccountCenterPanel({
   const siteSession = sessions[selectedView.site];
   const loggingOut = logoutPendingSite !== null;
   const loggingOutHere = logoutPendingSite === selectedView.site;
-  const displayName = profile?.displayName || selectedView.identityLabel;
+  const showCheck = loggedIn || siteSession.logoutPending;
+  const showLogout = (loggedIn && !siteSession.logoutPending) || loggingOutHere;
+  const displayName = selectedView.user ? profile?.displayName || selectedView.identityLabel : selectedView.label;
   const selectedContent = siteContent[selectedView.site];
-  const pairedActionStyle = [accountStyles.settingAction, accountStyles.pairedAction];
   const levelLabel = profile?.levelLabel || selectedView.user?.levelLabel;
   const identityStatus = levelLabel ? `${selectedView.statusLabel} · ${levelLabel}` : selectedView.statusLabel;
   const renderSettings = siteSettings?.[selectedView.site];
@@ -651,23 +575,18 @@ export function AccountCenterPanel({
       ? '查看主页'
       : selectedView.primaryLabel;
   const settingsAction = (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel="站点设置"
+    <SettingsDisclosure
+      label="站点设置"
+      icon={Settings2}
+      expanded={settingsExpanded}
       accessibilityHint={`${settingsExpanded ? '收起' : '展开'}${selectedView.label}的登录信息与设置`}
-      accessibilityState={{ expanded: settingsExpanded }}
-      style={accountStyles.settingsButton}
       onPress={() =>
         setSettingsState((current) => ({
           owner: settingsOwner,
           phase: current.phase === 'expanded' && current.owner === settingsOwner ? 'collapsed' : 'expanded'
         }))
       }
-    >
-      <Settings2 size={16} color={theme.muted} strokeWidth={1.8} />
-      <Text style={styles.meta}>站点设置</Text>
-      <DisclosureChevron expanded={settingsExpanded} color={theme.muted} size={14} />
-    </Pressable>
+    />
   );
 
   return (
@@ -689,23 +608,35 @@ export function AccountCenterPanel({
       >
         <Avatar
           key={settingsOwner}
-          large
+          large={Boolean(selectedView.user)}
           contentSource={selectedView.site}
           name={displayName}
           uri={profile?.avatar || selectedView.user?.avatar}
         />
         <View style={accountStyles.siteOverviewCopy}>
           <View style={accountStyles.identityName}>
-            <Text numberOfLines={2} style={[styles.menuLabel, accountStyles.siteTitle]}>
-              {selectedView.user ? displayName : selectedView.label}
+            <Text
+              numberOfLines={2}
+              style={[styles.menuLabel, accountStyles.siteTitle, selectedView.user && accountStyles.userTitle]}
+            >
+              {displayName}
             </Text>
-            {primary ? <ChevronRight size={15} color={theme.muted} strokeWidth={1.8} /> : null}
+            {primary?.type === 'open-user' ? <ChevronRight size={15} color={theme.muted} strokeWidth={1.8} /> : null}
           </View>
           <Text style={[styles.meta, accountStyles.identityMeta]}>{identityStatus}</Text>
-          {primary && primary.type !== 'open-user' ? (
-            <Text style={[styles.buttonText, accountStyles.actionTextQuiet]}>{primaryLabel}</Text>
-          ) : null}
         </View>
+        {primary && primary.type !== 'open-user' ? (
+          <View
+            style={[
+              settingStyles.face,
+              settingStyles.primary,
+              accountStyles.loginAction,
+              primaryDisabled && settingStyles.disabled
+            ]}
+          >
+            <Text style={[settingStyles.actionLabel, settingStyles.accent]}>{primaryLabel}</Text>
+          </View>
+        ) : null}
       </Pressable>
       {renderOverview ? (
         <View style={accountStyles.section}>{renderOverview(settingsAction)}</View>
@@ -713,24 +644,21 @@ export function AccountCenterPanel({
         <View style={[accountStyles.settingsRow, styles.morePageInset]}>{settingsAction}</View>
       )}
       {settingsVisited ? (
-        <ExpandableContent expanded={settingsExpanded}>
-          <View testID="account-site-settings" style={[accountStyles.settingsBody, styles.morePageInset]}>
+        <ExpandableContent expanded={settingsExpanded} style={styles.morePageInset}>
+          <View testID="account-site-settings" style={accountStyles.settingsBody}>
             <CredentialEditor
               key={settingsOwner}
               active={active && settingsExpanded && forcedSite !== selectedView.site}
               site={selectedView.site}
               view={selectedView}
-              accountStyles={accountStyles}
               styles={styles}
               onCommand={onCommand}
             />
             {loggedIn && selectedView.credential.hasCredential ? (
-              <AppButton
+              <SiteSettingRow
                 label="填入已保存账号"
                 accessibilityHint="打开本站登录页并填入账号和密码"
                 icon={KeyRound}
-                variant="ghost"
-                style={accountStyles.savedAccountAction}
                 disabled={waitingForForm || loggingOut}
                 onPress={() => {
                   setSettingsState({ phase: 'unvisited' });
@@ -738,23 +666,25 @@ export function AccountCenterPanel({
                 }}
               />
             ) : null}
-            {loggedIn || siteSession.logoutPending ? (
-              <View style={accountStyles.secondaryActions}>
-                <AppButton
-                  label={siteSession.logoutPending ? '核对退出结果' : '核对当前账号'}
-                  accessibilityHint={`核对${selectedView.label}的登录状态`}
-                  variant="primary"
-                  icon={RefreshCw}
-                  style={pairedActionStyle}
-                  loading={siteSession.isVerifying}
-                  disabled={loggingOut}
-                  onPress={() => void onCommand({ type: 'check-site', site: selectedView.site })}
-                />
+            {renderSettings?.(active && settingsExpanded)}
+            {showCheck || showLogout ? (
+              <View style={[accountStyles.sessionActions, settingStyles.actions]}>
+                {showCheck ? (
+                  <SettingsAction
+                    grow
+                    tone="primary"
+                    label={siteSession.isVerifying ? '核对中' : siteSession.logoutPending ? '核对退出结果' : '核对账号'}
+                    accessibilityLabel={siteSession.logoutPending ? '核对退出结果' : '核对当前账号'}
+                    accessibilityHint={`核对${selectedView.label}的登录状态`}
+                    loading={siteSession.isVerifying}
+                    disabled={loggingOut}
+                    onPress={() => void onCommand({ type: 'check-site', site: selectedView.site })}
+                  />
+                ) : null}
                 {loggedIn ? (
-                  <AppButton
+                  <SettingsAction
+                    grow
                     label="重新登录"
-                    icon={LogIn}
-                    style={pairedActionStyle}
                     disabled={loggingOut}
                     onPress={() => {
                       setSettingsState({ phase: 'unvisited' });
@@ -762,39 +692,33 @@ export function AccountCenterPanel({
                     }}
                   />
                 ) : null}
-              </View>
-            ) : null}
-            {renderSettings ? (
-              <View style={accountStyles.accountFeatures}>{renderSettings(active && settingsExpanded)}</View>
-            ) : null}
-            {(loggedIn && !siteSession.logoutPending) || loggingOutHere ? (
-              <View style={accountStyles.logoutRow}>
-                <AppButton
-                  testID="account-site-logout"
-                  variant="danger"
-                  icon={LogOut}
-                  style={accountStyles.settingAction}
-                  label={loggingOutHere ? '正在退出…' : '退出登录'}
-                  loading={loggingOutHere}
-                  disabled={loggingOut}
-                  onPress={() => {
-                    const { site, label } = selectedView;
-                    Alert.alert(`退出 ${label}？`, '原站退出后会清除本机该站的登录 Cookie。', [
-                      { text: '取消', style: 'cancel' },
-                      {
-                        text: '退出登录',
-                        style: 'destructive',
-                        onPress: () => {
-                          setLogoutPendingSite(site);
-                          void Promise.resolve()
-                            .then(() => onCommand({ type: 'logout-site', site }))
-                            .catch((error: unknown) => Alert.alert('退出登录失败', messageFromError(error)))
-                            .finally(() => setLogoutPendingSite(null));
+                {showLogout ? (
+                  <SettingsAction
+                    grow
+                    testID="account-site-logout"
+                    tone="danger"
+                    label={loggingOutHere ? '退出中' : '退出登录'}
+                    loading={loggingOutHere}
+                    disabled={loggingOut}
+                    onPress={() => {
+                      const { site, label } = selectedView;
+                      Alert.alert(`退出 ${label}？`, '原站退出后会清除本机该站的登录 Cookie。', [
+                        { text: '取消', style: 'cancel' },
+                        {
+                          text: '退出登录',
+                          style: 'destructive',
+                          onPress: () => {
+                            setLogoutPendingSite(site);
+                            void Promise.resolve()
+                              .then(() => onCommand({ type: 'logout-site', site }))
+                              .catch((error: unknown) => Alert.alert('退出登录失败', messageFromError(error)))
+                              .finally(() => setLogoutPendingSite(null));
+                          }
                         }
-                      }
-                    ]);
-                  }}
-                />
+                      ]);
+                    }}
+                  />
+                ) : null}
               </View>
             ) : null}
           </View>

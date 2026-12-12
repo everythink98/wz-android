@@ -1933,7 +1933,7 @@ describe('topic action query mutations', () => {
     expect(fetcher.mock.calls.map(([input]) => String(input))).toEqual(['https://linux.do/session/csrf']);
   });
 
-  it.each(['identity', 'epoch', 'source-disabled', 'auth-surface', 'unchanged'])(
+  it.each(['identity', 'epoch', 'source-disabled', 'auth-surface', 'returned', 'unchanged'])(
     'rechecks NodeSeek replies after proxy preparation (%s)',
     async (change) => {
       mockRunNodeSeekAction.mockImplementation(
@@ -1944,7 +1944,7 @@ describe('topic action query mutations', () => {
       mockLoadProxy.mockReturnValue(loaded.promise);
       const snapshot: WritableSessionSnapshot = {
         source: 'nodeseek',
-        identityKey: 'nodeseek:7',
+        identityKey: 'nodeseek:123',
         sessionEpoch: 0,
         authenticated: true,
         authSurfaceOpen: false,
@@ -1967,6 +1967,10 @@ describe('topic action query mutations', () => {
         pending = hook.result.current.actions.submitReply();
       });
       await waitFor(() => expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1));
+      if (change === 'returned') {
+        await hook.rerender({ active: false, sessionEpochs: initialForumSessionEpochs });
+        await hook.rerender({ active: true, sessionEpochs: initialForumSessionEpochs });
+      }
       if (change === 'identity') snapshot.identityKey = 'nodeseek:8';
       if (change === 'epoch') snapshot.sessionEpoch++;
       if (change === 'source-disabled') snapshot.sourceEnabled = false;
@@ -1986,7 +1990,7 @@ describe('topic action query mutations', () => {
         source: 'linuxdo',
         authenticated: true,
         authSurfaceOpen: false,
-        identityKey: 'linuxdo:7',
+        identityKey: 'linuxdo:123',
         identityTrust: 'confirmed',
         sessionEpoch: 0,
         sourceEnabled: true
@@ -2329,6 +2333,50 @@ describe('topic action query mutations', () => {
     expect(notify).toHaveBeenCalledWith('身份复核失败');
     expect(notify).not.toHaveBeenCalledWith('收藏已提交');
   });
+
+  it('rejects a reply when the runtime already serves another account before the screen updates', async () => {
+    seedTopicCache();
+    const next = { source: 'nodeseek', identityKey: 'nodeseek:7', sessionEpoch: 0 } as const;
+    const ensureWritableSession = jest.fn(async () => next);
+    const hook = await renderActions({
+      ensureWritableSession,
+      isWritableSessionTicketCurrent: (ticket) => ticket.identityKey === next.identityKey
+    });
+    await act(() => hook.result.current.topicSession.commands.composer.changeContent('原账号草稿'));
+    await act(async () => hook.result.current.actions.submitReply());
+    expect(ensureWritableSession).not.toHaveBeenCalled();
+    expect(mockRunNodeSeekAction).not.toHaveBeenCalled();
+    expect(hook.result.current.topicSession.state.replyContent).toBe('原账号草稿');
+  });
+
+  it.each(['queued', 'authorizing'] as const)(
+    'discards a reply from an earlier visit to the same topic while %s',
+    async (stage) => {
+      seedTopicCache();
+      const ticket = Promise.withResolvers<WritableSessionTicket>();
+      const ensureWritableSession = jest.fn(() => ticket.promise);
+      const hook = await renderActions({ ensureWritableSession });
+      await act(() => hook.result.current.topicSession.commands.composer.changeContent('保留这份草稿'));
+      const submit = hook.result.current.actions.submitReply;
+      let result: Promise<void> | undefined;
+      if (stage === 'authorizing') {
+        await act(async () => {
+          result = submit();
+        });
+        expect(ensureWritableSession).toHaveBeenCalledTimes(1);
+      }
+      await hook.rerender({ active: false, sessionEpochs: initialForumSessionEpochs });
+      await hook.rerender({ active: true, sessionEpochs: initialForumSessionEpochs });
+      await act(async () => {
+        ticket.resolve({ source: 'nodeseek', identityKey: 'nodeseek:123', sessionEpoch: 0 });
+        await (result ?? submit());
+      });
+      expect(mockRunNodeSeekAction).not.toHaveBeenCalled();
+      expect(hook.result.current.topicSession.state.replyContent).toBe('保留这份草稿');
+      await act(async () => hook.result.current.actions.submitReply());
+      expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1);
+    }
+  );
 
   it('settles a confirmed reply without refreshing an inactive Topic route', async () => {
     let active = true;
@@ -5453,6 +5501,65 @@ describe('topic action query mutations', () => {
     expect(alert).toHaveBeenCalledTimes(1);
     expect(appQueryClient.getQueryState(receiptKey)).toBeUndefined();
     expect(hook.result.current.actions.replyUploadUncertain).toBe(false);
+  });
+
+  it('does not let a queued delete open a new confirmation after returning to the topic', async () => {
+    const reply = { ...editableReply, canDelete: true };
+    const topic = detailFor('linuxdo', { replies: [reply] });
+    seedTopicCache(topic, [reply]);
+    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    const hook = await renderActions({ topicDetail: topic, topicReplies: [reply] });
+    const queued = hook.result.current.actions.deleteReply;
+    await hook.rerender({ active: false, sessionEpochs: initialForumSessionEpochs });
+    await hook.rerender({ active: true, sessionEpochs: initialForumSessionEpochs });
+    await act(() => queued(reply));
+    expect(alert).not.toHaveBeenCalled();
+    await act(() => hook.result.current.actions.deleteReply(reply));
+    expect(alert).toHaveBeenCalledTimes(1);
+    await act(() => alert.mock.calls[0]?.[3]?.onDismiss?.());
+    expect(mockRunLinuxDoAction).not.toHaveBeenCalled();
+  });
+
+  it('settles each delete dialog once and reserves the pending delete across distinct dialogs', async () => {
+    const reply = { ...editableReply, canDelete: true };
+    const topic = detailFor('linuxdo', { replies: [reply] });
+    seedTopicCache(topic, [reply]);
+    const events = captureDiagnosticEvents();
+    const outcomes = () =>
+      events
+        .filter((event) => event.area === 'reply' && event.operation === 'delete' && event.phase === 'finish')
+        .map((event) => event.outcome);
+    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    const receipt = Promise.withResolvers<Record<string, unknown>>();
+    mockRunLinuxDoAction.mockImplementationOnce(async () => receipt.promise);
+    const hook = await renderActions({ topicDetail: topic, topicReplies: [reply] });
+    const open = () => {
+      hook.result.current.actions.deleteReply(reply);
+      const dialog = alert.mock.calls.at(-1)!;
+      return {
+        confirm: dialog[2]!.find((button) => button.text === '删除')!.onPress!,
+        dismiss: dialog[3]!.onDismiss!
+      };
+    };
+    try {
+      await act(async () => {
+        const canceled = open();
+        canceled.dismiss();
+        canceled.confirm();
+        const first = open();
+        const second = open();
+        first.confirm();
+        first.dismiss();
+        first.confirm();
+        second.confirm();
+      });
+      expect(outcomes()).toEqual(['canceled', 'blocked']);
+      expect(mockRunLinuxDoAction).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => receipt.resolve({ success: true }));
+    }
+    expect(outcomes()).toEqual(['canceled', 'blocked', 'success']);
+    expect(mockRunLinuxDoAction).toHaveBeenCalledTimes(1);
   });
 
   it.each([

@@ -4,45 +4,19 @@ import {
   readerRadii,
   type ReaderStyleSettings,
   type ReaderTheme,
-  alphaColor,
-  textSizeStyle
+  alphaColor
 } from '@/ui/theme/tokens';
-
-export function createMoreSiteSettingStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const ui = createUiTypography(settings);
-  return StyleSheet.create({
-    row: { paddingVertical: 0, paddingRight: 0 },
-    rowContainer: { alignItems: 'center', minHeight: 64, marginVertical: 0 },
-    rowContent: { paddingLeft: 0, paddingRight: 12, minWidth: 0 },
-    title: { ...ui.text(theme.ink, 14, 20), fontWeight: '500' },
-    description: ui.text(theme.muted, 12, 18),
-    input: { backgroundColor: theme.surface, fontFamily: ui.fontFamily, ...textSizeStyle(ui.size(14)) },
-    divider: { backgroundColor: theme.line, marginVertical: 4 },
-    actions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingVertical: 4 },
-    action: { minHeight: 48, justifyContent: 'center' },
-    serviceAction: { flexGrow: 1, minWidth: '45%', minHeight: 48, justifyContent: 'center' },
-    section: { gap: 8, paddingBottom: 8 },
-    menu: {
-      backgroundColor: theme.surface,
-      borderColor: theme.line,
-      borderWidth: StyleSheet.hairlineWidth,
-      borderRadius: readerRadii.control
-    }
-  });
-}
 
 export function createMoreAccountStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
   const ui = createUiTypography(settings);
+  const accent = theme.dark ? theme.primary : theme.primaryStrong;
   const levelRiskSafe = theme.dark ? '#78D69C' : '#2F7D4C';
   return StyleSheet.create({
     levelSummary: {
-      gap: 7,
-      backgroundColor: alphaColor(theme.primary, theme.dark ? 0.09 : 0.035),
-      borderColor: alphaColor(theme.primary, theme.dark ? 0.18 : 0.1),
-      borderRadius: readerRadii.surface,
-      borderWidth: StyleSheet.hairlineWidth,
-      paddingHorizontal: 12,
-      paddingVertical: 11
+      gap: 4,
+      paddingBottom: 6,
+      borderBottomColor: theme.line,
+      borderBottomWidth: StyleSheet.hairlineWidth
     },
     levelSummaryHeader: {
       alignItems: 'center',
@@ -72,7 +46,7 @@ export function createMoreAccountStyles(theme: ReaderTheme, settings: ReaderStyl
     },
     levelBadge: {
       overflow: 'hidden',
-      ...ui.text(theme.primary, 11, 16),
+      ...ui.text(accent, 11, 16),
       fontWeight: '700',
       backgroundColor: theme.surface,
       borderColor: alphaColor(theme.primary, theme.dark ? 0.22 : 0.16),
@@ -101,7 +75,7 @@ export function createMoreAccountStyles(theme: ReaderTheme, settings: ReaderStyl
       fontWeight: '500'
     },
     levelTabTextActive: {
-      color: theme.primary,
+      color: accent,
       fontWeight: '600'
     },
     levelRequirementList: {
@@ -170,7 +144,7 @@ export function createMoreAccountStyles(theme: ReaderTheme, settings: ReaderStyl
     },
     levelChangeText: {
       flexShrink: 1,
-      ...ui.text(theme.primary, 12, 17),
+      ...ui.text(accent, 12, 17),
       fontWeight: '600',
       textAlign: 'right'
     },
@@ -210,11 +184,8 @@ export function createMoreAccountStyles(theme: ReaderTheme, settings: ReaderStyl
       minHeight: 58,
       justifyContent: 'center',
       gap: 3,
-      backgroundColor: alphaColor(theme.primary, theme.dark ? 0.075 : 0.028),
-      borderColor: alphaColor(theme.primary, theme.dark ? 0.15 : 0.08),
-      borderRadius: readerRadii.content,
-      borderWidth: StyleSheet.hairlineWidth,
-      paddingHorizontal: 10,
+      borderBottomColor: theme.line,
+      borderBottomWidth: StyleSheet.hairlineWidth,
       paddingVertical: 8
     },
     levelStatLabel: {
@@ -229,11 +200,7 @@ export function createMoreAccountStyles(theme: ReaderTheme, settings: ReaderStyl
     levelEmptyState: {
       alignItems: 'flex-start',
       gap: 8,
-      backgroundColor: alphaColor(theme.primary, theme.dark ? 0.07 : 0.025),
-      borderColor: alphaColor(theme.primary, theme.dark ? 0.14 : 0.08),
-      borderRadius: readerRadii.content,
-      borderWidth: StyleSheet.hairlineWidth,
-      padding: 12
+      paddingVertical: 8
     },
     statusOk: {
       color: theme.success

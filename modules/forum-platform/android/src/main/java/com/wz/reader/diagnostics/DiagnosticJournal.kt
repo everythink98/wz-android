@@ -1,12 +1,9 @@
 package com.wz.reader
 
 import android.app.Activity
-import android.app.ActivityManager
 import android.app.Application
-import android.app.ApplicationExitInfo
 import android.content.ComponentCallbacks2
 import android.content.res.Configuration
-import android.os.Build
 import android.os.Bundle
 import android.os.Process
 import android.os.SystemClock
@@ -219,19 +216,17 @@ object DiagnosticJournal {
       binding = StorageBinding.JsStoreBound(directory, js)
       val native = DiagnosticLogStore(directory, "native")
       binding = StorageBinding.StoresBound(directory, js, native)
-      val sessionFile = File(directory, "process.json")
-      val previous = try { JSONObject(sessionFile.readText()) } catch (_: Exception) { null }
+      val writeFailed: () -> Unit = { crashWriteFailureCount.incrementAndGet() }
+      val handoff = DiagnosticProcessHandoff(application, directory, { crashReadFailureCount.incrementAndGet() }, writeFailed)
       recordStartupPhase("diagnostics-read")
-      val session = JSONObject(context()).put("pid", Process.myPid()).put("startedAt", System.currentTimeMillis())
-      try { atomicWrite(sessionFile, session.toString()) } catch (_: Exception) { crashWriteFailureCount.incrementAndGet() }
+      handoff.publish(context())
       recordStartupPhase("diagnostics-written")
       recordApp("startup", "success", mapOf("state" to "started"))
-      executor.execute { collectPreviousExit(application, previous) }
-      val original = Thread.getDefaultUncaughtExceptionHandler()
-      Thread.setDefaultUncaughtExceptionHandler { thread, error ->
-        try { persistNativeCrash(error) } catch (_: Throwable) { /* Always delegate. */ }
-        finally { original?.uncaughtException(thread, error) }
+      executor.execute {
+        val exit = handoff.previousExit()
+        recordApp("previous-exit", exit.outcome, exit.fields)
       }
+      installDiagnosticCrashHandler(::persistNativeCrash, writeFailed)
       application.registerComponentCallbacks(object : ComponentCallbacks2 {
         override fun onConfigurationChanged(configuration: Configuration) = Unit
         override fun onLowMemory() = recordApp("lifecycle", "partial", mapOf("state" to "memory-pressure", "level" to 80))
@@ -254,16 +249,6 @@ object DiagnosticJournal {
       })
     } catch (_: Exception) { crashWriteFailureCount.incrementAndGet() }
     finally { android.os.Trace.endSection() }
-  }
-
-  private fun atomicWrite(file: File, text: String) {
-    val temporary = File(file.parentFile, file.name + ".pending")
-    FileOutputStream(temporary).use { stream ->
-      stream.write(text.toByteArray())
-      android.os.Trace.beginSection("WZ.Diagnostics.Fsync")
-      try { stream.fd.sync() } finally { android.os.Trace.endSection() }
-    }
-    check(temporary.renameTo(file))
   }
 
   private fun event(operation: String, outcome: String, fields: Map<String, Any>): JSONObject =
@@ -307,45 +292,6 @@ object DiagnosticJournal {
     return true
   }
 
-  private fun collectPreviousExit(application: Application, prior: JSONObject?) {
-    if (Build.VERSION.SDK_INT < 30) {
-      recordApp("previous-exit", "noop", mapOf("state" to "unsupported")); return
-    }
-    try {
-      val records = application.getSystemService(ActivityManager::class.java)
-        .getHistoricalProcessExitReasons(application.packageName, 0, 16)
-      val exit = records.firstOrNull {
-        prior != null && it.pid == prior.optInt("pid") && it.timestamp >= prior.optLong("startedAt")
-      }
-      if (exit == null) {
-        recordApp("previous-exit", "noop", mapOf("state" to "unavailable")); return
-      }
-      val reason = when (exit.reason) {
-        ApplicationExitInfo.REASON_CRASH -> "crash"
-        ApplicationExitInfo.REASON_CRASH_NATIVE -> "native-crash"
-        ApplicationExitInfo.REASON_ANR -> "anr"
-        ApplicationExitInfo.REASON_LOW_MEMORY -> "low-memory"
-        ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "resource-limit"
-        ApplicationExitInfo.REASON_USER_REQUESTED, ApplicationExitInfo.REASON_USER_STOPPED -> "user-stopped"
-        ApplicationExitInfo.REASON_EXIT_SELF -> "self-exit"
-        ApplicationExitInfo.REASON_SIGNALED -> "signal"
-        else -> "other"
-      }
-      val fields = mutableMapOf<String, Any>(
-        "state" to "available", "exitReason" to reason, "exitTimeMs" to exit.timestamp,
-        "exitReasonCode" to exit.reason,
-        "exitStatus" to exit.status, "pssKb" to exit.pss, "rssKb" to exit.rss
-      )
-      if (prior != null) {
-        val id = prior.optString("processSessionId")
-        if (id.matches(Regex("process-[a-f0-9]{32}"))) fields["previousProcessSessionId"] = id
-        val build = prior.optString("buildId")
-        if (build.matches(Regex("[a-f0-9]{32}"))) fields["previousBuildId"] = build
-      }
-      recordApp("previous-exit", if (reason in setOf("crash", "native-crash", "anr")) "failure" else "success", fields)
-    } catch (_: Exception) { recordApp("previous-exit", "partial", mapOf("state" to "unavailable")) }
-  }
-
   private fun persistNativeCrash(error: Throwable) {
     flushBeforeCrash()
     val symbol = Regex("[A-Za-z_$][A-Za-z0-9_.$]{0,199}")
@@ -381,7 +327,7 @@ object DiagnosticJournal {
   @Synchronized private fun writeCrash(lines: String) {
     require(lines.toByteArray().size <= MAX_CRASH_BYTES)
     val directory = binding.directory ?: error("diagnostic storage unavailable")
-    atomicWrite(File(directory, "crash.jsonl"), lines)
+    atomicDiagnosticWrite(File(directory, "crash.jsonl"), lines)
   }
 
   fun appendJs(lines: String) {

@@ -317,9 +317,9 @@ export function completePendingPollMetrics(results) {
     metrics.guards === 100 &&
     metrics.creates === 0 &&
     Number.isSafeInteger(metrics.splitInputChars) &&
-    metrics.splitInputChars > 0 &&
+    metrics.splitInputChars >= metrics.inputChars &&
     Number.isSafeInteger(metrics.sliceOutputChars) &&
-    metrics.sliceOutputChars > 0 &&
+    metrics.sliceOutputChars >= metrics.inputChars &&
     metrics.splitInputChars + metrics.sliceOutputChars <= metrics.inputChars * 6 + 10_000 &&
     Number.isFinite(metrics.operationMs) &&
     metrics.operationMs >= 0 &&

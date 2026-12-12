@@ -23,10 +23,6 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
     errorText,
     loginWebViewHeader,
     loginWebViewTitle,
-    buttonText: {
-      ...ui.text(theme.ink, 13),
-      fontWeight: '600'
-    },
     content: {
       flex: 1,
       backgroundColor: theme.surface
@@ -38,27 +34,30 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
       borderBottomColor: theme.line,
       borderBottomWidth: StyleSheet.hairlineWidth
     },
-    settingsSection: { marginTop: 6 },
     libraryShortcuts: {
       borderTopColor: theme.line,
       borderTopWidth: StyleSheet.hairlineWidth,
       borderBottomColor: theme.line,
       borderBottomWidth: StyleSheet.hairlineWidth,
       flexDirection: 'row',
-      paddingVertical: 6
+      paddingVertical: 3
     },
     libraryShortcut: {
       alignItems: 'center',
       flex: 1,
-      gap: 6,
+      flexDirection: 'row',
+      gap: 8,
       justifyContent: 'center',
-      minHeight: 64,
-      paddingVertical: 8
+      minHeight: 50,
+      paddingVertical: 6,
+      borderRadius: readerRadii.control
     },
+    shortcutPressed: { backgroundColor: theme.primarySoft },
     libraryShortcutLabel: {
+      flexShrink: 1,
       color: theme.ink,
       fontFamily: ui.fontFamily,
-      ...textSizeStyle(Math.round(13 * settings.uiFontScale)),
+      ...textSizeStyle(ui.size(14)),
       fontWeight: '500'
     },
     input: {
@@ -79,15 +78,6 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
       fontWeight: '500'
     },
     meta: ui.text(theme.muted, 12, 17),
-    searchFilterActions: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      justifyContent: 'flex-end',
-      gap: 8,
-      borderTopColor: theme.line,
-      borderTopWidth: StyleSheet.hairlineWidth,
-      paddingTop: 12
-    },
     searchFilterBody: {
       flexGrow: 0
     },
@@ -120,8 +110,8 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
       paddingTop: 12
     },
     updatePanel: {
-      gap: 12,
-      paddingVertical: 8
+      gap: 6,
+      paddingVertical: 6
     },
     updateHeaderRow: {
       alignItems: 'center',
@@ -135,17 +125,15 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
       alignItems: 'center',
       flex: 1,
       flexDirection: 'row',
-      gap: 10,
-      minHeight: 44,
+      gap: 12,
+      minHeight: 48,
       minWidth: 0
     },
     updateIconBadge: {
       alignItems: 'center',
-      backgroundColor: alphaColor(theme.primary, theme.dark ? 0.16 : 0.09),
-      borderRadius: 9,
-      height: 32,
+      height: 20,
       justifyContent: 'center',
-      width: 32
+      width: 20
     },
     updateVersionMeta: {
       ...ui.text(theme.muted, 12, 17),
@@ -167,7 +155,7 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
       backgroundColor: theme.primarySoft,
       borderRadius: readerRadii.control,
       justifyContent: 'center',
-      minHeight: 52,
+      minHeight: 48,
       overflow: 'hidden',
       position: 'relative',
       width: '100%'
@@ -180,6 +168,7 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
       paddingHorizontal: 16,
       paddingVertical: 8
     },
+    updateCentered: { justifyContent: 'center' },
     updateIntegratedFill: {
       ...StyleSheet.absoluteFill,
       backgroundColor: alphaColor(theme.primary, 0.46),
@@ -228,20 +217,19 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
       fontVariant: ['tabular-nums']
     },
     backupActions: {
-      flexDirection: 'row',
-      flexWrap: 'wrap',
-      gap: 10
+      gap: 8,
+      paddingBottom: 8
     },
-    appearanceSettings: {
-      gap: 8
-    },
+    backupButtons: { flexDirection: 'row', flexWrap: 'wrap', columnGap: 8 },
+    backupButton: { flexGrow: 1, flexBasis: Math.max(142, ui.size(146)) },
+    appearanceSettings: { gap: 8, paddingBottom: 8 },
     appearanceGroup: {
       borderTopColor: theme.line,
       borderTopWidth: StyleSheet.hairlineWidth,
       paddingTop: 12
     },
     appearanceGroupLabel: {
-      ...ui.text(theme.muted, 12, 18),
+      ...ui.text(theme.dark ? theme.primary : theme.primaryStrong, 13, 18),
       fontWeight: '600',
       marginBottom: 2
     },
@@ -250,72 +238,7 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
       flexDirection: 'row',
       justifyContent: 'space-between',
       gap: 10,
-      minHeight: 48,
-      paddingVertical: 5
-    },
-    appearanceInlineRow: {
-      flexWrap: 'wrap',
-      rowGap: 4
-    },
-    appearanceThemeChoices: {
-      flexDirection: 'row',
-      flexWrap: 'wrap',
-      maxWidth: '100%',
-      gap: 4
-    },
-    appearanceThemeOption: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      gap: 7,
-      minHeight: 48,
-      minWidth: 48,
-      paddingHorizontal: 6,
-      paddingVertical: 5
-    },
-    appearanceThemeSwatch: {
-      alignItems: 'center',
-      justifyContent: 'center',
-      width: 28,
-      height: 28,
-      borderRadius: 14,
-      borderWidth: 1,
-      borderColor: theme.lineStrong
-    },
-    appearanceThemeSwatchSelected: {
-      borderColor: theme.dark ? theme.primary : theme.primaryStrong,
-      borderWidth: 2
-    },
-    appearanceSegments: {
-      flexDirection: 'row',
-      flexWrap: 'wrap',
-      maxWidth: '100%',
-      padding: 2,
-      borderRadius: readerRadii.control,
-      backgroundColor: theme.surface2
-    },
-    appearanceSegment: {
-      alignItems: 'center',
-      justifyContent: 'center',
-      minWidth: 48,
-      minHeight: 48,
-      paddingHorizontal: 9,
-      paddingVertical: 5,
-      borderRadius: readerRadii.control - 2
-    },
-    appearanceSegmentSelected: {
-      backgroundColor: theme.primarySoft
-    },
-    appearanceOptionLabel: {
-      color: theme.muted,
-      fontFamily: ui.fontFamily,
-      fontSize: ui.size(12),
-      lineHeight: ui.size(17),
-      fontWeight: '500',
-      includeFontPadding: false
-    },
-    appearanceOptionLabelSelected: {
-      color: theme.dark ? theme.primary : theme.primaryStrong,
-      fontWeight: '600'
+      minHeight: 48
     },
     appearanceSettingRowDivided: {
       borderTopColor: theme.line,
@@ -327,10 +250,8 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
       ...ui.text(theme.ink, 14, 20),
       fontWeight: '500'
     },
-    appearanceFontSetting: { paddingVertical: 0 },
     appearanceFontField: {
       flex: 1,
-      maxWidth: '67%',
       minWidth: 0,
       minHeight: 48,
       justifyContent: 'center'
@@ -339,21 +260,15 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
     appearanceFontFieldControl: {
       alignItems: 'center',
       flexDirection: 'row',
-      justifyContent: 'space-between',
-      minHeight: 36,
-      gap: 8,
-      paddingHorizontal: 10,
-      paddingVertical: 5,
-      backgroundColor: theme.surface,
-      borderColor: theme.line,
-      borderWidth: StyleSheet.hairlineWidth,
-      borderRadius: readerRadii.control
+      justifyContent: 'flex-end',
+      minHeight: 38,
+      gap: 6,
+      paddingVertical: 5
     },
-    appearanceFontFieldOpen: { borderColor: theme.primary },
     appearanceFontFieldValue: {
       flexShrink: 1,
-      ...ui.text(theme.ink, 14, 20),
-      fontWeight: '500'
+      ...ui.text(theme.muted, 13, 19),
+      textAlign: 'right'
     },
     appearanceDropdown: { backgroundColor: theme.surface },
     appearanceDropdownScroll: { flexGrow: 0, flexShrink: 1 },
@@ -373,7 +288,7 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
       flexShrink: 1
     },
     appearanceFontAction: {
-      width: '38%',
+      maxWidth: '38%',
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'flex-end',
@@ -406,14 +321,14 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
       minHeight: 26
     },
     appearanceFontScaleValue: {
-      ...ui.text(theme.ink, 13, 18),
+      ...ui.text(theme.dark ? theme.primary : theme.primaryStrong, 13, 18),
       fontWeight: '600',
       fontVariant: ['tabular-nums']
     },
     appearanceSliderRow: {
       alignItems: 'center',
       flexDirection: 'row',
-      gap: 6
+      marginHorizontal: -8
     },
     contentSourceRow: {
       alignItems: 'center',
@@ -424,6 +339,7 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
       paddingVertical: 2
     },
     contentSourceCopy: {
+      paddingLeft: 28,
       flex: 1,
       minWidth: 0
     },

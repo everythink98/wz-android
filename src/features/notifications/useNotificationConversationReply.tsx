@@ -1,6 +1,15 @@
 import { replaceComposerSelection } from '@/ui/composer/plainTextSelection';
 import { useNotificationReplyOperation } from './useNotificationReplyOperation';
-import { useCallback, useContext, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentProps
+} from 'react';
 import { Alert } from 'react-native';
 import { withPickedAttachmentCopies } from '@/platform/media/pickedAttachmentCopies';
 import { NavigationRouteContext, usePreventRemove, type NavigationAction } from '@react-navigation/native';
@@ -15,7 +24,8 @@ import type {
   PendingNodeSeekPoll
 } from '@/domain/forum/structuredComposer';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
-import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
+import { useScopedVisit, useVisitCallback } from '@/ui/hooks/useScopedVisit';
+import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { errorMessage } from '@/platform/network/errors';
 import { isDefinitiveHttpRejection, RequestCanceledError, withAbortableTimeout } from '@/platform/network/request';
 import {
@@ -86,6 +96,8 @@ export function useNotificationConversationReply({
   const identityKey = route.params.identityKey;
   const currentIdentityKey = runtime.identityKeys[item.source];
   const replySessionEpoch = runtime.sessionEpochs[item.source];
+  const currentEpoch = useCommittedRef(replySessionEpoch);
+  const replyTargetKey = notificationReplyTarget(item, detailQuery.data?.notification.actor.id ?? item.actor.id);
   const gateway = runtime.gateway;
   const refreshSnapshots = runtime.refreshSnapshots;
 
@@ -104,26 +116,26 @@ export function useNotificationConversationReply({
   const replyVisible = openReplyFormat !== null;
   const replyCloseRequest = useRef<ComposerCloseRequest>(null);
   const navigationRoute = useContext(NavigationRouteContext);
+  const replyScope = canAccessSource
+    ? JSON.stringify([item.source, item.id, identityKey, replySessionEpoch, replyTargetKey])
+    : null;
+  // A closing editor still owns its final snapshot after blur, until it closes or its session changes.
+  const editorVisit = useScopedVisit(replyVisible ? replyScope : null);
   const {
     reply,
+    visit,
     busy: replyBusy,
     uploading: replyUploading,
     uploadProgress: replyUploadProgress
-  } = useNotificationReplyOperation({ canAccessSource, identityKey, itemId: item.id, replySessionEpoch });
-  const changeReplyContent = useCallback(
-    (content: string) => {
-      reply.cancelChangedDraft(content);
-      replyDraftRevisionRef.current += 1;
-      replyContentRef.current = content;
-      setReplyContent(content);
-    },
-    [reply]
-  );
+  } = useNotificationReplyOperation(routeFocused ? replyScope : null);
+  const ownsEditor = useCallback(() => visit.isCurrent() && editorVisit.isCurrent(), [editorVisit, visit]);
+  const changeReplyContent = useVisitCallback(editorVisit, (content: string) => {
+    reply.cancelChangedDraft(content);
+    replyDraftRevisionRef.current += 1;
+    replyContentRef.current = content;
+    setReplyContent(content);
+  });
 
-  useEffect(
-    () => reply.cancelConfirmation,
-    [reply, routeFocused, canAccessSource, identityKey, item.id, replySessionEpoch]
-  );
   useEffect(
     () =>
       focusManager.subscribe((focused) => {
@@ -133,7 +145,6 @@ export function useNotificationConversationReply({
       }),
     [reply]
   );
-  const replyTargetKey = notificationReplyTarget(item, detailQuery.data?.notification.actor.id ?? item.actor.id);
   const uploadReceiptKey = useMemo(
     () =>
       replyTargetKey
@@ -156,24 +167,15 @@ export function useNotificationConversationReply({
       : null;
   const emojiQuery = useQuery(discourseEmojiQuery(discourseEmojiSource, runtime.composer.getDiscourseEmojiUrls));
   const discourseEmojiUrls = (discourseEmojiSource && emojiQuery.data) ?? EMPTY_DISCOURSE_EMOJI_URLS;
-  const cancelComposerRequests = useCallback(() => {
-    reply.cancel();
-    composerControllers.forEach((controller) => controller.abort());
-    composerControllers.clear();
-  }, [composerControllers, reply]);
-  useEffect(
+  useLayoutEffect(
     () => () => {
-      cancelComposerRequests();
-      setPendingUploadedImage(null);
+      composerControllers.forEach((controller) => controller.abort());
+      composerControllers.clear();
     },
-    [cancelComposerRequests, identityKey, item.id]
+    [composerControllers, editorVisit, visit]
   );
   useEffect(() => {
-    if (!routeFocused) cancelComposerRequests();
-  }, [cancelComposerRequests, routeFocused]);
-  useEffect(() => {
     if (canAccessSource) return;
-    cancelComposerRequests();
     if (currentIdentityKey !== identityKey && !linuxDoPrivateTopic) {
       replyContentRef.current = '';
       setReplyContent('');
@@ -183,21 +185,24 @@ export function useNotificationConversationReply({
     setReplyError('');
     setReplyStatus('');
     setOpenReplyFormat(null);
-  }, [cancelComposerRequests, canAccessSource, currentIdentityKey, identityKey, linuxDoPrivateTopic]);
+  }, [canAccessSource, currentIdentityKey, identityKey, linuxDoPrivateTopic]);
   const runComposerRequest = useCallback(
     async <T,>(operation: (signal: AbortSignal) => Promise<T>) => {
+      if (!ownsEditor()) throw new RequestCanceledError();
       const controller = new AbortController();
       composerControllers.add(controller);
       try {
-        return await operation(controller.signal);
+        const result = await operation(controller.signal);
+        if (!ownsEditor()) throw new RequestCanceledError();
+        return result;
       } catch (error) {
-        if (!controller.signal.aborted) showDetailVerification(error);
+        if (!controller.signal.aborted && ownsEditor()) showDetailVerification(error);
         throw error;
       } finally {
         composerControllers.delete(controller);
       }
     },
-    [composerControllers, showDetailVerification]
+    [composerControllers, showDetailVerification, ownsEditor]
   );
   const resolveLinuxDoUpload = useCallback(
     (shortUrl: string) => runComposerRequest((signal) => gateway.resolveLinuxDoUpload(shortUrl, identityKey, signal)),
@@ -222,8 +227,10 @@ export function useNotificationConversationReply({
     (id: string) => runComposerRequest((signal) => gateway.recordLinuxDoTemplateUse(id, identityKey, signal)),
     [gateway, identityKey, runComposerRequest]
   );
-  const runAfterReplyClose = useLatestCallback((action?: NavigationAction) => {
-    if (!routeFocused || !focusManager.isFocused() || !canAccessSource) return;
+  // A confirmed draft may close after the same participant signs in again. Read the current session then.
+  const conversationVisit = useScopedVisit(routeFocused && canAccessSource ? identityKey : null);
+  const runAfterReplyClose = useVisitCallback(conversationVisit, (action?: NavigationAction) => {
+    if (navigation.isFocused?.() === false || !focusManager.isFocused()) return;
     if (action) navigation.dispatch(action);
     else void detailQuery.refetch();
   });
@@ -233,9 +240,9 @@ export function useNotificationConversationReply({
       const submittedContent = submittedSnapshot?.markdown ?? replyContent;
       const submittedDraftRevision = replyDraftRevisionRef.current;
       if (
-        !routeFocused ||
+        !ownsEditor() ||
+        navigation.isFocused?.() === false ||
         !focusManager.isFocused() ||
-        !canAccessSource ||
         reply.hasOperation() ||
         !submittedContent.trim() ||
         submittedSnapshot?.validationIssues.length ||
@@ -256,20 +263,14 @@ export function useNotificationConversationReply({
       );
       if (submission.phase === 'sending') return;
       const send = () => {
-        const run = reply.beginSend({ identityKey, itemId: item.id, replySessionEpoch }, submission);
+        if (!ownsEditor() || navigation.isFocused?.() === false || !focusManager.isFocused()) return Promise.resolve();
+        const run = reply.beginSend(visit, submission);
         if (!run) return Promise.resolve();
         const { controller, dispatchState, settle } = run;
         setReplyError('');
         setReplyStatus('');
         return gateway
-          .replyToConversation(
-            item,
-            submittedContent,
-            identityKey,
-            controller.signal,
-            dispatchState,
-            ...((linuxDoPrivateTopic ? [replySessionEpoch] : []) as [number?])
-          )
+          .replyToConversation(item, submittedContent, identityKey, controller.signal, dispatchState, replySessionEpoch)
           .then(async (result) => {
             settle(result.confirmed ? 'confirmed' : 'uncertain');
             if (!reply.owns(controller)) return;
@@ -328,7 +329,7 @@ export function useNotificationConversationReply({
       if (submission.phase !== 'uncertain') {
         return send();
       }
-      const confirmation = reply.beginConfirmation(submittedContent);
+      const confirmation = reply.beginConfirmation(visit, submittedContent);
       if (!confirmation) return;
       const confirmCurrent = () => reply.consumeConfirmation(confirmation);
       const dismissConfirmation = () => {
@@ -364,7 +365,8 @@ export function useNotificationConversationReply({
       return confirmation.promise;
     },
     [
-      canAccessSource,
+      visit,
+      ownsEditor,
       detailQueryKey,
       gateway,
       identityKey,
@@ -376,7 +378,7 @@ export function useNotificationConversationReply({
       reply,
       replySessionEpoch,
       replyTargetKey,
-      routeFocused,
+      navigation,
       detailQuery,
       runtime,
       showDetailVerification,
@@ -403,25 +405,24 @@ export function useNotificationConversationReply({
   );
   const insertPendingUploadedImage = useCallback(
     (selection?: { start: number; end: number }) => {
-      if (!pendingUploadedImage) return undefined;
+      if (!ownsEditor() || !pendingUploadedImage) return undefined;
       return applyYaohuoUploadedImage(pendingUploadedImage, selection);
     },
-    [applyYaohuoUploadedImage, pendingUploadedImage]
+    [applyYaohuoUploadedImage, pendingUploadedImage, ownsEditor]
   );
-  const dismissPendingUploadedImage = useCallback(() => {
+  const dismissPendingUploadedImage = useVisitCallback(editorVisit, () => {
     setPendingUploadedImage(null);
     setReplyError('');
     setReplyStatus('');
-  }, []);
+  });
   const uploadReplyImage = useCallback(
     async (selection?: { start: number; end: number }) => {
-      const ownsFocus = () => routeFocused && (navigation.isFocused?.() ?? true) && focusManager.isFocused();
+      const ownsFocus = () => ownsEditor() && (navigation.isFocused?.() ?? true) && focusManager.isFocused();
       const replyFormat = detailQuery.data?.reply?.format;
       const supportsImageUpload =
         replyFormat === 'markdown' || (item.source === 'yaohuo' && replyFormat === 'plain-text');
       if (
         !ownsFocus() ||
-        !canAccessSource ||
         reply.hasOperation() ||
         Boolean(pendingUploadedImage) ||
         !supportsImageUpload ||
@@ -434,10 +435,10 @@ export function useNotificationConversationReply({
         return undefined;
       }
       const startedRevision = replyDraftRevisionRef.current;
-      const controller = reply.beginUpload({ identityKey, itemId: item.id, replySessionEpoch });
+      const controller = reply.beginUpload(visit);
       if (!controller) return undefined;
       const receipt = createUploadReceiptAttempt(queryClient, uploadReceiptKey);
-      const ownsReceipt = () => reply.ownsReceipt(identityKey, replySessionEpoch);
+      const ownsReceipt = () => currentEpoch.current === replySessionEpoch;
       const stopRoute = navigation.addListener?.('blur', () => controller.abort());
       const stopPreparing = focusManager.subscribe((focused) => {
         if (!focused) controller.abort();
@@ -456,8 +457,10 @@ export function useNotificationConversationReply({
         let nodeImageGeneration: number | undefined;
         const assertCurrent = () => {
           if (
-            controller.signal.aborted ||
+            !reply.owns(controller) ||
+            ticket.source !== item.source ||
             ticket.identityKey !== identityKey ||
+            ticket.sessionEpoch !== replySessionEpoch ||
             !runtime.composer.isWritableSessionTicketCurrent(ticket)
           ) {
             const error = new Error('账号状态已变化');
@@ -497,8 +500,9 @@ export function useNotificationConversationReply({
               .transfer(controller.signal, ownsReceipt, async (dispatchState) => {
                 const result = await gateway.uploadReplyImage(item.source, {
                   expectedIdentityKey: identityKey,
+                  expectedSessionEpoch: replySessionEpoch,
                   ...(item.source === 'linuxdo' && item.target.type === 'private-conversation'
-                    ? { privateConversationId: item.target.conversationId, expectedSessionEpoch: ticket.sessionEpoch }
+                    ? { privateConversationId: item.target.conversationId }
                     : {}),
                   file,
                   nodeImageApiKey,
@@ -526,7 +530,7 @@ export function useNotificationConversationReply({
         );
       } catch (error) {
         if (
-          controller.signal.aborted ||
+          !reply.owns(controller) ||
           error instanceof RequestCanceledError ||
           (error instanceof Error && error.name === 'AbortError')
         )
@@ -544,7 +548,7 @@ export function useNotificationConversationReply({
     },
     [
       applyYaohuoUploadedImage,
-      canAccessSource,
+      currentEpoch,
       detailQuery,
       gateway,
       identityKey,
@@ -556,10 +560,10 @@ export function useNotificationConversationReply({
       queryClient,
       pendingUploadedImage,
       uploadReceiptKey,
+      ownsEditor,
       navigation,
-      routeFocused,
+      visit,
       showDetailVerification,
-      item.id,
       replySessionEpoch
     ]
   );
@@ -567,7 +571,9 @@ export function useNotificationConversationReply({
     replyBusy,
     replyUploading,
     replyUploadProgress,
-    onCancelReplyUpload: () => reply.cancel('uploading'),
+    onCancelReplyUpload: () => {
+      if (editorVisit.isCurrent()) reply.cancel('uploading');
+    },
     replyCloseRequestRef: replyCloseRequest,
     pendingReplyTarget:
       canAccessSource && openReplyFormat
@@ -582,20 +588,23 @@ export function useNotificationConversationReply({
     pendingReplyImageMarkup: pendingUploadedImage,
     replyVisible,
     onOpenReply: () => {
+      if (!visit.isCurrent()) return;
       setReplyError('');
       setReplyStatus('');
       setOpenReplyFormat(detailQuery.data?.reply?.format ?? null);
     },
     onReplyClose: () => {
+      if (!editorVisit.isCurrent()) return;
+      reply.cancelConfirmation();
       setReplyStatus('');
       setOpenReplyFormat(null);
     },
     onBackAfterReplyClose: () => {
-      if (navigation.isFocused()) navigation.goBack();
+      if (visit.isCurrent() && navigation.isFocused()) navigation.goBack();
     },
     onReplyContentChange: changeReplyContent,
     onReplySnapshot: (snapshot) => {
-      setReplyPendingNodeSeekPolls(snapshot.pendingNodeSeekPolls);
+      if (editorVisit.isCurrent()) setReplyPendingNodeSeekPolls(snapshot.pendingNodeSeekPolls);
     },
     onSubmitReply: submitReply,
     onLoadLinuxDoPollCapabilities: item.source === 'linuxdo' ? loadLinuxDoPollCapabilities : undefined,

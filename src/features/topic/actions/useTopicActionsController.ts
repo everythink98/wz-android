@@ -7,7 +7,7 @@ import {
 import { fetchLinuxDoPollCapabilities } from '@/sources/composerGateway';
 import { useDiscoursePolicyOperation } from '@/ui/hooks/useDiscoursePolicyOperation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useCallback, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useSyncExternalStore } from 'react';
 import { Alert } from 'react-native';
 import { nodeSeekInteractionCheckKey, nodeSeekInteractionChecks } from './nodeSeekInteractionChecks';
 import { useDiscoursePostActions } from './useDiscoursePostActions';
@@ -49,6 +49,7 @@ import {
 import { isLinuxDoCloudflareError } from '@/sources/errors';
 import { errorRequiresAccountRecheck } from '@/sources/sourceErrors';
 import { setLinuxDoPolicyAcceptance } from '@/sources/topicInteractions';
+import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import type { ReplyRefreshCommand } from '../model/types';
 import { canEditNodeSeekReply, canSubmitReplyToTopic } from './actionHelpers';
@@ -138,6 +139,21 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
         : null,
     [confirmationSource, confirmationTopic, confirmationIdentity, confirmationEpoch]
   );
+  const actionVisit = useScopedVisit(actionReceiptKey ? JSON.stringify(actionReceiptKey) : null);
+  const ownsActionVisit = useCallback(
+    () =>
+      actionVisit.isCurrent() &&
+      isRouteFocused?.() !== false &&
+      confirmationSource !== undefined &&
+      confirmationIdentity !== undefined &&
+      confirmationEpoch !== undefined &&
+      currentWritableTicket({
+        source: confirmationSource,
+        identityKey: confirmationIdentity,
+        sessionEpoch: confirmationEpoch
+      }),
+    [actionVisit, confirmationEpoch, confirmationIdentity, confirmationSource, currentWritableTicket, isRouteFocused]
+  );
   const unknownActions = useWriteReceiptData<Record<string, true>>(actionReceiptKey);
   const pendingNodeSeekChecks = useSyncExternalStore(
     nodeSeekInteractionChecks.subscribe,
@@ -174,7 +190,6 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
   const pollRulesQuery = linuxDoPollCapabilitiesQuery(confirmationIdentity, confirmationEpoch, async ({ signal }) => {
     const ticket = await ensureWritableSession('linuxdo');
     const trace = beginDiagnosticTrace('reply', 'load-poll-capabilities', { source: 'linuxdo' });
-    const ownsRoute = captureConfirmation();
     const assertCurrent = () => {
       if (
         ticket.identityKey !== confirmationIdentity ||
@@ -196,7 +211,7 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
       finishDiagnosticTrace(trace, 'success', { source: 'linuxdo', itemCount: rules.groups.length });
       return rules;
     } catch (error) {
-      reportAccountError(error, ticket, trace, ownsRoute);
+      reportAccountError(error, ticket, trace, ownsActionVisit);
       finishDiagnosticTrace(trace, 'failure', { source: 'linuxdo', reason: normalizeDiagnosticReason(error) });
       throw error;
     }
@@ -215,31 +230,6 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
     enabled: checkRestrictedVotes,
     refetchOnMount: true
   });
-  const confirmationOwner = useRef<{ topic: string; ticket: WritableSessionTicket } | null>(null);
-  useLayoutEffect(() => {
-    if (!confirmationTopic || !confirmationSource || !confirmationIdentity || confirmationEpoch === undefined) return;
-    confirmationOwner.current = {
-      topic: confirmationTopic,
-      ticket: { source: confirmationSource, identityKey: confirmationIdentity, sessionEpoch: confirmationEpoch }
-    };
-    return () => {
-      confirmationOwner.current = null;
-    };
-  }, [confirmationTopic, confirmationSource, confirmationIdentity, confirmationEpoch]);
-  const captureConfirmation = useCallback(() => {
-    const owner = confirmationOwner.current;
-    return () =>
-      Boolean(
-        owner &&
-        confirmationOwner.current === owner &&
-        owner.topic === confirmationTopic &&
-        owner.ticket.identityKey === confirmationIdentity &&
-        owner.ticket.sessionEpoch === confirmationEpoch &&
-        (!isRouteFocused || isRouteFocused()) &&
-        currentWritableTicket(owner.ticket)
-      );
-  }, [confirmationTopic, confirmationIdentity, confirmationEpoch, currentWritableTicket, isRouteFocused]);
-
   const { policies, policyBusy, policyScopeRef } = useDiscoursePolicyOperation(policyScope);
   const policyIdentityKey = siteSessionIdentityKey(siteSessionViewModels.linuxdo);
   const policyAccount = useMemo(
@@ -391,7 +381,7 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
     assertWritableTicket,
     baseDecisionFor,
     needsActionCheck,
-    captureConfirmation,
+    ownsActionVisit,
     cacheKeys,
     currentViewRef,
     detachReplyEdit: topicSession.commands.composer.detachEdit,
@@ -441,7 +431,7 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
     authenticatedFetcher,
     assertReplyNotEnded,
     cacheKeys,
-    captureConfirmation,
+    ownsActionVisit,
     currentWritableTicket,
     executeMutation,
     getReplyComposerIntent,

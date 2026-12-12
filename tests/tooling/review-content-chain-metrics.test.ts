@@ -262,6 +262,8 @@ describe('body and poll chain device work receipts', () => {
       { splitInputChars: NaN },
       { sliceOutputChars: Infinity },
       { splitInputChars: -1 },
+      { splitInputChars: 1 },
+      { sliceOutputChars: 1 },
       { sliceOutputChars: 0.5 },
       { splitInputChars: 4_000_000 }
     ]) {

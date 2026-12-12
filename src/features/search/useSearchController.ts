@@ -1,4 +1,4 @@
-import { useReadVisit } from '@/platform/query/useReadVisit';
+import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createSearchRecoveryOwner } from './searchRecoveryOwner';
 import {
@@ -514,7 +514,7 @@ export function useSearchController({
     );
   });
   const searchReadScope = hashKey(submittedSearch?.source === 'all' ? aggregateKeys : singleSearchKey);
-  const { isCurrent: searchReadIsCurrent } = useReadVisit(searchActive ? searchReadScope : null);
+  const { isCurrent: searchReadIsCurrent } = useScopedVisit(searchActive ? searchReadScope : null);
   const aggregateQueries = useQueries({
     queries: aggregateQuerySources.map((source, index) => ({
       queryKey: aggregateKeys[index],

@@ -449,7 +449,8 @@ describe('notification reply route', () => {
       'PRIVATE_DRAFT',
       'nodeseek:new-account',
       expect.any(AbortSignal),
-      { mayHaveSent: false }
+      { mayHaveSent: false },
+      0
     ]);
     const confirmation = alert.mock.calls.at(-1)?.[2]?.find((button) => button.text === '仍要重发');
     expect(confirmation).toBeDefined();
@@ -692,6 +693,157 @@ describe('notification reply route', () => {
     expect(view.queryByLabelText('私信回复内容')).toBeNull();
   });
 
+  it.each(['send', 'preparing', 'upload', 'new-ticket'] as const)(
+    'retires the previous private reply operation on same-account reauthentication during %s',
+    async (phase) => {
+      appQueryClient.clear();
+      mockGetDocumentAsync.mockReset().mockResolvedValue({
+        canceled: false,
+        assets: [{ uri: 'file:///reply.png', name: 'reply.png', mimeType: 'image/png', size: 512, lastModified: 0 }]
+      });
+      const item = replyConversation('nodeseek', 'conversation:renew');
+      const identityKey = 'nodeseek:new-account';
+      const send = Promise.withResolvers<{ confirmed: boolean }>();
+      const upload = Promise.withResolvers<{ markup: string }>();
+      const ticket = { source: 'nodeseek' as const, identityKey, sessionEpoch: 0 };
+      const session = Promise.withResolvers<typeof ticket>();
+      const replyToConversation = jest.fn<NotificationRouteRuntimeValue['gateway']['replyToConversation']>(
+        () => send.promise
+      );
+      const uploadReplyImage = jest.fn<NotificationRouteRuntimeValue['gateway']['uploadReplyImage']>(
+        () => upload.promise
+      );
+      const runtime = routeRuntime({
+        ...conversationGatewayDefaults(item),
+        replyToConversation,
+        uploadReplyImage
+      } as unknown as NotificationRouteRuntimeValue['gateway']);
+      runtime.composer.ensureWritableSession = jest.fn(() => session.promise);
+      const tree = (epoch: number) =>
+        notificationDetailTree(
+          { ...runtime, sessionEpochs: { ...runtime.sessionEpochs, nodeseek: epoch } },
+          { notification: item, identityKey }
+        );
+      const view = await render(tree(0), { wrapper: QueryTestWrapper });
+      try {
+        await fireEvent.press(await view.findByLabelText('发私信'));
+        await fireEvent.changeText(view.getByLabelText('私信回复内容'), '保留当前草稿');
+        if (phase !== 'preparing') session.resolve({ ...ticket, sessionEpoch: phase === 'new-ticket' ? 1 : 0 });
+        await act(async () => {
+          if (phase === 'send') void mockDetailNavigationProps.onSubmitReply!();
+          else void mockDetailNavigationProps.onUploadReplyImage!();
+        });
+        if (phase === 'send') expect(replyToConversation).toHaveBeenCalledTimes(1);
+        else expect(runtime.composer.ensureWritableSession).toHaveBeenCalledTimes(1);
+        if (phase === 'upload') expect(uploadReplyImage).toHaveBeenCalledTimes(1);
+        if (phase !== 'new-ticket') await view.rerender(tree(1));
+        await act(async () => session.resolve(ticket));
+        if (phase === 'send') expect(replyToConversation.mock.calls[0]![3]?.aborted).toBe(true);
+        else if (phase === 'upload') expect(uploadReplyImage.mock.calls[0]![1].signal?.aborted).toBe(true);
+        else {
+          expect(mockGetDocumentAsync).not.toHaveBeenCalled();
+          expect(uploadReplyImage).not.toHaveBeenCalled();
+        }
+        await act(async () => {
+          send.resolve({ confirmed: true });
+          upload.resolve({ markup: 'stale' });
+        });
+        expect(mockDetailNavigationProps.replyBusy).toBe(false);
+        expect(mockDetailNavigationProps.replyContent).toBe('保留当前草稿');
+        expect(mockDetailNavigationProps.replyStatus).toBe('');
+        expect(runtime.notify).not.toHaveBeenCalled();
+      } finally {
+        session.resolve(ticket);
+        send.resolve({ confirmed: true });
+        upload.resolve({ markup: 'stale' });
+        await view.unmount();
+        mockGetDocumentAsync.mockReset();
+      }
+    }
+  );
+
+  it.each(['new login', 'reopened editor'] as const)(
+    'keeps the new draft and upload when the retired editor reports a change, cancellation or close after %s',
+    async (change) => {
+      appQueryClient.clear();
+      const item = replyConversation('nodeseek', 'conversation:editor');
+      const identityKey = 'nodeseek:new-account';
+      const runtime = routeRuntime(
+        conversationGatewayDefaults(item) as unknown as NotificationRouteRuntimeValue['gateway']
+      );
+      const ticket = Promise.withResolvers<{ source: 'nodeseek'; identityKey: string; sessionEpoch: number }>();
+      runtime.composer.ensureWritableSession = () => ticket.promise;
+      const tree = (epoch: number) =>
+        notificationDetailTree(
+          { ...runtime, sessionEpochs: { ...runtime.sessionEpochs, nodeseek: epoch } },
+          { notification: item, identityKey }
+        );
+      const view = await render(tree(0), { wrapper: QueryTestWrapper });
+      try {
+        await fireEvent.press(await view.findByLabelText('发私信'));
+        const previous = mockDetailNavigationProps;
+        if (change === 'new login') {
+          await view.rerender(tree(1));
+          await waitFor(() => expect(mockDetailNavigationProps.detail?.reply).toBeDefined());
+        } else {
+          await fireEvent.press(view.getByLabelText('测试关闭私信编辑'));
+          await fireEvent.press(view.getByLabelText('发私信'));
+        }
+        await act(() => mockDetailNavigationProps.onReplyContentChange!('新会话的草稿'));
+        await act(async () => {
+          void mockDetailNavigationProps.onUploadReplyImage!();
+        });
+        expect(mockDetailNavigationProps.replyUploading).toBe(true);
+        await act(async () => {
+          previous.onReplyContentChange!('过期的内容');
+          previous.onCancelReplyUpload!();
+          previous.onReplyClose!();
+        });
+        expect(mockDetailNavigationProps).toMatchObject({
+          replyUploading: true,
+          replyContent: '新会话的草稿',
+          replyVisible: true
+        });
+      } finally {
+        await view.unmount();
+        ticket.resolve({ source: 'nodeseek', identityKey, sessionEpoch: change === 'new login' ? 1 : 0 });
+      }
+    }
+  );
+
+  it('rejects delayed submit and image callbacks from a replaced private conversation', async () => {
+    appQueryClient.clear();
+    mockGetDocumentAsync.mockReset().mockResolvedValue({ canceled: true, assets: null });
+    const original = replyConversation('nodeseek', 'conversation:9');
+    const gateway = {
+      ...conversationGatewayDefaults(original),
+      replyToConversation: jest.fn(async () => ({ confirmed: true }))
+    } as unknown as NotificationRouteRuntimeValue['gateway'];
+    const runtime = routeRuntime(gateway);
+    const tree = (item: ForumNotification) =>
+      notificationDetailTree(runtime, { notification: item, identityKey: 'nodeseek:new-account' });
+    const view = await render(tree(original), { wrapper: QueryTestWrapper });
+    try {
+      await fireEvent.press(await view.findByLabelText('发私信'));
+      await fireEvent.changeText(view.getByLabelText('私信回复内容'), '旧消息');
+      const previous = mockDetailNavigationProps;
+      await view.rerender(
+        tree({ ...original, id: 'conversation:10', target: { type: 'private-conversation', conversationId: '10' } })
+      );
+      await view.findByLabelText('发私信');
+      await act(async () => {
+        await previous.onSubmitReply!();
+        await previous.onUploadReplyImage!();
+      });
+      expect(gateway.replyToConversation).not.toHaveBeenCalled();
+      expect(runtime.composer.ensureWritableSession).not.toHaveBeenCalled();
+      expect(mockGetDocumentAsync).not.toHaveBeenCalled();
+    } finally {
+      await view.unmount();
+      mockGetDocumentAsync.mockReset();
+    }
+  });
+
   it('lets the private-message fixture pick and mock-upload an image without sending or losing the draft on cancellation', async () => {
     appQueryClient.clear();
     mockGetDocumentAsync.mockReset();
@@ -766,7 +918,11 @@ describe('notification reply route', () => {
       uploadReplyImage
     } as unknown as NotificationRouteRuntimeValue['gateway'];
     const runtime = routeRuntime(gateway);
-    const ticket = { source: 'nodeseek' as const, identityKey: 'nodeseek:new-account', sessionEpoch: 1 };
+    const ticket = {
+      source: 'nodeseek' as const,
+      identityKey: 'nodeseek:new-account',
+      sessionEpoch: runtime.sessionEpochs.nodeseek
+    };
     const sessionReady = Promise.withResolvers<typeof ticket>();
     const ensureWritableSession = jest.fn(async () =>
       phase === 'cancel-before-session' ? sessionReady.promise : ticket
@@ -851,10 +1007,13 @@ describe('notification reply route', () => {
       });
       try {
         await view.rerender(tree({ ...privateNotification, id: 'message:latest-row' }));
-        await view.findByLabelText('发私信');
+        const open = await view.findByLabelText('发私信');
         await act(async () => {
           await mockDetailNavigationProps.onUploadReplyImage!();
         });
+        expect(alert).not.toHaveBeenCalled();
+        await fireEvent.press(open);
+        await fireEvent.press(view.getByLabelText('测试上传图片'));
         expect(alert.mock.calls[0]?.[0]).toBe('核对上次上传结果');
         expect(uploadReplyImage).toHaveBeenCalledTimes(1);
       } finally {
@@ -910,6 +1069,7 @@ describe('notification reply route', () => {
       'nodeseek',
       expect.objectContaining({
         expectedIdentityKey: 'nodeseek:new-account',
+        expectedSessionEpoch: runtime.sessionEpochs.nodeseek,
         file: expect.objectContaining({ name: 'reply.png', mimeType: 'image/png' }),
         nodeImageApiKey: 'node-image-key',
         signal: expect.any(AbortSignal)

@@ -9,6 +9,29 @@ import org.junit.Test
 
 class SvgRendererPolicyTest {
   @Test
+  fun failedDeletionRetainsOnlyTheUnacceptedFileForRetry() {
+    val publication = SvgPosterPublication()
+    var attempts = 0
+    val output = object : java.io.File("unconfirmed.png") {
+      override fun exists() = true
+      override fun delete() = when (++attempts) {
+        1 -> throw SecurityException("Access temporarily unavailable")
+        2 -> false
+        3 -> true
+        else -> error("Deleted an accepted poster")
+      }
+    }
+    publication.wrote(output)
+    assertFalse(publication.discardUnaccepted())
+    assertFalse(publication.discardUnaccepted())
+    assertTrue(publication.discardUnaccepted())
+    publication.wrote(output)
+    publication.accept(output)
+    assertTrue(publication.discardUnaccepted())
+    assertEquals(3, attempts)
+  }
+
+  @Test
   fun lookupPreservesTheRequestedPosterWhenTheDirectoryIsOverBudget() {
     val directory = java.nio.file.Files.createTempDirectory("svg-cache-test").toFile()
     try {

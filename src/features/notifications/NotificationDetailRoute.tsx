@@ -16,7 +16,7 @@ import type { ForumNotification, PrivateTopicTimings } from '@/domain/notificati
 import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { parseForumTopicLink } from '@/domain/forum/links';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
-import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
+import { useScopedVisit, useVisitCallback } from '@/ui/hooks/useScopedVisit';
 import { errorMessage } from '@/platform/network/errors';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
@@ -116,6 +116,9 @@ function EnabledNotificationDetailRoute({
   const appFocused = useSyncExternalStore(focusManager.subscribe, () => focusManager.isFocused());
   const nodeSeekConversation = item.source === 'nodeseek' && target.type === 'private-conversation';
   const [markMessage, setMarkMessage] = useState('');
+  const detailScope = JSON.stringify([item.source, item.id, identityKey, replySessionEpoch, canAccessSource]);
+  const detailVisit = useScopedVisit(routeFocused && appFocused ? detailScope : null);
+  const navigationVisit = useScopedVisit(canAccessSource ? detailScope : null);
   const detailScopeRef = useCommittedRef({
     runtime,
     routeFocused,
@@ -127,20 +130,11 @@ function EnabledNotificationDetailRoute({
   const showDetailVerification = useCallback(
     (error: unknown) => {
       if (item.source !== 'linuxdo' || !isLinuxDoCloudflareError(error)) return;
-      const isCurrent = () => {
-        const scope = detailScopeRef.current;
-        return (
-          navigation.isFocused() &&
-          focusManager.isFocused() &&
-          scope.runtime.activeSources.includes(item.source) &&
-          scope.runtime.identityKeys[item.source] === identityKey &&
-          scope.itemId === item.id &&
-          scope.runtime.sessionEpochs[item.source] === replySessionEpoch
-        );
-      };
+      const isCurrent = () =>
+        detailVisit.isCurrent() && canAccessSource && navigation.isFocused() && focusManager.isFocused();
       if (isCurrent()) void openAccountSurface('linuxdo', errorMessage(error), { kind: 'website', isCurrent });
     },
-    [identityKey, item.id, item.source, navigation, openAccountSurface, detailScopeRef, replySessionEpoch]
+    [canAccessSource, detailVisit, item.source, navigation, openAccountSurface]
   );
 
   const [policyError, setPolicyError] = useState('');
@@ -202,13 +196,14 @@ function EnabledNotificationDetailRoute({
     const topicId = target.type === 'topic' || target.type === 'topic-post' ? target.topicId : undefined;
     const observe =
       policyAccount && topicId ? captureDiscoursePolicyRead(queryClient, policyAccount, topicId, true) : undefined;
-    const detail = await (linuxDoPrivateTopic
-      ? runtime.gateway.loadDetail(item, identityKey, signal, detailReadTraceRef.current, undefined, replySessionEpoch)
-      : search
-        ? runtime.gateway.loadDetail(item, identityKey, signal, detailReadTraceRef.current, search)
-        : detailReadTraceRef.current
-          ? runtime.gateway.loadDetail(item, identityKey, signal, detailReadTraceRef.current)
-          : runtime.gateway.loadDetail(item, identityKey, signal));
+    const detail = await runtime.gateway.loadDetail(
+      item,
+      identityKey,
+      signal,
+      detailReadTraceRef.current,
+      search,
+      replySessionEpoch
+    );
     return !signal.aborted && observe ? observe(detail) : detail;
   };
   const detailRead = {
@@ -262,7 +257,7 @@ function EnabledNotificationDetailRoute({
   const detailReadError = detailQuery.error ? sourceErrorFromUnknown(item.source, detailQuery.error) : undefined;
   const pendingReplySearch =
     detailQuery.error instanceof NodeSeekNotificationSearchIncomplete ? detailQuery.error : undefined;
-  const retryDetail = useLatestCallback(async () => {
+  const retryDetail = useVisitCallback(detailVisit, async () => {
     const trace = beginDiagnosticTrace('source', 'notification-detail-retry', {
       source: item.source,
       state: 'retry',
@@ -415,7 +410,8 @@ function EnabledNotificationDetailRoute({
   const policyRecord = policy ? policyState[policy.postId] : undefined;
   const policyMarker = policyRecord?.phase === 'awaiting-readback' ? policyRecord.receipt : undefined;
   const policyBlocked = policy ? selectDiscoursePolicyWriteBlock(policyState, policy) : undefined;
-  const loadMessageHistory = useLatestCallback(
+  const loadMessageHistory = useVisitCallback(
+    detailVisit,
     async (direction: 'earlier' | 'later' | 'reset', tailRefresh?: ReturnType<typeof historyFlow.latest>) => {
       if (!canAccessSource || !routeFocused || !focusManager.isFocused()) return;
       const history = historyFlow.committed;
@@ -459,12 +455,18 @@ function EnabledNotificationDetailRoute({
               request.cursor,
               identityKey,
               controller.signal,
-              ...((linuxDoPrivateTopic ? [replySessionEpoch] : []) as [number?])
+              replySessionEpoch
             );
             if (!current()) return;
             historyFlow.receivedEarlier(controller, page);
           } else {
-            const page = await gateway.loadLaterMessages(notification, request.cursor, identityKey, controller.signal);
+            const page = await gateway.loadLaterMessages(
+              notification,
+              request.cursor,
+              identityKey,
+              controller.signal,
+              replySessionEpoch
+            );
             if (!current()) return;
             historyFlow.receivedLater(controller, page);
           }
@@ -532,8 +534,8 @@ function EnabledNotificationDetailRoute({
   );
   const privateConversation = item.kind === 'private-message' && Boolean(detailQuery.data?.messages);
   const actorInHeader = Boolean(privateConversation && actorUser && item.source !== 'linuxdo');
-  const openActor = useLatestCallback((user: UserReference) => {
-    if (navigation.isFocused()) navigation.navigate('User', { user });
+  const openActor = useVisitCallback(navigationVisit, (user: UserReference) => {
+    if (navigation.isFocused() && focusManager.isFocused()) navigation.navigate('User', { user });
   });
   useEffect(() => {
     setPolicyError('');
@@ -587,88 +589,92 @@ function EnabledNotificationDetailRoute({
       cancelMark();
     };
   }, [appFocused, canAccessSource, publishMark, readReceipt, replySessionEpoch, routeFocused]);
-  const markRead = useLatestCallback(async (refreshDetail: boolean, observed?: PrivateTopicTimings): Promise<void> => {
-    if (
-      !canMarkRead ||
-      !routeFocused ||
-      !focusManager.isFocused() ||
-      !canAccessSource ||
-      readReceipt.phase === 'pending' ||
-      (!nodeSeekConversation && !privateTopicReceipt && (!item.unread || readReceipt.phase === 'confirmed')) ||
-      (privateTopicReceipt && !item.unread && detailQuery.data?.privateLastReadPostNumber === undefined)
-    )
-      return;
-    const privateTimings = privateTopicReceipt
-      ? (observed ?? readReceipt.privateTopicTimings(detailQuery.data?.privateLastReadPostNumber))
-      : undefined;
-    if (privateTopicReceipt && !privateTimings) {
-      if (refreshDetail) setMarkMessage('请先阅读需要标记的私信');
-      return;
-    }
-    const attempt = readReceipt.begin(privateTimings);
-    if (!attempt) return;
-    const controller = attempt.controller;
-    publishMark();
-    const current = () => readReceipt.owns(attempt) && focusManager.isFocused();
-    let attemptedWrite = false;
-    try {
-      const refreshed = refreshDetail ? await detailQuery.refetch() : undefined;
-      if (!current()) return;
-      if (refreshed?.error) throw refreshed.error;
-      const detail = refreshed ? refreshed.data : detailQuery.data;
-      if (!detail) throw new Error('消息详情暂不可用');
-      const unreadMessageIds = readReceipt.select(attempt, detail.unreadMessageIds, refreshDetail);
-      if (nodeSeekConversation && !unreadMessageIds.length) {
-        const phase = readReceipt.noMessages(attempt, detail.unreadMessageIds);
-        publishMark();
-        if (phase === 'confirmed') setMarkMessage('');
+  const markRead = useVisitCallback(
+    detailVisit,
+    async (refreshDetail: boolean, observed?: PrivateTopicTimings): Promise<void> => {
+      if (
+        !canMarkRead ||
+        navigation.isFocused?.() === false ||
+        !routeFocused ||
+        !focusManager.isFocused() ||
+        !canAccessSource ||
+        readReceipt.phase === 'pending' ||
+        (!nodeSeekConversation && !privateTopicReceipt && (!item.unread || readReceipt.phase === 'confirmed')) ||
+        (privateTopicReceipt && !item.unread && detailQuery.data?.privateLastReadPostNumber === undefined)
+      )
+        return;
+      const privateTimings = privateTopicReceipt
+        ? (observed ?? readReceipt.privateTopicTimings(detailQuery.data?.privateLastReadPostNumber))
+        : undefined;
+      if (privateTopicReceipt && !privateTimings) {
+        if (refreshDetail) setMarkMessage('请先阅读需要标记的私信');
         return;
       }
-      readReceipt.willSend(attempt);
-      attemptedWrite = true;
-      const result = await gateway.markRead(
-        item,
-        nodeSeekConversation ? { ...detail, unreadMessageIds } : detail,
-        identityKey,
-        controller.signal,
-        privateTimings,
-        ...((privateTopicReceipt ? [replySessionEpoch] : []) as [number?])
-      );
-      if (current()) {
-        const remainingUnread = readReceipt.completed(
-          attempt,
-          result.confirmed,
-          nodeSeekConversation ? detail.unreadMessageIds : undefined,
-          result.remainingUnread
-        );
-        publishMark();
-        setMarkMessage(
-          result.confirmed
-            ? remainingUnread && !privateTopicReceipt
-              ? '部分消息的已读状态未确认'
-              : ''
-            : result.message || '原站未确认已读状态'
-        );
-      }
-    } catch (error) {
-      if (current()) {
-        readReceipt.failed(attempt);
-        publishMark();
-        setMarkMessage(`已读状态未更新：${errorMessage(error)}`);
-        if (refreshDetail) showDetailVerification(error);
-      }
-    } finally {
-      // A canceled response cannot undo a server write. Reconciliation failure
-      // must not turn a confirmed write back into a retryable attempt.
-      if (attemptedWrite) {
-        await refreshAfterNotificationWrite(queryClient, refreshSnapshots, {
-          source: item.source,
+      const attempt = readReceipt.begin(privateTimings);
+      if (!attempt) return;
+      const controller = attempt.controller;
+      publishMark();
+      const current = () => detailVisit.isCurrent() && readReceipt.owns(attempt) && focusManager.isFocused();
+      let attemptedWrite = false;
+      try {
+        const refreshed = refreshDetail ? await detailQuery.refetch() : undefined;
+        if (!current()) return;
+        if (refreshed?.error) throw refreshed.error;
+        const detail = refreshed ? refreshed.data : detailQuery.data;
+        if (!detail) throw new Error('消息详情暂不可用');
+        const unreadMessageIds = readReceipt.select(attempt, detail.unreadMessageIds, refreshDetail);
+        if (nodeSeekConversation && !unreadMessageIds.length) {
+          const phase = readReceipt.noMessages(attempt, detail.unreadMessageIds);
+          publishMark();
+          if (phase === 'confirmed') setMarkMessage('');
+          return;
+        }
+        readReceipt.willSend(attempt);
+        attemptedWrite = true;
+        const result = await gateway.markRead(
+          item,
+          nodeSeekConversation ? { ...detail, unreadMessageIds } : detail,
           identityKey,
-          sessionEpoch: replySessionEpoch
-        });
+          controller.signal,
+          privateTimings,
+          replySessionEpoch
+        );
+        if (current()) {
+          const remainingUnread = readReceipt.completed(
+            attempt,
+            result.confirmed,
+            nodeSeekConversation ? detail.unreadMessageIds : undefined,
+            result.remainingUnread
+          );
+          publishMark();
+          setMarkMessage(
+            result.confirmed
+              ? remainingUnread && !privateTopicReceipt
+                ? '部分消息的已读状态未确认'
+                : ''
+              : result.message || '原站未确认已读状态'
+          );
+        }
+      } catch (error) {
+        if (current()) {
+          readReceipt.failed(attempt);
+          publishMark();
+          setMarkMessage(`已读状态未更新：${errorMessage(error)}`);
+          if (refreshDetail) showDetailVerification(error);
+        }
+      } finally {
+        // A canceled response cannot undo a server write. Reconciliation failure
+        // must not turn a confirmed write back into a retryable attempt.
+        if (attemptedWrite) {
+          await refreshAfterNotificationWrite(queryClient, refreshSnapshots, {
+            source: item.source,
+            identityKey,
+            sessionEpoch: replySessionEpoch
+          });
+        }
       }
     }
-  });
+  );
   const lastPrivateRead = detailQuery.data?.privateLastReadPostNumber;
   const canObservePrivateRead = Boolean(
     privateTopicReceipt &&
@@ -679,7 +685,7 @@ function EnabledNotificationDetailRoute({
     detailQuery.data &&
     (item.unread || lastPrivateRead !== undefined)
   );
-  const observePrivatePosts = useLatestCallback((floors?: readonly number[]) => {
+  const observePrivatePosts = useVisitCallback(detailVisit, (floors?: readonly number[]) => {
     if (!canObservePrivateRead || !focusManager.isFocused()) {
       readReceipt.stopPrivateReading();
       return;
@@ -743,10 +749,12 @@ function EnabledNotificationDetailRoute({
     },
     [navigation, notify]
   );
-  const setPolicyAcceptance = useLatestCallback((accepted: boolean) => {
+  const policyVisit = useScopedVisit(detailVisit.scope && canAccessSource && policy ? policyScope : null);
+  const setPolicyAcceptance = useVisitCallback(policyVisit, (accepted: boolean) => {
     if (
       !policy ||
       !policyAccount ||
+      navigation.isFocused?.() === false ||
       !routeFocused ||
       !focusManager.isFocused() ||
       !canAccessSource ||
@@ -758,20 +766,29 @@ function EnabledNotificationDetailRoute({
     const run = policies.claim({ scope: policyScope, busyDuringConfirmation: false });
     if (!run) return;
     const controller = run.controller;
-    const current = () => policies.owns(run);
+    const current = () =>
+      policyVisit.isCurrent() && navigation.isFocused?.() !== false && focusManager.isFocused() && policies.owns(run);
     const submit = async () => {
-      if (readDiscoursePolicyWriteBlock(queryClient, policyAccount, policy)) {
+      if (!current() || readDiscoursePolicyWriteBlock(queryClient, policyAccount, policy)) {
         policies.cancelConfirmation(run);
         return;
       }
       if (!policies.beginSend(run)) return;
       setPolicyError('');
       try {
-        const result = await gateway.setPolicyAcceptance(item, policy, accepted, identityKey, controller.signal, () => {
-          if (!current() || readDiscoursePolicyWriteBlock(queryClient, policyAccount, policy)) {
-            throw new Error('公告状态已变化，请刷新后重试');
-          }
-        });
+        const result = await gateway.setPolicyAcceptance(
+          item,
+          policy,
+          accepted,
+          identityKey,
+          controller.signal,
+          () => {
+            if (!current() || readDiscoursePolicyWriteBlock(queryClient, policyAccount, policy)) {
+              throw new Error('公告状态已变化，请刷新后重试');
+            }
+          },
+          replySessionEpoch
+        );
         if (!current()) return;
         if (result.confirmed) {
           recordDiscoursePolicyReceipt(queryClient, policyAccount, {
@@ -821,8 +838,8 @@ function EnabledNotificationDetailRoute({
       );
     }
   });
-  const openTopic = useLatestCallback((linkedTopic?: Topic, linkedLocation?: TopicLocationTarget) => {
-    if (!navigation.isFocused()) return;
+  const openTopic = useVisitCallback(navigationVisit, (linkedTopic?: Topic, linkedLocation?: TopicLocationTarget) => {
+    if (!navigation.isFocused() || !focusManager.isFocused()) return;
     const topic = linkedTopic || targetTopic;
     if (!topic) return;
     const location = linkedTopic ? linkedLocation : notificationReplyLocation(item);

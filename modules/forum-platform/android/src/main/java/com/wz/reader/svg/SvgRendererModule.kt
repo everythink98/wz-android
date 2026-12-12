@@ -37,13 +37,17 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.OutputStream
 import java.io.StringReader
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 import java.util.ArrayDeque
 import java.util.Locale
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.TimeUnit
@@ -124,18 +128,14 @@ private class SvgPosterException(
   cause: Throwable? = null
 ) : Exception(message, cause)
 
-private data class SvgRenderPage(val prepared: PreparedPoster, val url: String)
+private enum class SvgPagePhase { LOADING, AWAITING_VISUAL, AWAITING_CAPTURE, CAPTURING, ENCODING }
 
-private sealed class SvgRenderStage {
-  object Reserved : SvgRenderStage()
-  object Queued : SvgRenderStage()
-  object Preparing : SvgRenderStage()
-  data class Loading(val page: SvgRenderPage) : SvgRenderStage()
-  data class AwaitingVisual(val page: SvgRenderPage) : SvgRenderStage()
-  data class AwaitingCapture(val page: SvgRenderPage) : SvgRenderStage()
-  data class Capturing(val page: SvgRenderPage) : SvgRenderStage()
-  data class Encoding(val page: SvgRenderPage) : SvgRenderStage()
-  object Settled : SvgRenderStage()
+private sealed interface SvgRenderStage {
+  object Reserved : SvgRenderStage
+  object Queued : SvgRenderStage
+  object Preparing : SvgRenderStage
+  data class Page(val prepared: PreparedPoster, val url: String, val phase: SvgPagePhase) : SvgRenderStage
+  object Settled : SvgRenderStage
 }
 
 private class RenderRequest(
@@ -147,16 +147,13 @@ private class RenderRequest(
   val promise: Promise
 ) {
   val deadlineUptimeMs = SystemClock.uptimeMillis() + totalTimeoutMs
-  private var stage: SvgRenderStage = SvgRenderStage.Reserved
-  val settled: Boolean get() = stage === SvgRenderStage.Settled
-  val expectedPageUrl: String? get() = when (val current = stage) {
-    is SvgRenderStage.Loading -> current.page.url
-    is SvgRenderStage.AwaitingVisual -> current.page.url
-    is SvgRenderStage.AwaitingCapture -> current.page.url
-    is SvgRenderStage.Capturing -> current.page.url
-    is SvgRenderStage.Encoding -> current.page.url
-    else -> null
-  }
+  // Only the main thread advances the request. The encoder reads its permission before publishing.
+  @Volatile private var stage: SvgRenderStage = SvgRenderStage.Reserved
+  private val page get() = stage as? SvgRenderStage.Page
+  val expired: Boolean get() = SystemClock.uptimeMillis() >= deadlineUptimeMs
+  val canEncode: Boolean get() = page?.phase == SvgPagePhase.ENCODING && !expired
+  val encodingFile: File? get() = page?.takeIf { it.phase == SvgPagePhase.ENCODING }?.prepared?.outputFile
+  val expectedPageUrl: String? get() = page?.url
   var totalTimeout: Runnable? = null
   var visualTimeout: Runnable? = null
 
@@ -165,45 +162,36 @@ private class RenderRequest(
     stage = SvgRenderStage.Queued
   }
 
-  fun prepare(): Boolean {
-    if (stage !== SvgRenderStage.Queued) return false
+  fun prepare() {
+    check(stage === SvgRenderStage.Queued)
     stage = SvgRenderStage.Preparing
-    return true
   }
 
   fun load(prepared: PreparedPoster, url: String): Boolean {
     if (stage !== SvgRenderStage.Preparing) return false
-    stage = SvgRenderStage.Loading(SvgRenderPage(prepared, url))
+    stage = SvgRenderStage.Page(prepared, url, SvgPagePhase.LOADING)
     return true
   }
 
-  fun awaitVisual(url: String): SvgRenderPage? {
-    val current = stage as? SvgRenderStage.Loading ?: return null
-    if (current.page.url != url) return null
-    stage = SvgRenderStage.AwaitingVisual(current.page)
-    return current.page
-  }
+  fun awaitVisual(url: String): Boolean =
+    expectedPageUrl == url && advance(SvgPagePhase.LOADING, SvgPagePhase.AWAITING_VISUAL) != null
 
-  fun visualReady(page: SvgRenderPage): Boolean {
-    val current = stage as? SvgRenderStage.AwaitingVisual ?: return false
-    if (current.page !== page) return false
-    stage = SvgRenderStage.AwaitingCapture(page)
-    return true
-  }
+  fun visualReady(): Boolean = advance(SvgPagePhase.AWAITING_VISUAL, SvgPagePhase.AWAITING_CAPTURE) != null
 
-  fun capture(): SvgRenderPage? {
-    val current = stage as? SvgRenderStage.AwaitingCapture ?: return null
-    stage = SvgRenderStage.Capturing(current.page)
-    return current.page
-  }
+  fun capture(): PreparedPoster? = advance(SvgPagePhase.AWAITING_CAPTURE, SvgPagePhase.CAPTURING)
 
-  fun encoding(page: SvgRenderPage) {
-    val current = stage as? SvgRenderStage.Capturing ?: return
-    if (current.page === page) stage = SvgRenderStage.Encoding(page)
+  fun beginEncoding(): Boolean = advance(SvgPagePhase.CAPTURING, SvgPagePhase.ENCODING) != null
+
+  // Each request loads one page. Duplicate or late callbacks cannot advance it twice.
+  private fun advance(from: SvgPagePhase, to: SvgPagePhase): PreparedPoster? {
+    val current = page ?: return null
+    if (current.phase != from) return null
+    stage = current.copy(phase = to)
+    return current.prepared
   }
 
   fun settle(): Boolean {
-    if (settled) return false
+    if (stage === SvgRenderStage.Settled) return false
     stage = SvgRenderStage.Settled
     return true
   }
@@ -573,22 +561,60 @@ internal fun drawSvgPosterBitmap(bitmap: Bitmap, draw: (Canvas) -> Unit): Bitmap
   }
 }
 
-private fun writePosterBitmap(bitmap: Bitmap, outputFile: File) {
+/** The serial writer may have renamed one file whose success the main thread has not accepted yet. */
+internal class SvgPosterPublication {
+  private val pending = AtomicReference<File?>(null)
+
+  fun wrote(file: File) {
+    check(pending.compareAndSet(null, file))
+  }
+
+  fun accept(file: File) {
+    check(pending.compareAndSet(file, null))
+  }
+
+  fun discardUnaccepted(): Boolean {
+    val file = pending.get() ?: return true
+    return try {
+      if (!file.delete() && file.exists()) return false
+      pending.compareAndSet(file, null)
+    } catch (_: SecurityException) {
+      false
+    } catch (_: OutOfMemoryError) {
+      false
+    }
+  }
+}
+
+internal fun encodeSvgPosterPng(bitmap: Bitmap, output: OutputStream) {
+  if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) {
+    throw SvgPosterException("svg_render_failed", "SVG 海报 PNG 编码失败。")
+  }
+}
+
+private fun writePosterBitmap(
+  request: RenderRequest,
+  bitmap: Bitmap,
+  outputFile: File,
+  publication: SvgPosterPublication,
+  encodePng: (Bitmap, OutputStream) -> Unit
+): Boolean {
   val tempFile = File(outputFile.parentFile, "." + outputFile.nameWithoutExtension + ".tmp")
   if (tempFile.exists()) {
     tempFile.delete()
   }
   try {
     FileOutputStream(tempFile).use { output ->
-      if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) {
-        throw SvgPosterException("svg_render_failed", "SVG 海报 PNG 编码失败。")
-      }
+      encodePng(bitmap, output)
+      if (!request.canEncode) return false
       output.flush()
       output.fd.sync()
     }
+    if (!request.canEncode) return false
     Os.rename(tempFile.absolutePath, outputFile.absolutePath)
-    outputFile.setLastModified(System.currentTimeMillis())
-    pruneSvgPosterCache(outputFile.parentFile!!, outputFile.name)
+    publication.wrote(outputFile)
+    pruneSvgPosterCache(checkNotNull(outputFile.parentFile), outputFile.name)
+    return true
   } finally {
     tempFile.delete()
   }
@@ -689,27 +715,32 @@ private object SvgDocumentFetcherRuntime {
   }
 }
 
-private sealed class SvgRendererLease {
-  object Empty : SvgRendererLease()
-  data class Ready(val view: WebView) : SvgRendererLease()
-  class Clearing(val view: WebView, val timeout: Runnable) : SvgRendererLease()
+private sealed class SvgRendererLease(val view: WebView) {
+  class Configuring(view: WebView) : SvgRendererLease(view)
+  class Ready(view: WebView) : SvgRendererLease(view)
+  class Clearing(view: WebView, val timeout: Runnable) : SvgRendererLease(view)
 }
 
-private object SvgPosterRendererRuntime {
-  private val mainHandler = Handler(Looper.getMainLooper())
-  private val workExecutor = Executors.newSingleThreadExecutor { runnable ->
+private val svgPosterRenderer by lazy {
+  SvgPosterRenderer(Executors.newSingleThreadExecutor { runnable ->
     Thread(runnable, "wz-svg-poster").apply { isDaemon = true }
-  }
+  })
+}
+
+/** Cache preparation, encoding and rollback share one serial executor. */
+internal class SvgPosterRenderer(
+  private val workExecutor: Executor,
+  private val createWebView: (Context) -> WebView = { WebView(it) },
+  private val encodePng: (Bitmap, OutputStream) -> Unit = ::encodeSvgPosterPng
+) {
+  private val mainHandler = Handler(Looper.getMainLooper())
+  private val publication = SvgPosterPublication()
   private val ids = AtomicLong(1L)
   private val admittedRequests = AtomicInteger(0)
   private val queue = ArrayDeque<RenderRequest>()
   private var active: RenderRequest? = null
-  private var rendererLease: SvgRendererLease = SvgRendererLease.Empty
-  private val webView: WebView? get() = when (val lease = rendererLease) {
-    is SvgRendererLease.Ready -> lease.view
-    is SvgRendererLease.Clearing -> lease.view
-    SvgRendererLease.Empty -> null
-  }
+  private var rendererLease: SvgRendererLease? = null
+  private val webView: WebView? get() = rendererLease?.view
   private val webViewCreations = AtomicInteger(0)
   private val webViewDestructions = AtomicInteger(0)
 
@@ -742,16 +773,10 @@ private object SvgPosterRendererRuntime {
       promise
     )
     mainHandler.post {
-      if (request.settled) {
-        return@post
-      }
+      val remainingMs = request.deadlineUptimeMs - SystemClock.uptimeMillis()
+      if (remainingMs <= 0L) return@post timeout(request)
       val timeout = Runnable { timeout(request) }
       request.totalTimeout = timeout
-      val remainingMs = request.deadlineUptimeMs - SystemClock.uptimeMillis()
-      if (remainingMs <= 0L) {
-        fail(request, "svg_render_timeout", "SVG 海报渲染总超时。", null)
-        return@post
-      }
       mainHandler.postDelayed(timeout, remainingMs)
       request.queued()
       queue.addLast(request)
@@ -773,48 +798,54 @@ private object SvgPosterRendererRuntime {
 
   private fun startNext() {
     check(Looper.myLooper() == Looper.getMainLooper())
-    if (active != null || rendererLease is SvgRendererLease.Clearing) {
-      return
-    }
-    while (queue.isNotEmpty()) {
-      val request = queue.removeFirst()
-      if (!request.prepare()) {
-        continue
-      }
-      active = request
-      workExecutor.execute {
-        try {
-          val prepared = preparePoster(request)
-          mainHandler.post {
-            if (!isCurrent(request)) {
-              return@post
-            }
-            if (prepared.cacheHit) {
-              succeed(request, prepared, Uri.fromFile(checkNotNull(prepared.outputFile)).toString())
-            } else {
-              loadPoster(request, prepared)
-            }
-          }
-        } catch (error: OutOfMemoryError) {
-          mainHandler.post { fail(request, "svg_render_oom", "SVG 海报渲染内存不足。", error) }
-        } catch (error: SvgPosterException) {
-          mainHandler.post { fail(request, error.code, error.message ?: "SVG 海报准备失败。", error) }
-        } catch (error: Exception) {
-          mainHandler.post { fail(request, "svg_render_failed", error.message ?: "SVG 海报准备失败。", error) }
+    if (active != null || rendererLease is SvgRendererLease.Clearing) return
+    val request = queue.pollFirst() ?: return
+    request.prepare()
+    active = request
+    val accepted = submit {
+      try {
+        // The immediate rollback may have been rejected. Never reuse that file as a cache hit.
+        if (request.cacheKey != null && !publication.discardUnaccepted()) {
+          throw SvgPosterException("svg_cache_failed", "无法清理未确认的 SVG 海报缓存。")
         }
+        val prepared = preparePoster(request)
+        mainHandler.post {
+          if (active !== request) return@post
+          if (prepared.cacheHit) {
+            succeed(request, prepared, Uri.fromFile(checkNotNull(prepared.outputFile)).toString())
+          } else {
+            loadPoster(request, prepared)
+          }
+        }
+      } catch (error: OutOfMemoryError) {
+        mainHandler.post { fail(request, "svg_render_oom", "SVG 海报渲染内存不足。", error) }
+      } catch (error: SvgPosterException) {
+        mainHandler.post { fail(request, error.code, error.message ?: "SVG 海报准备失败。", error) }
+      } catch (error: Exception) {
+        mainHandler.post { fail(request, "svg_render_failed", error.message ?: "SVG 海报准备失败。", error) }
       }
-      return
     }
+    if (!accepted) fail(request, "svg_render_failed", "SVG 海报处理线程不可用。", null)
   }
 
-  private fun isCurrent(request: RenderRequest): Boolean =
-    !request.settled && active === request
+  private fun submit(task: Runnable): Boolean = try {
+    workExecutor.execute(task)
+    true
+  } catch (_: RejectedExecutionException) {
+    false
+  } catch (_: SecurityException) {
+    false
+  } catch (_: OutOfMemoryError) {
+    false
+  }
 
   @SuppressLint("SetJavaScriptEnabled")
   private fun rendererWebView(context: Context): WebView {
-    webView?.let { return it }
+    (rendererLease as? SvgRendererLease.Ready)?.let { return it.view }
+    check(rendererLease == null)
     check(Looper.myLooper() == Looper.getMainLooper())
-    val created = WebView(context.applicationContext)
+    val created = createWebView(context.applicationContext)
+    rendererLease = SvgRendererLease.Configuring(created)
     webViewCreations.incrementAndGet()
     created.setBackgroundColor(Color.TRANSPARENT)
     created.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
@@ -868,6 +899,7 @@ private object SvgPosterRendererRuntime {
         request: WebResourceRequest,
         error: WebResourceError
       ) {
+        if (webView !== view) return
         val current = active ?: return
         if (isCurrentSvgPageError(current.expectedPageUrl, request.url.toString(), request.isForMainFrame)) {
           fail(current, "svg_page_failed", "Chromium 无法加载 SVG 海报页面。", null)
@@ -875,13 +907,9 @@ private object SvgPosterRendererRuntime {
       }
 
       override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-        if (webView !== view) {
-          destroyRenderer(view)
-          return true
-        }
-        destroyRenderer(view)
+        if (!destroyRenderer(view)) return true
         val current = active
-        if (current != null) fail(current, "svg_renderer_gone", "Chromium SVG 渲染进程已退出。", null)
+        if (current?.expectedPageUrl != null) fail(current, "svg_renderer_gone", "Chromium SVG 渲染进程已退出。", null)
         else startNext()
         return true
       }
@@ -900,9 +928,6 @@ private object SvgPosterRendererRuntime {
   )
 
   private fun loadPoster(request: RenderRequest, prepared: PreparedPoster) {
-    if (!isCurrent(request)) {
-      return
-    }
     try {
       val view = rendererWebView(request.context)
       val widthSpec = View.MeasureSpec.makeMeasureSpec(prepared.dimensions.width, View.MeasureSpec.EXACTLY)
@@ -922,8 +947,7 @@ private object SvgPosterRendererRuntime {
 
   private fun pageFinished(view: WebView, url: String) {
     val request = active ?: return
-    if (!isCurrent(request) || webView !== view) return
-    val page = request.awaitVisual(url) ?: return
+    if (webView !== view || !request.awaitVisual(url)) return
     val visualTimeout = Runnable {
       fail(request, "svg_visual_timeout", "Chromium SVG 稳定帧等待超时。", null)
     }
@@ -932,7 +956,7 @@ private object SvgPosterRendererRuntime {
     try {
       view.postVisualStateCallback(request.id, object : WebView.VisualStateCallback() {
         override fun onComplete(requestId: Long) {
-          if (requestId != request.id || !isCurrent(request) || webView !== view || !request.visualReady(page)) {
+          if (requestId != request.id || active !== request || webView !== view || !request.visualReady()) {
             return
           }
           request.visualTimeout?.let(mainHandler::removeCallbacks)
@@ -947,9 +971,8 @@ private object SvgPosterRendererRuntime {
   }
 
   private fun capturePoster(request: RenderRequest, view: WebView) {
-    if (!isCurrent(request) || webView !== view) return
-    val page = request.capture() ?: return
-    val prepared = page.prepared
+    if (active !== request || webView !== view) return
+    val prepared = request.capture() ?: return
     android.os.Trace.beginSection("WZ.Svg.Poster.Capture")
     val bitmap = try {
       drawSvgPosterBitmap(
@@ -975,17 +998,18 @@ private object SvgPosterRendererRuntime {
     } finally {
       android.os.Trace.endSection()
     }
-    // Encoding owns this physical bitmap even if the request settles during draw or before the worker runs.
-    request.encoding(page)
-    workExecutor.execute {
+    if (!request.beginEncoding()) {
+      bitmap.recycle()
+      return
+    }
+    val accepted = submit {
       try {
+        if (!request.canEncode) return@submit
         val uri = prepared.outputFile?.let { file ->
-          writePosterBitmap(bitmap, file)
+          if (!writePosterBitmap(request, bitmap, file, publication, encodePng)) return@submit
           Uri.fromFile(file).toString()
         } ?: ByteArrayOutputStream().use { bytes ->
-          if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, bytes)) {
-            throw SvgPosterException("svg_render_failed", "SVG 海报 PNG 编码失败。")
-          }
+          encodePng(bitmap, bytes)
           "data:image/png;base64," + Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP)
         }
         mainHandler.post { succeed(request, prepared, uri) }
@@ -999,49 +1023,58 @@ private object SvgPosterRendererRuntime {
         bitmap.recycle()
       }
     }
+    if (!accepted) {
+      bitmap.recycle()
+      fail(request, "svg_render_failed", "SVG 海报处理线程不可用。", null)
+    }
   }
 
-  private fun timeout(request: RenderRequest) {
-    if (request.settled) {
-      return
-    }
+  private fun timeout(request: RenderRequest) =
     fail(request, "svg_render_timeout", "SVG 海报渲染总超时。", null)
-  }
 
   private fun succeed(request: RenderRequest, prepared: PreparedPoster, uri: String) {
-    if (!settle(request)) {
-      return
+    if (request.expired) return timeout(request)
+    settle(request, success = true) {
+      val result = Arguments.createMap()
+      result.putString("uri", uri)
+      result.putDouble("documentWidth", prepared.documentDimensions.width)
+      result.putDouble("documentHeight", prepared.documentDimensions.height)
+      result.putInt("width", prepared.dimensions.width)
+      result.putInt("height", prepared.dimensions.height)
+      request.promise.resolve(result)
     }
-    releaseRendererAfterSettle()
-    val result = Arguments.createMap()
-    result.putString("uri", uri)
-    result.putDouble("documentWidth", prepared.documentDimensions.width)
-    result.putDouble("documentHeight", prepared.documentDimensions.height)
-    result.putInt("width", prepared.dimensions.width)
-    result.putInt("height", prepared.dimensions.height)
-    request.promise.resolve(result)
-    startNext()
   }
 
   private fun fail(request: RenderRequest, code: String, message: String, error: Throwable?) {
+    settle(request, success = false) {
+      if (error == null) request.promise.reject(code, message)
+      else request.promise.reject(code, message, error)
+    }
+  }
+
+  private inline fun settle(request: RenderRequest, success: Boolean, notify: () -> Unit) {
+    check(Looper.myLooper() == Looper.getMainLooper())
+    val file = request.encodingFile
+    if (!request.settle()) return
+    request.totalTimeout?.let(mainHandler::removeCallbacks)
+    request.visualTimeout?.let(mainHandler::removeCallbacks)
+    request.totalTimeout = null
+    request.visualTimeout = null
     val wasActive = active === request
-    if (!settle(request)) {
-      return
+    if (wasActive) active = null else queue.remove(request)
+    admittedRequests.decrementAndGet()
+    if (file != null) {
+      // A timeout can race rename or its receipt. Roll back on the serial worker before the next lookup.
+      if (success) publication.accept(file) else submit { publication.discardUnaccepted() }
     }
-    if (wasActive || (active == null && queue.isEmpty())) {
-      releaseRendererAfterSettle()
-    }
-    if (error == null) {
-      request.promise.reject(code, message)
-    } else {
-      request.promise.reject(code, message, error)
-    }
+    if (wasActive || (active == null && queue.isEmpty())) releaseRendererAfterSettle()
+    notify()
     startNext()
   }
 
   private fun releaseRendererAfterSettle() {
     val view = webView ?: return
-    if (queue.isEmpty()) {
+    if (rendererLease is SvgRendererLease.Configuring || queue.isEmpty()) {
       destroyRenderer(view)
       return
     }
@@ -1064,46 +1097,27 @@ private object SvgPosterRendererRuntime {
     }
   }
 
-  private fun destroyRenderer(view: WebView) {
-    if (webView === view) {
-      (rendererLease as? SvgRendererLease.Clearing)?.timeout?.let(mainHandler::removeCallbacks)
-      rendererLease = SvgRendererLease.Empty
-    }
-    try {
-      view.stopLoading()
-    } catch (_: Exception) {
-    }
+  private fun destroyRenderer(view: WebView): Boolean {
+    if (webView !== view) return false
+    (rendererLease as? SvgRendererLease.Clearing)?.timeout?.let(mainHandler::removeCallbacks)
+    rendererLease = null
     try {
       view.destroy()
       webViewDestructions.incrementAndGet()
     } catch (_: Exception) {
     }
-  }
-
-  private fun settle(request: RenderRequest): Boolean {
-    check(Looper.myLooper() == Looper.getMainLooper())
-    if (!request.settle()) return false
-    request.totalTimeout?.let(mainHandler::removeCallbacks)
-    request.visualTimeout?.let(mainHandler::removeCallbacks)
-    request.totalTimeout = null
-    request.visualTimeout = null
-    queue.remove(request)
-    if (active === request) {
-      active = null
-    }
-    admittedRequests.decrementAndGet()
     return true
   }
 }
 
 internal fun svgPosterWebViewCreationCount(): Int =
-  SvgPosterRendererRuntime.webViewCreationCount()
+  svgPosterRenderer.webViewCreationCount()
 
 internal fun svgPosterWebViewDestructionCount(): Int =
-  SvgPosterRendererRuntime.webViewDestructionCount()
+  svgPosterRenderer.webViewDestructionCount()
 
 internal fun hasRetainedSvgPosterWebView(): Boolean =
-  SvgPosterRendererRuntime.hasRetainedWebView()
+  svgPosterRenderer.hasRetainedWebView()
 
 internal fun enqueueSvgPosterForTest(
   context: Context,
@@ -1112,7 +1126,7 @@ internal fun enqueueSvgPosterForTest(
   promise: Promise,
   timeoutMs: Long = TOTAL_RENDER_TIMEOUT_MS
 ) {
-  SvgPosterRendererRuntime.enqueue(
+  svgPosterRenderer.enqueue(
     context.applicationContext,
     svgBase64,
     cacheKey,
@@ -1138,7 +1152,7 @@ class SvgRendererModule(
 
   @ReactMethod
   fun renderPoster(svgBase64: String, cacheKey: String?, timeoutMs: Double, promise: Promise) {
-    SvgPosterRendererRuntime.enqueue(
+    svgPosterRenderer.enqueue(
       reactContext.applicationContext,
       svgBase64,
       cacheKey,

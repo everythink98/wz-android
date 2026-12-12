@@ -4,9 +4,11 @@
 
 ## 按需参考
 
+按任务选用文档和 Skill。入口写清适用场景，详细步骤按需查阅。精简或迁移项目规则时，逐项对照原有触发条件，确认仍能找到并执行对应要求。废弃规则时说明依据。
+
 - 产品入口、安装与隐私边界：[README.md](README.md)
 - 视觉原则与否决项（改 UI 时）：[DESIGN.md](DESIGN.md)
-- 领域契约与测试/发布判断：[docs/domain-contracts.md](docs/domain-contracts.md)
+- [领域契约](docs/domain-contracts.md)、[重构边界](docs/domain-contracts.md#1-架构与抽象)和[评审、测试与发布标准](docs/domain-contracts.md#5-测试真机与发布)
 - 性能证伪与采样踩坑（仅性能任务）：[docs/performance/README.md](docs/performance/README.md)
 - 已确认未决项与证据缺口：[docs/code-cleanup-map.md](docs/code-cleanup-map.md)
 - 真实站点与系统验收场景：[tests/live/agent-live.md](tests/live/agent-live.md)
@@ -14,8 +16,9 @@
 ## 架构与改动硬约束
 
 - **禁止隐藏状态机**：能从已有数据、系统回调或组件状态推导的结果，直接派生。行为依赖事件先后时，由同一个负责模块显式表达阶段、合法转移和结束条件。禁止用散落的布尔值、`ref`、定时器或缓存命中暗中推进同一流程；纯计算缓存应能随时丢弃并重算，业务结果和副作用保持一致。具体表示按复杂度选择；评审关注流程由谁推进、取消后旧回调能否污染新操作；普通组件可以正常使用 `ref` 和派生值，无须一律改成 reducer。
-- 改产品行为前，对照 `tests/contracts/capabilities.json` 和 [Agent Live](tests/live/agent-live.md) 确认受影响的能力与共用入口。交付时区分已验证的行为与尚缺的现场证据。
+- 改产品行为前，对照 `tests/contracts/capabilities.json` 和 [Agent Live](tests/live/agent-live.md) 确认受影响的能力、共用入口和验收条件。复现或验证受阻时，在授权范围内尝试其他方法，保持原验收条件不变。交付时区分已验证的行为与尚缺的现场证据。
 - **从根因修复产品 Bug**：先从实际受影响的入口复现，找到最早出错的环节，在负责该行为的模块修复；能自动复现时先确认用例因该缺陷失败，修后重跑同一用例并复验共用实现的其他入口；现场条件不足时写清证据缺口；禁止用调用方特判或重复状态掩盖已确认的根因。
+- 第三方库或平台行为不明确、首个修复假设被证伪或同一问题排查停滞时，**主动查阅官方资料和相关项目的 GitHub Issue、PR 及评审讨论**。先按组件名、实际症状和触发操作检索，避免只搜猜测的根因。对照本项目的版本与触发条件，用本地复现或对比测试验证找到的思路。
 - **外部接口核实**：修改站点协议前，对照对应版本上游源码与目标站实际请求/响应，核实方法、路径、参数与编码、鉴权、回执及分页，不编造 mock 契约；无法核实的分支明确标注。
 - **原生生成边界**：`android/` 由 Expo prebuild 生成；持久改动放 `app.json`、`plugins/`、`modules/forum-platform/`、`modules/forum-content-selection/` 或 `patches/`。
 

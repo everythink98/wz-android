@@ -342,6 +342,9 @@ describe('Topic and More controls', () => {
 
     try {
       expect(view.getByRole('radio', { name: '主题，浅色', checked: true })).toBeVisible();
+      for (const option of view.getAllByRole('radio')) {
+        expect(StyleSheet.flatten(option.props.style).minHeight).toBeGreaterThanOrEqual(48);
+      }
       await fireEvent.press(view.getByRole('radio', { name: '主题，深色' }));
       await fireEvent.press(view.getByRole('radio', { name: '行距，宽松' }));
       await fireEvent.press(view.getByRole('radio', { name: '正文宽度，宽' }));
@@ -481,7 +484,7 @@ describe('Topic and More controls', () => {
         left: 72,
         top: 214,
         width: 272,
-        maxHeight: 336
+        maxHeight: 400
       });
 
       await act(async () => reportProgress({ phase: 'downloading', percent: 35 }));

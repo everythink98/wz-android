@@ -1,26 +1,25 @@
 import { recordUserInteraction } from '@/platform/network/userPresence';
 import { useEffect, useRef, useState } from 'react';
 import { StyleSheet, Text, type TextInputInstance, View } from 'react-native';
-import { CalendarCheck, Check, ChevronDown, Dices, KeyRound, Save, Trash2 } from 'lucide-react-native';
-import { Divider, List, Menu } from 'react-native-paper';
+import { Activity, CalendarCheck, Check, Dices, Image } from 'lucide-react-native';
+import { Menu } from 'react-native-paper';
 import type { NodeSeekAttendanceBoard, NodeSeekCheckInState } from '@/domain/forum/accountData';
-import { AppButton } from '@/ui/controls/ButtonControls';
 import { AppTextInput } from '@/ui/controls/InputControls';
 import { DisclosureChevron, ExpandableContent } from '@/ui/controls/ExpandableControls';
 import type { ReaderTheme } from '@/ui/theme/tokens';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import type { MoreScreenStyles } from '../styles';
-import { createMoreSiteSettingStyles } from '../accountStyles';
+import { createSettingsStyles } from '../settingsStyles';
 import { useCloseOnBack } from '../useCloseOnBack';
+import { SettingsAction, SiteSettingRow } from './SettingsControls';
 
 function createAttendanceStyles(theme: ReaderTheme) {
   return StyleSheet.create({
-    section: { gap: 4, paddingVertical: 4 },
+    section: { gap: 4, paddingVertical: 6 },
     statusRow: { alignItems: 'center', flexDirection: 'row', gap: 6, minHeight: 24 },
     status: { flex: 1, minWidth: 0 },
     signed: { color: theme.ink },
-    actions: { flexDirection: 'row', gap: 8, paddingVertical: 4 },
-    action: { flex: 1, minWidth: 0 }
+    actions: { flexDirection: 'row', gap: 8 }
   });
 }
 
@@ -54,25 +53,24 @@ export function NodeSeekServicesPanel({
   const [thresholdMenuOpen, setThresholdMenuOpen] = useState(false);
   const [draft, setDraft] = useState({ value: '' });
   const keyInput = useRef<TextInputInstance>(null);
-  const { styles: settingStyles } = useReaderThemeStyles(createMoreSiteSettingStyles);
+  const { styles: settingStyles } = useReaderThemeStyles(createSettingsStyles);
   const expanded = expansion === 'expanded';
   const manualEntry = manualExpansion === 'expanded';
+  const authorization = apiKeyAuthorized ? '已授权' : '未授权';
+  const authorizeLabel = apiKeyAuthorized ? '重新授权' : apiKeySaved ? '恢复授权' : '获取授权';
   const openThresholdMenu = () => {
     keyInput.current?.blur();
     setThresholdMenuOpen(true);
   };
-  const thresholdButton = (
-    <AppButton
-      variant={thresholdMenuOpen ? 'primary' : 'default'}
-      style={settingStyles.action}
-      label={`${recoveryThreshold} 次`}
-      accessibilityLabel="读取通道自愈阈值"
-      expanded={thresholdMenuOpen}
-      accessibilityHint={`当前 ${recoveryThreshold} 次，点按选择`}
-      icon={ChevronDown}
-      trailingIcon
-      onPress={openThresholdMenu}
-    />
+  const thresholdValue = (
+    <View style={settingStyles.trailing}>
+      <Text style={[settingStyles.value, settingStyles.actionValue]}>{recoveryThreshold} 次</Text>
+      <DisclosureChevron
+        expanded={thresholdMenuOpen}
+        color={thresholdMenuOpen ? settingStyles.accent.color : theme.muted}
+        size={18}
+      />
+    </View>
   );
 
   // Paper's dismiss listener does not consume Android Back.
@@ -90,62 +88,52 @@ export function NodeSeekServicesPanel({
 
   return (
     <>
-      <List.Item
-        title="读取通道自愈阈值"
-        accessible={false}
+      <SiteSettingRow
+        label="读取通道自愈阈值"
+        icon={Activity}
+        accessibilityHint={`当前 ${recoveryThreshold} 次，点按选择`}
+        expanded={thresholdMenuOpen}
         onPress={openThresholdMenu}
-        titleNumberOfLines={2}
-        style={settingStyles.row}
-        containerStyle={settingStyles.rowContainer}
-        contentStyle={settingStyles.rowContent}
-        titleStyle={settingStyles.title}
-        right={() =>
-          thresholdMenuOpen ? (
-            <Menu
-              visible
-              onDismiss={() => setThresholdMenuOpen(false)}
-              anchorPosition="bottom"
-              statusBarHeight={0}
-              overlayAccessibilityLabel="关闭次数选择"
-              contentStyle={settingStyles.menu}
-              anchor={thresholdButton}
-            >
-              {[1, 2, 3, 4, 5].map((value) => (
-                <Menu.Item
-                  key={value}
-                  title={`${value} 次`}
-                  accessibilityLabel={`${value} 次`}
-                  accessibilityState={{ selected: value === recoveryThreshold }}
-                  trailingIcon={
-                    value === recoveryThreshold ? ({ color, size }) => <Check color={color} size={size} /> : undefined
-                  }
-                  titleStyle={settingStyles.title}
-                  onPress={() => {
-                    recordUserInteraction();
-                    setThresholdMenuOpen(false);
-                    onRecoveryThresholdChange(value);
-                  }}
-                />
-              ))}
-            </Menu>
-          ) : (
-            thresholdButton
-          )
-        }
-      />
-      <Divider style={settingStyles.divider} />
-      <List.Item
-        title="NodeImage 授权"
-        description={apiKeyAuthorized ? '已授权' : undefined}
-        accessibilityRole="button"
-        accessibilityLabel={`NodeImage 授权，${apiKeyAuthorized ? '已授权' : '未授权'}`}
-        accessibilityState={{ expanded }}
-        style={settingStyles.row}
-        containerStyle={settingStyles.rowContainer}
-        contentStyle={settingStyles.rowContent}
-        titleStyle={settingStyles.title}
-        descriptionStyle={settingStyles.description}
-        right={() => <DisclosureChevron expanded={expanded} color={theme.muted} />}
+      >
+        {thresholdMenuOpen ? (
+          <Menu
+            visible
+            onDismiss={() => setThresholdMenuOpen(false)}
+            anchorPosition="bottom"
+            statusBarHeight={0}
+            overlayAccessibilityLabel="关闭次数选择"
+            contentStyle={settingStyles.menu}
+            anchor={thresholdValue}
+          >
+            {[1, 2, 3, 4, 5].map((value) => (
+              <Menu.Item
+                key={value}
+                title={`${value} 次`}
+                accessibilityLabel={`${value} 次`}
+                accessibilityState={{ selected: value === recoveryThreshold }}
+                trailingIcon={
+                  value === recoveryThreshold ? () => <Check color={settingStyles.accent.color} size={18} /> : undefined
+                }
+                style={value === recoveryThreshold ? settingStyles.menuSelected : undefined}
+                titleStyle={[settingStyles.title, value === recoveryThreshold && settingStyles.accent]}
+                onPress={() => {
+                  recordUserInteraction();
+                  setThresholdMenuOpen(false);
+                  onRecoveryThresholdChange(value);
+                }}
+              />
+            ))}
+          </Menu>
+        ) : (
+          thresholdValue
+        )}
+      </SiteSettingRow>
+      <SiteSettingRow
+        label="NodeImage 授权"
+        icon={Image}
+        value={authorization}
+        accessibilityLabel={`NodeImage 授权，${authorization}`}
+        expanded={expanded}
         onPress={() => {
           setExpansion((value) => (value === 'expanded' ? 'collapsed' : 'expanded'));
           if (expanded) {
@@ -158,38 +146,22 @@ export function NodeSeekServicesPanel({
       {expansion !== 'unopened' ? (
         <ExpandableContent expanded={expanded} style={settingStyles.section}>
           <View style={settingStyles.actions}>
-            <AppButton
-              style={settingStyles.serviceAction}
-              icon={KeyRound}
-              variant="primary"
-              label={apiKeyBusy ? '授权处理中' : '获取 / 恢复授权'}
+            <SettingsAction
+              grow
+              tone="primary"
+              label={apiKeyBusy ? '授权中' : authorizeLabel}
               accessibilityLabel="获取 / 恢复授权"
               loading={apiKeyBusy}
-              disabled={apiKeyBusy}
               onPress={onAuthorizeApiKey}
             />
             {apiKeySaved ? (
-              <AppButton
-                style={settingStyles.serviceAction}
-                icon={Trash2}
-                variant="danger"
-                label="清除 Key"
-                accessibilityLabel="清除 Key"
-                disabled={apiKeyBusy}
-                onPress={onClearApiKey}
-              />
+              <SettingsAction grow tone="danger" label="清除 Key" disabled={apiKeyBusy} onPress={onClearApiKey} />
             ) : null}
           </View>
-          <List.Item
-            title="手动粘贴 Key"
-            accessibilityRole="button"
+          <SiteSettingRow
+            label="手动粘贴 Key"
             accessibilityLabel={manualEntry ? '收起手动备用' : '手动粘贴备用'}
-            accessibilityState={{ expanded: manualEntry }}
-            style={settingStyles.row}
-            containerStyle={settingStyles.rowContainer}
-            contentStyle={settingStyles.rowContent}
-            titleStyle={settingStyles.title}
-            right={() => <DisclosureChevron expanded={manualEntry} color={theme.muted} />}
+            expanded={manualEntry}
             onPress={() => {
               setManualExpansion((value) => (value === 'expanded' ? 'collapsed' : 'expanded'));
               if (manualEntry) {
@@ -199,7 +171,7 @@ export function NodeSeekServicesPanel({
             }}
           />
           {manualExpansion !== 'unopened' ? (
-            <ExpandableContent expanded={manualEntry} style={settingStyles.section}>
+            <ExpandableContent expanded={manualEntry} style={settingStyles.manualEntry}>
               <AppTextInput
                 ref={keyInput}
                 variant="outlined"
@@ -212,27 +184,22 @@ export function NodeSeekServicesPanel({
                 placeholder="NodeImage API Key"
                 placeholderTextColor={theme.muted}
                 secureTextEntry
-                style={settingStyles.input}
                 value={draft.value}
                 onChange={recordUserInteraction}
                 onChangeText={(value) => setDraft({ value })}
               />
-              <View style={settingStyles.actions}>
-                <AppButton
-                  style={settingStyles.serviceAction}
-                  icon={Save}
-                  variant="primary"
-                  label={apiKeyBusy ? '保存中' : '保存 Key'}
-                  accessibilityLabel={apiKeyBusy ? '保存中' : '保存 Key'}
-                  loading={apiKeyBusy}
-                  disabled={apiKeyBusy || !draft.value.trim()}
-                  onPress={() => {
-                    void onSaveApiKey(draft.value).then((saved) => {
-                      if (saved) setDraft((current) => (current === draft ? { value: '' } : current));
-                    });
-                  }}
-                />
-              </View>
+              <SettingsAction
+                tone="confirm"
+                label={apiKeyBusy ? '保存中' : '保存 Key'}
+                accessibilityLabel={apiKeyBusy ? '保存中' : '保存 Key'}
+                loading={apiKeyBusy}
+                disabled={apiKeyBusy || !draft.value.trim()}
+                onPress={() => {
+                  void onSaveApiKey(draft.value).then((saved) => {
+                    if (saved) setDraft((current) => (current === draft ? { value: '' } : current));
+                  });
+                }}
+              />
             </ExpandableContent>
           ) : null}
         </ExpandableContent>
@@ -291,43 +258,32 @@ export function NodeSeekAttendancePanel({
       </View>
       {showCheckInActions ? (
         <View style={attendanceStyles.actions}>
-          <View style={attendanceStyles.action}>
-            <AppButton
-              icon={CalendarCheck}
-              label="普通签到"
-              variant={canCheckIn ? 'solid' : 'default'}
-              loading={busy && pendingMode === 'normal'}
-              disabled={!canCheckIn}
-              onPress={() => {
-                setPendingMode('normal');
-                onCheckIn(false);
-              }}
-            />
-          </View>
-          <View style={attendanceStyles.action}>
-            <AppButton
-              icon={Dices}
-              label="随机签到"
-              loading={busy && pendingMode === 'random'}
-              disabled={!canCheckIn}
-              onPress={() => {
-                setPendingMode('random');
-                onCheckIn(true);
-              }}
-            />
-          </View>
+          <SettingsAction
+            grow
+            icon={CalendarCheck}
+            label="普通签到"
+            tone="primary"
+            loading={busy && pendingMode === 'normal'}
+            disabled={!canCheckIn}
+            onPress={() => {
+              setPendingMode('normal');
+              onCheckIn(false);
+            }}
+          />
+          <SettingsAction
+            grow
+            icon={Dices}
+            label="随机签到"
+            loading={busy && pendingMode === 'random'}
+            disabled={!canCheckIn}
+            onPress={() => {
+              setPendingMode('random');
+              onCheckIn(true);
+            }}
+          />
         </View>
       ) : null}
-      {error ? (
-        <AppButton
-          compact
-          variant="ghost"
-          label="重试签到状态"
-          loading={loading}
-          disabled={working}
-          onPress={onRefresh}
-        />
-      ) : null}
+      {error ? <SettingsAction label="重试签到状态" loading={loading} disabled={working} onPress={onRefresh} /> : null}
     </View>
   );
 }

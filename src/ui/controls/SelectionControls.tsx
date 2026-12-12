@@ -1,5 +1,5 @@
 import { useEffect, useRef, type ComponentRef } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import type { LucideIcon } from 'lucide-react-native';
 import { TouchableRipple } from 'react-native-paper';
 import { ScrollView } from 'react-native-gesture-handler';
@@ -119,8 +119,46 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       textAlign: 'center'
     },
     tabTextActive: { color: selectedColor, fontWeight: '600' },
-    settingGroup: { gap: 7 },
-    panelTitle: { ...ui.text(theme.ink, 15), fontWeight: '600' }
+    settingGroup: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      flexWrap: 'wrap',
+      columnGap: 10,
+      rowGap: 4,
+      paddingVertical: 2
+    },
+    settingTitle: { ...ui.text(theme.ink, 14, 20), fontWeight: '500' },
+    settingRail: {
+      flexDirection: 'row',
+      width: Math.max(174, ui.size(198)),
+      maxWidth: '100%',
+      marginLeft: 'auto'
+    },
+    settingOutline: {
+      ...StyleSheet.absoluteFill,
+      top: 4,
+      bottom: 4,
+      borderRadius: readerRadii.control,
+      borderWidth: 1,
+      borderColor: theme.line
+    },
+    settingTarget: { minHeight: 48, flex: 1, justifyContent: 'center', paddingVertical: 7, paddingHorizontal: 3 },
+    settingOption: {
+      minHeight: 34,
+      flexDirection: 'row',
+      gap: 6,
+      alignItems: 'center',
+      justifyContent: 'center',
+      paddingVertical: 5,
+      paddingHorizontal: 2,
+      borderWidth: 1,
+      borderColor: 'transparent',
+      overflow: 'hidden',
+      borderRadius: readerRadii.control - 3
+    },
+    settingSelected: { backgroundColor: theme.primarySoft },
+    settingText: { ...ui.text(theme.muted, 13, 19), fontWeight: '500', textAlign: 'center', flexShrink: 1 }
   });
 }
 
@@ -233,18 +271,52 @@ export function SettingRail({
   title,
   items,
   value,
+  disabled = false,
   onChange
 }: {
   title: string;
-  items: { value: string; label: string }[];
+  items: readonly { value: string; label: string; icon?: LucideIcon }[];
   value: string;
+  disabled?: boolean;
   onChange: (value: string) => void;
 }) {
-  const { styles } = useReaderThemeStyles(createStyles);
+  const { styles, theme } = useReaderThemeStyles(createStyles);
   return (
     <View style={styles.settingGroup}>
-      <Text style={styles.panelTitle}>{title}</Text>
-      <PillRail items={items} value={value} onChange={onChange} />
+      <Text style={styles.settingTitle}>{title}</Text>
+      <View style={styles.settingRail}>
+        <View pointerEvents="none" style={styles.settingOutline} />
+        {items.map(({ label, value: option, icon: Icon }) => {
+          const checked = value === option;
+          return (
+            <Pressable
+              key={option}
+              accessibilityRole="radio"
+              accessibilityLabel={`${title}，${label}`}
+              accessibilityState={{ checked, disabled }}
+              disabled={disabled}
+              style={styles.settingTarget}
+              onPress={() => {
+                if (!checked) onChange(option);
+              }}
+            >
+              {({ pressed }) => (
+                <View style={[styles.settingOption, (checked || pressed) && styles.settingSelected]}>
+                  {Icon ? (
+                    <Icon
+                      accessible={false}
+                      size={16}
+                      strokeWidth={1.8}
+                      color={checked ? styles.pillTextActive.color : theme.muted}
+                    />
+                  ) : null}
+                  <Text style={[styles.settingText, checked && styles.pillTextActive]}>{label}</Text>
+                </View>
+              )}
+            </Pressable>
+          );
+        })}
+      </View>
     </View>
   );
 }

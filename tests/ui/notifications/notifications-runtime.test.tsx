@@ -2252,6 +2252,64 @@ describe('notification runtime', () => {
     await settleStartedRuntimeTasks();
   });
 
+  it.each(['unmount', 'replacement', 'not-ready', 'during cleanup'] as const)(
+    'leaves the native response for the next listener (%s)',
+    async (change) => {
+      const open = jest.fn(() => true);
+      const options = runtimeOptions(open, undefined, ['nodeseek']);
+      const response = notificationResponse('nodeseek', 'next', 2);
+      const hook = await renderHook(
+        (ready: boolean) => {
+          const runtime = useNotificationsRuntime({ ...options, contentSourcesReady: ready });
+          React.useLayoutEffect(() => {
+            if (ready || change !== 'during cleanup') return;
+            jest.mocked(Notifications.getLastNotificationResponse).mockReturnValue(response);
+            jest.mocked(Notifications.addNotificationResponseReceivedListener).mock.calls[0]![0](response);
+          }, [ready]);
+          return runtime;
+        },
+        { wrapper: QueryTestWrapper, initialProps: true }
+      );
+      await waitFor(() => expect(Notifications.addNotificationResponseReceivedListener).toHaveBeenCalledTimes(1));
+      const retired = jest.mocked(Notifications.addNotificationResponseReceivedListener).mock.calls[0]![0];
+      if (change === 'unmount') await hook.unmount();
+      else if (change === 'replacement') {
+        await renderHook(() => useNotificationsRuntime(options), { wrapper: QueryTestWrapper });
+      } else await hook.rerender(false);
+
+      if (change !== 'during cleanup') {
+        jest.mocked(Notifications.getLastNotificationResponse).mockReturnValue(response);
+        await act(async () => retired(response));
+      }
+      expect(open).not.toHaveBeenCalled();
+      expect(Notifications.clearLastNotificationResponse).not.toHaveBeenCalled();
+      if (change === 'during cleanup' || change === 'not-ready') {
+        await hook.rerender(true);
+        await waitFor(() => expect(open).toHaveBeenCalledTimes(1));
+        expect(Notifications.clearLastNotificationResponse).toHaveBeenCalledTimes(1);
+      }
+    }
+  );
+
+  it('does not clear a newer native tap while opening an earlier one', async () => {
+    const next = notificationResponse('linuxdo', 'next', 2);
+    const open = jest
+      .fn(() => true)
+      .mockImplementationOnce(() => {
+        jest.mocked(Notifications.getLastNotificationResponse).mockReturnValue(next);
+        return true;
+      });
+    const options = runtimeOptions(open, undefined, ['nodeseek', 'linuxdo']);
+    await renderHook(() => useNotificationsRuntime(options), { wrapper: QueryTestWrapper });
+    await waitFor(() => expect(Notifications.addNotificationResponseReceivedListener).toHaveBeenCalledTimes(1));
+    const listener = jest.mocked(Notifications.addNotificationResponseReceivedListener).mock.calls[0]![0];
+    await act(async () => listener(notificationResponse('nodeseek', 'first', 1)));
+    expect(Notifications.clearLastNotificationResponse).not.toHaveBeenCalled();
+    await act(async () => listener(next));
+    expect(open.mock.calls).toEqual([['nodeseek'], ['linuxdo']]);
+    expect(Notifications.clearLastNotificationResponse).toHaveBeenCalledTimes(1);
+  });
+
   it.each([true, false])(
     'keeps the latest cold tap when queued events and a new tap interleave (early echo: %s)',
     async (earlyEcho) => {

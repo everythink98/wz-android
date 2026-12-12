@@ -82,30 +82,35 @@ export function verifyDiagnosticProof({ mode, ready, after, symbolsDirectory }) 
       .map((event) => JSON.stringify(event, Object.keys(event).sort()))
   ).size;
   if (faultEventCount !== 1) throw new Error(`Expected exactly one distinct ${mode} exception record.`);
-  const previousExit = all.nativeLines.find(
-    (event) =>
-      event.buildId === ready.buildId &&
-      event.operation === 'previous-exit' &&
-      event.processSessionId === after.processSessionId &&
-      event.previousProcessSessionId === ready.processSessionId &&
-      event.state === 'available' &&
-      (mode === 'promise'
-        ? event.exitReason === 'user-stopped'
-        : mode === 'java'
-          ? event.exitReason === 'crash'
-          : [
-              'crash',
-              'native-crash',
-              'anr',
-              'low-memory',
-              'resource-limit',
-              'user-stopped',
-              'self-exit',
-              'signal',
-              'other'
-            ].includes(event.exitReason))
+  const exits = all.nativeLines.filter(
+    (event) => event.operation === 'previous-exit' && event.processSessionId === after.processSessionId
   );
-  if (!previousExit) throw new Error(`Missing attributed ${mode} previous-exit evidence.`);
+  const [previousExit] = exits;
+  const expectedReasons =
+    mode === 'promise'
+      ? ['user-stopped']
+      : mode === 'java'
+        ? ['crash']
+        : [
+            'crash',
+            'native-crash',
+            'anr',
+            'low-memory',
+            'resource-limit',
+            'user-stopped',
+            'self-exit',
+            'signal',
+            'other'
+          ];
+  if (
+    exits.length !== 1 ||
+    previousExit.buildId !== after.buildId ||
+    previousExit.previousBuildId !== ready.buildId ||
+    previousExit.previousProcessSessionId !== ready.processSessionId ||
+    previousExit.state !== 'available' ||
+    !expectedReasons.includes(previousExit.exitReason)
+  )
+    throw new Error(`Missing or ambiguous ${mode} previous-exit evidence.`);
   const symbolicatedStack =
     mode === 'java'
       ? retraceNativeDiagnosticEvent(event, symbolsDirectory)

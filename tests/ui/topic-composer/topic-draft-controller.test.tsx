@@ -128,7 +128,11 @@ function response(body: string, status = 200) {
 const config = Buffer.from(
   JSON.stringify({ user: { rank: 2 }, allCategory: [{ key: 'tech', cn_text: '技术' }] })
 ).toString('base64');
-function runtimeFor(id = '123', fetcher?: Fetcher): TopicComposerRouteRuntimeValue {
+function runtimeFor(
+  id = '123',
+  fetcher?: Fetcher,
+  sessionEpochs: TopicComposerRouteRuntimeValue['sessionEpochs'] = { nodeseek: 0, linuxdo: 0, yaohuo: 0 }
+): TopicComposerRouteRuntimeValue {
   const states = createSiteSessionStates();
   for (const site of ['nodeseek', 'linuxdo', 'yaohuo'] as const)
     states[site] = { ...states[site], status: 'logged-in', currentUser: { ...testAccountUser(site), id } };
@@ -136,7 +140,7 @@ function runtimeFor(id = '123', fetcher?: Fetcher): TopicComposerRouteRuntimeVal
   return {
     enabledSources: ['nodeseek', 'linuxdo', 'yaohuo'],
     sessions,
-    sessionEpochs: { nodeseek: 0, linuxdo: 0, yaohuo: 0 },
+    sessionEpochs,
     appActive: true,
     fetcher:
       (fetcher &&
@@ -156,7 +160,7 @@ function runtimeFor(id = '123', fetcher?: Fetcher): TopicComposerRouteRuntimeVal
     ensureWritableSession: async (source) => ({
       source,
       identityKey: siteSessionIdentityKey(sessions[source]),
-      sessionEpoch: 0
+      sessionEpoch: sessionEpochs[source]
     }),
     isWritableSessionTicketCurrent: () => true,
     ensureNodeImageApiKey: async () => 'fixture-key',
@@ -697,7 +701,7 @@ describe('topic draft lifecycle', () => {
       await waitFor(() => expect(hook.result.current.contextLoading).toBe(false));
       expect(fetcher.mock.calls.length).toBeGreaterThan(calls);
       const refreshed = fetcher.mock.calls.length;
-      await hook.rerender({ owner: { ...owner, sessionEpochs: { ...owner.sessionEpochs, [source]: 1 } } });
+      await hook.rerender({ owner: runtimeFor('123', fetcher, { ...owner.sessionEpochs, [source]: 1 }) });
       await waitFor(() => expect(hook.result.current.contextLoading).toBe(false));
       expect(fetcher.mock.calls.length).toBeGreaterThan(refreshed);
     }

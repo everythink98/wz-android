@@ -4,8 +4,10 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
+import pngjs from 'pngjs';
 import { runAgentDevice } from './agent-device-runtime.mjs';
 import { readProofAvd, sharedApi35Avd } from './isolated-proof-avd.mjs';
+import { inspectMediaPressureClip, recordMediaPressureEntry } from './media-pressure-clip.mjs';
 
 const pkg = 'com.wz.reader';
 const hash = (value) => createHash('sha256').update(value).digest('hex');
@@ -17,6 +19,50 @@ export function assertMediaPressureAvd(avd) {
   avd = avd.trim().split(/\r?\n/)[0].trim();
   check(avd === 'WZ_ImageRuntime_Test_API35' || avd === sharedApi35Avd, `Refusing non-proof device: ${avd}`);
   return avd;
+}
+
+// This proof uses a moving lavfi testsrc2 pattern. Never classify ordinary user video by color.
+export function mediaPatternFrame(name, { width, height, data }) {
+  const pixels = width * height;
+  check(pixels > 0 && data.length === pixels * 4, `Invalid RGBA frame: ${name}`);
+  // The 320 × 180 pattern is centered in fullscreen. Ignore Android's immersive hint in the letterbox.
+  const rows = name.startsWith('video-sample-') ? height : Math.min(height, Math.round((width * 9) / 16));
+  const start = Math.floor((height - rows) / 2) * width * 4;
+  const end = start + rows * width * 4;
+  let blackPixels = 0;
+  let colorPixels = 0;
+  for (let offset = 0; offset < data.length; offset += 4) {
+    const r = data[offset],
+      g = data[offset + 1],
+      b = data[offset + 2];
+    if ((r | g | b) === 0) blackPixels++;
+    if (offset >= start && offset < end && Math.max(r, g, b) - Math.min(r, g, b) >= 64) colorPixels++;
+  }
+  return { name, width, height, blackPixels, colorPixels, digest: hash(data.subarray(start, end)) };
+}
+
+export function assertMediaPressureFrames(frames, fullscreenEntries) {
+  check(frames.length === 2 * (1 + fullscreenEntries), 'Missing inline or fullscreen samples');
+  const sampledRounds = new Set();
+  for (let i = 0; i < frames.length; i += 2) {
+    const first = frames[i],
+      last = frames[i + 1];
+    const paired =
+      i === 0
+        ? first.name === 'video-sample-1' && last.name === 'video-sample-2'
+        : first.name.endsWith('-fullscreen-hold-start') && last.name === first.name.replace(/-start$/, '-end');
+    check(paired, `Missing matching samples for ${first.name}`);
+    if (i > 0) {
+      const round = /^\d+-(\d+)-await-fullscreen-exit-/.exec(first.name)?.[1];
+      check(round && !sampledRounds.has(round), `Duplicate or invalid fullscreen sample: ${first.name}`);
+      sampledRounds.add(round);
+    }
+    for (const frame of [first, last]) {
+      // Allow the portrait letterbox and controller dimming, but not a black screen with a few colored controls.
+      check(frame.colorPixels >= frame.width * frame.height * 0.01, `No color pattern in ${frame.name}`);
+    }
+    check(first.digest !== last.digest, `Video samples unchanged at ${first.name}`);
+  }
 }
 
 export function mediaPressureIdentity(packageDump, apkPath, apkHash) {
@@ -39,12 +85,24 @@ export function assertMediaPressureReceipt(receipt, expected, complete = false) 
     check(receipt.processSessionId === expected.processSessionId, 'Native process restarted');
   check(receipt.versionCode === expected.versionCode, 'Installed versionCode and receipt differ');
   check(receipt.isDev === false && receipt.isHermes === true, 'Proof must run its release Hermes bundle');
-  check(receipt.rounds === 20 && receipt.minSeconds === 180 && receipt.externalEvery === 5, 'Unexpected workload');
+  check(
+    receipt.rounds === (expected.rounds ?? 20) &&
+      receipt.minSeconds === 180 &&
+      receipt.externalEvery === (expected.externalEvery ?? 5),
+    'Unexpected workload'
+  );
   check(Array.isArray(receipt.errors) && receipt.errors.length === 0 && !receipt.error, 'Proof reported an error');
   check(receipt.phase !== 'failed', 'Native media proof failed');
+  check(
+    typeof receipt.phase === 'string' &&
+      /^[a-z-]+$/.test(receipt.phase) &&
+      Number.isSafeInteger(receipt.completedRounds) &&
+      receipt.completedRounds >= 0,
+    'Invalid proof phase or round'
+  );
   if (!complete) return;
   check(receipt.phase === 'passed', 'Native media proof has not completed');
-  check(receipt.completedRounds >= 20 && receipt.elapsedMs >= 180_000, 'Insufficient rounds or duration');
+  check(receipt.completedRounds >= receipt.rounds && receipt.elapsedMs >= 180_000, 'Insufficient rounds or duration');
   check(
     Array.isArray(receipt.roundResults) && receipt.roundResults.length === receipt.completedRounds,
     'Incomplete round results'
@@ -156,7 +214,7 @@ export async function driveMediaFullscreen({
     const { x, y, width, height } = node.rect;
     check([x, y, width, height].every(Number.isFinite) && x >= 0 && y >= 0, 'Invalid observed target rectangle');
     // Tap this observed rectangle immediately; resolving the selector again can race native auto-hide animation.
-    tap(Math.round(x + width / 2), Math.round(y + height / 2), node);
+    return tap(Math.round(x + width / 2), Math.round(y + height / 2), node);
   };
   for (let attempt = 0; attempt < 2; attempt++) {
     if (transitioned(readReceipt())) return;
@@ -170,14 +228,14 @@ export async function driveMediaFullscreen({
           ) && visible(node)
       );
       check(frame, 'No visible native video frame to reveal fullscreen controls');
-      press(frame);
+      await press(frame);
       await wait(200);
       nodes = snapshot(`attempt-${attempt + 1}-revealed`);
       button = nodes.find((node) => node.identifier === `${pkg}:id/exo_fullscreen` && visible(node));
     }
     check(button && button.hittable !== false, 'Actual visible exo_fullscreen button absent');
     check(labels.includes(button.label), `Expected native fullscreen ${entering ? 'enter' : 'exit'} button`);
-    press(button);
+    await press(button);
     for (let poll = 0; poll < 16; poll++) {
       await wait(250);
       if (transitioned(readReceipt())) return;
@@ -195,6 +253,9 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
       serial: { type: 'string' },
       apk: { type: 'string' },
       output: { type: 'string' },
+      rounds: { type: 'string', default: '20' },
+      'every-round': { type: 'boolean' },
+      ffmpeg: { type: 'string' },
       'build-id': { type: 'string' }
     }
   });
@@ -203,14 +264,27 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
     'Required: --serial <serial> --apk <apk> --output <new-directory>'
   );
   if (values['build-id']) check(/^[a-f0-9]{32}$/.test(values['build-id']), 'Invalid --build-id');
+  const rounds = Number(values.rounds);
+  const externalEvery = values['every-round'] ? 1 : 5;
+  check(Number.isInteger(rounds) && rounds >= 20 && rounds <= 100, 'Invalid --rounds');
+  if (values.ffmpeg !== undefined) {
+    check(values.ffmpeg, 'Missing --ffmpeg executable');
+    execFileSync(values.ffmpeg, ['-version'], { timeout: 10_000, windowsHide: true, stdio: 'ignore' });
+  }
   const output = path.resolve(values.output);
   check(!existsSync(output), 'Output directory already exists; preserving existing evidence');
   const apkHash = hash(readFileSync(path.resolve(values.apk)));
   mkdirSync(output, { recursive: true });
-  const deadline = Date.now() + 600_000;
+  // Index 0 and the last requested round always include fullscreen and Home, even off cadence.
+  // The original ten minutes cover 20 rounds and 5 such cycles. Add 10s per extra playback round
+  // and 10s per extra device cycle, without changing the per-command or app-side timeouts.
+  const externalRounds = Math.ceil((rounds - 1) / externalEvery) + 1;
+  const budgetMs = 600_000 + (rounds - 20) * 10_000 + (externalRounds - 5) * 10_000;
+  const cleanupReserveMs = 30_000;
+  let deadline = Date.now() + budgetMs - cleanupReserveMs;
   const timeout = () => {
     const remaining = deadline - Date.now();
-    check(remaining > 0, 'Ten-minute runner deadline exceeded');
+    check(remaining > 0, 'Media pressure runner deadline exceeded');
     return Math.min(10_000, remaining);
   };
   const adb = (args, binary = false) =>
@@ -224,14 +298,17 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
   const shell = (...args) => adb(['shell', ...args]);
   const token = randomUUID();
   const session = `media-pressure-${token}`;
+  const recordings = [];
   const result = {
     passed: false,
     token,
     serial: values.serial,
     apk: path.resolve(values.apk),
     apkHash,
-    screenshotEvidence: 'NOT_VERIFIED: inspect both samples for a displayed video frame and visible change',
-    memoryEvidence: 'Raw per-phase dumpsys meminfo; no decoder or memory-leak verdict inferred from release calls'
+    budgetMs,
+    frameCoverage: values.ffmpeg ? 'screenshots-and-entry-clips' : 'screenshots-only',
+    screenshotEvidence: [],
+    memoryEvidence: []
   };
   const persist = () => writeFileSync(path.join(output, 'result.json'), JSON.stringify(result, null, 2));
   const identity = () => {
@@ -272,14 +349,22 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
     check(value.success && Array.isArray(value.data?.nodes), 'Native accessibility snapshot unavailable');
     return value.data.nodes;
   };
-  const screenshot = (name) =>
+  const samples = [];
+  const screenshot = (name) => {
     writeFileSync(path.join(output, `${name}.png`), adb(['exec-out', 'screencap', '-p'], true));
+    if (name !== 'failure') samples.push(name);
+  };
   const evidence = (name) => {
     const currentPid = shell('pidof', pkg).trim();
     check(/^\d+$/.test(currentPid), 'Expected exactly one running proof process');
     if (pid) check(pid === currentPid, 'Proof process died or restarted');
     pid = currentPid;
-    writeFileSync(path.join(output, `${name}.meminfo.txt`), shell('dumpsys', 'meminfo', pid));
+    // Sample from the system side. Calling the app's dump handler would force a GC in the measured run.
+    const memory = shell('dumpsys', 'meminfo', '--local', '-s', pid);
+    writeFileSync(path.join(output, `${name}.meminfo.txt`), memory);
+    const heap = /^\s*Native Heap:\s+(\d+)\s+(\d+)/m.exec(memory);
+    check(heap, `Missing native heap sample at ${name}`);
+    result.memoryEvidence.push({ name, nativeHeapPssKb: Number(heap[1]), nativeHeapRssKb: Number(heap[2]) });
   };
   const readReceipt = () => {
     let receipt;
@@ -289,9 +374,15 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
       // A missing/partially written receipt is retried until the bounded runner deadline.
       return null;
     }
-    if (receipt.token !== token) return null;
+    if (receipt?.token !== token) return null;
+    try {
+      assertMediaPressureReceipt(receipt, expected);
+    } catch (error) {
+      // Keep the failure that ended this run separate from the last receipt used to drive the device.
+      result.rejectedReceipt = receipt;
+      throw error;
+    }
     lastReceipt = receipt;
-    assertMediaPressureReceipt(receipt, expected);
     expected.buildId ||= receipt.buildId;
     expected.processSessionId ||= receipt.processSessionId;
     return receipt;
@@ -301,18 +392,18 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
     result.avd = assertMediaPressureAvd(readProofAvd((...args) => adb(args)));
     result.before = identity();
     check(result.before.apkHash === apkHash, 'Installed APK differs from --apk; runner never installs');
-    expected = { token, versionCode: result.before.versionCode, buildId: values['build-id'] };
+    expected = { token, versionCode: result.before.versionCode, buildId: values['build-id'], rounds, externalEvery };
     startedEpoch = Number(shell('date', '+%s').trim());
     check(Number.isFinite(startedEpoch), 'Device epoch unavailable');
     agent(['open', pkg, '--no-test-ime']);
     safeToDrive = true;
     evidence('000-before');
-    const url = `wzmediapressure://run?token=${token}&rounds=20&minSeconds=180&externalEvery=5`;
+    const url = `wzmediapressure://run?token=${token}&rounds=${rounds}&minSeconds=180&externalEvery=${externalEvery}`;
     shell('am', 'start', '-W', '-a', 'android.intent.action.VIEW', '-d', `'${url}'`, '-n', `${pkg}/.MainActivity`);
     let previous = '';
     let sampled = false;
     let backgroundStarted;
-    while (Date.now() < deadline - 30_000) {
+    while (Date.now() < deadline) {
       const receipt = readReceipt();
       if (!receipt) {
         await delay(250);
@@ -330,15 +421,33 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
         if (receipt.phase === 'await-fullscreen-enter' || receipt.phase === 'await-fullscreen-exit') {
           if (!sampled && receipt.phase === 'await-fullscreen-enter') {
             screenshot('video-sample-1');
-            await delay(1_000);
+            // Leave time to hit the visible fullscreen button before the controls animate away.
+            await delay(250);
             screenshot('video-sample-2');
             sampled = true;
           }
+          const captureEntry = values.ffmpeg && receipt.phase === 'await-fullscreen-enter';
+          const previousRecordings = recordings.length;
           await driveMediaFullscreen({
             receipt,
             snapshot: (attempt) => snapshot(`${name}-${attempt}`),
-            tap: (x, y, node) => {
-              shell('input', 'tap', String(x), String(y));
+            tap: async (x, y, node) => {
+              let recording;
+              if (captureEntry && node.identifier === `${pkg}:id/exo_fullscreen`) {
+                recording = await recordMediaPressureEntry({
+                  serial: values.serial,
+                  output,
+                  name: `${name}-attempt-${recordings.length + 1}`,
+                  timeout: timeout()
+                });
+                recordings.push(recording.finished);
+              }
+              try {
+                shell('input', 'tap', String(x), String(y));
+              } catch (error) {
+                recording?.cancel();
+                throw error;
+              }
               appendFileSync(
                 path.join(output, 'actions.jsonl'),
                 JSON.stringify({
@@ -356,6 +465,7 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
             screenshot: (moment) => screenshot(`${name}-${moment}`),
             wait: delay
           });
+          if (captureEntry) check(recordings.length > previousRecordings, `Missing fullscreen recording for ${name}`);
         } else if (receipt.phase === 'await-background') {
           shell('input', 'keyevent', 'KEYCODE_HOME');
         } else if (receipt.phase === 'await-foreground') {
@@ -370,19 +480,27 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
           assertMediaPressureReceipt(receipt, expected, true);
           check(sampled, 'Missing displayed-frame review samples');
           result.receipt = receipt;
+          // Decode after the run so PNG inspection cannot shift the handoff timestamps.
+          result.screenshotEvidence = samples.map((name) =>
+            mediaPatternFrame(name, pngjs.PNG.sync.read(readFileSync(path.join(output, `${name}.png`))))
+          );
+          assertMediaPressureFrames(result.screenshotEvidence, receipt.fullscreenEntries);
           result.passed = true;
           break;
         }
       }
       await delay(250);
     }
-    check(result.passed, 'Media pressure proof timed out before the ten-minute deadline');
+    check(result.passed, 'Media pressure proof timed out');
   } catch (error) {
     result.error = error?.message || String(error);
     result.detail = String(error?.stderr || error?.stdout || '');
     result.receipt = lastReceipt;
   } finally {
     const failures = [];
+    const clips = await Promise.all(recordings);
+    // An overrun must still allow the final identity check before closing the verified session.
+    deadline = Math.max(deadline, Date.now()) + cleanupReserveMs;
     for (const [name, collect] of Object.entries({
       identity: () => {
         if (!result.before) return;
@@ -396,7 +514,7 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
         safeToDrive = previouslySafe;
       },
       failureScreen: () => {
-        if (!result.passed && safeToDrive) screenshot('failure');
+        if (!result.passed && safeToDrive && lastReceipt && shell('pidof', pkg).trim() === pid) screenshot('failure');
       },
       memory: () => {
         if (pid) evidence('final');
@@ -407,6 +525,9 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
         const lines = raw.split(/\r?\n/).filter((line) => Number(line.trim().split(/\s+/)[0]) >= startedEpoch);
         writeFileSync(path.join(output, 'native-errors.log'), lines.join('\n'));
         result.nativeErrorLines = lines.length;
+        result.pipConfigurationErrors = lines.filter(
+          (line) => line.includes('ExpoVideo') && line.includes('Current activity does not support picture-in-picture')
+        ).length;
         result.nativeErrorReview = lines.length
           ? 'REVIEW_REQUIRED'
           : 'No process error-priority lines captured in run interval';
@@ -416,6 +537,10 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
           )
         )
           throw new Error('Fatal native or JavaScript error captured; inspect native-errors.log');
+        check(
+          result.pipConfigurationErrors === 0,
+          'Inline video configured picture-in-picture on an unsupported activity'
+        );
       },
       session: () => {
         if (safeToDrive) agent(['close']);
@@ -428,6 +553,22 @@ export async function runMediaPressureDeviceProof(argv = process.argv.slice(2)) 
         collect();
       } catch (error) {
         failures.push(`${name}: ${error?.message || String(error)}`);
+      }
+    }
+    if (values.ffmpeg) {
+      result.clipEvidence = clips.map(({ name, file, error }) => {
+        if (error) return { name, error };
+        try {
+          return { name, ...inspectMediaPressureClip(values.ffmpeg, file, timeout()) };
+        } catch {
+          return { name, error: 'Failed to decode a complete moving fullscreen recording' };
+        }
+      });
+      if (result.passed && result.clipEvidence.length < result.receipt.fullscreenEntries)
+        failures.push('Missing fullscreen recordings');
+      for (const clip of result.clipEvidence) {
+        if (clip.error) failures.push(`${clip.name}: ${clip.error}`);
+        else if (clip.blackFrames.length) failures.push(`${clip.name}: ${clip.blackFrames.length} black frames`);
       }
     }
     if (failures.length) {
@@ -446,6 +587,7 @@ if (import.meta.main) {
       console.log(
         JSON.stringify({
           passed: result.passed,
+          frameCoverage: result.frameCoverage,
           rounds: result.receipt.completedRounds,
           elapsedMs: result.receipt.elapsedMs
         })

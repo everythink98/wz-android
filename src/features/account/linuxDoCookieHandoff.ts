@@ -24,11 +24,17 @@ export function createLinuxDoCookieHandoff() {
   let companion: Promise<void> | null = null;
   let release: CookieRelease | null = null;
   let barrierGeneration = 0;
+  const cancelHandoff = () => {
+    const nativeOwned = handoff !== null;
+    handoff = null;
+    companion = null;
+    return nativeOwned;
+  };
   const invalidateBarrier = () => {
     barrierGeneration++;
     preparation = null;
     release = null;
-    handoff = null;
+    cancelHandoff();
   };
   const currentRelease = (generation: number) =>
     release?.intent.generation === generation && release.intent.isCurrent() ? release : null;
@@ -140,13 +146,13 @@ export function createLinuxDoCookieHandoff() {
       });
       return next;
     },
-    cancelHandoff() {
-      const nativeOwned = handoff !== null;
-      handoff = null;
-      return nativeOwned;
-    },
+    cancelHandoff,
     reconcileCompanions(operation: () => Promise<void>) {
-      const next = Promise.resolve(handoff).then(operation);
+      const next = Promise.resolve(handoff).then(async () => {
+        if (companion !== next) throw new CancelledError();
+        await operation();
+        if (companion !== next) throw new CancelledError();
+      });
       companion = next;
       void next
         .catch(() => undefined)
@@ -158,8 +164,7 @@ export function createLinuxDoCookieHandoff() {
       await Promise.all([handoff, companion]);
     },
     release() {
-      handoff = null;
-      companion = null;
+      cancelHandoff();
       release = null;
       releaseWaiters();
     }

@@ -46,8 +46,13 @@ export function FeedRoute() {
   const navigation = useNavigation();
   const listRef = useRef<FlashListRef<Topic> | null>(null);
   useScrollToTop(listRef);
+  const isAtTop = useCallback(
+    () => navigation.isFocused() && listRef.current?.getAbsoluteLastScrollOffset() === 0,
+    [navigation]
+  );
   const controller = useFeedController({
     active,
+    isAtTop,
     enabledSources: runtime.enabledSources,
     enabledSourcesKey: runtime.enabledSourcesKey,
     feedLayoutKey,

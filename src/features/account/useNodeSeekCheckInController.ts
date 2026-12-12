@@ -1,5 +1,5 @@
 import { submitNodeSeekAttendance } from '@/sources/accountAttendance';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import type { NodeSeekAttendanceBoard, NodeSeekCheckInState } from '@/domain/forum/accountData';
 import { isRecord } from '@/domain/forum/html';
@@ -24,6 +24,7 @@ import {
 } from '@/platform/diagnostics/diagnosticPolicy';
 import { WritableSessionBlockedError, type WritableSessionTicket } from '@/domain/session/writableSessionGate';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { useScopedVisit, type ScopedVisit } from '@/ui/hooks/useScopedVisit';
 
 type AttendanceVariables = {
   random: boolean;
@@ -44,7 +45,6 @@ type ScopedAttendanceState = {
 };
 type AttendanceOperation = {
   phase: 'authorizing' | 'mutating';
-  ticket: WritableSessionTicket | null;
   cancellation: AbortController;
 };
 const IDLE: NodeSeekCheckInState = { kind: 'idle' };
@@ -143,28 +143,25 @@ export function useNodeSeekCheckInController({
   readAttendance: (ticket: WritableSessionTicket, signal: AbortSignal) => Promise<NodeSeekAttendanceBoard>;
 }) {
   const sessionTicketRef = useCommittedRef(currentSessionTicket);
-  const mountedRef = useRef(true);
-  const operationRef = useRef<{ phase: 'idle' } | AttendanceOperation>({ phase: 'idle' });
-  const [busyOperation, setBusyOperation] = useState<AttendanceOperation | null>(null);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
+  const visit = useScopedVisit(
+    currentSessionTicket
+      ? JSON.stringify([
+          currentSessionTicket.source,
+          currentSessionTicket.identityKey,
+          currentSessionTicket.sessionEpoch
+        ])
+      : null
+  );
+  const operationRef = useRef<AttendanceOperation | null>(null);
+  const [busyVisit, setBusyVisit] = useState<ScopedVisit | null>(null);
+  useLayoutEffect(
+    () => () => {
       const operation = operationRef.current;
-      if (operation.phase !== 'idle') operation.cancellation.abort();
-    };
-  }, []);
-  useEffect(() => {
-    const operation = operationRef.current;
-    const currentTicket = sessionTicketRef.current;
-    if (
-      operation.phase !== 'idle' &&
-      operation.ticket &&
-      (!currentTicket || !sameTicket(operation.ticket, currentTicket))
-    ) {
-      operation.cancellation.abort();
-    }
-  }, [currentSessionTicket?.identityKey, currentSessionTicket?.sessionEpoch]);
+      operationRef.current = null;
+      operation?.cancellation.abort();
+    },
+    [visit]
+  );
   const [scopedState, setScopedState] = useState<ScopedAttendanceState | null>(null);
   const scopedStateRef = useRef<ScopedAttendanceState | null>(null);
   const commit = useCallback(
@@ -184,8 +181,8 @@ export function useNodeSeekCheckInController({
     []
   );
   const assertCurrent = useCallback(
-    (ticket: WritableSessionTicket, serverConfirmed = false, signal?: AbortSignal) => {
-      if (!mountedRef.current || signal?.aborted || !isWritableSessionTicketCurrent(ticket)) {
+    (ticket: WritableSessionTicket, signal: AbortSignal, serverConfirmed = false) => {
+      if (signal.aborted || !isWritableSessionTicketCurrent(ticket)) {
         throw new AttendanceError('登录状态已变化，请重试', 'stale', serverConfirmed);
       }
     },
@@ -193,9 +190,9 @@ export function useNodeSeekCheckInController({
   );
   const readBoard = useCallback(
     async (ticket: WritableSessionTicket, signal: AbortSignal) => {
-      assertCurrent(ticket, false, signal);
+      assertCurrent(ticket, signal);
       const board = await readAttendance(ticket, signal);
-      assertCurrent(ticket, false, signal);
+      assertCurrent(ticket, signal);
       if (`nodeseek:${board.userId}` !== ticket.identityKey) {
         throw new AttendanceError('签到状态与当前账号不一致', 'stale');
       }
@@ -204,8 +201,8 @@ export function useNodeSeekCheckInController({
     [assertCurrent, readAttendance]
   );
   const expireIfUnauthorized = useCallback(
-    (error: unknown, ticket: WritableSessionTicket) => {
-      if (isRecord(error) && error.reason === 'http-401' && isWritableSessionTicketCurrent(ticket)) {
+    (error: unknown, ticket: WritableSessionTicket, signal: AbortSignal) => {
+      if (!signal.aborted && isRecord(error) && error.reason === 'http-401' && isWritableSessionTicketCurrent(ticket)) {
         onSessionExpired('nodeseek', ticket.sessionEpoch);
       }
     },
@@ -219,10 +216,10 @@ export function useNodeSeekCheckInController({
     reason: DiagnosticReason = 'unconfirmed'
   ): Promise<AttendanceResult> => {
     for (let attempt = 0; attempt < 3; attempt++) {
-      assertCurrent(ticket, serverConfirmed, signal);
+      assertCurrent(ticket, signal, serverConfirmed);
       if (attempt > 0) {
         await waitForAttendanceRead(signal, attempt * 200);
-        assertCurrent(ticket, serverConfirmed, signal);
+        assertCurrent(ticket, signal, serverConfirmed);
       }
       try {
         const board = await readBoard(ticket, signal);
@@ -233,8 +230,8 @@ export function useNodeSeekCheckInController({
         }
         serverDayId ??= today;
       } catch (error) {
-        expireIfUnauthorized(error, ticket);
-        assertCurrent(ticket, serverConfirmed, signal);
+        expireIfUnauthorized(error, ticket, signal);
+        assertCurrent(ticket, signal, serverConfirmed);
         reason = normalizeDiagnosticReason(error);
         if (!canRetryAttendanceRead(error)) break;
       }
@@ -265,7 +262,7 @@ export function useNodeSeekCheckInController({
         result = await submitNodeSeekAttendance({
           fetcher: withRequestBeforeSend(
             withDiagnosticFetcher(trace, authenticatedFetcher),
-            () => assertCurrent(ticket),
+            () => assertCurrent(ticket, signal),
             dispatchState
           ),
           random,
@@ -273,8 +270,8 @@ export function useNodeSeekCheckInController({
           userAgent: getNodeSeekUserAgent()
         });
       } catch (error) {
-        expireIfUnauthorized(error, ticket);
-        assertCurrent(ticket);
+        expireIfUnauthorized(error, ticket, signal);
+        assertCurrent(ticket, signal);
         if (!dispatchState.mayHaveSent || (isRecord(error) && error.reason === 'http-401')) {
           throw new AttendanceError(errorMessage(error), normalizeDiagnosticReason(error));
         }
@@ -289,8 +286,8 @@ export function useNodeSeekCheckInController({
               };
             }
           } catch (readError) {
-            expireIfUnauthorized(readError, ticket);
-            assertCurrent(ticket);
+            expireIfUnauthorized(readError, ticket, signal);
+            assertCurrent(ticket, signal);
           }
           throw new AttendanceError(errorMessage(error), normalizeDiagnosticReason(error));
         }
@@ -298,14 +295,14 @@ export function useNodeSeekCheckInController({
       }
       if (!isRecord(result) || result.success !== true) return reconcile(ticket, false, serverDayId, signal);
       markDiagnosticStage(trace, 'transport', { source: 'nodeseek', state: 'confirmed', serverConfirmed: true });
-      assertCurrent(ticket, true);
+      assertCurrent(ticket, signal, true);
       const current =
         typeof result.current === 'number' && Number.isFinite(result.current) ? result.current : undefined;
       onConfirmed?.(ticket, current);
       return reconcile(ticket, true, serverDayId, signal);
     },
-    onSuccess: ({ state, serverConfirmed, serverDayId, reason }, { ticket, trace }) => {
-      if (!mountedRef.current || !isWritableSessionTicketCurrent(ticket)) {
+    onSuccess: ({ state, serverConfirmed, serverDayId, reason }, { ticket, trace, signal }) => {
+      if (signal.aborted || !isWritableSessionTicketCurrent(ticket)) {
         finishDiagnosticTrace(trace, 'stale', { source: 'nodeseek', reason: 'stale', serverConfirmed });
         return;
       }
@@ -320,9 +317,9 @@ export function useNodeSeekCheckInController({
         ...(state.kind !== 'signed' ? { reason: reason ?? 'unconfirmed' } : {})
       });
     },
-    onError: (error, { ticket, trace }) => {
-      expireIfUnauthorized(error, ticket);
-      const current = mountedRef.current && isWritableSessionTicketCurrent(ticket);
+    onError: (error, { ticket, trace, signal }) => {
+      expireIfUnauthorized(error, ticket, signal);
+      const current = !signal.aborted && isWritableSessionTicketCurrent(ticket);
       const failure =
         error instanceof AttendanceError
           ? error
@@ -336,79 +333,47 @@ export function useNodeSeekCheckInController({
     }
   });
 
-  const isCurrentOperation = useCallback(
-    (operation: AttendanceOperation, currentTicket = sessionTicketRef.current) => {
-      return operation.ticket
-        ? Boolean(
-            currentTicket &&
-            sameTicket(operation.ticket, currentTicket) &&
-            isWritableSessionTicketCurrent(operation.ticket)
-          )
-        : currentTicket === null;
-    },
-    [isWritableSessionTicketCurrent]
-  );
-  const beginOperation = useCallback(() => {
-    if (operationRef.current.phase !== 'idle' && isCurrentOperation(operationRef.current)) return null;
-    const previous = operationRef.current;
-    if (previous.phase !== 'idle') previous.cancellation.abort();
-    const operation: AttendanceOperation = {
-      phase: 'authorizing',
-      ticket: sessionTicketRef.current,
-      cancellation: new AbortController()
-    };
-    operationRef.current = operation;
-    setBusyOperation(operation);
-    return operation;
-  }, [isCurrentOperation]);
-  const finishOperation = useCallback((operation: AttendanceOperation) => {
-    if (operationRef.current !== operation) return;
-    operationRef.current = { phase: 'idle' };
-    if (mountedRef.current) setBusyOperation(null);
-  }, []);
-
   const checkIn = useCallback(
     async (random = false) => {
+      const requested = sessionTicketRef.current;
+      if (!visit.isCurrent() || !requested || operationRef.current) return;
       const previous = scopedStateRef.current;
-      if (previous && previous.state.kind !== 'idle' && isWritableSessionTicketCurrent(previous.ticket)) return;
-      const operation = beginOperation();
-      if (!operation) return;
+      if (previous && previous.state.kind !== 'idle' && sameTicket(previous.ticket, requested)) return;
+      const operation: AttendanceOperation = { phase: 'authorizing', cancellation: new AbortController() };
+      operationRef.current = operation;
+      setBusyVisit(visit);
       const trace = beginDiagnosticTrace('session', 'attendance', { source: 'nodeseek' });
       try {
         const ticket = await ensureWritableSession('nodeseek');
-        if (operationRef.current !== operation) {
+        if (
+          operationRef.current !== operation ||
+          !sameTicket(requested, ticket) ||
+          !isWritableSessionTicketCurrent(ticket)
+        ) {
           finishDiagnosticTrace(trace, 'stale', { source: 'nodeseek', reason: 'stale' });
           return;
         }
-        operation.ticket = ticket;
-        setBusyOperation({ ...operation });
         operation.phase = 'mutating';
         await mutation.mutateAsync({ random, ticket, trace, signal: operation.cancellation.signal });
       } catch (error) {
-        if (operation.phase !== 'mutating') {
-          if (operationRef.current !== operation || !isCurrentOperation(operation)) {
-            finishDiagnosticTrace(trace, 'stale', { source: 'nodeseek', reason: 'stale' });
-            return;
-          }
-          notify(errorMessage(error));
-          finishDiagnosticTrace(trace, error instanceof WritableSessionBlockedError ? 'blocked' : 'failure', {
-            source: 'nodeseek',
-            reason: normalizeDiagnosticReason(error)
-          });
+        if (operation.phase !== 'authorizing') return;
+        if (operationRef.current !== operation || !isWritableSessionTicketCurrent(requested)) {
+          finishDiagnosticTrace(trace, 'stale', { source: 'nodeseek', reason: 'stale' });
+          return;
         }
+        notify(errorMessage(error));
+        finishDiagnosticTrace(trace, error instanceof WritableSessionBlockedError ? 'blocked' : 'failure', {
+          source: 'nodeseek',
+          reason: normalizeDiagnosticReason(error)
+        });
       } finally {
-        finishOperation(operation);
+        if (operationRef.current === operation) {
+          operationRef.current = null;
+          setBusyVisit(null);
+        }
       }
     },
-    [
-      beginOperation,
-      finishOperation,
-      isCurrentOperation,
-      ensureWritableSession,
-      isWritableSessionTicketCurrent,
-      mutation.mutateAsync,
-      notify
-    ]
+    [ensureWritableSession, isWritableSessionTicketCurrent, mutation.mutateAsync, notify, sessionTicketRef, visit]
   );
 
   const observeBoard = useCallback(
@@ -435,6 +400,6 @@ export function useNodeSeekCheckInController({
     isWritableSessionTicketCurrent(scopedState.ticket)
       ? scopedState.state
       : IDLE;
-  const busy = busyOperation ? isCurrentOperation(busyOperation, currentSessionTicket) : false;
+  const busy = busyVisit === visit && !!currentSessionTicket && isWritableSessionTicketCurrent(currentSessionTicket);
   return { busy, checkIn, state, observeBoard };
 }

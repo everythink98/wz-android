@@ -2431,6 +2431,98 @@ describe('创建主题发布控制器', () => {
     }
   );
 
+  it('does not submit a draft with a writable ticket from a newer login', async () => {
+    const test = await setup('linuxdo');
+    try {
+      await ready(test);
+      const draft = test.result.current.draft!;
+      test.runtime.ensureWritableSession = async (source) => ({
+        source,
+        identityKey: draft.identityKey,
+        sessionEpoch: 1
+      });
+      await act(async () => test.result.current.submit());
+      expect(test.posts()).toHaveLength(0);
+      expect(await readTopicSubmissionAttempt('linuxdo', draft.identityKey)).toBeNull();
+      expect(test.result.current.draft?.body).toBe(draft.body);
+    } finally {
+      await test.unmount();
+    }
+  });
+
+  it.each(['queued', 'preparing', 'dispatched'] as const)(
+    'keeps a %s publication tied to its original editor visit',
+    async (stage) => {
+      const test = await setup('linuxdo');
+      const prepared = Promise.withResolvers<void>();
+      const response = Promise.withResolvers<Response>();
+      try {
+        await ready(test);
+        const draft = test.result.current.draft!;
+        const prepare = jest.fn(() => prepared.promise);
+        test.runtime.ensureNetworkProxyReady = prepare;
+        test.response(() => response.promise);
+        const submit = test.result.current.submit;
+        let pending: Promise<void> | undefined;
+        if (stage !== 'queued') {
+          if (stage === 'dispatched') prepared.resolve();
+          await act(() => {
+            pending = submit();
+          });
+          await waitFor(() => expect(prepare).toHaveBeenCalled());
+          if (stage === 'dispatched') await waitFor(() => expect(test.posts()).toHaveLength(1));
+        }
+        await test.rerender({ value: test.runtime, active: false });
+        await test.rerender({ value: test.runtime, active: true });
+        await act(async () => {
+          prepared.resolve();
+          response.resolve(Response.json({ post: { id: 101, topic_id: 123, post_number: 1 } }));
+          await (pending ?? submit());
+        });
+        expect(test.posts()).toHaveLength(stage === 'dispatched' ? 1 : 0);
+        expect(test.onPosted).not.toHaveBeenCalled();
+        const attempt = await readTopicSubmissionAttempt('linuxdo', draft.identityKey);
+        if (stage === 'dispatched') {
+          expect(attempt?.status).toBe('posted');
+          expect(test.result.current.draft?.id).not.toBe(draft.id);
+        } else {
+          expect(attempt).toBeNull();
+          expect(test.result.current.draft?.body).toBe(draft.body);
+          await act(async () => test.result.current.submit());
+          expect(test.posts()).toHaveLength(1);
+          expect(test.onPosted).toHaveBeenCalledTimes(1);
+        }
+      } finally {
+        prepared.resolve();
+        response.resolve(new Response('{}'));
+        await test.unmount();
+      }
+    }
+  );
+
+  it('ignores a discard requested before a new login to the same account', async () => {
+    const test = await setup('nodeseek');
+    const dialog = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+      buttons?.find((button) => button.text === '丢弃')?.onPress?.();
+    });
+    try {
+      await ready(test);
+      const before = test.result.current;
+      await test.rerender({
+        value: { ...test.runtime, sessionEpochs: { ...test.runtime.sessionEpochs, nodeseek: 1 } }
+      });
+      await act(async () => before.discard());
+      expect(dialog).not.toHaveBeenCalled();
+      expect(test.result.current.draft?.body).toBe(before.draft?.body);
+      await act(async () => test.result.current.discard());
+      expect(dialog).toHaveBeenCalledTimes(1);
+      expect(test.result.current.draft?.body).toBe('');
+    } finally {
+      dialog.mockRestore();
+      await test.unmount();
+    }
+  });
+
   it('does not reconcile or resend a submission while its original request is pending', async () => {
     const test = await setup();
     await ready(test);

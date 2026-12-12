@@ -9,7 +9,8 @@ import {
 } from '@/domain/forum/discourseLevel';
 import type { SiteSessionViewModel } from '@/domain/session/siteSessionState';
 import { type ReaderTheme } from '@/ui/theme/tokens';
-import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
+import { SettingsAction } from './SettingsControls';
+import { IconButton } from '@/ui/controls/ButtonControls';
 import { LoadingState } from '@/ui/controls/FeedbackStates';
 
 const LINUXDO_LEVEL_TABS = [
@@ -64,7 +65,7 @@ export function LinuxDoLevelPanel({
       <View style={styles.stack}>
         <Text style={styles.meta}>{loginMessage}</Text>
         <View style={styles.actions}>
-          <AppButton label={loginButtonLabel} onPress={onOpenLogin} />
+          <SettingsAction tone="primary" label={loginButtonLabel} onPress={onOpenLogin} />
         </View>
       </View>
     );
@@ -75,7 +76,7 @@ export function LinuxDoLevelPanel({
       {error ? (
         <View style={styles.errorBox}>
           <Text style={styles.errorText}>{error}</Text>
-          <AppButton compact variant="ghost" label="重试等级" disabled={busy} onPress={onRefresh} />
+          <SettingsAction label="重试等级" disabled={busy} onPress={onRefresh} />
         </View>
       ) : null}
       {profile ? (

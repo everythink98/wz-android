@@ -1,34 +1,138 @@
 // @vitest-environment node
 import { expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { runAgentDevice } from '../../scripts/agent-device-runtime.mjs';
 import { waitForMediaProofChange } from '../../dev/media-pressure-proof/wait-for-change';
+import { mediaPressureClip } from '../../scripts/media-pressure-clip.mjs';
 import {
   assertMediaPressureAvd,
+  assertMediaPressureFrames,
   assertMediaPressureReceipt,
   driveMediaFullscreen,
+  mediaPatternFrame,
   mediaPressureIdentity
 } from '../../scripts/run-media-pressure-device-proof.mjs';
 
 const expected = { token: 'fixture-token', buildId: 'a'.repeat(32), versionCode: 7 };
 
-it('leaves the screen and unknown session alone after the first session open fails', async () => {
+it('rejects undersampling and detects near-black frames even with a bright controller or H.264 noise', () => {
+  const oneFrame = 64 * 36;
+  const frames = Buffer.alloc(oneFrame * 12, 116);
+  expect(() => mediaPressureClip(frames)).toThrow('did not change');
+  // A changed layout followed by the frozen handoff image is not proof of playback.
+  frames.fill(168, 0, oneFrame * 5);
+  frames[oneFrame * 8] = 234;
+  frames.fill(119, oneFrame * 10, oneFrame * 11);
+  expect(() => mediaPressureClip(frames)).toThrow('did not change');
+  frames.fill(172, oneFrame * 7, oneFrame * 10);
+  expect(mediaPressureClip(frames)).toEqual({ frames: 12, blackFrames: [] });
+  frames.fill(2, oneFrame, oneFrame * 2);
+  frames.fill(16, oneFrame * 4, oneFrame * 5);
+  frames.fill(235, oneFrame * 4, oneFrame * 4 + 42);
+  expect(mediaPressureClip(frames)).toEqual({ frames: 12, blackFrames: [1, 4] });
+  expect(() => mediaPressureClip(frames.subarray(1))).toThrow(/Incomplete/);
+  expect(() => mediaPressureClip(frames.subarray(0, oneFrame * 2))).toThrow(/Incomplete/);
+});
+
+it('rejects a black fullscreen entry even when the later sample and all release counters pass', () => {
+  const frame = (name: string, offset: number) => {
+    const data = Buffer.alloc(64 * 36 * 4);
+    for (let pixel = 0; pixel < 64 * 36; pixel++) {
+      if (offset >= 0) data[pixel * 4 + ((pixel + offset) % 3)] = 200;
+      data[pixel * 4 + 3] = 255;
+    }
+    return mediaPatternFrame(name, { width: 64, height: 36, data });
+  };
+  const samples = [
+    frame('video-sample-1', 0),
+    frame('video-sample-2', 1),
+    frame('091-20-await-fullscreen-exit-fullscreen-hold-start', 1),
+    frame('091-20-await-fullscreen-exit-fullscreen-hold-end', 2)
+  ];
+  expect(() => assertMediaPressureFrames(samples, 1)).not.toThrow();
+  expect(() => assertMediaPressureFrames(samples.slice(0, 3), 1)).toThrow('Missing');
+  expect(() => assertMediaPressureFrames(samples, 2)).toThrow('Missing');
+  expect(() => assertMediaPressureFrames([...samples, ...samples.slice(2)], 2)).toThrow(/Duplicate/);
+  const black = frame(samples[2].name, -1);
+  expect(black.blackPixels).toBe(64 * 36);
+  expect(() => assertMediaPressureFrames(samples.with(2, black), 1)).toThrow('20-await-fullscreen-exit');
+  expect(() => assertMediaPressureFrames(samples.with(2, frame(samples[2].name, 2)), 1)).toThrow('unchanged');
+
+  // Android's immersive-mode hint can paint the entire upper letterbox while the video stays black.
+  const portrait = Buffer.alloc(64 * 112 * 4);
+  for (let pixel = 0; pixel < 64 * 32; pixel++) portrait[pixel * 4] = 200;
+  const hintOnly = mediaPatternFrame(samples[2].name, { width: 64, height: 112, data: portrait });
+  expect(() => assertMediaPressureFrames(samples.with(2, hintOnly), 1)).toThrow('No color pattern');
+});
+
+it.each([
+  { failure: 'open', elapsedMs: 0 },
+  { failure: 'headers', elapsedMs: 0 },
+  { failure: 'tap', elapsedMs: 0 },
+  { failure: 'proof', elapsedMs: 0 },
+  // The default driver stops at 570s. Even an overrun must leave enough time to verify identity and close.
+  { failure: 'deadline', elapsedMs: 570_000 },
+  { failure: 'deadline', elapsedMs: 600_001 },
+  { failure: 'proof', rounds: 25, elapsedMs: 610_000 },
+  { failure: 'proof', rounds: 25, every: true, elapsedMs: 700_000 },
+  { failure: 'proof', rounds: 100, every: true, elapsedMs: 1_400_000 },
+  { failure: 'deadline', rounds: 100, every: true, elapsedMs: 3_000_000 }
+])('saves evidence and closes on $failure at $elapsedMs ms', async ({ failure, rounds = 20, every, elapsedMs }) => {
   const directory = mkdtempSync(path.join(tmpdir(), 'media-open-failure-'));
   const apk = path.join(directory, 'fixture.apk');
   writeFileSync(apk, 'fixture');
   const digest = createHash('sha256').update('fixture').digest('hex');
   const commands: string[] = [];
-  const open = vi.fn(() => {
-    throw new Error('synthetic open failure');
+  const events: string[] = [];
+  const timeouts: number[] = [];
+  let now = 0;
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+  let token: string | undefined;
+  const open = vi.fn((args: string[]) => {
+    if (failure === 'open') throw new Error('synthetic open failure');
+    if (args[0] === 'snapshot') return JSON.stringify({ success: true, data: { nodes: [fullscreenButton()] } });
+    if (args[0] === 'close') events.push('session-closed');
+    return '';
   });
+  const capture = vi.fn(
+    (_cmd: string, _args: string[], _options: object, finish: (error: Error | null, data: Buffer) => void) => {
+      const stdout = new EventEmitter();
+      setImmediate(() => {
+        const headers = Buffer.from([0, 0, 1, 0x67, 0, 0, 0, 1, 0x68, 0, 0]);
+        stdout.emit('data', headers);
+        if (failure === 'headers') return finish(null, headers);
+        // A static screen may produce no new frame until it receives the tap.
+        events.push('frame');
+        const frame = Buffer.from([1, 0x65, 0xfe, 0, 0]);
+        stdout.emit('data', frame);
+        setImmediate(() => {
+          if (!events.includes('tap')) finish(null, Buffer.concat([headers, frame]));
+        });
+      });
+      return {
+        stdout,
+        kill() {
+          events.push('cancel');
+          setImmediate(() => {
+            events.push('joined');
+            finish(new Error('Canceled'), Buffer.alloc(0));
+          });
+        }
+      };
+    }
+  );
   vi.resetModules();
   vi.doMock('../../scripts/agent-device-runtime.mjs', () => ({ runAgentDevice: open }));
   vi.doMock('node:child_process', () => ({
-    execFileSync: (command: string, args: string[]) => {
+    execFile: capture,
+    execFileSync: (command: string, args: string[], options: { timeout: number }) => {
+      if (command === 'fixture-ffmpeg' && args[0] === '-version') return '';
       if (command !== 'adb') throw new Error('Unexpected program');
+      timeouts.push(options.timeout);
       const shell = args.slice(2).join(' ');
       commands.push(shell);
       if (shell === 'emu avd name') return 'WZ_Performance_Isolated_20261201';
@@ -38,21 +142,69 @@ it('leaves the screen and unknown session alone after the first session open fai
       if (shell.startsWith('shell dumpsys package '))
         return 'userId=10123\nfirstInstallTime=fixed\nversionCode=7\nUser 0: installed=true';
       if (shell === 'shell date +%s') return '100000';
+      if (shell === 'shell pidof com.wz.reader') return '123';
+      if (shell.startsWith('shell dumpsys meminfo ')) return 'Native Heap: 120 150';
+      if (shell.startsWith('shell am start ')) {
+        token = shell.match(/token=([^&]+)/)?.[1];
+        now = elapsedMs;
+        return '';
+      }
+      if (shell.startsWith('shell run-as '))
+        return JSON.stringify({
+          ...complete(every ? 1 : 5),
+          rounds,
+          token,
+          completedRounds: 0,
+          phase: failure === 'proof' ? 'failed' : 'await-fullscreen-enter',
+          error: failure === 'proof' ? 'Paused video advanced' : undefined
+        });
+      if (shell.startsWith('shell input tap')) {
+        events.push('tap');
+        throw new Error('synthetic tap failure');
+      }
+      if (/^(exec-out screencap|logcat |shell input keyevent)/.test(shell)) return '';
       throw new Error('Unexpected device request: ' + shell);
     }
   }));
   try {
     const { runMediaPressureDeviceProof } = await import('../../scripts/run-media-pressure-device-proof.mjs');
+    const reasons: Record<string, string> = {
+      headers: 'before the first video frame',
+      proof: 'Proof reported an error',
+      deadline: 'Media pressure proof timed out'
+    };
     await expect(
       runMediaPressureDeviceProof([
         '--serial',
         'emulator-fixture',
         '--apk',
         apk,
+        '--ffmpeg',
+        'fixture-ffmpeg',
+        ...(rounds === 20 ? [] : ['--rounds', String(rounds)]),
+        ...(every ? ['--every-round'] : []),
         '--output',
         path.join(directory, 'results')
       ])
-    ).rejects.toThrow('synthetic open failure');
+    ).rejects.toThrow(reasons[failure] ?? `synthetic ${failure} failure`);
+    expect(Math.max(...timeouts)).toBe(10_000);
+    if (failure === 'proof' || failure === 'deadline') {
+      const result = JSON.parse(readFileSync(path.join(directory, 'results', 'result.json'), 'utf8'));
+      if (failure === 'proof')
+        expect(result.rejectedReceipt).toMatchObject({ phase: 'failed', error: 'Paused video advanced', token });
+      else expect(commands.some((command) => command.startsWith('shell run-as '))).toBe(false);
+      expect(result.after).toEqual(result.before);
+      expect(capture).not.toHaveBeenCalled();
+      expect(events).toEqual(['session-closed']);
+      return;
+    }
+    if (failure !== 'open') {
+      expect(capture).toHaveBeenCalledTimes(1);
+      expect(events).toEqual(
+        failure === 'headers' ? ['session-closed'] : ['frame', 'tap', 'cancel', 'joined', 'session-closed']
+      );
+      return;
+    }
     expect(open).toHaveBeenCalledTimes(1);
     expect(open).toHaveBeenCalledWith(
       expect.arrayContaining(['--device', 'WZ Performance Isolated 20261201']),
@@ -62,16 +214,18 @@ it('leaves the screen and unknown session alone after the first session open fai
       commands.filter((command) => command.startsWith('exec-out screencap') || command.startsWith('shell input'))
     ).toEqual([]);
   } finally {
+    clock.mockRestore();
     vi.doUnmock('../../scripts/agent-device-runtime.mjs');
     vi.doUnmock('node:child_process');
     vi.resetModules();
     rmSync(directory, { recursive: true, force: true });
   }
 });
-function complete() {
+function complete(externalEvery: 1 | 5 = 5) {
   let created = 0;
+  const transitions = externalEvery === 1 ? 20 : 5;
   const roundResults = Array.from({ length: 20 }, (_, index) => {
-    const external = index % 5 === 0 || index === 19;
+    const external = index % externalEvery === 0 || index === 19;
     created += external ? 4 : 3;
     return {
       index,
@@ -96,7 +250,7 @@ function complete() {
     isHermes: true,
     rounds: 20,
     minSeconds: 180,
-    externalEvery: 5,
+    externalEvery,
     errors: [],
     phase: 'passed',
     completedRounds: 20,
@@ -108,10 +262,10 @@ function complete() {
     livePlayers: 0,
     players: [],
     observerSubscriptions: 0,
-    fullscreenEntries: 5,
-    fullscreenExits: 5,
-    backgroundEntries: 5,
-    foregroundReturns: 5
+    fullscreenEntries: transitions,
+    fullscreenExits: transitions,
+    backgroundEntries: transitions,
+    foregroundReturns: transitions
   };
 }
 
@@ -319,8 +473,21 @@ it('restricts driving to the dedicated AVD and a complete installed APK identity
   expect(() => mediaPressureIdentity(dump, apk, '')).toThrow('hash');
 });
 
+it('requires every fullscreen and background transition when stress testing each round', () => {
+  const stress = { ...expected, externalEvery: 1 };
+  expect(() => assertMediaPressureReceipt(complete(1), stress, true)).not.toThrow();
+  expect(() => assertMediaPressureReceipt(complete(), stress, true)).toThrow('workload');
+  expect(() => assertMediaPressureReceipt(complete(1), expected, true)).toThrow('workload');
+  expect(() => assertMediaPressureReceipt({ ...complete(1), fullscreenExits: 19 }, stress, true)).toThrow(
+    'transitions'
+  );
+});
+
 it('requires the same release process and settled real playback/fullscreen/background rounds', () => {
   expect(() => assertMediaPressureReceipt(complete(), expected, true)).not.toThrow();
+  const extended = { ...expected, rounds: 25 };
+  expect(() => assertMediaPressureReceipt(complete(), extended, true)).toThrow('workload');
+  expect(() => assertMediaPressureReceipt({ ...complete(), rounds: 25 }, extended, true)).toThrow('Insufficient');
   for (const changed of [
     { token: 'stale-token' },
     { buildId: 'd'.repeat(32) },
@@ -373,6 +540,12 @@ it('requires the same release process and settled real playback/fullscreen/backg
       true
     )
   ).not.toThrow();
+});
+
+it('rejects unsafe filenames before taking evidence from an interim receipt', () => {
+  for (const fields of [{ phase: 'phase/../../elsewhere' }, { completedRounds: '../other' }]) {
+    expect(() => assertMediaPressureReceipt({ ...complete(), ...fields }, expected)).toThrow(/phase or round/);
+  }
 });
 
 it('rejects frozen counters and missing allocations for recycled audio/video rounds', () => {

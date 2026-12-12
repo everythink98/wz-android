@@ -109,3 +109,54 @@ it.each(['parse', 'replace'] as const)(
     expect(descriptors()).toEqual(originals);
   }
 );
+
+it('counts only the draft while a marker getter does other synchronous work', () => {
+  const token = '<!-- wz:nodeseek-poll:poll_001 -->';
+  const original = descriptors();
+  const metrics = { splitInputChars: 0, sliceOutputChars: 0, descriptorsRestored: false };
+  const text = observePendingPollText(metrics, token.length * 6)(token);
+  const markers = new Map([['poll_001', 'nsapp://vote?id=1']]);
+  let inside: ReturnType<typeof descriptors> | undefined;
+  Object.defineProperty(markers, 'get', {
+    get() {
+      inside = descriptors();
+      'independent'.repeat(4096).slice().split(' ');
+      return Map.prototype.get;
+    }
+  });
+  expect(text.replace(markers)).toBe('nsapp://vote?id=1');
+  expect(inside).toEqual(original);
+  expect(metrics.splitInputChars).toBe(token.length);
+  expect(metrics.sliceOutputChars).toBeGreaterThanOrEqual(token.length * 2);
+  expect(descriptors()).toEqual(original);
+});
+
+it('does not undo a third-party descriptor change made from a reentrant getter', () => {
+  const token = '<!-- wz:nodeseek-poll:poll_001 -->';
+  const metrics = { splitInputChars: 0, sliceOutputChars: 0, descriptorsRestored: false };
+  const text = observePendingPollText(metrics, 1000)(token);
+  const markers = new Map([['poll_001', 'marker']]);
+  const original = Object.getOwnPropertyDescriptor(String.prototype, 'split')!;
+  const replacement = { ...original, enumerable: !original.enumerable };
+  Object.defineProperty(markers, 'get', {
+    get() {
+      // eslint-disable-next-line no-extend-native -- Simulate a third-party change inside the marker lookup.
+      Object.defineProperty(String.prototype, 'split', replacement);
+      throw new Error('getter failed');
+    }
+  });
+  let actual;
+  let failure;
+  try {
+    text.replace(markers);
+  } catch (error) {
+    failure = error;
+    actual = Object.getOwnPropertyDescriptor(String.prototype, 'split');
+  } finally {
+    // eslint-disable-next-line no-extend-native -- Undo only this test's descriptor change.
+    Object.defineProperty(String.prototype, 'split', original);
+  }
+  expect(failure).toMatchObject({ message: 'getter failed' });
+  expect(actual).toEqual(replacement);
+  expect(metrics.descriptorsRestored).toBe(false);
+});

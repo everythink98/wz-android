@@ -69,12 +69,21 @@ it.each([
   expect(fixture.manifest).toContain('android:name="com.wz.reader.PRIVATE_STORAGE_PROOF" android:value="true"');
   const config = createRequire(import.meta.url)('../../dev/reader-storage-proof/metro.config.cjs');
   const native = { type: 'sourceFile', filePath: 'native-module' };
-  const resolveFrom = (originModulePath: string, name: string) =>
-    config.resolver.resolveRequest({ originModulePath, resolveRequest: () => native }, name, 'android');
+  // Metro shares a bare import's resolution between siblings in the same directory.
+  const cache = new Map<string, typeof native>();
+  const resolveFrom = (originModulePath: string, name: string) => {
+    const key = path.join(path.dirname(originModulePath), name);
+    if (!cache.has(key))
+      cache.set(
+        key,
+        config.resolver.resolveRequest({ originModulePath, resolveRequest: () => native }, name, 'android')
+      );
+    return cache.get(key)!;
+  };
+  const binding = resolveFrom(path.join(root, 'dev/reader-storage-proof/bindings.ts'), 'expo-sqlite');
   const sql = resolveFrom(path.join(root, 'src/platform/storage/readerDataStore.ts'), 'expo-sqlite');
-  const wrapper = path.join(root, 'dev/reader-storage-proof/sqlite.ts');
-  expect(sql.filePath).toBe(realpathSync(wrapper));
-  expect(resolveFrom(wrapper, 'expo-sqlite')).toEqual(native);
+  expect(sql.filePath).toBe(realpathSync(path.join(root, 'dev/reader-storage-proof/sqlite/index.ts')));
+  expect(binding).toEqual(sql);
   expect(resolveFrom(sql.filePath, 'expo-sqlite')).toEqual(native);
   expect(resolveFrom(path.join(root, entryFile), '@react-native-async-storage/async-storage')).toEqual(native);
 });

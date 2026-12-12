@@ -1,6 +1,8 @@
 import { type FocusTestStackParamList, FocusTestStack, routeRuntime } from './notificationRouteFixture';
 import { projectTestAccountSessions } from '../../helpers/accountSessions';
 import { describe, expect, it, jest } from '@jest/globals';
+import { createRoot } from 'test-renderer';
+import * as settingsScreen from '@/features/notifications/NotificationSettingsScreen';
 import { createNavigationContainerRef, NavigationContainer, StackActions } from '@react-navigation/native';
 import { Alert, Linking, Text } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -155,6 +157,33 @@ function prepareNotificationOptIn() {
 }
 
 describe('notification settings route', () => {
+  it('releases the switch and reports permission feedback after a StrictMode effect restart', async () => {
+    const runtime = routeRuntime({} as NotificationRouteRuntimeValue['gateway']);
+    runtime.state = { ...defaultNotificationState(), hasOptedIn: true };
+    runtime.setGlobalEnabled = jest.fn(async () => ({ status: 'completed' as const, granted: false }));
+    const screen = jest.spyOn(settingsScreen, 'NotificationSettingsScreen').mockImplementation(() => <></>);
+    const root = createRoot({ isStrictMode: true });
+    try {
+      await act(async () =>
+        root.render(
+          <NotificationRouteRuntimeProvider value={runtime}>
+            <NavigationContainer>
+              <NotificationSettingsRoute />
+            </NavigationContainer>
+          </NotificationRouteRuntimeProvider>
+        )
+      );
+      const settings = () => screen.mock.calls.at(-1)![0];
+      await act(async () => settings().onToggleGlobal(true));
+      expect(runtime.setGlobalEnabled).toHaveBeenCalledTimes(1);
+      expect(settings().busy).toBe(false);
+      expect(runtime.notify).toHaveBeenCalledWith('系统通知权限未开启，已保留你的设置');
+    } finally {
+      await act(async () => root.unmount());
+      screen.mockRestore();
+    }
+  });
+
   it('claims a settings operation before two switch events can start the same change', async () => {
     const runtime = routeRuntime({} as NotificationRouteRuntimeValue['gateway']);
     runtime.state = { ...defaultNotificationState(), hasOptedIn: true };
@@ -545,6 +574,7 @@ describe('notification settings route', () => {
         persisted = JSON.parse(value);
       });
       const openSystemSettings = jest.fn(async () => undefined);
+      const screen = jest.spyOn(settingsScreen, 'NotificationSettingsScreen');
       const { view, navigation, followLink } = await renderNotificationSettings(openSystemSettings);
       const perform = async (includeHiddenElements = false) => {
         if (action === 'system') {
@@ -558,6 +588,7 @@ describe('notification settings route', () => {
         const toggle = await view.findByTestId('notification-global-switch');
         await waitFor(() => expect(toggle.props.accessibilityState.disabled).toBe(false));
         expect(toggle.props.value).toBe(true);
+        const previous = screen.mock.calls.at(-1)![0];
         await act(async () => {
           followLink();
           await perform(true);
@@ -567,6 +598,13 @@ describe('notification settings route', () => {
         expect(openSystemSettings).not.toHaveBeenCalled();
 
         await act(() => navigation.goBack());
+        await act(async () => {
+          if (action === 'system') previous.onOpenSystemSettings();
+          else if (action === 'global') previous.onToggleGlobal(false);
+          else previous.onToggleSource('nodeseek', false);
+        });
+        expect(write).not.toHaveBeenCalled();
+        expect(openSystemSettings).not.toHaveBeenCalled();
         await perform();
         if (action === 'system') {
           expect(openSystemSettings).toHaveBeenCalledTimes(1);
@@ -578,6 +616,7 @@ describe('notification settings route', () => {
         }
       } finally {
         await view.unmount();
+        screen.mockRestore();
         read.mockImplementation(async () => null);
         write.mockImplementation(async () => undefined);
       }

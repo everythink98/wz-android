@@ -2,6 +2,7 @@ import { mergeRefreshedNotificationPages, refreshPage, type NotificationRefreshP
 import { createNotificationRecoveryOwner, retryNotificationRead } from './notificationRecoveryOwner';
 import {
   createNotificationListReads,
+  sameNotificationList,
   type NotificationListReadFilter,
   type NotificationListReadTicket,
   type NotificationListScopeAccess,
@@ -9,7 +10,7 @@ import {
   type NotificationSourceAuthority
 } from './notificationListReads';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { Alert } from 'react-native';
+import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
 import { useFocusEffect, useIsFocused, type CompositeScreenProps } from '@react-navigation/native';
 import type { BottomTabScreenProps } from '@react-navigation/bottom-tabs';
 import { focusManager, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -18,7 +19,7 @@ import type { NotificationSource } from '@/domain/forum/sourceCatalog';
 import type { SourceErrorInfo } from '@/domain/forum/models';
 import type { LinuxDoReadResumeOutcome } from '@/domain/session/sessionContracts';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
-import { notificationSources, sourceCatalog } from '@/domain/forum/sourceCatalog';
+import { notificationSources } from '@/domain/forum/sourceCatalog';
 import type { ForumNotification, NotificationCategory, NotificationPage } from '@/domain/notifications/models';
 import { notificationPageError } from '@/domain/notifications/notificationQuality';
 import type { MainTabParamList, RootStackParamList } from '@/ui/navigation/appRouteTypes';
@@ -28,7 +29,7 @@ import { getQueryEntry, waitForQueryFetch } from '@/platform/query/queryEntry';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import { resumeExactQuery } from '@/platform/query/useFirstPageInfiniteQuery';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
-import { isLinuxDoCloudflareError } from '@/sources/errors';
+import { useNotificationMarkAll } from './useNotificationMarkAll';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { sortNotifications } from './notificationPresentation';
 import {
@@ -44,12 +45,7 @@ import {
   type NotificationPageParam
 } from './notificationPagination';
 import { NotificationsScreen } from './NotificationScreens';
-import { refreshAfterNotificationWrite, useNotificationRouteRuntime } from './NotificationRouteRuntime';
-
-type NotificationMarkAllRun = {
-  phase: 'confirming' | 'submitting';
-  controller: AbortController;
-};
+import { useNotificationRouteRuntime } from './NotificationRouteRuntime';
 
 type ConfirmedSourceRetryAdmission = {
   key: readonly unknown[];
@@ -82,8 +78,6 @@ export function NotificationsRoute({
   });
   const [selectedCategoryId, setCategoryId] = useState('');
   const [unreadOnly, setUnreadOnly] = useState(false);
-  const [markAllBusy, setMarkAllBusy] = useState(false);
-  const markAllRef = useRef<{ phase: 'idle' } | NotificationMarkAllRun>({ phase: 'idle' });
   const [listReads] = useState(createNotificationListReads);
   const refreshing = useSyncExternalStore(listReads.subscribeRefresh, listReads.getRefreshing);
   const [listRecoveries] = useState(createNotificationRecoveryOwner);
@@ -102,12 +96,6 @@ export function NotificationsRoute({
     >
   >({});
   const accountRetryRunRef = useRef<object | null>(null);
-  const cancelMarkAll = useCallback(() => {
-    const current = markAllRef.current;
-    if (current.phase !== 'idle') current.controller.abort();
-    markAllRef.current = { phase: 'idle' };
-    setMarkAllBusy(false);
-  }, []);
   useEffect(() => {
     const requested = route.params?.source;
     if (!requested) return;
@@ -118,12 +106,11 @@ export function NotificationsRoute({
   }, [enabledSourcesKey, navigation, route.params?.source, runtime.enabledNotificationSources]);
   useEffect(() => {
     if (source === 'all' || runtime.enabledNotificationSources.includes(source)) return;
-    cancelMarkAll();
     listReads.invalidateScope();
     void queryClient.cancelQueries({ queryKey: forumQueryKeys.notifications(source) });
     setCategoryId('');
     setSource('all');
-  }, [cancelMarkAll, enabledSourcesKey, queryClient, runtime.enabledNotificationSources, source, listReads]);
+  }, [enabledSourcesKey, queryClient, runtime.enabledNotificationSources, source, listReads]);
   useFocusEffect(
     useCallback(() => {
       setCenterVisible(true);
@@ -192,18 +179,63 @@ export function NotificationsRoute({
     [categoryId, listQueryKey, source, unreadOnly]
   );
   const listReadFilterRef = useCommittedRef(listReadFilter);
-  const activeList = useMemo(
-    () =>
-      isFocused && runtime.ready
-        ? { queryKey: listQueryKey, categoriesKey: source === 'all' ? null : categoriesQueryKey, sourceAvailable }
-        : null,
-    [categoriesQueryKey, isFocused, listQueryKey, runtime.ready, source, sourceAvailable]
+  const { selectedSessionEpochsKey, accountRetryAccessKey } = useMemo(() => {
+    const epochs: string[] = [];
+    const access = [enabledSourcesKey, identityKey];
+    for (const candidate of selectedNotificationSources(source, runtime.enabledNotificationSources)) {
+      const session = runtime.sessions[candidate];
+      const epoch = runtime.sessionEpochs[candidate];
+      epochs.push(`${candidate}:${epoch}`);
+      access.push(
+        [
+          candidate,
+          runtime.identityKeys[candidate] || 'none',
+          session.currentUser?.id || 'none',
+          epoch,
+          runtime.activeSources.includes(candidate) ? '1' : '0',
+          session.isLoggedIn ? '1' : '0',
+          session.identityTrust,
+          session.isVerifying ? '1' : '0'
+        ].join(':')
+      );
+    }
+    return { selectedSessionEpochsKey: epochs.join('|'), accountRetryAccessKey: access.join('|') };
+  }, [
+    enabledSourcesKey,
+    identityKey,
+    runtime.activeSources,
+    runtime.enabledNotificationSources,
+    runtime.identityKeys,
+    runtime.sessionEpochs,
+    runtime.sessions,
+    source
+  ]);
+  const activeListRef = useCommittedRef(
+    isFocused && runtime.ready
+      ? { queryKey: listQueryKey, categoriesKey: source === 'all' ? null : categoriesQueryKey, sourceAvailable }
+      : null
   );
-  const activeListRef = useCommittedRef(activeList);
+  const interactive = isFocused && runtime.ready && appFocused;
+  const markAllSource =
+    source !== 'all' &&
+    source !== 'yaohuo' &&
+    sourceAvailable &&
+    runtime.enabledNotificationSources.includes(source) &&
+    categoryId === categories[0]?.id
+      ? source
+      : null;
+  const listScope = runtime.ready
+    ? JSON.stringify([listQueryKey, selectedSessionEpochsKey, sourceAvailable, markAllSource])
+    : null;
+  const listVisit = useScopedVisit(interactive ? listScope : null);
+  const navigationVisit = useScopedVisit(listScope);
+  const isRouteFocused = navigation.isFocused;
   const currentList = useCallback(
-    () => (activeListRef.current === activeList && focusManager.isFocused() ? activeList : null),
-    [activeList, activeListRef]
+    () =>
+      listVisit.isCurrent() && isRouteFocused?.() !== false && focusManager.isFocused() ? activeListRef.current : null,
+    [activeListRef, isRouteFocused, listVisit]
   );
+  const { markAll, markAllBusy } = useNotificationMarkAll(markAllSource, listVisit, isRouteFocused);
   const readScopeAccess = useCallback((): NotificationListScopeAccess => {
     const currentActive = activeListRef.current;
     return {
@@ -228,11 +260,9 @@ export function NotificationsRoute({
   );
   useLayoutEffect(
     () => () => {
-      cancelMarkAll();
       listReads.invalidateScope();
     },
     [
-      cancelMarkAll,
       identityKey,
       selectedSourceEpoch,
       source,
@@ -498,7 +528,7 @@ export function NotificationsRoute({
         if (readError) {
           const report = ticket
             ? mode !== 'full-chain' || !listReads.newerSourceRetry(ticket, source)
-            : activeListRef.current?.queryKey === listQueryKey &&
+            : sameNotificationList(activeListRef.current?.queryKey, listQueryKey) &&
               focusManager.isFocused() &&
               commitRuntime.enabledNotificationSources.includes(source);
           if (report)
@@ -654,7 +684,7 @@ export function NotificationsRoute({
         !expectedIdentityKey ||
         !launchRuntime.activeSources.includes(candidate) ||
         !launchRuntime.enabledNotificationSources.includes(candidate) ||
-        activeListRef.current?.queryKey !== listQueryKey ||
+        !sameNotificationList(activeListRef.current?.queryKey, listQueryKey) ||
         resumeSignal?.aborted ||
         !focusManager.isFocused()
       ) {
@@ -788,7 +818,7 @@ export function NotificationsRoute({
   useEffect(() => {
     if (!isFocused || !runtime.ready || source !== 'all') {
       observedAggregateActiveRef.current = { key: null, active: [] };
-    } else if (observedAggregateActiveRef.current.key !== listQueryKey) {
+    } else if (!sameNotificationList(observedAggregateActiveRef.current.key, listQueryKey)) {
       observedAggregateActiveRef.current = { key: listQueryKey, active: [...runtime.activeSources] };
     } else {
       const previousActive = observedAggregateActiveRef.current.active;
@@ -818,7 +848,7 @@ export function NotificationsRoute({
         !isFocused ||
         !focusManager.isFocused() ||
         !runtime.ready ||
-        admission.key !== listQueryKey ||
+        !sameNotificationList(admission.key, listQueryKey) ||
         runtime.sessionEpochs[candidate] !== admission.epoch ||
         !runtime.enabledNotificationSources.includes(candidate)
       ) {
@@ -844,13 +874,7 @@ export function NotificationsRoute({
   ]);
   const retrySource = useCallback(
     (candidate: NotificationSource, aggregateBaselineSeq?: number) => {
-      if (
-        !currentList() ||
-        !focusManager.isFocused() ||
-        !runtime.enabledNotificationSources.includes(candidate) ||
-        listRecoveries.pending
-      )
-        return;
+      if (!currentList() || !runtime.enabledNotificationSources.includes(candidate) || listRecoveries.pending) return;
       const cleanup = runtime.sourceCleanupFailures[candidate];
       if (cleanup) return cleanup.retry();
       const intent = listRecoveries.begin();
@@ -891,7 +915,11 @@ export function NotificationsRoute({
           if (reconciled && source === 'all' && !wasActive) {
             const currentKey = activeListRef.current?.queryKey;
             if (currentKey)
-              return settleConfirmedAggregateSource(candidate, epoch, currentKey === startKey ? baselineSeq : 0);
+              return settleConfirmedAggregateSource(
+                candidate,
+                epoch,
+                sameNotificationList(currentKey, startKey) ? baselineSeq : 0
+              );
           } else if (
             !wasActive ||
             !expectedIdentityKey ||
@@ -929,149 +957,24 @@ export function NotificationsRoute({
       listRecoveries
     ]
   );
-  const { selectedSessionEpochsKey, accountRetryAccessKey } = useMemo(() => {
-    const epochs: string[] = [];
-    const access = [enabledSourcesKey, identityKey];
-    for (const candidate of selectedNotificationSources(source, runtime.enabledNotificationSources)) {
-      const session = runtime.sessions[candidate];
-      const epoch = runtime.sessionEpochs[candidate];
-      epochs.push(`${candidate}:${epoch}`);
-      access.push(
-        [
-          candidate,
-          runtime.identityKeys[candidate] || 'none',
-          session.currentUser?.id || 'none',
-          epoch,
-          runtime.activeSources.includes(candidate) ? '1' : '0',
-          session.isLoggedIn ? '1' : '0',
-          session.identityTrust,
-          session.isVerifying ? '1' : '0'
-        ].join(':')
-      );
-    }
-    return { selectedSessionEpochsKey: epochs.join('|'), accountRetryAccessKey: access.join('|') };
-  }, [
-    enabledSourcesKey,
-    identityKey,
-    runtime.activeSources,
-    runtime.enabledNotificationSources,
-    runtime.identityKeys,
-    runtime.sessionEpochs,
-    runtime.sessions,
-    source
-  ]);
-  const accountRetryBatchScope = useMemo(
-    () => (isFocused && runtime.ready ? { source, categoryId, unreadOnly, enabledSourcesKey } : null),
-    [categoryId, enabledSourcesKey, isFocused, runtime.ready, source, unreadOnly]
+  // A successful check changes account access, but the rest of this batch can still run.
+  const batchScope = interactive
+    ? JSON.stringify([source, categoryId, unreadOnly, enabledSourcesKey, selectedSessionEpochsKey])
+    : null;
+  const accountBatch = useScopedVisit(batchScope);
+  const accountRetry = useScopedVisit(
+    batchScope && !sourceAvailable ? JSON.stringify([batchScope, accountRetryAccessKey]) : null
   );
-  const accountRetryScope = useMemo(
-    () =>
-      accountRetryBatchScope
-        ? {
-            batch: accountRetryBatchScope,
-            accessKey: accountRetryAccessKey,
-            sourceAvailable
-          }
-        : null,
-    [accountRetryAccessKey, accountRetryBatchScope, sourceAvailable]
-  );
-  const accountRetryScopeRef = useCommittedRef(accountRetryScope);
-  useEffect(
+  useLayoutEffect(
     () => () => {
       accountRetryRunRef.current = null;
     },
-    [accountRetryBatchScope, selectedSessionEpochsKey]
+    [accountBatch]
   );
   const latestRetryStateRef = useCommittedRef({
     listQueryKey,
     retrySource
   });
-  const markAll = useCallback(() => {
-    if (
-      markAllRef.current.phase !== 'idle' ||
-      !currentList()?.sourceAvailable ||
-      source === 'all' ||
-      source === 'yaohuo' ||
-      !runtime.enabledNotificationSources.includes(source) ||
-      !runtime.activeSources.includes(source) ||
-      categoryId !== categories[0]?.id
-    ) {
-      return;
-    }
-    const expectedIdentityKey = runtime.identityKeys[source];
-    if (!expectedIdentityKey) return;
-    const controller = new AbortController();
-    const run: NotificationMarkAllRun = { phase: 'confirming', controller };
-    markAllRef.current = run;
-    const cancelConfirmation = () => {
-      if (markAllRef.current === run && run.phase === 'confirming') cancelMarkAll();
-    };
-    Alert.alert(
-      '全部标记为已读',
-      `将 ${sourceCatalog[source].label} ${source === 'linuxdo' ? '现有通知' : '现有消息'}全部标记为已读？`,
-      [
-        {
-          text: '取消',
-          style: 'cancel',
-          onPress: cancelConfirmation
-        },
-        {
-          text: '确认',
-          onPress: () => {
-            if (
-              !currentList()?.sourceAvailable ||
-              run.phase !== 'confirming' ||
-              markAllRef.current !== run ||
-              controller.signal.aborted
-            )
-              return;
-            run.phase = 'submitting';
-            setMarkAllBusy(true);
-            void runtime.gateway
-              .markAllRead(source, expectedIdentityKey, controller.signal)
-              .then((result) => {
-                if (markAllRef.current !== run || controller.signal.aborted) return;
-                runtime.notify(result.confirmed ? '已按原站状态标记全部已读' : result.message || '原站未确认已读');
-              })
-              .catch((error) => {
-                if (markAllRef.current === run && !controller.signal.aborted) {
-                  const message = errorMessage(error);
-                  if (source === 'linuxdo' && isLinuxDoCloudflareError(error)) {
-                    const isCurrent = () =>
-                      Boolean(currentList()?.sourceAvailable) &&
-                      latestRuntimeRef.current.identityKeys.linuxdo === expectedIdentityKey &&
-                      latestRuntimeRef.current.sessionEpochs.linuxdo === selectedSourceEpoch;
-                    if (isCurrent()) void runtime.openAccountSurface(source, message, { kind: 'website', isCurrent });
-                  } else runtime.notify(message);
-                }
-              })
-              .finally(() => {
-                if (markAllRef.current === run) {
-                  markAllRef.current = { phase: 'idle' };
-                  setMarkAllBusy(false);
-                }
-                return refreshAfterNotificationWrite(queryClient, runtime.refreshSnapshots, {
-                  source,
-                  identityKey: expectedIdentityKey,
-                  sessionEpoch: selectedSourceEpoch
-                });
-              });
-          }
-        }
-      ],
-      { cancelable: true, onDismiss: cancelConfirmation }
-    );
-  }, [
-    cancelMarkAll,
-    categories,
-    categoryId,
-    currentList,
-    latestRuntimeRef,
-    queryClient,
-    runtime,
-    selectedSourceEpoch,
-    source
-  ]);
   const changeSource = useCallback(
     (nextSource: NotificationListSource) => {
       if (nextSource === source) return;
@@ -1083,18 +986,11 @@ export function NotificationsRoute({
   );
   const retryAccountStatus = useCallback(async () => {
     const startRuntime = latestRuntimeRef.current;
-    if (
-      !accountRetryScope ||
-      accountRetryScopeRef.current !== accountRetryScope ||
-      accountRetryScope.sourceAvailable ||
-      !focusManager.isFocused() ||
-      !startRuntime.ready ||
-      accountRetryRunRef.current
-    )
+    if (!accountRetry.isCurrent() || !focusManager.isFocused() || !startRuntime.ready || accountRetryRunRef.current)
       return;
     const run = {};
     accountRetryRunRef.current = run;
-    const startSource = accountRetryScope.batch.source;
+    const startSource = source;
     let baselineKey = latestRetryStateRef.current.listQueryKey;
     let baselineSeq = listReads.currentSeq;
     const candidates = selectedNotificationSources(startSource, startRuntime.enabledNotificationSources)
@@ -1108,7 +1004,7 @@ export function NotificationsRoute({
       const latestRuntime = latestRuntimeRef.current;
       return (
         accountRetryRunRef.current === run &&
-        accountRetryScopeRef.current?.batch === accountRetryScope.batch &&
+        accountBatch.isCurrent() &&
         focusManager.isFocused() &&
         latestRuntime.ready &&
         candidates.every(
@@ -1124,7 +1020,7 @@ export function NotificationsRoute({
         const latest = latestRetryStateRef.current;
         const latestRuntime = latestRuntimeRef.current;
         if (!latestRuntime.enabledNotificationSources.includes(candidate)) continue;
-        if (latest.listQueryKey !== baselineKey) {
+        if (!sameNotificationList(latest.listQueryKey, baselineKey)) {
           baselineKey = latest.listQueryKey;
           baselineSeq = 0;
         }
@@ -1139,8 +1035,9 @@ export function NotificationsRoute({
       if (accountRetryRunRef.current === run) accountRetryRunRef.current = null;
     }
   }, [
-    accountRetryScope,
-    accountRetryScopeRef,
+    accountBatch,
+    accountRetry,
+    source,
     latestRetryStateRef,
     latestRuntimeRef,
     listReads,
@@ -1173,18 +1070,20 @@ export function NotificationsRoute({
       onChangeUnreadOnly={setUnreadOnly}
       onItemPress={(notification) => {
         if (
+          !navigationVisit.isCurrent() ||
           !navigation.isFocused() ||
-          !runtime.enabledNotificationSources.includes(notification.source) ||
-          !runtime.activeSources.includes(notification.source)
+          !focusManager.isFocused() ||
+          !latestRuntimeRef.current.enabledNotificationSources.includes(notification.source) ||
+          !latestRuntimeRef.current.activeSources.includes(notification.source)
         ) {
           return;
         }
-        const identityKey = runtime.identityKeys[notification.source];
+        const identityKey = latestRuntimeRef.current.identityKeys[notification.source];
         if (identityKey) navigation.navigate('NotificationDetail', { identityKey, notification });
       }}
       onLoadMore={loadMore}
       onLoginSource={(candidate) => {
-        if (isFocused && runtime.enabledNotificationSources.includes(candidate)) {
+        if (currentList() && runtime.enabledNotificationSources.includes(candidate)) {
           void runtime
             .openAccountSurface(candidate, '请登录并确认账号身份。')
             .catch((error) => runtime.notify(errorMessage(error)));

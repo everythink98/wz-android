@@ -105,7 +105,7 @@ export async function verifyPendingPollMaterialization(
         metrics.creates === 0 && metrics.guards === polls.length * 5,
         'Known-poll identity guards or no-create path changed'
       );
-      check(metrics.descriptorsRestored, 'Native string descriptors were not restored');
+      check(metrics.descriptorsRestored, 'Native string descriptors changed during the proof');
       metrics.outputVerified = true;
     },
     metrics

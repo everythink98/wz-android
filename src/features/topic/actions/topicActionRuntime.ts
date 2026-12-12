@@ -106,7 +106,7 @@ export type TopicWriteControls = {
   assertReplyNotEnded(): void;
   authenticatedFetcher: Fetcher;
   cacheKeys(topic: Topic, ticket?: WritableSessionTicket, quotedFloor?: number): ActionCacheKeys;
-  captureConfirmation(): () => boolean;
+  ownsActionVisit(): boolean;
   currentWritableTicket(ticket: WritableSessionTicket): boolean;
   executeMutation: TopicActionExecutor;
   getReplyComposerIntent(): TopicSessionController['state']['replyComposerIntent'];

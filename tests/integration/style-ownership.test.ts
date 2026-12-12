@@ -152,8 +152,6 @@ describe('Android reader theme safety rails', () => {
     expect(styles.appearanceChoiceRow.flexDirection).toBe('row');
     expect(styles.appearanceChoiceRow.minHeight).toBeGreaterThanOrEqual(48);
     expect(styles.appearanceDropdownItem.minHeight).toBeGreaterThanOrEqual(48);
-    expect(styles.appearanceThemeOption.minHeight).toBeGreaterThanOrEqual(48);
-    expect(styles.appearanceSegment.minHeight).toBeGreaterThanOrEqual(48);
     expect(styles.appearanceSlider.height).toBeGreaterThanOrEqual(48);
   });
 

@@ -156,7 +156,7 @@ describe('notification detail route', () => {
       await waitFor(() => expect(markRead).toHaveBeenCalledTimes(1));
       await fireEvent.press(view.getByLabelText('加载更早消息'));
       expect(await view.findByText('更早的聊天消息')).toBeTruthy();
-      expect(loadEarlierMessages).toHaveBeenCalledWith(item, '15', 'linuxdo:7', expect.anything());
+      expect(loadEarlierMessages).toHaveBeenCalledWith(item, '15', 'linuxdo:7', expect.anything(), 0);
 
       await fireEvent.press(view.getByLabelText('回复聊天'));
       await fireEvent.changeText(view.getByLabelText('私信回复内容'), '这个回复是一条草稿');
@@ -171,7 +171,8 @@ describe('notification detail route', () => {
         '这个回复是一条草稿',
         'linuxdo:7',
         expect.anything(),
-        expect.anything()
+        expect.anything(),
+        runtime.sessionEpochs.linuxdo
       );
       await act(async () => publish.current?.({ ...runtime, identityKeys: { linuxdo: 'linuxdo:8' } }));
       expect(view.queryByText('当前聊天消息')).toBeNull();
@@ -1222,6 +1223,21 @@ describe('notification detail route', () => {
     };
   }
 
+  it.each(['return', 'unmount'] as const)('rejects a queued policy acceptance after %s', async (change) => {
+    const owner = await renderAnnouncementPolicy();
+    const previous = mockDetailNavigationProps.onSetPolicyAcceptance!;
+    if (change === 'return') {
+      await act(async () => owner.navigation.navigate('Other'));
+      await act(async () => owner.navigation.goBack());
+    } else await owner.view.unmount();
+    await act(async () => previous(true));
+    expect(owner.writes).toHaveLength(0);
+    if (change === 'return') {
+      await act(async () => mockDetailNavigationProps.onSetPolicyAcceptance!(true));
+      await waitFor(() => expect(owner.writes).toHaveLength(1));
+    }
+  });
+
   it('confirms an already-read announcement through its policy without duplicate submissions', async () => {
     const owner = await renderAnnouncementPolicy();
     let settle!: () => void;
@@ -1691,6 +1707,7 @@ describe('notification detail route', () => {
         runtime.identityKeys.nodeseek === identityKey &&
         runtime.activeSources.includes('nodeseek'),
       readAccess: async () => ({ identityKey: 'nodeseek:7', userId: '7', fetcher }),
+      requestSessionEpoch: (source) => runtime.sessionEpochs[source],
       sourceAllowed: (source) => source === 'nodeseek'
     });
     const snapshots: number[] = [];
@@ -2253,6 +2270,18 @@ describe('notification detail route', () => {
     expect(markRead).toHaveBeenCalledTimes(2);
   });
 
+  it('does not start a queued mark-read retry after the detail has unmounted', async () => {
+    const markRead = jest.fn(async () => ({ confirmed: false, message: 'unknown' }));
+    const { view, loadDetail } = await renderReadLifecycle(markRead);
+    await waitFor(() => expect(view.getByLabelText('重试已读状态')).toBeTruthy());
+    const retry = mockDetailNavigationProps.onRetryMark!;
+    const reads = loadDetail.mock.calls.length;
+    await view.unmount();
+    await act(async () => retry());
+    expect(loadDetail).toHaveBeenCalledTimes(reads);
+    expect(markRead).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['failure', 'unconfirmed'] as const)(
     'allows explicit retry after %s without retrying on detail refresh',
     async (failure) => {
@@ -2758,7 +2787,7 @@ describe('notification detail route', () => {
     expect(view.queryByLabelText('回复私信')).toBeNull();
     await fireEvent.press(view.getByRole('button', { name: '加载更新消息' }));
     expect(await view.findByText('后来的回复')).toBeTruthy();
-    expect(gateway.loadLaterMessages).toHaveBeenCalledWith(item, '41:0:41', 'yaohuo:7', expect.any(AbortSignal));
+    expect(gateway.loadLaterMessages).toHaveBeenCalledWith(item, '41:0:41', 'yaohuo:7', expect.any(AbortSignal), 0);
     expect(view.getAllByText(/(?:相邻的|点中的|后来的)回复/)).toHaveLength(3);
     expect(view.queryByRole('button', { name: '加载更新消息' })).toBeNull();
     jest.mocked(gateway.loadLaterMessages).mockResolvedValueOnce({

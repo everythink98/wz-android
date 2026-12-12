@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useQueries } from '@tanstack/react-query';
-import * as Notifications from 'expo-notifications';
 import { notificationSources, type NotificationSource } from '@/domain/forum/sourceCatalog';
 import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import type { NotificationSessionAccess, RequestAccountRecheck } from '@/domain/session/sessionContracts';
@@ -45,14 +44,9 @@ import {
 import { createKeyedSerialRunner } from '@/platform/concurrency/keyedSerialRunner';
 import { notificationAdapters } from '@/sources/notificationAdapters';
 import { useCommittedRef, useCommitRefValue } from '@/ui/hooks/useCommittedRef';
-import {
-  beginDiagnosticTrace,
-  finishDiagnosticTrace,
-  markDiagnosticStage,
-  recordDiagnosticError
-} from '@/platform/diagnostics/diagnostics';
+import { beginDiagnosticTrace, finishDiagnosticTrace, recordDiagnosticError } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
-import { createNotificationOpenIntent, type NotificationOpenRequest } from './notificationOpenIntent';
+import { useNotificationNavigation } from './useNotificationNavigation';
 import { createNotificationBootstrap } from './notificationBootstrap';
 import { createNotificationForegroundDeliveries, type ForegroundDelivery } from './notificationForegroundDeliveries';
 
@@ -138,32 +132,6 @@ function eligibleBackgroundSources(state: NotificationState, deliveryIdentities:
 function notificationQueryIdentity(queryKey: readonly unknown[]) {
   const scope = queryKey[4];
   return scope && typeof scope === 'object' && 'identityKey' in scope ? scope.identityKey : undefined;
-}
-
-function clearLastNotificationResponse() {
-  try {
-    Notifications.clearLastNotificationResponse();
-  } catch (error) {
-    recordDiagnosticError('app', 'notification-response', error);
-  }
-}
-
-function notificationResponseKey(response: Notifications.NotificationResponse) {
-  const { request, date } = response.notification;
-  const receipt = request.content.data?.openReceiptId;
-  return typeof receipt === 'string' && receipt.length === 36
-    ? `posted:${receipt}`
-    : `legacy:${request.identifier}:${date}`;
-}
-
-function latestNotificationResponseKey(fallback: string) {
-  try {
-    const latest = Notifications.getLastNotificationResponse();
-    return latest ? notificationResponseKey(latest) : null;
-  } catch (error) {
-    recordDiagnosticError('app', 'notification-response', error);
-    return fallback;
-  }
 }
 
 export function useNotificationsRuntime({
@@ -344,7 +312,6 @@ export function useNotificationsRuntime({
   const joinedAndroidPermissionRequest = useRef<AndroidPermissionRequest | null>(null);
   const [foregroundDeliveries] = useState(createNotificationForegroundDeliveries);
   const snapshotResultRevisionRef = useRef(0);
-  const [openIntent] = useState(createNotificationOpenIntent);
   const [centerVisible, setCenterVisible]: [boolean, (visible: boolean) => void] = useState(false);
   const [backgroundError, setBackgroundError] = useState('');
   const runtimeReady = ready && contentSourcesReady;
@@ -370,10 +337,6 @@ export function useNotificationsRuntime({
         contentPreferenceChangedRef.current = true;
       }
       notificationSourceLifecycles.markCleaning(removedSources);
-      const removedOpen = openIntent.removedSources(
-        notificationSources.filter((source) => !enabledSources.includes(source))
-      );
-      if (removedOpen) finishDiagnosticTrace(removedOpen.trace, 'canceled', { reason: 'source_disabled' });
       committedSourcesRef.current = committedSources;
       previousDisableCounts.current = disableCounts;
     }
@@ -384,7 +347,6 @@ export function useNotificationsRuntime({
     disableCounts,
     enabledSources,
     runtimeReady,
-    openIntent,
     ownsRuntime
   ]);
 
@@ -491,15 +453,7 @@ export function useNotificationsRuntime({
     }
   }, [bootstrap, ownsRuntime]);
 
-  useEffect(() => {
-    return () => {
-      foregroundDeliveries.invalidate();
-      const pending = openIntent.cancel();
-      if (pending) {
-        finishDiagnosticTrace(pending.trace, 'canceled', { reason: 'canceled' });
-      }
-    };
-  }, [openIntent, foregroundDeliveries]);
+  useEffect(() => () => foregroundDeliveries.invalidate(), [foregroundDeliveries]);
 
   const probePermission = useCallback(
     async (visitIsCurrent?: () => boolean) => {
@@ -1105,78 +1059,13 @@ export function useNotificationsRuntime({
     };
   }, [appActive, syncBackground, bootstrap, ownsRuntime, probePermission, retryDisabledDigests]);
 
-  const dispatchNotification = useCallback(
-    (request: NotificationOpenRequest) => {
-      const { source, trace } = request;
-      try {
-        if (!openSource(source)) return openIntent.waiting(request);
-        if (openIntent.opened(request)) finishDiagnosticTrace(trace, 'success', { source, state: 'open' });
-        return false;
-      } catch (error) {
-        openIntent.cancel(request);
-        finishDiagnosticTrace(trace, 'failure', { source, reason: normalizeDiagnosticReason(error) });
-        throw error;
-      }
-    },
-    [openIntent, openSource]
-  );
-
-  const handleNotificationResponse = useCallback(
-    (response: Notifications.NotificationResponse, channel: 'listener' | 'snapshot' = 'listener') => {
-      const rawSource = response.notification.request.content.data?.source;
-      const source = notificationSources.find((candidate) => candidate === rawSource);
-      const trace = beginDiagnosticTrace('app', 'notification-response', { ...(source ? { source } : {}) });
-      const key = notificationResponseKey(response);
-      if (channel === 'snapshot') openIntent.observedSnapshot(key);
-      else if (!openIntent.acceptsEvent(key, latestNotificationResponseKey)) {
-        finishDiagnosticTrace(trace, 'noop', { reason: 'superseded' });
-        return;
-      }
-      if (!source || !sourceIsOperational(source)) {
-        finishDiagnosticTrace(trace, 'blocked', { reason: 'not_ready' });
-        clearLastNotificationResponse();
-        return;
-      }
-      const request = { source, trace };
-      const received = openIntent.receive(key, request);
-      if (received.kind === 'duplicate') {
-        finishDiagnosticTrace(trace, 'noop', { reason: 'duplicate' });
-        return;
-      }
-      const previous = received.previous;
-      if (previous) {
-        finishDiagnosticTrace(previous.trace, 'canceled', { reason: 'superseded' });
-      }
-      if (dispatchNotification(request)) markDiagnosticStage(trace, 'apply', { source, state: 'queued' });
-      clearLastNotificationResponse();
-    },
-    [dispatchNotification, sourceIsOperational, openIntent]
-  );
-
-  useEffect(() => {
-    if (!runtimeReady) return undefined;
-    const subscription = Notifications.addNotificationResponseReceivedListener(handleNotificationResponse);
-    try {
-      const response = Notifications.getLastNotificationResponse();
-      if (response) handleNotificationResponse(response, 'snapshot');
-    } catch (error) {
-      recordDiagnosticError('app', 'notification-response', error);
-    }
-    return () => subscription.remove();
-  }, [handleNotificationResponse, runtimeReady]);
-
-  const onNavigationReady = useCallback(() => {
-    if (!mountedRef.current) return;
-    const pending = openIntent.dispatchPending();
-    if (!pending) return;
-    const { source, trace } = pending;
-    if (!sourceIsOperational(source)) {
-      finishDiagnosticTrace(trace, 'canceled', { source, reason: 'not_ready' });
-      openIntent.cancel(pending);
-      return;
-    }
-    dispatchNotification(pending);
-  }, [dispatchNotification, sourceIsOperational, openIntent]);
+  const onNavigationReady = useNotificationNavigation({
+    enabledSources,
+    openSource,
+    ownsRuntime,
+    ready: runtimeReady,
+    sourceIsOperational
+  });
 
   const runAndroidPermissionRequest = useCallback(async (): Promise<'completed' | 'failed' | 'invalidated'> => {
     const active = () => ownsRuntime() && stateRef.current.globalEnabled;

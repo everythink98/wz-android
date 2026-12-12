@@ -20,8 +20,15 @@ import { useCloseOnBack } from './useCloseOnBack';
 import type { MainTabParamList, RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import type { LibraryTab } from '@/domain/forum/feed';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
+import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
 import { openHttpUrl } from '@/ui/navigation/openHttpUrl';
 import { useMoreRouteRuntime } from './MoreRouteRuntime';
+
+function guardedAction<Args extends unknown[], Result>(allowed: () => boolean, action: (...args: Args) => Result) {
+  return (...args: Args) => {
+    if (allowed()) return action(...args);
+  };
+}
 
 export function MoreRoute() {
   const runtime = useMoreRouteRuntime();
@@ -64,16 +71,12 @@ export function MoreRoute() {
   );
   useCloseOnBack(active && showSettingsPanel, setShowSettingsPanel);
 
-  const whenFocused = useCallback(
-    <Args extends unknown[], Result>(operation: (...args: Args) => Result) =>
-      (...args: Args) => {
-        if (navigation.isFocused()) return operation(...args);
-      },
-    [navigation]
-  );
+  // Shortcuts work again on return. Queued account, transfer and installation actions expire on blur.
+  const visit = useScopedVisit(active ? 'more' : null);
+  const isCurrentVisit = useCallback(() => visit.isCurrent() && navigation.isFocused(), [navigation, visit]);
   const openReleaseNoteLink = useMemo(
-    () => whenFocused((href: string) => openHttpUrl(href, runtime.notify)),
-    [runtime.notify, whenFocused]
+    () => guardedAction(navigation.isFocused, (href: string) => openHttpUrl(href, runtime.notify)),
+    [navigation, runtime.notify]
   );
   const account = useMemo<typeof runtime.account>(() => {
     const { center } = runtime.account;
@@ -82,28 +85,30 @@ export function MoreRoute() {
       active: active && runtime.account.active,
       center: {
         ...center,
-        openCredits: whenFocused(center.openCredits),
-        openLinuxDoCredit: whenFocused(center.openLinuxDoCredit),
+        openCredits: guardedAction(navigation.isFocused, center.openCredits),
+        openLinuxDoCredit: guardedAction(navigation.isFocused, center.openLinuxDoCredit),
         linuxDoCredit: {
           ...center.linuxDoCredit,
-          open: whenFocused(() => center.linuxDoCredit.open(navigation.isFocused)),
-          connectSilently: whenFocused(center.linuxDoCredit.connectSilently)
+          open: guardedAction(isCurrentVisit, () => center.linuxDoCredit.open(isCurrentVisit)),
+          connectSilently: guardedAction(isCurrentVisit, center.linuxDoCredit.connectSilently)
         },
-        linuxDoLevel: { ...center.linuxDoLevel, refresh: whenFocused(center.linuxDoLevel.refresh) },
-        command: whenFocused(center.command),
+        linuxDoLevel: { ...center.linuxDoLevel, refresh: guardedAction(isCurrentVisit, center.linuxDoLevel.refresh) },
+        command: (command) => {
+          if (command.type === 'open-user' ? navigation.isFocused() : isCurrentVisit()) return center.command(command);
+        },
         nodeImageKey: {
           ...center.nodeImageKey,
-          authorize: whenFocused(center.nodeImageKey.authorize),
-          clear: whenFocused(center.nodeImageKey.clear),
-          save: async (value) => navigation.isFocused() && center.nodeImageKey.save(value)
+          authorize: guardedAction(isCurrentVisit, center.nodeImageKey.authorize),
+          clear: guardedAction(isCurrentVisit, center.nodeImageKey.clear),
+          save: async (value) => isCurrentVisit() && center.nodeImageKey.save(value)
         },
         nodeSeek: {
           ...center.nodeSeek,
-          checkIn: whenFocused(center.nodeSeek.checkIn)
+          checkIn: guardedAction(isCurrentVisit, center.nodeSeek.checkIn)
         }
       }
     };
-  }, [active, navigation, runtime.account, whenFocused]);
+  }, [active, isCurrentVisit, navigation, runtime.account]);
   const utilities = useMemo(
     () => ({
       library: {
@@ -114,16 +119,18 @@ export function MoreRoute() {
       backup: {
         readerStatus: runtime.reader.status,
         operation: backupOperation,
-        exportFile: whenFocused(exportBackupFile),
-        importFile: whenFocused(importBackupFile)
+        exportFile: guardedAction(isCurrentVisit, exportBackupFile),
+        importFile: guardedAction(isCurrentVisit, importBackupFile)
       },
       diagnostics: {
         busy: diagnosticBusy,
-        exportLog: whenFocused(exportDiagnosticLogFile)
+        exportLog: guardedAction(isCurrentVisit, exportDiagnosticLogFile)
       },
       proxy: {
         summary: proxy.summary,
-        open: whenFocused(() => navigation.getParent<NavigationProp<RootStackParamList>>()?.navigate('NetworkSettings'))
+        open: guardedAction(navigation.isFocused, () =>
+          navigation.getParent<NavigationProp<RootStackParamList>>()?.navigate('NetworkSettings')
+        )
       },
       settings: {
         value: runtime.reader.data.settings,
@@ -145,7 +152,7 @@ export function MoreRoute() {
       proxy,
       showSettingsPanel,
       updateSettings,
-      whenFocused
+      isCurrentVisit
     ]
   );
 
@@ -162,11 +169,11 @@ export function MoreRoute() {
         info: update.appUpdateInfo,
         message: update.appUpdateMessage,
         openReleaseNoteLink,
-        check: update.checkAppUpdate,
-        start: whenFocused(update.startAppUpdateDownload),
-        pause: update.pauseAppUpdateDownload,
-        resume: whenFocused(update.resumeAppUpdateDownload),
-        install: whenFocused(update.installAppUpdate)
+        check: guardedAction(isCurrentVisit, update.checkAppUpdate),
+        start: guardedAction(isCurrentVisit, update.startAppUpdateDownload),
+        pause: guardedAction(isCurrentVisit, update.pauseAppUpdateDownload),
+        resume: guardedAction(isCurrentVisit, update.resumeAppUpdateDownload),
+        install: guardedAction(isCurrentVisit, update.installAppUpdate)
       }}
       utilities={utilities}
       onContentSourcesExpandedChange={setContentSourcesExpanded}

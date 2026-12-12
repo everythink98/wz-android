@@ -5,7 +5,9 @@ import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, use
 import { Dimensions, Pressable, ScrollView, Text, View, type ViewStyle, type ViewInstance } from 'react-native';
 import { useSafeAreaInsets, type EdgeInsets } from 'react-native-safe-area-context';
 import { ActivityIndicator, Divider, ProgressBar } from 'react-native-paper';
-import { Check, ChevronDown, FilePlus2, Minus, Plus } from 'lucide-react-native';
+import { Check, FilePlus2, Minus, Moon, Plus, Sun } from 'lucide-react-native';
+import { DisclosureChevron } from '@/ui/controls/ExpandableControls';
+import { SettingRail } from '@/ui/controls/SelectionControls';
 import { IconButton } from '@/ui/controls/ButtonControls';
 import { PopupMenu } from '@/ui/controls/PopupMenu';
 import type { MoreScreenStyles } from '../styles';
@@ -39,7 +41,7 @@ import {
   rememberInstalledReaderFont,
   type ReaderFontTarget
 } from '@/ui/theme/useReaderFonts';
-import { createTheme, type ReaderTheme } from '@/ui/theme/tokens';
+import type { ReaderTheme } from '@/ui/theme/tokens';
 import { AppSwitch } from '@/ui/controls/InputControls';
 
 type AppearanceSettings = Pick<
@@ -62,8 +64,8 @@ type FontAnchor = { x: number; y: number; width: number; height: number };
 type FontFailure = { family?: LocalReaderFontFamily; message: string };
 
 const themeOptions = [
-  { value: 'light', label: '浅色', preview: createTheme({ theme: 'light' }) },
-  { value: 'dark', label: '深色', preview: createTheme({ theme: 'dark' }) }
+  { value: 'light', label: '浅色', icon: Sun },
+  { value: 'dark', label: '深色', icon: Moon }
 ] as const;
 
 const spacingOptions = [
@@ -296,47 +298,45 @@ export function AppearancePanel({
     );
   };
   const renderChoice = (setting: ChoiceKey) => (
-    <ChoiceSetting setting={setting} active={active} value={settings[setting]} styles={styles} onUpdate={update} />
+    <ChoiceSetting setting={setting} active={active} value={settings[setting]} onUpdate={update} />
   );
 
   // The parent owns visibility. Keep native controls mounted while the panel is hidden.
   return (
-    <View style={styles.stack}>
-      <View style={styles.appearanceSettings}>
-        {readingOnly ? null : (
-          <>
-            {renderChoice('theme')}
-            <View style={styles.appearanceGroup}>
-              <Text accessibilityRole="header" style={styles.appearanceGroupLabel}>
-                界面
-              </Text>
-              {renderFontSettings('interface')}
-              {renderChoice('listDensity')}
-              <View style={styles.appearanceChoiceRow}>
-                <Text style={styles.appearanceSettingLabel}>显示未读圆点</Text>
-                <AppSwitch
-                  testID="appearance-unread-dot-switch"
-                  accessibilityRole="switch"
-                  accessibilityLabel="显示未读圆点"
-                  disabled={!active}
-                  style={styles.appearanceSwitch}
-                  value={settings.showUnreadDot}
-                  onValueChange={(showUnreadDot) => update({ showUnreadDot })}
-                />
-              </View>
-            </View>
-          </>
-        )}
-        <View style={readingOnly ? undefined : styles.appearanceGroup}>
-          {readingOnly ? null : (
+    <View style={styles.appearanceSettings}>
+      {readingOnly ? null : (
+        <>
+          {renderChoice('theme')}
+          <View style={styles.appearanceGroup}>
             <Text accessibilityRole="header" style={styles.appearanceGroupLabel}>
-              阅读
+              界面
             </Text>
-          )}
-          {renderFontSettings('reading')}
-          {renderChoice('lineHeight')}
-          {renderChoice('contentWidth')}
-        </View>
+            {renderFontSettings('interface')}
+            {renderChoice('listDensity')}
+            <View style={styles.appearanceChoiceRow}>
+              <Text style={styles.appearanceSettingLabel}>显示未读圆点</Text>
+              <AppSwitch
+                testID="appearance-unread-dot-switch"
+                accessibilityRole="switch"
+                accessibilityLabel="显示未读圆点"
+                disabled={!active}
+                style={styles.appearanceSwitch}
+                value={settings.showUnreadDot}
+                onValueChange={(showUnreadDot) => update({ showUnreadDot })}
+              />
+            </View>
+          </View>
+        </>
+      )}
+      <View style={readingOnly ? undefined : styles.appearanceGroup}>
+        {readingOnly ? null : (
+          <Text accessibilityRole="header" style={styles.appearanceGroupLabel}>
+            阅读
+          </Text>
+        )}
+        {renderFontSettings('reading')}
+        {renderChoice('lineHeight')}
+        {renderChoice('contentWidth')}
       </View>
     </View>
   );
@@ -346,58 +346,22 @@ const ChoiceSetting = memo(function ChoiceSetting({
   active,
   setting,
   value,
-  styles,
   onUpdate
 }: {
   active: boolean;
   setting: ChoiceKey;
   value: AppearanceSettings[ChoiceKey];
-  styles: MoreScreenStyles;
   onUpdate: UpdateSettings;
 }) {
   const { title, items } = choiceSettings[setting];
   return (
-    <View style={[styles.appearanceChoiceRow, styles.appearanceInlineRow]}>
-      <Text style={styles.appearanceSettingLabel}>{title}</Text>
-      <View style={setting === 'theme' ? styles.appearanceThemeChoices : styles.appearanceSegments}>
-        {items.map((item) => {
-          const checked = value === item.value;
-          const preview = 'preview' in item ? item.preview : null;
-          return (
-            <Pressable
-              key={item.value}
-              accessibilityRole="radio"
-              accessibilityLabel={`${title}，${item.label}`}
-              accessibilityState={{ checked }}
-              disabled={!active}
-              style={
-                preview
-                  ? styles.appearanceThemeOption
-                  : [styles.appearanceSegment, checked && styles.appearanceSegmentSelected]
-              }
-              onPress={() => {
-                if (!checked) onUpdate({ [setting]: item.value });
-              }}
-            >
-              {preview ? (
-                <View
-                  style={[
-                    styles.appearanceThemeSwatch,
-                    { backgroundColor: preview.surface },
-                    checked && styles.appearanceThemeSwatchSelected
-                  ]}
-                >
-                  {checked ? <Check size={16} color={preview.ink} accessible={false} /> : null}
-                </View>
-              ) : null}
-              <Text style={[styles.appearanceOptionLabel, checked && styles.appearanceOptionLabelSelected]}>
-                {item.label}
-              </Text>
-            </Pressable>
-          );
-        })}
-      </View>
-    </View>
+    <SettingRail
+      title={title}
+      items={items}
+      value={value}
+      disabled={!active}
+      onChange={(next) => onUpdate({ [setting]: next })}
+    />
   );
 });
 
@@ -443,7 +407,7 @@ function FontDropdown({
   const selectedLabel = selected?.label ?? `${BUILT_IN_READER_FONT_NAME}（所选字体不可用）`;
   const current = busy && !anchor ? (download ? fontProgressLabel(download.progress) : '正在载入字体…') : selectedLabel;
   return (
-    <View style={[styles.appearanceChoiceRow, styles.appearanceFontSetting]}>
+    <View style={styles.appearanceChoiceRow}>
       <Text importantForAccessibility="no" style={styles.appearanceSettingLabel}>
         {title}
       </Text>
@@ -458,15 +422,15 @@ function FontDropdown({
           if (trigger.current) onOpen(trigger.current);
         }}
       >
-        <View
-          ref={trigger}
-          collapsable={false}
-          style={[styles.appearanceFontFieldControl, anchor && styles.appearanceFontFieldOpen]}
-        >
-          <Text numberOfLines={1} style={styles.appearanceFontFieldValue}>
+        <View ref={trigger} collapsable={false} style={styles.appearanceFontFieldControl}>
+          <Text numberOfLines={1} style={[styles.appearanceFontFieldValue, anchor && styles.appearanceFontActionText]}>
             {current}
           </Text>
-          <ChevronDown size={16} color={theme.muted} accessible={false} />
+          <DisclosureChevron
+            expanded={Boolean(anchor)}
+            size={18}
+            color={anchor ? styles.appearanceFontActionText.color : theme.muted}
+          />
         </View>
       </Pressable>
       {anchor ? (
@@ -524,7 +488,7 @@ function fontMenuPlacement(anchor: FontAnchor, insets: EdgeInsets): ViewStyle {
   const viewport = Dimensions.get('window');
   const margin = 8;
   const gap = 6;
-  const maxHeight = 336;
+  const maxHeight = 400;
   const start = insets.left + margin;
   const end = viewport.width - insets.right - margin;
   const width = Math.min(272, end - start);
@@ -590,7 +554,7 @@ const FontMenuRow = memo(function FontMenuRow({
     >
       <View style={styles.appearanceFontOptionLine}>
         <View style={styles.appearanceFontTitles}>
-          <Text style={styles.appearanceSettingLabel}>{item.label}</Text>
+          <Text style={[styles.appearanceSettingLabel, selected && styles.appearanceFontActionText]}>{item.label}</Text>
           {item.edition ? <Text style={styles.appearanceFontMeta}>{item.edition}</Text> : null}
         </View>
         {action ? (
@@ -672,6 +636,7 @@ const FontScaleSetting = memo(function FontScaleSetting({
           label={'减小' + label}
           icon={Minus}
           iconOnly
+          iconSize={18}
           disabled={draftValue <= FONT_SCALE_MIN}
           onPress={() => setStep(-1)}
         />
@@ -697,6 +662,7 @@ const FontScaleSetting = memo(function FontScaleSetting({
           label={'增大' + label}
           icon={Plus}
           iconOnly
+          iconSize={18}
           disabled={draftValue >= FONT_SCALE_MAX}
           onPress={() => setStep(1)}
         />

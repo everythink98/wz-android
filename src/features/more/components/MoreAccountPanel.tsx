@@ -218,6 +218,7 @@ export function MoreAccountPanel({
     siteContent = (
       <>
         <MenuButton
+          quiet
           icon={Activity}
           label="linux.do 等级"
           value={levelValue}

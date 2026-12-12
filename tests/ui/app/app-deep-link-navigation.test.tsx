@@ -85,6 +85,119 @@ describe('app deep-link navigation', () => {
     mockPushTopicRoute.mockReset();
   });
 
+  it('ignores events from a retired subscription without disturbing the current destination', async () => {
+    const initial = Promise.withResolvers<string | null>();
+    const subscription = Linking.addEventListener('url', () => {});
+    const addEventListener = jest.fn<typeof Linking.addEventListener>(() => subscription);
+    const onDiscourseAuthRedirect = jest.fn();
+    const hook = await renderHook(
+      (linking: Pick<typeof Linking, 'addEventListener' | 'getInitialURL'>) =>
+        useAppDeepLinkNavigation(linking, mockPushTopicRoute, { onDiscourseAuthRedirect }),
+      { initialProps: { addEventListener, getInitialURL: () => initial.promise } }
+    );
+    try {
+      const retired = addEventListener.mock.calls[0]![1];
+      mockPushTopicRoute.mockReturnValue(false);
+      await hook.rerender({ addEventListener, getInitialURL: async () => 'https://linux.do/t/new/222/9' });
+      await waitFor(() => expect(mockPushTopicRoute).toHaveBeenCalledTimes(1));
+      mockPushTopicRoute.mockReturnValue(true);
+      await act(async () => {
+        retired({ url: 'https://linux.do/t/old/111/3' });
+        retired({ url: 'discourse://auth_redirect?from=retired' });
+        initial.resolve('https://linux.do/t/first/333/3');
+        hook.result.current();
+      });
+      expect(onDiscourseAuthRedirect).not.toHaveBeenCalled();
+      expect(mockPushTopicRoute.mock.calls.map(([destination]) => destination.topic.id)).toEqual(['222', '222']);
+    } finally {
+      initial.resolve(null);
+      await hook.unmount();
+      subscription.remove();
+    }
+  });
+
+  it.each(['auth', 'topic', 'empty', 'failure'] as const)(
+    'keeps a warm login redirect in charge of startup when the initial URL returns %s',
+    async (result) => {
+      const initial = Promise.withResolvers<string | null>();
+      const subscription = Linking.addEventListener('url', () => {});
+      const addEventListener = jest.fn<typeof Linking.addEventListener>(() => subscription);
+      const linking = { addEventListener, getInitialURL: () => initial.promise };
+      const onDiscourseAuthRedirect = jest.fn();
+      const onInitialAuthDeepLinkSettled = jest.fn();
+      mockPushTopicRoute.mockReturnValue(true);
+      const hook = await renderHook(() =>
+        useAppDeepLinkNavigation(linking, mockPushTopicRoute, { onDiscourseAuthRedirect, onInitialAuthDeepLinkSettled })
+      );
+      try {
+        await act(async () => {
+          addEventListener.mock.calls[0]![1]({ url: 'discourse://auth_redirect?from=warm' });
+          if (result === 'failure') initial.reject(new Error('initial URL unavailable'));
+          else if (result === 'auth') initial.resolve('discourse://auth_redirect?from=cold');
+          else initial.resolve(result === 'topic' ? 'https://linux.do/t/new/222/9' : null);
+        });
+        expect(onDiscourseAuthRedirect.mock.calls).toEqual([[expect.objectContaining({ origin: 'warm' })]]);
+        expect(onInitialAuthDeepLinkSettled.mock.calls).toEqual([[true]]);
+        expect(mockPushTopicRoute).toHaveBeenCalledTimes(result === 'topic' ? 1 : 0);
+      } finally {
+        initial.resolve(null);
+        await hook.unmount();
+        subscription.remove();
+      }
+    }
+  );
+
+  it('delivers a queued topic once through the latest navigation callback', async () => {
+    const linking = {
+      addEventListener: Linking.addEventListener.bind(Linking),
+      getInitialURL: jest.fn(async () => 'https://linux.do/t/new/222/9')
+    };
+    mockPushTopicRoute.mockReturnValue(false);
+    const hook = await renderHook((push: typeof mockPushTopicRoute) => useAppDeepLinkNavigation(linking, push), {
+      initialProps: mockPushTopicRoute
+    });
+    try {
+      await waitFor(() => expect(mockPushTopicRoute).toHaveBeenCalledTimes(1));
+      const push = jest.fn<typeof import('@/app/appNavigation').pushTopicRoute>(() => true);
+      await hook.rerender(push);
+      expect(linking.getInitialURL).toHaveBeenCalledTimes(1);
+      expect(push).not.toHaveBeenCalled();
+      await act(async () => {
+        hook.result.current();
+        hook.result.current();
+      });
+      expect(push).toHaveBeenCalledTimes(1);
+      expect(push.mock.calls[0]?.[0].topic.id).toBe('222');
+    } finally {
+      await hook.unmount();
+    }
+  });
+
+  it('keeps a newer queued destination when a previous navigation returns late', async () => {
+    const subscription = Linking.addEventListener('url', () => {});
+    const addEventListener = jest.fn<typeof Linking.addEventListener>(() => subscription);
+    const linking = { addEventListener, getInitialURL: async () => null };
+    const hook = await renderHook(() => useAppDeepLinkNavigation(linking, mockPushTopicRoute));
+    try {
+      const onUrl = addEventListener.mock.calls[0]![1];
+      mockPushTopicRoute
+        .mockImplementationOnce(() => {
+          onUrl({ url: 'https://linux.do/t/new/222/9' });
+          return false;
+        })
+        .mockReturnValueOnce(false)
+        .mockReturnValue(true);
+      await act(async () => {
+        onUrl({ url: 'https://linux.do/t/old/111/3' });
+        hook.result.current();
+      });
+      expect(mockPushTopicRoute.mock.calls.map(([destination]) => destination.topic.id)).toEqual(['111', '222', '222']);
+    } finally {
+      await hook.unmount();
+      subscription.remove();
+    }
+  });
+
   it.each(destinationCases)(
     'sends the complete %s destination to the Topic route',
     async (_, url, topic, targetReply) => {

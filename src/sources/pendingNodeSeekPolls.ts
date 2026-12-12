@@ -3,7 +3,8 @@ import {
   nodeSeekPendingPollToken,
   nodeSeekPendingPollTokenRanges,
   replacePendingNodeSeekPollToken,
-  type PendingNodeSeekPoll
+  type PendingNodeSeekPoll,
+  type PendingPollText
 } from '@/domain/forum/structuredComposer';
 import { createKeyedSerialRunner } from '@/platform/concurrency/keyedSerialRunner';
 import {
@@ -36,7 +37,7 @@ export type PendingNodeSeekPollCreation = {
   persistResult(result: unknown): Promise<void>;
 };
 
-export function preparePendingPollText(content: string) {
+export function preparePendingPollText(content: PendingPollText & { split(separator: string): string[] }) {
   const ranges = nodeSeekPendingPollTokenRanges(content);
   const tokenIds =
     content.split('<!-- wz:nodeseek-poll:').length - 1 === ranges.length ? ranges.map((range) => range.localId) : null;
@@ -77,7 +78,7 @@ export async function materializePendingNodeSeekPolls(
     createPoll: (poll: PendingNodeSeekPoll, lifecycle: PendingNodeSeekPollCreation) => Promise<unknown>;
     notify: (message: string) => void;
   },
-  prepareText = preparePendingPollText
+  prepareText: (content: string) => ReturnType<typeof preparePendingPollText> = preparePendingPollText
 ) {
   const invalid = (message: string) => {
     notify(message);

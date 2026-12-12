@@ -68,6 +68,19 @@ const context = {
   serial,
   api: String(api)
 };
+const receiptPollMs = 500;
+const readerPid = () => adb('shell', 'pidof', pkg).trim();
+async function initialReaderPid() {
+  try {
+    return readerPid();
+  } catch (error) {
+    // On Android 10, am start -W can finish before pidof sees the process. Retry the lookup only.
+    if (error.status !== 1 || error.stdout !== '' || error.stderr !== '') throw error;
+    await delay(receiptPollMs);
+    return readerPid();
+  }
+}
+
 async function launch(mode, profile, checkpoint = 'passed') {
   adb('shell', 'am', 'force-stop', pkg);
   const token = randomUUID().replaceAll('-', '');
@@ -83,9 +96,9 @@ async function launch(mode, profile, checkpoint = 'passed') {
     '-d',
     `wzreaderproofv2://${mode}/${profile}/${token}`
   );
-  const pid = adb('shell', 'pidof', pkg).trim();
-  if (!/^[1-9]\d*$/u.test(pid)) throw new Error(`Expected one live Reader process for ${mode}/${profile}`);
   const deadline = Date.now() + 180000;
+  const pid = await initialReaderPid();
+  if (!/^[1-9]\d*$/u.test(pid)) throw new Error(`Expected one live Reader process for ${mode}/${profile}`);
   while (Date.now() < deadline) {
     let receipt;
     try {
@@ -99,7 +112,7 @@ async function launch(mode, profile, checkpoint = 'passed') {
       if (
         !/^process-[a-f0-9]{32}$/u.test(receipt.processSessionId) ||
         results.some((previous) => previous.processSessionId === receipt.processSessionId) ||
-        adb('shell', 'pidof', pkg).trim() !== pid
+        readerPid() !== pid
       )
         throw new Error(`Invalid or reused process identity for ${mode}/${profile}`);
       if (receipt.checkpoint !== checkpoint || receipt.isDev !== false || receipt.isHermes !== true)
@@ -129,7 +142,7 @@ async function launch(mode, profile, checkpoint = 'passed') {
       console.log(`${context.api} ${mode}/${profile}: ${checkpoint} (${Math.round(receipt.elapsedMs)} ms), PID ${pid}`);
       return receipt;
     }
-    await delay(500);
+    await delay(receiptPollMs);
   }
   throw new Error(`Proof ${mode}/${profile} timed out`);
 }

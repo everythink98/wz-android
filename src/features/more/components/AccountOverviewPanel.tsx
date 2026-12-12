@@ -5,10 +5,11 @@ import type { AccountCenterCommand } from '@/domain/session/accountCenter';
 import type { UserIdentity } from '@/domain/forum/models';
 import { formatDateTime } from '@/domain/forum/presentation';
 import type { NodeSeekCreditCurrency } from '@/domain/forum/accountData';
-import { AppButton } from '@/ui/controls/ButtonControls';
-import { DisclosureChevron, ExpandableContent } from '@/ui/controls/ExpandableControls';
+import { User } from 'lucide-react-native';
+import { SettingsAction, SettingsDisclosure } from './SettingsControls';
+import { ExpandableContent } from '@/ui/controls/ExpandableControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { readerRadii, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
+import { type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
 import type { MoreScreenStyles } from '../styles';
 import type { useAccountOverview } from '../useAccountOverview';
 
@@ -21,22 +22,16 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     value: { fontSize: Math.round(18 * settings.uiFontScale), fontWeight: '600', fontVariant: ['tabular-nums'] },
     placeholder: { color: theme.muted, fontWeight: '400' },
     label: { fontSize: Math.round(12 * settings.uiFontScale), lineHeight: Math.round(17 * settings.uiFontScale) },
-    linkedLabel: { color: theme.primary },
-    details: { gap: 4, paddingBottom: 4 },
+    linkedLabel: { color: theme.dark ? theme.primary : theme.primaryStrong },
+    details: { flexDirection: 'row', flexWrap: 'wrap', rowGap: 6, paddingVertical: 8 },
+    detail: { flexBasis: 150, flexGrow: 1, paddingRight: 8 },
+    bio: { width: '100%' },
     detailsActions: {
       borderTopColor: theme.line,
       borderTopWidth: StyleSheet.hairlineWidth,
-      flexDirection: 'row'
-    },
-    detailsToggle: {
-      alignItems: 'center',
-      borderRadius: readerRadii.control,
       flexDirection: 'row',
-      flex: 1,
-      gap: 4,
-      justifyContent: 'center',
-      minHeight: 48,
-      paddingHorizontal: 8
+      gap: 8,
+      paddingTop: 3
     },
     error: { alignItems: 'center', flexDirection: 'row', flexWrap: 'wrap', gap: 4 }
   });
@@ -72,7 +67,7 @@ export function AccountOverviewPanel({
   const detailsExpanded = detailsState.owner === detailsOwner && detailsState.phase === 'expanded';
   const detailsVisited = detailsState.owner === detailsOwner && detailsState.phase !== 'unopened';
   const { width, fontScale } = useWindowDimensions();
-  const { styles: localStyles, theme, settings } = useReaderThemeStyles(createStyles);
+  const { styles: localStyles, settings } = useReaderThemeStyles(createStyles);
   const largeText = settings.uiFontScale * fontScale >= 1.35 || width < 360;
   const profile = data.profile;
   const overview = data.overview;
@@ -151,40 +146,30 @@ export function AccountOverviewPanel({
         ) : null}
         <View style={localStyles.detailsActions}>
           {details.length ? (
-            <Pressable
-              accessibilityLabel={detailsExpanded ? '收起资料' : '更多资料'}
-              accessibilityRole="button"
-              accessibilityState={{ expanded: detailsExpanded }}
-              style={localStyles.detailsToggle}
+            <SettingsDisclosure
+              label={detailsExpanded ? '收起资料' : '更多资料'}
+              expanded={detailsExpanded}
+              icon={User}
               onPress={() =>
                 setDetailsState((state) => ({
                   owner: detailsOwner,
                   phase: state.owner === detailsOwner && state.phase === 'expanded' ? 'collapsed' : 'expanded'
                 }))
               }
-            >
-              <Text style={styles.meta}>{detailsExpanded ? '收起资料' : '更多资料'}</Text>
-              <DisclosureChevron expanded={detailsExpanded} color={theme.muted} size={14} />
-            </Pressable>
+            />
           ) : null}
           {settingsAction}
         </View>
         {data.error ? (
           <View style={localStyles.error}>
             <Text style={styles.errorText}>部分资料读取失败。</Text>
-            <AppButton
-              compact
-              variant="ghost"
-              label="重试资料"
-              disabled={data.busy}
-              onPress={() => void data.retryOverview()}
-            />
+            <SettingsAction label="重试资料" disabled={data.busy} onPress={() => void data.retryOverview()} />
           </View>
         ) : null}
         {details.length && detailsVisited ? (
           <ExpandableContent expanded={detailsExpanded} style={localStyles.details}>
             {details.map((detail) => (
-              <Text key={detail} style={styles.meta}>
+              <Text key={detail} style={[styles.meta, detail === profile?.bio ? localStyles.bio : localStyles.detail]}>
                 {detail}
               </Text>
             ))}

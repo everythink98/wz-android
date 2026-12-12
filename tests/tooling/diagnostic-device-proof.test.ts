@@ -58,6 +58,7 @@ function evidence(mode: 'java' | 'js' | 'renderer' | 'promise') {
       operation: 'previous-exit',
       processSessionId: current,
       previousProcessSessionId: prior,
+      previousBuildId: buildId,
       state: 'available',
       exitReason: mode === 'promise' ? 'user-stopped' : 'crash'
     })
@@ -219,6 +220,13 @@ describe('isolated diagnostic device proof', () => {
     expect(() => verifyDiagnosticProof({ ...input, after: { ...input.after, buildId: 'd'.repeat(32) } })).toThrow(
       /build/
     );
+  });
+
+  it.each(['wrong build', 'conflicting exits'])('rejects ambiguous restart evidence with %s', (scenario) => {
+    const input = { ...evidence('js'), symbolsDirectory: symbols() };
+    const wrongBuild = input.after.nativeLines.replace(`"previousBuildId":"${buildId}"`, '"previousBuildId":"other"');
+    input.after.nativeLines = scenario === 'wrong build' ? wrongBuild : input.after.nativeLines + wrongBuild;
+    expect(() => verifyDiagnosticProof(input)).toThrow(/previous-exit/);
   });
 
   it('retains the actual system exit reason when Android later kills a process with a fatal JS error', () => {

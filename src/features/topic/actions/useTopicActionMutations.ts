@@ -28,6 +28,9 @@ import type {
 } from './topicActionRuntime';
 import { replyEditTargetIsCurrent, STALE_REPLY_EDIT_MESSAGE } from './topicReplyWriteCache';
 
+// Admission ends once the task starts. Receipts from dispatched writes still need reconciliation after blur.
+type ScheduledMutation = MutationVariables & { canStart: () => boolean };
+
 type TopicActionMutationRuntime = Pick<
   TopicActionsRuntime,
   'notify' | 'ensureWritableSession' | 'showLinuxDoVerification'
@@ -37,7 +40,7 @@ type TopicActionMutationRuntime = Pick<
     | 'assertWritableTicket'
     | 'currentWritableTicket'
     | 'needsActionCheck'
-    | 'captureConfirmation'
+    | 'ownsActionVisit'
     | 'cacheKeys'
     | 'reportAccountError'
   > & {
@@ -52,7 +55,7 @@ export function useTopicActionMutations({
   assertWritableTicket,
   baseDecisionFor,
   needsActionCheck,
-  captureConfirmation,
+  ownsActionVisit,
   cacheKeys,
   currentViewRef,
   detachReplyEdit,
@@ -86,11 +89,11 @@ export function useTopicActionMutations({
     [detachReplyEdit, notify, queryClient]
   );
 
-  const { mutateAsync } = useMutation<MutationCompletion, unknown, MutationVariables>({
+  const { mutateAsync } = useMutation<MutationCompletion, unknown, ScheduledMutation>({
     mutationKey,
     scope: { id: mutationScope },
     mutationFn: async (variables) => {
-      if (variables.isCurrent?.() === false) throw new HandledMutationError('操作已取消', 'canceled', 'canceled');
+      if (!variables.canStart()) throw new HandledMutationError('操作已取消', 'canceled', 'canceled');
       const decision = baseDecisionFor(variables.decision);
       if (!decision.allowed) {
         throw new HandledMutationError(
@@ -104,7 +107,7 @@ export function useTopicActionMutations({
         queryClient.cancelQueries({ queryKey: variables.detailKey, exact: true }),
         ...variables.replyKeys.map((queryKey) => queryClient.cancelQueries({ queryKey, exact: true }))
       ]);
-      if (variables.isCurrent?.() === false) throw new HandledMutationError('操作已取消', 'canceled', 'canceled');
+      if (!variables.canStart()) throw new HandledMutationError('操作已取消', 'canceled', 'canceled');
       assertWritableTicket(variables.ticket);
       if (variables.editTarget)
         assertCurrentReplyEdit(
@@ -208,7 +211,7 @@ export function useTopicActionMutations({
 
   const executeMutation = useCallback(
     async (actionTopic: Topic, variables: MutationInput) => {
-      const ownsConfirmation = captureConfirmation();
+      const canStart = () => ownsActionVisit() && variables.isCurrent?.() !== false;
       if (variables.isCurrent?.() === false) {
         finishDiagnosticTrace(variables.trace, 'canceled', { source: actionTopic.source, reason: 'canceled' });
         return false;
@@ -255,6 +258,10 @@ export function useTopicActionMutations({
         });
         return false;
       }
+      if (!canStart()) {
+        finishDiagnosticTrace(variables.trace, 'canceled', { source: actionTopic.source, reason: 'canceled' });
+        return false;
+      }
       pendingActionReservationsRef.current.add(reservationKey);
       let ticket: WritableSessionTicket | undefined;
       try {
@@ -262,16 +269,17 @@ export function useTopicActionMutations({
           throw new WritableSessionBlockedError('当前来源不支持写操作', 'login_required');
         }
         ticket = await ensureWritableSession(actionTopic.source);
-        const keys = cacheKeys(actionTopic, ticket, variables.editTarget?.floor);
-        if (variables.isCurrent?.() === false) {
+        if (!canStart()) {
           finishDiagnosticTrace(variables.trace, 'canceled', { source: actionTopic.source, reason: 'canceled' });
           return false;
         }
+        const keys = cacheKeys(actionTopic, ticket, variables.editTarget?.floor);
         if (variables.editTarget)
           assertCurrentReplyEdit(variables.editTarget, ticket, actionTopic.source, actionTopic.id, keys.repliesKey);
         await mutateAsync({
           ...variables,
           ...keys,
+          canStart,
           decision: request,
           ticket,
           source: actionTopic.source,
@@ -284,13 +292,9 @@ export function useTopicActionMutations({
           error,
           challenge || error instanceof WritableSessionBlockedError ? 'blocked' : 'failure'
         );
-        const verificationCurrent = () => ownsConfirmation() && variables.isCurrent?.() !== false;
         const current =
-          (!ticket || currentWritableTicket(ticket)) &&
-          variables.isCurrent?.() !== false &&
-          (!challenge || verificationCurrent());
-        if (current && challenge)
-          showLinuxDoVerification(failure.message, { kind: 'website', isCurrent: verificationCurrent });
+          (!ticket || currentWritableTicket(ticket)) && variables.isCurrent?.() !== false && (!challenge || canStart());
+        if (current && challenge) showLinuxDoVerification(failure.message, { kind: 'website', isCurrent: canStart });
         else if (current && failure.outcome !== 'canceled' && !(error instanceof HandledMutationError))
           notify(failure.message);
         const outcome = current || failure.outcome === 'canceled' ? failure.outcome : 'stale';
@@ -306,7 +310,7 @@ export function useTopicActionMutations({
     },
     [
       cacheKeys,
-      captureConfirmation,
+      ownsActionVisit,
       decisionForRef,
       assertCurrentReplyEdit,
       ensureWritableSession,
