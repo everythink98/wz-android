@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   androidInstrumentationCases,
+  beginNativeTestReportRun,
   junitSourceCases,
   nativeTestTasks,
   nativeUnitTestCases,
@@ -20,13 +21,12 @@ const videoSources = 'node_modules/expo-video/android/src/androidTest/java';
 const videoOwner = 'expo.modules.video.ReaderPlaybackInstrumentedTest';
 let root: string;
 let reports: string;
-let reportStart: number;
+let run: ReturnType<typeof beginNativeTestReportRun>;
 
 beforeEach(() => {
-  reportStart = Date.now();
   root = mkdtempSync(join(tmpdir(), 'native-junit-methods-'));
   reports = join(root, 'reports');
-  mkdirSync(reports);
+  run = beginNativeTestReportRun(reports);
   mkdirSync(join(root, 'src/otherTask'), { recursive: true });
   writeFileSync(
     join(root, 'src/Behaviors.kt'),
@@ -111,9 +111,7 @@ describe('JVM source methods and Gradle execution reports', () => {
 
   it('accepts the selected class when its method and SDK executions are present', () => {
     writeKotlinReport(['loads[29]', 'loads', 'restores state']);
-    expect(
-      verifyNativeTestReports(reports, reportStart, nativeUnitTestCases(root, selected), { exactCases: true })
-    ).toBe(3);
+    expect(verifyNativeTestReports(reports, run, nativeUnitTestCases(root, selected), { exactCases: true })).toBe(3);
   });
 
   it.each([
@@ -128,10 +126,9 @@ describe('JVM source methods and Gradle execution reports', () => {
         `<testsuite name="unselected.Other" tests="1" skipped="${skipped}"><testcase classname="unselected.Other" name="elsewhere">${body}</testcase></testsuite>`
       );
       const expected = nativeUnitTestCases(root, selected);
-      const now = reportStart;
-      expect(verifyNativeTestReports(reports, now, [owner])).toBe(executed);
-      expect(verifyNativeTestReports(reports, now, [`${owner}#loads`])).toBe(executed);
-      expect(() => verifyNativeTestReports(reports, now, expected, { exactCases: true })).toThrow(
+      expect(verifyNativeTestReports(reports, run, [owner])).toBe(executed);
+      expect(verifyNativeTestReports(reports, run, [`${owner}#loads`])).toBe(executed);
+      expect(() => verifyNativeTestReports(reports, run, expected, { exactCases: true })).toThrow(
         'unselected.Other#elsewhere'
       );
     }
@@ -145,7 +142,7 @@ describe('JVM source methods and Gradle execution reports', () => {
   ])('rejects the reported methods $methods when $missing is missing', ({ methods, missing }) => {
     writeKotlinReport(methods);
     expect(() =>
-      verifyNativeTestReports(reports, reportStart, nativeUnitTestCases(root, selected), { exactCases: true })
+      verifyNativeTestReports(reports, run, nativeUnitTestCases(root, selected), { exactCases: true })
     ).toThrow(`${owner}#${missing} (`);
   });
 

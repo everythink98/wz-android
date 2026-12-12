@@ -45,7 +45,9 @@ afterEach(() => {
 it.each([false, true])(
   'binds the final proof receipt to the installation after restoration (changed: %s)',
   async (changed) => {
-    const output = mkdtempSync(path.resolve('.codex-tmp', 'wz-final-checkpoint-identity-'));
+    const scratch = path.resolve('.codex-tmp');
+    mkdirSync(scratch, { recursive: true });
+    const output = mkdtempSync(path.join(scratch, 'wz-final-checkpoint-identity-'));
     directories.push(output);
     const receipt = path.join(output, 'receipt.json');
     const first = { uid: '10001', firstInstallTime: 'original' };

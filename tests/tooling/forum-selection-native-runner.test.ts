@@ -68,6 +68,9 @@ function runFixture(options: Scenario = {}) {
   vi.doMock('node:child_process', () => ({ execFileSync: adb, spawnSync: gradle }));
   vi.doMock('node:fs', async (importOriginal) => ({
     ...(await importOriginal<typeof import('node:fs')>()),
+    mkdirSync: vi.fn(),
+    mkdtempSync: (prefix: string) => prefix + 'fixture',
+    rmdirSync: vi.fn(),
     existsSync: () => true,
     statSync: () => ({ mtimeMs: Date.now() }),
     readdirSync: (directory: string) =>

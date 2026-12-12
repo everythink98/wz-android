@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { XMLParser, XMLValidator } from 'fast-xml-parser';
 
@@ -362,12 +362,18 @@ function reportRevision(stat) {
 }
 
 export function beginNativeTestReportRun(root) {
+  mkdirSync(root, { recursive: true });
   const previous = new Map(nativeReportFiles(root).map((file) => [file, reportRevision(statSync(file))]));
-  return { startedAt: Date.now(), previous };
+  // Use the reports' filesystem clock. Its timestamps can lag Date.now() even for a new file.
+  const marker = mkdtempSync(path.join(root, '.run-'));
+  try {
+    return { startedAt: statSync(marker).mtimeMs, previous };
+  } finally {
+    rmdirSync(marker);
+  }
 }
 
 export function verifyNativeTestReports(root, run, expectedOwners = [], { exactCases = false } = {}) {
-  const startedAt = typeof run === 'number' ? run : run.startedAt;
   const parser = new XMLParser({
     ignoreAttributes: false,
     attributeNamePrefix: '',
@@ -378,7 +384,7 @@ export function verifyNativeTestReports(root, run, expectedOwners = [], { exactC
   let tests = 0;
   for (const file of nativeReportFiles(root)) {
     const stat = statSync(file);
-    if (Math.ceil(stat.mtimeMs) < startedAt || run.previous?.get(file) === reportRevision(stat)) continue;
+    if (stat.mtimeMs < run.startedAt || run.previous.get(file) === reportRevision(stat)) continue;
     const xml = readFileSync(file, 'utf8');
     if (XMLValidator.validate(xml) !== true) throw new Error(`Invalid Native test report: ${file}`);
     const parsed = parser.parse(xml);

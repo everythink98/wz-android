@@ -103,6 +103,9 @@ function release(
   const patchDir = path.join(root, 'patches');
   const children = (name: string) => [...files.keys()].filter((file) => file.startsWith(`${name}${path.sep}`));
   const fs = {
+    mkdirSync() {},
+    mkdtempSync: (prefix: string) => prefix + 'fixture',
+    rmdirSync() {},
     readFileSync(name: string, encoding?: string) {
       const data = files.get(name);
       if (!data) throw new Error(`Unexpected fixture read: ${name}`);

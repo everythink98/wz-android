@@ -234,40 +234,43 @@ describe('Native behavior test selection', () => {
   ])('rejects a report that does not prove the requested owner: %s', (xml) => {
     const root = mkdtempSync(join(tmpdir(), 'native-owner-'));
     try {
+      const run = beginNativeTestReportRun(root);
       writeFileSync(join(root, 'TEST.xml'), xml);
-      expect(() => verifyNativeTestReports(root, Date.now(), ['Owner'])).toThrow();
+      expect(() => verifyNativeTestReports(root, run, ['Owner'])).toThrow();
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
-  it('rejects missing, zero and stale reports and accepts freshly executed cases', () => {
+  it('accepts fresh XML when the wall clock leads the filesystem and rejects missing, empty and stale reports', () => {
     const root = mkdtempSync(join(tmpdir(), 'native-reports-'));
-    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
     try {
-      expect(() => verifyNativeTestReports(root, now)).toThrow();
+      const run = beginNativeTestReportRun(root);
+      expect(() => verifyNativeTestReports(root, run)).toThrow();
       const file = join(root, 'TEST-owner.xml');
       writeFileSync(file, '<testsuite tests="0"/>');
-      expect(() => verifyNativeTestReports(root, now)).toThrow();
+      expect(() => verifyNativeTestReports(root, run)).toThrow();
       writeFileSync(
         file,
         '<testsuite tests="2"><testcase classname="Owner" name="first"/><testcase classname="Owner" name="second"/></testsuite>'
       );
-      expect(verifyNativeTestReports(root, now)).toBe(2);
+      expect(verifyNativeTestReports(root, run)).toBe(2);
       utimesSync(file, new Date(0), new Date(0));
-      expect(() => verifyNativeTestReports(root, now)).toThrow();
+      expect(() => verifyNativeTestReports(root, run)).toThrow();
       writeFileSync(
         join(root, 'TEST-neighbor.xml'),
         '<testsuite name="Neighbor" tests="1"><testcase classname="Neighbor" name="success"/></testsuite>'
       );
-      expect(() => verifyNativeTestReports(root, now, ['Owner'])).toThrow('Owner');
+      expect(() => verifyNativeTestReports(root, run, ['Owner'])).toThrow('Owner');
       writeFileSync(
         file,
         '<testsuite name="Combined" tests="3" skipped="1"><testcase classname="Owner" name="ran"/><testcase classname="Second" name="alsoRan"/><testcase classname="Owner" name="omitted"><skipped/></testcase></testsuite>'
       );
-      expect(verifyNativeTestReports(root, now, ['Owner', 'Second#alsoRan'])).toBe(3);
-      expect(() => verifyNativeTestReports(root, now, ['Owner#omitted'])).toThrow('Owner#omitted');
-      expect(() => verifyNativeTestReports(root, now, ['Owner#missing'])).toThrow('Owner#missing');
+      expect(verifyNativeTestReports(root, run, ['Owner', 'Second#alsoRan'])).toBe(3);
+      expect(() => verifyNativeTestReports(root, run, ['Owner#omitted'])).toThrow('Owner#omitted');
+      expect(() => verifyNativeTestReports(root, run, ['Owner#missing'])).toThrow('Owner#missing');
     } finally {
+      clock.mockRestore();
       rmSync(root, { recursive: true, force: true });
     }
   });
