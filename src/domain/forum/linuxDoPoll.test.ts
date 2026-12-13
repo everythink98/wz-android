@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { emptyLinuxDoPoll, parseLinuxDoPoll, serializeLinuxDoPoll } from './linuxDoPoll';
 
 it('round-trips list markers and a multiword name while validating only the active poll fields', () => {
-  const parsed = parseLinuxDoPoll('[poll name="summer poll"]\n- A\n+ B\n[/poll]')!;
+  const parsed = parseLinuxDoPoll('[poll name="summer poll"]\n#  标题\n \t- A\n+ B\n  保留内容\n[/poll]')!;
+  expect(parsed).toMatchObject({ title: '标题', unknownBodyLines: ['  保留内容'] });
   expect(parsed.options).toEqual(['A', 'B']);
   const markdown = serializeLinuxDoPoll({ ...parsed, min: -1, max: -1, step: 0 });
   expect(parseLinuxDoPoll(markdown)).toMatchObject({ name: 'summer poll', options: ['A', 'B'] });

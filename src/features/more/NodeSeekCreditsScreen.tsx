@@ -24,13 +24,11 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     title: { ...ui.text(theme.ink, 14), fontWeight: '600' },
     summarySlot: { minHeight: ui.size(40), justifyContent: 'center' },
     total: {
-      ...ui.text(theme.ink, 32, 40),
-      fontWeight: '700',
+      ...ui.weightedText('700', theme.ink, 32, 40),
       fontVariant: ['tabular-nums']
     },
     value: {
-      ...ui.text(theme.ink, 16),
-      fontWeight: '600',
+      ...ui.weightedText('600', theme.ink, 16),
       fontVariant: ['tabular-nums']
     },
     text: { ...ui.text(theme.ink, 14, 21), flexShrink: 1 },

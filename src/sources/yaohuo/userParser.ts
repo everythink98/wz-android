@@ -27,11 +27,15 @@ import {
   yaohuoProfileLevelLabel
 } from './normalization';
 
-export function parseYaohuoUserProfileDocument(
+function closestInPage(root: ReturnType<typeof parseHtml>, selector: string) {
+  return createClosestElementLookup(root.parentNode ? selector : root.querySelectorAll(selector));
+}
+
+export function parseYaohuoProfileFields(
   root: ReturnType<typeof parseHtml>,
-  { id, username }: { id: string; username?: string }
-): UserProfile {
-  const visibleText = elementText(root);
+  { id, username }: { id: string; username?: string },
+  visibleText = elementText(root)
+) {
   const displayName =
     yaohuoProfileName(elementText(root.querySelector('.uinfo-nickname'))) ||
     yaohuoProfileName(elementText(root.querySelector('.username, .user-name'))) ||
@@ -41,20 +45,38 @@ export function parseYaohuoUserProfileDocument(
     id;
   const levelLabel = yaohuoProfileLevelLabel(visibleText);
   const avatar = absoluteUrl(root.querySelector('img.uinfo-avatar-img')?.getAttribute('src'), BASE_URL);
-  const stats = profileStats(root, visibleText);
+  return {
+    source: 'yaohuo' as const,
+    id,
+    username: displayName,
+    displayName,
+    ...(avatar ? { avatar } : {}),
+    ...(levelLabel ? { levelLabel } : {}),
+    url: userUrl(id),
+    ...profileStats(root, visibleText)
+  };
+}
+
+export function parseYaohuoUserProfileDocument(
+  root: ReturnType<typeof parseHtml>,
+  identity: { id: string; username?: string }
+): UserProfile {
+  const visibleText = elementText(root);
+  const profile = parseYaohuoProfileFields(root, identity, visibleText);
+  const { id, displayName, levelLabel, url: authorUrl } = profile;
   const seen = new Set<string>();
   const rows = root.querySelectorAll(
     '.uinfo-topics a[href], .uinfo-posts a[href], [data-activity="topics"] a[href], .user-topic-list a[href]'
   );
   const topics: Topic[] = [];
-  const authorUrl = userUrl(id);
-  const topicRow = createClosestElementLookup('.listdata, .line1, .line2, li, .post-item');
+  const topicRow = closestInPage(root, '.listdata, .line1, .line2, li, .post-item');
   let previousRow: typeof root | undefined;
   let rowText = '';
   for (const link of rows) {
-    const title = elementText(link);
     const { id: topicId, classId, url: topicUrl } = extractTopicParts(link.getAttribute('href'));
-    if (!topicId || !title || seen.has(topicId)) continue;
+    if (!topicId || seen.has(topicId)) continue;
+    const title = elementText(link);
+    if (!title) continue;
     seen.add(topicId);
     const row = topicRow(link) || link;
     if (row !== previousRow) {
@@ -80,14 +102,7 @@ export function parseYaohuoUserProfileDocument(
     });
   }
   const result: UserProfile = {
-    source: 'yaohuo',
-    id,
-    username: displayName,
-    displayName,
-    ...(avatar ? { avatar } : {}),
-    ...(levelLabel ? { levelLabel } : {}),
-    url: authorUrl,
-    ...stats,
+    ...profile,
     topics: sortTopicsByCreatedAt(topics).slice(0, 30)
   };
   const hasProfileSurface =
@@ -127,20 +142,35 @@ export function parseYaohuoUserRepliesDocument(
   const seen = new Set<string>();
   const escapedId = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const escapedAuthor = author.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const excludedSection = createClosestElementLookup(
-    '.recommend, .recommended, .related-topics, .bbscontent, blockquote'
-  );
-  const replyBody = createClosestElementLookup('.reply-content, .retext, blockquote');
-  const modernRows = root.querySelectorAll('div.reply-item').filter((row) => !excludedSection(row) && !replyBody(row));
-  const legacyRows = modernRows.length ? [] : root.querySelectorAll('div.listdata, div.line1, div.line2');
-  const rows = modernRows.length
-    ? modernRows
-    : (legacyRows.length ? legacyRows : root.querySelectorAll('div')).filter(
-        (row) => !excludedSection(row) && (legacyRows.length || row.children.some((child) => child.matches('a[href]')))
-      );
+  const excludedSection = closestInPage(root, '.recommend, .recommended, .related-topics, .bbscontent, blockquote');
+  const replyBody = closestInPage(root, '.reply-content, .retext, blockquote');
+  let rows = root.querySelectorAll('div.reply-item').filter((row) => !excludedSection(row) && !replyBody(row));
+  const modern = rows.length > 0;
+  if (!modern) {
+    rows = root.querySelectorAll('div.listdata, div.line1, div.line2');
+    if (!rows.length) {
+      const parents = new Set(root.querySelectorAll('div > a[href]').map((link) => link.parentNode));
+      rows = root.querySelectorAll('div').filter((row) => parents.has(row));
+    }
+    rows = rows.filter((row) => !excludedSection(row));
+  }
+  // For nested rows a second topic link disqualifies every shared ancestor.
+  const viewLinks = new Map<typeof root, typeof root | null>();
+  for (const link of root.querySelectorAll('a[href*="/bbs-"], a[href*="book_view"]')) {
+    if (modern && replyBody(link)) continue;
+    for (let parent = link.parentNode; parent && viewLinks.get(parent) !== null; parent = parent.parentNode) {
+      viewLinks.set(parent, viewLinks.has(parent) ? null : link);
+    }
+  }
+  const matches = (selector: string) => {
+    const nodes = new Set(modern ? root.querySelectorAll(selector) : []);
+    return (child: typeof root) => nodes.has(child);
+  };
+  const isMeta = matches('.reply-meta');
+  const isHeader = matches('.reply-item-header');
+  const isBody = matches('.reply-content, .retext');
   let candidateCount = 0;
   const replies: UserReplyActivity[] = [];
-  const modern = modernRows.length > 0;
   const namedAuthor = `(?:${escapedAuthor}|${escapedId})(?=\\s|\\(|#|$)\\s*(?:\\(${escapedId}\\)\\s*)?`;
   const authorPrefix = new RegExp(
     modern ? `^(?:${namedAuthor}|(?:[^#]+?\\s+)?\\(${escapedId}\\)\\s*)` : `^${namedAuthor}`,
@@ -150,12 +180,10 @@ export function parseYaohuoUserRepliesDocument(
   let authorUrl: string | undefined;
   for (const [index, row] of rows.entries()) {
     const children = modern ? row.children : undefined;
-    const meta = children?.find((child) => child.matches('.reply-meta'));
-    const links = (meta ?? row).querySelectorAll('a[href*="/bbs-"], a[href*="book_view"]');
-    const viewLinks = modern ? links.filter((link) => !replyBody(link)) : links;
-    if (viewLinks.length !== 1) continue;
+    const meta = children?.find(isMeta);
+    const viewLink = viewLinks.get(meta ?? row);
+    if (!viewLink) continue;
     candidateCount++;
-    const [viewLink] = viewLinks;
     const { id: topicId, classId, url } = extractTopicParts(viewLink.getAttribute('href'));
     if (!topicId) continue;
 
@@ -167,13 +195,13 @@ export function parseYaohuoUserRepliesDocument(
     let floorNumber: number;
     let contentText: string;
     if (children) {
-      const header = elementText(children.find((child) => child.matches('.reply-item-header')));
+      const header = elementText(children.find(isHeader));
       const explicitUid = header.match(/\((\d+)\)/)?.[1];
       if (explicitUid && explicitUid !== id) continue;
       const authorMatch = header.match(authorPrefix);
       if (!authorMatch) continue;
       floorNumber = Number(header.slice(authorMatch[0].length).match(/^#\s*(\d+)\b/)?.[1]);
-      contentText = elementText(children.find((child) => child.matches('.reply-content, .retext')));
+      contentText = elementText(children.find(isBody));
       dateText = elementText(meta?.querySelector('.reply-date')) || yaohuoTrailingTimeText(textWithoutLink());
     } else {
       const text = textWithoutLink();

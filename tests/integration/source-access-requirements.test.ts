@@ -2,11 +2,8 @@ import { jsonResponse } from '../helpers/jsonResponse';
 import { describe, expect, it, vi } from 'vitest';
 import { Buffer } from 'node:buffer';
 
-vi.mock('expo-secure-store', () => ({
-  getItemAsync: vi.fn(async () => null),
-  setItemAsync: vi.fn(async () => undefined),
-  deleteItemAsync: vi.fn(async () => undefined)
-}));
+const { emptySecureStore } = await vi.hoisted(() => import('../helpers/storageMocks'));
+vi.mock('expo-secure-store', emptySecureStore);
 
 import { getLinuxDoFeed, getLinuxDoTopic } from '@/sources/linuxdo/reader';
 import { getNodeSeekFeed, getNodeSeekTopic } from '@/sources/nodeseek/reader';

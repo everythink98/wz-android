@@ -89,6 +89,10 @@ const chatBaseline = (fields: Partial<ChatDeliveryState> = {}): ChatDeliveryStat
   pending: [],
   ...fields
 });
+function seedChatBaseline(fields: Partial<ChatDeliveryState> = {}) {
+  return seedChatDelivery({ chat: chatBaseline(fields) });
+}
+
 const readChatLedger = async () => (await loadNotificationState()).sources[chatSource];
 const chatMessage = (id: number, channelId: number, created_at: string | null = chatTime) => ({
   id,
@@ -330,17 +334,15 @@ it.each([95, 90, 'missing'] as const)(
   'resolves a retained channel target using the zero-unread directory marker %s',
   async (readThrough) => {
     const anchor = { orderedIds: [90], latestCreatedAtMs: Date.parse(chatTime) };
-    await seedChatDelivery({
-      chat: chatBaseline({
-        channels: { 71: { phase: 'observed', anchor, bounded: true, threadActivity: false } },
-        pending: [
-          {
-            target: { kind: 'channel', channelId: '71', messageId: 95 },
-            rule: { kind: 'after-baseline', anchor },
-            seenInChannel: true
-          }
-        ]
-      })
+    await seedChatBaseline({
+      channels: { 71: { phase: 'observed', anchor, bounded: true, threadActivity: false } },
+      pending: [
+        {
+          target: { kind: 'channel', channelId: '71', messageId: 95 },
+          rule: { kind: 'after-baseline', anchor },
+          seenInChannel: true
+        }
+      ]
     });
     const historyRead = vi.fn(() => chatPage([chatMessage(90, 71), chatMessage(95, 71, nextChatTime)]));
     const fetcher: Fetcher = async (input) => {
@@ -376,17 +378,15 @@ it.each([95, 90, 'missing'] as const)(
 it.each([90, 95])(
   'uses channel history for a pending broadcast with zero unread and read marker %s',
   async (marker) => {
-    await seedChatDelivery({
-      chat: chatBaseline({
-        channels: {
-          71: {
-            phase: 'observed',
-            bounded: true,
-            threadActivity: false,
-            anchor: { orderedIds: [90], latestCreatedAtMs: Date.parse(chatTime) }
-          }
+    await seedChatBaseline({
+      channels: {
+        71: {
+          phase: 'observed',
+          bounded: true,
+          threadActivity: false,
+          anchor: { orderedIds: [90], latestCreatedAtMs: Date.parse(chatTime) }
         }
-      })
+      }
     });
     const broadcast = { ...chatMessage(95, 71), thread_id: 7 };
     let retry = false;
@@ -426,7 +426,7 @@ it.each([90, 95])(
 it.each(['sourceAllowed', 'privateAccessAllowed'] as const)(
   'rechecks %s inside a queued silent commit',
   async (guard) => {
-    await seedChatDelivery({ chat: chatBaseline({ channels: { 72: { phase: 'pending' } } }) });
+    await seedChatBaseline({ channels: { 72: { phase: 'pending' } } });
     const original = await readChatLedger();
     const blocked = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
@@ -497,10 +497,8 @@ it.each([
 });
 
 it('uses the thread chronology of a broadcast reply even without an inbox notice', async () => {
-  await seedChatDelivery({
-    chat: chatBaseline({
-      threads: { '71:7': { phase: 'observed', anchor: { orderedIds: [105] } } }
-    })
+  await seedChatBaseline({
+    threads: { '71:7': { phase: 'observed', anchor: { orderedIds: [105] } } }
   });
   const confirmed: string[] = [];
   let head = 105;
@@ -531,25 +529,23 @@ it.each(['history', 'duplicate notices', 'overlapping pages', 'incomplete thread
     const oldReply = scenario === 'older reply';
     const threadPending = scenario === 'incomplete thread';
     const noticeProvidesThread = scenario === 'duplicate notices' || scenario === 'overlapping pages';
-    await seedChatDelivery({
-      chat: chatBaseline({
-        channels: {
-          71: {
-            phase: 'observed',
-            bounded: true,
-            threadActivity: false,
-            anchor: { orderedIds: [90], latestCreatedAtMs: Date.parse(chatTime) }
-          }
-        },
-        threads: {
-          '71:7': threadPending
-            ? { phase: 'pending' }
-            : {
-                phase: 'observed',
-                anchor: { orderedIds: [105], latestCreatedAtMs: Date.parse('2026-12-04T08:00:02Z') }
-              }
+    await seedChatBaseline({
+      channels: {
+        71: {
+          phase: 'observed',
+          bounded: true,
+          threadActivity: false,
+          anchor: { orderedIds: [90], latestCreatedAtMs: Date.parse(chatTime) }
         }
-      })
+      },
+      threads: {
+        '71:7': threadPending
+          ? { phase: 'pending' }
+          : {
+              phase: 'observed',
+              anchor: { orderedIds: [105], latestCreatedAtMs: Date.parse('2026-12-04T08:00:02Z') }
+            }
+      }
     });
     let poll = 0;
     const fetcher: Fetcher = async (input) => {
@@ -609,13 +605,11 @@ it.each([
 ] as const)(
   'uses the channel read marker only for a verified broadcast (broadcast: %s, thread learned later: %s, early read marker: %s)',
   async (broadcast, threadLearnedLater, earlyReadMarker) => {
-    await seedChatDelivery({
-      chat: chatBaseline({
-        channels: threadLearnedLater
-          ? { 71: { phase: 'observed', bounded: true, threadActivity: false, anchor: { orderedIds: [90] } } }
-          : {},
-        threads: { '71:7': { phase: 'observed', anchor: { orderedIds: [105] } } }
-      })
+    await seedChatBaseline({
+      channels: threadLearnedLater
+        ? { 71: { phase: 'observed', bounded: true, threadActivity: false, anchor: { orderedIds: [90] } } }
+        : {},
+      threads: { '71:7': { phase: 'observed', anchor: { orderedIds: [105] } } }
     });
     let retry = false;
     const fetcher: Fetcher = async (input) => {
@@ -650,11 +644,9 @@ it.each([
 );
 
 it('keeps an old thread reply quiet when an unrelated native digest fails', async () => {
-  await seedChatDelivery({
-    chat: chatBaseline({
-      channels: { 71: { phase: 'observed', bounded: true, threadActivity: false, anchor: { orderedIds: [90] } } },
-      threads: { '71:7': { phase: 'observed', anchor: { orderedIds: [105, 106] } } }
-    })
+  await seedChatBaseline({
+    channels: { 71: { phase: 'observed', bounded: true, threadActivity: false, anchor: { orderedIds: [90] } } },
+    threads: { '71:7': { phase: 'observed', anchor: { orderedIds: [105, 106] } } }
   });
   let poll = 0;
   const data = { chat_channel_id: 71, chat_message_id: 106 };
@@ -723,9 +715,7 @@ it('uses newly verified channel order for a waiting untracked broadcast', async 
 });
 
 it('applies the truncated baseline cutoff to untracked broadcast replies', async () => {
-  await seedChatDelivery({
-    chat: chatBaseline({ window: { kind: 'truncated', firstPageTimeMs: Date.parse(nextChatTime) } })
-  });
+  await seedChatBaseline({ window: { kind: 'truncated', firstPageTimeMs: Date.parse(nextChatTime) } });
   const fetcher: Fetcher = async (input) => {
     const { pathname } = new URL(input);
     if (pathname === '/notifications') return forumNotifications();
@@ -739,10 +729,8 @@ it('applies the truncated baseline cutoff to untracked broadcast replies', async
 
 it('uses the previous anchors to settle old notices in the same round a long thread finishes', async () => {
   const idsFrom = (from: number) => Array.from({ length: 90 }, (_, i) => from + i);
-  await seedChatDelivery({
-    chat: chatBaseline({
-      threads: { '71:7': { phase: 'pending', cursor: 190, anchor: { orderedIds: idsFrom(101) } } }
-    })
+  await seedChatBaseline({
+    threads: { '71:7': { phase: 'pending', cursor: 190, anchor: { orderedIds: idsFrom(101) } } }
   });
   const requests: number[] = [];
   const fetcher: Fetcher = async (input) => {
@@ -780,7 +768,7 @@ it('uses the previous anchors to settle old notices in the same round a long thr
 });
 
 it('keeps a repeatedly observed chat ID within the bounded delivery ledger', async () => {
-  await seedChatDelivery({ chat: chatBaseline() });
+  await seedChatBaseline();
   let poll = 0;
   const fetcher: Fetcher = async (input) => {
     const { pathname } = new URL(input);
@@ -1399,11 +1387,9 @@ it.each(['new', 'already waiting', 'later tail includes the reply', 'proved by c
   'retries a confirmed thread reply after native failure (%s)',
   async (scenario) => {
     const target = { kind: 'thread', channelId: '71', threadId: '7', messageId: 106 } as const;
-    await seedChatDelivery({
-      chat: chatBaseline({
-        threads: { '71:7': { phase: 'pending' } },
-        pending: scenario === 'already waiting' ? [{ target, rule: { kind: 'await-thread-tail' } }] : []
-      })
+    await seedChatBaseline({
+      threads: { '71:7': { phase: 'pending' } },
+      pending: scenario === 'already waiting' ? [{ target, rule: { kind: 'await-thread-tail' } }] : []
     });
     let poll = 0;
     const tailIncludesReply = scenario === 'later tail includes the reply';
@@ -1467,13 +1453,11 @@ it.each(['new', 'already waiting', 'later tail includes the reply', 'proved by c
 );
 
 it('preserves a resumed thread cursor that was previously observed outside the anchor window', async () => {
-  await seedChatDelivery({
-    chat: chatBaseline({
-      threads: {
-        '71:7': { phase: 'pending', cursor: 90, anchor: { orderedIds: Array.from({ length: 90 }, (_, i) => i + 1) } },
-        '71:8': { phase: 'observed', anchor: { orderedIds: [201] } }
-      }
-    })
+  await seedChatBaseline({
+    threads: {
+      '71:7': { phase: 'pending', cursor: 90, anchor: { orderedIds: Array.from({ length: 90 }, (_, i) => i + 1) } },
+      '71:8': { phase: 'observed', anchor: { orderedIds: [201] } }
+    }
   });
   const targets: string[] = [];
   let allowResume = false;
@@ -1515,12 +1499,10 @@ it('preserves a resumed thread cursor that was previously observed outside the a
 it.each([false, true])(
   'confirms only unseen thread messages with an observed anchor (deleted: %s)',
   async (includeDeleted) => {
-    await seedChatDelivery({
-      chat: chatBaseline({
-        window: { kind: 'truncated', firstPageTimeMs: Date.parse(chatTime) },
-        channels: { 71: { phase: 'observed', anchor: { orderedIds: [90] }, bounded: false, threadActivity: false } },
-        threads: { '71:7': { phase: 'observed', anchor: { orderedIds: [89] } } }
-      })
+    await seedChatBaseline({
+      window: { kind: 'truncated', firstPageTimeMs: Date.parse(chatTime) },
+      channels: { 71: { phase: 'observed', anchor: { orderedIds: [90] }, bounded: false, threadActivity: false } },
+      threads: { '71:7': { phase: 'observed', anchor: { orderedIds: [89] } } }
     });
     const confirmed: number[] = [];
     const notices = includeDeleted ? [89, 100, 102] : [89, 102];
@@ -1602,11 +1584,9 @@ it.each(['fast channel scan', 'consecutive slow channel scans', 'foreground rows
         threadActivity: false,
         anchor: { orderedIds: [90], latestCreatedAtMs: Date.parse(chatTime) }
       };
-      await seedChatDelivery({
-        chat: chatBaseline({
-          window: { kind: 'complete', firstPageTimeMs: Date.parse(chatTime) },
-          channels: { 71: boundary }
-        })
+      await seedChatBaseline({
+        window: { kind: 'complete', firstPageTimeMs: Date.parse(chatTime) },
+        channels: { 71: boundary }
       });
       let messageId = 91;
       const channelAborted = vi.fn();

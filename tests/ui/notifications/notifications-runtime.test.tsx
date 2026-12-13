@@ -1,8 +1,10 @@
+import { linuxDoWebViewMessage } from '../../helpers/linuxDoWebViewMessage';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { projectTestAccountSessions } from '../../helpers/accountSessions';
 import React from 'react';
 import { NavigationContainer } from '@react-navigation/native';
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react-native';
+import { actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 import { createRoot } from 'test-renderer';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
@@ -306,6 +308,10 @@ function runtimeOptions(
   };
 }
 
+function renderNotificationsHook(getOptions: () => Parameters<typeof useNotificationsRuntime>[0]) {
+  return renderHook(() => useNotificationsRuntime(getOptions()), { wrapper: QueryTestWrapper });
+}
+
 // Query notifies observers on a timer. Advancing it in act also settles the resulting durable write and badge update.
 function useSnapshotClock() {
   jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
@@ -518,19 +524,17 @@ describe('notification runtime', () => {
       expect(committedAccount.hosts.linuxDoVerificationVisible).toBe(true);
       expect(fetcher.mock.calls.filter(([url]) => url.includes('/t/201'))).toHaveLength(1);
       restored = true;
-      await fireEvent(view.getByTestId('notification-login-webview'), 'message', {
-        nativeEvent: {
-          url: 'https://linux.do',
-          data: JSON.stringify({
-            type: 'linuxdo-webview',
-            documentKey: 'https://linux.do/latest:1234',
-            userAgent: 'Saved fixture browser UA',
-            status: 'logged-in',
-            hasChallengeMarker: false,
-            hasSessionInitialization: true
-          })
-        }
-      });
+      await fireEvent(
+        view.getByTestId('notification-login-webview'),
+        'message',
+        linuxDoWebViewMessage('https://linux.do', {
+          documentKey: 'https://linux.do/latest:1234',
+          userAgent: 'Saved fixture browser UA',
+          status: 'logged-in',
+          hasChallengeMarker: false,
+          hasSessionInitialization: true
+        })
+      );
       await fireEvent.press(view.getByText('检测登录'));
       await waitFor(() => expect(committedAccount.hosts.linuxDoVerificationVisible).toBe(false));
       await waitFor(() => expect(view.getByText('恢复后的正文')).toBeTruthy());
@@ -557,7 +561,7 @@ describe('notification runtime', () => {
         persisted = value;
       });
       const options = runtimeOptions(undefined, nodeSeekSessions('confirmed'), ['nodeseek', 'linuxdo', 'yaohuo']);
-      const hook = await renderHook(() => useNotificationsRuntime(options), { wrapper: QueryTestWrapper });
+      const hook = await renderNotificationsHook(() => options);
       try {
         await settleStartedRuntimeTasks(false);
         expect(AsyncStorage.setItem).not.toHaveBeenCalled();
@@ -603,7 +607,7 @@ describe('notification runtime', () => {
       .mockRejectedValueOnce(new Error('storage unavailable'))
       .mockResolvedValue(persisted);
     const options = runtimeOptions(undefined, nodeSeekSessions('confirmed'), ['nodeseek', 'linuxdo', 'yaohuo']);
-    const hook = await renderHook(() => useNotificationsRuntime(options), { wrapper: QueryTestWrapper });
+    const hook = await renderNotificationsHook(() => options);
     await waitFor(() => expect(hook.result.current.initializationError).toContain('存储'));
     await expect(hook.result.current.setGlobalEnabled(true)).rejects.toThrow();
     await expect(hook.result.current.setSourceEnabled('nodeseek', false)).rejects.toThrow();
@@ -622,9 +626,8 @@ describe('notification runtime', () => {
 
   it('keeps restored in-app messages available when permission probing throws', async () => {
     jest.mocked(notificationPermissionGranted).mockRejectedValue(new Error('permission unavailable'));
-    const hook = await renderHook(
-      () => useNotificationsRuntime(runtimeOptions(undefined, nodeSeekSessions('confirmed'), ['nodeseek'])),
-      { wrapper: QueryTestWrapper }
+    const hook = await renderNotificationsHook(() =>
+      runtimeOptions(undefined, nodeSeekSessions('confirmed'), ['nodeseek'])
     );
     await waitFor(() => expect(hook.result.current.ready).toBe(true));
     expect(hook.result.current.activeSources).toContain('nodeseek');
@@ -634,9 +637,7 @@ describe('notification runtime', () => {
     expect(presentSourceNotification).not.toHaveBeenCalled();
     const reads = jest.mocked(loadNotificationState).mock.calls.length;
     jest.mocked(notificationPermissionGranted).mockResolvedValue(false);
-    await act(async () => {
-      await hook.result.current.retryInitialization();
-    });
+    await actAndWait(() => hook.result.current.retryInitialization());
     expect(hook.result.current.permission).toBe('denied');
     expect(hook.result.current.initializationError).toBe('');
     expect(loadNotificationState).toHaveBeenCalledTimes(reads);
@@ -663,7 +664,7 @@ describe('notification runtime', () => {
       appActive: true,
       remoteReady: false
     };
-    const hook = await renderHook(() => useNotificationsRuntime(options), { wrapper: QueryTestWrapper });
+    const hook = await renderNotificationsHook(() => options);
     try {
       await settleStartedRuntimeTasks(false);
       expect(hook.result.current.permission).toBe('granted');
@@ -702,9 +703,7 @@ describe('notification runtime', () => {
   it('clears an earlier permission error after the user successfully requests permission', async () => {
     jest.mocked(notificationPermissionGranted).mockRejectedValue(new Error('permission read failed'));
     jest.mocked(requestNotificationPermission).mockResolvedValue(true);
-    const hook = await renderHook(() => useNotificationsRuntime({ ...runtimeOptions(), appActive: true }), {
-      wrapper: QueryTestWrapper
-    });
+    const hook = await renderNotificationsHook(() => ({ ...runtimeOptions(), appActive: true }));
     try {
       await waitFor(() => expect(hook.result.current.initializationError).toContain('权限'));
       await act(async () => {
@@ -725,7 +724,7 @@ describe('notification runtime', () => {
   it('does not publish a late initialization after unmount', async () => {
     const pending = Promise.withResolvers<string | null>();
     jest.mocked(AsyncStorage.getItem).mockReturnValueOnce(pending.promise);
-    const hook = await renderHook(() => useNotificationsRuntime(runtimeOptions()), { wrapper: QueryTestWrapper });
+    const hook = await renderNotificationsHook(() => runtimeOptions());
     const before = hook.result.current;
     await hook.unmount();
     await act(async () => {
@@ -781,7 +780,7 @@ describe('notification runtime', () => {
     jest.mocked(loadNotificationState).mockRejectedValueOnce(new Error('storage PRIVATE_RESTORE'));
     const recordedEvents = captureDiagnosticEvents();
     try {
-      const hook = await renderHook(() => useNotificationsRuntime(runtimeOptions()), { wrapper: QueryTestWrapper });
+      const hook = await renderNotificationsHook(() => runtimeOptions());
       await waitFor(() =>
         expect(recordedEvents).toContainEqual(
           expect.objectContaining({
@@ -812,15 +811,11 @@ describe('notification runtime', () => {
       nodeSeekAndLinuxDoSessions(),
       ['nodeseek', 'linuxdo']
     );
-    const hook = await renderHook(
-      () =>
-        useNotificationsRuntime({
-          ...options,
-          privateAccessAllowed: (source, identityKey) =>
-            !(source === 'linuxdo' && barrierOpen) && options.privateAccessAllowed(source, identityKey)
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const hook = await renderNotificationsHook(() => ({
+      ...options,
+      privateAccessAllowed: (source, identityKey) =>
+        !(source === 'linuxdo' && barrierOpen) && options.privateAccessAllowed(source, identityKey)
+    }));
     await waitFor(() => expect(hook.result.current.ready).toBe(true));
     expect(hook.result.current.identityKeys.linuxdo).toBe('linuxdo:84');
     expect(hook.result.current.activeSources).toEqual(['nodeseek']);
@@ -847,14 +842,10 @@ describe('notification runtime', () => {
     jest.mocked(notificationPermissionGranted).mockResolvedValue(true);
     const options = runtimeOptions(undefined, nodeSeekAndLinuxDoSessions(), ['linuxdo']);
     let barrierOpen = false;
-    const hook = await renderHook(
-      () =>
-        useNotificationsRuntime({
-          ...options,
-          privateAccessAllowed: (source, identity) => !barrierOpen && options.privateAccessAllowed(source, identity)
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const hook = await renderNotificationsHook(() => ({
+      ...options,
+      privateAccessAllowed: (source, identity) => !barrierOpen && options.privateAccessAllowed(source, identity)
+    }));
 
     await waitFor(() => expect(hook.result.current.backgroundEnabled).toBe(true));
     await act(async () => {
@@ -890,10 +881,11 @@ describe('notification runtime', () => {
         sessions,
         ['nodeseek', 'linuxdo']
       );
-      const hook = await renderHook(
-        () => useNotificationsRuntime({ ...options, sessions: currentSessions, sessionEpochs: epochs }),
-        { wrapper: QueryTestWrapper }
-      );
+      const hook = await renderNotificationsHook(() => ({
+        ...options,
+        sessions: currentSessions,
+        sessionEpochs: epochs
+      }));
       await waitFor(() => expect(hook.result.current.ready).toBe(true));
       await act(async () => {
         hook.result.current.reportReadError('linuxdo', { kind: 'login-required', message: '请登录' }, epochs.linuxdo);
@@ -945,24 +937,18 @@ describe('notification runtime', () => {
         nodeSeekAndLinuxDoSessions(),
         ['nodeseek', 'linuxdo']
       );
-      const hook = await renderHook(
-        () =>
-          useNotificationsRuntime({
-            ...options,
-            appActive: true,
-            fetcher
-          }),
-        { wrapper: QueryTestWrapper }
-      );
+      const hook = await renderNotificationsHook(() => ({
+        ...options,
+        appActive: true,
+        fetcher
+      }));
       await waitFor(() => expect(hook.result.current.getReadBlock('linuxdo')?.kind).toBe('verification-required'));
       await act(async () => hook.result.current.setCenterVisible(true));
       const linuxCalls = () => fetcher.mock.calls.filter(([url]) => String(url).includes('linux.do')).length;
       const nodeSeekCalls = () => fetcher.mock.calls.filter(([url]) => String(url).includes('nodeseek.com')).length;
       const beforeLinux = linuxCalls();
       const beforeNodeSeek = nodeSeekCalls();
-      await act(async () => {
-        await jest.advanceTimersByTimeAsync(120_001);
-      });
+      await actAndWait(() => jest.advanceTimersByTimeAsync(120_001));
       expect(linuxCalls()).toBe(beforeLinux);
       expect(nodeSeekCalls()).toBeGreaterThan(beforeNodeSeek);
       challenged = false;
@@ -1025,20 +1011,16 @@ describe('notification runtime', () => {
         })
     );
 
-    const hook = await renderHook(
-      () =>
-        useNotificationsRuntime({
-          ...runtimeOptions(
-            jest.fn(() => true),
-            nodeSeekSessions('confirmed')
-          ),
-          appActive: true,
-          contentSourcesReady,
-          enabledNotificationSources: ['nodeseek'],
-          fetcher
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const hook = await renderNotificationsHook(() => ({
+      ...runtimeOptions(
+        jest.fn(() => true),
+        nodeSeekSessions('confirmed')
+      ),
+      appActive: true,
+      contentSourcesReady,
+      enabledNotificationSources: ['nodeseek'],
+      fetcher
+    }));
 
     expect(hook.result.current.ready).toBe(false);
     expect(fetcher).not.toHaveBeenCalled();
@@ -1085,9 +1067,7 @@ describe('notification runtime', () => {
       { wrapper: QueryTestWrapper }
     );
     await waitFor(() => expect(hook.result.current.reader.readerStatus).toBe('recovery'));
-    await act(async () => {
-      await expect(hook.result.current.reader.importBackup('bad')).rejects.toThrow('bad backup');
-    });
+    await actAndWait(() => expect(hook.result.current.reader.importBackup('bad')).rejects.toThrow('bad backup'));
     expect(fetcher).not.toHaveBeenCalled();
     expect(clearNotificationSourceForContentDisable).not.toHaveBeenCalled();
     expect(AsyncStorage.setItem).not.toHaveBeenCalled();
@@ -1098,9 +1078,7 @@ describe('notification runtime', () => {
       enabled: entry.source === 'nodeseek'
     }));
     mockImportReader.mockResolvedValueOnce(restored);
-    await act(async () => {
-      await hook.result.current.reader.importBackup('restored');
-    });
+    await actAndWait(() => hook.result.current.reader.importBackup('restored'));
     await waitFor(() => expect(hook.result.current.notifications.ready).toBe(true));
     expect(hook.result.current.notifications.state.globalEnabled).toBe(true);
     expect(hook.result.current.notifications.state.sources.nodeseek.intentEnabled).toBe(true);
@@ -1207,17 +1185,13 @@ describe('notification runtime', () => {
     };
     mockNotificationPersistence(stored);
 
-    const hook = await renderHook(
-      () =>
-        useNotificationsRuntime({
-          ...runtimeOptions(
-            jest.fn(() => true),
-            nodeSeekSessions('confirmed')
-          ),
-          enabledNotificationSources: []
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const hook = await renderNotificationsHook(() => ({
+      ...runtimeOptions(
+        jest.fn(() => true),
+        nodeSeekSessions('confirmed')
+      ),
+      enabledNotificationSources: []
+    }));
 
     await waitFor(() => expect(hook.result.current.ready).toBe(true));
     await settleStartedRuntimeTasks(false);
@@ -1240,17 +1214,13 @@ describe('notification runtime', () => {
     const stored = nodeSeekNotificationState();
     mockNotificationPersistence(stored);
     let enabledNotificationSources: readonly NotificationSource[] = ['nodeseek'];
-    const hook = await renderHook(
-      () =>
-        useNotificationsRuntime({
-          ...runtimeOptions(
-            jest.fn(() => true),
-            nodeSeekSessions('confirmed')
-          ),
-          enabledNotificationSources
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const hook = await renderNotificationsHook(() => ({
+      ...runtimeOptions(
+        jest.fn(() => true),
+        nodeSeekSessions('confirmed')
+      ),
+      enabledNotificationSources
+    }));
     await waitFor(() => expect(hook.result.current.ready).toBe(true));
     await waitFor(() => expect(syncNotificationBackgroundRegistration).toHaveBeenCalled());
 
@@ -1294,17 +1264,13 @@ describe('notification runtime', () => {
     stored.sources.linuxdo.identityKey = 'linuxdo:84';
     mockNotificationPersistence(stored);
     let enabledNotificationSources: readonly NotificationSource[] = ['nodeseek', 'linuxdo'];
-    const hook = await renderHook(
-      () =>
-        useNotificationsRuntime({
-          ...runtimeOptions(
-            jest.fn(() => true),
-            nodeSeekAndLinuxDoSessions()
-          ),
-          enabledNotificationSources
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const hook = await renderNotificationsHook(() => ({
+      ...runtimeOptions(
+        jest.fn(() => true),
+        nodeSeekAndLinuxDoSessions()
+      ),
+      enabledNotificationSources
+    }));
     await waitFor(() => expect(hook.result.current.activeSources).toEqual(['nodeseek', 'linuxdo']));
     await waitFor(() => expect(syncNotificationBackgroundRegistration).toHaveBeenCalled());
     await settleStartedRuntimeTasks(false);
@@ -1346,19 +1312,15 @@ describe('notification runtime', () => {
       );
     });
     let enabledNotificationSources: readonly NotificationSource[] = ['nodeseek'];
-    const hook = await renderHook(
-      () =>
-        useNotificationsRuntime({
-          ...runtimeOptions(
-            jest.fn(() => true),
-            nodeSeekAndLinuxDoSessions()
-          ),
-          appActive: true,
-          enabledNotificationSources,
-          fetcher
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const hook = await renderNotificationsHook(() => ({
+      ...runtimeOptions(
+        jest.fn(() => true),
+        nodeSeekAndLinuxDoSessions()
+      ),
+      appActive: true,
+      enabledNotificationSources,
+      fetcher
+    }));
     await waitFor(() => expect(hook.result.current.unreadTotal).toBe(1));
     expect(fetcher).toHaveBeenCalledTimes(1);
     await settleStartedRuntimeTasks(false);
@@ -1389,20 +1351,16 @@ describe('notification runtime', () => {
     );
     let appActive = true;
     let remoteReady = false;
-    const hook = await renderHook(
-      () =>
-        useNotificationsRuntime({
-          ...runtimeOptions(
-            jest.fn(() => true),
-            nodeSeekSessions('confirmed'),
-            ['nodeseek']
-          ),
-          appActive,
-          fetcher,
-          remoteReady
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const hook = await renderNotificationsHook(() => ({
+      ...runtimeOptions(
+        jest.fn(() => true),
+        nodeSeekSessions('confirmed'),
+        ['nodeseek']
+      ),
+      appActive,
+      fetcher,
+      remoteReady
+    }));
 
     await waitFor(() => expect(hook.result.current.activeSources).toEqual(['nodeseek']));
     expect(fetcher).not.toHaveBeenCalled();
@@ -1452,7 +1410,7 @@ describe('notification runtime', () => {
       appActive: true,
       fetcher
     };
-    const mount = () => renderHook(() => useNotificationsRuntime(options), { wrapper: QueryTestWrapper });
+    const mount = () => renderNotificationsHook(() => options);
     const original = await mount();
     try {
       await waitFor(() => expect(runNotificationBackgroundWorker).toHaveBeenCalledTimes(1));
@@ -1499,16 +1457,12 @@ describe('notification runtime', () => {
       .fn<Promise<Response>, []>()
       .mockImplementationOnce(() => oldResponse.promise)
       .mockImplementation(() => newResponse.promise);
-    const hook = await renderHook(
-      () =>
-        useNotificationsRuntime({
-          ...runtimeOptions(undefined, sessions, ['nodeseek']),
-          appActive: true,
-          fetcher,
-          sessionEpochs
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const hook = await renderNotificationsHook(() => ({
+      ...runtimeOptions(undefined, sessions, ['nodeseek']),
+      appActive: true,
+      fetcher,
+      sessionEpochs
+    }));
     const persistedUnread = () => readPersisted().sources.nodeseek.unreadCount;
     try {
       await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
@@ -1555,16 +1509,12 @@ describe('notification runtime', () => {
       let appActive = true;
       let sessionEpochs = initialForumSessionEpochs;
       const fetcher = jest.fn(async () => new Response(JSON.stringify({ atMe: 0, reply: 0, message: 0 })));
-      const hook = await renderHook(
-        () =>
-          useNotificationsRuntime({
-            ...runtimeOptions(undefined, sessions, enabledNotificationSources),
-            appActive,
-            fetcher,
-            sessionEpochs
-          }),
-        { wrapper: QueryTestWrapper }
-      );
+      const hook = await renderNotificationsHook(() => ({
+        ...runtimeOptions(undefined, sessions, enabledNotificationSources),
+        appActive,
+        fetcher,
+        sessionEpochs
+      }));
       await waitFor(() => expect(recordNotificationSnapshot).toHaveBeenCalledTimes(1));
       await settleStartedRuntimeTasks(false);
       await waitFor(() => expect(hook.result.current.state.sources.nodeseek.identityKey).toBe('nodeseek:42'));
@@ -1628,10 +1578,7 @@ describe('notification runtime', () => {
           }
         }
         const readsBeforeResume = fetcher.mock.calls.length;
-        await act(async () => {
-          resume.resolve();
-          await refresh;
-        });
+        await actResolveAndWait(resume, () => refresh);
         expect(fetcher).toHaveBeenCalledTimes(readsBeforeResume);
         if (change === 'identity')
           expect(appQueryClient.getQueryState(snapshotKey)).toMatchObject({
@@ -1674,20 +1621,16 @@ describe('notification runtime', () => {
     });
     let sessions = nodeSeekSessions('confirmed', '42');
     let remoteReady = false;
-    const hook = await renderHook(
-      () =>
-        useNotificationsRuntime({
-          ...runtimeOptions(
-            jest.fn(() => true),
-            sessions,
-            ['nodeseek']
-          ),
-          appActive: true,
-          fetcher,
-          remoteReady
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const hook = await renderNotificationsHook(() => ({
+      ...runtimeOptions(
+        jest.fn(() => true),
+        sessions,
+        ['nodeseek']
+      ),
+      appActive: true,
+      fetcher,
+      remoteReady
+    }));
 
     await waitFor(() => expect(hook.result.current.activeSources).toEqual(['nodeseek']));
     remoteReady = true;
@@ -1724,19 +1667,15 @@ describe('notification runtime', () => {
       });
     });
     let sessions = nodeSeekSessions('confirmed', '42');
-    const hook = await renderHook(
-      () =>
-        useNotificationsRuntime({
-          ...runtimeOptions(
-            jest.fn(() => true),
-            sessions,
-            ['nodeseek']
-          ),
-          appActive: true,
-          fetcher
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const hook = await renderNotificationsHook(() => ({
+      ...runtimeOptions(
+        jest.fn(() => true),
+        sessions,
+        ['nodeseek']
+      ),
+      appActive: true,
+      fetcher
+    }));
 
     await waitFor(() => expect(recordNotificationSnapshot).toHaveBeenCalledTimes(1));
     let releaseDismissal!: () => void;
@@ -1798,20 +1737,16 @@ describe('notification runtime', () => {
     );
     let enabledNotificationSources: readonly NotificationSource[] = ['nodeseek'];
     let committedNotificationSources = enabledNotificationSources;
-    const hook = await renderHook(
-      () =>
-        useNotificationsRuntime({
-          ...runtimeOptions(
-            jest.fn(() => true),
-            nodeSeekSessions('confirmed')
-          ),
-          appActive: true,
-          enabledNotificationSources,
-          committedNotificationSources: { enabled: committedNotificationSources, disableCounts: {} },
-          fetcher
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const hook = await renderNotificationsHook(() => ({
+      ...runtimeOptions(
+        jest.fn(() => true),
+        nodeSeekSessions('confirmed')
+      ),
+      appActive: true,
+      enabledNotificationSources,
+      committedNotificationSources: { enabled: committedNotificationSources, disableCounts: {} },
+      fetcher
+    }));
 
     await waitFor(() => expect(runNotificationBackgroundWorker).toHaveBeenCalled());
     const firstWorker = jest.mocked(runNotificationBackgroundWorker).mock.calls[0]![0];
@@ -1882,15 +1817,11 @@ describe('notification runtime', () => {
       const dismissal = Promise.withResolvers<void>();
       jest.mocked(dismissSourceNotification).mockImplementationOnce(() => dismissal.promise);
       const oldOptions = runtimeOptions(undefined, nodeSeekSessions('confirmed', '42'));
-      const old = await renderHook(
-        () =>
-          useNotificationsRuntime({
-            ...oldOptions,
-            enabledNotificationSources: enabled,
-            committedNotificationSources: { enabled, disableCounts: {} }
-          }),
-        { wrapper: QueryTestWrapper }
-      );
+      const old = await renderNotificationsHook(() => ({
+        ...oldOptions,
+        enabledNotificationSources: enabled,
+        committedNotificationSources: { enabled, disableCounts: {} }
+      }));
       try {
         await waitFor(() => expect(old.result.current.ready).toBe(true));
         enabled = ['linuxdo', 'yaohuo'];
@@ -1921,17 +1852,13 @@ describe('notification runtime', () => {
             })
         );
         let contentSourcesReady = settingsReady;
-        const replacement = await renderHook(
-          () =>
-            useNotificationsRuntime({
-              ...options,
-              contentSourcesReady,
-              committedNotificationSources: { enabled: all, disableCounts: {} },
-              appActive: true,
-              fetcher
-            }),
-          { wrapper: QueryTestWrapper }
-        );
+        const replacement = await renderNotificationsHook(() => ({
+          ...options,
+          contentSourcesReady,
+          committedNotificationSources: { enabled: all, disableCounts: {} },
+          appActive: true,
+          fetcher
+        }));
         await waitFor(() => expect(replacement.result.current.state.sources.nodeseek.identityKey).toBe(identity));
         expect(replacement.result.current.ready).toBe(settingsReady);
         expect(replacement.result.current.activeSources).not.toContain('nodeseek');
@@ -1974,7 +1901,7 @@ describe('notification runtime', () => {
     initial.sources.nodeseek = { ...initial.sources.nodeseek, identityKey: 'nodeseek:42', intentEnabled: true };
     mockNotificationPersistence(initial);
     const options = runtimeOptions(undefined, nodeSeekSessions('confirmed'), ['nodeseek', 'linuxdo', 'yaohuo']);
-    const hook = await renderHook(() => useNotificationsRuntime(options), { wrapper: QueryTestWrapper });
+    const hook = await renderNotificationsHook(() => options);
     const release = Promise.withResolvers<void>();
     const reading = jest.fn();
     try {
@@ -2016,17 +1943,13 @@ describe('notification runtime', () => {
     stored.sources.nodeseek.notificationIdentifier = 'old-android-id';
     mockNotificationPersistence(stored);
     let enabledNotificationSources: readonly NotificationSource[] = ['nodeseek'];
-    const hook = await renderHook(
-      () =>
-        useNotificationsRuntime({
-          ...runtimeOptions(
-            jest.fn(() => true),
-            nodeSeekSessions('confirmed')
-          ),
-          enabledNotificationSources
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const hook = await renderNotificationsHook(() => ({
+      ...runtimeOptions(
+        jest.fn(() => true),
+        nodeSeekSessions('confirmed')
+      ),
+      enabledNotificationSources
+    }));
     await waitFor(() => expect(hook.result.current.activeSources).toContain('nodeseek'));
 
     const dismiss = jest.mocked(dismissSourceNotification).mockResolvedValue(undefined);
@@ -2084,14 +2007,10 @@ describe('notification runtime', () => {
     const toast = jest.spyOn(ToastAndroid, 'show').mockImplementation(() => undefined);
 
     try {
-      const hook = await renderHook(
-        () =>
-          useNotificationsRuntime({
-            ...runtimeOptions(),
-            enabledNotificationSources: ['nodeseek']
-          }),
-        { wrapper: QueryTestWrapper }
-      );
+      const hook = await renderNotificationsHook(() => ({
+        ...runtimeOptions(),
+        enabledNotificationSources: ['nodeseek']
+      }));
 
       await waitFor(() => expect(hook.result.current.unreadTotal).toBe(1));
       expect(toast).not.toHaveBeenCalled();
@@ -2152,19 +2071,15 @@ describe('notification runtime', () => {
     expect((await loadNotificationState()).sources.nodeseek.unreadCount).toBe(1);
     for (let mount = 0; mount < 2; mount += 1) {
       appQueryClient.clear();
-      const hook = await renderHook(
-        () =>
-          useNotificationsRuntime({
-            ...runtimeOptions(
-              jest.fn(() => true),
-              nodeSeekAndLinuxDoSessions(),
-              ['nodeseek']
-            ),
-            appActive: true,
-            fetcher: async () => new Response('snapshot unavailable', { status: 503 })
-          }),
-        { wrapper: QueryTestWrapper }
-      );
+      const hook = await renderNotificationsHook(() => ({
+        ...runtimeOptions(
+          jest.fn(() => true),
+          nodeSeekAndLinuxDoSessions(),
+          ['nodeseek']
+        ),
+        appActive: true,
+        fetcher: async () => new Response('snapshot unavailable', { status: 503 })
+      }));
       await waitFor(() =>
         expect(
           appQueryClient.getQueryState(
@@ -2185,15 +2100,11 @@ describe('notification runtime', () => {
 
   it('keeps identity keys stable when the session container changes without an identity change', async () => {
     let sessions = projectTestAccountSessions(createSiteSessionStates());
-    const hook = await renderHook(
-      () =>
-        useNotificationsRuntime(
-          runtimeOptions(
-            jest.fn(() => true),
-            sessions
-          )
-        ),
-      { wrapper: QueryTestWrapper }
+    const hook = await renderNotificationsHook(() =>
+      runtimeOptions(
+        jest.fn(() => true),
+        sessions
+      )
     );
     const firstIdentityKeys = hook.result.current.identityKeys;
 
@@ -2206,14 +2117,10 @@ describe('notification runtime', () => {
 
   it('opens a warm Android notification response once and clears it', async () => {
     const openSource = jest.fn(() => true);
-    await renderHook(
-      () =>
-        useNotificationsRuntime({
-          ...runtimeOptions(openSource),
-          enabledNotificationSources: ['nodeseek']
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    await renderNotificationsHook(() => ({
+      ...runtimeOptions(openSource),
+      enabledNotificationSources: ['nodeseek']
+    }));
 
     await waitFor(() => expect(Notifications.addNotificationResponseReceivedListener).toHaveBeenCalledTimes(1));
     const listener = jest.mocked(Notifications.addNotificationResponseReceivedListener).mock.calls[0]![0];
@@ -2234,14 +2141,10 @@ describe('notification runtime', () => {
     const response = notificationResponse('linuxdo', 'cold-linuxdo', 2);
     jest.mocked(Notifications.getLastNotificationResponse).mockReturnValue(response);
     const openSource = jest.fn(() => true);
-    await renderHook(
-      () =>
-        useNotificationsRuntime({
-          ...runtimeOptions(openSource),
-          enabledNotificationSources: ['linuxdo']
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    await renderNotificationsHook(() => ({
+      ...runtimeOptions(openSource),
+      enabledNotificationSources: ['linuxdo']
+    }));
 
     await waitFor(() => expect(openSource).toHaveBeenCalledWith('linuxdo'));
     const listener = jest.mocked(Notifications.addNotificationResponseReceivedListener).mock.calls[0]![0];
@@ -2274,7 +2177,7 @@ describe('notification runtime', () => {
       const retired = jest.mocked(Notifications.addNotificationResponseReceivedListener).mock.calls[0]![0];
       if (change === 'unmount') await hook.unmount();
       else if (change === 'replacement') {
-        await renderHook(() => useNotificationsRuntime(options), { wrapper: QueryTestWrapper });
+        await renderNotificationsHook(() => options);
       } else await hook.rerender(false);
 
       if (change !== 'during cleanup') {
@@ -2300,7 +2203,7 @@ describe('notification runtime', () => {
         return true;
       });
     const options = runtimeOptions(open, undefined, ['nodeseek', 'linuxdo']);
-    await renderHook(() => useNotificationsRuntime(options), { wrapper: QueryTestWrapper });
+    await renderNotificationsHook(() => options);
     await waitFor(() => expect(Notifications.addNotificationResponseReceivedListener).toHaveBeenCalledTimes(1));
     const listener = jest.mocked(Notifications.addNotificationResponseReceivedListener).mock.calls[0]![0];
     await act(async () => listener(notificationResponse('nodeseek', 'first', 1)));
@@ -2322,9 +2225,7 @@ describe('notification runtime', () => {
         latest = null;
       });
       const openSource = jest.fn(() => true);
-      await renderHook(() => useNotificationsRuntime(runtimeOptions(openSource, undefined, ['linuxdo', 'nodeseek'])), {
-        wrapper: QueryTestWrapper
-      });
+      await renderNotificationsHook(() => runtimeOptions(openSource, undefined, ['linuxdo', 'nodeseek']));
       await waitFor(() => expect(openSource).toHaveBeenCalledWith('linuxdo'));
       const listener = jest.mocked(Notifications.addNotificationResponseReceivedListener).mock.calls[0]![0];
       await act(async () => {
@@ -2360,9 +2261,7 @@ describe('notification runtime', () => {
       latest = null;
     });
     const openSource = jest.fn(() => true);
-    await renderHook(() => useNotificationsRuntime(runtimeOptions(openSource, undefined, ['linuxdo'])), {
-      wrapper: QueryTestWrapper
-    });
+    await renderNotificationsHook(() => runtimeOptions(openSource, undefined, ['linuxdo']));
     await waitFor(() => expect(openSource).toHaveBeenCalledTimes(1));
     const listener = jest.mocked(Notifications.addNotificationResponseReceivedListener).mock.calls[0]![0];
     await act(async () => {
@@ -2382,14 +2281,10 @@ describe('notification runtime', () => {
       if (kind === 'cold') jest.mocked(Notifications.getLastNotificationResponse).mockReturnValue(response);
       const openSource = jest.fn(() => true);
 
-      await renderHook(
-        () =>
-          useNotificationsRuntime({
-            ...runtimeOptions(openSource),
-            enabledNotificationSources: ['linuxdo']
-          }),
-        { wrapper: QueryTestWrapper }
-      );
+      await renderNotificationsHook(() => ({
+        ...runtimeOptions(openSource),
+        enabledNotificationSources: ['linuxdo']
+      }));
 
       await waitFor(() => expect(Notifications.addNotificationResponseReceivedListener).toHaveBeenCalledTimes(1));
       if (kind === 'warm') {
@@ -2406,14 +2301,10 @@ describe('notification runtime', () => {
   it('drops a deferred notification response when its source is disabled before navigation becomes ready', async () => {
     const openSource = jest.fn(() => false);
     let enabledNotificationSources: readonly NotificationSource[] = ['nodeseek'];
-    const hook = await renderHook(
-      () =>
-        useNotificationsRuntime({
-          ...runtimeOptions(openSource),
-          enabledNotificationSources
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const hook = await renderNotificationsHook(() => ({
+      ...runtimeOptions(openSource),
+      enabledNotificationSources
+    }));
     await waitFor(() => expect(Notifications.addNotificationResponseReceivedListener).toHaveBeenCalledTimes(1));
     const listener = jest.mocked(Notifications.addNotificationResponseReceivedListener).mock.calls[0]![0];
     await act(async () => listener(notificationResponse('nodeseek', 'deferred-disabled', 4)));
@@ -2435,10 +2326,7 @@ describe('notification runtime', () => {
     'retires a queued response after %s',
     async (completion) => {
       const openSource = jest.fn(() => true).mockReturnValueOnce(false);
-      const hook = await renderHook(
-        () => useNotificationsRuntime(runtimeOptions(openSource, undefined, ['nodeseek'])),
-        { wrapper: QueryTestWrapper }
-      );
+      const hook = await renderNotificationsHook(() => runtimeOptions(openSource, undefined, ['nodeseek']));
       try {
         await waitFor(() => expect(Notifications.addNotificationResponseReceivedListener).toHaveBeenCalledTimes(1));
         const listener = jest.mocked(Notifications.addNotificationResponseReceivedListener).mock.calls[0]![0];
@@ -2469,10 +2357,7 @@ describe('notification runtime', () => {
     'keeps a newer queued response when the previous navigation returns %s reentrantly',
     async (completion) => {
       const openSource = jest.fn(() => true).mockReturnValueOnce(false);
-      const hook = await renderHook(
-        () => useNotificationsRuntime(runtimeOptions(openSource, undefined, ['nodeseek', 'linuxdo'])),
-        { wrapper: QueryTestWrapper }
-      );
+      const hook = await renderNotificationsHook(() => runtimeOptions(openSource, undefined, ['nodeseek', 'linuxdo']));
       try {
         await waitFor(() => expect(Notifications.addNotificationResponseReceivedListener).toHaveBeenCalledTimes(1));
         const listener = jest.mocked(Notifications.addNotificationResponseReceivedListener).mock.calls[0]![0];
@@ -2504,14 +2389,10 @@ describe('notification runtime', () => {
       let enabledNotificationSources: readonly NotificationSource[] = ['nodeseek'];
       const recordedEvents = captureDiagnosticEvents();
       try {
-        const hook = await renderHook(
-          () =>
-            useNotificationsRuntime({
-              ...runtimeOptions(openSource),
-              enabledNotificationSources
-            }),
-          { wrapper: QueryTestWrapper }
-        );
+        const hook = await renderNotificationsHook(() => ({
+          ...runtimeOptions(openSource),
+          enabledNotificationSources
+        }));
         await waitFor(() => expect(Notifications.addNotificationResponseReceivedListener).toHaveBeenCalledTimes(1));
         const listener = jest.mocked(Notifications.addNotificationResponseReceivedListener).mock.calls[0]![0];
         await act(async () => listener(notificationResponse('nodeseek', 'PRIVATE_RESPONSE', 5)));
@@ -2566,12 +2447,10 @@ describe('notification runtime', () => {
   );
 
   it('keeps first opt-in intent but leaves background disabled when Android permission is denied', async () => {
-    const hook = await renderHook(() => useNotificationsRuntime(runtimeOptions()), { wrapper: QueryTestWrapper });
+    const hook = await renderNotificationsHook(() => runtimeOptions());
     await waitFor(() => expect(hook.result.current.ready).toBe(true));
 
-    await act(async () => {
-      await hook.result.current.setGlobalEnabled(true);
-    });
+    await actAndWait(() => hook.result.current.setGlobalEnabled(true));
 
     expect(requestNotificationPermission).toHaveBeenCalledTimes(1);
     expect(hook.result.current.state).toMatchObject({ globalEnabled: true, hasOptedIn: true });
@@ -2601,9 +2480,8 @@ describe('notification runtime', () => {
         outcome === 'native-error-after-probe-failure'
           ? projectTestAccountSessions(createSiteSessionStates())
           : nodeSeekSessions('confirmed');
-      const hook = await renderHook(
-        () => useNotificationsRuntime(runtimeOptions(undefined, sessions, ['nodeseek', 'linuxdo', 'yaohuo'])),
-        { wrapper: QueryTestWrapper }
+      const hook = await renderNotificationsHook(() =>
+        runtimeOptions(undefined, sessions, ['nodeseek', 'linuxdo', 'yaohuo'])
       );
       try {
         await waitFor(() => expect(hook.result.current.ready).toBe(true));
@@ -2628,9 +2506,7 @@ describe('notification runtime', () => {
         }
 
         if (outcome === 'storage-error') {
-          await act(async () => {
-            await expect(hook.result.current.setGlobalEnabled(true)).rejects.toThrow('disk full');
-          });
+          await actAndWait(() => expect(hook.result.current.setGlobalEnabled(true)).rejects.toThrow('disk full'));
           expect(requestNotificationPermission).not.toHaveBeenCalled();
           expect(hook.result.current.state).toMatchObject({ globalEnabled: false, hasOptedIn: false });
           expect(readPersisted()).toMatchObject({ globalEnabled: false, hasOptedIn: false });
@@ -2701,9 +2577,7 @@ describe('notification runtime', () => {
 
         // Retrying initialization re-reads permission and clears the error on success.
         jest.mocked(notificationPermissionGranted).mockResolvedValueOnce(true);
-        await act(async () => {
-          await hook.result.current.retryInitialization();
-        });
+        await actAndWait(() => hook.result.current.retryInitialization());
         expect(hook.result.current.permission).toBe('granted');
         expect(hook.result.current.initializationError).toBe('');
         expect(hook.result.current.backgroundEnabled).toBe(outcome !== 'native-error-after-probe-failure');
@@ -2741,9 +2615,8 @@ describe('notification runtime', () => {
       jest.mocked(requestNotificationPermission).mockReturnValueOnce(oldPermissionRequest.promise);
 
       const sessions = nodeSeekSessions('confirmed');
-      const oldHook = await renderHook(
-        () => useNotificationsRuntime(runtimeOptions(undefined, sessions, ['nodeseek', 'linuxdo', 'yaohuo'])),
-        { wrapper: QueryTestWrapper }
+      const oldHook = await renderNotificationsHook(() =>
+        runtimeOptions(undefined, sessions, ['nodeseek', 'linuxdo', 'yaohuo'])
       );
       let newHook: Awaited<ReturnType<typeof renderHook<ReturnType<typeof useNotificationsRuntime>, unknown>>> | null =
         null;
@@ -2763,9 +2636,8 @@ describe('notification runtime', () => {
 
         // Fresh root runtime mounts with permission granted and registers the background task.
         jest.mocked(notificationPermissionGranted).mockResolvedValue(true);
-        newHook = await renderHook(
-          () => useNotificationsRuntime(runtimeOptions(undefined, sessions, ['nodeseek', 'linuxdo', 'yaohuo'])),
-          { wrapper: QueryTestWrapper }
+        newHook = await renderNotificationsHook(() =>
+          runtimeOptions(undefined, sessions, ['nodeseek', 'linuxdo', 'yaohuo'])
         );
         await waitFor(() => expect(newHook!.result.current.backgroundEnabled).toBe(true));
         await waitFor(() => expect(taskRegistered).toBe(true));
@@ -2826,9 +2698,8 @@ describe('notification runtime', () => {
       }
 
       const sessions = nodeSeekSessions('confirmed');
-      const oldHook = await renderHook(
-        () => useNotificationsRuntime(runtimeOptions(undefined, sessions, ['nodeseek', 'linuxdo', 'yaohuo'])),
-        { wrapper: QueryTestWrapper }
+      const oldHook = await renderNotificationsHook(() =>
+        runtimeOptions(undefined, sessions, ['nodeseek', 'linuxdo', 'yaohuo'])
       );
       let newHook: Awaited<ReturnType<typeof renderHook<ReturnType<typeof useNotificationsRuntime>, unknown>>> | null =
         null;
@@ -2852,9 +2723,8 @@ describe('notification runtime', () => {
           });
 
           // Replace runtime BEFORE OS permission call is issued.
-          newHook = await renderHook(
-            () => useNotificationsRuntime(runtimeOptions(undefined, sessions, ['nodeseek', 'linuxdo', 'yaohuo'])),
-            { wrapper: QueryTestWrapper }
+          newHook = await renderNotificationsHook(() =>
+            runtimeOptions(undefined, sessions, ['nodeseek', 'linuxdo', 'yaohuo'])
           );
           await waitFor(() => expect(newHook!.result.current.ready).toBe(true));
           expect(newHook.result.current.state).toMatchObject({
@@ -2907,9 +2777,8 @@ describe('notification runtime', () => {
           await waitFor(() => expect(JSON.parse(persisted).androidPermissionRequestStarted).toBe(true));
 
           // Replace runtime AFTER OS permission request is issued while OS prompt is still pending.
-          newHook = await renderHook(
-            () => useNotificationsRuntime(runtimeOptions(undefined, sessions, ['nodeseek', 'linuxdo', 'yaohuo'])),
-            { wrapper: QueryTestWrapper }
+          newHook = await renderNotificationsHook(() =>
+            runtimeOptions(undefined, sessions, ['nodeseek', 'linuxdo', 'yaohuo'])
           );
           await waitFor(() => expect(newHook!.result.current.ready).toBe(true));
           expect(newHook.result.current.state).toMatchObject({
@@ -2943,9 +2812,8 @@ describe('notification runtime', () => {
         );
 
         jest.mocked(notificationPermissionGranted).mockResolvedValue(true);
-        newHook = await renderHook(
-          () => useNotificationsRuntime(runtimeOptions(undefined, sessions, ['nodeseek', 'linuxdo', 'yaohuo'])),
-          { wrapper: QueryTestWrapper }
+        newHook = await renderNotificationsHook(() =>
+          runtimeOptions(undefined, sessions, ['nodeseek', 'linuxdo', 'yaohuo'])
         );
         await waitFor(() => expect(newHook!.result.current.ready).toBe(true));
         await waitFor(() => expect(newHook!.result.current.backgroundEnabled).toBe(true));
@@ -2990,9 +2858,8 @@ describe('notification runtime', () => {
     jest.mocked(requestNotificationPermission).mockReturnValueOnce(sharedOsRequest.promise);
 
     const sessions = nodeSeekSessions('confirmed');
-    const oldHook = await renderHook(
-      () => useNotificationsRuntime(runtimeOptions(undefined, sessions, ['nodeseek', 'linuxdo', 'yaohuo'])),
-      { wrapper: QueryTestWrapper }
+    const oldHook = await renderNotificationsHook(() =>
+      runtimeOptions(undefined, sessions, ['nodeseek', 'linuxdo', 'yaohuo'])
     );
     let newHook: Awaited<ReturnType<typeof renderHook<ReturnType<typeof useNotificationsRuntime>, unknown>>> | null =
       null;
@@ -3006,9 +2873,8 @@ describe('notification runtime', () => {
       await waitFor(() => expect(markWriteStarted).toBe(true));
 
       // Replacement runtime mounts while old OS call is still pending and markWrite has not persisted yet.
-      newHook = await renderHook(
-        () => useNotificationsRuntime(runtimeOptions(undefined, sessions, ['nodeseek', 'linuxdo', 'yaohuo'])),
-        { wrapper: QueryTestWrapper }
+      newHook = await renderNotificationsHook(() =>
+        runtimeOptions(undefined, sessions, ['nodeseek', 'linuxdo', 'yaohuo'])
       );
       await waitFor(() => expect(newHook!.result.current.ready).toBe(true));
       expect(newHook.result.current.state.androidPermissionRequestStarted).toBe(false);
@@ -3064,7 +2930,7 @@ describe('notification runtime', () => {
       jest.mocked(notificationPermissionGranted).mockImplementation(async () => granted);
       jest.mocked(requestNotificationPermission).mockReturnValueOnce(osRequest.promise);
       const options = { ...runtimeOptions(undefined, nodeSeekSessions('confirmed'), ['nodeseek']), appActive: true };
-      const renderRuntime = () => renderHook(() => useNotificationsRuntime(options), { wrapper: QueryTestWrapper });
+      const renderRuntime = () => renderNotificationsHook(() => options);
       const first = await renderRuntime();
       try {
         await waitFor(() => expect(first.result.current.ready).toBe(true));
@@ -3096,9 +2962,7 @@ describe('notification runtime', () => {
             replacementRequest = replacement.result.current.requestPermission();
           });
           markerRelease.resolve();
-          await act(async () => {
-            await Promise.all([firstRequest, replacementRequest]);
-          });
+          await actAndWait(() => Promise.all([firstRequest, replacementRequest]));
         }
 
         expect(requestNotificationPermission).toHaveBeenCalledTimes(1);
@@ -3122,9 +2986,8 @@ describe('notification runtime', () => {
     jest.mocked(requestNotificationPermission).mockResolvedValueOnce(true);
 
     const sessions = nodeSeekSessions('confirmed');
-    const hook = await renderHook(
-      () => useNotificationsRuntime(runtimeOptions(undefined, sessions, ['nodeseek', 'linuxdo', 'yaohuo'])),
-      { wrapper: QueryTestWrapper }
+    const hook = await renderNotificationsHook(() =>
+      runtimeOptions(undefined, sessions, ['nodeseek', 'linuxdo', 'yaohuo'])
     );
     try {
       await waitFor(() => expect(hook.result.current.ready).toBe(true));
@@ -3179,7 +3042,7 @@ describe('notification runtime', () => {
         appActive: true,
         remoteReady: false
       };
-      const hook = await renderHook(() => useNotificationsRuntime(options), { wrapper: QueryTestWrapper });
+      const hook = await renderNotificationsHook(() => options);
       await waitFor(() => expect(hook.result.current.backgroundEnabled).toBe(true));
       const failure = new Error('dismiss failed');
       jest.mocked(dismissSourceNotification).mockImplementationOnce(async () => {
@@ -3233,7 +3096,7 @@ describe('notification runtime', () => {
       ...runtimeOptions(undefined, nodeSeekSessions('confirmed'), ['nodeseek', 'linuxdo']),
       remoteReady: false
     };
-    const hook = await renderHook(() => useNotificationsRuntime(options), { wrapper: QueryTestWrapper });
+    const hook = await renderNotificationsHook(() => options);
     await waitFor(() => expect(dismissSourceNotificationExact).toHaveBeenCalledTimes(2));
     await act(async () => release.resolve());
     await waitFor(async () => {
@@ -3264,7 +3127,7 @@ describe('notification runtime', () => {
       ...runtimeOptions(undefined, nodeSeekSessions('confirmed'), ['nodeseek', 'linuxdo', 'yaohuo']),
       remoteReady: false
     };
-    const hook = await renderHook(() => useNotificationsRuntime(options), { wrapper: QueryTestWrapper });
+    const hook = await renderNotificationsHook(() => options);
     try {
       await waitFor(() => expect(dismissSourceNotificationExact).toHaveBeenCalledWith('old-android-id'));
       await act(async () => {
@@ -3311,18 +3174,14 @@ describe('notification runtime', () => {
     appQueryClient.setQueryData(forumQueryKeys.notifications('nodeseek'), notificationCache);
     const fetcher = jest.fn();
 
-    const hook = await renderHook(
-      () =>
-        useNotificationsRuntime({
-          ...runtimeOptions(
-            jest.fn(() => true),
-            nodeSeekSessions('unknown'),
-            ['nodeseek']
-          ),
-          fetcher
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const hook = await renderNotificationsHook(() => ({
+      ...runtimeOptions(
+        jest.fn(() => true),
+        nodeSeekSessions('unknown'),
+        ['nodeseek']
+      ),
+      fetcher
+    }));
 
     await waitFor(() => expect(hook.result.current.identityKeys.nodeseek).toBe('nodeseek:42'));
     expect(hook.result.current.activeSources).not.toContain('nodeseek');
@@ -3365,7 +3224,7 @@ describe('notification runtime', () => {
       })
     );
     const options = { ...runtimeOptions(undefined, sessions, ['yaohuo']), appActive: true, fetcher };
-    return renderHook(() => useNotificationsRuntime(options), { wrapper: QueryTestWrapper });
+    return renderNotificationsHook(() => options);
   }
 
   function inboxPage(page: number, total: number, unread: boolean) {
@@ -3398,9 +3257,7 @@ describe('notification runtime', () => {
     expect(requestedPages).toEqual(onePass);
 
     unreadPage = 60;
-    await act(async () => {
-      await hook.result.current.refreshSnapshots();
-    });
+    await actAndWait(() => hook.result.current.refreshSnapshots());
     await waitFor(() => expect(recordNotificationDelivery).toHaveBeenCalledTimes(2));
     expect(requestedPages).toEqual([...onePass, ...onePass]);
     expect(presentSourceNotification).toHaveBeenCalledTimes(1);
@@ -3408,9 +3265,7 @@ describe('notification runtime', () => {
 
     unreadPage = 1;
     brokenTail = true;
-    await act(async () => {
-      await hook.result.current.refreshSnapshots();
-    });
+    await actAndWait(() => hook.result.current.refreshSnapshots());
     expect(requestedPages).toEqual([...onePass, ...onePass, ...onePass]);
     expect(recordNotificationSnapshot).toHaveBeenCalledTimes(2);
     expect(recordNotificationDelivery).toHaveBeenCalledTimes(2);
@@ -3427,9 +3282,7 @@ describe('notification runtime', () => {
     try {
       await waitFor(() => expect(reconcileSourceNotificationSlots).toHaveBeenCalledTimes(1));
       unread = false;
-      await act(async () => {
-        await hook.result.current.refreshSnapshots();
-      });
+      await actAndWait(() => hook.result.current.refreshSnapshots());
       await waitFor(() => expect(hook.result.current.unreadTotal).toBe(0));
       await act(async () => release.resolve());
       await settleStartedRuntimeTasks(false);
@@ -3454,19 +3307,15 @@ describe('notification runtime', () => {
         })
     );
 
-    const hook = await renderHook(
-      () =>
-        useNotificationsRuntime({
-          ...runtimeOptions(
-            jest.fn(() => true),
-            nodeSeekSessions('confirmed'),
-            ['nodeseek']
-          ),
-          appActive: true,
-          fetcher
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const hook = await renderNotificationsHook(() => ({
+      ...runtimeOptions(
+        jest.fn(() => true),
+        nodeSeekSessions('confirmed'),
+        ['nodeseek']
+      ),
+      appActive: true,
+      fetcher
+    }));
 
     await waitFor(() => expect(runNotificationBackgroundWorker).toHaveBeenCalled());
     await waitFor(() => expect(hook.result.current.unreadTotal).toBe(1));
@@ -3511,20 +3360,16 @@ describe('notification runtime', () => {
         })
     );
 
-    await renderHook(
-      () =>
-        useNotificationsRuntime({
-          ...runtimeOptions(
-            jest.fn(() => true),
-            nodeSeekSessions('confirmed'),
-            ['nodeseek']
-          ),
-          appActive: true,
-          fetcher,
-          privateAccessAllowed
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    await renderNotificationsHook(() => ({
+      ...runtimeOptions(
+        jest.fn(() => true),
+        nodeSeekSessions('confirmed'),
+        ['nodeseek']
+      ),
+      appActive: true,
+      fetcher,
+      privateAccessAllowed
+    }));
 
     await waitFor(() => expect(runNotificationBackgroundWorker).toHaveBeenCalled());
     const { privateAccessAllowed: canDeliver } = jest.mocked(runNotificationBackgroundWorker).mock.calls[0]![0];
@@ -3572,13 +3417,11 @@ describe('notification runtime', () => {
         appActive: true,
         fetcher: jest.fn(async () => (waitingForNextSession ? nextSessionSnapshot.promise : unread()))
       };
-      const hook = await renderHook(() => useNotificationsRuntime(options), { wrapper: QueryTestWrapper });
+      const hook = await renderNotificationsHook(() => options);
       try {
         await waitFor(() => expect(runNotificationBackgroundWorker).toHaveBeenCalledTimes(1));
         for (let index = 0; index < 8; index += 1) {
-          await act(async () => {
-            await hook.result.current.refreshSnapshots();
-          });
+          await actAndWait(() => hook.result.current.refreshSnapshots());
           await waitFor(() => expect(recordNotificationSnapshot).toHaveBeenCalledTimes(index + 2));
         }
         expect(runNotificationBackgroundWorker).toHaveBeenCalledTimes(1);
@@ -3590,9 +3433,7 @@ describe('notification runtime', () => {
           options = { ...options, sessions: nodeSeekSessions('confirmed', '84'), appActive: false };
           await act(async () => hook.rerender(undefined));
         } else if (change === 'disable') {
-          await act(async () => {
-            await hook.result.current.setSourceEnabled('nodeseek', false);
-          });
+          await actAndWait(() => hook.result.current.setSourceEnabled('nodeseek', false));
         } else if (change === 'unmount') {
           await act(async () => hook.unmount());
         } else if (change === 'permission') {
@@ -3625,9 +3466,7 @@ describe('notification runtime', () => {
         }
         if (change === 'rerun') {
           for (let index = 0; index < 8; index += 1) {
-            await act(async () => {
-              await hook.result.current.refreshSnapshots();
-            });
+            await actAndWait(() => hook.result.current.refreshSnapshots());
             await waitFor(() => expect(recordNotificationSnapshot).toHaveBeenCalledTimes(index + 10));
           }
           expect(runNotificationBackgroundWorker).toHaveBeenCalledTimes(2);
@@ -3705,26 +3544,20 @@ describe('notification runtime', () => {
           { status: 200, headers: { 'content-type': 'application/json' } }
         )
     );
-    const hook = await renderHook(
-      () =>
-        useNotificationsRuntime({
-          ...runtimeOptions(
-            jest.fn(() => true),
-            nodeSeekAndLinuxDoSessions(),
-            sources
-          ),
-          appActive: true,
-          fetcher
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const hook = await renderNotificationsHook(() => ({
+      ...runtimeOptions(
+        jest.fn(() => true),
+        nodeSeekAndLinuxDoSessions(),
+        sources
+      ),
+      appActive: true,
+      fetcher
+    }));
     try {
       await waitFor(() => expect(presentSourceNotification).toHaveBeenCalled());
       await waitFor(() => expect(recordNotificationSnapshot).toHaveBeenCalledTimes(2));
       for (let index = 0; index < 8; index += 1) {
-        await act(async () => {
-          await hook.result.current.refreshSnapshots();
-        });
+        await actAndWait(() => hook.result.current.refreshSnapshots());
         await waitFor(() => expect(recordNotificationSnapshot).toHaveBeenCalledTimes((index + 2) * 2));
       }
       expect(runNotificationBackgroundWorker).toHaveBeenCalledTimes(1);
@@ -3793,17 +3626,13 @@ describe('notification runtime', () => {
     const options = runtimeOptions(undefined, nodeSeekSessions('confirmed'), ['nodeseek']);
     const fetcher = jest.fn(async () => Response.json({ atMe: 0, reply: 1, message: 0 }));
     let handoffPending = true;
-    const hook = await renderHook(
-      () =>
-        useNotificationsRuntime({
-          ...options,
-          appActive: true,
-          fetcher,
-          privateAccessAllowed: (source, identity, access) =>
-            (access !== 'settled-session' || !handoffPending) && options.privateAccessAllowed(source, identity)
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const hook = await renderNotificationsHook(() => ({
+      ...options,
+      appActive: true,
+      fetcher,
+      privateAccessAllowed: (source, identity, access) =>
+        (access !== 'settled-session' || !handoffPending) && options.privateAccessAllowed(source, identity)
+    }));
     try {
       await waitFor(() => expect(hook.result.current.unreadTotal).toBe(1));
       await settleStartedRuntimeTasks(false);
@@ -3838,19 +3667,15 @@ describe('notification runtime', () => {
         })
     );
 
-    const hook = await renderHook(
-      () =>
-        useNotificationsRuntime({
-          ...runtimeOptions(
-            jest.fn(() => true),
-            nodeSeekSessions('confirmed'),
-            ['nodeseek']
-          ),
-          appActive: true,
-          fetcher
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const hook = await renderNotificationsHook(() => ({
+      ...runtimeOptions(
+        jest.fn(() => true),
+        nodeSeekSessions('confirmed'),
+        ['nodeseek']
+      ),
+      appActive: true,
+      fetcher
+    }));
 
     await waitFor(() =>
       expect(runNotificationBackgroundWorker).toHaveBeenCalledWith(
@@ -3881,15 +3706,11 @@ describe('notification runtime', () => {
       nodeSeekSessions('confirmed'),
       ['nodeseek']
     );
-    const hook = await renderHook(
-      () =>
-        useNotificationsRuntime({
-          ...options,
-          appActive,
-          fetcher
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const hook = await renderNotificationsHook(() => ({
+      ...options,
+      appActive,
+      fetcher
+    }));
 
     await waitFor(() => expect(runNotificationBackgroundWorker).toHaveBeenCalled());
     const dependencies = jest.mocked(runNotificationBackgroundWorker).mock.calls[0]![0];
@@ -3970,15 +3791,11 @@ describe('notification runtime', () => {
     jest.mocked(notificationPermissionGranted).mockResolvedValue(true);
     let sessions = nodeSeekSessions('confirmed', '42');
     let appActive = false;
-    const hook = await renderHook(
-      () =>
-        useNotificationsRuntime({
-          ...runtimeOptions(undefined, sessions, ['nodeseek']),
-          appActive,
-          remoteReady: false
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const hook = await renderNotificationsHook(() => ({
+      ...runtimeOptions(undefined, sessions, ['nodeseek']),
+      appActive,
+      remoteReady: false
+    }));
     await waitFor(() => expect(hook.result.current.backgroundEnabled).toBe(true));
 
     jest.mocked(dismissSourceNotification).mockRejectedValueOnce(new Error('dismiss failed'));
@@ -4025,15 +3842,11 @@ describe('notification runtime', () => {
     jest.mocked(notificationPermissionGranted).mockResolvedValue(true);
     let sessions = nodeSeekSessions('confirmed', '42');
     let appActive = false;
-    const hook = await renderHook(
-      () =>
-        useNotificationsRuntime({
-          ...runtimeOptions(undefined, sessions, ['nodeseek', 'linuxdo', 'yaohuo']),
-          appActive,
-          remoteReady: false
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const hook = await renderNotificationsHook(() => ({
+      ...runtimeOptions(undefined, sessions, ['nodeseek', 'linuxdo', 'yaohuo']),
+      appActive,
+      remoteReady: false
+    }));
     try {
       await waitFor(() => expect(hook.result.current.backgroundEnabled).toBe(true));
       sessions = nodeSeekSessions('confirmed', '84');
@@ -4085,15 +3898,11 @@ describe('notification runtime', () => {
     const all = ['nodeseek', 'linuxdo', 'yaohuo'] as const;
     let sessions = nodeSeekSessions('confirmed', '42');
     let appActive = false;
-    const hook = await renderHook(
-      () =>
-        useNotificationsRuntime({
-          ...runtimeOptions(undefined, sessions, [...all]),
-          appActive,
-          remoteReady: false
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const hook = await renderNotificationsHook(() => ({
+      ...runtimeOptions(undefined, sessions, [...all]),
+      appActive,
+      remoteReady: false
+    }));
     try {
       await waitFor(() => expect(hook.result.current.ready).toBe(true));
       jest.mocked(resetNotificationSourceIdentity).mockImplementationOnce(async (source, identity) => {
@@ -4155,16 +3964,12 @@ describe('notification runtime', () => {
     });
 
     let sessions = nodeSeekSessions('confirmed', '42');
-    const hook = await renderHook(
-      () =>
-        useNotificationsRuntime(
-          runtimeOptions(
-            jest.fn(() => true),
-            sessions,
-            ['nodeseek', 'linuxdo', 'yaohuo']
-          )
-        ),
-      { wrapper: QueryTestWrapper }
+    const hook = await renderNotificationsHook(() =>
+      runtimeOptions(
+        jest.fn(() => true),
+        sessions,
+        ['nodeseek', 'linuxdo', 'yaohuo']
+      )
     );
     try {
       await waitFor(() => expect(hook.result.current.ready).toBe(true));
@@ -4195,9 +4000,7 @@ describe('notification runtime', () => {
     jest.mocked(AsyncStorage.getItem).mockResolvedValue(JSON.stringify(stored));
     let sessions = nodeSeekSessions('confirmed', '42');
     const enabled = ['nodeseek'] as const;
-    const hook = await renderHook(() => useNotificationsRuntime(runtimeOptions(undefined, sessions, enabled)), {
-      wrapper: QueryTestWrapper
-    });
+    const hook = await renderNotificationsHook(() => runtimeOptions(undefined, sessions, enabled));
     await waitFor(() => expect(hook.result.current.ready).toBe(true));
     const listKey = () =>
       forumQueryKeys.notificationList({
@@ -4260,16 +4063,12 @@ describe('notification runtime', () => {
     appQueryClient.setQueryData(aggregateKey, { items: ['private aggregate row'] });
 
     let sessions = nodeSeekSessions('confirmed');
-    const hook = await renderHook(
-      () =>
-        useNotificationsRuntime(
-          runtimeOptions(
-            jest.fn(() => true),
-            sessions,
-            ['nodeseek']
-          )
-        ),
-      { wrapper: QueryTestWrapper }
+    const hook = await renderNotificationsHook(() =>
+      runtimeOptions(
+        jest.fn(() => true),
+        sessions,
+        ['nodeseek']
+      )
     );
     sessions = projectTestAccountSessions(createSiteSessionStates());
     await act(async () => hook.rerender({}));

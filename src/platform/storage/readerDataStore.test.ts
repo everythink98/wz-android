@@ -113,21 +113,18 @@ const reopen = async () => {
   vi.resetModules();
   return import('./readerDataStore');
 };
-const inspect = <T>(sql: string): T => {
+function withReaderDatabase<T>(run: (db: DatabaseSync) => T): T {
   const db = new DatabaseSync(join(harness.directory, 'reader-data.db'));
   try {
-    return db.prepare(sql).get() as T;
+    return run(db);
   } finally {
     db.close();
   }
-};
+}
+
+const inspect = <T>(sql: string): T => withReaderDatabase((db) => db.prepare(sql).get() as T);
 const changeStoredValue = (sql: string, value: string) => {
-  const db = new DatabaseSync(join(harness.directory, 'reader-data.db'));
-  try {
-    db.prepare(sql).run(value);
-  } finally {
-    db.close();
-  }
+  withReaderDatabase((db) => db.prepare(sql).run(value));
 };
 
 function replaceStoredRecord(
@@ -135,16 +132,13 @@ function replaceStoredRecord(
   kind: ReaderCollection,
   record: ReaderData[ReaderCollection][string] | string
 ) {
-  const db = new DatabaseSync(join(harness.directory, 'reader-data.db'));
-  try {
+  withReaderDatabase((db) => {
     const old = db.prepare('SELECT bytes FROM reader_records WHERE kind=? AND key=?').get(kind, key);
     const value = typeof record === 'string' ? record : JSON.stringify(record);
     const bytes = Buffer.byteLength(JSON.stringify(key)) + 1 + Buffer.byteLength(value);
     db.prepare('UPDATE reader_records SET value=?, bytes=? WHERE kind=? AND key=?').run(value, bytes, kind, key);
     db.prepare('UPDATE reader_meta SET bytes=bytes+? WHERE id=1').run(bytes - Number(old?.bytes));
-  } finally {
-    db.close();
-  }
+  });
 }
 
 function closeTestConnections() {
@@ -153,12 +147,7 @@ function closeTestConnections() {
 }
 
 function setStoredVersion(version: 1 | 2 | 3) {
-  const db = new DatabaseSync(join(harness.directory, 'reader-data.db'));
-  try {
-    db.exec(`PRAGMA user_version = ${version}`);
-  } finally {
-    db.close();
-  }
+  withReaderDatabase((db) => db.exec(`PRAGMA user_version = ${version}`));
 }
 
 const privateRecord = {
@@ -1481,8 +1470,7 @@ describe('reader data storage authority', () => {
     original.history[key] = { topic, savedAt: at };
     await seedPrivateRecord(original);
     const path = join(harness.directory, 'reader-data.db');
-    const legacy = new DatabaseSync(path);
-    try {
+    withReaderDatabase((legacy) => {
       const bytes = Buffer.byteLength(JSON.stringify(key)) + 1 + Buffer.byteLength(value) + byteOffset;
       legacy
         .prepare("UPDATE reader_meta SET bytes=bytes+?-(SELECT bytes FROM reader_records WHERE kind='history')")
@@ -1491,9 +1479,7 @@ describe('reader data storage authority', () => {
         .prepare("UPDATE reader_records SET value=?, bytes=? WHERE kind='history'")
         .run(value, bytes);
       expect(updated.changes).toBe(1);
-    } finally {
-      legacy.close();
-    }
+    });
     const before = readFileSync(path);
 
     await expect((await reopen()).loadReaderState()).rejects.toThrow();
@@ -1520,8 +1506,7 @@ describe('reader data storage authority', () => {
     async (key, value, matching, error) => {
       await seedPrivateRecord();
       const path = join(harness.directory, 'reader-data.db');
-      const legacy = new DatabaseSync(path);
-      try {
+      withReaderDatabase((legacy) => {
         if (matching) {
           // Both keys use the same number of bytes.
           legacy.prepare("UPDATE reader_records SET key=? WHERE kind='favorites' AND key='linuxdo:1'").run(key);
@@ -1534,9 +1519,7 @@ describe('reader data storage authority', () => {
           .run(key, value, bytes);
         legacy.exec("UPDATE reader_counts SET deleted=1 WHERE kind='history'");
         legacy.prepare('UPDATE reader_meta SET bytes=bytes+?').run(bytes);
-      } finally {
-        legacy.close();
-      }
+      });
       const before = readFileSync(path);
 
       await expect((await reopen()).loadReaderState()).rejects.toThrow(error);
@@ -1581,13 +1564,10 @@ describe('reader data storage authority', () => {
     'upgrades a schema-only v1 database during its first %s',
     async (entry) => {
       await (await reopen()).loadReaderSettings();
-      const legacy = new DatabaseSync(join(harness.directory, 'reader-data.db'));
-      try {
+      withReaderDatabase((legacy) => {
         expect(legacy.prepare('SELECT COUNT(*) AS count FROM reader_meta').get()).toEqual({ count: 0 });
         legacy.exec('PRAGMA user_version = 1');
-      } finally {
-        legacy.close();
-      }
+      });
 
       const store = await reopen();
       if (entry === 'initialization') await store.loadReaderState();
@@ -1901,8 +1881,7 @@ describe('reader data storage authority', () => {
       await expect(read(store)).rejects.toThrow('事务状态不明');
       await expect(store.loadReaderState()).rejects.toThrow('事务状态不明');
       expect(harness.queries).toEqual(queries);
-      for (const connection of harness.connections) connection.close();
-      harness.connections = [];
+      closeTestConnections();
       const next = await reopen();
       expect(await read(next)).toEqual(committed);
       expect(JSON.parse(await next.exportReaderDataBackup())).toEqual(data);
@@ -1948,8 +1927,7 @@ describe('reader data storage authority', () => {
       );
       expect(harness.queries).toEqual(queries);
 
-      for (const connection of harness.connections) connection.close();
-      harness.connections = [];
+      closeTestConnections();
       const next = await reopen();
       const nextListener = vi.fn();
       next.subscribeReaderStorageFreeze(nextListener)();
@@ -1980,8 +1958,7 @@ describe('reader data storage authority', () => {
       await expect(store.readHistoryReplyBaseline(topicKey(topic))).rejects.toThrow('事务状态不明');
       await expect(store.importReaderDataBackup(JSON.stringify(data), true)).rejects.toThrow('事务状态不明');
       expect(harness.queries).toEqual(queries);
-      for (const connection of harness.connections) connection.close();
-      harness.connections = [];
+      closeTestConnections();
       const next = await reopen();
       expect(await next.loadReaderSettings()).toEqual(data.settings);
       expect(await next.readHistoryReplyBaseline(topicKey(topic))).toEqual({ replyCount: topic.replyCount });
@@ -1992,17 +1969,39 @@ describe('reader data storage authority', () => {
   it('bootstraps a ready v2 database without inspecting history or favorite payloads', async () => {
     const store = await reopen();
     await store.loadReaderState();
-    const favorite = { ...topic, id: '2', url: 'https://www.nodeseek.com/post-2-1' };
-    await store.commitReaderCommand({ type: 'visit', topic, at });
+    const visited = { ...topic, source: 'v2ex' as const, id: '中文😀\0x\n2' };
+    const favorite = { ...visited, id: 'a, " \\ 2' };
+    await store.commitReaderCommand({ type: 'visit', topic: visited, at });
     await store.commitReaderCommand({ type: 'favorite', topic: favorite, enabled: true, at });
     closeTestConnections();
     harness.queries = [];
     await expect((await reopen()).loadReaderState()).resolves.toMatchObject({
-      history: { [topicKey(topic)]: true },
+      history: { [topicKey(visited)]: true },
       favorites: { [topicKey(favorite)]: true },
       counts: { history: 1, favorites: 1 }
     });
     expect(harness.queries.filter((sql) => /\bvalue\b|json_valid|json_type/i.test(sql))).toEqual([]);
+  });
+
+  it.each([
+    [256, 1],
+    [257, 2]
+  ])('restores ordered UTF-8 membership after a failed read with a %i-byte key', async (bytes, reads) => {
+    const store = await reopen();
+    const escaped = '读者\t😀\n甲';
+    const boundary = '中' + 'x'.repeat(bytes - Buffer.byteLength('linuxdo:中'));
+    for (const id of [escaped, boundary]) {
+      const user: UserDetails = { source: 'linuxdo', id, username: id, url: 'https://linux.do/u/reader' };
+      await store.commitReaderCommand({ type: 'follow', user, enabled: true, at });
+    }
+    closeTestConnections();
+    const next = await reopen();
+    harness.fail.push('COMMIT');
+    await expect(next.loadReaderState()).rejects.toThrow('injected');
+    harness.queries = [];
+    const state = await next.loadReaderState();
+    expect(Object.keys(state.followedUsers)).toEqual([`linuxdo:${boundary}`, `linuxdo:${escaped}`]);
+    expect(harness.queries.filter((sql) => /FROM reader_records\b/.test(sql))).toHaveLength(reads);
   });
 
   it('checks backup counts in a single record scan and refuses to merge over a count mismatch', async () => {
@@ -2015,6 +2014,7 @@ describe('reader data storage authority', () => {
     const db = harness.connections[0]!;
     db.exec("UPDATE reader_counts SET records=0 WHERE kind='history'");
     const before = db.prepare('SELECT total_changes() AS n').get();
+    await expect(store.loadReaderState()).rejects.toThrow('数量核对失败');
     await expect(store.exportReaderDataBackup()).rejects.toThrow('数量核对失败');
     await expect(store.importReaderDataBackup(backup)).rejects.toThrow('数量核对失败');
     expect(db.prepare('SELECT total_changes() AS n').get()).toEqual(before);
@@ -2525,6 +2525,7 @@ describe('reader data storage authority', () => {
     const store = await reopen();
     for (const [id, category, savedAt] of [
       ['1', '旧名称', '2025-01-01T08:00:00Z'],
+      ['4', '同一时间较早写入', '2025-02-01T08:00:00Z'],
       ['2', '新名称', '2025-02-01T08:00:00Z'],
       ['3', '', '2025-03-01T08:00:00Z']
     ] as const) {
@@ -2535,9 +2536,11 @@ describe('reader data storage authority', () => {
         topic: { ...topic, id, categoryId: 'same', category }
       });
     }
-    expect(await store.queryReaderCategories({ collection: 'favorites', sources: ['nodeseek'] })).toEqual([
-      { source: 'nodeseek', id: 'same', name: '新名称' }
-    ]);
+    for (const sources of [['nodeseek'], ['linuxdo', 'nodeseek', 'v2ex', 'yaohuo']] as const) {
+      expect(await store.queryReaderCategories({ collection: 'favorites', sources })).toEqual([
+        { source: 'nodeseek', id: 'same', name: '新名称' }
+      ]);
+    }
   });
 
   it('clears old access badges in history and favorites when a full readable detail arrives', async () => {

@@ -18,6 +18,7 @@ describe('MathJax SVG rendering', () => {
       '\\frac{\\mathbb{R} + \\mathcal{L}}{\\alpha} \\longrightarrow \\begin{bmatrix}1&2\\\\3&4\\end{bmatrix}',
       '\\mathsf{ABC}',
       '\\mathtt{ABC}',
+      '\\mathfrak{g}+\\text{⠿БאअᎠ}',
       'x=1\\tag{1}'
     ];
 
@@ -26,6 +27,7 @@ describe('MathJax SVG rendering', () => {
     for (const result of results) {
       expect(result.xml).toMatch(/^<svg\b/);
       expect(result.xml).toContain('<path');
+      expect(result.xml).not.toContain('<text');
       expect(result.viewBox).toMatch(/^[-\d.]+ [-\d.]+ [\d.]+ [\d.]+$/);
       expect(result.widthEx).toBeGreaterThan(0);
       expect(result.heightEx).toBeGreaterThan(0);

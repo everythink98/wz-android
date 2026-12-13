@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook, waitFor } from '@testing-library/react-native';
+import { actAndWait } from '../../helpers/actAndWait';
 import { createNavigationContainerRef, NavigationContainer } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { createReadGateway } from '@/sources/readGateway';
@@ -98,9 +99,7 @@ it('keeps a User activity error out of the shared Account profile status', async
   try {
     await waitFor(() => expect(userPage.result.current.userProfile?.replies).toHaveLength(1));
     fixture.fail('replies');
-    await act(async () => {
-      await expect(userPage.result.current.refreshUser()).resolves.toBe('failed');
-    });
+    await actAndWait(() => expect(userPage.result.current.refreshUser()).resolves.toBe('failed'));
     await waitFor(() => expect(userPage.result.current.userRepliesError).not.toBeNull());
     expect(userPage.result.current.userError).toBeNull();
   } finally {
@@ -167,9 +166,7 @@ describe('NodeSeek profile error recovery', () => {
       try {
         if (target === 'topic page') {
           await waitFor(() => expect(hook.result.current.userProfile?.nextTopicsCursor).toBe('2'));
-          await act(async () => {
-            await hook.result.current.loadMoreActivity('topics');
-          });
+          await actAndWait(() => hook.result.current.loadMoreActivity('topics'));
         }
         await waitFor(() => expect(fixture.showNodeSeekVerification).toHaveBeenCalledTimes(1));
         const recovery = fixture.showNodeSeekVerification.mock.calls[0]?.[1];
@@ -178,9 +175,7 @@ describe('NodeSeek profile error recovery', () => {
         await act(async () => hook.rerender(undefined));
         expect(recovery?.isCurrent?.()).toBe(true);
         fixture.setHandoff('resuming');
-        await act(async () => {
-          await expect(recovery?.resume()).resolves.toBe('completed');
-        });
+        await actAndWait(() => expect(recovery?.resume()).resolves.toBe('completed'));
         expect(requests.filter((handoff) => handoff === 'resuming')).toHaveLength(1);
         expect(fixture.showNodeSeekVerification).toHaveBeenCalledTimes(1);
         if (target === 'topic page') {
@@ -203,9 +198,7 @@ describe('NodeSeek profile error recovery', () => {
     const hook = await fixture.mount();
     await waitFor(() => expect(hook.result.current.userProfile?.topics).toHaveLength(1));
     fail = true;
-    await act(async () => {
-      await hook.result.current.refreshUser();
-    });
+    await actAndWait(() => hook.result.current.refreshUser());
     await waitFor(() => expect(hook.result.current.userTopicsError).toBeTruthy());
     expect(hook.result.current.userRepliesError).toBeTruthy();
     expect(fixture.notify).toHaveBeenCalledTimes(1);
@@ -296,14 +289,10 @@ describe('NodeSeek profile error recovery', () => {
       const hook = await fixture.mount();
       try {
         await waitFor(() => expect(hook.result.current.userProfile?.[lane]).toHaveLength(1));
-        await act(async () => {
-          await hook.result.current.loadMoreActivity(lane);
-        });
+        await actAndWait(() => hook.result.current.loadMoreActivity(lane));
         await waitFor(() => expect(hook.result.current.userProfile?.[lane]).toHaveLength(2));
         failing = true;
-        await act(async () => {
-          await expect(hook.result.current.refreshUser()).resolves.toBe('failed');
-        });
+        await actAndWait(() => expect(hook.result.current.refreshUser()).resolves.toBe('failed'));
         await waitFor(() =>
           expect(
             lane === 'topics' ? hook.result.current.userTopicsError : hook.result.current.userRepliesError
@@ -463,9 +452,7 @@ describe.each(['nodeseek', 'linuxdo', 'v2ex', 'yaohuo'] as const)('%s independen
     await waitFor(() => expect(hook.result.current.userProfile?.replies).toHaveLength(1));
     const previous = hook.result.current.userProfile?.[lane];
     fixture.fail(lane);
-    await act(async () => {
-      await expect(hook.result.current.refreshUser()).resolves.toBe('failed');
-    });
+    await actAndWait(() => expect(hook.result.current.refreshUser()).resolves.toBe('failed'));
     expect(hook.result.current.userProfile?.[lane]).toBe(previous);
     expect(hook.result.current.userError).toBeNull();
     await hook.unmount();
@@ -510,18 +497,12 @@ describe('Yaohuo user activity pagination', () => {
       const loadMore = () => hook.result.current.loadMoreActivity(lane);
       try {
         await waitFor(() => expect(activity()).toHaveLength(initialCount));
-        await act(async () => {
-          await loadMore();
-        });
+        await actAndWait(() => loadMore());
         await waitFor(() => expect(activity()).toHaveLength(initialCount + 1));
-        await act(async () => {
-          await loadMore();
-        });
+        await actAndWait(() => loadMore());
         await waitFor(() => expect(continuation().hasMore).toBe(false));
         const afterRedirect = continuation();
-        await act(async () => {
-          await loadMore();
-        });
+        await actAndWait(() => loadMore());
 
         expect({
           afterRedirect,
@@ -575,14 +556,10 @@ describe('Yaohuo user activity pagination', () => {
       await waitFor(() => expect(activity()).toHaveLength(initialCount));
       expect(hasMore()).toBe(true);
 
-      await act(async () => {
-        await loadMore();
-      });
+      await actAndWait(() => loadMore());
       await waitFor(() => expect(activity()).toHaveLength(initialCount + 1));
       expect(hasMore()).toBe(forward);
-      await act(async () => {
-        await loadMore();
-      });
+      await actAndWait(() => loadMore());
 
       expect(fixture.urls.filter((url) => laneFor(url) === lane).map(pageNumber)).toEqual(forward ? [1, 2, 3] : [1, 2]);
       await waitFor(() => {

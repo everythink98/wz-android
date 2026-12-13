@@ -1,6 +1,42 @@
+import { jsonResponse, jsonTextResponse } from '../../../tests/helpers/jsonResponse';
 import { describe, expect, it, vi } from 'vitest';
 
 describe('V2EX topic reader', () => {
+  it('matches tag names case-insensitively when malformed attributes preserve their case', async () => {
+    const { getV2exReplies, normalizeHtmlTopic } = await import('./reader');
+    const { parseHtml } = await import('@/domain/forum/html');
+    const { items } = await getV2exReplies('42', {
+      fetcher: async () =>
+        new Response('<div id="r_25"><IMG class="avatar" src="/A.jpg" 123><TIME datetime="2025-01-01" 123/></div>')
+    });
+    expect(items[0]).toMatchObject({
+      authorAvatar: 'https://www.v2ex.com/A.jpg',
+      createdAt: '2025-01-01T00:00:00.000Z'
+    });
+    const row = parseHtml(
+      '<a class="topic-link" href="/t/42#reply15">主题</a><td align="right"><span class="count_livid">8</span>' +
+        '<A class="count_livid" href="/t/42#reply7" 123>7</A 123></td>'
+    );
+    expect(normalizeHtmlTopic(row)?.replyCount).toBe(7);
+  });
+
+  it('keeps author and time precedence within the topic cell', async () => {
+    const { normalizeHtmlTopic } = await import('./reader');
+    const { parseHtml } = await import('@/domain/forum/html');
+    const cell = parseHtml(
+      '<td align="right" class="topic_info"><div class="cell">' +
+        '<a class="123&#32;topic-link" href="/t/42#reply3">主题</a><strong><a href="/member/first">first</a></strong>' +
+        '<span class="topic_info"><time datetime="2026-01-01T00:00:00Z"></time></span>' +
+        '<span class="42&#32;topic_info"><strong><a href="/member/author">author</a></strong><time datetime="2026-02-01T00:00:00Z"></time></span>' +
+        '<a class="count_orange" href="/t/42#reply99">99</a><span class="count_livid">5</span></div></td>'
+    ).querySelector('.cell')!;
+    expect(normalizeHtmlTopic(cell)).toMatchObject({
+      author: 'author',
+      lastReplyAt: '2026-01-01T00:00:00.000Z',
+      replyCount: 5
+    });
+  });
+
   it.each(['target', 'newest'] as const)(
     'prepares the seed and selected replies only when following intermediate links for %s',
     async (mode) => {
@@ -118,18 +154,16 @@ describe('V2EX topic reader', () => {
           .join('');
       const fetcher = vi.fn(async (input: RequestInfo | URL) =>
         String(input).includes('/api/topics/show.json')
-          ? new Response(
-              JSON.stringify([
-                {
-                  id: 555,
-                  title: 'topic',
-                  member: { username: 'alice' },
-                  node: { name: 'qna' },
-                  replies: 2,
-                  content_rendered: '<p>body</p>'
-                }
-              ])
-            )
+          ? jsonTextResponse([
+              {
+                id: 555,
+                title: 'topic',
+                member: { username: 'alice' },
+                node: { name: 'qna' },
+                replies: 2,
+                content_rendered: '<p>body</p>'
+              }
+            ])
           : new Response(html)
       );
       const { getV2exTopic } = await import('./reader');
@@ -152,18 +186,16 @@ describe('V2EX topic reader', () => {
       .join('');
     const fetcher = vi.fn(async (input: RequestInfo | URL) =>
       String(input).includes('/api/topics/show.json')
-        ? new Response(
-            JSON.stringify([
-              {
-                id: 555,
-                title: 'topic',
-                member: { username: 'alice' },
-                node: { name: 'qna' },
-                replies: 3,
-                content_rendered: '<p>opening</p>'
-              }
-            ])
-          )
+        ? jsonTextResponse([
+            {
+              id: 555,
+              title: 'topic',
+              member: { username: 'alice' },
+              node: { name: 'qna' },
+              replies: 3,
+              content_rendered: '<p>opening</p>'
+            }
+          ])
         : new Response(html)
     );
     const { getV2exReplies, getV2exTopic } = await import('./reader');
@@ -244,22 +276,22 @@ describe('V2EX topic reader', () => {
   it('prepares opening and HTML reply content for the shared renderer', async () => {
     const fetcher = vi.fn(async (input: RequestInfo | URL) =>
       String(input).includes('/api/topics/show.json')
-        ? new Response(
-            JSON.stringify([
-              {
-                id: 505,
-                title: 'Prepared topic',
-                member: { username: 'alice' },
-                node: { name: 'qna', title: 'Questions' },
-                created: 1780558980,
-                replies: 1,
-                content_rendered: '<p>正文</p>'
-              }
-            ]),
-            { headers: { 'content-type': 'application/json' } }
-          )
+        ? jsonResponse([
+            {
+              id: 505,
+              title: 'Prepared topic',
+              member: { username: 'alice' },
+              node: { name: 'qna', title: 'Questions' },
+              created: 1780558980,
+              replies: 1,
+              content_rendered: '<p>正文</p>'
+            }
+          ])
         : new Response(
-            '<html><body><div id="r_2"><span class="no">1</span><strong><a href="/member/bob">bob</a></strong><div class="reply_content"><p>回复</p></div></div></body></html>',
+            '<html><body><div id="r_2"><span class="no">1</span><strong><a href="/member/bob">bob</a></strong>' +
+              '<span class="pro&#32;badge">Pro</span><span class="small&#32;fade">感谢 7</span>' +
+              '<time datetime="2026-05-28T02:03:20.000Z"></time><span class="small">9 thanks</span>' +
+              '<div class="reply_content"><p>回复</p></div></div></body></html>',
             { headers: { 'content-type': 'text/html' } }
           )
     );
@@ -270,6 +302,12 @@ describe('V2EX topic reader', () => {
 
     const topic = await getV2exTopic('505', { fetcher });
     const reply = topic.replies[0];
+    expect(reply).toMatchObject({
+      authorLevelLabel: 'Pro',
+      floor: 1,
+      thanksCount: 7,
+      createdAt: '2026-05-28T02:03:20.000Z'
+    });
 
     expect(
       requirePreparedForumContent(topic.preparedContent, topic.contentHtml, {
@@ -289,20 +327,17 @@ describe('V2EX topic reader', () => {
   it('projects a private topic page as an access notice', async () => {
     const fetcher = vi.fn(async (input: RequestInfo | URL) =>
       String(input).includes('/api/topics/show.json')
-        ? new Response(
-            JSON.stringify([
-              {
-                id: 404,
-                title: 'Private topic',
-                member: { username: 'alice' },
-                node: { name: 'qna', title: 'Questions' },
-                created: 1780558980,
-                replies: 0,
-                content_rendered: ''
-              }
-            ]),
-            { headers: { 'content-type': 'application/json' } }
-          )
+        ? jsonResponse([
+            {
+              id: 404,
+              title: 'Private topic',
+              member: { username: 'alice' },
+              node: { name: 'qna', title: 'Questions' },
+              created: 1780558980,
+              replies: 0,
+              content_rendered: ''
+            }
+          ])
         : new Response('<html><body><div id="Main">This topic is private.</div></body></html>', {
             headers: { 'content-type': 'text/html' }
           })
@@ -640,39 +675,35 @@ describe('V2EX feed continuation', () => {
 
     const topicFetcher = vi.fn(async (input: string) => {
       if (input.includes('/api/topics/show.json?id=801')) {
-        return new Response(
-          JSON.stringify([
-            {
-              id: 801,
-              title: 'Plain V2EX topic',
-              member: { username: 'alice' },
-              node: { name: 'qna', title: '问与答' },
-              created: 1780000000,
-              replies: 0,
-              content: 'How to type &copy; &amp; &#128; in Markdown',
-              content_rendered: '<p>How to type &amp;copy; &amp;amp; &amp;#128; in Markdown</p>'
-            }
-          ])
-        );
+        return jsonTextResponse([
+          {
+            id: 801,
+            title: 'Plain V2EX topic',
+            member: { username: 'alice' },
+            node: { name: 'qna', title: '问与答' },
+            created: 1780000000,
+            replies: 0,
+            content: 'How to type &copy; &amp; &#128; in Markdown',
+            content_rendered: '<p>How to type &amp;copy; &amp;amp; &amp;#128; in Markdown</p>'
+          }
+        ]);
       }
       if (input.includes('/api/topics/show.json?id=802')) {
-        return new Response(
-          JSON.stringify([
-            {
-              id: 802,
-              title: 'Rendered-only V2EX topic',
-              member: { username: 'bob' },
-              node: { name: 'qna', title: '问与答' },
-              created: 1780000000,
-              replies: 0,
-              content: '',
-              content_rendered: '<p>&amp;copy; &#128; &#0; &#x1F600 &Lt; &Gt; &unknownref;</p>'
-            }
-          ])
-        );
+        return jsonTextResponse([
+          {
+            id: 802,
+            title: 'Rendered-only V2EX topic',
+            member: { username: 'bob' },
+            node: { name: 'qna', title: '问与答' },
+            created: 1780000000,
+            replies: 0,
+            content: '',
+            content_rendered: '<p>&amp;copy; &#128; &#0; &#x1F600 &Lt; &Gt; &unknownref;</p>'
+          }
+        ]);
       }
       if (input.includes('/api/replies/show.json')) {
-        return new Response(JSON.stringify([]));
+        return jsonTextResponse([]);
       }
       return new Response('<html><body></body></html>');
     });
@@ -681,36 +712,33 @@ describe('V2EX feed continuation', () => {
     expect(plainTopic.excerpt).toBe('How to type &copy; &amp; &#128; in Markdown');
     expect(renderedTopic.excerpt).toBe('&copy; € \uFFFD 😀 ≪ ≫ &unknownref;');
 
-    const searchFetcher = vi.fn(
-      async () =>
-        new Response(
-          JSON.stringify({
-            total: 2,
-            hits: [
-              {
-                _source: {
-                  id: 803,
-                  title: 'V2EX search plain content',
-                  member: 'alice',
-                  created: '2026-08-15T00:00:00',
-                  replies: 1,
-                  content: 'How to type &copy; &amp; &#128; in V2EX'
-                }
-              },
-              {
-                _source: {
-                  id: 804,
-                  title: 'V2EX search highlighted content',
-                  member: 'bob',
-                  created: '2026-08-15T00:00:00',
-                  replies: 1,
-                  content: 'fallback'
-                },
-                highlight: { content: ['How to type <em>&copy;</em> and &#128; in V2EX'] }
-              }
-            ]
-          })
-        )
+    const searchFetcher = vi.fn(async () =>
+      jsonTextResponse({
+        total: 2,
+        hits: [
+          {
+            _source: {
+              id: 803,
+              title: 'V2EX search plain content',
+              member: 'alice',
+              created: '2026-08-15T00:00:00',
+              replies: 1,
+              content: 'How to type &copy; &amp; &#128; in V2EX'
+            }
+          },
+          {
+            _source: {
+              id: 804,
+              title: 'V2EX search highlighted content',
+              member: 'bob',
+              created: '2026-08-15T00:00:00',
+              replies: 1,
+              content: 'fallback'
+            },
+            highlight: { content: ['How to type <em>&copy;</em> and &#128; in V2EX'] }
+          }
+        ]
+      })
     );
     const search = await searchV2ex('copy', { fetcher: searchFetcher });
     expect(search.items[0]?.excerpt).toBe('How to type &copy; &amp; &#128; in V2EX');

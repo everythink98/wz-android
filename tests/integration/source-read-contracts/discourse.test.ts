@@ -20,15 +20,35 @@ import {
 import { DEFAULT_SEARCH_FILTERS } from '@/domain/forum/searchFilters';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 
-vi.mock('expo-secure-store', () => ({
-  getItemAsync: vi.fn(async () => null),
-  setItemAsync: vi.fn(async () => undefined),
-  deleteItemAsync: vi.fn(async () => undefined)
-}));
+const { emptySecureStore } = await vi.hoisted(() => import('../../helpers/storageMocks'));
+vi.mock('expo-secure-store', emptySecureStore);
 
 vi.mock('react-native', () => ({ NativeModules: {} }));
 
-import { routeFetcher } from './fixtures';
+import { routeFetcher, failingRoute, unexpectedRoute } from './fixtures';
+
+function singlePostTopic(id: number, title: string, slug: string, created_at: string) {
+  return { id, title, slug, created_at, bumped_at: created_at, posts_count: 1 };
+}
+
+function streamPost(
+  { id, floor }: { id: number; floor: number },
+  username: string,
+  cooked: string,
+  created_at = '2026-05-20T00:00:00.000Z'
+) {
+  return { id, post_number: floor, username, cooked, created_at };
+}
+
+function topicResponse(id: number, title: string, stream: number[], posts: ReturnType<typeof streamPost>[]) {
+  return jsonResponse({
+    id,
+    title,
+    created_at: '2026-05-20T00:00:00.000Z',
+    posts_count: stream.length,
+    post_stream: { stream, posts }
+  });
+}
 
 function testLinuxDoAccess() {
   return { authenticated: true, userAgent: 'LinuxDo WebView UA' };
@@ -94,12 +114,7 @@ describe('Android local sources', () => {
           }
         })
       ],
-      [
-        /.*/,
-        (input) => {
-          throw new Error(`unexpected ${input}`);
-        }
-      ]
+      unexpectedRoute()
     ]);
 
     const feed = await getFeed({ source: 'linuxdo', fetcher });
@@ -127,15 +142,7 @@ describe('Android local sources', () => {
         '/posts.json',
         jsonResponse({
           post_stream: {
-            posts: [
-              {
-                id: 32,
-                post_number: 32,
-                username: 'reply 32',
-                cooked: '<p>32</p>',
-                created_at: '2026-05-20T00:32:00.000Z'
-              }
-            ]
+            posts: [streamPost({ id: 32, floor: 32 }, 'reply 32', '<p>32</p>', '2026-05-20T00:32:00.000Z')]
           }
         })
       ],
@@ -499,15 +506,7 @@ describe('Android local sources', () => {
           posts_count: 1,
           post_stream: {
             stream: [19367641],
-            posts: [
-              {
-                id: 19367641,
-                post_number: 1,
-                username: 'chancat',
-                cooked: '<p>body</p>',
-                created_at: '2026-06-20T11:15:45.437Z'
-              }
-            ]
+            posts: [streamPost({ id: 19367641, floor: 1 }, 'chancat', '<p>body</p>', '2026-06-20T11:15:45.437Z')]
           }
         })
       ],
@@ -551,15 +550,7 @@ describe('Android local sources', () => {
           posts_count: 1,
           post_stream: {
             stream: [19367642],
-            posts: [
-              {
-                id: 19367642,
-                post_number: 1,
-                username: 'chancat',
-                cooked: '<p>body</p>',
-                created_at: '2026-06-20T11:15:45.437Z'
-              }
-            ]
+            posts: [streamPost({ id: 19367642, floor: 1 }, 'chancat', '<p>body</p>', '2026-06-20T11:15:45.437Z')]
           }
         })
       ],
@@ -573,15 +564,7 @@ describe('Android local sources', () => {
           posts_count: 1,
           post_stream: {
             stream: [19367643],
-            posts: [
-              {
-                id: 19367643,
-                post_number: 1,
-                username: 'chancat',
-                cooked: '<p>body</p>',
-                created_at: '2026-06-20T11:15:45.437Z'
-              }
-            ]
+            posts: [streamPost({ id: 19367643, floor: 1 }, 'chancat', '<p>body</p>', '2026-06-20T11:15:45.437Z')]
           }
         })
       ],
@@ -590,14 +573,12 @@ describe('Android local sources', () => {
         jsonResponse({
           topic_list: {
             topics: [
-              {
-                id: 2438918,
-                title: '&#129765;完辣，ai又来抢饭碗啦，装机仔下岗',
-                slug: 'topic',
-                created_at: '2026-06-20T11:15:45.437Z',
-                bumped_at: '2026-06-20T11:15:45.437Z',
-                posts_count: 1
-              },
+              singlePostTopic(
+                2438918,
+                '&#129765;完辣，ai又来抢饭碗啦，装机仔下岗',
+                'topic',
+                '2026-06-20T11:15:45.437Z'
+              ),
               {
                 id: 2438919,
                 fancy_title: '&#129765;完辣，&amp;copy; 装机仔下岗',
@@ -798,16 +779,7 @@ describe('Android local sources', () => {
     const fetcher = vi.fn(async () =>
       jsonResponse({
         topic_list: {
-          topics: [
-            {
-              id: 500,
-              title: 'linux.do filtered topic',
-              slug: 'linux-filtered-topic',
-              created_at: '2026-05-21T00:00:00.000Z',
-              bumped_at: '2026-05-21T00:00:00.000Z',
-              posts_count: 1
-            }
-          ]
+          topics: [singlePostTopic(500, 'linux.do filtered topic', 'linux-filtered-topic', '2026-05-21T00:00:00.000Z')]
         },
         users: []
       })
@@ -887,15 +859,7 @@ describe('Android local sources', () => {
           posts_count: 1,
           post_stream: {
             stream: [1],
-            posts: [
-              {
-                id: 1,
-                post_number: 1,
-                username: 'alice',
-                cooked: '<p>body</p>',
-                created_at: '2026-05-21T00:00:00.000Z'
-              }
-            ]
+            posts: [streamPost({ id: 1, floor: 1 }, 'alice', '<p>body</p>', '2026-05-21T00:00:00.000Z')]
           }
         })
       ]
@@ -914,16 +878,7 @@ describe('Android local sources', () => {
     const fetcher = vi.fn(async () =>
       jsonResponse({
         topic_list: {
-          topics: [
-            {
-              id: 405,
-              title: 'linux.do uncategorized',
-              slug: 'uncategorized',
-              created_at: '2026-05-21T00:00:00.000Z',
-              bumped_at: '2026-05-21T00:00:00.000Z',
-              posts_count: 1
-            }
-          ]
+          topics: [singlePostTopic(405, 'linux.do uncategorized', 'uncategorized', '2026-05-21T00:00:00.000Z')]
         },
         users: []
       })
@@ -1291,12 +1246,7 @@ describe('Android local sources', () => {
           ]
         })
       ],
-      [
-        '/topics/created-by/alice.json',
-        () => {
-          throw new Error('topics unavailable');
-        }
-      ],
+      failingRoute('/topics/created-by/alice.json', 'topics unavailable'),
       ['/user_actions.json', jsonResponse({ user_actions: [] })]
     ]);
 
@@ -1351,9 +1301,7 @@ describe('Android local sources', () => {
       expect(url.searchParams.getAll('post_ids[]')).toEqual(['20']);
       return jsonResponse({
         post_stream: {
-          posts: [
-            { id: 20, post_number: 2, username: 'u', cooked: '<p>Second</p>', created_at: '2026-08-05T00:00:00.000Z' }
-          ]
+          posts: [streamPost({ id: 20, floor: 2 }, 'u', '<p>Second</p>', '2026-08-05T00:00:00.000Z')]
         }
       });
     });
@@ -1427,13 +1375,14 @@ describe('Android local sources', () => {
         requestedPostIds.push(ids);
         return jsonResponse({
           post_stream: {
-            posts: ids.map((id) => ({
-              id: Number(id),
-              post_number: Number(id) - 999,
-              username: `user-${id}`,
-              cooked: `<p>${id}</p>`,
-              created_at: '2026-08-05T00:00:00.000Z'
-            }))
+            posts: ids.map((id) =>
+              streamPost(
+                { id: Number(id), floor: Number(id) - 999 },
+                `user-${id}`,
+                `<p>${id}</p>`,
+                '2026-08-05T00:00:00.000Z'
+              )
+            )
           }
         });
       }
@@ -1478,20 +1427,8 @@ describe('Android local sources', () => {
         return jsonResponse({
           post_stream: {
             posts: [
-              {
-                id: 40,
-                post_number: 4,
-                username: 'reply 4',
-                cooked: '<p>4</p>',
-                created_at: '2026-05-20T00:04:00.000Z'
-              },
-              {
-                id: 50,
-                post_number: 5,
-                username: 'reply 5',
-                cooked: '<p>5</p>',
-                created_at: '2026-05-20T00:05:00.000Z'
-              }
+              streamPost({ id: 40, floor: 4 }, 'reply 4', '<p>4</p>', '2026-05-20T00:04:00.000Z'),
+              streamPost({ id: 50, floor: 5 }, 'reply 5', '<p>5</p>', '2026-05-20T00:05:00.000Z')
             ]
           }
         });
@@ -1505,9 +1442,9 @@ describe('Android local sources', () => {
         post_stream: {
           stream: topicJsonCalls === 1 ? [1, 2, 3, 4, 5] : [1, 2, 3, 40, 50],
           posts: [
-            { id: 1, post_number: 1, username: 'alice', cooked: '<p>body</p>', created_at: '2026-05-20T00:00:00.000Z' },
-            { id: 2, post_number: 2, username: 'reply 2', cooked: '<p>2</p>', created_at: '2026-05-20T00:02:00.000Z' },
-            { id: 3, post_number: 3, username: 'reply 3', cooked: '<p>3</p>', created_at: '2026-05-20T00:03:00.000Z' }
+            streamPost({ id: 1, floor: 1 }, 'alice', '<p>body</p>'),
+            streamPost({ id: 2, floor: 2 }, 'reply 2', '<p>2</p>', '2026-05-20T00:02:00.000Z'),
+            streamPost({ id: 3, floor: 3 }, 'reply 3', '<p>3</p>', '2026-05-20T00:03:00.000Z')
           ]
         }
       });
@@ -1536,46 +1473,33 @@ describe('Android local sources', () => {
     const fetcher = routeFetcher([
       [
         '/t/920/1.json',
-        jsonResponse({
-          id: 920,
-          title: 'Referenced topic',
-          created_at: '2026-05-20T00:00:00.000Z',
-          posts_count: 1,
-          post_stream: {
-            stream: [11],
-            posts: [
-              {
-                id: 11,
-                post_number: 1,
-                username: 'alice',
-                cooked: '<p>Complete cross-topic first paragraph.</p><p>Complete cross-topic second paragraph.</p>',
-                created_at: '2026-05-20T00:00:00.000Z'
-              }
-            ]
-          }
-        })
+        topicResponse(
+          920,
+          'Referenced topic',
+          [11],
+          [
+            streamPost(
+              { id: 11, floor: 1 },
+              'alice',
+              '<p>Complete cross-topic first paragraph.</p><p>Complete cross-topic second paragraph.</p>'
+            )
+          ]
+        )
       ],
       [
         /.*/,
-        jsonResponse({
-          id: 910,
-          title: 'Topic with external quote',
-          created_at: '2026-05-20T00:00:00.000Z',
-          posts_count: 1,
-          post_stream: {
-            stream: [1],
-            posts: [
-              {
-                id: 1,
-                post_number: 1,
-                username: 'bob',
-                cooked:
-                  '<aside data-post="1" class="quote" data-topic="920" data-username="alice"><blockquote><p>Short cross-topic preview.</p></blockquote></aside><p>Topic body</p>',
-                created_at: '2026-05-20T00:00:00.000Z'
-              }
-            ]
-          }
-        })
+        topicResponse(
+          910,
+          'Topic with external quote',
+          [1],
+          [
+            streamPost(
+              { id: 1, floor: 1 },
+              'bob',
+              '<aside data-post="1" class="quote" data-topic="920" data-username="alice"><blockquote><p>Short cross-topic preview.</p></blockquote></aside><p>Topic body</p>'
+            )
+          ]
+        )
       ]
     ]);
 
@@ -1592,32 +1516,24 @@ describe('Android local sources', () => {
 
   it('keeps a linux.do reply quote preview and loads the same-topic complete post separately', async () => {
     const fetcher = vi.fn(async () =>
-      jsonResponse({
-        id: 910,
-        title: 'linux.do quoted author',
-        created_at: '2026-05-20T00:00:00.000Z',
-        posts_count: 2,
-        post_stream: {
-          stream: [1, 2],
-          posts: [
-            {
-              id: 1,
-              post_number: 1,
-              username: 'alice',
-              cooked: '<p>Complete post first paragraph.</p><p>Complete post second paragraph.</p>',
-              created_at: '2026-05-20T00:00:00.000Z'
-            },
-            {
-              id: 2,
-              post_number: 2,
-              username: 'bob',
-              cooked:
-                '<aside data-post="1" class="quote" data-topic="910" data-username="alice"><blockquote><p>Short preview.</p></blockquote></aside><p>Reply</p>',
-              created_at: '2026-05-20T00:02:00.000Z'
-            }
-          ]
-        }
-      })
+      topicResponse(
+        910,
+        'linux.do quoted author',
+        [1, 2],
+        [
+          streamPost(
+            { id: 1, floor: 1 },
+            'alice',
+            '<p>Complete post first paragraph.</p><p>Complete post second paragraph.</p>'
+          ),
+          streamPost(
+            { id: 2, floor: 2 },
+            'bob',
+            '<aside data-post="1" class="quote" data-topic="910" data-username="alice"><blockquote><p>Short preview.</p></blockquote></aside><p>Reply</p>',
+            '2026-05-20T00:02:00.000Z'
+          )
+        ]
+      )
     );
 
     const topic = await getTopic({ source: 'linuxdo', id: '910', fetcher });
@@ -1653,21 +1569,13 @@ describe('Android local sources', () => {
           stream: [3, 1, 2],
           posts: [
             { id: 3, post_number: 1, username: 'op', cooked: '<p>Opening post.</p>' },
-            {
-              id: 1,
-              post_number: 7,
-              username: 'local',
-              cooked: '<p>Wrong local floor.</p>',
-              created_at: '2026-07-31T00:00:00.000Z'
-            },
-            {
-              id: 2,
-              post_number: 8,
-              username: 'bob',
-              cooked:
-                '<aside data-post="7" class="quote" data-topic="2679944" data-username="alice"><div class="title"><div class="quote-title__text-content"><a href="https://linux.do/t/topic/2679944/7">Referenced topic</a></div></div><blockquote><p>Cross-topic preview.</p></blockquote></aside><p>Reply body.</p>',
-              created_at: '2026-07-31T00:02:00.000Z'
-            }
+            streamPost({ id: 1, floor: 7 }, 'local', '<p>Wrong local floor.</p>', '2026-07-31T00:00:00.000Z'),
+            streamPost(
+              { id: 2, floor: 8 },
+              'bob',
+              '<aside data-post="7" class="quote" data-topic="2679944" data-username="alice"><div class="title"><div class="quote-title__text-content"><a href="https://linux.do/t/topic/2679944/7">Referenced topic</a></div></div><blockquote><p>Cross-topic preview.</p></blockquote></aside><p>Reply body.</p>',
+              '2026-07-31T00:02:00.000Z'
+            )
           ]
         }
       })
@@ -1701,31 +1609,15 @@ describe('Android local sources', () => {
     const quoteHtml =
       '<aside data-post="1" class="quote" data-topic="911"><div class="title"><img alt="" width="24" height="24" src="https://cdn.ldstatic.com/user_avatar/linux.do/alice/48/1.png" class="avatar"><div class="quote-title__text-content"><a href="https://linux.do/t/topic/911/1">Quoted topic</a></div></div><blockquote><p>Original text</p></blockquote></aside>';
     const fetcher = vi.fn(async () =>
-      jsonResponse({
-        id: 911,
-        title: 'linux.do quoted author avatar',
-        created_at: '2026-05-20T00:00:00.000Z',
-        posts_count: 2,
-        post_stream: {
-          stream: [1, 2],
-          posts: [
-            {
-              id: 1,
-              post_number: 1,
-              username: 'alice',
-              cooked: `${quoteHtml}<p>body</p>`,
-              created_at: '2026-05-20T00:00:00.000Z'
-            },
-            {
-              id: 2,
-              post_number: 2,
-              username: 'bob',
-              cooked: `${quoteHtml}<p>Reply</p>`,
-              created_at: '2026-05-20T00:02:00.000Z'
-            }
-          ]
-        }
-      })
+      topicResponse(
+        911,
+        'linux.do quoted author avatar',
+        [1, 2],
+        [
+          streamPost({ id: 1, floor: 1 }, 'alice', `${quoteHtml}<p>body</p>`),
+          streamPost({ id: 2, floor: 2 }, 'bob', `${quoteHtml}<p>Reply</p>`, '2026-05-20T00:02:00.000Z')
+        ]
+      )
     );
 
     const topic = await getTopic({ source: 'linuxdo', id: '911', fetcher });
@@ -1758,13 +1650,14 @@ describe('Android local sources', () => {
         const postIds = url.searchParams.getAll('post_ids[]');
         return jsonResponse({
           post_stream: {
-            posts: postIds.map((id) => ({
-              id: Number(id),
-              post_number: Number(id),
-              username: `reply ${id}`,
-              cooked: `<p>${id}</p>`,
-              created_at: `2026-05-20T00:0${id}:00.000Z`
-            }))
+            posts: postIds.map((id) =>
+              streamPost(
+                { id: Number(id), floor: Number(id) },
+                `reply ${id}`,
+                `<p>${id}</p>`,
+                `2026-05-20T00:0${id}:00.000Z`
+              )
+            )
           }
         });
       }
@@ -1777,8 +1670,8 @@ describe('Android local sources', () => {
         post_stream: {
           stream: topicJsonCalls === 1 ? [1, 2] : [1, 2, 3],
           posts: [
-            { id: 1, post_number: 1, username: 'alice', cooked: '<p>body</p>', created_at: '2026-05-20T00:00:00.000Z' },
-            { id: 2, post_number: 2, username: 'reply 2', cooked: '<p>2</p>', created_at: '2026-05-20T00:02:00.000Z' }
+            streamPost({ id: 1, floor: 1 }, 'alice', '<p>body</p>'),
+            streamPost({ id: 2, floor: 2 }, 'reply 2', '<p>2</p>', '2026-05-20T00:02:00.000Z')
           ]
         }
       });
@@ -1937,20 +1830,8 @@ describe('Android local sources', () => {
         post_stream: {
           stream: [2001, 2002, 2003],
           posts: [
-            {
-              id: 2001,
-              post_number: 1,
-              username: 'alice',
-              cooked: '<p>topic</p>',
-              created_at: '2026-05-20T00:00:00.000Z'
-            },
-            {
-              id: 2002,
-              post_number: 2,
-              username: 'bob',
-              cooked: '<p>visible reply</p>',
-              created_at: '2026-05-20T00:01:00.000Z'
-            },
+            streamPost({ id: 2001, floor: 1 }, 'alice', '<p>topic</p>'),
+            streamPost({ id: 2002, floor: 2 }, 'bob', '<p>visible reply</p>', '2026-05-20T00:01:00.000Z'),
             {
               id: 2003,
               post_number: 3,
@@ -2001,12 +1882,7 @@ describe('Android local sources', () => {
     const fetcher = routeFetcher([
       ['linux.do/session/csrf.json', jsonResponse({ csrf: 'csrf-token' })],
       ['linux.do/search?', jsonResponse({ topics: [], posts: [] })],
-      [
-        /.*/,
-        (input) => {
-          throw new Error(`unexpected ${input}`);
-        }
-      ]
+      unexpectedRoute()
     ]);
 
     const search = await searchTopics({
@@ -2031,14 +1907,9 @@ describe('Android local sources', () => {
       expect(url.searchParams.has('type_filter')).toBe(false);
       return jsonResponse({
         grouped_search_result: { more_full_page_results: false },
-        topics: [501, 502, 503].map((id) => ({
-          id,
-          title: `linux result ${id} keyword`,
-          slug: `linux-result-${id}`,
-          created_at: '2026-05-21T00:00:00.000Z',
-          bumped_at: '2026-05-21T00:00:00.000Z',
-          posts_count: 1
-        })),
+        topics: [501, 502, 503].map((id) =>
+          singlePostTopic(id, `linux result ${id} keyword`, `linux-result-${id}`, '2026-05-21T00:00:00.000Z')
+        ),
         posts: [501, 502, 503].map((id) => ({
           id: id + 1000,
           topic_id: id,
@@ -2148,14 +2019,12 @@ describe('Android local sources', () => {
         jsonResponse({
           grouped_search_result: { more_full_page_results: false },
           topics: [
-            {
-              id: 506,
-              title: 'cf-turnstile integration notes',
-              slug: 'cf-turnstile-integration-notes',
-              created_at: '2026-05-21T00:00:00.000Z',
-              bumped_at: '2026-05-21T00:00:00.000Z',
-              posts_count: 1
-            }
+            singlePostTopic(
+              506,
+              'cf-turnstile integration notes',
+              'cf-turnstile-integration-notes',
+              '2026-05-21T00:00:00.000Z'
+            )
           ],
           posts: [
             {
@@ -2276,33 +2145,19 @@ describe('Android local sources', () => {
         jsonResponse({
           grouped_search_result: { more_full_page_results: false },
           topics: [
-            {
-              id: 901,
-              title: '国产安卓手机免root跳过原生esim认证申请giffgaff卡',
-              slug: 'android-esim-giffgaff',
-              created_at: '2026-05-21T00:00:00.000Z',
-              bumped_at: '2026-05-21T00:00:00.000Z',
-              posts_count: 1
-            },
-            {
-              id: 902,
-              title: '怎么把别的手机收的短信转发到我的手机上？',
-              slug: 'sms-forward',
-              created_at: '2026-05-20T00:00:00.000Z',
-              bumped_at: '2026-05-20T00:00:00.000Z',
-              posts_count: 1
-            }
+            singlePostTopic(
+              901,
+              '国产安卓手机免root跳过原生esim认证申请giffgaff卡',
+              'android-esim-giffgaff',
+              '2026-05-21T00:00:00.000Z'
+            ),
+            singlePostTopic(902, '怎么把别的手机收的短信转发到我的手机上？', 'sms-forward', '2026-05-20T00:00:00.000Z')
           ],
           posts: [{ topic_id: 902, blurb: '官方搜索认为这个话题相关。' }],
           users: []
         })
       ],
-      [
-        /.*/,
-        (input) => {
-          throw new Error(`unexpected ${input}`);
-        }
-      ]
+      unexpectedRoute()
     ]);
 
     const search = await searchTopics({
@@ -2326,16 +2181,7 @@ describe('Android local sources', () => {
       expect(url.searchParams.get('page')).toBe('1');
       expect(url.searchParams.has('type_filter')).toBe(false);
       return jsonResponse({
-        topics: [
-          {
-            id: 605,
-            title: 'linux latest keyword',
-            slug: 'linux-latest-keyword',
-            created_at: '2026-05-21T00:00:00.000Z',
-            bumped_at: '2026-05-21T00:00:00.000Z',
-            posts_count: 1
-          }
-        ],
+        topics: [singlePostTopic(605, 'linux latest keyword', 'linux-latest-keyword', '2026-05-21T00:00:00.000Z')],
         users: []
       });
     });
@@ -2397,12 +2243,7 @@ describe('Android local sources', () => {
           ]
         })
       ],
-      [
-        /.*/,
-        (input) => {
-          throw new Error(`unexpected ${input}`);
-        }
-      ]
+      unexpectedRoute()
     ]);
 
     const search = await searchTopics({
@@ -2434,24 +2275,12 @@ describe('Android local sources', () => {
               bumped_at: '2026-05-28T00:00:00.000Z',
               posts_count: 1
             },
-            {
-              id: 802,
-              title: 'linux newer keyword',
-              slug: 'linux-newer-keyword',
-              created_at: '2026-05-22T00:00:00.000Z',
-              bumped_at: '2026-05-22T00:00:00.000Z',
-              posts_count: 1
-            }
+            singlePostTopic(802, 'linux newer keyword', 'linux-newer-keyword', '2026-05-22T00:00:00.000Z')
           ],
           users: []
         })
       ],
-      [
-        /.*/,
-        (input) => {
-          throw new Error(`unexpected ${input}`);
-        }
-      ]
+      unexpectedRoute()
     ]);
 
     const search = await searchTopics({
@@ -2471,14 +2300,7 @@ describe('Android local sources', () => {
         '/search?',
         jsonResponse({
           topics: [
-            {
-              id: 601,
-              title: 'linux logged in keyword',
-              slug: 'linux-logged-in-keyword',
-              created_at: '2026-05-21T00:00:00.000Z',
-              bumped_at: '2026-05-21T00:00:00.000Z',
-              posts_count: 1
-            }
+            singlePostTopic(601, 'linux logged in keyword', 'linux-logged-in-keyword', '2026-05-21T00:00:00.000Z')
           ],
           users: []
         })

@@ -55,10 +55,7 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
     shortcutPressed: { backgroundColor: theme.primarySoft },
     libraryShortcutLabel: {
       flexShrink: 1,
-      color: theme.ink,
-      fontFamily: ui.fontFamily,
-      ...textSizeStyle(ui.size(14)),
-      fontWeight: '500'
+      ...ui.weightedText('500', theme.ink, 14)
     },
     input: {
       minHeight: 48
@@ -73,10 +70,7 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
       ...textSizeStyle(ui.size(15)),
       fontWeight: '600'
     },
-    menuLabel: {
-      ...ui.text(theme.ink, 15),
-      fontWeight: '500'
-    },
+    menuLabel: ui.weightedText('500', theme.ink, 15),
     meta: ui.text(theme.muted, 12, 17),
     searchFilterBody: {
       flexGrow: 0
@@ -183,12 +177,7 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
     },
     updateIntegratedActionText: {
       flexShrink: 1,
-      color: theme.ink,
-      fontFamily: ui.fontFamily,
-      fontSize: ui.size(14),
-      fontWeight: '600',
-      includeFontPadding: false,
-      lineHeight: ui.size(20)
+      ...ui.weightedText('600', theme.ink, 14, 20)
     },
     updateIntegratedRight: {
       alignItems: 'flex-end',
@@ -198,22 +187,13 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
     updateProgressPercent: {
       flexShrink: 0,
       textAlign: 'right',
-      includeFontPadding: false,
-      color: theme.ink,
-      fontFamily: ui.fontFamily,
-      fontSize: ui.size(14),
-      fontWeight: '600',
-      lineHeight: ui.size(19),
+      ...ui.weightedText('600', theme.ink, 14, 19),
       fontVariant: ['tabular-nums']
     },
     updateProgressMeta: {
       flexShrink: 1,
       textAlign: 'right',
-      includeFontPadding: false,
-      color: alphaColor(theme.ink, 0.9),
-      fontFamily: ui.fontFamily,
-      fontSize: ui.size(11),
-      lineHeight: ui.size(16),
+      ...ui.text(alphaColor(theme.ink, 0.9), 11, 16),
       fontVariant: ['tabular-nums']
     },
     backupActions: {
@@ -229,8 +209,7 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
       paddingTop: 12
     },
     appearanceGroupLabel: {
-      ...ui.text(theme.dark ? theme.primary : theme.primaryStrong, 13, 18),
-      fontWeight: '600',
+      ...ui.weightedText('600', theme.dark ? theme.primary : theme.primaryStrong, 13, 18),
       marginBottom: 2
     },
     appearanceChoiceRow: {
@@ -247,8 +226,7 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
     appearanceSwitch: { minWidth: 48, minHeight: 48 },
     appearanceSettingLabel: {
       flexShrink: 1,
-      ...ui.text(theme.ink, 14, 20),
-      fontWeight: '500'
+      ...ui.weightedText('500', theme.ink, 14, 20)
     },
     appearanceFontField: {
       flex: 1,
@@ -321,8 +299,7 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
       minHeight: 26
     },
     appearanceFontScaleValue: {
-      ...ui.text(theme.dark ? theme.primary : theme.primaryStrong, 13, 18),
-      fontWeight: '600',
+      ...ui.weightedText('600', theme.dark ? theme.primary : theme.primaryStrong, 13, 18),
       fontVariant: ['tabular-nums']
     },
     appearanceSliderRow: {

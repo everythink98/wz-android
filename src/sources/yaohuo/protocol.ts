@@ -30,23 +30,22 @@ export function isYaohuoLoginRedirect(response: Response, requestUrl: string) {
 export const YAOHUO_BBS_REFERER = `${YAOHUO_BASE_URL}/bbs/`;
 
 function normalizeYaohuoUrl(url: URL) {
-  url.hostname = 'www.yaohuo.me';
+  if (url.hostname !== 'www.yaohuo.me') url.hostname = 'www.yaohuo.me';
   return url.toString();
 }
 
-export function isYaohuoRequestUrl(url: string, baseUrl = YAOHUO_BASE_URL) {
+function parseYaohuoRequestUrl(url: string, baseUrl = YAOHUO_BASE_URL) {
   try {
     const parsed = new URL(url, baseUrl);
-    return (
-      parsed.protocol === 'https:' &&
-      !parsed.port &&
-      !parsed.username &&
-      !parsed.password &&
-      isYaohuoContentHost(parsed.hostname)
-    );
+    if (parsed.protocol !== 'https:' || parsed.port || parsed.username || parsed.password) return;
+    return isYaohuoContentHost(parsed.hostname) ? parsed : undefined;
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+export function isYaohuoRequestUrl(url: string, baseUrl = YAOHUO_BASE_URL) {
+  return Boolean(parseYaohuoRequestUrl(url, baseUrl));
 }
 
 export function requireYaohuoRequestUrl(url: string, baseUrl = YAOHUO_BASE_URL) {
@@ -62,9 +61,12 @@ export function requireYaohuoRequestUrl(url: string, baseUrl = YAOHUO_BASE_URL) 
 }
 
 export function extractYaohuoTopicParts(href?: string) {
-  const url = absoluteUrl(href, YAOHUO_BASE_URL);
-  if (url && isYaohuoRequestUrl(url)) {
-    const parsed = new URL(url);
+  const url =
+    typeof href === 'string' && /^\/[\w-]+(?:[/.][\w-]+)*(?:\?\w+=\w+(?:&\w+=\w+)*)?$/.test(href)
+      ? href
+      : absoluteUrl(href, YAOHUO_BASE_URL);
+  const parsed = url && parseYaohuoRequestUrl(url);
+  if (parsed) {
     const id =
       parsed.pathname.match(/^\/bbs-(\d+)\.html$/i)?.[1] ||
       (/^\/(?:bbs\/)?(?:book_view|book_re|view)\.aspx$/i.test(parsed.pathname) && queryValue(parsed, 'id'));
@@ -81,15 +83,18 @@ export function yaohuoUserUrl(id: string) {
 }
 
 export function yaohuoBoardFromListLink(href: string, baseUrl = YAOHUO_BASE_URL) {
-  if (!isYaohuoRequestUrl(href, baseUrl)) return undefined;
-  const url = new URL(href, baseUrl);
+  const url = parseYaohuoRequestUrl(href, baseUrl);
+  if (!url) return;
   const id = queryValue(url, 'classid');
   return /^\/bbs\/book_list\.aspx$/i.test(url.pathname) && /^[1-9]\d*$/.test(id) ? id : undefined;
 }
 
 export function extractYaohuoUserIdFromHref(href?: string) {
-  if (!href || !isYaohuoRequestUrl(href)) return;
-  const url = new URL(href.replace(/&amp;/gi, '&'), YAOHUO_BASE_URL);
+  if (!href) return;
+  const parsed = parseYaohuoRequestUrl(href);
+  if (!parsed) return;
+  const decoded = href.replace(/&amp;/gi, '&');
+  const url = decoded === href ? parsed : new URL(decoded, YAOHUO_BASE_URL);
   const profile = url.pathname.match(/^\/(?:bbs\/)?userinfo(?:\.aspx)?(?:\/([1-9]\d*))?\/?$/i);
   if (!profile) return;
   const ids = new Set(

@@ -17,21 +17,8 @@ import {
   type PendingLinuxDoOtpAuth
 } from './accountSessionStore';
 
-vi.mock('@react-native-async-storage/async-storage', () => {
-  const store = new Map<string, string>();
-  return {
-    default: {
-      getItem: vi.fn(async (key: string) => store.get(key) ?? null),
-      setItem: vi.fn(async (key: string, value: string) => {
-        store.set(key, value);
-      }),
-      removeItem: vi.fn(async (key: string) => {
-        store.delete(key);
-      }),
-      __store: store
-    }
-  };
-});
+const { memoryAsyncStorage } = await vi.hoisted(() => import('../../../tests/helpers/storageMocks'));
+vi.mock('@react-native-async-storage/async-storage', memoryAsyncStorage);
 
 const asyncStorage = AsyncStorage as typeof AsyncStorage & { __store: Map<string, string> };
 

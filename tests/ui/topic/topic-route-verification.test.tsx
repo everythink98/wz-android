@@ -1,3 +1,4 @@
+import { linuxDoWebViewMessage } from '../../helpers/linuxDoWebViewMessage';
 import { seedLinuxDoAccount } from '../seedLinuxDoAccount';
 import { settleLocalIdentityRestore } from '../settleLocalIdentityRestore';
 import type { ComponentProps } from 'react';
@@ -472,33 +473,29 @@ async function returnToForum(view: Awaited<ReturnType<typeof mount>>['view']) {
   await waitFor(() => expect(view.getByTestId('verification-webview')).toBeTruthy());
   const challenge = view.getByTestId('verification-webview');
   await fireEvent(challenge, 'loadStart', { nativeEvent: { url: 'https://cdk.linux.do/login', loading: true } });
-  await fireEvent(challenge, 'message', {
-    nativeEvent: {
-      url: 'https://cdk.linux.do',
-      data: JSON.stringify({
-        type: 'linuxdo-webview',
-        documentKey: 'https://cdk.linux.do/login:1234',
-        hasChallengeMarker: false
-      })
-    }
-  });
+  await fireEvent(
+    challenge,
+    'message',
+    linuxDoWebViewMessage('https://cdk.linux.do', {
+      documentKey: 'https://cdk.linux.do/login:1234',
+      hasChallengeMarker: false
+    })
+  );
   await waitFor(() =>
     expect(view.getByTestId('verification-webview').props.source.uri).toBe('https://linux.do/latest')
   );
   const observe = (hasSessionInitialization: boolean) =>
-    fireEvent(view.getByTestId('verification-webview'), 'message', {
-      nativeEvent: {
-        url: 'https://linux.do',
-        data: JSON.stringify({
-          type: 'linuxdo-webview',
-          documentKey: 'https://linux.do/latest:1235',
-          userAgent: 'Saved fixture browser UA',
-          status: 'logged-in',
-          hasChallengeMarker: false,
-          hasSessionInitialization
-        })
-      }
-    });
+    fireEvent(
+      view.getByTestId('verification-webview'),
+      'message',
+      linuxDoWebViewMessage('https://linux.do', {
+        documentKey: 'https://linux.do/latest:1235',
+        userAgent: 'Saved fixture browser UA',
+        status: 'logged-in',
+        hasChallengeMarker: false,
+        hasSessionInitialization
+      })
+    );
   await observe(false);
   return () => observe(true);
 }

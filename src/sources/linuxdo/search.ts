@@ -7,6 +7,7 @@ import type {
   SearchTopic
 } from '@/domain/forum/models';
 import { isRecord, recordText, textContentFromHtml, textExcerptFromPlainText } from '@/domain/forum/html';
+import { stripDiscourseCalloutMarkersFromExcerpt } from '@/domain/forum/callouts';
 import {
   annotateSourceDiagnosticSummary,
   sourceDiagnosticSummary
@@ -18,7 +19,6 @@ import {
   discourseUserOptions,
   discourseUsersById
 } from '@/sources/discourse/model';
-import { stripDiscourseCalloutMarkersFromExcerpt } from '@/sources/discourse/content';
 import { LINUXDO_BASE_URL as BASE_URL, linuxDoAvatarUrl as avatarUrl, linuxDoRequestError } from './protocol';
 import {
   categoryMapForTopics,
@@ -127,24 +127,23 @@ async function topicsFromLinuxDoSearchData(
   }
   const categoryMap = await categoryMapForTopics(data, rows, options);
   const rawItems = rows.map<SearchTopic | null>((topic) => {
-    const post = isRecord(topic) ? postsByTopicId.get(String(topic.id)) : undefined;
+    if (!isRecord(topic)) return null;
+    const post = postsByTopicId.get(String(topic.id));
     const postNumber = Number(post?.post_number);
-    const authorData =
-      (isRecord(topic) ? discourseOriginalPoster(topic, users) : undefined) || (postNumber === 1 ? post : undefined);
-    const normalized = normalizeTopic(topic, categoryMap, authorData);
+    const authorData = discourseOriginalPoster(topic, users) || (postNumber === 1 ? post : undefined);
+    const blurb = typeof post?.blurb === 'string' && post.blurb.trim() ? post.blurb : '';
+    // A search blurb uses the same HTML conversion as a topic excerpt.
+    const useBlurb = blurb && (topic.excerpt == null || typeof topic.excerpt === 'string');
+    const normalized = normalizeTopic(useBlurb ? { ...topic, excerpt: blurb } : topic, categoryMap, authorData);
     if (!normalized) return null;
-
-    const matchedReply = postNumber > 1 ? post : undefined;
-    const author = matchedReply ? discourseDisplayName(matchedReply) || recordText(matchedReply, 'username') : '';
-    const authorAvatar = avatarUrl(matchedReply?.avatar_template);
-    const rawBlurb = typeof post?.blurb === 'string' && post.blurb.trim() ? post.blurb : '';
-    return {
-      ...normalized,
-      excerpt: rawBlurb
-        ? textExcerptFromPlainText(stripDiscourseCalloutMarkersFromExcerpt(textContentFromHtml(rawBlurb)))
-        : textExcerptFromPlainText(stripDiscourseCalloutMarkersFromExcerpt(normalized.excerpt || '')),
-      ...(author || authorAvatar ? { matchedReplyAuthor: { author, authorAvatar } } : {})
-    };
+    if (!useBlurb)
+      normalized.excerpt = textExcerptFromPlainText(
+        stripDiscourseCalloutMarkersFromExcerpt(blurb ? textContentFromHtml(blurb) : normalized.excerpt)
+      );
+    if (!post || !(postNumber > 1)) return normalized;
+    const author = discourseDisplayName(post) || recordText(post, 'username');
+    const authorAvatar = avatarUrl(post.avatar_template);
+    return author || authorAvatar ? { ...normalized, matchedReplyAuthor: { author, authorAvatar } } : normalized;
   });
   const items = rawItems.filter((topic): topic is SearchTopic => topic !== null);
   const result = { items, rawItems, hasMore };

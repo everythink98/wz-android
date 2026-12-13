@@ -2,6 +2,7 @@ import { nativeHostMocks } from '../nativeHostMocks';
 import { authenticatedReadPlan, projectTestAccountSessions } from '../../helpers/accountSessions';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, fireEvent, render, waitFor, within } from '../render';
+import { actResolveAndWait } from '../../helpers/actAndWait';
 import { renderHook as renderNativeHook } from '@testing-library/react-native';
 import { useDiagnosticLogController } from '@/features/more/useDiagnosticLogController';
 import { useReaderRuntime } from '@/app/useReaderRuntime';
@@ -388,6 +389,16 @@ function MoreScreen(props: ComponentProps<typeof MoreScreenView>) {
       />
     </QueryClientProvider>
   );
+}
+
+function initialSourceOrder() {
+  return ['v2ex', 'linuxdo', 'nodeseek', 'yaohuo'] as const;
+}
+
+function measureSourceRow(view: Awaited<ReturnType<typeof render>>, source: string, index: number) {
+  return fireEvent(view.getByTestId(`content-source-row-${source}`), 'layout', {
+    nativeEvent: { layout: { height: 56, width: 300, x: 0, y: index * 56 } }
+  });
 }
 
 async function renderPersistedContentSources(failFirst = false) {
@@ -1122,10 +1133,7 @@ describe('More screen state and actions', () => {
         expect(await view.findByText('通过链接打开的主题')).toBeVisible();
         expect(runtime.notify).not.toHaveBeenCalledWith('诊断日志已生成');
       } finally {
-        await act(async () => {
-          settled.resolve();
-          await exportPress;
-        });
+        await actResolveAndWait(settled, () => exportPress);
       }
       expect(runtime.notify).toHaveBeenCalledWith('诊断日志已生成');
       expect(exportLog).toHaveBeenCalledTimes(1);
@@ -1806,7 +1814,7 @@ describe('More screen state and actions', () => {
       getLinuxDoCreditAccount: getBalance
     };
     const view = await render(<MoreScreen {...props} />);
-    await fireEvent.press(view.getByLabelText('刷新账号'));
+    await fireEvent.press(await view.findByLabelText('刷新账号'));
     await fireEvent.press(view.getByTestId('account-site-linuxdo'));
     await waitFor(() => expect(getBalance).toHaveBeenCalledTimes(1));
     await act(async () => check.resolve());
@@ -2912,11 +2920,7 @@ describe('More screen state and actions', () => {
     const view = await render(<MoreScreen {...moreProps({ utilities: { settings: { update: updateSettings } } })} />);
     await fireEvent.press(view.getByLabelText('展开内容源'));
 
-    for (const [index, source] of ['v2ex', 'linuxdo', 'nodeseek', 'yaohuo'].entries()) {
-      await fireEvent(view.getByTestId(`content-source-row-${source}`), 'layout', {
-        nativeEvent: { layout: { height: 56, width: 300, x: 0, y: index * 56 } }
-      });
-    }
+    for (const [index, source] of initialSourceOrder().entries()) await measureSourceRow(view, source, index);
     const handle = view.getByLabelText('拖动排序：V2EX，第 1 项，共 4 项');
     const restingStyle = StyleSheet.flatten(view.getByTestId('content-source-row-v2ex').props.style);
     expect(handle.props.gestureEnabled).toBe(true);
@@ -3006,11 +3010,7 @@ describe('More screen state and actions', () => {
     const view = await render(<MoreScreen {...props} />);
     await fireEvent.press(view.getByLabelText('展开内容源'));
 
-    for (const [index, source] of ['v2ex', 'linuxdo', 'nodeseek', 'yaohuo'].entries()) {
-      await fireEvent(view.getByTestId(`content-source-row-${source}`), 'layout', {
-        nativeEvent: { layout: { height: 56, width: 300, x: 0, y: index * 56 } }
-      });
-    }
+    for (const [index, source] of initialSourceOrder().entries()) await measureSourceRow(view, source, index);
     const v2exHost = view.getByTestId('content-source-row-v2ex');
     const linuxDoHost = view.getByTestId('content-source-row-linuxdo');
     const handle = view.getByLabelText('拖动排序：V2EX，第 1 项，共 4 项');
@@ -3151,11 +3151,7 @@ describe('More screen state and actions', () => {
       <MoreScreen {...moreProps({ utilities: { settings: { update: updateSettings } } })} contentSourcesExpanded />
     );
     await act(async () => undefined);
-    for (const [index, source] of ['v2ex', 'linuxdo', 'nodeseek', 'yaohuo'].entries()) {
-      await fireEvent(view.getByTestId(`content-source-row-${source}`), 'layout', {
-        nativeEvent: { layout: { height: 56, width: 300, x: 0, y: index * 56 } }
-      });
-    }
+    for (const [index, source] of initialSourceOrder().entries()) await measureSourceRow(view, source, index);
 
     await view.rerender(
       <MoreScreen
@@ -3209,9 +3205,7 @@ describe('More screen state and actions', () => {
     );
     const view = await render(renderOrder(order));
     const measure = async (source: string, index: number) => {
-      await fireEvent(view.getByTestId(`content-source-row-${source}`), 'layout', {
-        nativeEvent: { layout: { height: 56, width: 300, x: 0, y: index * 56 } }
-      });
+      await measureSourceRow(view, source, index);
     };
     for (const [index, preference] of order.entries()) await measure(preference.source, index);
     await act(async () => mockScreenReaderChangeListener?.(true));
@@ -3246,11 +3240,7 @@ describe('More screen state and actions', () => {
       <MoreScreen {...moreProps({ utilities: { settings: { update: updateSettings } } })} contentSourcesExpanded />
     );
     await act(async () => undefined);
-    for (const [index, source] of ['v2ex', 'linuxdo', 'nodeseek', 'yaohuo'].entries()) {
-      await fireEvent(view.getByTestId(`content-source-row-${source}`), 'layout', {
-        nativeEvent: { layout: { height: 56, width: 300, x: 0, y: index * 56 } }
-      });
-    }
+    for (const [index, source] of initialSourceOrder().entries()) await measureSourceRow(view, source, index);
     const handle = view.getByLabelText('拖动排序：V2EX，第 1 项，共 4 项');
     await act(async () => {
       handle.props.onGestureStart({ translationY: 0 });
@@ -3302,9 +3292,7 @@ describe('More screen state and actions', () => {
     }
 
     for (const [index, { source }] of reorderedContentSources.entries()) {
-      await fireEvent(view.getByTestId(`content-source-row-${source}`), 'layout', {
-        nativeEvent: { layout: { height: 56, width: 300, x: 0, y: index * 56 } }
-      });
+      await measureSourceRow(view, source, index);
     }
     const screenReaderHandle = view.getByLabelText('拖动排序：linux.do，第 1 项，共 4 项');
     await act(async () => {
@@ -3337,11 +3325,7 @@ describe('More screen state and actions', () => {
       <MoreScreen {...moreProps({ utilities: { settings: { update: updateSettings } } })} contentSourcesExpanded />
     );
     await act(async () => undefined);
-    for (const [index, source] of ['v2ex', 'linuxdo', 'nodeseek', 'yaohuo'].entries()) {
-      await fireEvent(view.getByTestId(`content-source-row-${source}`), 'layout', {
-        nativeEvent: { layout: { height: 56, width: 300, x: 0, y: index * 56 } }
-      });
-    }
+    for (const [index, source] of initialSourceOrder().entries()) await measureSourceRow(view, source, index);
 
     const handle = view.getByLabelText('拖动排序：V2EX，第 1 项，共 4 项');
     mockDeferScheduleOnRN = true;
@@ -3382,9 +3366,7 @@ describe('More screen state and actions', () => {
       const view = await render(screen('ready'));
       await act(async () => undefined);
       for (const [index, source] of ['v2ex', 'linuxdo', 'nodeseek', 'yaohuo'].entries()) {
-        await fireEvent(view.getByTestId(`content-source-row-${source}`), 'layout', {
-          nativeEvent: { layout: { height: 56, width: 300, x: 0, y: index * 56 } }
-        });
+        await measureSourceRow(view, source, index);
       }
       const label = '拖动排序：V2EX，第 1 项，共 4 项';
       const previous = view.getByLabelText(label).props;
@@ -3413,11 +3395,7 @@ describe('More screen state and actions', () => {
       <MoreScreen {...moreProps({ utilities: { settings: { update: updateSettings } } })} contentSourcesExpanded />
     );
     await act(async () => undefined);
-    for (const [index, source] of ['v2ex', 'linuxdo', 'nodeseek', 'yaohuo'].entries()) {
-      await fireEvent(view.getByTestId(`content-source-row-${source}`), 'layout', {
-        nativeEvent: { layout: { height: 56, width: 300, x: 0, y: index * 56 } }
-      });
-    }
+    for (const [index, source] of initialSourceOrder().entries()) await measureSourceRow(view, source, index);
 
     const handle = view.getByLabelText('拖动排序：V2EX，第 1 项，共 4 项');
     await act(async () => {

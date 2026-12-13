@@ -97,6 +97,19 @@ function requiredText(value: string, message: string) {
   return value;
 }
 
+function formRequest(method: 'POST' | 'PUT', path: string, params: URLSearchParams): DiscourseActionRequest {
+  return {
+    path,
+    method,
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: params.toString()
+  };
+}
+
+function deleteRequest(path: string): DiscourseActionRequest {
+  return { path, method: 'DELETE', headers: {}, body: undefined };
+}
+
 export function buildDiscourseActionRequest(action: DiscourseAction): DiscourseActionRequest {
   if (action.type === 'get-post')
     return { path: `/posts/${positiveInteger(action.postId, '帖子 id')}.json`, method: 'GET', headers: {} };
@@ -111,12 +124,11 @@ export function buildDiscourseActionRequest(action: DiscourseAction): DiscourseA
   if (action.type === 'create-boost') {
     const content = requiredText(action.content.trim(), '请输入加电内容');
     if (content.length > 1000) throw new Error('加电内容过长');
-    return {
-      path: `/discourse-boosts/posts/${positiveInteger(action.postId, '帖子 id')}/boosts.json`,
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ raw: content }).toString()
-    };
+    return formRequest(
+      'POST',
+      `/discourse-boosts/posts/${positiveInteger(action.postId, '帖子 id')}/boosts.json`,
+      new URLSearchParams({ raw: content })
+    );
   }
   if (action.type === 'delete-boost')
     return {
@@ -147,70 +159,43 @@ export function buildDiscourseActionRequest(action: DiscourseAction): DiscourseA
       poll_name: requiredText(action.pollName.trim(), '投票名称不正确')
     });
     optionIds.forEach((id) => params.append('options[]', id));
-    return {
-      path: '/polls/vote',
-      method: 'PUT',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: params.toString()
-    };
+    return formRequest('PUT', '/polls/vote', params);
   }
   if (action.type === 'set-bookmark') {
     if (!action.active) {
       if (!action.bookmarkId) {
         throw new Error('当前收藏缺少 id，刷新主题后再试。');
       }
-      return {
-        path: `/bookmarks/${positiveInteger(action.bookmarkId, '收藏 id')}.json`,
-        method: 'DELETE',
-        headers: {},
-        body: undefined
-      };
+      return deleteRequest(`/bookmarks/${positiveInteger(action.bookmarkId, '收藏 id')}.json`);
     }
-    return {
-      path: '/bookmarks.json',
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
+    return formRequest(
+      'POST',
+      '/bookmarks.json',
+      new URLSearchParams({
         bookmarkable_id: positiveInteger(action.targetId, '收藏对象 id'),
         bookmarkable_type: action.targetType
-      }).toString()
-    };
+      })
+    );
   }
   if (action.type === 'edit-post' || action.type === 'delete-post') {
     const postId = positiveInteger(action.postId, '回复 id');
     if (action.type === 'delete-post') {
-      return {
-        path: `/posts/${postId}.json`,
-        method: 'DELETE',
-        headers: {},
-        body: undefined
-      };
+      return deleteRequest(`/posts/${postId}.json`);
     }
-    return {
-      path: `/posts/${postId}.json`,
-      method: 'PUT',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
+    return formRequest(
+      'PUT',
+      `/posts/${postId}.json`,
+      new URLSearchParams({
         'post[raw]': requiredText(action.content, '请输入回复内容'),
         'post[original_text]': action.originalContent
-      }).toString()
-    };
+      })
+    );
   }
   if (action.type === 'set-like') {
     const postId = positiveInteger(action.postId, '帖子 id');
     return action.active
-      ? {
-          path: '/post_actions',
-          method: 'POST',
-          headers: { 'content-type': 'application/x-www-form-urlencoded' },
-          body: new URLSearchParams({ id: postId, post_action_type_id: '2' }).toString()
-        }
-      : {
-          path: `/post_actions/${postId}?post_action_type_id=2`,
-          method: 'DELETE',
-          headers: {},
-          body: undefined
-        };
+      ? formRequest('POST', '/post_actions', new URLSearchParams({ id: postId, post_action_type_id: '2' }))
+      : deleteRequest(`/post_actions/${postId}?post_action_type_id=2`);
   }
   const params = new URLSearchParams({
     topic_id: positiveInteger(action.topicId, '主题 id'),
@@ -219,12 +204,7 @@ export function buildDiscourseActionRequest(action: DiscourseAction): DiscourseA
   if (action.replyToPostNumber !== undefined) {
     params.set('reply_to_post_number', positiveInteger(action.replyToPostNumber, '楼层'));
   }
-  return {
-    path: '/posts.json',
-    method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: params.toString()
-  };
+  return formRequest('POST', '/posts.json', params);
 }
 
 function uploadMarkdownUrl(markdown: string) {

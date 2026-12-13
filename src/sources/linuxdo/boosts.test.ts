@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { withHtmlDecodedInputBudget } from '../../../tests/helpers/htmlWorkBudget';
 import { linuxDoBoostFields, linuxDoBoostFromData } from './boosts';
 
 const boost = {
@@ -26,6 +27,27 @@ describe('LinuxDo boost data', () => {
       })?.content
     ).toEqual([{ text: '保留' }, { text: ':bad:' }]);
   });
+
+  it('validates duplicate entries before keeping the first valid boost per ID', () => {
+    const invalid = { ...boost, user: { username: '\ud800' } };
+    const empty = { ...invalid, cooked: '' };
+    const duplicate = { ...boost, can_delete: false };
+    const result = linuxDoBoostFields({ boosts: [empty, boost, duplicate, { ...boost, id: 52 }, empty] });
+    expect(result.boosts?.map(({ id, canDelete }) => [id, canDelete])).toEqual([
+      [51, true],
+      [52, true]
+    ]);
+    expect(() => linuxDoBoostFields({ boosts: [boost, invalid] })).toThrow(URIError);
+  });
+
+  it('decodes each text run once while preserving entities and whitespace', () => {
+    const text = ' &amp; 合影 '.repeat(512);
+    const { result } = withHtmlDecodedInputBudget(text.length, () =>
+      linuxDoBoostFromData({ ...boost, cooked: `<p>${text}</p>` })
+    );
+    expect(result?.content).toEqual([{ text: ' & 合影 '.repeat(512) }]);
+  });
+
   it('keeps unknown and empty collections distinct and rejects ambiguous identities', () => {
     expect(linuxDoBoostFields({})).toEqual({});
     expect(linuxDoBoostFields({ boosts: [], can_boost: false })).toEqual({ boosts: [], canBoost: false });

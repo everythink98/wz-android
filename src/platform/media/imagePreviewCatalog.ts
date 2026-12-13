@@ -1,5 +1,6 @@
 import { isAllowedDataImageUrl } from '@/domain/forum/html';
 import {
+  activeForumImagePreviewUrl as activePreviewUrl,
   fallbackForumBodyImageSource,
   selectImageOriginalSource,
   forumImageAttributeValue as attributeValue,
@@ -75,34 +76,25 @@ const MAX_BODY_IMAGE_PIXEL_WIDTH = 2048;
 
 export function isPreviewableImageUrl(url: unknown): boolean {
   const clean = typeof url === 'string' ? url.trim() : '';
-  if (!clean) {
-    return false;
-  }
-  if (isInlineForumImageUrl(clean)) {
-    return false;
-  }
-  if (/^data:image\//i.test(clean)) {
-    return isAllowedDataImageUrl(clean);
-  }
-  if (/[/?&]api\/image-proxy(?:[/?#&=]|$)/i.test(clean) || /\/api\/image-proxy(?:[?#/]|$)/i.test(clean)) {
-    return true;
-  }
-  return /\.(?:apng|avif|bmp|gif|heic|heif|jpe?g|png|webp)(?:[?#].*)?$/i.test(clean);
+  if (!clean) return false;
+  const previewable = /^data:image\//i.test(clean)
+    ? isAllowedDataImageUrl(clean)
+    : /[/?&]api\/image-proxy(?:[/?#&=]|$)/i.test(clean) ||
+      /\.(?:apng|avif|bmp|gif|heic|heif|jpe?g|png|webp)(?:[?#].*)?$/i.test(clean);
+  return previewable && !isInlineForumImageUrl(clean);
 }
 
 export function pictureLinkOpensPreview(href: string, image: Record<string, string>, lightbox: boolean) {
-  if (!isAllowedActiveImageSource(normalizeImagePreviewUrl(href))) return false;
-  if (
+  const url = normalizeImagePreviewUrl(href);
+  const isHttp = isHttpOrHttpsUrl(url);
+  if (!isHttp && !isAllowedDataImageUrl(url)) return false;
+  return (
     lightbox ||
-    isPreviewableImageUrl(href) ||
     href === image.src ||
     href === image['data-src'] ||
-    href === selectImageOriginalSource(image)
-  )
-    return true;
-  return (
-    parseSrcsetCandidates(image.srcset || '').some((candidate) => srcsetUrl(candidate) === href) &&
-    isAllowedPreviewImageSource(href)
+    isPreviewableImageUrl(href) ||
+    href === selectImageOriginalSource(image) ||
+    (isHttp && parseSrcsetCandidates(image.srcset || '').some((candidate) => srcsetUrl(candidate) === href))
   );
 }
 
@@ -142,15 +134,21 @@ function imagePreviewEntryFromDescriptor(
   const dataOriginal = previewSource(descriptor.dataOriginal);
   const originalSource = previewSource(descriptor.originalSource);
   const lightboxOriginal = previewSource(descriptor.lightboxOriginal);
-  const responsive = previewSource(selectResponsiveSrcsetImageUrlFromCandidates(candidates, contentWidth, pixelRatio));
-  const displayUri = responsive || source || dataSource || dataOriginal || originalSource || lightboxOriginal;
+  const responsive = selectResponsiveSrcsetImageUrlFromCandidates(candidates, contentWidth, pixelRatio);
+  const displayUri =
+    previewSource(responsive) || source || dataSource || dataOriginal || originalSource || lightboxOriginal;
   const originalUri =
     lightboxOriginal || originalSource || dataOriginal || bestPreviewSource(candidates) || dataSource || displayUri;
   if (!originalUri) return null;
   const aliases = new Set([displayUri || originalUri, originalUri, lightboxOriginal, originalSource]);
   for (const candidate of candidates) {
-    const url = srcsetUrl(candidate);
-    if (!aliases.has(url) && isAllowedPreviewImageSource(url)) aliases.add(previewSource(url));
+    const raw = srcsetUrl(candidate);
+    if (aliases.has(raw)) continue;
+    const url = previewSource(raw);
+    if (!url) continue;
+    // A responsive selection already validated every HTTP candidate. Invalid sets still need individual checks.
+    const http = responsive ? /^https?:/i.test(url) : isHttpOrHttpsUrl(url);
+    if (http || isPreviewableImageUrl(url)) aliases.add(url);
   }
   aliases.add(dataOriginal).add(dataSource).add(source);
   aliases.delete('');
@@ -171,31 +169,44 @@ export function projectImagePreviewCatalog(
   prepared: PreparedImagePreviewCatalog,
   mediaContext?: ForumMediaRequestContext
 ): ImagePreviewCatalog {
-  const itemIndexBySourceUrl = new Map<string, number>();
+  type Policy = ImagePreviewItem['referrerPolicy'];
+  type Position = { original?: number; alias?: number };
+  type UrlEntry = Position & { policy: Policy; variants?: Map<Policy, Position> };
   const items: ImagePreviewItem[] = [];
-  const itemIndexByOriginalUri = new Map<string, number>();
-  const requestIdentityCache = new Map<string, string>();
+  const byUrl = new Map<string, UrlEntry>();
   const referrerForUrl = mediaContext?.referrer ? createImageRequestReferrerResolver(mediaContext) : undefined;
-  const requestIdentity = (url: string, referrerPolicy?: MediaReferrerPolicy) =>
-    referrerForUrl ? `${url}\u0000referrer:${referrerForUrl(url, referrerPolicy) || 'none'}` : url;
-  const registerIdentity = (url: string, referrerPolicy?: MediaReferrerPolicy) => {
-    if (!referrerForUrl) return url;
-    const key = `${url}\u0000${referrerPolicy || ''}`;
-    const cached = requestIdentityCache.get(key);
-    if (cached) return cached;
-    const identity = requestIdentity(url, referrerPolicy);
-    requestIdentityCache.set(key, identity);
-    return identity;
-  };
+  // Only compare effective Referers when the same URL occurs under different policies.
+  function position(url: string, policy: Policy, register = false): Position {
+    const first = byUrl.get(url);
+    if (!first) {
+      const fresh = { policy, original: undefined, alias: undefined };
+      if (register) byUrl.set(url, fresh);
+      return fresh;
+    }
+    if (!referrerForUrl || first.policy === policy) return first;
+    const known = first.variants?.get(policy);
+    if (known) return known;
+    const policies = first.variants ?? new Map<Policy, Position>([[first.policy, first]]);
+    const referrer = referrerForUrl(url, policy);
+    let found: Position = {};
+    for (const [other, index] of policies) {
+      if (referrerForUrl(url, other) === referrer) {
+        found = index;
+        break;
+      }
+    }
+    if (register) first.variants = policies.set(policy, found);
+    return found;
+  }
   for (const { entry } of prepared.entries) {
     if (!entry) continue;
     const { aliases, item } = entry;
     linkDiagnosticRefs('media', aliases);
-    const originalIdentity = registerIdentity(item.originalUri, item.referrerPolicy);
-    let itemIndex = itemIndexByOriginalUri.get(originalIdentity);
+    const location = position(item.originalUri, item.referrerPolicy, true);
+    let itemIndex = location.original;
     if (itemIndex === undefined) {
       itemIndex = items.length;
-      itemIndexByOriginalUri.set(originalIdentity, itemIndex);
+      location.original = itemIndex;
       items.push({ ...item });
     } else if (
       items[itemIndex].readingOrigin?.topicId !== item.readingOrigin?.topicId ||
@@ -205,15 +216,14 @@ export function projectImagePreviewCatalog(
       items[itemIndex].readingOrigin = undefined;
     }
     for (const url of aliases) {
-      if (url !== item.originalUri) itemIndexBySourceUrl.set(registerIdentity(url, item.referrerPolicy), itemIndex);
+      if (url !== item.originalUri) position(url, item.referrerPolicy, true).alias = itemIndex;
     }
   }
   return {
     items,
     indexForUrl: (url, policy, originalUri) => {
-      if (originalUri) return itemIndexByOriginalUri.get(requestIdentity(originalUri, policy));
-      const identity = requestIdentity(url, policy);
-      return itemIndexByOriginalUri.get(identity) ?? itemIndexBySourceUrl.get(identity);
+      const index = position(originalUri || url, policy);
+      return index.original ?? (originalUri ? undefined : index.alias);
     },
     ...(mediaContext?.referrer ? { referrer: mediaContext.referrer } : {})
   };
@@ -229,10 +239,15 @@ export function imagePreviewListFromCatalog(
 ): ImagePreviewList {
   const tapped = normalizeImagePreviewUrl(tappedUrl);
   const referrerPolicy = normalizeMediaReferrerPolicy(tappedReferrerPolicy);
-  const original = normalizeImagePreviewUrl(knownOriginalUri || '');
-  const originalUri = isAllowedActiveImageSource(original) && !isInlineForumImageUrl(original) ? original : undefined;
+  const original = knownOriginalUri && normalizeImagePreviewUrl(knownOriginalUri);
+  const tappedUri = activePreviewUrl(tapped);
+  const originalUri = original === tapped ? tappedUri : activePreviewUrl(original);
   const index = catalog.indexForUrl(tapped, referrerPolicy, originalUri);
-  const tappedUri = isAllowedActiveImageSource(tapped) && !isInlineForumImageUrl(tapped) ? tapped : '';
+
+  const scope = { contentSource, ...(catalog.referrer ? { referrer: catalog.referrer } : {}) };
+  const items = catalog.items;
+  if (!tappedUri) return { ...scope, items: index === undefined ? [] : items, index: index ?? 0 };
+
   const displaySize =
     tappedDisplaySize &&
     Number.isFinite(tappedDisplaySize.width) &&
@@ -241,59 +256,29 @@ export function imagePreviewListFromCatalog(
     tappedDisplaySize.height > 0
       ? tappedDisplaySize
       : undefined;
-  const scope = { contentSource, ...(catalog.referrer ? { referrer: catalog.referrer } : {}) };
-  if (index !== undefined) {
-    const itemOverride =
-      tappedUri && imagePreviewItemOverride(catalog.items[index], tappedUri, displaySize, referrerPolicy);
-    return {
-      ...scope,
-      items: catalog.items,
-      index,
-      ...(itemOverride ? { itemOverride, itemOverrideIndex: index } : {})
-    };
-  }
-  if (!tappedUri) return { ...scope, items: [], index: 0 };
-  return {
-    ...scope,
-    index: catalog.items.length,
-    items: [
-      ...catalog.items,
-      {
-        displayUri: tappedUri,
-        originalUri: originalUri || tappedUri,
-        ...(displaySize ? { displaySize } : {}),
-        ...(referrerPolicy ? { referrerPolicy } : {})
-      }
-    ]
+  const attributes = {
+    ...(displaySize ? { displaySize } : {}),
+    ...(referrerPolicy ? { referrerPolicy } : {})
   };
+  if (index === undefined) {
+    const added = { displayUri: tappedUri, originalUri: originalUri || tappedUri, ...attributes };
+    return { ...scope, index: items.length, items: [...items, added] };
+  }
+  const item = items[index];
+  if (
+    item.displayUri === tappedUri &&
+    (!displaySize ||
+      (displaySize.width === item.displaySize?.width && displaySize.height === item.displaySize?.height)) &&
+    (!referrerPolicy || referrerPolicy === item.referrerPolicy)
+  ) {
+    return { ...scope, items, index };
+  }
+  const itemOverride = { ...item, displayUri: tappedUri, ...attributes };
+  return { ...scope, items, index, itemOverride, itemOverrideIndex: index };
 }
 
 export function imagePreviewItemAt(preview: ImagePreviewList, index: number) {
   return preview.itemOverrideIndex === index && preview.itemOverride ? preview.itemOverride : preview.items[index];
-}
-
-function imagePreviewItemOverride(
-  item: ImagePreviewItem,
-  displayUri: string,
-  displaySize?: ImageDisplaySize,
-  referrerPolicy?: MediaReferrerPolicy
-) {
-  const changesDisplaySize = Boolean(
-    displaySize && (displaySize.width !== item.displaySize?.width || displaySize.height !== item.displaySize?.height)
-  );
-  if (
-    displayUri === item.displayUri &&
-    !changesDisplaySize &&
-    (!referrerPolicy || referrerPolicy === item.referrerPolicy)
-  ) {
-    return undefined;
-  }
-  return {
-    ...item,
-    displayUri,
-    ...(displaySize ? { displaySize } : {}),
-    ...(referrerPolicy ? { referrerPolicy } : {})
-  };
 }
 
 export function selectImageDisplaySource(
@@ -315,6 +300,7 @@ export function selectImageDisplaySource(
 }
 
 function imageDisplaySize(rawWidth = '', rawHeight = ''): ImageDisplaySize | undefined {
+  if (!rawWidth || !rawHeight) return undefined;
   const width = parseImageDimension(rawWidth);
   const height = parseImageDimension(rawHeight);
   return width > 0 && height > 0 ? { width, height } : undefined;
@@ -323,7 +309,14 @@ function imageDisplaySize(rawWidth = '', rawHeight = ''): ImageDisplaySize | und
 function previewSource(value?: string) {
   if (!value) return '';
   const url = normalizeImagePreviewUrl(value);
-  return !isKnownPlaceholderImageUrl(url) && (/^https?:\/\//i.test(url) || isAllowedDataImageUrl(url)) ? url : '';
+  if (/^data:image\/(?:gif;base64,R0lGODlhAQABA|png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB)/i.test(url)) return '';
+  if (!/^https?:\/\//i.test(url) && !isAllowedDataImageUrl(url)) return '';
+  if (/(?:blank|spacer|transparent)/i.test(url)) {
+    const path = url.split(/[?#]/, 1)[0];
+    const basename = path.slice(path.lastIndexOf('/') + 1);
+    if (/^(?:blank|spacer|transparent)(?:[-_.@].*)?\.(?:gif|png|webp)$/i.test(basename)) return '';
+  }
+  return url;
 }
 
 function bestPreviewSource(candidates: readonly string[]) {
@@ -331,25 +324,12 @@ function bestPreviewSource(candidates: readonly string[]) {
   return normalizeImagePreviewUrl(bestSrcsetImageUrlFromCandidates(candidates, (url) => Boolean(previewSource(url))));
 }
 
-function isKnownPlaceholderImageUrl(clean: string) {
-  if (
-    /^data:image\/gif;base64,R0lGODlhAQABA/i.test(clean) ||
-    /^data:image\/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB/i.test(clean)
-  ) {
-    return true;
-  }
-  const path = clean.split(/[?#]/, 1)[0];
-  const basename = path.slice(path.lastIndexOf('/') + 1);
-  return /^(?:blank|spacer|transparent)(?:[-_.@].*)?\.(?:gif|png|webp)$/i.test(basename);
-}
-
-function isAllowedPreviewImageSource(url: string) {
-  const clean = normalizeImagePreviewUrl(url);
-  return (
-    Boolean(clean) &&
-    (isHttpOrHttpsUrl(clean) || clean.startsWith('/') || isPreviewableImageUrl(clean)) &&
-    (!/^data:image\//i.test(clean) || isAllowedDataImageUrl(clean))
-  );
+// Reuse the validated HTTP(S) prefix only when the two URLs differ by a plain filename.
+// Unusual or very long paths still go through the full URL parser.
+function sharesImageDirectory(current: string, best?: { uri: string }) {
+  if (!best || best.uri.length > 4096 || current.length > 4096) return false;
+  const directory = /^(https?:\/\/[\w.-]+\/(?:[\w.-]+\/)*)[\w-][\w.-]*$/i.exec(current)?.[1];
+  return !!directory && best.uri.startsWith(directory) && /^[\w-][\w.-]*$/.test(best.uri.slice(directory.length));
 }
 
 function isAllowedActiveImageSource(clean: string) {
@@ -357,51 +337,29 @@ function isAllowedActiveImageSource(clean: string) {
 }
 
 function srcsetUrl(candidate: string) {
-  return candidate.trim().split(/\s+/, 1)[0];
+  return candidate.match(/\S+/)?.[0] || '';
 }
-
-type ResponsiveSrcsetCandidate = {
-  uri: string;
-  kind: 'w' | 'x';
-  value: number;
-};
 
 function selectResponsiveSrcsetImageUrlFromCandidates(
   rawCandidates: readonly string[],
   contentWidth: number,
   pixelRatio: number
 ) {
-  if (!rawCandidates.length || !Number.isFinite(pixelRatio) || pixelRatio <= 0) {
-    return '';
-  }
-  let best: ResponsiveSrcsetCandidate | undefined;
+  if (!rawCandidates.length || !Number.isFinite(pixelRatio) || pixelRatio <= 0) return '';
+  let best: { uri: string; byWidth: boolean; value: number } | undefined;
   for (const candidate of rawCandidates) {
-    const parts = candidate.trim().split(/\s+/);
-    if (parts.length !== 2) {
-      return '';
-    }
-    const uri = normalizeImagePreviewUrl(parts[0]);
-    const descriptor = parts[1];
-    const width = descriptor.match(/^(\d+(?:\.\d+)?)w$/i);
-    const density = descriptor.match(/^(\d+(?:\.\d+)?)x$/i);
-    const kind = width ? 'w' : density ? 'x' : '';
-    const value = Number(width?.[1] || density?.[1] || 0);
-    if (
-      !kind ||
-      !Number.isFinite(value) ||
-      value <= 0 ||
-      !isAllowedActiveImageSource(uri) ||
-      (best && best.kind !== kind)
-    ) {
-      return '';
-    }
-    if (kind === 'w' && (!Number.isFinite(contentWidth) || contentWidth <= 0)) {
-      return '';
-    }
-    const target = kind === 'w' ? Math.min(contentWidth * pixelRatio, MAX_BODY_IMAGE_PIXEL_WIDTH) : pixelRatio;
+    const match = /^(\S+)\s+(\d+(?:\.\d+)?)([wx])$/i.exec(candidate.trim());
+    if (!match) return '';
+    const value = Number(match[2]);
+    const byWidth = match[3] === 'w' || match[3] === 'W';
+    if (!Number.isFinite(value) || value <= 0 || (best && best.byWidth !== byWidth)) return '';
+    if (byWidth && (!Number.isFinite(contentWidth) || contentWidth <= 0)) return '';
+    const uri = normalizeImagePreviewUrl(match[1]);
+    if (!sharesImageDirectory(uri, best) && !isAllowedActiveImageSource(uri)) return '';
+    const target = byWidth ? Math.min(contentWidth * pixelRatio, MAX_BODY_IMAGE_PIXEL_WIDTH) : pixelRatio;
     // Keep the first smallest covering candidate, or the last largest undersized candidate.
     if (!best || (best.value < target ? value >= best.value : value >= target && value < best.value)) {
-      best = { uri, kind, value };
+      best = { uri, byWidth, value };
     }
   }
   return best?.uri || '';

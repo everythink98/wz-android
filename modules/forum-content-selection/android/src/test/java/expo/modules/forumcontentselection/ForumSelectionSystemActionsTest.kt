@@ -73,8 +73,9 @@ class ForumSelectionSystemActionsTest {
     assertEquals(0, classifyCalls)
   }
 
-  @Test
-  fun cancelDoesNotCreatePlatformActions() {
+  private fun assertNoPlatformActionsCreated(
+    act: (ForumSelectionSystemActionOwner<TestPlatformActions>) -> Unit
+  ) {
     var creations = 0
     var created: TestPlatformActions? = null
     val owner = platformActionsOwner {
@@ -83,7 +84,7 @@ class ForumSelectionSystemActionsTest {
     }
 
     try {
-      owner.cancelPendingClassification()
+      act(owner)
 
       assertEquals(0, creations)
     } finally {
@@ -92,21 +93,13 @@ class ForumSelectionSystemActionsTest {
   }
 
   @Test
+  fun cancelDoesNotCreatePlatformActions() {
+    assertNoPlatformActionsCreated { it.cancelPendingClassification() }
+  }
+
+  @Test
   fun destroyDoesNotCreatePlatformActions() {
-    var creations = 0
-    var created: TestPlatformActions? = null
-    val owner = platformActionsOwner {
-      creations += 1
-      TestPlatformActions().also { created = it }
-    }
-
-    try {
-      owner.close()
-
-      assertEquals(0, creations)
-    } finally {
-      created?.close()
-    }
+    assertNoPlatformActionsCreated { it.close() }
   }
 
   @Test

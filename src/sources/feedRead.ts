@@ -23,7 +23,12 @@ import type {
   Topic,
   V2exFeedFilter
 } from '@/domain/forum/models';
-import { DEFAULT_REQUEST_TIMEOUT_MS, REQUEST_CANCELED_MESSAGE, type Fetcher } from '@/platform/network/request';
+import {
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  REQUEST_CANCELED_MESSAGE,
+  type Fetcher,
+  type RequestOptions
+} from '@/platform/network/request';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import { markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
@@ -42,6 +47,17 @@ import {
   unavailableSourceRead,
   type ReadPreparation
 } from './readAggregation';
+
+type AggregateReadOptions = RequestOptions & {
+  fetcherForSource?: (source: Source) => Fetcher;
+  nodeSeekAuthenticated?: boolean;
+  nodeSeekUserAgent?: string;
+  discourseAuth?: LinuxDoReadAuth;
+  diagnosticTrace?: DiagnosticTrace;
+  preparation?: ReadPreparation;
+  includedSources?: readonly Source[];
+  unavailableSources?: readonly Source[];
+};
 
 type AllFeedCursorWire = {
   bind?: string;
@@ -254,7 +270,7 @@ function readSourceFeed({
   discourseAuth,
   feedFilter,
   ...options
-}: {
+}: RequestOptions & {
   source: Source;
   mode: 'direct' | 'aggregate';
   page: number;
@@ -264,12 +280,9 @@ function readSourceFeed({
   categories?: readonly Category[];
   yaohuoScope?: string;
   feedFilter?: SourceFeedFilter;
-  fetcher?: Fetcher;
   authenticated?: boolean;
   nodeSeekUserAgent?: string;
   discourseAuth?: LinuxDoReadAuth;
-  signal?: AbortSignal;
-  timeoutMs?: number;
 }): Promise<FeedResponse> {
   const { category, cursor, fetcher, limit, page, signal, timeoutMs } = options;
   if (isDiscourseSource(source)) {
@@ -325,7 +338,7 @@ export async function getFeed({
   signal,
   timeoutMs,
   onProgress
-}: {
+}: AggregateReadOptions & {
   source: FeedSource;
   page?: number;
   limit?: number;
@@ -333,18 +346,7 @@ export async function getFeed({
   category?: string;
   categories?: readonly Category[];
   feedFilter?: SourceFeedFilter;
-  fetcher?: Fetcher;
-  fetcherForSource?: (source: Source) => Fetcher;
-  nodeSeekAuthenticated?: boolean;
-  nodeSeekUserAgent?: string;
-  discourseAuth?: LinuxDoReadAuth;
-  diagnosticTrace?: DiagnosticTrace;
-  preparation?: ReadPreparation;
-  includedSources?: readonly Source[];
-  unavailableSources?: readonly Source[];
   aggregateFeedScopes?: Partial<Record<Source, string>>;
-  signal?: AbortSignal;
-  timeoutMs?: number;
   onProgress?: (response: FeedResponse) => void;
 }): Promise<FeedResponse> {
   const options = {
@@ -628,21 +630,10 @@ export async function getCategories({
   unavailableSources,
   signal,
   timeoutMs
-}: {
+}: AggregateReadOptions & {
   source?: FeedSource;
   v2exNodeDirectory?: boolean;
-  fetcher?: Fetcher;
-  fetcherForSource?: (source: Source) => Fetcher;
-  nodeSeekAuthenticated?: boolean;
-  nodeSeekUserAgent?: string;
-  discourseAuth?: LinuxDoReadAuth;
   yaohuoLocalCategories?: boolean;
-  diagnosticTrace?: DiagnosticTrace;
-  preparation?: ReadPreparation;
-  includedSources?: readonly Source[];
-  unavailableSources?: readonly Source[];
-  signal?: AbortSignal;
-  timeoutMs?: number;
 } = {}): Promise<CategoriesResponse> {
   const readSourceCategories = (item: Source, sourceFetcher: Fetcher): Promise<CategoriesResponse> => {
     if (signal?.aborted) return Promise.reject(new Error(REQUEST_CANCELED_MESSAGE));

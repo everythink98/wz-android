@@ -880,10 +880,7 @@ class ForumContentSelectionView(
         val isPrevious = previous == null && owner.view === currentOwner?.view && line == currentLine
         // Once a line covers the probe, only another covering line or the previous line can win.
         if (!isPrevious && closest?.overlaps == true && (probeY < top || probeY > bottom)) continue
-        val left = (originX + layout.getLineLeft(line)).coerceIn(clip.left, clip.right)
-        val right = (originX + layout.getLineRight(line)).coerceIn(left, clip.right)
-        val xDistance = max(max(left - hostX, hostX - right), 0f)
-        val next = DragLine(owner, line, originX.toFloat(), top, bottom, xDistance, probeY)
+        val next = DragLine(owner, line, originX.toFloat(), top, bottom, probeY, layout, clip, hostX)
         if (isPrevious) previous = next
         if (closest == null || preferDragLine(next, closest, previous, anchor)) closest = next
       }
@@ -1478,9 +1475,22 @@ class ForumContentSelectionView(
     val originX: Float,
     val top: Float,
     val bottom: Float,
-    private val xDistance: Float,
-    val probeY: Float
+    val probeY: Float,
+    private val layout: Layout,
+    private val clip: RectF,
+    private val hostX: Float
   ) {
+    // A single column usually has a unique vertical winner. Only measure widths to break ties
+    // or choose between overlapping lines, at most once per candidate in this hit test.
+    private var xDistance = -1f
+      get() {
+        if (field < 0f) {
+          val left = (originX + layout.getLineLeft(line)).coerceIn(clip.left, clip.right)
+          val right = (originX + layout.getLineRight(line)).coerceIn(left, clip.right)
+          field = max(max(left - hostX, hostX - right), 0f)
+        }
+        return field
+      }
     val yDistance = abs(probeY - (top + bottom) / 2f)
     val overlaps = probeY >= top && probeY <= bottom
     val primaryDistance get() = if (overlaps) xDistance else yDistance

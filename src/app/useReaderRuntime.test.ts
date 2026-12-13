@@ -14,6 +14,40 @@ const topic: Topic = {
 };
 
 describe('reader runtime state projection', () => {
+  it('keeps borrowed history snapshots intact when a restored queue rolls back a clear and retries a visit', () => {
+    const queue = createReaderCommandQueue();
+    const lifetime = queue.attached();
+    const at = topic.createdAt;
+    const visit = (id: string) => ({ type: 'visit' as const, topic: { ...topic, id }, at });
+    queue.restored(projectReaderCommand(createEmptyReaderState(), visit('1')), 'ready');
+    const clear = queue.enqueue({ type: 'clear-history', at })!;
+    const favorite = queue.enqueue({ type: 'favorite', topic, enabled: true, at })!;
+    const second = queue.enqueue(visit('2'))!;
+    queue.enqueue(visit('3'));
+    const published = queue.snapshot.data;
+
+    lifetime.abort();
+    queue.attached();
+    expect(queue.current(lifetime.signal)).toBe(false);
+    expect(queue.current(clear.owner)).toBe(true);
+    const imported = projectReaderCommand(createEmptyReaderState(), visit('9'));
+    queue.restored(imported, 'ready');
+    queue.settled(clear);
+    const rebased = queue.snapshot.data;
+    queue.settled(favorite);
+    queue.settled(second);
+    queue.enqueue(visit('2'));
+
+    expect(imported.favorites).toEqual({});
+    expect(Object.keys(imported.history)).toEqual(['nodeseek:9']);
+    expect(Object.keys(published.history)).toEqual(['nodeseek:2', 'nodeseek:3']);
+    expect(Object.keys(rebased.history)).toEqual(['nodeseek:9', 'nodeseek:2', 'nodeseek:3']);
+    expect(Object.keys(queue.dataRef.current.history)).toEqual(['nodeseek:9', 'nodeseek:3', 'nodeseek:2']);
+    expect(rebased.favorites).toEqual({ 'nodeseek:1': true });
+    expect(queue.snapshot.data.counts.history).toBe(3);
+    expect(queue.snapshot.data.favorites).toBe(imported.favorites);
+  });
+
   it('counts only committed disable edges while any two consecutive source edits settle or roll back', () => {
     const writes = [false, true].flatMap((enabled) => [false, true].map((succeeds) => ({ enabled, succeeds })));
     const source = 'nodeseek';

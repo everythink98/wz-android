@@ -77,42 +77,29 @@ export type DiscourseAuthRedirectInput = {
   url: string;
 };
 
-export type CustomLoginStage2Request =
+export type CustomLoginStage2Request = {
+  attemptId: string;
+  submitScript: string;
+} & (
   | {
       kind: 'credentials';
       site: CustomLoginSite;
-      attemptId: string;
       account: string;
       secret: string;
       captchaPayload: Stage1CaptchaPayload;
       yaohuoEngine: YaohuoCaptchaEngine;
-      submitScript: string;
     }
   | {
       kind: 'two-factor';
       site: 'linuxdo';
-      attemptId: string;
       account: string;
       secret: string;
       secondFactorCode: string;
       secondFactorMethod: DiscourseSecondFactorMethod;
-      submitScript: string;
     }
-  | {
-      kind: 'two-factor';
-      site: 'nodeseek';
-      attemptId: string;
-      otpSession: string;
-      secondFactorCode: string;
-      submitScript: string;
-    }
-  | {
-      kind: 'otp';
-      site: 'linuxdo';
-      attemptId: string;
-      otp: string;
-      submitScript: string;
-    };
+  | { kind: 'two-factor'; site: 'nodeseek'; otpSession: string; secondFactorCode: string }
+  | { kind: 'otp'; site: 'linuxdo'; otp: string }
+);
 
 export type CustomLoginController = ReturnType<typeof useCustomLoginController>;
 
@@ -332,38 +319,25 @@ type UseCustomLoginControllerOptions = {
   webViewBlockMessage: string;
 };
 
-export function useCustomLoginController({
-  appActive,
-  authSurfaceBlockMessage,
-  beginAuthSurfaceTicket,
-  canOpenAuthSurface,
-  canPrepareCredentialFill,
-  clearCredentialLoginIntent,
-  clearLoginState,
-  commitLinuxDoWebViewUserAgent,
-  commitNodeSeekWebViewUserAgent,
-  credentialSummaries,
-  enabledSourcesRef,
-  ensureNetworkProxyReady,
-  fetcher,
-  fillNativeForm,
-  finishAuthSurfaceTicket,
-  getWebViewPreparation,
-  handoffLinuxDoCookies,
-  loginNavigation,
-  nativeFillPendingSite,
-  notify,
-  onActiveSiteChange,
-  onLinuxDoWebViewMountChange,
-  openBrowserUrl,
-  prepareAuthSurfaceOpen,
-  prepareLinuxDoCookieResponseBarrier,
-  proxyEnabled,
-  readAccountSessionSnapshot,
-  readCurrentNetworkProxyStatus,
-  reconcileAccountStatus,
-  webViewBlockMessage
-}: UseCustomLoginControllerOptions) {
+export function useCustomLoginController(options: UseCustomLoginControllerOptions) {
+  const {
+    appActive,
+    authSurfaceBlockMessage,
+    beginAuthSurfaceTicket,
+    canOpenAuthSurface,
+    clearLoginState,
+    commitLinuxDoWebViewUserAgent,
+    commitNodeSeekWebViewUserAgent,
+    credentialSummaries,
+    enabledSourcesRef,
+    loginNavigation,
+    nativeFillPendingSite,
+    prepareAuthSurfaceOpen,
+    proxyEnabled,
+    readAccountSessionSnapshot,
+    readCurrentNetworkProxyStatus,
+    webViewBlockMessage
+  } = options;
   const [state, setState] = useState<CustomLoginState | null>(null);
   const stateRef = useRef<CustomLoginState | null>(null);
   const [accountValue, setAccountValue] = useState('');
@@ -397,21 +371,7 @@ export function useCustomLoginController({
   const lifetimeRef = useRef<AbortController>(null);
   initializeRef(lifetimeRef, () => new AbortController());
 
-  const notifyRef = useCommittedRef(notify);
-  const fetcherRef = useCommittedRef(fetcher);
-  const readCurrentNetworkProxyStatusRef = useCommittedRef(readCurrentNetworkProxyStatus);
-  const ensureNetworkProxyReadyRef = useCommittedRef(ensureNetworkProxyReady);
-  const prepareLinuxDoCookieResponseBarrierRef = useCommittedRef(prepareLinuxDoCookieResponseBarrier);
-  const getWebViewPreparationRef = useCommittedRef(getWebViewPreparation);
-  const handoffLinuxDoCookiesRef = useCommittedRef(handoffLinuxDoCookies);
-  const reconcileAccountStatusRef = useCommittedRef(reconcileAccountStatus);
-  const finishAuthSurfaceTicketRef = useCommittedRef(finishAuthSurfaceTicket);
-  const clearCredentialLoginIntentRef = useCommittedRef(clearCredentialLoginIntent);
-  const onActiveSiteChangeRef = useCommittedRef(onActiveSiteChange);
-  const onLinuxDoWebViewMountChangeRef = useCommittedRef(onLinuxDoWebViewMountChange);
-  const fillNativeFormRef = useCommittedRef(fillNativeForm);
-  const canPrepareCredentialFillRef = useCommittedRef(canPrepareCredentialFill);
-  const openBrowserUrlRef = useCommittedRef(openBrowserUrl);
+  const optionsRef = useCommittedRef(options);
 
   const mountWebViewDocument = useCallback(
     (document: LoginWebViewDocument) => {
@@ -431,14 +391,14 @@ export function useCustomLoginController({
           if (hasStage1 && hasLinuxDo) break;
         }
         setStage1Mounted(hasStage1);
-        onLinuxDoWebViewMountChangeRef.current(hasLinuxDo);
+        optionsRef.current.onLinuxDoWebViewMountChange(hasLinuxDo);
       };
       publish();
       return () => {
         if (mountedDocuments.delete(document)) publish();
       };
     },
-    [mountedDocuments, onLinuxDoWebViewMountChangeRef]
+    [mountedDocuments, optionsRef]
   );
 
   const clearInMemoryOtp = useCallback(() => {
@@ -461,9 +421,9 @@ export function useCustomLoginController({
       }
       stateRef.current = next;
       setState(next);
-      onActiveSiteChangeRef.current?.(isLoginOpen(next) ? next.site : null);
+      optionsRef.current.onActiveSiteChange?.(isLoginOpen(next) ? next.site : null);
     },
-    [onActiveSiteChangeRef]
+    [optionsRef]
   );
 
   const dispatch = useCallback(
@@ -479,9 +439,9 @@ export function useCustomLoginController({
   );
 
   const reportLinuxDoUnmounted = useCallback(() => {
-    onActiveSiteChangeRef.current?.(null);
-    onLinuxDoWebViewMountChangeRef.current(false);
-  }, [onActiveSiteChangeRef, onLinuxDoWebViewMountChangeRef]);
+    optionsRef.current.onActiveSiteChange?.(null);
+    optionsRef.current.onLinuxDoWebViewMountChange(false);
+  }, [optionsRef]);
 
   const handleNativeCredentialFill = useCallback((account: string, secret: string) => {
     // Fills inputs only; NEVER triggers submit!
@@ -490,16 +450,16 @@ export function useCustomLoginController({
   }, []);
 
   const flushDeferredRevokes = useCallback(() => {
-    if (browserOtpNetworkIssue(readCurrentNetworkProxyStatusRef.current())) return;
+    if (browserOtpNetworkIssue(optionsRef.current.readCurrentNetworkProxyStatus())) return;
     for (const [attemptId, pending] of pendingRevokes) {
       if (pending.phase !== 'ready') continue;
       pendingRevokes.delete(attemptId);
-      void revokeDiscourseUserApiKey(pending.apiKey, fetcherRef.current).then((revokeStatus) => {
+      void revokeDiscourseUserApiKey(pending.apiKey, optionsRef.current.fetcher).then((revokeStatus) => {
         if (!pending.sessionId || lifetimeRef.current.signal.aborted || stateRef.current?.phase !== 'confirmed') return;
         dispatch({ type: 'otp-revoke-settled', sessionId: pending.sessionId, attemptId, revokeStatus });
       });
     }
-  }, [dispatch, fetcherRef, pendingRevokes, readCurrentNetworkProxyStatusRef]);
+  }, [dispatch, optionsRef, pendingRevokes]);
 
   const triggerBestEffortRevokeIfPresent = useCallback(
     (sessionId?: string) => {
@@ -532,24 +492,24 @@ export function useCustomLoginController({
       setTwoFactorCode('');
       const displayName = confirmedState.confirmedUser.displayName || confirmedState.confirmedUser.username;
       if (confirmedState.outcome.kind === 'confirmed-switch') {
-        notifyRef.current(`已切换为 ${displayName}，正在刷新该站数据`);
+        optionsRef.current.notify(`已切换为 ${displayName}，正在刷新该站数据`);
       } else if (confirmedState.outcome.kind === 'confirmed-reauth') {
-        notifyRef.current(`已确认当前账号 ${displayName}`);
+        optionsRef.current.notify(`已确认当前账号 ${displayName}`);
       } else {
-        notifyRef.current(`已登录 ${displayName}`);
+        optionsRef.current.notify(`已登录 ${displayName}`);
       }
-      finishAuthSurfaceTicketRef.current(`${confirmedState.site}-login`, 'authoritative-recovery');
+      optionsRef.current.finishAuthSurfaceTicket(`${confirmedState.site}-login`, 'authoritative-recovery');
       // Independent best-effort soft revoke runs strictly AFTER authoritative confirmation and UI update.
       triggerBestEffortRevokeIfPresent(confirmedState.sessionId);
     },
-    [clearInMemoryOtp, finishAuthSurfaceTicketRef, notifyRef, triggerBestEffortRevokeIfPresent]
+    [clearInMemoryOtp, optionsRef, triggerBestEffortRevokeIfPresent]
   );
 
   const openCustomLogin = useCallback(
     (site: CustomLoginSite, fill = false, options?: { notice?: CustomLoginNotice | null }) => {
       if (lifetimeRef.current.signal.aborted || !canOpenAuthSurface()) return false;
       if (!enabledSourcesRef.current.includes(site)) return false;
-      if (!fill) clearCredentialLoginIntentRef.current(site);
+      if (!fill) optionsRef.current.clearCredentialLoginIntent(site);
 
       // Preserve an open failed handoff-preparation surface until the user explicitly closes it.
       const prior = stateRef.current;
@@ -557,7 +517,7 @@ export function useCustomLoginController({
         prior &&
         prior.site === site &&
         prior.phase === 'preparing' &&
-        (prior.preparationError || getWebViewPreparationRef.current(site)?.error)
+        (prior.preparationError || optionsRef.current.getWebViewPreparation(site)?.error)
       ) {
         return false;
       }
@@ -598,15 +558,16 @@ export function useCustomLoginController({
       });
       commitState(initialState);
 
-      const preparation = getWebViewPreparationRef.current(site);
+      const preparation = optionsRef.current.getWebViewPreparation(site);
       const isStillThisSession = () =>
         !lifetimeRef.current.signal.aborted && isActiveCustomLoginSession(stateRef.current, sessionId);
 
       const openPreparedLogin = () => {
         dispatch({ type: 'prepare-ready', sessionId, target: 'custom_form' });
         if (!fill) return;
-        if (canPrepareCredentialFillRef.current?.(site) === false) clearCredentialLoginIntentRef.current(site);
-        else void fillNativeFormRef.current(site, handleNativeCredentialFill, isStillThisSession);
+        if (optionsRef.current.canPrepareCredentialFill?.(site) === false)
+          optionsRef.current.clearCredentialLoginIntent(site);
+        else void optionsRef.current.fillNativeForm(site, handleNativeCredentialFill, isStillThisSession);
       };
 
       if (preparation?.ready && site !== 'linuxdo') {
@@ -617,7 +578,7 @@ export function useCustomLoginController({
       // Register linux.do barrier preparation immediately so it supersedes any prior surface preparation
       // while still awaiting preparation.promise inside linuxDoCookies.prepare() before invoking native barrier.
       const linuxDoBarrierPromise =
-        site === 'linuxdo' ? prepareLinuxDoCookieResponseBarrierRef.current() : Promise.resolve();
+        site === 'linuxdo' ? optionsRef.current.prepareLinuxDoCookieResponseBarrier() : Promise.resolve();
 
       void (async () => {
         if (preparation && !preparation.ready) {
@@ -626,14 +587,14 @@ export function useCustomLoginController({
           } catch {
             // Stay in 'preparing' so UnifiedLoginModal renders ONE clean block notice and mounts 0 WebViews.
             if (isStillThisSession()) {
-              clearCredentialLoginIntentRef.current(site, 'storage_error');
+              optionsRef.current.clearCredentialLoginIntent(site, 'storage_error');
             }
             return;
           }
         }
         if (!isStillThisSession()) return;
-        if (getWebViewPreparationRef.current(site)?.error) {
-          clearCredentialLoginIntentRef.current(site, 'storage_error');
+        if (optionsRef.current.getWebViewPreparation(site)?.error) {
+          optionsRef.current.clearCredentialLoginIntent(site, 'storage_error');
           return;
         }
         if (site === 'linuxdo') {
@@ -641,7 +602,7 @@ export function useCustomLoginController({
             await linuxDoBarrierPromise;
           } catch {
             if (!isStillThisSession()) return;
-            clearCredentialLoginIntentRef.current(site, 'storage_error');
+            optionsRef.current.clearCredentialLoginIntent(site, 'storage_error');
             dispatch({
               type: 'prepare-failed',
               sessionId,
@@ -659,20 +620,16 @@ export function useCustomLoginController({
     [
       beginAuthSurfaceTicket,
       canOpenAuthSurface,
-      canPrepareCredentialFillRef,
-      clearCredentialLoginIntentRef,
       clearInMemoryOtp,
-      triggerBestEffortRevokeIfPresent,
       commitState,
       dispatch,
       enabledSourcesRef,
-      fillNativeFormRef,
-      getWebViewPreparationRef,
       handleNativeCredentialFill,
       nextSessionId,
+      optionsRef,
       prepareAuthSurfaceOpen,
-      prepareLinuxDoCookieResponseBarrierRef,
-      readAccountSessionSnapshot
+      readAccountSessionSnapshot,
+      triggerBestEffortRevokeIfPresent
     ]
   );
 
@@ -692,7 +649,7 @@ export function useCustomLoginController({
       setLegacyWebViewOverride(null);
       setSecretValue('');
       setTwoFactorCode('');
-      clearCredentialLoginIntentRef.current(site);
+      optionsRef.current.clearCredentialLoginIntent(site);
       if (isLoginOpen(current)) {
         const effectiveReason: AuthSurfaceCloseReason =
           site === 'linuxdo' &&
@@ -702,18 +659,12 @@ export function useCustomLoginController({
             ? 'initialization-incomplete'
             : reason;
         dispatch({ type: 'cancel', sessionId, reason: effectiveReason });
-        finishAuthSurfaceTicketRef.current(`${site}-login`, effectiveReason, {
+        optionsRef.current.finishAuthSurfaceTicket(`${site}-login`, effectiveReason, {
           untouchedLogin: site === 'linuxdo' && !sessionDocumentOpened
         });
       }
     },
-    [
-      clearCredentialLoginIntentRef,
-      clearInMemoryOtp,
-      dispatch,
-      finishAuthSurfaceTicketRef,
-      triggerBestEffortRevokeIfPresent
-    ]
+    [clearInMemoryOtp, dispatch, optionsRef, triggerBestEffortRevokeIfPresent]
   );
 
   const handleDiscourseAuthRedirect = useCallback(
@@ -730,7 +681,7 @@ export function useCustomLoginController({
           claimed = await claimDiscourseAuthRedirectCallback(event.url);
         } catch {
           if (!lifetime.aborted && stateRef.current === current)
-            notifyRef.current('无法读取待完成的浏览器授权，请重新发起登录。');
+            optionsRef.current.notify('无法读取待完成的浏览器授权，请重新发起登录。');
           return;
         }
         if (claimed.status !== 'claimed') return;
@@ -804,7 +755,7 @@ export function useCustomLoginController({
       enabledSourcesRef,
       flushDeferredRevokes,
       nextSessionId,
-      notifyRef,
+      optionsRef,
       pendingRevokes,
       prepareAuthSurfaceOpen
     ]
@@ -837,7 +788,7 @@ export function useCustomLoginController({
       });
     };
 
-    const preparationPromise = getWebViewPreparationRef.current('linuxdo')?.promise ?? Promise.resolve();
+    const preparationPromise = optionsRef.current.getWebViewPreparation('linuxdo')?.promise ?? Promise.resolve();
     const barrierChain = preparationPromise.then(() => {
       if (cancelled || lifetimeRef.current.signal.aborted) return;
       const latest = stateRef.current;
@@ -848,9 +799,9 @@ export function useCustomLoginController({
       ) {
         return;
       }
-      return prepareLinuxDoCookieResponseBarrierRef.current();
+      return optionsRef.current.prepareLinuxDoCookieResponseBarrier();
     });
-    const proxyPreparation = Promise.resolve().then(ensureNetworkProxyReadyRef.current);
+    const proxyPreparation = Promise.resolve().then(optionsRef.current.ensureNetworkProxyReady);
     void Promise.all([proxyPreparation, barrierChain]).then(
       () => {
         if (cancelled || lifetimeRef.current.signal.aborted) return;
@@ -858,8 +809,8 @@ export function useCustomLoginController({
         if (!latest || !isCustomLoginAttemptCurrent(latest, sessionId, attemptId)) return;
 
         // Read LIVE proxy status (never stale render-closure webViewBlockMessage!).
-        const liveProxy = readCurrentNetworkProxyStatusRef.current();
-        const preparation = getWebViewPreparationRef.current('linuxdo');
+        const liveProxy = optionsRef.current.readCurrentNetworkProxyStatus();
+        const preparation = optionsRef.current.getWebViewPreparation('linuxdo');
         const secretPresent =
           inMemoryOtpRef.current?.sessionId === sessionId && inMemoryOtpRef.current?.attemptId === attemptId;
 
@@ -894,16 +845,7 @@ export function useCustomLoginController({
     return () => {
       cancelled = true;
     };
-  }, [
-    clearInMemoryOtp,
-    dispatch,
-    ensureNetworkProxyReadyRef,
-    getWebViewPreparationRef,
-    otpPrepareKey,
-    pendingRevokes,
-    prepareLinuxDoCookieResponseBarrierRef,
-    readCurrentNetworkProxyStatusRef
-  ]);
+  }, [clearInMemoryOtp, dispatch, optionsRef, otpPrepareKey, pendingRevokes]);
 
   // Track app foreground return during browser_otp_wait to trigger the 1500ms coexistence fallback.
   useEffect(() => {
@@ -1035,10 +977,10 @@ export function useCustomLoginController({
       let reconciled: AccountReconcileResult;
       try {
         if (site === 'linuxdo') {
-          await handoffLinuxDoCookiesRef.current();
+          await optionsRef.current.handoffLinuxDoCookies();
           if (!isStillCurrent()) return;
         }
-        reconciled = await reconcileAccountStatusRef.current(
+        reconciled = await optionsRef.current.reconcileAccountStatus(
           site,
           (result) =>
             isStillCurrent() && reduceCustomLoginState(current, verificationEvent(result)).phase === 'confirmed'
@@ -1052,7 +994,7 @@ export function useCustomLoginController({
       const nextPhase = reduceCustomLoginState(latest, event).phase;
       if (site === 'linuxdo' && nextPhase !== 'confirmed' && nextPhase !== 'confirmation_pending') {
         try {
-          await prepareLinuxDoCookieResponseBarrierRef.current();
+          await optionsRef.current.prepareLinuxDoCookieResponseBarrier();
         } catch {
           if (isStillCurrent()) dispatch({ ...event, reopenError: '登录会话交接未完成，请重新检测或重新打开登录。' });
           return;
@@ -1093,9 +1035,7 @@ export function useCustomLoginController({
     clearInMemoryOtp,
     dispatch,
     finalizeConfirmedSession,
-    handoffLinuxDoCookiesRef,
-    prepareLinuxDoCookieResponseBarrierRef,
-    reconcileAccountStatusRef,
+    optionsRef,
     triggerBestEffortRevokeIfPresent,
     verifyingKey
   ]);
@@ -1114,19 +1054,19 @@ export function useCustomLoginController({
     const current = stateRef.current;
     if (!current || current.phase !== 'custom_form') return;
     const { sessionId, site } = current;
-    void fillNativeFormRef.current(
+    void optionsRef.current.fillNativeForm(
       site,
       handleNativeCredentialFill,
       () => !lifetimeRef.current.signal.aborted && isActiveCustomLoginSession(stateRef.current, sessionId)
     );
-  }, [fillNativeFormRef, handleNativeCredentialFill]);
+  }, [handleNativeCredentialFill, optionsRef]);
 
   const onSubmitForm = useCallback(() => {
     const current = stateRef.current;
     if (!current || current.phase !== 'custom_form') return;
     const trimmedAccount = accountValue.trim();
     if (!trimmedAccount || !secretValue) {
-      notifyRef.current('请输入账号和密码。');
+      optionsRef.current.notify('请输入账号和密码。');
       return;
     }
     const inlineProvider = getCustomLoginInlineProvider(current.site, current.yaohuoEngine);
@@ -1149,7 +1089,7 @@ export function useCustomLoginController({
       attemptId: nextAttemptId(),
       enteredAccount: trimmedAccount
     });
-  }, [accountValue, dispatch, nextAttemptId, notifyRef, secretValue]);
+  }, [accountValue, dispatch, nextAttemptId, optionsRef, secretValue]);
 
   const onSelectTwoFactorMethod = useCallback(
     (method: DiscourseSecondFactorMethod) => {
@@ -1164,7 +1104,7 @@ export function useCustomLoginController({
     const current = stateRef.current;
     if (!current || current.phase !== 'two_factor') return;
     if (!twoFactorCode.trim()) {
-      notifyRef.current('请输入验证码。');
+      optionsRef.current.notify('请输入验证码。');
       return;
     }
     Keyboard.dismiss();
@@ -1173,14 +1113,14 @@ export function useCustomLoginController({
       sessionId: current.sessionId,
       attemptId: nextAttemptId()
     });
-  }, [dispatch, nextAttemptId, notifyRef, twoFactorCode]);
+  }, [dispatch, nextAttemptId, optionsRef, twoFactorCode]);
 
   const launchBrowserOtpAttempt = useCallback(
     async (current: Extract<CustomLoginState, { phase: 'custom_form' | 'browser_otp_wait' }>) => {
       if (browserOtpLaunchRef.current) return;
-      const issue = browserOtpNetworkIssue(readCurrentNetworkProxyStatusRef.current());
+      const issue = browserOtpNetworkIssue(optionsRef.current.readCurrentNetworkProxyStatus());
       if (issue) {
-        notifyRef.current(issue);
+        optionsRef.current.notify(issue);
         return;
       }
       browserOtpLaunchRef.current = current;
@@ -1201,7 +1141,7 @@ export function useCustomLoginController({
       } catch (error) {
         if (isCurrent()) {
           if (current.phase === 'browser_otp_wait') dispatch({ type: 'browser-otp-cancel-wait', sessionId });
-          notifyRef.current('无法发起浏览器授权登录：' + errorMessage(error));
+          optionsRef.current.notify('无法发起浏览器授权登录：' + errorMessage(error));
         }
         return;
       } finally {
@@ -1209,12 +1149,12 @@ export function useCustomLoginController({
       }
 
       const cancelStarted = () => cancelLinuxDoBrowserOtpAuth(started.attemptId, { keyAlias: started.keyAlias });
-      const launchIssue = browserOtpNetworkIssue(readCurrentNetworkProxyStatusRef.current());
+      const launchIssue = browserOtpNetworkIssue(optionsRef.current.readCurrentNetworkProxyStatus());
       if (!isCurrent() || launchIssue) {
         await cancelStarted();
         if (launchIssue && isCurrent()) {
           if (current.phase === 'browser_otp_wait') dispatch({ type: 'browser-otp-cancel-wait', sessionId });
-          notifyRef.current(launchIssue);
+          optionsRef.current.notify(launchIssue);
         }
         return;
       }
@@ -1234,7 +1174,7 @@ export function useCustomLoginController({
         stateRef.current?.sessionId === sessionId &&
         stateRef.current.phase === 'browser_otp_wait' &&
         stateRef.current.attemptId === started.attemptId;
-      const openFn = openBrowserUrlRef.current ?? ((url: string) => WebBrowser.openBrowserAsync(url));
+      const openFn = optionsRef.current.openBrowserUrl ?? ((url: string) => WebBrowser.openBrowserAsync(url));
       try {
         await openFn(started.authUrl);
         if (isWaiting()) setBrowserReturnedFromExternal(true);
@@ -1248,13 +1188,13 @@ export function useCustomLoginController({
         await cancelStarted();
       }
     },
-    [dispatch, notifyRef, openBrowserUrlRef, readCurrentNetworkProxyStatusRef]
+    [dispatch, optionsRef]
   );
 
   const onStartBrowserOtp = useCallback(() => {
     const current = stateRef.current;
     if (!current || current.phase !== 'custom_form' || current.site !== 'linuxdo') return;
-    const liveProxy = readCurrentNetworkProxyStatusRef.current();
+    const liveProxy = optionsRef.current.readCurrentNetworkProxyStatus();
     if (proxyEnabled || liveProxy.mode !== 'system') {
       dispatch({
         type: 'start-browser-otp',
@@ -1265,14 +1205,18 @@ export function useCustomLoginController({
       return;
     }
     Keyboard.dismiss();
-    void launchBrowserOtpAttempt(current).catch(() => notifyRef.current('无法清理浏览器授权，请重新打开登录页。'));
-  }, [dispatch, launchBrowserOtpAttempt, nextAttemptId, notifyRef, proxyEnabled, readCurrentNetworkProxyStatusRef]);
+    void launchBrowserOtpAttempt(current).catch(() =>
+      optionsRef.current.notify('无法清理浏览器授权，请重新打开登录页。')
+    );
+  }, [dispatch, launchBrowserOtpAttempt, nextAttemptId, optionsRef, proxyEnabled]);
 
   const onReopenBrowserOtp = useCallback(() => {
     const current = stateRef.current;
     if (current?.phase === 'browser_otp_wait' && current.site === 'linuxdo')
-      void launchBrowserOtpAttempt(current).catch(() => notifyRef.current('无法清理浏览器授权，请重新打开登录页。'));
-  }, [launchBrowserOtpAttempt, notifyRef]);
+      void launchBrowserOtpAttempt(current).catch(() =>
+        optionsRef.current.notify('无法清理浏览器授权，请重新打开登录页。')
+      );
+  }, [launchBrowserOtpAttempt, optionsRef]);
 
   const onCancelBrowserOtpWait = useCallback(() => {
     const current = stateRef.current;
@@ -1878,16 +1822,16 @@ export function useCustomLoginController({
           });
           setLegacyWebViewOverride(null);
           setLegacyWebViewKey((value) => value + 1);
-          notifyRef.current('已清除登录状态。');
+          optionsRef.current.notify('已清除登录状态。');
         }
         commitLegacyWebViewClear(null);
       })
       .catch((error: unknown) => {
         if (!isCurrent()) return;
         commitLegacyWebViewClear(current.site === 'linuxdo' ? { ...clear, phase: 'failed' } : null);
-        notifyRef.current(`清除登录失败：${errorMessage(error)}`);
+        optionsRef.current.notify(`清除登录失败：${errorMessage(error)}`);
       });
-  }, [clearLoginState, commitLegacyWebViewClear, dispatch, notifyRef]);
+  }, [clearLoginState, commitLegacyWebViewClear, dispatch, optionsRef]);
 
   const onLegacyNavigation = useCallback(
     (attemptId: string, kind: 'initial-load' | 'navigation') => {
@@ -1969,13 +1913,13 @@ export function useCustomLoginController({
       )
         return false;
       if (current.submissionDispatched) return 'already-sent' as const;
-      const network = readCurrentNetworkProxyStatusRef.current();
+      const network = optionsRef.current.readCurrentNetworkProxyStatus();
       if (network.blockMessage || (current.phase === 'browser_otp_redeem' && browserOtpNetworkIssue(network)))
         return false;
       dispatch({ type: 'stage2-dispatched', sessionId: current.sessionId, attemptId: current.attemptId });
       return true;
     },
-    [dispatch, readCurrentNetworkProxyStatusRef]
+    [dispatch, optionsRef]
   );
 
   const stage2Interrupted = Boolean(
@@ -2006,8 +1950,8 @@ export function useCustomLoginController({
   const stage2Request = useMemo<CustomLoginStage2Request | null>(() => {
     if (!visible || !state || stage1Mounted || effectiveWebViewBlockMessage) return null;
     if (state.phase === 'browser_otp_redeem') {
-      const liveProxy = readCurrentNetworkProxyStatusRef.current();
-      const preparation = getWebViewPreparationRef.current('linuxdo');
+      const liveProxy = optionsRef.current.readCurrentNetworkProxyStatus();
+      const preparation = optionsRef.current.getWebViewPreparation('linuxdo');
       if (liveProxy.blockMessage !== '' || liveProxy.mode !== 'system' || preparation?.ready !== true) {
         return null;
       }
@@ -2063,69 +2007,26 @@ export function useCustomLoginController({
     }
 
     if (!state.captchaPayload) return null;
-    if (state.site === 'linuxdo' && state.captchaPayload.provider === 'hcaptcha') {
-      return {
-        kind: 'credentials',
-        site: 'linuxdo',
-        attemptId: state.attemptId,
-        account: state.enteredAccount,
-        secret: secretValue,
-        captchaPayload: state.captchaPayload,
-        yaohuoEngine: state.yaohuoEngine,
-        submitScript: buildLinuxDoCredentialSubmitScript(
-          state.attemptId,
-          state.enteredAccount,
-          secretValue,
-          state.captchaPayload.token
-        )
-      };
-    }
-    if (state.site === 'nodeseek' && state.captchaPayload.provider === 'turnstile') {
-      return {
-        kind: 'credentials',
-        site: 'nodeseek',
-        attemptId: state.attemptId,
-        account: state.enteredAccount,
-        secret: secretValue,
-        captchaPayload: state.captchaPayload,
-        yaohuoEngine: state.yaohuoEngine,
-        submitScript: buildNodeSeekCredentialSubmitScript(
-          state.attemptId,
-          state.enteredAccount,
-          secretValue,
-          state.captchaPayload.token
-        )
-      };
-    }
-    if (state.site === 'yaohuo' && state.captchaPayload.provider !== 'hcaptcha') {
-      return {
-        kind: 'credentials',
-        site: 'yaohuo',
-        attemptId: state.attemptId,
-        account: state.enteredAccount,
-        secret: secretValue,
-        captchaPayload: state.captchaPayload,
-        yaohuoEngine: state.yaohuoEngine,
-        submitScript: buildYaohuoCredentialSubmitScript(
-          state.attemptId,
-          state.enteredAccount,
-          secretValue,
-          state.yaohuoEngine,
-          state.captchaPayload
-        )
-      };
-    }
-    return null;
-  }, [
-    effectiveWebViewBlockMessage,
-    getWebViewPreparationRef,
-    readCurrentNetworkProxyStatusRef,
-    secretValue,
-    stage1Mounted,
-    state,
-    twoFactorCode,
-    visible
-  ]);
+    const { attemptId, enteredAccount: account, captchaPayload, yaohuoEngine } = state;
+    let submitScript: string;
+    if (state.site === 'linuxdo' && captchaPayload.provider === 'hcaptcha') {
+      submitScript = buildLinuxDoCredentialSubmitScript(attemptId, account, secretValue, captchaPayload.token);
+    } else if (state.site === 'nodeseek' && captchaPayload.provider === 'turnstile') {
+      submitScript = buildNodeSeekCredentialSubmitScript(attemptId, account, secretValue, captchaPayload.token);
+    } else if (state.site === 'yaohuo' && captchaPayload.provider !== 'hcaptcha') {
+      submitScript = buildYaohuoCredentialSubmitScript(attemptId, account, secretValue, yaohuoEngine, captchaPayload);
+    } else return null;
+    return {
+      kind: 'credentials',
+      site: state.site,
+      attemptId,
+      account,
+      secret: secretValue,
+      captchaPayload,
+      yaohuoEngine,
+      submitScript
+    };
+  }, [effectiveWebViewBlockMessage, optionsRef, secretValue, stage1Mounted, state, twoFactorCode, visible]);
 
   const sessionInitActive =
     state?.phase === 'session_init' && state.site === 'linuxdo' && !effectiveWebViewBlockMessage;

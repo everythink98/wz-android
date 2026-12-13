@@ -44,17 +44,15 @@ type FloorChoices = { first: number; count: number } | { floors: number[]; count
 function replyFloorChoices(topic: Topic, replies: readonly Reply[]): FloorChoices {
   const first = topic.source === 'linuxdo' ? 2 : 1;
   const last = topic.replyWatermark ?? topic.reading?.highestPostNumber ?? (first === 1 ? topic.replyCount : undefined);
-  const known = new Set<number>();
-  let lastLoaded = first - 1;
+  let highestOrKnown =
+    typeof last === 'number' && Number.isSafeInteger(last) && last >= first ? last : new Set<number>();
   for (const { floor } of replies) {
     if (typeof floor !== 'number' || !Number.isSafeInteger(floor) || floor < first) continue;
-    known.add(floor);
-    lastLoaded = Math.max(lastLoaded, floor);
+    if (typeof highestOrKnown === 'number') highestOrKnown = Math.max(highestOrKnown, floor);
+    else highestOrKnown.add(floor);
   }
-  if (typeof last === 'number' && Number.isSafeInteger(last) && last >= first) {
-    return { first, count: Math.max(last, lastLoaded) - first + 1 };
-  }
-  const floors = [...known].sort((a, b) => a - b);
+  if (typeof highestOrKnown === 'number') return { first, count: highestOrKnown - first + 1 };
+  const floors = [...highestOrKnown].sort((a, b) => a - b);
   return { floors, count: floors.length };
 }
 

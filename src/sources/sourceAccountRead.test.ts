@@ -1,24 +1,26 @@
+import { jsonResponse, jsonTextResponse } from '../../tests/helpers/jsonResponse';
+import { encodeNodeSeekPayload } from '../../tests/helpers/nodeSeekPayload';
+import type { Fetcher } from '@/platform/network/request';
 import { describe, expect, it, vi } from 'vitest';
 
-vi.mock('expo-secure-store', () => ({
-  getItemAsync: vi.fn(async () => null),
-  setItemAsync: vi.fn(async () => undefined),
-  deleteItemAsync: vi.fn(async () => undefined)
-}));
+const { emptySecureStore } = await vi.hoisted(() => import('../../tests/helpers/storageMocks'));
+vi.mock('expo-secure-store', emptySecureStore);
 
 import { getCurrentUserIdentity } from './sourceRead';
 
+function readNodeSeekIdentity(fetcher: Fetcher) {
+  return getCurrentUserIdentity({ source: 'nodeseek', fetcher, nodeSeekAuthenticated: true });
+}
+
 describe('source account read', () => {
   it('reads all three current identities only from their proven session seams', async () => {
-    const nodeSeekCurrentUserPayload = Buffer.from(
-      JSON.stringify({
-        user: {
-          member_id: 48872,
-          member_name: '我是ikun',
-          avatar: '/avatar/48872.png'
-        }
-      })
-    ).toString('base64');
+    const nodeSeekCurrentUserPayload = encodeNodeSeekPayload({
+      user: {
+        member_id: 48872,
+        member_name: '我是ikun',
+        avatar: '/avatar/48872.png'
+      }
+    });
     const fetcher = vi.fn(async (input: string, options?: RequestInit) => {
       if (input === 'https://www.nodeseek.com/') {
         return new Response(`<script id="temp-script">${nodeSeekCurrentUserPayload}</script>`);
@@ -26,16 +28,14 @@ describe('source account read', () => {
       if (input === 'https://linux.do/session/current.json') {
         expect(new Headers(options?.headers).get('User-Agent')).toBe('identity-agent');
         expect(new Headers(options?.headers).has('Cookie')).toBe(false);
-        return new Response(
-          JSON.stringify({
-            current_user: {
-              username: 'alice',
-              name: 'Alice',
-              avatar_template: '/user_avatar/linux.do/alice/{size}/1_2.png',
-              trust_level: 2
-            }
-          })
-        );
+        return jsonTextResponse({
+          current_user: {
+            username: 'alice',
+            name: 'Alice',
+            avatar_template: '/user_avatar/linux.do/alice/{size}/1_2.png',
+            trust_level: 2
+          }
+        });
       }
       if (input === 'https://www.yaohuo.me/wapindex.aspx?sid=-2') {
         return new Response(`
@@ -53,7 +53,7 @@ describe('source account read', () => {
       throw new Error(`unexpected ${input}`);
     });
 
-    const nodeseek = await getCurrentUserIdentity({ source: 'nodeseek', fetcher, nodeSeekAuthenticated: true });
+    const nodeseek = await readNodeSeekIdentity(fetcher);
     const linuxdo = await getCurrentUserIdentity({
       source: 'linuxdo',
       fetcher,
@@ -113,12 +113,7 @@ describe('source account read', () => {
   });
 
   it('treats an explicit anonymous linux.do current-session body as logged out', async () => {
-    const fetcher = vi.fn(
-      async () =>
-        new Response(JSON.stringify({ current_user: null }), {
-          headers: { 'content-type': 'application/json' }
-        })
-    );
+    const fetcher = vi.fn(async () => jsonResponse({ current_user: null }));
 
     await expect(
       getCurrentUserIdentity({
@@ -174,12 +169,7 @@ describe('source account read', () => {
   });
 
   it('keeps a malformed successful linux.do current-session body unknown', async () => {
-    const fetcher = vi.fn(
-      async () =>
-        new Response(JSON.stringify({ csrf: 'present-without-user' }), {
-          headers: { 'content-type': 'application/json' }
-        })
-    );
+    const fetcher = vi.fn(async () => jsonResponse({ csrf: 'present-without-user' }));
     const failure = await getCurrentUserIdentity({
       source: 'linuxdo',
       fetcher,
@@ -226,14 +216,12 @@ describe('source account read', () => {
         return new Response('<div>NodeSeek</div>');
       }
       if (input === 'https://www.nodeseek.com/api/account/getInfo/15105?readme=1') {
-        return new Response(JSON.stringify({ success: true, detail: { member_name: '备用用户', member_id: 15105 } }));
+        return jsonTextResponse({ success: true, detail: { member_name: '备用用户', member_id: 15105 } });
       }
       throw new Error(`unexpected ${input}`);
     });
 
-    await expect(getCurrentUserIdentity({ source: 'nodeseek', fetcher, nodeSeekAuthenticated: true })).rejects.toThrow(
-      '无法读取当前 NodeSeek 用户身份'
-    );
+    await expect(readNodeSeekIdentity(fetcher)).rejects.toThrow('无法读取当前 NodeSeek 用户身份');
     expect(fetcher).not.toHaveBeenCalledWith(
       'https://www.nodeseek.com/api/account/getInfo/15105?readme=1',
       expect.anything()
@@ -241,15 +229,13 @@ describe('source account read', () => {
   });
 
   it('does not treat unrelated embedded profile data as the current NodeSeek account', async () => {
-    const payload = Buffer.from(
-      JSON.stringify({
-        postData: { postId: 123 },
-        profile: {
-          member_id: 15105,
-          member_name: '公开资料用户'
-        }
-      })
-    ).toString('base64');
+    const payload = encodeNodeSeekPayload({
+      postData: { postId: 123 },
+      profile: {
+        member_id: 15105,
+        member_name: '公开资料用户'
+      }
+    });
     const fetcher = vi.fn(async (input: string) => {
       if (input === 'https://www.nodeseek.com/' || input === 'https://www.nodeseek.com/setting') {
         return new Response(`<script id="temp-script">${payload}</script>`);
@@ -257,13 +243,7 @@ describe('source account read', () => {
       throw new Error(`unexpected ${input}`);
     });
 
-    await expect(
-      getCurrentUserIdentity({
-        source: 'nodeseek',
-        fetcher,
-        nodeSeekAuthenticated: true
-      })
-    ).rejects.toThrow('无法读取当前 NodeSeek 用户身份');
+    await expect(readNodeSeekIdentity(fetcher)).rejects.toThrow('无法读取当前 NodeSeek 用户身份');
   });
 
   it('classifies an explicit NodeSeek guest page as an expired login', async () => {
@@ -276,13 +256,7 @@ describe('source account read', () => {
       throw new Error(`unexpected ${input}`);
     });
 
-    await expect(
-      getCurrentUserIdentity({
-        source: 'nodeseek',
-        fetcher,
-        nodeSeekAuthenticated: true
-      })
-    ).rejects.toMatchObject({
+    await expect(readNodeSeekIdentity(fetcher)).rejects.toMatchObject({
       source: 'nodeseek',
       loginRequired: true,
       reason: 'expired'
@@ -290,15 +264,13 @@ describe('source account read', () => {
   });
 
   it('reads the current NodeSeek identity from the current page without probing a user-id profile route', async () => {
-    const payload = Buffer.from(
-      JSON.stringify({
-        user: {
-          member_id: 48872,
-          member_name: '当前账号',
-          avatar: '/avatar/48872.png'
-        }
-      })
-    ).toString('base64');
+    const payload = encodeNodeSeekPayload({
+      user: {
+        member_id: 48872,
+        member_name: '当前账号',
+        avatar: '/avatar/48872.png'
+      }
+    });
     const fetcher = vi.fn(async (input: string) => {
       if (input === 'https://www.nodeseek.com/') {
         return new Response(`<script id="temp-script">${payload}</script>`);
@@ -306,13 +278,7 @@ describe('source account read', () => {
       throw new Error(`unexpected ${input}`);
     });
 
-    await expect(
-      getCurrentUserIdentity({
-        source: 'nodeseek',
-        fetcher,
-        nodeSeekAuthenticated: true
-      })
-    ).resolves.toMatchObject({
+    await expect(readNodeSeekIdentity(fetcher)).resolves.toMatchObject({
       source: 'nodeseek',
       id: '48872',
       username: '当前账号'
@@ -322,15 +288,13 @@ describe('source account read', () => {
   });
 
   it('keeps the proven NodeSeek current user when guest controls coexist in the document', async () => {
-    const payload = Buffer.from(
-      JSON.stringify({
-        user: {
-          member_id: 48872,
-          member_name: '当前账号',
-          avatar: '/avatar/48872.png'
-        }
-      })
-    ).toString('base64');
+    const payload = encodeNodeSeekPayload({
+      user: {
+        member_id: 48872,
+        member_name: '当前账号',
+        avatar: '/avatar/48872.png'
+      }
+    });
     const fetcher = vi.fn(async (input: string) => {
       if (input === 'https://www.nodeseek.com/') {
         return new Response(`
@@ -342,13 +306,7 @@ describe('source account read', () => {
       throw new Error(`unexpected ${input}`);
     });
 
-    await expect(
-      getCurrentUserIdentity({
-        source: 'nodeseek',
-        fetcher,
-        nodeSeekAuthenticated: true
-      })
-    ).resolves.toMatchObject({
+    await expect(readNodeSeekIdentity(fetcher)).resolves.toMatchObject({
       source: 'nodeseek',
       id: '48872',
       username: '当前账号'
@@ -364,13 +322,7 @@ describe('source account read', () => {
       throw new Error(`unexpected ${input}`);
     });
 
-    await expect(
-      getCurrentUserIdentity({
-        source: 'nodeseek',
-        fetcher,
-        nodeSeekAuthenticated: true
-      })
-    ).rejects.toThrow('无法读取当前 NodeSeek 用户身份');
+    await expect(readNodeSeekIdentity(fetcher)).rejects.toThrow('无法读取当前 NodeSeek 用户身份');
   });
 
   it('recognizes visible form links on a redirected NodeSeek sign-in page', async () => {
@@ -381,9 +333,7 @@ describe('source account read', () => {
       Object.defineProperty(response, 'url', { value: 'https://www.nodeseek.com/signIn.html' });
       return response;
     });
-    await expect(
-      getCurrentUserIdentity({ source: 'nodeseek', fetcher, nodeSeekAuthenticated: true })
-    ).rejects.toMatchObject({ reason: 'expired' });
+    await expect(readNodeSeekIdentity(fetcher)).rejects.toMatchObject({ reason: 'expired' });
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
@@ -400,13 +350,7 @@ describe('source account read', () => {
       throw new Error(`unexpected ${input}`);
     });
 
-    await expect(
-      getCurrentUserIdentity({
-        source: 'nodeseek',
-        fetcher,
-        nodeSeekAuthenticated: true
-      })
-    ).rejects.toThrow('无法读取当前 NodeSeek 用户身份');
+    await expect(readNodeSeekIdentity(fetcher)).rejects.toThrow('无法读取当前 NodeSeek 用户身份');
   });
 
   it.each([
@@ -426,9 +370,7 @@ describe('source account read', () => {
             : '<a class="Username" href="/space/7">测试账号</a>'
         )
     );
-    await expect(
-      getCurrentUserIdentity({ source: 'nodeseek', fetcher, nodeSeekAuthenticated: true })
-    ).resolves.toMatchObject({
+    await expect(readNodeSeekIdentity(fetcher)).resolves.toMatchObject({
       id: '7'
     });
     expect(fetcher.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(['/', '/setting']);
@@ -449,11 +391,7 @@ describe('source account read', () => {
       let failure: unknown;
 
       try {
-        await getCurrentUserIdentity({
-          source: 'nodeseek',
-          fetcher,
-          nodeSeekAuthenticated: true
-        });
+        await readNodeSeekIdentity(fetcher);
       } catch (error) {
         failure = error;
       }
@@ -475,9 +413,7 @@ describe('source account read', () => {
       throw new Error(`unexpected ${input}`);
     });
 
-    await expect(
-      getCurrentUserIdentity({ source: 'nodeseek', fetcher, nodeSeekAuthenticated: true })
-    ).resolves.toMatchObject({
+    await expect(readNodeSeekIdentity(fetcher)).resolves.toMatchObject({
       source: 'nodeseek',
       id: '15105',
       username: '新账号'
@@ -499,9 +435,7 @@ describe('source account read', () => {
       throw new Error(`unexpected ${input}`);
     });
 
-    await expect(getCurrentUserIdentity({ source: 'nodeseek', fetcher, nodeSeekAuthenticated: true })).rejects.toThrow(
-      '无法读取当前 NodeSeek 用户身份'
-    );
+    await expect(readNodeSeekIdentity(fetcher)).rejects.toThrow('无法读取当前 NodeSeek 用户身份');
   });
 
   it('does not use UID text beside a homepage author link as current-session proof', async () => {
@@ -515,13 +449,7 @@ describe('source account read', () => {
       throw new Error(`unexpected ${input}`);
     });
 
-    await expect(
-      getCurrentUserIdentity({
-        source: 'nodeseek',
-        fetcher,
-        nodeSeekAuthenticated: true
-      })
-    ).rejects.toThrow('无法读取当前 NodeSeek 用户身份');
+    await expect(readNodeSeekIdentity(fetcher)).rejects.toThrow('无法读取当前 NodeSeek 用户身份');
   });
 
   it('keeps a proven Yaohuo identity without reading profile or activity pages', async () => {

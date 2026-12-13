@@ -791,6 +791,16 @@ function FeedSortHarness({ onFilterChange }: { onFilterChange: (filter: SourceFe
   });
 }
 
+function scrollEvent(y: number, contentHeight = 3000, viewportHeight = 1000) {
+  return {
+    nativeEvent: {
+      contentOffset: { y },
+      contentSize: { height: contentHeight },
+      layoutMeasurement: { height: viewportHeight }
+    }
+  };
+}
+
 describe('Feed loading', () => {
   afterEach(cleanup);
 
@@ -1330,9 +1340,7 @@ describe('Feed loading', () => {
     expect(view.queryByTestId('feed-end-of-list')).toBeNull();
     const list = view.getByLabelText('列表，支持下拉刷新');
     await act(async () => list.props.onScrollBeginDrag());
-    await fireEvent.scroll(list, {
-      nativeEvent: { contentOffset: { y: 900 }, contentSize: { height: 1800 }, layoutMeasurement: { height: 1000 } }
-    });
+    await fireEvent.scroll(list, scrollEvent(900, 1800));
     expect(onLoadMore).not.toHaveBeenCalled();
     await fireEvent.press(view.getByRole('button', { name: '重试' }));
     expect(onRefresh).toHaveBeenCalledTimes(1);
@@ -1501,13 +1509,7 @@ describe('Feed loading', () => {
       getNativeAnimatedStyle(view.getByTestId('feed-create-topic-action', { includeHiddenElements: true })).opacity;
     const scroll = async (y: number) =>
       act(async () => {
-        view.getByTestId('feed-outcome-data-all-default').props.onScroll({
-          nativeEvent: {
-            contentOffset: { y },
-            contentSize: { height: 3000 },
-            layoutMeasurement: { height: 1000 }
-          }
-        });
+        view.getByTestId('feed-outcome-data-all-default').props.onScroll(scrollEvent(y));
       });
     expect(view.queryByLabelText('回到顶部')).toBeNull();
     expect(view.getByLabelText('发帖')).toBeTruthy();
@@ -1554,13 +1556,6 @@ describe('Feed loading', () => {
     'follows the final $direction scroll when direction changes before a render commits',
     async ({ initialOffsets, offsets, hidden }) => {
       const view = await render(renderFeed(false, [topic]));
-      const scrollEvent = (y: number) => ({
-        nativeEvent: {
-          contentOffset: { y },
-          contentSize: { height: 3000 },
-          layoutMeasurement: { height: 1000 }
-        }
-      });
       for (const offset of initialOffsets) {
         await fireEvent.scroll(view.getByTestId('feed-outcome-data-all-default'), scrollEvent(offset));
       }
@@ -1585,16 +1580,8 @@ describe('Feed loading', () => {
     expect(view.queryByLabelText('发帖')).toBeNull();
     await view.rerender(renderFeed(false, [topic], { enabledFeedSources: ['linuxdo'] }));
     expect(view.getByLabelText('发帖')).toBeTruthy();
-    await fireEvent.scroll(view.getByTestId('feed-outcome-data-all-default'), {
-      nativeEvent: { contentOffset: { y: 0 }, contentSize: { height: 3000 }, layoutMeasurement: { height: 1000 } }
-    });
-    await fireEvent.scroll(view.getByTestId('feed-outcome-data-all-default'), {
-      nativeEvent: {
-        contentOffset: { y: 640 },
-        contentSize: { height: 3000 },
-        layoutMeasurement: { height: 1000 }
-      }
-    });
+    await fireEvent.scroll(view.getByTestId('feed-outcome-data-all-default'), scrollEvent(0));
+    await fireEvent.scroll(view.getByTestId('feed-outcome-data-all-default'), scrollEvent(640));
     expect(view.queryByLabelText('发帖')).toBeNull();
 
     await view.rerender(renderFeed(true, [], { feedSource: 'v2ex' }));
@@ -1611,13 +1598,7 @@ describe('Feed loading', () => {
   it('keeps creation visibility stable when list measurements change without a reading gesture', async () => {
     const view = await render(renderFeed(false, [topic]));
     const scroll = async (y: number, height = 3000, viewport = 1000) =>
-      fireEvent.scroll(view.getByTestId('feed-outcome-data-all-default'), {
-        nativeEvent: {
-          contentOffset: { y },
-          contentSize: { height },
-          layoutMeasurement: { height: viewport }
-        }
-      });
+      fireEvent.scroll(view.getByTestId('feed-outcome-data-all-default'), scrollEvent(y, height, viewport));
 
     await scroll(0);
     await scroll(500);
@@ -1647,13 +1628,7 @@ describe('Feed loading', () => {
     const view = await render(<FeedSortHarness onFilterChange={onFilterChange} />);
 
     expect(view.getByTestId('mock-feed-first-visible')).toBeTruthy();
-    await fireEvent.scroll(view.getByTestId('feed-outcome-data-nodeseek-postTime'), {
-      nativeEvent: {
-        contentOffset: { y: 1200 },
-        contentSize: { height: 3000 },
-        layoutMeasurement: { height: 1000 }
-      }
-    });
+    await fireEvent.scroll(view.getByTestId('feed-outcome-data-nodeseek-postTime'), scrollEvent(1200));
     expect(view.queryByTestId('mock-feed-first-visible')).toBeNull();
     const mountsBeforeFilterChange = mockFlashListMountCount;
     mockFlashListScrollToOffset.mockClear();
@@ -1685,13 +1660,7 @@ describe('Feed loading', () => {
     const view = await render(<FeedFilterHarness />);
     const scrollAway = async (testID: string) => {
       await act(async () => {
-        view.getByTestId(testID).props.onScroll({
-          nativeEvent: {
-            contentOffset: { y: 640 },
-            contentSize: { height: 1600 },
-            layoutMeasurement: { height: 800 }
-          }
-        });
+        view.getByTestId(testID).props.onScroll(scrollEvent(640, 1600, 800));
       });
       expect(view.queryByTestId('mock-feed-first-visible')).toBeNull();
     };
@@ -1812,13 +1781,7 @@ describe('Feed loading', () => {
         </QueryTestWrapper>
       );
       const notifications: (() => void)[] = [];
-      const nearEndEvent = {
-        nativeEvent: {
-          contentOffset: { y: 900 },
-          contentSize: { height: 1800 },
-          layoutMeasurement: { height: 1000 }
-        }
-      };
+      const nearEndEvent = scrollEvent(900, 1800);
       try {
         await waitFor(() => expect(view.getByText('加载第 2 页')).toBeTruthy());
         notifyManager.setScheduler((callback) => notifications.push(callback));
@@ -1886,13 +1849,7 @@ describe('Feed loading', () => {
       })
     );
     const list = view.getByTestId('feed-outcome-data-all-default');
-    const nearEndEvent = {
-      nativeEvent: {
-        contentOffset: { y: 900 },
-        contentSize: { height: 1800 },
-        layoutMeasurement: { height: 1000 }
-      }
-    };
+    const nearEndEvent = scrollEvent(900, 1800);
 
     await act(async () => list.props.onScroll(nearEndEvent));
     expect(onLoadMore).not.toHaveBeenCalled();
@@ -2072,13 +2029,7 @@ describe('Feed loading', () => {
       requestedPages.length = 0;
       const list = view.getByLabelText('列表，支持下拉刷新');
       await act(async () => list.props.onScrollBeginDrag());
-      await fireEvent.scroll(list, {
-        nativeEvent: {
-          contentOffset: { y: 900 },
-          contentSize: { height: 1800 },
-          layoutMeasurement: { height: 1000 }
-        }
-      });
+      await fireEvent.scroll(list, scrollEvent(900, 1800));
       expect(requestedPages).toEqual([]);
       await fireEvent.press(view.getByText('加载第 3 页'));
       await waitFor(() => expect(view.getByText('重试加载第 3 页')).toBeTruthy());

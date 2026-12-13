@@ -672,8 +672,8 @@ export const FeedScreen = memo(function FeedScreen({
     [feedSource, renderFeedContent, setBackdropView]
   );
 
-  const renderCategoryRail = useCallback(
-    ({ value: routeSource }: { value: FeedSource }) => {
+  const categoryRails = useMemo(() => {
+    function renderCategoryRail({ value: routeSource }: { value: FeedSource }) {
       const active = routeSource === feedSource;
       const routeCategory = active ? categoryFilter : '';
       const routeFilter = active
@@ -748,22 +748,23 @@ export const FeedScreen = memo(function FeedScreen({
           )}
         </View>
       );
-    },
-    [
-      feedSource,
-      categoryFilter,
-      feedFilter,
-      feedFilters,
-      categoryGroups,
-      styles,
-      pagerWidth,
-      readingFilter,
-      changeReadingFilter,
-      changeCategoryFilter,
-      filterMenuOpen,
-      toggleFeedFilterMenu
-    ]
-  );
+    }
+    return enabledFeedSourceItems.map(renderCategoryRail);
+  }, [
+    enabledFeedSourceItems,
+    feedSource,
+    categoryFilter,
+    feedFilter,
+    feedFilters,
+    categoryGroups,
+    styles,
+    pagerWidth,
+    readingFilter,
+    changeReadingFilter,
+    changeCategoryFilter,
+    filterMenuOpen,
+    toggleFeedFilterMenu
+  ]);
 
   const renderFeedTabBar = useCallback(
     (props: TabBarProps<{ key: string }>) => (
@@ -796,19 +797,19 @@ export const FeedScreen = memo(function FeedScreen({
             style={[
               styles.feedCategoryTrack,
               {
-                width: enabledFeedSourceItems.length * pagerWidth,
+                width: categoryRails.length * pagerWidth,
                 transform: [
                   { translateX: NativeAnimated.multiply(props.position, I18nManager.isRTL ? pagerWidth : -pagerWidth) }
                 ]
               }
             ]}
           >
-            {enabledFeedSourceItems.map(renderCategoryRail)}
+            {categoryRails}
           </NativeAnimated.View>
         </View>
       </>
     ),
-    [canChangeFeedSelection, enabledFeedSourceItems, pagerWidth, renderCategoryRail, sourceHeaderHeight, styles, theme]
+    [canChangeFeedSelection, categoryRails, pagerWidth, sourceHeaderHeight, styles, theme]
   );
 
   const onPageLayout = useStartupPageLayout();

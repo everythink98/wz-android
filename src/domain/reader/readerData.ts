@@ -1,10 +1,9 @@
-import { z } from 'zod';
 import { parseForumUserLink } from '@/domain/forum/links';
 import { dateTime } from '@/domain/forum/presentation';
 import { shouldUseFallbackAccessRequirement, yaohuoProfileName } from '@/domain/forum/userNavigation';
 import { accessRequirementFromPlainText } from '@/domain/forum/accessRequirements';
 import { isRecord } from '@/domain/forum/html';
-import { sourceCatalog, sourceValues } from '@/domain/forum/sourceCatalog';
+import { sourceCatalog } from '@/domain/forum/sourceCatalog';
 import type {
   AccessRequirement,
   Category,
@@ -93,60 +92,6 @@ function createDefaultReaderSettings(): ReaderSettings {
   };
 }
 
-const sourceSchema = z.enum(sourceValues as [Source, ...Source[]]);
-const storedStringSchema = z.string().max(MAX_READER_STRING_LENGTH);
-const requiredStoredStringSchema = storedStringSchema.min(1);
-const storedTitleSchema = requiredStoredStringSchema.refine((title) => Boolean(title.trim()));
-const dateStringSchema = storedStringSchema.refine((value) => dateTime(value) > 0);
-// Source publication times may be unknown; local operation times must remain valid.
-const topicDateSchema = z.union([dateStringSchema, z.literal('')]);
-const topicShapeSchema = z
-  .object({
-    source: sourceSchema,
-    id: requiredStoredStringSchema,
-    title: storedTitleSchema,
-    url: requiredStoredStringSchema,
-    createdAt: topicDateSchema,
-    lastReplyAt: topicDateSchema.optional()
-  })
-  .loose();
-const userProfileShapeSchema = z
-  .object({
-    source: sourceSchema,
-    id: requiredStoredStringSchema,
-    username: requiredStoredStringSchema,
-    url: requiredStoredStringSchema,
-    topics: z.array(z.unknown()).optional()
-  })
-  .loose();
-const topicRecordSchema = z
-  .object({
-    topic: topicShapeSchema,
-    savedAt: dateStringSchema
-  })
-  .loose();
-// Only migration needs strict publication dates. Imports normalize them once in topicSummary.
-const importedTopicRecordSchema = topicRecordSchema.extend({
-  topic: topicShapeSchema.omit({ createdAt: true, lastReplyAt: true })
-});
-const topicIdentitySchema = topicShapeSchema.pick({ source: true, id: true });
-const followedUserRecordSchema = z
-  .object({
-    user: userProfileShapeSchema,
-    followedAt: dateStringSchema
-  })
-  .loose();
-const readerDataSchema = z
-  .object({
-    version: z.literal(readerDataVersion),
-    favorites: z.unknown().optional(),
-    history: z.unknown().optional(),
-    followedUsers: z.unknown().optional(),
-    deletedRecords: z.unknown().optional(),
-    settings: z.unknown().optional()
-  })
-  .loose();
-
 function userProfileUrl(source: Source, id: string, username = '') {
   const cleanId = String(id || '').trim();
   const cleanUsername = String(username || '').trim();
@@ -180,32 +125,63 @@ function canonicalTopicUrl(source: Source, id: string) {
 }
 
 function canonicalTopicAuthorUrl(topic: Topic) {
-  const linked = parseForumUserLink(topic.authorUrl || '', sourceCatalog[topic.source].baseUrl);
+  const base = sourceCatalog[topic.source].baseUrl;
+  const authorId = cleanString(topic.authorId);
+  // Only reuse an exact profile link generated from a plain ID. Other links can identify a different user.
+  const profile = /^[\w-]+$/.test(authorId) ? userProfileUrl(topic.source, authorId) : undefined;
+  if (profile && topic.authorUrl === profile) return profile;
+  const linked = parseForumUserLink(topic.authorUrl || '', base);
   if (linked?.source === topic.source) {
     return userProfileUrl(topic.source, cleanString(linked.id || topic.authorId), cleanString(linked.username));
   }
-  const authorId = cleanString(topic.authorId);
   return authorId ? userProfileUrl(topic.source, authorId, authorId) : '';
 }
 
-function isTopic(value: unknown): value is Topic {
-  return topicShapeSchema.safeParse(value).success;
+function cleanString(value: unknown) {
+  return typeof value === 'string' && value.length <= MAX_READER_STRING_LENGTH ? value : '';
 }
 
-function cleanString(value: unknown, fallback = '') {
-  if (typeof value !== 'string' || value.length > MAX_READER_STRING_LENGTH) {
-    return fallback;
-  }
-  return value;
+function hasStoredIdentity(value: unknown): value is Record<string, unknown> & Pick<Topic, 'source' | 'id'> {
+  return (
+    isRecord(value) &&
+    typeof value.source === 'string' &&
+    Object.hasOwn(sourceCatalog, value.source) &&
+    Boolean(cleanString(value.id))
+  );
+}
+
+function isStoredDate(value: unknown): value is string {
+  return dateTime(cleanString(value)) > 0;
+}
+
+// Imports normalize publication dates in topicSummary. Persisted dates can be unknown, but never malformed.
+function isTopic(value: unknown, mode: ReaderDecodeMode = 'migration'): value is Topic {
+  if (!hasStoredIdentity(value) || !cleanString(value.title).trim() || !cleanString(value.url)) return false;
+  return (
+    mode !== 'migration' ||
+    ((value.createdAt === '' || isStoredDate(value.createdAt)) &&
+      (value.lastReplyAt === undefined || value.lastReplyAt === '' || isStoredDate(value.lastReplyAt)))
+  );
+}
+
+function isTopicRecord(value: unknown, mode: ReaderDecodeMode = 'migration'): value is TopicRecord {
+  return isRecord(value) && isStoredDate(value.savedAt) && isTopic(value.topic, mode);
+}
+
+function isFollowedUserRecord(value: unknown): value is FollowedUserRecord {
+  if (!isRecord(value) || !isStoredDate(value.followedAt) || !hasStoredIdentity(value.user)) return false;
+  const { source, id, username, url, topics } = value.user;
+  return (
+    (source !== 'nodeseek' || /^\d+$/.test(id)) &&
+    Boolean(cleanString(username)) &&
+    Boolean(cleanString(url)) &&
+    (topics === undefined || Array.isArray(topics))
+  );
 }
 
 function cleanOptionalString(value: unknown) {
   const clean = cleanString(value).trim();
   return clean || undefined;
-}
-
-function hasPortableUrl(summary: { url: string }) {
-  return summary.url.length > 0 && summary.url.length <= MAX_READER_STRING_LENGTH;
 }
 
 function cleanOptionalLabelString(value: unknown) {
@@ -222,23 +198,20 @@ function cleanOptionalTopicDate(value: unknown) {
   return date && dateTime(date) > 0 ? date : undefined;
 }
 
-function sanitizePortableUrl(value: unknown, source?: Source) {
+function portableAvatar(value: unknown, source: Source) {
+  const raw = cleanOptionalString(value);
+  if (!raw) return undefined;
   try {
-    const raw = cleanString(value).trim();
-    if (!raw) {
-      return '';
-    }
-    const url = source ? new URL(raw, sourceCatalog[source].baseUrl) : new URL(raw);
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-      return '';
-    }
+    const base = source ? sourceCatalog[source].baseUrl : undefined;
+    const url = new URL(raw, /^https?:\/\//i.test(raw) ? undefined : base);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined;
     url.username = '';
     url.password = '';
     url.hash = '';
     url.search = '';
-    return url.toString();
+    return url.toString() || undefined;
   } catch {
-    return '';
+    return undefined;
   }
 }
 
@@ -279,9 +252,7 @@ export function topicSummary(topic: Topic): Topic {
     title: cleanString(topic.title),
     author: cleanString(topic.author),
     authorId: cleanOptionalString(topic.authorId),
-    authorAvatar: cleanOptionalString(topic.authorAvatar)
-      ? sanitizePortableUrl(topic.authorAvatar, topic.source) || undefined
-      : undefined,
+    authorAvatar: portableAvatar(topic.authorAvatar, topic.source),
     authorLevelLabel: cleanOptionalLabelString(topic.authorLevelLabel),
     authorUrl: cleanOptionalString(topic.authorUrl) ? canonicalTopicAuthorUrl(topic) || undefined : undefined,
     categoryId: cleanOptionalString(topic.categoryId),
@@ -310,13 +281,13 @@ function hasKnownReaderTopicTitle(topic: ReaderTopicTitle) {
   return (
     !topic.isSummaryPlaceholder &&
     topic.title !== fallbackReaderTopicTitle(topic) &&
-    storedTitleSchema.safeParse(topic.title).success
+    Boolean(cleanString(topic.title).trim())
   );
 }
 
 function storedTitle(topic: Pick<Topic, 'source' | 'id'>, title: unknown, known: (ReaderTopicTitle | undefined)[]) {
   const fallback = fallbackReaderTopicTitle(topic);
-  if (typeof title === 'string' && title !== fallback && storedTitleSchema.safeParse(title).success) return title;
+  if (typeof title === 'string' && title !== fallback && cleanString(title).trim()) return title;
   return (
     known.find((item) => item?.source === topic.source && item.id === topic.id && hasKnownReaderTopicTitle(item))
       ?.title ?? fallback
@@ -415,7 +386,8 @@ export function privateReaderTopicKeys(value: unknown, known?: ReadonlySet<strin
   const { favorites, history, followedUsers } = value;
   for (const collection of [favorites, history]) {
     if (!isRecord(collection)) continue;
-    for (const [key, record] of Object.entries(collection)) {
+    for (const key of Object.keys(collection)) {
+      const record = collection[key];
       if (isPrivateTopicRecord(record) && storedTopicKey(record.topic) === key) keys.add(key);
     }
   }
@@ -432,11 +404,10 @@ function repairStoredTopicTitle(
   record: Record<string, unknown> & { topic: Record<string, unknown> },
   counterpart: unknown
 ) {
-  const identity = topicIdentitySchema.safeParse(record.topic);
-  if (!identity.success || key !== topicKey(identity.data)) throw new Error('本机主题记录无法完整迁移，未修改原资料。');
-  const known = topicRecordSchema.safeParse(counterpart);
-  const topic = known.success && !isPrivateTopicRecord(known.data) ? known.data.topic : undefined;
-  return { ...record, topic: { ...record.topic, title: storedTitle(identity.data, undefined, [topic]) } };
+  if (!hasStoredIdentity(record.topic) || key !== topicKey(record.topic))
+    throw new Error('本机主题记录无法完整迁移，未修改原资料。');
+  const topic = isTopicRecord(counterpart) && !isPrivateTopicRecord(counterpart) ? counterpart.topic : undefined;
+  return { ...record, topic: { ...record.topic, title: storedTitle(record.topic, undefined, [topic]) } };
 }
 
 export function userSummary(
@@ -455,7 +426,7 @@ export function userSummary(
   for (const topic of Array.isArray(user.topics) ? user.topics : []) {
     if (!isTopic(topic) || isPrivateTopic(topic, privateKeys)) continue;
     const summary = topicSummary(topic);
-    if (topics.length >= 50 || !hasPortableUrl(summary)) continue;
+    if (topics.length >= 50 || !cleanString(summary.url)) continue;
     if (user.source === 'yaohuo' && !yaohuoProfileName(summary.author)) summary.author = displayName || username || id;
     topics.push(summary);
   }
@@ -464,7 +435,7 @@ export function userSummary(
     id,
     username,
     displayName,
-    avatar: cleanOptionalString(user.avatar) ? sanitizePortableUrl(user.avatar, user.source) || undefined : undefined,
+    avatar: portableAvatar(user.avatar, user.source),
     levelLabel: cleanOptionalLabelString(user.levelLabel),
     url: userProfileUrl(user.source, id, username),
     bio: cleanOptionalString(user.bio),
@@ -493,13 +464,8 @@ function cleanUserDisplayName(user: UserDetails) {
 }
 
 function cleanUserStat(source: Source, value: unknown) {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
-    return undefined;
-  }
-  if (source === 'yaohuo' && value > 999_999) {
-    return undefined;
-  }
-  return value;
+  const count = cleanOptionalNonNegativeInteger(value);
+  return source === 'yaohuo' && count !== undefined && count > 999_999 ? undefined : count;
 }
 
 export function createEmptyReaderData(): ReaderData {
@@ -529,7 +495,7 @@ export function userKey(user: Pick<UserProfile, 'source' | 'id'>) {
 }
 
 function recordMap(value: unknown, mode: ReaderDecodeMode): Record<string, unknown> {
-  if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>;
+  if (isRecord(value)) return value;
   if (value !== undefined && mode !== 'sanitize') throw new Error('本机资料记录格式不完整，未修改原资料。');
   return {};
 }
@@ -541,9 +507,9 @@ function normalizeRecordMap(
   privateKeys?: ReadonlySet<string>
 ): Record<string, TopicRecord> {
   const records = recordMap(value, mode);
-  const schema = mode === 'migration' ? topicRecordSchema : importedTopicRecordSchema;
   const next: Record<string, TopicRecord> = {};
-  for (const [key, raw] of Object.entries(records)) {
+  for (const key of Object.keys(records)) {
+    const raw = records[key];
     if (key === '__proto__') {
       if (mode !== 'sanitize') throw new Error('本机主题记录包含保留键，未修改原资料。');
       continue;
@@ -559,27 +525,25 @@ function normalizeRecordMap(
       mode !== 'sanitize' && hasMissingStoredTopicTitle(raw)
         ? repairStoredTopicTitle(key, raw, counterparts[key])
         : raw;
-    const parsed = schema.safeParse(record);
-    if (!parsed.success) {
+    if (!isTopicRecord(record, mode)) {
       if (mode !== 'sanitize') throw new Error('本机主题记录无法完整迁移，未修改原资料。');
       continue;
     }
-    const candidate = parsed.data as unknown as TopicRecord;
     if (mode !== 'sanitize') {
-      const count = candidate.visitCount;
-      if (key !== topicKey(candidate.topic) || (count !== undefined && (!Number.isSafeInteger(count) || count < 0)))
+      const count = record.visitCount;
+      if (key !== topicKey(record.topic) || (count !== undefined && (!Number.isSafeInteger(count) || count < 0)))
         throw new Error('本机主题记录无法完整迁移，未修改原资料。');
       if (mode === 'migration') {
-        next[key] = record as TopicRecord;
+        next[key] = record;
         continue;
       }
     }
-    const topic = topicSummary(candidate.topic);
-    if (!hasPortableUrl(topic)) continue;
+    const topic = topicSummary(record.topic);
+    if (!cleanString(topic.url)) continue;
     next[topicKey(topic)] = {
       topic,
-      savedAt: candidate.savedAt,
-      visitCount: cleanOptionalNonNegativeInteger(candidate.visitCount)
+      savedAt: record.savedAt,
+      visitCount: cleanOptionalNonNegativeInteger(record.visitCount)
     };
   }
   return next;
@@ -587,6 +551,8 @@ function normalizeRecordMap(
 
 function limitRecordMap<T>(records: Record<string, T>, limit: number, getTime: (record: T) => string | undefined) {
   const ranked = Object.entries(records).map((entry) => ({ entry, time: dateTime(getTime(entry[1])) }));
+  // These freshly sanitized maps need no copy when they already meet both retention constraints.
+  if (ranked.length <= limit && ranked.every(({ time }, i) => !i || ranked[i - 1]!.time >= time)) return records;
   ranked.sort((left, right) => right.time - left.time);
   if (ranked.length > limit) ranked.length = limit;
   return Object.fromEntries(ranked.map(({ entry }) => entry));
@@ -599,30 +565,29 @@ function normalizeFollowedUsers(
 ): Record<string, FollowedUserRecord> {
   const records = recordMap(value, mode);
   const next: Record<string, FollowedUserRecord> = {};
-  for (const [key, record] of Object.entries(records)) {
-    const parsed = followedUserRecordSchema.safeParse(record);
-    if (!parsed.success || (parsed.data.user.source === 'nodeseek' && !/^\d+$/.test(parsed.data.user.id))) {
+  for (const key of Object.keys(records)) {
+    const record = records[key];
+    if (!isFollowedUserRecord(record)) {
       if (mode !== 'sanitize') throw new Error('本机关注记录无法完整迁移，未修改原资料。');
       continue;
     }
-    const candidate = parsed.data as FollowedUserRecord;
     if (mode !== 'sanitize') {
-      if (key !== userKey(candidate.user)) throw new Error('本机关注记录无法完整迁移，未修改原资料。');
+      if (key !== userKey(record.user)) throw new Error('本机关注记录无法完整迁移，未修改原资料。');
       if (mode === 'migration') {
-        next[key] = withoutPrivateFollowedTopics(record as FollowedUserRecord, privateKeys);
+        next[key] = withoutPrivateFollowedTopics(record, privateKeys);
         continue;
       }
     }
-    const user = userSummary(candidate.user, privateKeys);
-    if (!user.id || !hasPortableUrl(user)) continue;
-    next[userKey(user)] = { user, followedAt: candidate.followedAt };
+    const user = userSummary(record.user, privateKeys);
+    if (!user.id || !cleanString(user.url)) continue;
+    next[userKey(user)] = { user, followedAt: record.followedAt };
   }
   return next;
 }
 
 function normalizeDeletedRecordMap(value: unknown, mode: ReaderDecodeMode, privateKeys?: ReadonlySet<string>) {
   const records = recordMap(value, mode);
-  const next: [string, string][] = [];
+  const next: Record<string, string> = {};
   for (const [key, deletedAt] of Object.entries(records)) {
     if (key === '__proto__') {
       if (mode !== 'sanitize') throw new Error('本机删除标记无法完整迁移，未修改原资料。');
@@ -632,14 +597,10 @@ function normalizeDeletedRecordMap(value: unknown, mode: ReaderDecodeMode, priva
     if (!key || typeof deletedAt !== 'string' || dateTime(deletedAt) <= 0) {
       if (mode !== 'sanitize') throw new Error('本机删除标记无法完整迁移，未修改原资料。');
     } else {
-      next.push([key, deletedAt]);
+      next[key] = deletedAt;
     }
   }
-  return Object.fromEntries(next);
-}
-
-function limitDeletedRecordMap(records: Record<string, string>) {
-  return limitRecordMap(records, MAX_DELETED_RECORDS, (time) => time);
+  return next;
 }
 
 export function sanitizeReaderSettings(value: unknown): ReaderSettings {
@@ -652,13 +613,7 @@ export function sanitizeReaderSettings(value: unknown): ReaderSettings {
 }
 
 function hasLegacyTypography(value: unknown): value is Record<string, unknown> {
-  return (
-    value !== null &&
-    typeof value === 'object' &&
-    !Array.isArray(value) &&
-    !Object.hasOwn(value, 'uiFontScale') &&
-    !Object.hasOwn(value, 'uiFontFamily')
-  );
+  return isRecord(value) && !Object.hasOwn(value, 'uiFontScale') && !Object.hasOwn(value, 'uiFontFamily');
 }
 
 function isLegacySystemFont(value: unknown) {
@@ -674,9 +629,8 @@ export function normalizeFontScale(value: unknown, fallback = 1) {
     : fallback;
 }
 
-function readerSettingsPatch(value: unknown): Partial<ReaderSettings> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
-  const base = value as Record<string, unknown>;
+function readerSettingsPatch(base: unknown): Partial<ReaderSettings> {
+  if (!isRecord(base)) return {};
   const patch: Partial<ReaderSettings> = {};
   if (base.listDensity === 'compact' || base.listDensity === 'standard' || base.listDensity === 'loose')
     patch.listDensity = base.listDensity;
@@ -703,16 +657,14 @@ function readerSettingsPatch(value: unknown): Partial<ReaderSettings> {
 }
 
 function decodeReaderData(
-  value: unknown,
+  data: unknown,
   mode: ReaderDecodeMode,
-  privateKeys = privateReaderTopicKeys(value)
+  privateKeys: ReadonlySet<string>
 ): ReaderRecords & { settings: unknown } {
-  const parsed = readerDataSchema.safeParse(value);
-  if (!parsed.success) {
+  if (!isRecord(data) || data.version !== readerDataVersion) {
     if (mode === 'sanitize') return createEmptyReaderData();
     throw new Error('本机资料版本或格式不受支持，未修改原资料。');
   }
-  const data = parsed.data;
   const favorites = recordMap(data.favorites, mode);
   const history = recordMap(data.history, mode);
   const deleted = recordMap(data.deletedRecords, mode);
@@ -742,10 +694,9 @@ export function readReaderBackupContent(value: unknown): ReaderBackupContent {
     isLegacySystemFont(data.settings.fontFamily) &&
     settings.lineHeight !== undefined &&
     settings.contentWidth !== undefined &&
-    value !== null &&
-    typeof value === 'object' &&
+    isRecord(value) &&
     ['favorites', 'history', 'followedUsers', 'deletedRecords'].every(
-      (key) => Object.hasOwn(value, key) && Object.getOwnPropertyDescriptor(value, key)?.value !== undefined
+      (key) => Object.getOwnPropertyDescriptor(value, key)?.value !== undefined
     );
   return {
     ...data,
@@ -778,56 +729,25 @@ export function validateStoredReaderRecords(
     : Object.values(normalizeRecordMap(records, 'migration', counterparts));
 }
 
-function mergeTimedMap<T>(
-  local: Record<string, T>,
+function mergeIntoCollection<T>(
+  records: Record<string, T>,
   remote: Record<string, T>,
-  getTime: (record: T) => string | undefined,
+  getTime: (record: T) => string,
   mergeFields?: (preferred: T, fallback: T) => T
 ) {
-  const merged = { ...local };
-  for (const [key, remoteRecord] of Object.entries(remote)) {
-    const localRecord = merged[key];
-    if (!localRecord) merged[key] = remoteRecord;
-    else if (dateTime(getTime(remoteRecord)) > dateTime(getTime(localRecord))) {
-      merged[key] = mergeFields?.(remoteRecord, localRecord) ?? remoteRecord;
-    } else if (mergeFields) merged[key] = mergeFields(localRecord, remoteRecord);
-  }
-  return merged;
-}
-
-function mergeDeletedMap(local: Record<string, string>, remote: Record<string, string>) {
-  const merged = { ...local };
-  for (const [key, remoteDeletedAt] of Object.entries(remote)) {
-    if (dateTime(remoteDeletedAt) > dateTime(merged[key])) {
-      merged[key] = remoteDeletedAt;
+  for (const key of Object.keys(remote)) {
+    const incoming = remote[key]!;
+    const current = records[key];
+    const at = getTime(incoming);
+    if (!current) {
+      if (dateTime(at) > 0) records[key] = incoming;
+      continue;
     }
+    const previous = getTime(current);
+    if (at !== previous && dateTime(at) > dateTime(previous)) {
+      records[key] = mergeFields?.(incoming, current) ?? incoming;
+    } else if (mergeFields) records[key] = mergeFields(current, incoming);
   }
-  return merged;
-}
-
-function mergeTimedMapWithDeleted<T>(
-  local: Record<string, T>,
-  remote: Record<string, T>,
-  localDeleted: Record<string, string>,
-  remoteDeleted: Record<string, string>,
-  getTime: (record: T) => string | undefined,
-  mergeFields?: (preferred: T, fallback: T) => T,
-  privateKeys?: ReadonlySet<string>
-) {
-  const records = mergeTimedMap(local, remote, getTime, mergeFields);
-  const deleted = mergeDeletedMap(localDeleted, remoteDeleted);
-  for (const key of privateKeys ?? []) {
-    delete records[key];
-    delete deleted[key];
-  }
-  for (const [key, record] of Object.entries(records)) {
-    if (dateTime(deleted[key]) >= dateTime(getTime(record))) {
-      delete records[key];
-    } else {
-      delete deleted[key];
-    }
-  }
-  return { records, deleted };
 }
 
 export function mergeReaderData(
@@ -837,51 +757,48 @@ export function mergeReaderData(
 ): ReaderData {
   const privateKeys = privateReaderTopicKeys(localValue, remote.privateTopicKeys ?? privateReaderTopicKeys(remote));
   for (const key of knownLocalKeys ?? []) privateKeys.add(key);
+  // Sanitization creates fresh maps. Capture the retention limit before adding the imported records.
   const local = sanitizeReaderData(localValue, privateKeys);
+  const historyLimit = Math.max(
+    MAX_HISTORY_RECORDS,
+    Object.keys(local.history).length,
+    Object.keys(remote.history).length
+  );
   const mergeTopic = (preferred: TopicRecord, fallback: TopicRecord) => ({
     ...preferred,
     visitCount: preferred.visitCount ?? fallback.visitCount,
     topic: topicSummaryForStorage(preferred.topic, fallback.topic)
   });
-  const mergeTopics = (kind: 'favorites' | 'history') =>
-    mergeTimedMapWithDeleted(
-      local[kind],
-      remote[kind],
-      local.deletedRecords[kind],
-      remote.deletedRecords[kind],
-      (record) => record.savedAt,
-      mergeTopic,
-      privateKeys
-    );
-  const favorites = mergeTopics('favorites');
-  const history = mergeTopics('history');
-  const followedUsers = mergeTimedMapWithDeleted(
-    local.followedUsers,
-    remote.followedUsers,
-    local.deletedRecords.followedUsers,
-    remote.deletedRecords.followedUsers,
-    (record) => record.followedAt
-  );
+  const savedAt = (record: TopicRecord) => record.savedAt;
+  for (const kind of ['favorites', 'history', 'followedUsers'] as const) {
+    const deleted = local.deletedRecords[kind];
+    mergeIntoCollection(deleted, remote.deletedRecords[kind], (time) => time);
+    if (kind === 'followedUsers') {
+      mergeIntoCollection(local[kind], remote[kind], (record) => record.followedAt);
+    } else {
+      mergeIntoCollection(local[kind], remote[kind], savedAt, mergeTopic);
+      for (const key of privateKeys) {
+        delete local[kind][key];
+        delete deleted[key];
+      }
+    }
+    for (const [key, at] of Object.entries(deleted)) {
+      if (!Object.hasOwn(local[kind], key)) continue;
+      const recordedAt = kind === 'followedUsers' ? local[kind][key]!.followedAt : local[kind][key]!.savedAt;
+      if (dateTime(at) >= dateTime(recordedAt)) delete local[kind][key];
+      else delete deleted[key];
+    }
+    local.deletedRecords[kind] = limitRecordMap(deleted, MAX_DELETED_RECORDS, (time) => time);
+  }
   if (privateKeys.size) {
-    for (const [key, record] of Object.entries(followedUsers.records)) {
-      followedUsers.records[key] = withoutPrivateFollowedTopics(record, privateKeys);
+    for (const [key, record] of Object.entries(local.followedUsers)) {
+      local.followedUsers[key] = withoutPrivateFollowedTopics(record, privateKeys);
     }
   }
 
   return {
-    version: readerDataVersion,
-    favorites: favorites.records,
-    history: limitRecordMap(
-      history.records,
-      Math.max(MAX_HISTORY_RECORDS, Object.keys(local.history).length, Object.keys(remote.history).length),
-      (record) => record.savedAt
-    ),
-    followedUsers: followedUsers.records,
-    deletedRecords: {
-      favorites: limitDeletedRecordMap(favorites.deleted),
-      history: limitDeletedRecordMap(history.deleted),
-      followedUsers: limitDeletedRecordMap(followedUsers.deleted)
-    },
+    ...local,
+    history: limitRecordMap(local.history, historyLimit, savedAt),
     settings: {
       ...local.settings,
       uiFontScale: local.settings.uiFontScale ?? remote.legacyUiFontScale ?? null,

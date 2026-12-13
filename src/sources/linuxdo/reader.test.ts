@@ -1,4 +1,4 @@
-import { jsonResponse } from '../../../tests/helpers/jsonResponse';
+import { jsonResponse, linuxDoListResponse } from '../../../tests/helpers/jsonResponse';
 import { describe, expect, it, vi } from 'vitest';
 
 import { sanitizeLinuxDoContentHtml } from './parser';
@@ -35,6 +35,33 @@ function topic(index: number) {
     created_at: '2026-08-15T00:00:00.000Z',
     posts_count: 1
   };
+}
+
+function readingFeedFetcher(rows: readonly unknown[]) {
+  return vi.fn(async (input: string) => {
+    const url = new URL(input);
+    if (url.pathname === '/filter.json' || !url.searchParams.has('order')) {
+      return linuxDoListResponse({ topics: [] });
+    }
+    return linuxDoListResponse({ topics: rows });
+  });
+}
+
+function fivePageFeedFetcher(
+  pages: ReadonlyMap<number, readonly ReturnType<typeof topic>[]>,
+  requestedPages: (string | null)[]
+) {
+  return vi.fn(async (input: string) => {
+    const url = new URL(input);
+    if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
+    const pageParam = url.searchParams.get('page');
+    requestedPages.push(pageParam);
+    const upstreamPage = Number(pageParam || 0);
+    return linuxDoListResponse({
+      topics: pages.get(upstreamPage) ?? [],
+      more_topics_url: upstreamPage < 4 ? `/latest?order=created&page=${upstreamPage + 1}` : null
+    });
+  });
 }
 
 it('keeps the publication time unknown for a restricted topic with no source timestamp', async () => {
@@ -225,12 +252,10 @@ describe('linux.do reader', () => {
   it('finishes repeated unusable activity pages and keeps other valid rows', async () => {
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname.endsWith('/filter.json')) return jsonResponse({ topic_list: { topics: [] } });
+      if (url.pathname.endsWith('/filter.json')) return linuxDoListResponse({ topics: [] });
       const page = Number(url.searchParams.get('page') || 0);
       if (page > 2) throw new Error('stuck on invalid pages');
-      return jsonResponse({
-        topic_list: { topics: page ? [{ id: 27 }] : [topic(1)], more_topics_url: '/latest?page=again' }
-      });
+      return linuxDoListResponse({ topics: page ? [{ id: 27 }] : [topic(1)], more_topics_url: '/latest?page=again' });
     });
     const page = await getLinuxDoFeed({
       fetcher,
@@ -292,6 +317,17 @@ describe('linux.do reader', () => {
       expect(fetcher).toHaveBeenCalledTimes(1);
     }
   );
+
+  it('supports encoded math and policy classes while retaining literal formula text', () => {
+    const html = sanitizeLinuxDoContentHtml(
+      '<DIV CLASS="poli&#99;y">声明<span class="policy-footer">隐藏</span></DIV>' +
+        '<SPAN CLASS="m&#97;th">  x &amp; &lt;a&gt;  </SPAN>',
+      []
+    );
+    expect(html).toContain('声明');
+    expect(html).not.toContain('隐藏');
+    expect(html).toContain('<forum-math-inline>x &amp; &lt;a&gt;</forum-math-inline>');
+  });
 
   it('keeps the declaration while removing site-injected policy controls and user statistics', () => {
     const html = sanitizeLinuxDoContentHtml(
@@ -600,9 +636,9 @@ describe('linux.do reader', () => {
       const fetcher = vi.fn(async (input: string) => {
         if (new URL(input).searchParams.has('order')) {
           now += 2_000;
-          return jsonResponse({ topic_list: { topics: [topic(1)] } });
+          return linuxDoListResponse({ topics: [topic(1)] });
         }
-        return jsonResponse({ topic_list: { topics: [{ ...topic(71), pinned: true, pinned_globally: true }] } });
+        return linuxDoListResponse({ topics: [{ ...topic(71), pinned: true, pinned_globally: true }] });
       });
       const latest = await getLinuxDoFeed({ fetcher });
       expect(latest.items.map(({ id }) => id)).toEqual(['71', '1']);
@@ -619,10 +655,8 @@ describe('linux.do reader', () => {
       paths.push(path);
       if (path === '/latest.json') return latest.promise;
       if (path !== '/filter.json') throw new Error(`Unexpected request: ${path}`);
-      return jsonResponse({
-        topic_list: {
-          topics: [{ ...topic(71), category_id: 2, pinned_globally: true, pinned: false, unpinned: true }]
-        }
+      return linuxDoListResponse({
+        topics: [{ ...topic(71), category_id: 2, pinned_globally: true, pinned: false, unpinned: true }]
       });
     };
     const feed = getLinuxDoFeed({ fetcher, linuxDoAccess: { authenticated: true } });
@@ -646,7 +680,7 @@ describe('linux.do reader', () => {
           topic_list: { topics: [{ ...topic(71), category_id: 8, pinned_globally: true, pinned: true }] }
         });
       }
-      return jsonResponse({ topic_list: { topics: [topic(1)] } });
+      return linuxDoListResponse({ topics: [topic(1)] });
     });
     const feed = await getLinuxDoFeed({ fetcher, linuxDoAccess: { authenticated: true, userAgent: 'fixture' } });
     expect(feed.items.find((row) => row.id === '71')?.category).toBe('社区公告');
@@ -681,11 +715,9 @@ describe('linux.do reader', () => {
         expect(new Headers(init?.headers).get('Discourse-Logged-In')).toBe('true');
         expect(url.searchParams.get('q')).toContain('in:pinned');
         const next = url.searchParams.has('page');
-        return jsonResponse({
-          topic_list: {
-            topics: next ? [localPin, globalPin] : [localPin],
-            more_topics_url: next ? null : '/filter?q=in%3Apinned&page=1'
-          }
+        return linuxDoListResponse({
+          topics: next ? [localPin, globalPin] : [localPin],
+          more_topics_url: next ? null : '/filter?q=in%3Apinned&page=1'
         });
       }
       return jsonResponse({
@@ -713,11 +745,9 @@ describe('linux.do reader', () => {
 
   it('trusts the server cursor instead of probing one extra list page', async () => {
     const fetcher = vi.fn(async (_url: string) =>
-      jsonResponse({
-        topic_list: {
-          topics: Array.from({ length: 30 }, (_, index) => topic(index + 1)),
-          more_topics_url: '/latest?order=created&page=1'
-        }
+      linuxDoListResponse({
+        topics: Array.from({ length: 30 }, (_, index) => topic(index + 1)),
+        more_topics_url: '/latest?order=created&page=1'
       })
     );
 
@@ -731,11 +761,9 @@ describe('linux.do reader', () => {
   it('continues a nonempty malformed feed page and retains overflow from the final upstream window', async () => {
     const fetcher = vi.fn(async (url: string) => {
       const page = Number(new URL(url).searchParams.get('page') || '0');
-      return jsonResponse({
-        topic_list: {
-          topics: page === 0 ? [{}] : page === 1 ? [topic(1)] : [topic(2), topic(3)],
-          more_topics_url: page < 2 ? '/latest?page=next' : null
-        }
+      return linuxDoListResponse({
+        topics: page === 0 ? [{}] : page === 1 ? [topic(1)] : [topic(2), topic(3)],
+        more_topics_url: page < 2 ? '/latest?page=next' : null
       });
     });
     const result = await getLinuxDoFeed({ fetcher, limit: 2 });
@@ -745,9 +773,7 @@ describe('linux.do reader', () => {
   });
 
   it('stops an empty raw feed window even when the server advertises more topics', async () => {
-    const fetcher = vi.fn(async () =>
-      jsonResponse({ topic_list: { topics: [], more_topics_url: '/latest?page=next' } })
-    );
+    const fetcher = vi.fn(async () => linuxDoListResponse({ topics: [], more_topics_url: '/latest?page=next' }));
     await expect(getLinuxDoFeed({ fetcher, limit: 2 })).resolves.toMatchObject({
       items: [],
       hasMore: false,
@@ -760,13 +786,11 @@ describe('linux.do reader', () => {
     const requestedPages: (string | null)[] = [];
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (!url.searchParams.has('order')) return jsonResponse({ topic_list: { topics: [] } });
+      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
       requestedPages.push(url.searchParams.get('page'));
-      return jsonResponse({
-        topic_list: {
-          topics: [topic(1)],
-          more_topics_url: '/latest?order=created&page=1'
-        }
+      return linuxDoListResponse({
+        topics: [topic(1)],
+        more_topics_url: '/latest?order=created&page=1'
       });
     });
 
@@ -782,14 +806,12 @@ describe('linux.do reader', () => {
     const pageRows = [topic(1), topic(2), topic(3)];
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (!url.searchParams.has('order')) return jsonResponse({ topic_list: { topics: [] } });
+      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
       const page = url.searchParams.get('page');
       requestedPages.push(page);
-      return jsonResponse({
-        topic_list: {
-          topics: page === '3' ? [topic(4), topic(5), topic(6)] : pageRows,
-          more_topics_url: page === '3' ? null : `/latest?order=created&page=${Number(page || 0) + 1}`
-        }
+      return linuxDoListResponse({
+        topics: page === '3' ? [topic(4), topic(5), topic(6)] : pageRows,
+        more_topics_url: page === '3' ? null : `/latest?order=created&page=${Number(page || 0) + 1}`
       });
     });
 
@@ -810,16 +832,14 @@ describe('linux.do reader', () => {
     const requestedPages: (string | null)[] = [];
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (!url.searchParams.has('order')) return jsonResponse({ topic_list: { topics: [] } });
+      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
       const pageParam = url.searchParams.get('page');
       requestedPages.push(pageParam);
       const page = Number(pageParam || 0);
       if (page > 2) throw new Error('exceeded invalid page bound');
-      return jsonResponse({
-        topic_list: {
-          topics: page === 0 ? [topic(1)] : page === 1 ? [{ id: 91 }] : [{}],
-          more_topics_url: '/latest?page=next'
-        }
+      return linuxDoListResponse({
+        topics: page === 0 ? [topic(1)] : page === 1 ? [{ id: 91 }] : [{}],
+        more_topics_url: '/latest?page=next'
       });
     });
 
@@ -839,15 +859,13 @@ describe('linux.do reader', () => {
     ]);
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (!url.searchParams.has('order')) return jsonResponse({ topic_list: { topics: [] } });
+      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
       const pageParam = url.searchParams.get('page');
       requestedPages.push(pageParam);
       const page = Number(pageParam || 0);
-      return jsonResponse({
-        topic_list: {
-          topics: pages.get(page) ?? [],
-          more_topics_url: page < 2 ? '/latest?page=next' : null
-        }
+      return linuxDoListResponse({
+        topics: pages.get(page) ?? [],
+        more_topics_url: page < 2 ? '/latest?page=next' : null
       });
     });
 
@@ -868,15 +886,13 @@ describe('linux.do reader', () => {
     const requestedPages: (string | null)[] = [];
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (!url.searchParams.has('order')) return jsonResponse({ topic_list: { topics: [] } });
+      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
       const pageParam = url.searchParams.get('page');
       requestedPages.push(pageParam);
       const page = Number(pageParam || 0);
-      return jsonResponse({
-        topic_list: {
-          topics: page === 0 ? [topic(1), topic(2)] : [topic(3)],
-          more_topics_url: '/latest?order=created&page=1'
-        }
+      return linuxDoListResponse({
+        topics: page === 0 ? [topic(1), topic(2)] : [topic(3)],
+        more_topics_url: '/latest?order=created&page=1'
       });
     });
 
@@ -896,16 +912,14 @@ describe('linux.do reader', () => {
         const pageParam = url.searchParams.get('page');
         requestedPages.push(pageParam);
         const page = Number(pageParam || 0);
-        return jsonResponse({
-          topic_list: {
-            topics:
-              page === 1
-                ? Array.from({ length: 30 }, (_, index) => topic(31 + index))
-                : page === 2
-                  ? [topic(61), topic(62)]
-                  : [],
-            more_topics_url: page === 1 ? '/latest?order=created&page=2' : null
-          }
+        return linuxDoListResponse({
+          topics:
+            page === 1
+              ? Array.from({ length: 30 }, (_, index) => topic(31 + index))
+              : page === 2
+                ? [topic(61), topic(62)]
+                : [],
+          more_topics_url: page === 1 ? '/latest?order=created&page=2' : null
         });
       });
 
@@ -932,13 +946,7 @@ describe('linux.do reader', () => {
       { ...topic(4), unseen: true, last_read_post_number: 2, highest_post_number: 3 },
       { ...topic(5), unseen: true, archetype: 'private_message', highest_post_number: 3 }
     ];
-    const fetcher = vi.fn(async (input: string) => {
-      const url = new URL(input);
-      if (url.pathname === '/filter.json' || !url.searchParams.has('order')) {
-        return jsonResponse({ topic_list: { topics: [] } });
-      }
-      return jsonResponse({ topic_list: { topics: rows } });
-    });
+    const fetcher = readingFeedFetcher(rows);
 
     const authenticated = await getLinuxDoFeed({
       fetcher,
@@ -969,13 +977,7 @@ describe('linux.do reader', () => {
       { ...topic(7), unseen: true, highest_post_number: 17, unread_posts: 2 },
       { ...topic(8), unseen: true, highest_post_number: 17, unread: true }
     ];
-    const fetcher = vi.fn(async (input: string) => {
-      const url = new URL(input);
-      if (url.pathname === '/filter.json' || !url.searchParams.has('order')) {
-        return jsonResponse({ topic_list: { topics: [] } });
-      }
-      return jsonResponse({ topic_list: { topics: rows } });
-    });
+    const fetcher = readingFeedFetcher(rows);
 
     const authenticated = await getLinuxDoFeed({
       fetcher,
@@ -1064,39 +1066,33 @@ describe('linux.do reader', () => {
     const requestedPages: (string | null)[] = [];
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (!url.searchParams.has('order')) return jsonResponse({ topic_list: { topics: [] } });
+      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
       const pageParam = url.searchParams.get('page');
       requestedPages.push(pageParam);
       const upstreamPage = Number(pageParam || 0);
       if (upstreamPage === 0) {
-        return jsonResponse({
-          topic_list: {
-            topics: [topic(1), topic(2)],
-            more_topics_url: '/latest?order=created&page=1'
-          }
+        return linuxDoListResponse({
+          topics: [topic(1), topic(2)],
+          more_topics_url: '/latest?order=created&page=1'
         });
       }
       if (upstreamPage === 1) {
-        return jsonResponse({
-          topic_list: {
-            topics: [
-              { ...topic(1), pinned: true, pinned_globally: true },
-              { ...topic(2), required_trust_level: 3 },
-              topic(3),
-              topic(4)
-            ],
-            more_topics_url: '/latest?order=created&page=2'
-          }
-        });
-      }
-      return jsonResponse({
-        topic_list: {
+        return linuxDoListResponse({
           topics: [
             { ...topic(1), pinned: true, pinned_globally: true },
-            { ...topic(2), required_trust_level: 3 }
+            { ...topic(2), required_trust_level: 3 },
+            topic(3),
+            topic(4)
           ],
-          more_topics_url: '/latest?order=created&page=1'
-        }
+          more_topics_url: '/latest?order=created&page=2'
+        });
+      }
+      return linuxDoListResponse({
+        topics: [
+          { ...topic(1), pinned: true, pinned_globally: true },
+          { ...topic(2), required_trust_level: 3 }
+        ],
+        more_topics_url: '/latest?order=created&page=1'
       });
     });
 
@@ -1135,17 +1131,13 @@ describe('linux.do reader', () => {
     let page1Reads = 0;
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (!url.searchParams.has('order')) return jsonResponse({ topic_list: { topics: [] } });
+      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
       const upstreamPage = Number(url.searchParams.get('page') || 0);
       if (upstreamPage === 0) {
-        return jsonResponse({
-          topic_list: { topics: page0, more_topics_url: '/latest?order=created&page=1' }
-        });
+        return linuxDoListResponse({ topics: page0, more_topics_url: '/latest?order=created&page=1' });
       }
       page1Reads += 1;
-      return jsonResponse({
-        topic_list: { topics: page1Reads === 1 ? initialPage1 : shiftedPage1, more_topics_url: null }
-      });
+      return linuxDoListResponse({ topics: page1Reads === 1 ? initialPage1 : shiftedPage1, more_topics_url: null });
     });
 
     const first = await getLinuxDoFeed({ fetcher, limit: 30 });
@@ -1176,11 +1168,9 @@ describe('linux.do reader', () => {
     let page0Reads = 0;
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (!url.searchParams.has('order')) return jsonResponse({ topic_list: { topics: [] } });
+      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
       page0Reads += 1;
-      return jsonResponse({
-        topic_list: { topics: page0Reads === 1 ? initialPage0 : shiftedPage0, more_topics_url: null }
-      });
+      return linuxDoListResponse({ topics: page0Reads === 1 ? initialPage0 : shiftedPage0, more_topics_url: null });
     });
 
     const first = await getLinuxDoFeed({ fetcher, limit: 30 });
@@ -1206,19 +1196,7 @@ describe('linux.do reader', () => {
       [3, [topic(4), topic(5), topic(6)]],
       [4, [topic(7), topic(8), topic(9)]]
     ]);
-    const fetcher = vi.fn(async (input: string) => {
-      const url = new URL(input);
-      if (!url.searchParams.has('order')) return jsonResponse({ topic_list: { topics: [] } });
-      const pageParam = url.searchParams.get('page');
-      requestedPages.push(pageParam);
-      const upstreamPage = Number(pageParam || 0);
-      return jsonResponse({
-        topic_list: {
-          topics: pages.get(upstreamPage) ?? [],
-          more_topics_url: upstreamPage < 4 ? `/latest?order=created&page=${upstreamPage + 1}` : null
-        }
-      });
-    });
+    const fetcher = fivePageFeedFetcher(pages, requestedPages);
 
     const first = await getLinuxDoFeed({ fetcher, limit: 6 });
     expect(requestedPages).toEqual([null, '1']);
@@ -1237,22 +1215,18 @@ describe('linux.do reader', () => {
     const page0 = Array.from({ length: 20 }, (_, index) => topic(index + 1));
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (!url.searchParams.has('order')) return jsonResponse({ topic_list: { topics: [] } });
+      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
       const pageParam = url.searchParams.get('page');
       requestedPages.push(pageParam);
       const upstreamPage = Number(pageParam || 0);
       if (upstreamPage > 10) throw new Error('exceeded distinct seen-overlap scan bound');
       if (upstreamPage === 0) {
-        return jsonResponse({
-          topic_list: { topics: page0, more_topics_url: '/latest?order=created&page=1' }
-        });
+        return linuxDoListResponse({ topics: page0, more_topics_url: '/latest?order=created&page=1' });
       }
       const start = (upstreamPage - 1) * 2 + 1;
-      return jsonResponse({
-        topic_list: {
-          topics: [topic(start), topic(start + 1)],
-          more_topics_url: `/latest?order=created&page=${upstreamPage + 1}`
-        }
+      return linuxDoListResponse({
+        topics: [topic(start), topic(start + 1)],
+        more_topics_url: `/latest?order=created&page=${upstreamPage + 1}`
       });
     });
 
@@ -1277,19 +1251,7 @@ describe('linux.do reader', () => {
       [3, [topic(2), topic(1)]],
       [4, [topic(5), topic(6)]]
     ]);
-    const fetcher = vi.fn(async (input: string) => {
-      const url = new URL(input);
-      if (!url.searchParams.has('order')) return jsonResponse({ topic_list: { topics: [] } });
-      const pageParam = url.searchParams.get('page');
-      requestedPages.push(pageParam);
-      const upstreamPage = Number(pageParam || 0);
-      return jsonResponse({
-        topic_list: {
-          topics: pages.get(upstreamPage) ?? [],
-          more_topics_url: upstreamPage < 4 ? `/latest?order=created&page=${upstreamPage + 1}` : null
-        }
-      });
-    });
+    const fetcher = fivePageFeedFetcher(pages, requestedPages);
 
     const first = await getLinuxDoFeed({ fetcher, limit: 4 });
     expect(first.items.map((item) => item.id)).toEqual(['1', '2', '3', '4']);
@@ -1328,13 +1290,7 @@ describe('linux.do reader', () => {
       { ...topic(13), unseen: true, highest_post_number: 6 },
       { ...topic(14), last_read_post_number: 7, highest_post_number: 11 }
     ];
-    const fetcher = vi.fn(async (input: string) => {
-      const url = new URL(input);
-      if (url.pathname === '/filter.json' || !url.searchParams.has('order')) {
-        return jsonResponse({ topic_list: { topics: [] } });
-      }
-      return jsonResponse({ topic_list: { topics: rows } });
-    });
+    const fetcher = readingFeedFetcher(rows);
 
     const result = await getLinuxDoFeed({
       fetcher,
@@ -1384,19 +1340,7 @@ describe('linux.do reader', () => {
       [3, Array.from({ length: 15 }, (_, index) => topic(index + 16))],
       [4, Array.from({ length: 30 }, (_, index) => topic(index + 61))]
     ]);
-    const fetcher = vi.fn(async (input: string) => {
-      const url = new URL(input);
-      if (!url.searchParams.has('order')) return jsonResponse({ topic_list: { topics: [] } });
-      const pageParam = url.searchParams.get('page');
-      requestedPages.push(pageParam);
-      const upstreamPage = Number(pageParam || 0);
-      return jsonResponse({
-        topic_list: {
-          topics: pages.get(upstreamPage) ?? [],
-          more_topics_url: upstreamPage < 4 ? `/latest?order=created&page=${upstreamPage + 1}` : null
-        }
-      });
-    });
+    const fetcher = fivePageFeedFetcher(pages, requestedPages);
 
     const first = await getLinuxDoFeed({ fetcher, limit: 30 });
     expect(requestedPages).toEqual([null]);
@@ -1429,7 +1373,7 @@ describe('linux.do reader', () => {
       );
       const fetcher = vi.fn(async (input: string) => {
         const url = new URL(input);
-        if (!url.searchParams.has('order')) return jsonResponse({ topic_list: { topics: [] } });
+        if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
         const pageParam = url.searchParams.get('page');
         requestedPages.push(pageParam);
         const upstreamPage = Number(pageParam || 0);
@@ -1438,11 +1382,9 @@ describe('linux.do reader', () => {
           mode === 'wrapping-url' && upstreamPage === 7
             ? '/latest?order=created&page=0'
             : `/latest?order=created&page=${upstreamPage + 1}`;
-        return jsonResponse({
-          topic_list: {
-            topics: upstreamPage < 8 ? pages[upstreamPage]! : [...pages[upstreamPage % 8]!].reverse(),
-            more_topics_url: nextUrl
-          }
+        return linuxDoListResponse({
+          topics: upstreamPage < 8 ? pages[upstreamPage]! : [...pages[upstreamPage % 8]!].reverse(),
+          more_topics_url: nextUrl
         });
       });
 
@@ -1483,27 +1425,23 @@ describe('linux.do reader', () => {
     const page7 = Array.from({ length: 30 }, (_, index) => topic(index + 31));
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (!url.searchParams.has('order')) return jsonResponse({ topic_list: { topics: [] } });
+      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
       const pageParam = url.searchParams.get('page');
       requestedPages.push(pageParam);
       const upstreamPage = Number(pageParam || 0);
       if (upstreamPage === 0) {
-        return jsonResponse({ topic_list: { topics: page0, more_topics_url: '/latest?order=created&page=1' } });
+        return linuxDoListResponse({ topics: page0, more_topics_url: '/latest?order=created&page=1' });
       }
       if (upstreamPage >= 1 && upstreamPage <= 6) {
         const start = (upstreamPage - 1) * 5 + 1;
-        return jsonResponse({
-          topic_list: {
-            topics: Array.from({ length: 5 }, (_, index) => topic(start + index)),
-            more_topics_url: `/latest?order=created&page=${upstreamPage + 1}`
-          }
+        return linuxDoListResponse({
+          topics: Array.from({ length: 5 }, (_, index) => topic(start + index)),
+          more_topics_url: `/latest?order=created&page=${upstreamPage + 1}`
         });
       }
-      return jsonResponse({
-        topic_list: {
-          topics: upstreamPage === 7 ? page7 : [],
-          more_topics_url: null
-        }
+      return linuxDoListResponse({
+        topics: upstreamPage === 7 ? page7 : [],
+        more_topics_url: null
       });
     });
 
@@ -1537,12 +1475,10 @@ describe('linux.do reader', () => {
     ]) {
       const fetcher = vi.fn(async (input: string) => {
         const url = new URL(input);
-        if (!url.searchParams.has('order')) return jsonResponse({ topic_list: { topics: [] } });
-        return jsonResponse({
-          topic_list: {
-            topics: [topic(1), topic(2)],
-            more_topics_url: badUrl
-          }
+        if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
+        return linuxDoListResponse({
+          topics: [topic(1), topic(2)],
+          more_topics_url: badUrl
         });
       });
 
@@ -1557,15 +1493,13 @@ describe('linux.do reader', () => {
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
       if (url.pathname === '/filter.json' || (url.pathname === '/latest.json' && !url.searchParams.has('order'))) {
-        return jsonResponse({ topic_list: { topics: [] } });
+        return linuxDoListResponse({ topics: [] });
       }
       requestedUrls.push(`${url.pathname}${url.search}`);
       const upstreamPage = Number(url.searchParams.get('page') || 0);
-      return jsonResponse({
-        topic_list: {
-          topics: [topic(upstreamPage * 10 + 1), topic(upstreamPage * 10 + 2)],
-          more_topics_url: upstreamPage < 2 ? `${url.pathname.replace('.json', '')}?page=${upstreamPage + 1}` : null
-        }
+      return linuxDoListResponse({
+        topics: [topic(upstreamPage * 10 + 1), topic(upstreamPage * 10 + 2)],
+        more_topics_url: upstreamPage < 2 ? `${url.pathname.replace('.json', '')}?page=${upstreamPage + 1}` : null
       });
     });
 
@@ -1649,28 +1583,24 @@ describe('linux.do reader', () => {
     const requestedPages: (string | null)[] = [];
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (!url.searchParams.has('order')) return jsonResponse({ topic_list: { topics: [] } });
+      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
       const pageParam = url.searchParams.get('page');
       requestedPages.push(pageParam);
       const upstreamPage = Number(pageParam || 0);
       if (upstreamPage === 0) {
-        return jsonResponse({
-          topic_list: {
-            topics: Array.from({ length: 30 }, (_, index) => topic(index + 1)),
-            more_topics_url: '/latest?order=created&page=1'
-          }
+        return linuxDoListResponse({
+          topics: Array.from({ length: 30 }, (_, index) => topic(index + 1)),
+          more_topics_url: '/latest?order=created&page=1'
         });
       }
-      return jsonResponse({
-        topic_list: {
-          topics: [
-            { ...topic(31), pinned: true, pinned_globally: true },
-            { ...topic(1), pinned: true, pinned_globally: true },
-            { ...topic(2), required_trust_level: 3 },
-            ...Array.from({ length: 29 }, (_, index) => topic(index + 32))
-          ],
-          more_topics_url: '/latest?order=created&page=2'
-        }
+      return linuxDoListResponse({
+        topics: [
+          { ...topic(31), pinned: true, pinned_globally: true },
+          { ...topic(1), pinned: true, pinned_globally: true },
+          { ...topic(2), required_trust_level: 3 },
+          ...Array.from({ length: 29 }, (_, index) => topic(index + 32))
+        ],
+        more_topics_url: '/latest?order=created&page=2'
       });
     });
 
@@ -1698,20 +1628,16 @@ describe('linux.do reader', () => {
     const requestedPages: (string | null)[] = [];
     const fetcher = vi.fn(async (input: string, init?: RequestInit) => {
       const url = new URL(input);
-      if (!url.searchParams.has('order')) return jsonResponse({ topic_list: { topics: [] } });
+      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
       const pageParam = url.searchParams.get('page');
       requestedPages.push(pageParam);
       const upstreamPage = Number(pageParam || 0);
       if (upstreamPage === 0) {
-        return jsonResponse({
-          topic_list: { topics: [topic(1), topic(2)], more_topics_url: '/latest?order=created&page=1' }
-        });
+        return linuxDoListResponse({ topics: [topic(1), topic(2)], more_topics_url: '/latest?order=created&page=1' });
       }
       if (upstreamPage === 1) {
         controller.abort();
-        return jsonResponse({
-          topic_list: { topics: [topic(1)], more_topics_url: '/latest?order=created&page=2' }
-        });
+        return linuxDoListResponse({ topics: [topic(1)], more_topics_url: '/latest?order=created&page=2' });
       }
       if (init?.signal?.aborted) throw new DOMException('aborted', 'AbortError');
       throw new Error('should not fetch page 2 after abort');
@@ -1729,33 +1655,29 @@ describe('linux.do reader', () => {
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
       if (url.pathname === '/filter.json' || !url.searchParams.has('order')) {
-        return jsonResponse({ topic_list: { topics: [] } });
+        return linuxDoListResponse({ topics: [] });
       }
       const upstreamPage = Number(url.searchParams.get('page') || 0);
       if (upstreamPage === 0) {
-        return jsonResponse({
-          topic_list: {
-            topics: [
-              { ...topic(1), last_read_post_number: 7, highest_post_number: 12 },
-              { ...topic(2), last_read_post_number: 7, highest_post_number: 12 },
-              { ...topic(3), last_read_post_number: 7, highest_post_number: 12 },
-              { ...topic(4), last_read_post_number: 7, highest_post_number: 12 }
-            ],
-            more_topics_url: '/latest?order=created&page=1'
-          }
+        return linuxDoListResponse({
+          topics: [
+            { ...topic(1), last_read_post_number: 7, highest_post_number: 12 },
+            { ...topic(2), last_read_post_number: 7, highest_post_number: 12 },
+            { ...topic(3), last_read_post_number: 7, highest_post_number: 12 },
+            { ...topic(4), last_read_post_number: 7, highest_post_number: 12 }
+          ],
+          more_topics_url: '/latest?order=created&page=1'
         });
       }
-      return jsonResponse({
-        topic_list: {
-          topics: [
-            { ...topic(1), last_read_post_number: 2, highest_post_number: 12 },
-            { ...topic(2), last_read_post_number: 0, highest_post_number: 12 },
-            { ...topic(3), last_read_post_number: null, highest_post_number: 12 },
-            { ...topic(4), highest_post_number: 15 },
-            { ...topic(5), unseen: true, highest_post_number: 6 }
-          ],
-          more_topics_url: null
-        }
+      return linuxDoListResponse({
+        topics: [
+          { ...topic(1), last_read_post_number: 2, highest_post_number: 12 },
+          { ...topic(2), last_read_post_number: 0, highest_post_number: 12 },
+          { ...topic(3), last_read_post_number: null, highest_post_number: 12 },
+          { ...topic(4), highest_post_number: 15 },
+          { ...topic(5), unseen: true, highest_post_number: 6 }
+        ],
+        more_topics_url: null
       });
     });
 
@@ -1788,10 +1710,8 @@ describe('linux.do reader', () => {
     const pinned = { ...topic(1), pinned: true, pinned_globally: true, highest_post_number: 12, unseen: false };
     const fetcher = vi.fn(async (input: string) => {
       const pinIndex = new URL(input).pathname === '/filter.json';
-      return jsonResponse({
-        topic_list: {
-          topics: [{ ...pinned, last_read_post_number: pinIndex ? 2 : 7 }]
-        }
+      return linuxDoListResponse({
+        topics: [{ ...pinned, last_read_post_number: pinIndex ? 2 : 7 }]
       });
     });
     const result = await getLinuxDoFeed({
@@ -1808,13 +1728,11 @@ describe('linux.do reader', () => {
   it('invalidates an earlier reading when the later feed window supplies the same floor with conflicting evidence', async () => {
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/filter.json') return jsonResponse({ topic_list: { topics: [] } });
+      if (url.pathname === '/filter.json') return linuxDoListResponse({ topics: [] });
       const first = !url.searchParams.has('page');
-      return jsonResponse({
-        topic_list: {
-          topics: [{ ...topic(1), unseen: !first, last_read_post_number: 7, highest_post_number: 12 }],
-          more_topics_url: first ? '/latest?order=created&page=1' : null
-        }
+      return linuxDoListResponse({
+        topics: [{ ...topic(1), unseen: !first, last_read_post_number: 7, highest_post_number: 12 }],
+        more_topics_url: first ? '/latest?order=created&page=1' : null
       });
     });
     const result = await getLinuxDoFeed({
@@ -1841,13 +1759,7 @@ describe('linux.do reader', () => {
       { ...topic(15), unseen: true, highest_post_number: 6 },
       { ...topic(15), unseen: true, highest_post_number: 6 }
     ];
-    const fetcher = vi.fn(async (input: string) => {
-      const url = new URL(input);
-      if (url.pathname === '/filter.json' || !url.searchParams.has('order')) {
-        return jsonResponse({ topic_list: { topics: [] } });
-      }
-      return jsonResponse({ topic_list: { topics: rows } });
-    });
+    const fetcher = readingFeedFetcher(rows);
 
     const result = await getLinuxDoFeed({
       fetcher,
@@ -1868,7 +1780,7 @@ describe('linux.do reader', () => {
   it('keeps the created-order feed usable when the optional pin read fails', async () => {
     const fetcher = vi.fn(async (url: string) =>
       new URL(url).searchParams.has('order')
-        ? jsonResponse({ topic_list: { topics: [topic(1)] } })
+        ? linuxDoListResponse({ topics: [topic(1)] })
         : new Response(null, { status: 503 })
     );
 
@@ -1883,10 +1795,8 @@ describe('linux.do reader', () => {
     const fetcher = vi.fn(async (input: string) =>
       input.includes('/site.json')
         ? jsonResponse({ category_list: { categories: [{ id: 5, name: 'Performance', slug: 'performance' }] } })
-        : jsonResponse({
-            topic_list: {
-              topics: [{ ...topic(1), category_id: 5 }]
-            }
+        : linuxDoListResponse({
+            topics: [{ ...topic(1), category_id: 5 }]
           })
     );
 
@@ -1950,7 +1860,7 @@ describe('linux.do catalog ownership', () => {
       const native = vi.fn<Fetcher>((input, init) =>
         new URL(input).pathname === '/site.json'
           ? waitForResponse(siteResponse.promise, init?.signal)
-          : Promise.resolve(jsonResponse({ topic_list: { topics: [{ ...topic(1), category_id: 5 }] } }))
+          : Promise.resolve(linuxDoListResponse({ topics: [{ ...topic(1), category_id: 5 }] }))
       );
       const browser = vi.fn<Fetcher>((_input, init) => waitForResponse(browserResponse.promise, init?.signal));
       const fetcher = createLinuxDoWebViewFallbackFetcher({ defaultFetcher: native, webViewFetcher: browser });

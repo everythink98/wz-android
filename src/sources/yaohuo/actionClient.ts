@@ -1,6 +1,6 @@
 import { normalizeYaohuoReplyDeletePath, type YaohuoActionRequest } from './actionRequest';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
-import { fetchWithTimeout, withUploadTransport, type Fetcher } from '@/platform/network/request';
+import { fetchWithTimeout, withUploadTransport, type Fetcher, type RequestOptions } from '@/platform/network/request';
 import { elementText, parseHtml, textContentFromHtml } from '@/domain/forum/html';
 import { parseUrl } from '@/domain/forum/safeUrls';
 import { parseYaohuoFavoriteRecordId, yaohuoTopicCategoryId, yaohuoTopicHeader } from './topicParser';
@@ -367,12 +367,9 @@ export async function runYaohuoAction({
   signal,
   timeoutMs,
   trace
-}: {
+}: RequestOptions & {
   request: YaohuoActionRequest;
-  fetcher?: Fetcher;
   deleteReplyCommitFetcher?: Fetcher;
-  signal?: AbortSignal;
-  timeoutMs?: number;
   trace?: DiagnosticTrace;
 }): Promise<YaohuoActionResult> {
   const requestUrl = new URL(request.path, YAOHUO_BASE_URL);

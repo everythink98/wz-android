@@ -213,12 +213,6 @@ function stableFallbackId(...parts: string[]) {
   return `fallback:${(hash >>> 0).toString(36)}`;
 }
 
-function counterpart(row: Record<string, unknown>, ownUserId: string) {
-  const senderId = text(row, 'sender_id', 'from', 'member_id', 'uid');
-  const receiverId = text(row, 'receiver_id', 'to', 'target_id');
-  return senderId === ownUserId ? receiverId : senderId || receiverId;
-}
-
 function notificationKind(group: NodeSeekGroup, row: Record<string, unknown>) {
   const explicit = text(row, 'notification_type', 'notificationType', 'notification_kind');
   if (!explicit) return groupConfig[group].kind;
@@ -231,7 +225,7 @@ function rowNotification(group: NodeSeekGroup, row: Record<string, unknown>, own
   const senderId = text(row, 'sender_id', 'from', 'member_id', 'uid');
   const actorId =
     group === 'message'
-      ? counterpart(row, ownUserId)
+      ? (senderId !== ownUserId && senderId) || text(row, 'receiver_id', 'to', 'target_id')
       : text(row, 'member_id', 'commenter_id', 'sender_id', 'uid', 'user_id');
   const createdValue = text(row, 'created_at', 'createdAt', 'time', 'sent_at', 'last_time');
   const preview = text(row, 'content', 'comment_content', 'excerpt', 'message', 'last_content');
@@ -298,14 +292,18 @@ function rowNotification(group: NodeSeekGroup, row: Record<string, unknown>, own
   } satisfies ForumNotification;
 }
 
-function sortKnownTimes(items: ForumNotification[]) {
+function sortKnownTimes<T extends { createdAt: string | null }>(items: T[], order: 'newest' | 'oldest') {
+  if (items.length < 2) return items;
   return items
     .map((item, index) => ({
       item,
       index,
       time: item.createdAt ? Date.parse(item.createdAt) : Number.NEGATIVE_INFINITY
     }))
-    .sort((left, right) => right.time - left.time || left.index - right.index)
+    .sort(
+      (left, right) =>
+        (order === 'newest' ? right.time - left.time : left.time - right.time) || left.index - right.index
+    )
     .map(({ item }) => item);
 }
 
@@ -342,25 +340,26 @@ export const nodeSeekNotificationAdapter = {
       })
     );
     const parsedItems = results.flatMap((result) => result.items) as ForumNotification[];
-    const idCounts = new Map<string, number>();
-    parsedItems.forEach((item) => idCounts.set(item.id, (idCounts.get(item.id) || 0) + 1));
-    const items = sortKnownTimes(parsedItems).filter(
-      (item) =>
-        (!options.unreadOnly || item.unread) &&
-        !(item.id.startsWith('message:fallback:') && (idCounts.get(item.id) || 0) > 1)
+    const fallbackCounts = new Map<string, number>();
+    for (const { id } of parsedItems) {
+      if (id.startsWith('message:fallback:')) fallbackCounts.set(id, (fallbackCounts.get(id) || 0) + 1);
+    }
+    const visible = options.unreadOnly ? parsedItems.filter((item) => item.unread) : parsedItems;
+    const items = sortKnownTimes(
+      fallbackCounts.size ? visible.filter(({ id }) => (fallbackCounts.get(id) || 0) < 2) : visible,
+      'newest'
     );
-    const ambiguousIdentity = parsedItems.some((item) => item.id.startsWith('message:fallback:'));
     const quality = notificationPageQuality(
       results.reduce((count, result) => count + result.candidateCount, 0),
       parsedItems.length,
-      ambiguousIdentity
+      fallbackCounts.size > 0
     );
     return mergeSourceDiagnosticSummaries(
       { items, cursor: null, hasMore: false, quality },
       'nodeseek-notifications',
       results,
       {
-        filteredCount: parsedItems.filter((item) => options.unreadOnly && !item.unread).length,
+        filteredCount: parsedItems.length - visible.length,
         ...(quality !== 'complete' ? { hasDegradation: true } : {})
       }
     );
@@ -394,8 +393,8 @@ export const nodeSeekNotificationAdapter = {
       const data = await fetchJson(`/api/notification/message/with/${encodeURIComponent(conversationId)}`, options);
       const rows = findRows(data, ['msgArray', 'messageList', 'list', 'data']);
       if (!rows) throw new Error('NodeSeek 消息返回内容格式不正确');
-      const messages = rows
-        .flatMap((row, index) => {
+      const messages = sortKnownTimes(
+        rows.flatMap((row, index) => {
           const id = text(row, 'id', 'message_id', 'msg_id') || `${conversationId}:${index}`;
           const isMarkdown = bool(row, 'is_markdown', 'markdown') ?? true;
           const content = isMarkdown
@@ -414,21 +413,16 @@ export const nodeSeekNotificationAdapter = {
               createdAt: toIsoString(createdValue) || null,
               mine: senderId === options.userId,
               unread: !(bool(row, 'viewed', 'is_read', 'read') ?? true),
-              senderId,
-              index
+              senderId
             }
           ];
-        })
-        .map((message) => ({
-          message,
-          time: message.createdAt ? Date.parse(message.createdAt) : Number.NEGATIVE_INFINITY
-        }))
-        .sort((left, right) => left.time - right.time || left.message.index - right.message.index)
-        .map(({ message }) => message);
+        }),
+        'oldest'
+      );
       return {
         notification: item,
         title: item.actor.name,
-        messages: messages.map(({ unread: _unread, senderId: _senderId, index: _index, ...message }) => message),
+        messages: messages.map(({ unread: _unread, senderId: _senderId, ...message }) => message),
         reply: { format: 'markdown' },
         unreadMessageIds: messages
           .filter((message) => message.unread && message.senderId === conversationId && /^\d+$/.test(message.id))

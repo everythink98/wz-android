@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, render, renderHook, waitFor } from '@testing-library/react-native';
+import { actResolveAndWait } from '../../helpers/actAndWait';
 import { lazy, Suspense, useLayoutEffect } from 'react';
 import { Text } from 'react-native';
 import { createRoot } from 'test-renderer';
@@ -96,10 +97,7 @@ describe('Backup status controller', () => {
       expect(hook.result.current.backup.backupOperation).toBe('export');
       expect(hook.result.current.diagnostics.diagnosticBusy).toBe(true);
       expect(exportLog).toHaveBeenCalledTimes(1);
-      await act(async () => {
-        share.resolve();
-        await log;
-      });
+      await actResolveAndWait(share, () => log);
       expect(hook.result.current.diagnostics.diagnosticBusy).toBe(false);
       expect(hook.result.current.backup.backupOperation).toBe('export');
     } finally {
@@ -350,10 +348,7 @@ describe('Backup status controller', () => {
     });
     expect(mockWriteAsStringAsync).not.toHaveBeenCalled();
     expect(mockIsSharingAvailableAsync).not.toHaveBeenCalled();
-    await act(async () => {
-      exported.resolve('{}');
-      await result;
-    });
+    await actResolveAndWait(exported, () => result, '{}');
     expect(exportBackup).toHaveBeenCalledTimes(1);
     expect(mockSaveBackupDocument).toHaveBeenCalledWith(expect.stringMatching(/\.json$/), '{}');
     expect(mockWriteAsStringAsync).not.toHaveBeenCalled();

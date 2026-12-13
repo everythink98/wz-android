@@ -132,12 +132,13 @@ export function verifyUploadTransportCase({
     );
   }
 
+  function checkSinglePost(pathname) {
+    check(metrics.serverA.postCounts[pathname] === 1, `[${caseId}] expected ${pathname} POST === 1`);
+  }
+
   switch (caseId) {
     case 'headers-200-then-drop-mid-body': {
-      check(
-        metrics.serverA.postCounts['/headers-200-then-drop-mid-body'] === 1,
-        `[${caseId}] expected /headers-200-then-drop-mid-body POST === 1`
-      );
+      checkSinglePost('/headers-200-then-drop-mid-body');
       check(
         postRecord.statusSent === 200 && postRecord.drainComplete === true,
         `[${caseId}] Server A did not flush 200`
@@ -151,10 +152,7 @@ export function verifyUploadTransportCase({
       break;
     }
     case 'slow-upload-exceeds-fixed-timeout': {
-      check(
-        metrics.serverA.postCounts['/slow-upload-exceeds-fixed-timeout'] === 1,
-        `[${caseId}] expected /slow-upload-exceeds-fixed-timeout POST === 1`
-      );
+      checkSinglePost('/slow-upload-exceeds-fixed-timeout');
       const slowBytes = Math.min(largeBytes, 4 * 1024 * 1024);
       check(
         postRecord.receivedBodyBytes >= slowBytes,
@@ -183,10 +181,7 @@ export function verifyUploadTransportCase({
       break;
     }
     case 'hang-after-upload-write': {
-      check(
-        metrics.serverA.postCounts['/hang-after-upload-write'] === 1,
-        `[${caseId}] expected /hang-after-upload-write POST === 1`
-      );
+      checkSinglePost('/hang-after-upload-write');
       check(postRecord.drainComplete === true, `[${caseId}] Server A did not finish draining upload body`);
       check(
         postRecord.disconnectedByClient === true,
@@ -216,7 +211,7 @@ export function verifyUploadTransportCase({
     case 'redirect-302':
     case 'redirect-303': {
       const expectedStatus = REDIRECT_CASE_STATUS.get(caseId);
-      check(metrics.serverA.postCounts[`/${caseId}`] === 1, `[${caseId}] expected /${caseId} POST === 1`);
+      checkSinglePost(`/${caseId}`);
       check(postRecord.hasApiKeyHeader === true, `[${caseId}] expected X-API-Key on origin request`);
       check(
         receipt.outcome === 'load' && receipt.status === expectedStatus,
@@ -233,24 +228,21 @@ export function verifyUploadTransportCase({
       break;
     }
     case 'status-408-default': {
-      check(metrics.serverA.postCounts['/status-408'] === 1, `[${caseId}] expected /status-408 POST === 1`);
+      checkSinglePost('/status-408');
       check(receipt.outcome === 'load' && receipt.status === 408, `[${caseId}] expected HTTP 408`);
       check(receipt.headers?.['retry-after'] === null, `[${caseId}] expected no Retry-After header`);
       check(receipt.responseUrl === `${baseUrlA}/status-408`, `[${caseId}] unexpected responseUrl`);
       break;
     }
     case 'status-408-retry-after-0': {
-      check(metrics.serverA.postCounts['/status-408'] === 1, `[${caseId}] expected /status-408 POST === 1`);
+      checkSinglePost('/status-408');
       check(receipt.outcome === 'load' && receipt.status === 408, `[${caseId}] expected HTTP 408`);
       check(receipt.headers?.['retry-after'] === '0', `[${caseId}] expected Retry-After: 0 preserved`);
       check(receipt.responseUrl === `${baseUrlA}/status-408?retryAfter=0`, `[${caseId}] unexpected responseUrl`);
       break;
     }
     case 'status-503-retry-after-0': {
-      check(
-        metrics.serverA.postCounts['/status-503-retry-after-0'] === 1,
-        `[${caseId}] expected /status-503-retry-after-0 POST === 1`
-      );
+      checkSinglePost('/status-503-retry-after-0');
       check(receipt.outcome === 'load' && receipt.status === 503, `[${caseId}] expected HTTP 503`);
       check(receipt.headers?.['retry-after'] === '0', `[${caseId}] expected Retry-After: 0 preserved`);
       check(receipt.responseUrl === `${baseUrlA}/status-503-retry-after-0`, `[${caseId}] unexpected responseUrl`);
@@ -262,19 +254,13 @@ export function verifyUploadTransportCase({
         metrics.serverA.requests.some((item) => item.method === 'GET' && item.path === '/warmup'),
         `[${caseId}] missing GET /warmup before POST /drop-after-receive`
       );
-      check(
-        metrics.serverA.postCounts['/drop-after-receive'] === 1,
-        `[${caseId}] expected /drop-after-receive POST === 1`
-      );
+      checkSinglePost('/drop-after-receive');
       check(postRecord.drainComplete === true, `[${caseId}] Server A did not finish receiving POST before drop`);
       check(receipt.outcome === 'error' && receipt.isTypeError === true, `[${caseId}] expected TypeError settlement`);
       break;
     }
     case 'cancel-mid-upload': {
-      check(
-        metrics.serverA.postCounts['/cancel-mid-upload'] === 1,
-        `[${caseId}] expected /cancel-mid-upload POST === 1`
-      );
+      checkSinglePost('/cancel-mid-upload');
       check(postRecord.disconnectedByClient === true, `[${caseId}] Server A did not observe client cancel disconnect`);
       check(
         receipt.outcome === 'error' &&
@@ -309,7 +295,7 @@ export function verifyUploadTransportCase({
       break;
     }
     case 'stall-mid-upload': {
-      check(metrics.serverA.postCounts['/stall-mid-upload'] === 1, `[${caseId}] expected /stall-mid-upload POST === 1`);
+      checkSinglePost('/stall-mid-upload');
       check(postRecord.drainComplete === false, `[${caseId}] upload drained completely instead of stalling mid-upload`);
       check(
         receipt.outcome === 'error' &&
@@ -332,7 +318,7 @@ export function verifyUploadTransportCase({
       break;
     }
     case 'small-fast-200': {
-      check(metrics.serverA.postCounts['/small-fast-200'] === 1, `[${caseId}] expected /small-fast-200 POST === 1`);
+      checkSinglePost('/small-fast-200');
       check(receipt.outcome === 'load' && receipt.status === 200, `[${caseId}] expected HTTP 200`);
       check(receipt.responseUrl === `${baseUrlA}/small-fast-200`, `[${caseId}] unexpected responseUrl`);
       check(
@@ -342,10 +328,7 @@ export function verifyUploadTransportCase({
       break;
     }
     case 'unknown-total-indeterminate': {
-      check(
-        metrics.serverA.postCounts['/slow-upload-exceeds-fixed-timeout'] === 1,
-        `[${caseId}] expected /slow-upload-exceeds-fixed-timeout POST === 1`
-      );
+      checkSinglePost('/slow-upload-exceeds-fixed-timeout');
       check(receipt.outcome === 'load' && receipt.status === 200, `[${caseId}] expected HTTP 200`);
       check(receipt.progress.uploadingCount >= 1, `[${caseId}] expected >= 1 indeterminate uploading event`);
       const uploadingSamples = receipt.progress.samples.filter((sample) => sample.phase === 'uploading');
@@ -363,10 +346,7 @@ export function verifyUploadTransportCase({
       break;
     }
     case 'loaded-gt-total-then-valid-progress': {
-      check(
-        metrics.serverA.postCounts['/slow-upload-exceeds-fixed-timeout'] === 1,
-        `[${caseId}] expected /slow-upload-exceeds-fixed-timeout POST === 1`
-      );
+      checkSinglePost('/slow-upload-exceeds-fixed-timeout');
       check(receipt.outcome === 'load' && receipt.status === 200, `[${caseId}] expected HTTP 200`);
       check(
         !receipt.progress.phasesSeen.includes('waiting-response'),
@@ -405,7 +385,7 @@ export function verifyUploadTransportCase({
       break;
     }
     case 'cf-challenge-403': {
-      check(metrics.serverA.postCounts['/cf-challenge-403'] === 1, `[${caseId}] expected /cf-challenge-403 POST === 1`);
+      checkSinglePost('/cf-challenge-403');
       check(receipt.outcome === 'load' && receipt.status === 403, `[${caseId}] expected HTTP 403`);
       check(receipt.headers?.['cf-mitigated'] === 'challenge', `[${caseId}] missing cf-mitigated: challenge`);
       check(receipt.headers?.['retry-after'] === '12', `[${caseId}] missing retry-after: 12`);
@@ -419,7 +399,7 @@ export function verifyUploadTransportCase({
       break;
     }
     case 'credentials-omit-no-cookie': {
-      check(metrics.serverA.postCounts['/small-fast-200'] === 1, `[${caseId}] expected /small-fast-200 POST === 1`);
+      checkSinglePost('/small-fast-200');
       check(postRecord.hasCookieHeader === false, `[${caseId}] Cookie header leaked under credentials: 'omit'`);
       check(receipt.outcome === 'load' && receipt.status === 200, `[${caseId}] expected HTTP 200`);
       break;

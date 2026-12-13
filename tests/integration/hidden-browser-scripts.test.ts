@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { encodeNodeSeekPayload, encodeNodeSeekPostData } from '../helpers/nodeSeekPayload';
 import { NODESEEK_ACCOUNT_DOCUMENT_TIMEOUT_MS, NODESEEK_BROWSER_FETCH_TIMEOUT_MS } from '@/sources/browserFetchTiming';
 import type {} from 'vitest/jsdom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -432,12 +433,10 @@ describe('hidden browser fetch scripts', () => {
         }
       }
     });
-    const staleEmbedded = Buffer.from(
-      JSON.stringify({
-        user: { member_id: 8, member_name: '旧用户', coin: 999, stardust: 999 },
-        allCategory: [{ key: 'tech', cn_text: '技术' }]
-      })
-    ).toString('base64');
+    const staleEmbedded = encodeNodeSeekPayload({
+      user: { member_id: 8, member_name: '旧用户', coin: 999, stardust: 999 },
+      allCategory: [{ key: 'tech', cn_text: '技术' }]
+    });
     const { postMessage } = runNodeSeekBrowserFetchScript(
       '/',
       `${scenario.staleEmbedded ? `<script id="temp-script" type="application/json">${staleEmbedded}</script>` : ''}
@@ -503,9 +502,9 @@ describe('hidden browser fetch scripts', () => {
     vi.useFakeTimers();
     try {
       Object.defineProperty(window, '__config__', { configurable: true, value: { user } });
-      const embedded = Buffer.from(
-        JSON.stringify({ user: { member_id: 7, member_name: '旧用户', coin: 999, stardust: 999 } })
-      ).toString('base64');
+      const embedded = encodeNodeSeekPayload({
+        user: { member_id: 7, member_name: '旧用户', coin: 999, stardust: 999 }
+      });
       const { postMessage } = runNodeSeekBrowserFetchScript(
         '/',
         `<script id="temp-script">${embedded}</script><li class="post-list-item">Already rendered homepage</li>`,
@@ -546,9 +545,7 @@ describe('hidden browser fetch scripts', () => {
   });
 
   it('does not accept stale overview data when a challenge overlays the public homepage', () => {
-    const embedded = Buffer.from(JSON.stringify({ user: { member_id: 7, member_name: '旧用户', coin: 999 } })).toString(
-      'base64'
-    );
+    const embedded = encodeNodeSeekPayload({ user: { member_id: 7, member_name: '旧用户', coin: 999 } });
     const { postMessage } = runNodeSeekBrowserFetchScript(
       '/',
       `<script>${embedded}</script><li class="post-list-item">Already rendered homepage</li>`,
@@ -1293,7 +1290,7 @@ describe('hidden browser fetch scripts', () => {
           }
         ]
       };
-      const html = `<script>${Buffer.from(JSON.stringify({ postData: data })).toString('base64')}</script>
+      const html = `<script>${encodeNodeSeekPostData(data)}</script>
       <h1>Report</h1><div id="0" data-comment-id="1" class="content-item"><article class="post-content">opening</article></div>
       ${['alice', 'bob']
         .map(

@@ -5,6 +5,7 @@ import { useLayoutEffect } from 'react';
 import { AppState, NativeModules, StyleSheet } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { act, fireEvent, render, waitFor } from '../render';
+import { actResolveAndWait } from '../../helpers/actAndWait';
 import appConfig from '../../../app.json';
 import { useAppUpdateRuntime } from '@/platform/update/useAppUpdateRuntime';
 import { MoreUpdatePanel } from '@/features/more/components/MoreUpdatePanel';
@@ -228,10 +229,7 @@ describe('recoverable app updates', () => {
       }
       expect(rootCommit).toHaveBeenCalledTimes(0);
     } finally {
-      await act(async () => {
-        completed.resolve(null);
-        await download;
-      });
+      await actResolveAndWait(completed, () => download, null);
     }
   });
   it('keeps one writer and bounded metadata saves through repeated progress bursts, pause and remount', async () => {
@@ -430,10 +428,7 @@ describe('recoverable app updates', () => {
       expect(hook.result.current.phase).toBe('pausing');
       expect(mockTaskFactory).not.toHaveBeenCalled();
       expect(mockReceivedOffsets).toEqual([]);
-      await act(async () => {
-        prepared.resolve();
-        await download;
-      });
+      await actResolveAndWait(prepared, () => download);
       expect(mockReceivedOffsets).toEqual([]);
       expect(mockTaskFactory).not.toHaveBeenCalled();
       expect(mockPause).not.toHaveBeenCalled();
@@ -444,10 +439,7 @@ describe('recoverable app updates', () => {
       expect(mockTaskFactory).toHaveBeenCalledTimes(1);
       expect(mockOpen).toHaveBeenCalledTimes(1);
     } finally {
-      await act(async () => {
-        prepared.resolve();
-        await download;
-      });
+      await actResolveAndWait(prepared, () => download);
       await hook.unmount();
     }
   });
@@ -511,10 +503,7 @@ describe('recoverable app updates', () => {
       await act(() => hook.result.current.pauseAppUpdateDownload());
       expect(mockPause).toHaveBeenCalledTimes(2);
     } finally {
-      await act(async () => {
-        pending.resolve(null);
-        await download;
-      });
+      await actResolveAndWait(pending, () => download, null);
       await hook.unmount();
     }
   });
@@ -536,10 +525,7 @@ describe('recoverable app updates', () => {
       });
       await waitFor(() => expect(mockReceivedOffsets).toEqual([0]));
       await act(() => hook.result.current.pauseAppUpdateDownload());
-      await act(async () => {
-        pending.resolve({});
-        await download;
-      });
+      await actResolveAndWait(pending, () => download, {});
       expect(hook.result.current.artifact).toMatchObject({ kind: 'verified', bytes: 100 });
       expect(mockOpen).not.toHaveBeenCalled();
     } finally {
@@ -720,10 +706,7 @@ describe('recoverable app updates', () => {
         await reached.promise;
         if (exit === 'pause') await act(() => original.result.current.pauseAppUpdateDownload());
         else await original.unmount();
-        await act(async () => {
-          release.resolve();
-          await transfer;
-        });
+        await actResolveAndWait(release, () => transfer);
         expect(mockReceivedOffsets).toEqual([32]);
         expect(mockFiles.get(target())).toBe(32);
         if (exit === 'unmount') current = await readyHook();
@@ -817,10 +800,7 @@ describe('recoverable app updates', () => {
     await first.unmount();
     const next = await renderHook(() => useAppUpdateRuntime(options));
     expect(next.result.current.phase).toBe('restoring');
-    await act(async () => {
-      stopped.resolve();
-      await download;
-    });
+    await actResolveAndWait(stopped, () => download);
     await waitFor(() => expect(next.result.current.phase).toBe('idle'));
     expect(next.result.current.artifact).toMatchObject({ kind: 'partial', downloadedBytes: 40 });
     await act(() => next.result.current.resumeAppUpdateDownload());
@@ -912,10 +892,7 @@ describe('recoverable app updates', () => {
     });
     await waitFor(() => expect(mockReceivedOffsets).toEqual([40]));
     await act(() => hook.result.current.pauseAppUpdateDownload());
-    await act(async () => {
-      completed.resolve({});
-      await transfer;
-    });
+    await actResolveAndWait(completed, () => transfer, {});
     expect(hook.result.current.artifact).toMatchObject({ kind: 'partial', downloadedBytes: 0 });
     expect(mockFiles.has(target())).toBe(false);
     expect(mockOpen).not.toHaveBeenCalled();

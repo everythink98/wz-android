@@ -400,8 +400,7 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
         .filter(String::isNotEmpty)
         .distinct()
         .singleOrNull() ?: return@runCatching null
-      MessageDigest.getInstance("SHA-256").digest("connect-level\u0000$token".toByteArray())
-        .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+      MessageDigest.getInstance("SHA-256").digest("connect-level\u0000$token".toByteArray()).toHexString()
     }.getOrNull()
     promise.resolve(fingerprint)
   }

@@ -40,13 +40,7 @@ import {
 } from './structuredComposerBridge';
 import { ComposerToolbar } from './ComposerToolbar';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import {
-  readerRadii,
-  type ReaderStyleSettings,
-  fontFamilyValue,
-  type ReaderTheme,
-  textSizeStyle
-} from '@/ui/theme/tokens';
+import { readerRadii, type ReaderStyleSettings, createUiTypography, type ReaderTheme } from '@/ui/theme/tokens';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
 import type { UploadProgressEvent } from '@/platform/network/request';
 import { UploadFeedback, uploadProgressLabel } from './UploadFeedback';
@@ -78,7 +72,7 @@ export type StructuredReplyComposerHandle = {
 };
 
 function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const fontSize = (size: number) => Math.round(size * settings.uiFontScale);
+  const ui = createUiTypography(settings);
   return StyleSheet.create({
     root: { alignSelf: 'stretch', backgroundColor: theme.surface, flex: 1, minHeight: 0, overflow: 'hidden' },
     header: {
@@ -97,12 +91,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       borderBottomWidth: StyleSheet.hairlineWidth
     },
     replyButton: { minHeight: 48, justifyContent: 'center' },
-    title: {
-      color: theme.ink,
-      fontFamily: fontFamilyValue(settings.uiFontFamily),
-      ...textSizeStyle(fontSize(15)),
-      fontWeight: '600'
-    },
+    title: ui.weightedText('600', theme.ink, 15),
     modeSwitch: {
       alignItems: 'center',
       backgroundColor: theme.surface2,
@@ -123,9 +112,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     editorFrame: { alignSelf: 'stretch', flex: 1, minHeight: 0, overflow: 'hidden' },
     webView: { flex: 1, backgroundColor: theme.surface },
     message: {
-      color: theme.muted,
-      fontFamily: fontFamilyValue(settings.uiFontFamily),
-      ...textSizeStyle(fontSize(12)),
+      ...ui.text(theme.muted, 12),
       paddingHorizontal: 12,
       paddingTop: 7
     },
@@ -144,11 +131,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       paddingVertical: 6
     },
     footerBody: { flex: 1, minWidth: 0 },
-    metaText: {
-      color: theme.muted,
-      fontFamily: fontFamilyValue(settings.uiFontFamily),
-      ...textSizeStyle(fontSize(11))
-    },
+    metaText: ui.text(theme.muted, 11),
     rendererGone: { alignItems: 'center', flex: 1, gap: 12, justifyContent: 'center', padding: 24 }
   });
 }

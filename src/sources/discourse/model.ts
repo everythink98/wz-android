@@ -7,7 +7,7 @@ import {
   textExcerptFromPlainText,
   toIsoString
 } from '@/domain/forum/html';
-import { stripDiscourseCalloutMarkersFromExcerpt } from './content';
+import { stripDiscourseCalloutMarkersFromExcerpt } from '@/domain/forum/callouts';
 import type {
   Category,
   DiscourseTagOption,
@@ -18,6 +18,7 @@ import type {
   ReplyOrder,
   ReplyWindowPosition,
   Source,
+  Topic,
   TopicPoll,
   TopicPollOption
 } from '@/domain/forum/models';
@@ -237,24 +238,13 @@ function nonNegativeNumber(value: unknown) {
 }
 
 function tagNames(value: unknown) {
-  if (!Array.isArray(value)) {
-    return [];
+  if (!Array.isArray(value)) return;
+  const names: string[] = [];
+  for (const tag of value) {
+    const name = typeof tag === 'string' ? tag.trim() : isRecord(tag) ? String(tag.name || tag.slug || '').trim() : '';
+    if (name) names.push(name);
   }
-  return value
-    .map((tag) => {
-      if (typeof tag === 'string') {
-        return tag.trim();
-      }
-      return isRecord(tag) ? String(tag.name || tag.slug || '').trim() : '';
-    })
-    .filter(Boolean);
-}
-
-function acceptedAnswerFloor(value: unknown) {
-  if (!isRecord(value) || !Array.isArray(value.accepted_answers)) {
-    return undefined;
-  }
-  return positiveNumber(value.accepted_answers.find(isRecord)?.post_number);
+  return names;
 }
 
 function stringArray(value: unknown) {
@@ -560,23 +550,28 @@ export function discourseTopicFields(raw: unknown) {
   const viewCount = nonNegativeNumber(raw.views);
   const categoryId = raw.category_id === undefined || raw.category_id === null ? undefined : String(raw.category_id);
   const tags = tagNames(raw.tags);
-  const acceptedAnswerPostNumber = acceptedAnswerFloor(raw);
+  const acceptedAnswerPostNumber = Array.isArray(raw.accepted_answers)
+    ? positiveNumber(raw.accepted_answers.find(isRecord)?.post_number)
+    : undefined;
   const slowModeSeconds = positiveNumber(raw.slow_mode_seconds);
-  return {
+  const topic: Omit<Topic, 'source' | 'url' | 'author'> = {
     id,
     title,
     categoryId,
     createdAt,
     lastReplyAt,
-    replyCount: postCount - 1,
-    ...(viewCount === undefined ? {} : { viewCount }),
-    excerpt: textExcerptFromPlainText(stripDiscourseCalloutMarkersFromExcerpt(textContentFromHtml(raw.excerpt || ''))),
-    ...(tags.length ? { tags } : {}),
-    ...(raw.closed === true ? { closed: true } : {}),
-    ...(raw.archived === true ? { archived: true } : {}),
-    ...(raw.pinned === true || raw.pinned_globally === true ? { pinned: true } : {}),
-    ...(raw.has_accepted_answer === true || acceptedAnswerPostNumber ? { solved: true } : {}),
-    ...(acceptedAnswerPostNumber ? { acceptedAnswerFloor: acceptedAnswerPostNumber } : {}),
-    ...(slowModeSeconds ? { slowModeSeconds } : {})
+    replyCount: postCount - 1
   };
+  if (viewCount !== undefined) topic.viewCount = viewCount;
+  topic.excerpt = textExcerptFromPlainText(
+    stripDiscourseCalloutMarkersFromExcerpt(textContentFromHtml(raw.excerpt || ''))
+  );
+  if (tags?.length) topic.tags = tags;
+  if (raw.closed === true) topic.closed = true;
+  if (raw.archived === true) topic.archived = true;
+  if (raw.pinned === true || raw.pinned_globally === true) topic.pinned = true;
+  if (raw.has_accepted_answer === true || acceptedAnswerPostNumber) topic.solved = true;
+  if (acceptedAnswerPostNumber) topic.acceptedAnswerFloor = acceptedAnswerPostNumber;
+  if (slowModeSeconds) topic.slowModeSeconds = slowModeSeconds;
+  return topic;
 }

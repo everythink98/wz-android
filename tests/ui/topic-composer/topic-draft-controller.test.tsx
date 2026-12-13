@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook as renderNativeHook, waitFor } from '@testing-library/react-native';
+import { actAndWait } from '../../helpers/actAndWait';
 import { focusManager } from '@tanstack/react-query';
 import { Alert, AppState } from 'react-native';
 import { Buffer } from 'node:buffer';
@@ -221,6 +222,26 @@ function attachment(draft: TopicDraft, id = 'file-one'): TopicDraftAttachment {
     description: ''
   };
 }
+function storedDraftWithAttachment(): TopicDraft {
+  const saved = storedDraft();
+  saved.attachments = [attachment(saved)];
+  return saved;
+}
+function prepareYaohuoVideoPick(onUpload: () => void) {
+  const picker = deferred<DocumentPicker.DocumentPickerResult>();
+  jest.mocked(DocumentPicker.getDocumentAsync).mockReturnValueOnce(picker.promise);
+  const transport = createTopicProofTransport('success');
+  const owner = runtimeFor('123', async (url, init) => {
+    if (init?.method === 'POST' && url === 'https://tc.qdqqd.com/uploadmt') {
+      prepareRequestToSend(init);
+      onUpload();
+      return response(JSON.stringify({ data: 'https://proof.invalid/clip.mp4' }));
+    }
+    return transport.fetcher(url, init);
+  });
+  const saved = emptyTopicDraft('yaohuo', 'yaohuo:123');
+  return { owner, picker, saved };
+}
 function snapshot(markdown: string): ComposerSnapshot {
   return { markdown, revision: 1, mode: 'rich', isEmpty: !markdown, validationIssues: [], pendingNodeSeekPolls: [] };
 }
@@ -396,9 +417,7 @@ describe('topic draft lifecycle', () => {
       expect(hook.result.current.draft?.revision).toBe(saved.revision);
       const edited = ['选项一', '修改的选项'];
       await update(2, edited);
-      await act(async () => {
-        await hook.result.current.flush();
-      });
+      await actAndWait(() => hook.result.current.flush());
       expect(await loadTopicDraft(saved.source, saved.identityKey)).toMatchObject({
         revision: saved.revision + 1,
         body: saved.body,
@@ -607,9 +626,7 @@ describe('topic draft lifecycle', () => {
     const prepare = jest.fn<() => Promise<void>>().mockRejectedValue(new Error('网络不可用'));
     await hook.rerender({ owner: { ...owner, ensureNetworkProxyReady: prepare } });
     jest.mocked(DocumentPicker.getDocumentAsync).mockResolvedValueOnce({ canceled: true, assets: null });
-    await act(async () => {
-      await hook.result.current.pickAttachments('image');
-    });
+    await actAndWait(() => hook.result.current.pickAttachments('image'));
     expect(DocumentPicker.getDocumentAsync).toHaveBeenCalledTimes(1);
     expect(prepare).not.toHaveBeenCalled();
     expect(hook.result.current.error).toBe('');
@@ -619,8 +636,7 @@ describe('topic draft lifecycle', () => {
     const picker = deferred<DocumentPicker.DocumentPickerResult>();
     const upload = deferred<Response>();
     const transport = createTopicProofTransport('success');
-    const saved = storedDraft();
-    saved.attachments = [attachment(saved)];
+    const saved = storedDraftWithAttachment();
     let uploads = 0;
     jest.mocked(DocumentPicker.getDocumentAsync).mockClear().mockReturnValue(picker.promise);
     const hook = await setup(
@@ -722,13 +738,9 @@ describe('topic draft lifecycle', () => {
     const hook = await setup(saved, owner);
     const requestSnapshot = jest.fn(async () => snapshot(saved.body));
     hook.result.current.editorRef.current = editorHandle({ requestSnapshot });
-    await act(async () => {
-      await hook.result.current.changeCategory('4');
-    });
+    await actAndWait(() => hook.result.current.changeCategory('4'));
     expect(requestSnapshot).not.toHaveBeenCalled();
-    await act(async () => {
-      await hook.result.current.changeCategory('5');
-    });
+    await actAndWait(() => hook.result.current.changeCategory('5'));
     expect(requestSnapshot).toHaveBeenCalledTimes(1);
     expect(hook.result.current.draft?.categoryId).toBe('5');
     expect(hook.result.current.errors).toEqual({});
@@ -827,9 +839,7 @@ describe('topic draft lifecycle', () => {
         lastModified: 0
       }))
     });
-    await act(async () => {
-      await hook.result.current.pickAttachments('attachment');
-    });
+    await actAndWait(() => hook.result.current.pickAttachments('attachment'));
     expect(hook.result.current.draft?.attachments.map((file) => file.name)).toEqual(['first.pdf', 'last.pdf']);
     expect(hook.result.current.error).toContain('invalid.exe');
     expect(uploads).toBe(2);
@@ -989,9 +999,7 @@ describe('topic draft lifecycle', () => {
       )
     );
     expect(tagUrls).toEqual([]);
-    await act(async () => {
-      await hook.result.current.searchTags('交流');
-    });
+    await actAndWait(() => hook.result.current.searchTags('交流'));
     expect(tagUrls).toHaveLength(1);
     const params = new URL(tagUrls[0]).searchParams;
     expect(params.get('q')).toBe('交流');
@@ -1016,9 +1024,7 @@ describe('topic draft lifecycle', () => {
     );
     const abort = new AbortController();
     abort.abort();
-    await act(async () => {
-      await hook.result.current.searchTags('取消', abort.signal);
-    });
+    await actAndWait(() => hook.result.current.searchTags('取消', abort.signal));
     expect(requests).toBe(0);
     const active = new AbortController();
     let search!: ReturnType<typeof hook.result.current.searchTags>;
@@ -1148,9 +1154,7 @@ describe('topic draft lifecycle', () => {
         .mockImplementation((_title, _message, buttons) =>
           buttons?.find((button) => button.text === '取消')?.onPress?.()
         );
-      await act(async () => {
-        await hook.result.current.pickAttachments('image', true);
-      });
+      await actAndWait(() => hook.result.current.pickAttachments('image', true));
       expect(hook.result.current.error).toBe('');
       expect((await loadTopicDraft(source, saved.identityKey))?.attachments[0]).toMatchObject({
         name: 'picker.png',
@@ -1187,9 +1191,7 @@ describe('topic draft lifecycle', () => {
       });
       const hook = await setup(saved, runtime);
       try {
-        await act(async () => {
-          await hook.result.current.uploadFiles(saved.attachments, false);
-        });
+        await actAndWait(() => hook.result.current.uploadFiles(saved.attachments, false));
         expect(uploads).toHaveLength(1);
         const message = previous === 'unknown' ? reason + '\n上次上传结果未知，请先核对，勿重复上传' : reason;
         expect(hook.result.current.error).toBe(message);
@@ -1244,9 +1246,7 @@ describe('topic draft lifecycle', () => {
     };
     const runtime = runtimeFor('123', fetcher);
     const hook = await setup(saved, runtime);
-    await act(async () => {
-      await hook.result.current.uploadFiles(saved.attachments, false);
-    });
+    await actAndWait(() => hook.result.current.uploadFiles(saved.attachments, false));
     expect(uploads).toHaveLength(phase === 'csrf' ? 0 : 1);
     expect(hook.result.current.draft?.attachments[0]?.status).toBe(expected);
     expect((await loadTopicDraft(source, saved.identityKey))?.attachments[0]?.status).toBe(expected);
@@ -1328,9 +1328,7 @@ describe('topic draft lifecycle', () => {
       const runtime = { ...runtimeFor('123', fetcher), openAccount };
       const hook = await setup(saved, runtime);
       try {
-        await act(async () => {
-          await hook.result.current.uploadFiles(saved.attachments, false);
-        });
+        await actAndWait(() => hook.result.current.uploadFiles(saved.attachments, false));
         expect(csrfGets).toBe(1);
         expect(uploadPosts).toBe(expectedPosts);
         if (scenario === 'post-200-article') expect(openAccount).not.toHaveBeenCalled();
@@ -1392,9 +1390,7 @@ describe('topic draft lifecycle', () => {
       const runtime = { ...runtimeFor('123', fetcher), openAccount };
       const hook = await setup(saved, runtime);
       try {
-        await act(async () => {
-          await hook.result.current.uploadFiles(saved.attachments, false);
-        });
+        await actAndWait(() => hook.result.current.uploadFiles(saved.attachments, false));
         expect(uploadPosts).toBe(1);
         expect(openAccount).not.toHaveBeenCalled();
         expect(hook.result.current.error).toContain('上传结果未知');
@@ -1871,8 +1867,7 @@ describe('topic draft lifecycle', () => {
   });
 
   it('persists missing-file recovery with a newer revision and preserves the rest of the draft', async () => {
-    const saved = storedDraft();
-    saved.attachments = [attachment(saved)];
+    const saved = storedDraftWithAttachment();
     mockMissingFiles = true;
     const hook = await setup(saved);
     expect(hook.result.current.draft?.body).toBe(saved.body);
@@ -1882,8 +1877,7 @@ describe('topic draft lifecycle', () => {
   });
 
   it('keeps the draft and all attachment files when discard cannot commit', async () => {
-    const saved = storedDraft();
-    saved.attachments = [attachment(saved)];
+    const saved = storedDraftWithAttachment();
     const hook = await setup(saved);
     jest
       .spyOn(Alert, 'alert')
@@ -1891,9 +1885,7 @@ describe('topic draft lifecycle', () => {
         buttons?.find((button) => button.text === '丢弃')?.onPress?.()
       );
     mockDiskFailure = true;
-    await act(async () => {
-      await hook.result.current.discard();
-    });
+    await actAndWait(() => hook.result.current.discard());
     expect(hook.result.current.draft?.id).toBe(saved.id);
     expect(mockDeletedFiles).toEqual([]);
     expect((await loadTopicDraft('nodeseek', saved.identityKey))?.id).toBe(saved.id);
@@ -1902,8 +1894,7 @@ describe('topic draft lifecycle', () => {
   it.each([false, true])(
     'keeps the draft after an old discard confirmation following navigation (returned=%s)',
     async (returned) => {
-      const saved = storedDraft();
-      saved.attachments = [attachment(saved)];
+      const saved = storedDraftWithAttachment();
       const owner = runtimeFor();
       const hook = await setup(saved, owner);
       let answer: (() => void) | undefined;
@@ -1986,8 +1977,7 @@ describe('topic draft lifecycle', () => {
   });
 
   it('clears a failed upload placeholder while preserving the local file and unknown receipt', async () => {
-    const saved = storedDraft();
-    saved.attachments = [attachment(saved)];
+    const saved = storedDraftWithAttachment();
     const hook = await setup(
       saved,
       runtimeFor('123', async (url, init) => {
@@ -1998,9 +1988,7 @@ describe('topic draft lifecycle', () => {
     );
     const finishImageUpload = jest.fn<StructuredReplyComposerHandle['finishImageUpload']>(async () => {});
     hook.result.current.editorRef.current = editorHandle({ finishImageUpload });
-    await act(async () => {
-      await hook.result.current.uploadFiles(saved.attachments);
-    });
+    await actAndWait(() => hook.result.current.uploadFiles(saved.attachments));
     expect(finishImageUpload).toHaveBeenCalledWith('upload-placeholder');
     expect((await loadTopicDraft(saved.source, saved.identityKey))?.attachments[0]).toMatchObject({
       uri: saved.attachments[0]!.uri,
@@ -2010,8 +1998,7 @@ describe('topic draft lifecycle', () => {
   });
 
   it('sends no upload when the editor rejects its placeholder and preserves the file for retry', async () => {
-    const saved = storedDraft();
-    saved.attachments = [attachment(saved)];
+    const saved = storedDraftWithAttachment();
     let posts = 0;
     const hook = await setup(
       saved,
@@ -2026,9 +2013,7 @@ describe('topic draft lifecycle', () => {
         throw new Error('请先退出预览');
       }
     });
-    await act(async () => {
-      await hook.result.current.uploadFiles(saved.attachments);
-    });
+    await actAndWait(() => hook.result.current.uploadFiles(saved.attachments));
     expect(posts).toBe(0);
     expect(hook.result.current.error).toBe('请先退出预览');
     expect((await loadTopicDraft(saved.source, saved.identityKey))?.attachments[0]).toMatchObject({
@@ -2050,8 +2035,7 @@ describe('topic draft lifecycle', () => {
       }
       return response(`<script>decode('${config}')</script>`);
     };
-    const saved = storedDraft();
-    saved.attachments = [attachment(saved)];
+    const saved = storedDraftWithAttachment();
     const hook = await setup(saved, runtimeFor('123', fetcher));
     const oldFinish = jest.fn<StructuredReplyComposerHandle['finishImageUpload']>(async () => {});
     const newFinish = jest.fn(async () => {});
@@ -2092,15 +2076,12 @@ describe('topic draft lifecycle', () => {
       jest.mocked(currentNodeImageApiKeyGeneration).mockReturnValue(2);
       return 'new-key';
     };
-    const saved = storedDraft();
-    saved.attachments = [attachment(saved)];
+    const saved = storedDraftWithAttachment();
     const hook = await setup(saved, owner);
     const beginImageUpload = jest.fn(async () => 'host-upload-placeholder');
     const finishImageUpload = jest.fn(async () => {});
     hook.result.current.editorRef.current = editorHandle({ beginImageUpload, finishImageUpload });
-    await act(async () => {
-      await hook.result.current.uploadFiles(saved.attachments, false);
-    });
+    await actAndWait(() => hook.result.current.uploadFiles(saved.attachments, false));
     expect(hook.result.current.error).toBe('');
     expect(posts).toBe(1);
     expect(hook.result.current.draft?.attachments[0]?.status).toBe('uploaded');
@@ -2113,8 +2094,7 @@ describe('topic draft lifecycle', () => {
     async (action) => {
       const upload = deferred<Response>();
       let sent = false;
-      const saved = storedDraft();
-      saved.attachments = [attachment(saved)];
+      const saved = storedDraftWithAttachment();
       const hook = await setup(
         saved,
         runtimeFor('123', async (url, init) => {
@@ -2179,8 +2159,7 @@ describe('topic draft lifecycle', () => {
   it('makes staying during an upload explicit and preserves a confirmed link when editor insertion fails', async () => {
     const upload = deferred<Response>();
     let sent = false;
-    const saved = storedDraft();
-    saved.attachments = [attachment(saved)];
+    const saved = storedDraftWithAttachment();
     const hook = await setup(
       saved,
       runtimeFor('123', async (url, init) => {
@@ -2257,9 +2236,7 @@ describe('topic draft lifecycle', () => {
         canceled: false,
         assets: [{ uri, name: 'oversize.gif', mimeType: 'image/gif', lastModified: 0 }]
       });
-      await act(async () => {
-        await hook.result.current.pickAttachments('image');
-      });
+      await actAndWait(() => hook.result.current.pickAttachments('image'));
       expect(hook.result.current.error).toContain('图片不能超过 20MB');
       expect((await loadTopicDraft('nodeseek', saved.identityKey))?.attachments).toEqual([]);
       expect(mockCopiedFiles.size).toBe(sourceSize === 'known' ? 0 : 1);
@@ -2285,9 +2262,7 @@ describe('topic draft lifecycle', () => {
       assets: names.map((name) => ({ uri: `file:///${name}`, name, mimeType: 'image/gif', size: 20, lastModified: 0 }))
     });
 
-    await act(async () => {
-      await hook.result.current.pickAttachments('image', true);
-    });
+    await actAndWait(() => hook.result.current.pickAttachments('image', true));
     expect(
       (await loadTopicDraft('nodeseek', saved.identityKey))?.attachments.map(({ name, status }) => [name, status])
     ).toEqual([
@@ -2392,9 +2367,7 @@ describe('topic draft lifecycle', () => {
       canceled: false,
       assets: [{ uri, name: 'picker.gif', mimeType: 'image/gif', size: 20, lastModified: 0 }]
     });
-    await act(async () => {
-      await hook.result.current.pickAttachments('image');
-    });
+    await actAndWait(() => hook.result.current.pickAttachments('image'));
     expect(mockCopiedFiles.size).toBe(1);
     expect(mockDeletedFiles).toContain(uri);
     expect(mockDeletedFiles).not.toContain([...mockCopiedFiles][0]);
@@ -2464,13 +2437,9 @@ describe('topic draft lifecycle', () => {
           : buttons?.find((b) => b.text === '已核对，重新上传');
       button?.onPress?.();
     });
-    await act(async () => {
-      await hook.result.current.discard();
-    });
+    await actAndWait(() => hook.result.current.discard());
     expect(alerts.mock.calls[0]?.[1]).toContain('核对');
-    await act(async () => {
-      await hook.result.current.uploadFiles(saved.attachments);
-    });
+    await actAndWait(() => hook.result.current.uploadFiles(saved.attachments));
     expect(hook.result.current.error).toContain('编辑器不可用');
     expect((await loadTopicDraft('nodeseek', saved.identityKey))?.attachments[0]).toMatchObject({
       status: 'unknown',
@@ -2529,8 +2498,7 @@ describe('topic draft lifecycle', () => {
   it.each(['leave', 'switch'] as const)(
     'ignores a stale %s confirmation after leaving and returning to the route',
     async (action) => {
-      const saved = storedDraft();
-      saved.attachments = [attachment(saved)];
+      const saved = storedDraftWithAttachment();
       const upload = deferred<Response>();
       let dispatched = false;
       const owner = runtimeFor('123', async (url, init) => {
@@ -2611,9 +2579,7 @@ describe('topic draft lifecycle', () => {
       .mockImplementation((_title, _message, buttons) =>
         buttons?.find((button) => button.text === '取消')?.onPress?.()
       );
-    await act(async () => {
-      await hook.result.current.uploadFiles([hook.result.current.draft!.attachments[1]], false);
-    });
+    await actAndWait(() => hook.result.current.uploadFiles([hook.result.current.draft!.attachments[1]], false));
     expect(posts).toBe(2);
   });
 
@@ -2713,15 +2679,11 @@ describe('topic draft lifecycle', () => {
         expect(active).toBe(0);
 
         choice = '取消';
-        await act(async () => {
-          await hook.result.current.uploadFiles(hook.result.current.draft!.attachments, false);
-        });
+        await actAndWait(() => hook.result.current.uploadFiles(hook.result.current.draft!.attachments, false));
         expect(requests).toHaveLength(cycle * 5 + 2);
         choice = '已核对，重新上传';
         responses.push(response('{"message":"Synthetic rejected upload"}', 422));
-        await act(async () => {
-          await hook.result.current.uploadFiles(hook.result.current.draft!.attachments, false);
-        });
+        await actAndWait(() => hook.result.current.uploadFiles(hook.result.current.draft!.attachments, false));
         expect(requests).toHaveLength(cycle * 5 + 3);
         expect((await loadTopicDraft(saved.source, saved.identityKey))?.attachments.map((file) => file.status)).toEqual(
           ['uploaded', 'unknown', 'queued']
@@ -2803,13 +2765,10 @@ describe('topic draft lifecycle', () => {
   });
 
   it('does not delete an attachment file while removing its durable reference fails', async () => {
-    const saved = storedDraft();
-    saved.attachments = [attachment(saved)];
+    const saved = storedDraftWithAttachment();
     const hook = await setup(saved);
     mockDiskFailure = true;
-    await act(async () => {
-      await hook.result.current.removeAttachment(saved.attachments[0]);
-    });
+    await actAndWait(() => hook.result.current.removeAttachment(saved.attachments[0]));
     expect(mockDeletedFiles).toEqual([]);
     expect((await loadTopicDraft('nodeseek', saved.identityKey))?.attachments).toHaveLength(1);
     await act(async () => {
@@ -2818,19 +2777,8 @@ describe('topic draft lifecycle', () => {
   });
 
   it('completes a Yaohuo video pick when focusManager resumes before React commits appActive', async () => {
-    const picker = deferred<DocumentPicker.DocumentPickerResult>();
-    jest.mocked(DocumentPicker.getDocumentAsync).mockReturnValueOnce(picker.promise);
-    const transport = createTopicProofTransport('success');
     let uploads = 0;
-    const owner = runtimeFor('123', async (url, init) => {
-      if (init?.method === 'POST' && url === 'https://tc.qdqqd.com/uploadmt') {
-        prepareRequestToSend(init);
-        uploads++;
-        return response(JSON.stringify({ data: 'https://proof.invalid/clip.mp4' }));
-      }
-      return transport.fetcher(url, init);
-    });
-    const saved = emptyTopicDraft('yaohuo', 'yaohuo:123');
+    const { owner, picker, saved } = prepareYaohuoVideoPick(() => uploads++);
     const hook = await setup(saved, owner);
     let pending!: Promise<string | undefined | void>;
     try {
@@ -2872,19 +2820,8 @@ describe('topic draft lifecycle', () => {
   });
 
   it('completes a Yaohuo video pick when a lagged appActive=false commits after focusManager resumes', async () => {
-    const picker = deferred<DocumentPicker.DocumentPickerResult>();
-    jest.mocked(DocumentPicker.getDocumentAsync).mockReturnValueOnce(picker.promise);
-    const transport = createTopicProofTransport('success');
     let uploads = 0;
-    const owner = runtimeFor('123', async (url, init) => {
-      if (init?.method === 'POST' && url === 'https://tc.qdqqd.com/uploadmt') {
-        prepareRequestToSend(init);
-        uploads++;
-        return response(JSON.stringify({ data: 'https://proof.invalid/clip.mp4' }));
-      }
-      return transport.fetcher(url, init);
-    });
-    const saved = emptyTopicDraft('yaohuo', 'yaohuo:123');
+    const { owner, picker, saved } = prepareYaohuoVideoPick(() => uploads++);
     const hook = await setup(saved, owner);
     let pending!: Promise<string | undefined | void>;
     try {
@@ -2930,19 +2867,8 @@ describe('topic draft lifecycle', () => {
   });
 
   it('does not add or upload a Yaohuo video when the app remains in background', async () => {
-    const picker = deferred<DocumentPicker.DocumentPickerResult>();
-    jest.mocked(DocumentPicker.getDocumentAsync).mockReturnValueOnce(picker.promise);
-    const transport = createTopicProofTransport('success');
     let uploads = 0;
-    const owner = runtimeFor('123', async (url, init) => {
-      if (init?.method === 'POST' && url === 'https://tc.qdqqd.com/uploadmt') {
-        prepareRequestToSend(init);
-        uploads++;
-        return response(JSON.stringify({ data: 'https://proof.invalid/clip.mp4' }));
-      }
-      return transport.fetcher(url, init);
-    });
-    const saved = emptyTopicDraft('yaohuo', 'yaohuo:123');
+    const { owner, picker, saved } = prepareYaohuoVideoPick(() => uploads++);
     const hook = await setup(saved, owner);
     jest.useFakeTimers();
     let pending!: Promise<string | undefined | void>;
@@ -3032,8 +2958,7 @@ describe('topic draft lifecycle', () => {
       if (url.includes('api.nodeimage')) posts++;
       return response(`<script>decode('${config}')</script>`);
     });
-    const saved = storedDraft();
-    saved.attachments = [attachment(saved)];
+    const saved = storedDraftWithAttachment();
     const hook = await setup(saved, owner);
     const blurredOwner = { ...owner, ensureWritableSession: async () => sessionGate.promise };
     await hook.rerender({ owner: blurredOwner });
@@ -3075,8 +3000,7 @@ describe('topic draft lifecycle', () => {
       const upload = deferred<Response>();
       const apiKey = deferred<string | null>();
       let uploadDispatched = false;
-      const saved = storedDraft();
-      saved.attachments = [attachment(saved)];
+      const saved = storedDraftWithAttachment();
       await saveTopicDraft(saved);
 
       const editDraft: TopicDraft = {

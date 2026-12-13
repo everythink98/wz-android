@@ -217,41 +217,7 @@ export async function startUploadTransportProofServers({
     }
   });
 
-  const drainBody = (req, record) =>
-    new Promise((resolve) => {
-      if (req.readableEnded) {
-        record.drainComplete = true;
-        resolve(true);
-        return;
-      }
-      let settled = false;
-      const finish = (complete) => {
-        if (settled) return;
-        settled = true;
-        req.off('data', onData);
-        req.off('end', onEnd);
-        req.off('error', onAbort);
-        req.off('close', onClose);
-        resolve(complete);
-      };
-      const onData = (chunk) => {
-        record.receivedBodyBytes += chunk.length;
-        record.bodyChunks += 1;
-      };
-      const onEnd = () => {
-        record.drainComplete = true;
-        finish(true);
-      };
-      const onAbort = () => finish(false);
-      const onClose = () => finish(record.drainComplete);
-      req.on('data', onData);
-      req.once('end', onEnd);
-      req.once('error', onAbort);
-      req.once('close', onClose);
-      req.resume();
-    });
-
-  const readUpToBytes = (req, record, minBytes) =>
+  const readBody = (req, record, minBytes = Infinity) =>
     new Promise((resolve) => {
       if (req.readableEnded) {
         record.drainComplete = true;
@@ -302,20 +268,32 @@ export async function startUploadTransportProofServers({
     while (!req.destroyed && !req.readableEnded) {
       const elapsed = Date.now() - record.startedAt;
       if (elapsed >= targetMs) {
-        return drainBody(req, record);
+        return readBody(req, record);
       }
-      const stepOutcome = await readUpToBytes(req, record, chunkBytes);
-      if (stepOutcome === 'end') return true;
-      if (stepOutcome === 'aborted') return false;
+      const stepOutcome = await readBody(req, record, chunkBytes);
+      if (stepOutcome !== 'step') return stepOutcome;
       const remaining = targetMs - (Date.now() - record.startedAt);
       if (remaining <= 0) {
-        return drainBody(req, record);
+        return readBody(req, record);
       }
       const waited = await cancellableDelay(Math.min(intervalMs, remaining), req.socket);
-      if (!waited) return false;
+      if (!waited) return 'aborted';
     }
-    return record.drainComplete;
+    return record.drainComplete ? 'end' : 'aborted';
   };
+
+  const waitForDisconnect = (socket, res) =>
+    new Promise((resolve) => {
+      const finish = () => {
+        socket.off('close', finish);
+        res.off('close', finish);
+        abortTestWaiters.delete(finish);
+        resolve();
+      };
+      socket.once('close', finish);
+      res.once('close', finish);
+      abortTestWaiters.add(finish);
+    });
 
   const serverA = createHttpServer(async (req, res) => {
     req.setTimeout(0);
@@ -436,14 +414,13 @@ export async function startUploadTransportProofServers({
 
     try {
       if (pathname === '/warmup' && req.method === 'GET') {
-        await drainBody(req, record);
+        await readBody(req, record);
         sendJson(200, { ok: true, warmup: true }, { Connection: 'keep-alive' });
         return;
       }
 
       if (pathname === '/headers-200-then-drop-mid-body') {
-        const drained = await drainBody(req, record);
-        if (!drained || socket.destroyed) return;
+        if ((await readBody(req, record)) !== 'end' || socket.destroyed) return;
         const pauseMs = clampInteger(parsedUrl.searchParams.get('pauseMs'), 200, 10, 5000);
         socket.setNoDelay(true);
         record.statusSent = 200;
@@ -466,8 +443,8 @@ export async function startUploadTransportProofServers({
         const targetMs = clampInteger(parsedUrl.searchParams.get('targetMs'), 5500, 100, 30000);
         const chunkBytes = clampInteger(parsedUrl.searchParams.get('chunkBytes'), 32768, 1024, 262144);
         const intervalMs = clampInteger(parsedUrl.searchParams.get('intervalMs'), 120, 10, 2000);
-        const drained = await throttleDrainBody(req, record, { targetMs, chunkBytes, intervalMs });
-        if (!drained || socket.destroyed) return;
+        const outcome = await throttleDrainBody(req, record, { targetMs, chunkBytes, intervalMs });
+        if (outcome !== 'end' || socket.destroyed) return;
         sendJson(200, {
           ok: true,
           data: `http://127.0.0.1:${actualPortA}/uploaded/slow.bin`,
@@ -478,35 +455,22 @@ export async function startUploadTransportProofServers({
       }
 
       if (pathname === '/hang-after-upload-write') {
-        const drained = await drainBody(req, record);
-        if (!drained || socket.destroyed) return;
+        if ((await readBody(req, record)) !== 'end' || socket.destroyed) return;
         // Hold socket silently with zero response bytes until client aborts or /reset cleans up.
-        await new Promise((resolve) => {
-          const finish = () => {
-            socket.off('close', finish);
-            res.off('close', finish);
-            abortTestWaiters.delete(finish);
-            resolve();
-          };
-          socket.once('close', finish);
-          res.once('close', finish);
-          abortTestWaiters.add(finish);
-        });
+        await waitForDisconnect(socket, res);
         return;
       }
 
       if (REDIRECT_STATUS_BY_PATH.has(pathname)) {
         const statusCode = REDIRECT_STATUS_BY_PATH.get(pathname);
-        const drained = await drainBody(req, record);
-        if (!drained || socket.destroyed) return;
+        if ((await readBody(req, record)) !== 'end' || socket.destroyed) return;
         const location = `http://127.0.0.1:${actualPortB}/sink`;
         sendJson(statusCode, { ok: false, status: statusCode, location }, { Location: location });
         return;
       }
 
       if (pathname === '/status-408') {
-        const drained = await drainBody(req, record);
-        if (!drained || socket.destroyed) return;
+        if ((await readBody(req, record)) !== 'end' || socket.destroyed) return;
         const retryAfter = parsedUrl.searchParams.get('retryAfter');
         const extraHeaders = retryAfter !== null ? { 'Retry-After': retryAfter } : {};
         sendJson(408, { ok: false, status: 408, retryAfter }, extraHeaders);
@@ -514,15 +478,13 @@ export async function startUploadTransportProofServers({
       }
 
       if (pathname === '/status-503-retry-after-0') {
-        const drained = await drainBody(req, record);
-        if (!drained || socket.destroyed) return;
+        if ((await readBody(req, record)) !== 'end' || socket.destroyed) return;
         sendJson(503, { ok: false, status: 503, retryAfter: '0' }, { 'Retry-After': '0' });
         return;
       }
 
       if (pathname === '/drop-after-receive') {
-        const drained = await drainBody(req, record);
-        if (!drained || socket.destroyed) return;
+        if ((await readBody(req, record)) !== 'end' || socket.destroyed) return;
         serverInitiatedClose = true;
         markFinished();
         socket.destroy();
@@ -533,36 +495,25 @@ export async function startUploadTransportProofServers({
         const targetMs = clampInteger(parsedUrl.searchParams.get('targetMs'), 30000, 500, 60000);
         const chunkBytes = clampInteger(parsedUrl.searchParams.get('chunkBytes'), 32768, 1024, 262144);
         const intervalMs = clampInteger(parsedUrl.searchParams.get('intervalMs'), 150, 10, 2000);
-        const drained = await throttleDrainBody(req, record, { targetMs, chunkBytes, intervalMs });
-        if (!drained || socket.destroyed) return;
+        const outcome = await throttleDrainBody(req, record, { targetMs, chunkBytes, intervalMs });
+        if (outcome !== 'end' || socket.destroyed) return;
         sendJson(200, { ok: true, note: 'completed-before-cancel' });
         return;
       }
 
       if (pathname === '/stall-mid-upload') {
         const initialBytes = clampInteger(parsedUrl.searchParams.get('initialBytes'), 16384, 0, 262144);
-        const stepOutcome = await readUpToBytes(req, record, initialBytes);
+        const stepOutcome = await readBody(req, record, initialBytes);
         if (stepOutcome === 'aborted' || socket.destroyed) return;
         // Keep request stream paused indefinitely so backpressure stalls client upload until stallTimeoutMs aborts.
         req.pause();
         socket.pause();
-        await new Promise((resolve) => {
-          const finish = () => {
-            socket.off('close', finish);
-            res.off('close', finish);
-            abortTestWaiters.delete(finish);
-            resolve();
-          };
-          socket.once('close', finish);
-          res.once('close', finish);
-          abortTestWaiters.add(finish);
-        });
+        await waitForDisconnect(socket, res);
         return;
       }
 
       if (pathname === '/small-fast-200') {
-        const drained = await drainBody(req, record);
-        if (!drained || socket.destroyed) return;
+        if ((await readBody(req, record)) !== 'end' || socket.destroyed) return;
         sendJson(200, {
           ok: true,
           data: `http://127.0.0.1:${actualPortA}/uploaded/small.png`,
@@ -572,8 +523,7 @@ export async function startUploadTransportProofServers({
       }
 
       if (pathname === '/cf-challenge-403') {
-        const drained = await drainBody(req, record);
-        if (!drained || socket.destroyed) return;
+        if ((await readBody(req, record)) !== 'end' || socket.destroyed) return;
         const html = '<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>Challenge</body></html>';
         record.statusSent = 403;
         res.writeHead(403, {
@@ -587,7 +537,7 @@ export async function startUploadTransportProofServers({
         return;
       }
 
-      await drainBody(req, record);
+      await readBody(req, record);
       sendJson(404, { ok: false, error: 'not-found', path: pathname });
     } catch {
       if (!socket.destroyed) {

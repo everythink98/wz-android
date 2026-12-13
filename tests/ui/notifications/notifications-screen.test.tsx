@@ -60,6 +60,18 @@ function NotificationDetailScreen({
   return <NotificationDetailScreenView {...props} onOpenExternalUrl={onOpenExternalUrl} />;
 }
 
+function detailScreen(detail: NotificationDetail) {
+  return (
+    <NotificationDetailScreen
+      contentWidth={360}
+      detail={detail}
+      loading={false}
+      onOpenTopic={jest.fn()}
+      onRetry={jest.fn()}
+    />
+  );
+}
+
 jest.mock('lucide-react-native', () => {
   const Icon = () => null;
   return {
@@ -267,15 +279,7 @@ describe('notification screens', () => {
       title: '私信',
       messages
     };
-    const screen = (
-      <NotificationDetailScreen
-        contentWidth={360}
-        detail={detail}
-        loading={false}
-        onOpenTopic={jest.fn()}
-        onRetry={jest.fn()}
-      />
-    );
+    const screen = detailScreen(detail);
     const settings = resolveReaderStyleSettings(createEmptyReaderData().settings);
     const scene = (dark: boolean) => (
       <ReaderStyleProvider value={{ settings, theme: createTheme({ theme: dark ? 'dark' : 'light' }) }}>
@@ -509,15 +513,7 @@ describe('notification screens', () => {
         }
       ]
     };
-    const view = await render(
-      <NotificationDetailScreen
-        contentWidth={360}
-        detail={detail}
-        loading={false}
-        onOpenTopic={jest.fn()}
-        onRetry={jest.fn()}
-      />
-    );
+    const view = await render(detailScreen(detail));
     expect(view.queryByTestId('image-error')).toBeNull();
     await fireEvent(view.getByLabelText('嵌入图片'), 'load', { nativeEvent: { source: { width: 960, height: 640 } } });
     expect(StyleSheet.flatten(view.getByLabelText('嵌入图片').props.style)).toMatchObject({
@@ -530,25 +526,19 @@ describe('notification screens', () => {
 
   it('preserves small photos, bounds portrait height without cropping, and keeps failed photos previewable', async () => {
     const view = await render(
-      <NotificationDetailScreen
-        contentWidth={360}
-        detail={{
-          ...imageDetail,
-          messages: [
-            {
-              id: 'dimensions',
-              author: 'Bob',
-              createdAt: null,
-              mine: false,
-              contentHtml:
-                '<img src="https://example.com/small.png" width="48" height="32" alt="小图片"><img src="https://example.com/portrait.png" width="640" height="960" alt="竖图片">'
-            }
-          ]
-        }}
-        loading={false}
-        onOpenTopic={jest.fn()}
-        onRetry={jest.fn()}
-      />
+      detailScreen({
+        ...imageDetail,
+        messages: [
+          {
+            id: 'dimensions',
+            author: 'Bob',
+            createdAt: null,
+            mine: false,
+            contentHtml:
+              '<img src="https://example.com/small.png" width="48" height="32" alt="小图片"><img src="https://example.com/portrait.png" width="640" height="960" alt="竖图片">'
+          }
+        ]
+      })
     );
     await fireEvent(view.getByLabelText('小图片'), 'load', { nativeEvent: { source: { width: 960, height: 640 } } });
     expect(StyleSheet.flatten(view.getByLabelText('小图片').props.style)).toMatchObject({ width: 48, height: 32 });
@@ -576,15 +566,7 @@ describe('notification screens', () => {
       });
     };
     try {
-      const view = await render(
-        <NotificationDetailScreen
-          contentWidth={360}
-          detail={imageDetail}
-          loading={false}
-          onOpenTopic={jest.fn()}
-          onRetry={jest.fn()}
-        />
-      );
+      const view = await render(detailScreen(imageDetail));
       const scroll = view.getByTestId('notification-detail-scroll');
       await fireEvent(scroll, 'contentSizeChange', 360, 1200);
       await fireEvent.press(view.getByLabelText('预览图片：第一张'));
@@ -683,15 +665,7 @@ describe('notification screens', () => {
           }
         ]
       };
-      const view = await render(
-        <NotificationDetailScreen
-          contentWidth={360}
-          detail={detail}
-          loading={false}
-          onOpenTopic={jest.fn()}
-          onRetry={jest.fn()}
-        />
-      );
+      const view = await render(detailScreen(detail));
       await fireEvent.press(view.getByLabelText('预览图片：第一张'));
       const firstPreview = JSON.parse(view.getByTestId('message-preview-data').props.children);
       expect(firstPreview.items.map((item: { originalUri: string }) => item.originalUri)).toEqual([first, second]);
@@ -864,15 +838,7 @@ describe('notification screens', () => {
       messageAnchorId: 'chat:41'
     };
     try {
-      const view = await render(
-        <NotificationDetailScreen
-          contentWidth={360}
-          detail={detail}
-          loading={false}
-          onOpenTopic={jest.fn()}
-          onRetry={jest.fn()}
-        />
-      );
+      const view = await render(detailScreen(detail));
       const scroll = view.getByTestId('notification-detail-scroll');
       const anchor = view.getByTestId('notification-message-chat:41');
       await fireEvent(scroll, 'contentSizeChange', 360, 1400);
@@ -1523,17 +1489,11 @@ describe('notification screens', () => {
 
   it('gives rich notification links the app accent affordance', async () => {
     const view = await render(
-      <NotificationDetailScreen
-        contentWidth={360}
-        detail={{
-          notification: { ...notification, kind: 'system' },
-          title: '消息详情',
-          contentHtml: '<p>正文 <a href="https://example.com/topic">查看链接</a></p>'
-        }}
-        loading={false}
-        onOpenTopic={jest.fn()}
-        onRetry={jest.fn()}
-      />
+      detailScreen({
+        notification: { ...notification, kind: 'system' },
+        title: '消息详情',
+        contentHtml: '<p>正文 <a href="https://example.com/topic">查看链接</a></p>'
+      })
     );
 
     expect(StyleSheet.flatten(view.getByText('查看链接').props.style).color).toBe(
@@ -1617,21 +1577,15 @@ describe('notification screens', () => {
 
     expect(view.getByText('前往主题回复')).toBeTruthy();
     await view.rerender(
-      <NotificationDetailScreen
-        contentWidth={360}
-        detail={{
-          notification: {
-            ...notification,
-            kind: 'system',
-            target: { type: 'information' }
-          },
-          title: '系统消息',
-          contentText: '正文'
-        }}
-        loading={false}
-        onOpenTopic={jest.fn()}
-        onRetry={jest.fn()}
-      />
+      detailScreen({
+        notification: {
+          ...notification,
+          kind: 'system',
+          target: { type: 'information' }
+        },
+        title: '系统消息',
+        contentText: '正文'
+      })
     );
     expect(view.getByText('系统通知由原站提供为只读。')).toBeTruthy();
   });
@@ -1639,18 +1593,12 @@ describe('notification screens', () => {
   it('keeps fixed detail actions above the bottom safe area', async () => {
     mockSafeAreaBottom = 24;
     const view = await render(
-      <NotificationDetailScreen
-        contentWidth={360}
-        detail={{
-          notification: { ...notification, kind: 'private-message' },
-          title: '与 Bob 的私信',
-          messages: [],
-          reply: { format: 'markdown' }
-        }}
-        loading={false}
-        onOpenTopic={jest.fn()}
-        onRetry={jest.fn()}
-      />
+      detailScreen({
+        notification: { ...notification, kind: 'private-message' },
+        title: '与 Bob 的私信',
+        messages: [],
+        reply: { format: 'markdown' }
+      })
     );
 
     expect(StyleSheet.flatten(view.getByTestId('notification-reply-dock').props.style).paddingBottom).toBe(33);
@@ -1834,26 +1782,20 @@ describe('notification screens', () => {
     { author: '发送者未知', label: '发送者未知', showAttribution: false }
   ])('shows neutral chat attribution for $author', async ({ author, label, showAttribution }) => {
     const view = await render(
-      <NotificationDetailScreen
-        contentWidth={360}
-        detail={{
-          notification: {
-            ...notification,
-            source: 'linuxdo',
-            kind: 'chat',
-            target: { type: 'chat-channel', channelId: '71' }
-          },
-          title: '聊天室',
-          messages: [
-            { id: 'other', author: 'Bob', contentText: '对方正文', createdAt: null, mine: false },
-            { id: 'unknown', author, contentText: '归属未知的正文', createdAt: null },
-            { id: 'own', author: '我', contentText: '本人正文', createdAt: null, mine: true }
-          ]
-        }}
-        loading={false}
-        onOpenTopic={jest.fn()}
-        onRetry={jest.fn()}
-      />
+      detailScreen({
+        notification: {
+          ...notification,
+          source: 'linuxdo',
+          kind: 'chat',
+          target: { type: 'chat-channel', channelId: '71' }
+        },
+        title: '聊天室',
+        messages: [
+          { id: 'other', author: 'Bob', contentText: '对方正文', createdAt: null, mine: false },
+          { id: 'unknown', author, contentText: '归属未知的正文', createdAt: null },
+          { id: 'own', author: '我', contentText: '本人正文', createdAt: null, mine: true }
+        ]
+      })
     );
     const unknown = view.getByTestId('notification-message-unknown');
     const other = view.getByTestId('notification-message-other');
@@ -2311,25 +2253,19 @@ describe('notification screens', () => {
       '<h2>小标题</h2><p>正文段落</p><p><strong>强调</strong> <em>斜体</em></p><blockquote>引用文字</blockquote><pre><code>const value = 1;</code></pre><p><span class="bbcode-u">下划线</span></p>' +
       '<p>表情前<img class="emoji" src="https://linux.do/images/emoji/twemoji/face_with_peeking_eye.png" alt=":face_with_peeking_eye:" width="20" height="20">表情后</p>';
     const view = await render(
-      <NotificationDetailScreen
-        contentWidth={360}
-        detail={{
-          notification,
-          title: '通知',
-          ...(surface !== 'message' ? { contentHtml: html } : {}),
-          ...(surface !== 'detail'
-            ? {
-                messages:
-                  surface === 'message'
-                    ? [{ id: 'formatted', author: '作者', contentHtml: html, createdAt: null, mine: false }]
-                    : []
-              }
-            : {})
-        }}
-        loading={false}
-        onOpenTopic={jest.fn()}
-        onRetry={jest.fn()}
-      />,
+      detailScreen({
+        notification,
+        title: '通知',
+        ...(surface !== 'message' ? { contentHtml: html } : {}),
+        ...(surface !== 'detail'
+          ? {
+              messages:
+                surface === 'message'
+                  ? [{ id: 'formatted', author: '作者', contentHtml: html, createdAt: null, mine: false }]
+                  : []
+            }
+          : {})
+      }),
       {
         wrapper: ({ children }) => (
           <ReaderStyleProvider value={{ settings: resolveReaderStyleSettings(settings), theme }}>

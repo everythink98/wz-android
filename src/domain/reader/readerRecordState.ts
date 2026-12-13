@@ -69,17 +69,26 @@ export function createEmptyReaderState(): ReaderState {
   };
 }
 
-export function applyReaderChange(
-  current: ReaderState,
-  change: Pick<ReaderChange, 'membership' | 'counts' | 'settings'>
-): ReaderState {
+type ReaderDelta = Pick<ReaderChange, 'membership' | 'counts' | 'settings'>;
+
+export function applyReaderChange(current: ReaderState, change: ReaderDelta) {
+  return applyToProjection(current, current, change);
+}
+
+// A replay owns its intermediate states. Copy each changed collection once, before its first write.
+export function projectReaderQueue(base: ReaderState, pending: readonly { command: ReaderCommand }[]) {
+  return pending.reduce(
+    (state, { command }) => applyToProjection(base, state, readerCommandChange(state, command)),
+    base
+  );
+}
+
+function applyToProjection(base: ReaderState, current: ReaderState, change: ReaderDelta): ReaderState {
   let next = current;
-  const copied = new Set<ReaderCollection>();
   for (const item of change.membership) {
     if (Object.hasOwn(next[item.collection], item.key) === item.present) continue;
-    if (!copied.has(item.collection)) {
+    if (next[item.collection] === base[item.collection]) {
       next = { ...next, [item.collection]: { ...next[item.collection] } };
-      copied.add(item.collection);
     }
     const keys = next[item.collection] as Record<string, unknown>;
     if (item.present) keys[item.key] = true;
@@ -98,7 +107,7 @@ export function applyReaderChange(
 }
 
 export function readerCommandChange(current: ReaderState, command: ReaderCommand) {
-  const change: Pick<ReaderChange, 'membership' | 'counts' | 'settings'> = { membership: [], counts: {} };
+  const change: ReaderDelta = { membership: [], counts: {} };
   if (readerCommandTargetsPrivateTopic(command)) return change;
   const set = (collection: ReaderCollection, key: string, present: boolean) => {
     if (Object.hasOwn(current[collection], key) === present) return;

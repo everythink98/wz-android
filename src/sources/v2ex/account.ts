@@ -252,7 +252,7 @@ function parseV2exAtomFeed(xml: string, username: string, avatar?: string) {
       const id = href.match(/\/t\/(\d+)/)?.[1] || String(entry.id || '').match(/\/t\/(\d+)/)?.[1];
       const titleValue = isRecord(entry.title) ? (entry.title['#text'] ?? entry.title['#cdata']) : entry.title;
       const rawTitle = typeof titleValue === 'string' ? titleValue.trim() : '';
-      const titleMatch = rawTitle.match(/^\[([^\]]+)\]\s*(.+)$/);
+      const titleMatch = rawTitle.match(/^\[([^\]]+)\]\s*(\S.*)$/);
       const category = titleMatch ? titleMatch[1].trim() : undefined;
       const title = (titleMatch ? titleMatch[2] : rawTitle).trim();
       if (!id || !title) {

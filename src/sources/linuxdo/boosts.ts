@@ -12,18 +12,17 @@ export function linuxDoBoostFromData(value: unknown): DiscourseBoost | null {
   const content: DiscourseBoost['content'] = [];
   function visit(node: Node) {
     if (node instanceof TextNode) {
-      if (node.text) content.push({ text: node.text });
+      const text = node.text;
+      if (text) content.push({ text });
       return;
     }
     if (!(node instanceof HTMLElement) || ['SCRIPT', 'STYLE', 'NOSCRIPT'].includes(node.tagName)) return;
     if (node.tagName === 'IMG') {
       const emoji = node.getAttribute('alt') || '';
-      const imageUrl = absoluteUrl(node.getAttribute('src'), LINUXDO_BASE_URL);
-      if (
-        (node.getAttribute('class') || '').split(/\s+/).includes('emoji') &&
-        imageUrl &&
-        /^https?:\/\//.test(imageUrl)
-      ) {
+      const imageUrl = node.getAttribute('class')?.split(/\s+/).includes('emoji')
+        ? absoluteUrl(node.getAttribute('src'), LINUXDO_BASE_URL)
+        : undefined;
+      if (imageUrl && /^https?:\/\//.test(imageUrl)) {
         content.push({ emoji, imageUrl });
       } else if (emoji) content.push({ text: emoji });
       return;
@@ -48,17 +47,16 @@ export function linuxDoBoostFromData(value: unknown): DiscourseBoost | null {
 }
 
 export function linuxDoBoostFields(value: Record<string, unknown>): NonNullable<Reply['siteExtension']> {
-  const seen = new Set<number>();
-  const boosts = Array.isArray(value.boosts)
-    ? value.boosts.flatMap((item) => {
-        const boost = linuxDoBoostFromData(item);
-        if (!boost || seen.has(boost.id)) return [];
-        seen.add(boost.id);
-        return [boost];
-      })
-    : undefined;
+  let boosts: Map<number, DiscourseBoost> | undefined;
+  if (Array.isArray(value.boosts)) {
+    boosts = new Map();
+    for (const item of value.boosts) {
+      const boost = linuxDoBoostFromData(item);
+      if (boost && !boosts.has(boost.id)) boosts.set(boost.id, boost);
+    }
+  }
   return {
-    ...(boosts ? { boosts } : {}),
+    ...(boosts ? { boosts: [...boosts.values()] } : {}),
     ...(typeof value.can_boost === 'boolean' ? { canBoost: value.can_boost } : {})
   };
 }

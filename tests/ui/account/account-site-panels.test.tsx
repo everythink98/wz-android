@@ -1,3 +1,4 @@
+import { linuxDoWebViewMessage } from '../../helpers/linuxDoWebViewMessage';
 import { nativeHostMocks } from '../nativeHostMocks';
 import { projectTestAccountSessions, testAccountUser } from '../../helpers/accountSessions';
 import { beforeEach, afterEach, describe, expect, it, jest } from '@jest/globals';
@@ -941,16 +942,10 @@ describe('Account site panels', () => {
     expect(view.queryByLabelText('清除登录')).toBeNull();
     const previousMessage = mockLoginWebViewProps.onMessage;
     await view.rerender(<LinuxDoVerifyModal {...props} linuxDoWebViewKey={2} />);
-    const ready = {
-      nativeEvent: {
-        url: 'https://cdk.linux.do',
-        data: JSON.stringify({
-          type: 'linuxdo-webview',
-          documentKey: 'https://cdk.linux.do/login:1000',
-          hasChallengeMarker: false
-        })
-      }
-    };
+    const ready = linuxDoWebViewMessage('https://cdk.linux.do', {
+      documentKey: 'https://cdk.linux.do/login:1000',
+      hasChallengeMarker: false
+    });
     await act(() => previousMessage(ready));
     expect(props.onForumDocument).not.toHaveBeenCalled();
     await act(() => {
@@ -1043,7 +1038,7 @@ describe('Account site panels', () => {
     });
     await render(<LinuxDoVerifyModal {...props} />);
     const url = 'https://linux.do/latest';
-    const page = { nativeEvent: { url, data: JSON.stringify({ type: 'linuxdo-webview' }) } };
+    const page = linuxDoWebViewMessage(url, {});
     mockLoginWebViewProps.onShouldStartLoadWithRequest({ url, isTopFrame: false });
     expect(props.onForumDocument).not.toHaveBeenCalled();
     await act(() => mockLoginWebViewProps.onMessage(page));
@@ -1073,16 +1068,9 @@ describe('Account site panels', () => {
         // Android emits finish before its network error, without a code on that first event.
         mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url } });
         if (failure === 'network') mockLoginWebViewProps.onError({ nativeEvent: { url, description: '断网' } });
-        mockLoginWebViewProps.onMessage({
-          nativeEvent: {
-            url,
-            data: JSON.stringify({
-              type: 'linuxdo-webview',
-              documentKey: url + ':1000',
-              hasChallengeMarker: false
-            })
-          }
-        });
+        mockLoginWebViewProps.onMessage(
+          linuxDoWebViewMessage(url, { documentKey: url + ':1000', hasChallengeMarker: false })
+        );
       });
       expect(mockLoginWebViewProps.source.uri).toBe('https://cdk.linux.do/');
       expect(props.onForumDocument).not.toHaveBeenCalled();
@@ -1195,16 +1183,12 @@ describe('Account site panels', () => {
     await act(() => {
       mockLoginWebViewProps.onLoadStart({ nativeEvent: { url: 'https://cdk.linux.do/login' } });
       mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url: 'https://cdk.linux.do/login' } });
-      mockLoginWebViewProps.onMessage({
-        nativeEvent: {
-          url: 'https://cdk.linux.do',
-          data: JSON.stringify({
-            type: 'linuxdo-webview',
-            documentKey: 'https://cdk.linux.do/login:1000',
-            hasChallengeMarker: false
-          })
-        }
-      });
+      mockLoginWebViewProps.onMessage(
+        linuxDoWebViewMessage('https://cdk.linux.do', {
+          documentKey: 'https://cdk.linux.do/login:1000',
+          hasChallengeMarker: false
+        })
+      );
     });
     expect(mockLoginWebViewProps.source.uri).toBe('https://linux.do/latest');
     jest.mocked(props.onSetLinuxDoWebViewError).mockClear();

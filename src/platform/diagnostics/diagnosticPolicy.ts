@@ -1127,37 +1127,51 @@ const RAW_REFERENCE_LIMIT = 4_096;
 
 const ISSUED_REFERENCE_LIMIT = 8_192;
 
-type DiagnosticReferenceCache = {
-  readonly raw: Map<DiagnosticScalar, string>;
-  readonly issued: Set<string>;
-  sequence: number;
-};
+function referenceTrimmer<Key>(entries: Map<Key, string> | Set<Key>, limit: number) {
+  let oldest: Iterator<Key> | undefined;
+  return () => {
+    // Advance across consecutive evictions instead of rescanning deleted slots.
+    // Release the iterator on a refresh so it cannot retain obsolete map storage.
+    if (entries.size <= limit) oldest = undefined;
+    else {
+      oldest ??= entries.keys();
+      entries.delete(oldest.next().value!);
+    }
+  };
+}
 
-const referenceCaches = new Map<string, DiagnosticReferenceCache>();
+function createReferenceCache() {
+  const raw = new Map<DiagnosticScalar, string>();
+  const issued = new Set<string>();
+  const trimRaw = referenceTrimmer(raw, RAW_REFERENCE_LIMIT);
+  const trimIssued = referenceTrimmer(issued, ISSUED_REFERENCE_LIMIT);
+  return {
+    raw,
+    issued,
+    sequence: 0,
+    remember(value: DiagnosticScalar, reference: string) {
+      raw.delete(value);
+      raw.set(value, reference);
+      trimRaw();
+    },
+    issue(reference: string) {
+      issued.delete(reference);
+      issued.add(reference);
+      trimIssued();
+      return reference;
+    }
+  };
+}
+
+const referenceCaches = new Map<string, ReturnType<typeof createReferenceCache>>();
 
 function referenceCache(kind: string) {
   let cache = referenceCaches.get(kind);
   if (!cache) {
-    cache = { raw: new Map(), issued: new Set(), sequence: 0 };
+    cache = createReferenceCache();
     referenceCaches.set(kind, cache);
   }
   return cache;
-}
-
-function rememberReferenceMapping(refs: Map<DiagnosticScalar, string>, value: DiagnosticScalar, reference: string) {
-  refs.delete(value);
-  refs.set(value, reference);
-  if (refs.size > RAW_REFERENCE_LIMIT) {
-    refs.delete(refs.keys().next().value!);
-  }
-}
-
-function rememberIssuedReference(issued: Set<string>, reference: string) {
-  issued.delete(reference);
-  issued.add(reference);
-  if (issued.size > ISSUED_REFERENCE_LIMIT) {
-    issued.delete(issued.values().next().value!);
-  }
 }
 
 function referenceKind(kind: string) {
@@ -1173,31 +1187,25 @@ export function diagnosticRef(kind: string, raw: unknown) {
   if (!isReferenceValue(raw)) return `${safeKind}-0`;
   const cache = referenceCache(safeKind);
   const reference = cache.raw.get(raw) ?? `${safeKind}-${++cache.sequence}`;
-  rememberReferenceMapping(cache.raw, raw, reference);
-  rememberIssuedReference(cache.issued, reference);
-  return reference;
+  cache.remember(raw, reference);
+  return cache.issue(reference);
 }
 
 export function linkDiagnosticRefs(kind: string, rawValues: readonly unknown[]) {
+  if (rawValues.length === 1) return diagnosticRef(kind, rawValues[0]);
   const safeKind = referenceKind(kind);
-  const values = new Set<DiagnosticScalar>();
-  for (const raw of rawValues) if (isReferenceValue(raw)) values.add(raw);
-  if (!values.size) return `${safeKind}-0`;
-
   const cache = referenceCache(safeKind);
+  const values = new Set<DiagnosticScalar>();
   let reference: string | undefined;
-  for (const value of values) {
-    reference = cache.raw.get(value);
-    if (reference) {
-      // Keep the chosen alias live while inserting earlier aliases into a full cache.
-      rememberReferenceMapping(cache.raw, value, reference);
-      break;
-    }
+  for (const value of rawValues) {
+    if (!isReferenceValue(value)) continue;
+    values.add(value);
+    reference ??= cache.raw.get(value);
   }
+  if (!values.size) return `${safeKind}-0`;
   reference ??= `${safeKind}-${++cache.sequence}`;
-  for (const value of values) rememberReferenceMapping(cache.raw, value, reference);
-  rememberIssuedReference(cache.issued, reference);
-  return reference;
+  for (const value of values) cache.remember(value, reference);
+  return cache.issue(reference);
 }
 
 function safeStringField(key: string, value: string) {

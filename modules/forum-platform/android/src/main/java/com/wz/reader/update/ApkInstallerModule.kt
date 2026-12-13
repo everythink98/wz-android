@@ -14,7 +14,6 @@ import com.facebook.react.bridge.ReactMethod
 import java.io.File
 import java.io.FileInputStream
 import java.security.MessageDigest
-import java.util.Locale
 import java.util.concurrent.Executor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asExecutor
@@ -128,17 +127,9 @@ class ApkInstallerModule internal constructor(
         digest.update(buffer, 0, read)
       }
     }
-    return bytesToHex(digest.digest())
+    return digest.digest().toHexString()
   }
 
   private fun sha256Hex(bytes: ByteArray): String =
-    bytesToHex(MessageDigest.getInstance("SHA-256").digest(bytes))
-
-  private fun bytesToHex(bytes: ByteArray): String {
-    val builder = StringBuilder(bytes.size * 2)
-    for (byte in bytes) {
-      builder.append(String.format(Locale.US, "%02x", byte.toInt() and 0xff))
-    }
-    return builder.toString()
-  }
+    MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
 }

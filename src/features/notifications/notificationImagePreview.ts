@@ -1,4 +1,4 @@
-import { parseHtml } from '@/domain/forum/html';
+import { createClosestElementLookup, parseHtml } from '@/domain/forum/html';
 import {
   forumImagePreviewDescriptorFromAttributes,
   isForumStickerImage,
@@ -7,7 +7,7 @@ import {
   selectImageOriginalSource,
   type ForumImagePreviewDescriptor
 } from '@/domain/forum/forumContentMedia';
-import type { NotificationDetail } from '@/domain/notifications/models';
+import type { NotificationDetail, NotificationMessage } from '@/domain/notifications/models';
 
 function resolveImageUrl(value: string | undefined, baseUrl: string | undefined) {
   if (!value) return undefined;
@@ -36,22 +36,50 @@ export function notificationImageOriginalSource(
   return selectImageOriginalSource(resolveImageAttributes(attributes, baseUrl), resolveImageUrl(lightboxHref, baseUrl));
 }
 
-export function notificationImagePreviewDescriptors(detail: NotificationDetail | undefined, baseUrl: string) {
+function imagesFromHtml(html: string, baseUrl: string) {
   const descriptors: ForumImagePreviewDescriptor[] = [];
-  const collect = (html?: string) => {
-    if (!html || !/img|forum-sticker/i.test(html)) return;
-    for (const image of parseHtml(html).querySelectorAll('img, forum-sticker')) {
-      const attributes = image.attributes;
-      if (image.rawTagName !== 'forum-sticker' && !isForumStickerImage(attributes) && isInlineForumImage(attributes))
-        continue;
-      const descriptor = forumImagePreviewDescriptorFromAttributes(
-        resolveImageAttributes(attributes, baseUrl),
-        resolveImageUrl(image.closest('a.lightbox')?.getAttribute('href'), baseUrl)
-      );
-      if (descriptor) descriptors.push(descriptor);
-    }
-  };
-  collect(detail?.contentHtml);
-  for (const message of detail?.messages ?? []) collect(message.contentHtml);
+  const lightbox = createClosestElementLookup('a.lightbox');
+  for (const image of parseHtml(html).querySelectorAll('img, forum-sticker')) {
+    const attributes = image.attributes;
+    if (image.rawTagName !== 'forum-sticker' && !isForumStickerImage(attributes) && isInlineForumImage(attributes))
+      continue;
+    const descriptor = forumImagePreviewDescriptorFromAttributes(
+      resolveImageAttributes(attributes, baseUrl),
+      resolveImageUrl(lightbox(image)?.getAttribute('href'), baseUrl)
+    );
+    if (descriptor) descriptors.push(descriptor);
+  }
+
   return descriptors;
+}
+
+const imageMarkup = /img|forum-sticker/i;
+
+export function createNotificationImagePreviewReader(baseUrl: string) {
+  let previous: WeakMap<NotificationMessage, { html: string; images?: ForumImagePreviewDescriptor[] }> | undefined;
+  return (detail: NotificationDetail | undefined) => {
+    const body = detail?.contentHtml;
+    const descriptors = body && imageMarkup.test(body) ? imagesFromHtml(body, baseUrl) : [];
+    const messages = detail?.messages ?? [];
+    for (let i = 0; i < messages.length; i++) {
+      const message = messages[i];
+      const html = message.contentHtml;
+      if (!html) {
+        previous?.delete(message);
+        continue;
+      }
+      previous ??= new WeakMap();
+      let entry = previous.get(message);
+      if (entry?.html !== html) {
+        entry = { html, images: imageMarkup.test(html) ? imagesFromHtml(html, baseUrl) : undefined };
+        previous.set(message, entry);
+      }
+      if (entry?.images) for (const image of entry.images) descriptors.push({ ...image });
+    }
+    return descriptors;
+  };
+}
+
+export function notificationImagePreviewDescriptors(detail: NotificationDetail | undefined, baseUrl: string) {
+  return createNotificationImagePreviewReader(baseUrl)(detail);
 }

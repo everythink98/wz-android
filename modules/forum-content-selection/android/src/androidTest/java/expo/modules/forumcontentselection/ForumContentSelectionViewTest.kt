@@ -111,6 +111,25 @@ private object LayoutApi34ForTest {
   fun lineBottomWithoutSpacing(layout: Layout, line: Int): Int = layout.getLineBottom(line, false)
 }
 
+private fun countPixelDifferences(
+  firstBitmap: Bitmap,
+  secondBitmap: Bitmap,
+  bounds: Rect = Rect(0, 0, firstBitmap.width, firstBitmap.height)
+): Int {
+  check(firstBitmap.width == secondBitmap.width && firstBitmap.height == secondBitmap.height)
+  if (bounds.isEmpty) return 0
+  val rowWidth = bounds.width()
+  val first = IntArray(rowWidth)
+  val second = IntArray(rowWidth)
+  var count = 0
+  for (y in bounds.top until bounds.bottom) {
+    firstBitmap.getPixels(first, 0, rowWidth, bounds.left, y, rowWidth, 1)
+    secondBitmap.getPixels(second, 0, rowWidth, bounds.left, y, rowWidth, 1)
+    count += first.indices.count { first[it] != second[it] }
+  }
+  return count
+}
+
 @RunWith(AndroidJUnit4::class)
 class ForumContentSelectionViewTest {
   @Test
@@ -153,21 +172,11 @@ class ForumContentSelectionViewTest {
   @Test
   fun selectionActivityReportsItsOwnRevisionOncePerTransition() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
-      lateinit var target: Pair<Float, Float>
       val events = mutableListOf<Map<String, Any>>()
-      scenario.onActivity { activity ->
-        fixture = SurfaceFixture(activity)
+      val fixture = scenario.mountAndWaitForIdle { fixture ->
         fixture.surface.selectionChangeObserverForTest = { events.add(it) }
       }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-      scenario.onActivity {
-        target = fixture.pointInText(fixture.first.text, utf16Offset = 5)
-        fixture.gestureDownTime = SystemClock.uptimeMillis()
-        fixture.send(MotionEvent.ACTION_DOWN, target.first, target.second, fixture.gestureDownTime)
-      }
-      Thread.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 120L)
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+      val target = holdLongPressSelection(scenario, fixture, utf16Offset = 5)
       scenario.onActivity {
         fixture.send(MotionEvent.ACTION_UP, target.first, target.second, fixture.gestureDownTime)
         assertEquals(listOf(mapOf("active" to true, "revision" to "revision-1")), events)
@@ -186,13 +195,10 @@ class ForumContentSelectionViewTest {
   @Test
   fun nonSelectableOpeningTextDoesNotStartSelectionOnDoubleTap() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
       lateinit var target: Pair<Float, Float>
-      scenario.onActivity { activity ->
-        fixture = SurfaceFixture(activity)
+      val fixture = scenario.mountAndWaitForIdle { fixture ->
         fixture.first.text.setTextIsSelectable(false)
       }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
       scenario.onActivity {
         target = fixture.pointInText(fixture.first.text, utf16Offset = 5)
         fixture.tap(target)
@@ -217,19 +223,8 @@ class ForumContentSelectionViewTest {
   @Test
   fun handlesUseTheViewportOverlayWithoutMutatingTheirTextOwner() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
-      lateinit var target: Pair<Float, Float>
-      scenario.onActivity { activity ->
-        fixture = SurfaceFixture(activity)
-      }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-      scenario.onActivity {
-        target = fixture.pointInText(fixture.first.text, utf16Offset = 5)
-        fixture.gestureDownTime = SystemClock.uptimeMillis()
-        fixture.send(MotionEvent.ACTION_DOWN, target.first, target.second, fixture.gestureDownTime)
-      }
-      Thread.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 120L)
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+      val fixture = scenario.mountAndWaitForIdle()
+      val target = holdLongPressSelection(scenario, fixture, utf16Offset = 5)
 
       scenario.onActivity {
         fixture.send(MotionEvent.ACTION_UP, target.first, target.second, fixture.gestureDownTime)
@@ -288,7 +283,7 @@ class ForumContentSelectionViewTest {
             0,
             fixture.changedPixelsBelowTextLine(offscreenViewport, cleanViewport, fixture.first.text)
           )
-          assertEquals(0, fixture.changedPixelCount(recycledViewport, cleanRecycledViewport))
+          assertEquals(0, countPixelDifferences(recycledViewport, cleanRecycledViewport))
           assertTrue(
             fixture.changedPixelsBelowTextLine(reboundViewport, cleanViewport, fixture.first.text) > 0
           )
@@ -380,10 +375,8 @@ class ForumContentSelectionViewTest {
   @Test
   fun softWrappedHandleHotspotUsesGlyphBottomThroughInternalTextScroll() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
       lateinit var target: Pair<Float, Float>
-      scenario.onActivity { activity ->
-        fixture = SurfaceFixture(activity)
+      val fixture = scenario.mountAndWaitForIdle { fixture ->
         fixture.first.text.apply {
           setLineSpacing(12f * resources.displayMetrics.density, 1f)
           layoutParams = FrameLayout.LayoutParams(
@@ -392,7 +385,6 @@ class ForumContentSelectionViewTest {
           )
         }
       }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
       scenario.onActivity {
         fixture.first.text.scrollTo(3, 5)
         target = fixture.pointInText(fixture.first.text, utf16Offset = 1)
@@ -419,20 +411,10 @@ class ForumContentSelectionViewTest {
   @Test
   fun mixedBidiRunUsesSecondaryHorizontalForBothHandleHotspots() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
-      lateinit var target: Pair<Float, Float>
-      scenario.onActivity { activity ->
-        fixture = SurfaceFixture(activity)
+      val fixture = scenario.mountAndWaitForIdle { fixture ->
         fixture.configureFirstText("abc \u05D0\u05D1\u05D2 def", View.TEXT_DIRECTION_FIRST_STRONG_LTR, View.LAYOUT_DIRECTION_LTR)
       }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-      scenario.onActivity {
-        target = fixture.pointInText(fixture.first.text, utf16Offset = 5)
-        fixture.gestureDownTime = SystemClock.uptimeMillis()
-        fixture.send(MotionEvent.ACTION_DOWN, target.first, target.second, fixture.gestureDownTime)
-      }
-      Thread.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 120L)
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+      val target = holdLongPressSelection(scenario, fixture, utf16Offset = 5)
 
       scenario.onActivity {
         fixture.send(MotionEvent.ACTION_UP, target.first, target.second, fixture.gestureDownTime)
@@ -471,24 +453,14 @@ class ForumContentSelectionViewTest {
   @Test
   fun pureRtlRunUsesPrimaryHorizontalForBothHandleHotspots() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
-      lateinit var target: Pair<Float, Float>
-      scenario.onActivity { activity ->
-        fixture = SurfaceFixture(activity)
+      val fixture = scenario.mountAndWaitForIdle { fixture ->
         fixture.configureFirstText(
           "\u05D0\u05D1\u05D2 \u05D3\u05D4\u05D5",
           View.TEXT_DIRECTION_RTL,
           View.LAYOUT_DIRECTION_RTL
         )
       }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-      scenario.onActivity {
-        target = fixture.pointInText(fixture.first.text, utf16Offset = 1)
-        fixture.gestureDownTime = SystemClock.uptimeMillis()
-        fixture.send(MotionEvent.ACTION_DOWN, target.first, target.second, fixture.gestureDownTime)
-      }
-      Thread.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 120L)
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+      val target = holdLongPressSelection(scenario, fixture)
 
       scenario.onActivity {
         fixture.send(MotionEvent.ACTION_UP, target.first, target.second, fixture.gestureDownTime)
@@ -514,9 +486,7 @@ class ForumContentSelectionViewTest {
   @Test
   fun platformLeftAndRightHandlesUseThreeQuarterAndOneQuarterHotspots() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
-      scenario.onActivity { activity -> fixture = SurfaceFixture(activity) }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+      val fixture = scenario.mountAndWaitForIdle()
       scenario.onActivity {
         val left = fixture.platformHandleGeometry(hotspotQuarter = 3)
         val right = fixture.platformHandleGeometry(hotspotQuarter = 1)
@@ -532,25 +502,15 @@ class ForumContentSelectionViewTest {
   @Test
   fun wrapContentOwnerDrawsHandleBodiesBelowTheGlyphLine() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
-      lateinit var target: Pair<Float, Float>
       lateinit var probe: HandleBodyProbe
-      scenario.onActivity { activity ->
-        fixture = SurfaceFixture(activity)
+      val fixture = scenario.mountAndWaitForIdle { fixture ->
         fixture.first.text.layoutParams = FrameLayout.LayoutParams(
           ViewGroup.LayoutParams.MATCH_PARENT,
           ViewGroup.LayoutParams.WRAP_CONTENT
         )
         fixture.mountAdjacentRows(fixture.first, fixture.second)
       }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-      scenario.onActivity {
-        target = fixture.pointInText(fixture.first.text, utf16Offset = 1)
-        fixture.gestureDownTime = SystemClock.uptimeMillis()
-        fixture.send(MotionEvent.ACTION_DOWN, target.first, target.second, fixture.gestureDownTime)
-      }
-      Thread.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 120L)
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+      val target = holdLongPressSelection(scenario, fixture)
 
       scenario.onActivity {
         fixture.send(MotionEvent.ACTION_UP, target.first, target.second, fixture.gestureDownTime)
@@ -580,11 +540,8 @@ class ForumContentSelectionViewTest {
   @Test
   fun handleHitTargetPreservesItsOffsetAndHapticsOnlyFollowEndpointChanges() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
-      lateinit var target: Pair<Float, Float>
       val hapticRequests = mutableListOf<Int>()
-      scenario.onActivity { activity ->
-        fixture = SurfaceFixture(activity)
+      val fixture = scenario.mountAndWaitForIdle { fixture ->
         fixture.surface.hapticFeedbackObserverForTest = hapticRequests::add
         fixture.first.text.layoutParams = FrameLayout.LayoutParams(
           ViewGroup.LayoutParams.MATCH_PARENT,
@@ -592,14 +549,7 @@ class ForumContentSelectionViewTest {
         )
         fixture.mountAdjacentRows(fixture.first, fixture.second)
       }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-      scenario.onActivity {
-        target = fixture.pointInText(fixture.first.text, utf16Offset = 1)
-        fixture.gestureDownTime = SystemClock.uptimeMillis()
-        fixture.send(MotionEvent.ACTION_DOWN, target.first, target.second, fixture.gestureDownTime)
-      }
-      Thread.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 120L)
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+      val target = holdLongPressSelection(scenario, fixture)
 
       scenario.onActivity {
         fixture.send(MotionEvent.ACTION_UP, target.first, target.second, fixture.gestureDownTime)
@@ -651,22 +601,12 @@ class ForumContentSelectionViewTest {
   @Test
   fun singleLineHandleKeepsTrackingOutsideTheTextBounds() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
-      lateinit var target: Pair<Float, Float>
-      scenario.onActivity { activity ->
-        fixture = SurfaceFixture(activity)
+      val fixture = scenario.mountAndWaitForIdle { fixture ->
         fixture.first.text.layoutParams = FrameLayout.LayoutParams(
           ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         )
       }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-      scenario.onActivity {
-        target = fixture.pointInText(fixture.first.text, 1)
-        fixture.gestureDownTime = SystemClock.uptimeMillis()
-        fixture.send(MotionEvent.ACTION_DOWN, target.first, target.second, fixture.gestureDownTime)
-      }
-      Thread.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 120L)
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+      val target = holdLongPressSelection(scenario, fixture)
       scenario.onActivity {
         fixture.send(MotionEvent.ACTION_UP, target.first, target.second, fixture.gestureDownTime)
         val handle = requireNotNull(fixture.surface.overlayHandlesForTest().second)
@@ -707,11 +647,102 @@ class ForumContentSelectionViewTest {
   }
 
   @Test
+  fun uniqueVerticalWinnerDoesNotNeedOffTargetLineBounds() {
+    ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
+      var alignmentReads = 0
+      val fixture = scenario.mountAndWaitForIdle { fixture ->
+        val probe = object : android.text.style.AlignmentSpan {
+          override fun getAlignment(): Layout.Alignment {
+            alignmentReads++
+            return Layout.Alignment.ALIGN_NORMAL
+          }
+        }
+        fixture.last.text.text = SpannableString("gamma").apply {
+          setSpan(probe, 0, length, Spanned.SPAN_PARAGRAPH)
+        }
+        // Visit this unselected row before finding the target, just as after recycling.
+        fixture.mountTogether(fixture.last, fixture.first, fixture.second)
+      }
+      val target = holdLongPressSelection(scenario, fixture)
+      scenario.onActivity {
+        val initial = requireNotNull(fixture.surface.overlayHandlesForTest().second)
+        val goal = fixture.expectedHandleHotspot(fixture.second.text, 3)
+        val x = target.first + (goal.first - initial.x)
+        val y = target.second + (goal.second - initial.y)
+        if (Build.VERSION.SDK_INT >= 34) {
+          val probe = requireNotNull(fixture.last.text.layout)
+          alignmentReads = 0
+          probe.getLineLeft(0)
+          probe.getLineRight(0)
+          assertTrue("The span must observe direct width queries", alignmentReads > 0)
+        }
+        alignmentReads = 0
+        fixture.send(MotionEvent.ACTION_MOVE, x, y, fixture.gestureDownTime)
+        fixture.surface.onPreDraw()
+        val readsDuringMove = alignmentReads
+        val end = requireNotNull(fixture.surface.selectionSnapshotForTest()).end
+        assertEquals("second", end.rowKey)
+        assertEquals(3, end.utf16Offset)
+        val actual = requireNotNull(fixture.surface.overlayHandlesForTest().second)
+        assertEquals(goal.first, actual.x, 2f)
+        assertEquals(goal.second, actual.y, 2f)
+        // Older devices obtain the glyph bottom from a cursor path, which can read alignment.
+        if (Build.VERSION.SDK_INT >= 34) assertEquals(0, readsDuringMove)
+        fixture.send(MotionEvent.ACTION_CANCEL, x, y, fixture.gestureDownTime)
+        fixture.close()
+      }
+    }
+  }
+
+  @Test
+  fun overlappingColumnsKeepTheirOwnClipWhenTheEndpointMovesBack() {
+    ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
+      val fixture = scenario.mountAndWaitForIdle()
+      val target = holdLongPressSelection(scenario, fixture)
+      scenario.onActivity {
+        val surface = fixture.surface
+        val initial = requireNotNull(surface.overlayHandlesForTest().second)
+        val dx = initial.x - target.first
+        val dy = initial.y - target.second
+        val columns = LinearLayout(fixture.activity).apply {
+          orientation = LinearLayout.HORIZONTAL
+          layoutDirection = View.LAYOUT_DIRECTION_LTR
+          for (cell in listOf(fixture.second, fixture.last)) {
+            addView(cell.root, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+          }
+        }
+        fixture.mountRoot(columns)
+        surface.measure(
+          View.MeasureSpec.makeMeasureSpec(surface.width, View.MeasureSpec.EXACTLY),
+          View.MeasureSpec.makeMeasureSpec(surface.height, View.MeasureSpec.EXACTLY)
+        )
+        surface.layout(surface.left, surface.top, surface.right, surface.bottom)
+        val left = fixture.second.text
+        left.scrollTo((requireNotNull(left.layout).getPrimaryHorizontal(2) / 3f).toInt(), 0)
+        fun moveTo(text: TextView, row: String, offset: Int) {
+          val hotspot = fixture.expectedHandleHotspot(text, offset)
+          fixture.send(MotionEvent.ACTION_MOVE, hotspot.first - dx, hotspot.second - dy, fixture.gestureDownTime)
+          surface.onPreDraw()
+          val end = requireNotNull(surface.selectionSnapshotForTest()).end
+          assertEquals(row, end.rowKey)
+          assertEquals(offset, end.utf16Offset)
+          val point = requireNotNull(surface.overlayHandlesForTest().second)
+          assertEquals(hotspot.first, point.x, 2f)
+          assertEquals(hotspot.second, point.y, 2f)
+        }
+        moveTo(fixture.last.text, "last", 3)
+        moveTo(left, "second", 2)
+        moveTo(fixture.last.text, "last", 2)
+        fixture.send(MotionEvent.ACTION_CANCEL, target.first, target.second, fixture.gestureDownTime)
+        fixture.close()
+      }
+    }
+  }
+
+  @Test
   fun equallyNearRecycledRowsUseDocumentOrderInsteadOfMountOrder() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
-      scenario.onActivity { activity -> fixture = SurfaceFixture(activity) }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+      val fixture = scenario.mountAndWaitForIdle()
       val target = holdLongPressSelection(scenario, fixture)
       scenario.onActivity {
         val handle = requireNotNull(fixture.surface.overlayHandlesForTest().second)
@@ -746,21 +777,11 @@ class ForumContentSelectionViewTest {
   @Test
   fun heldLongPressCrossesLinesAndKeepsCombiningCharactersWhole() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
-      lateinit var target: Pair<Float, Float>
       val value = "one two\nthree \uD83D\uDE00 e\u0301\nlast line"
-      scenario.onActivity { activity ->
-        fixture = SurfaceFixture(activity)
+      val fixture = scenario.mountAndWaitForIdle { fixture ->
         fixture.configureFirstText(value, View.TEXT_DIRECTION_FIRST_STRONG_LTR, View.LAYOUT_DIRECTION_LTR)
       }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-      scenario.onActivity {
-        target = fixture.pointInText(fixture.first.text, 1)
-        fixture.gestureDownTime = SystemClock.uptimeMillis()
-        fixture.send(MotionEvent.ACTION_DOWN, target.first, target.second, fixture.gestureDownTime)
-      }
-      Thread.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 120L)
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+      val target = holdLongPressSelection(scenario, fixture)
       scenario.onActivity {
         val initial = requireNotNull(fixture.surface.overlayHandlesForTest().second)
         val dx = initial.x - target.first
@@ -786,21 +807,11 @@ class ForumContentSelectionViewTest {
   @Test
   fun longPressDragKeepsTheWordEndpointUnderASmallMove() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
-      lateinit var target: Pair<Float, Float>
       val hapticRequests = mutableListOf<Int>()
-      scenario.onActivity { activity ->
-        fixture = SurfaceFixture(activity)
+      val fixture = scenario.mountAndWaitForIdle { fixture ->
         fixture.surface.hapticFeedbackObserverForTest = hapticRequests::add
       }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-      scenario.onActivity {
-        target = fixture.pointInText(fixture.first.text, utf16Offset = 1)
-        fixture.gestureDownTime = SystemClock.uptimeMillis()
-        fixture.send(MotionEvent.ACTION_DOWN, target.first, target.second, fixture.gestureDownTime)
-      }
-      Thread.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 120L)
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+      val target = holdLongPressSelection(scenario, fixture)
 
       scenario.onActivity {
         val before = requireNotNull(fixture.surface.selectionSnapshotForTest())
@@ -826,17 +837,8 @@ class ForumContentSelectionViewTest {
   @Test
   fun selectingAllReplacesSelectAllWithDirectCopyAction() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
-      lateinit var target: Pair<Float, Float>
-      scenario.onActivity { activity -> fixture = SurfaceFixture(activity) }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-      scenario.onActivity {
-        target = fixture.pointInText(fixture.first.text, utf16Offset = 1)
-        fixture.gestureDownTime = SystemClock.uptimeMillis()
-        fixture.send(MotionEvent.ACTION_DOWN, target.first, target.second, fixture.gestureDownTime)
-      }
-      Thread.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 120L)
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+      val fixture = scenario.mountAndWaitForIdle()
+      val target = holdLongPressSelection(scenario, fixture)
 
       scenario.onActivity { activity ->
         fixture.send(MotionEvent.ACTION_UP, target.first, target.second, fixture.gestureDownTime)
@@ -859,12 +861,9 @@ class ForumContentSelectionViewTest {
   @Test
   fun clipboardWriteDenialKeepsSelectionAndAllowsRetry() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
-      scenario.onActivity { activity ->
-        fixture = SurfaceFixture(activity)
+      val fixture = scenario.mountAndWaitForIdle { fixture ->
         fixture.surface.clipboardWriterForTest = { throw SecurityException("injected clipboard denial") }
       }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
       val target = holdLongPressSelection(scenario, fixture)
       releaseLongPressSelection(scenario, fixture, target)
       scenario.onActivity { activity ->
@@ -889,9 +888,7 @@ class ForumContentSelectionViewTest {
   fun longUnicodeDocumentCopiesCompletelyToPlatformClipboard() {
     val longText = "完整复制🙂中文\n".repeat(10_000)
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
-      scenario.onActivity { activity ->
-        fixture = SurfaceFixture(activity)
+      val fixture = scenario.mountAndWaitForIdle { fixture ->
         fixture.surface.pendingRevision = "long-copy"
         fixture.surface.pendingRows = listOf(
           ForumSelectionRowDefinition("doc", "first", "native-first", textToken("one two", "\n")),
@@ -899,7 +896,6 @@ class ForumContentSelectionViewTest {
         )
         fixture.surface.commitProps()
       }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
       val target = holdLongPressSelection(scenario, fixture)
       releaseLongPressSelection(scenario, fixture, target)
       scenario.onActivity { activity ->
@@ -918,7 +914,6 @@ class ForumContentSelectionViewTest {
   fun systemTextActionsShowImmediateAndDelayedDeviceActionsForTheSelection() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
       lateinit var fixture: SurfaceFixture
-      lateinit var target: Pair<Float, Float>
       lateinit var selectedRange: ForumSelectionRange
       lateinit var selectedMode: ActionMode
       var selectedText = ""
@@ -934,13 +929,7 @@ class ForumContentSelectionViewTest {
       }
       try {
         InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-        scenario.onActivity {
-          target = fixture.pointInText(fixture.first.text, utf16Offset = 1)
-          fixture.gestureDownTime = SystemClock.uptimeMillis()
-          fixture.send(MotionEvent.ACTION_DOWN, target.first, target.second, fixture.gestureDownTime)
-        }
-        Thread.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 120L)
-        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        val target = holdLongPressSelection(scenario, fixture)
 
         scenario.onActivity {
           fixture.send(MotionEvent.ACTION_UP, target.first, target.second, fixture.gestureDownTime)
@@ -1048,12 +1037,9 @@ class ForumContentSelectionViewTest {
   @Test
   fun systemTextActionsRejectDisabledCancelledAndStaleSelectionSnapshots() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
-      lateinit var target: Pair<Float, Float>
       val delayedActions = mutableListOf<Pair<String, (List<ForumSelectionSystemAction>) -> Unit>>()
       val invocations = mutableListOf<String>()
-      scenario.onActivity { activity ->
-        fixture = SurfaceFixture(activity)
+      val fixture = scenario.mountAndWaitForIdle { fixture ->
         fixture.surface.systemActionLoaderForTest = { text, publish ->
           delayedActions += text to publish
           if (text == "one") {
@@ -1066,14 +1052,7 @@ class ForumContentSelectionViewTest {
           }
         }
       }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-      scenario.onActivity {
-        target = fixture.pointInText(fixture.first.text, utf16Offset = 1)
-        fixture.gestureDownTime = SystemClock.uptimeMillis()
-        fixture.send(MotionEvent.ACTION_DOWN, target.first, target.second, fixture.gestureDownTime)
-      }
-      Thread.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 120L)
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+      val target = holdLongPressSelection(scenario, fixture)
 
       scenario.onActivity {
         fixture.send(MotionEvent.ACTION_UP, target.first, target.second, fixture.gestureDownTime)
@@ -1113,16 +1092,13 @@ class ForumContentSelectionViewTest {
   @Test
   fun systemActionsWaitForTheLongPressReleaseBeforeLoading() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
       var loaderCalls = 0
-      scenario.onActivity { activity ->
-        fixture = SurfaceFixture(activity)
+      val fixture = scenario.mountAndWaitForIdle { fixture ->
         fixture.surface.systemActionLoaderForTest = { _, _ ->
           loaderCalls += 1
           emptyList()
         }
       }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
 
       val target = holdLongPressSelection(scenario, fixture)
       scenario.onActivity {
@@ -1141,12 +1117,9 @@ class ForumContentSelectionViewTest {
   @Test
   fun systemActionLoaderFailureKeepsCopyAndSelectAllUsable() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
-      scenario.onActivity { activity ->
-        fixture = SurfaceFixture(activity)
+      val fixture = scenario.mountAndWaitForIdle { fixture ->
         fixture.surface.systemActionLoaderForTest = { _, _ -> error("loader failed") }
       }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
 
       val target = holdLongPressSelection(scenario, fixture)
       releaseLongPressSelection(scenario, fixture, target)
@@ -1169,10 +1142,8 @@ class ForumContentSelectionViewTest {
   @Test
   fun failingDynamicActionKeepsTheSelectionAndCopyAction() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
       var actionInvoked = false
-      scenario.onActivity { activity ->
-        fixture = SurfaceFixture(activity)
+      val fixture = scenario.mountAndWaitForIdle { fixture ->
         fixture.surface.systemActionLoaderForTest = { _, _ ->
           listOf(
             ForumSelectionSystemAction(
@@ -1189,7 +1160,6 @@ class ForumContentSelectionViewTest {
           )
         }
       }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
 
       val target = holdLongPressSelection(scenario, fixture)
       releaseLongPressSelection(scenario, fixture, target)
@@ -1211,11 +1181,9 @@ class ForumContentSelectionViewTest {
   @Test
   fun actionModeUsesPlatformIdsDisplayPoliciesAndCanonicalOrders() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
       lateinit var publishSmartActions: (List<ForumSelectionSystemAction>) -> Unit
       val invocations = mutableListOf<String>()
-      scenario.onActivity { activity ->
-        fixture = SurfaceFixture(activity)
+      val fixture = scenario.mountAndWaitForIdle { fixture ->
         fixture.surface.systemActionLoaderForTest = { text, publish ->
           publishSmartActions = publish
           listOf(
@@ -1230,7 +1198,6 @@ class ForumContentSelectionViewTest {
           )
         }
       }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
 
       val target = holdLongPressSelection(scenario, fixture)
       releaseLongPressSelection(scenario, fixture, target)
@@ -1277,9 +1244,7 @@ class ForumContentSelectionViewTest {
   @Test
   fun successfulShareEndsTheActionModeAndSelection() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
-      scenario.onActivity { activity -> fixture = SurfaceFixture(activity) }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+      val fixture = scenario.mountAndWaitForIdle()
 
       val target = holdLongPressSelection(scenario, fixture)
       releaseLongPressSelection(scenario, fixture, target)
@@ -1328,17 +1293,8 @@ class ForumContentSelectionViewTest {
   @Test
   fun handleAtTheSurfaceEdgeKeepsAFullWidthTouchTarget() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
-      lateinit var target: Pair<Float, Float>
-      scenario.onActivity { activity -> fixture = SurfaceFixture(activity) }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-      scenario.onActivity {
-        target = fixture.pointInText(fixture.first.text, utf16Offset = 1)
-        fixture.gestureDownTime = SystemClock.uptimeMillis()
-        fixture.send(MotionEvent.ACTION_DOWN, target.first, target.second, fixture.gestureDownTime)
-      }
-      Thread.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 120L)
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+      val fixture = scenario.mountAndWaitForIdle()
+      val target = holdLongPressSelection(scenario, fixture)
 
       scenario.onActivity {
         fixture.send(MotionEvent.ACTION_UP, target.first, target.second, fixture.gestureDownTime)
@@ -1363,15 +1319,12 @@ class ForumContentSelectionViewTest {
   @Test
   fun activeSelectionCancelsOnStationaryTapButSurvivesScrollGesture() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
       lateinit var selectionTarget: Pair<Float, Float>
-      scenario.onActivity { activity ->
-        fixture = SurfaceFixture(activity)
+      val fixture = scenario.mountAndWaitForIdle { fixture ->
         fixture.first.text.setTextIsSelectable(false)
         fixture.reply.text.setTextIsSelectable(false)
         fixture.mountTogether(fixture.first, fixture.reply)
       }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
       scenario.onActivity {
         selectionTarget = fixture.pointInText(fixture.first.text, utf16Offset = 5)
         fixture.gestureDownTime = SystemClock.uptimeMillis()
@@ -1409,11 +1362,9 @@ class ForumContentSelectionViewTest {
   @Test
   fun ordinaryChildReceivesRemainingPointerMovesAfterTheFirstPointerLifts() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
       val received = mutableListOf<Pair<Int, List<Int>>>()
       val selectionChanges = mutableListOf<Map<String, Any>>()
-      scenario.onActivity { activity ->
-        fixture = SurfaceFixture(activity)
+      val fixture = scenario.mountAndWaitForIdle { fixture ->
         fixture.mountOnly(fixture.reply)
         fixture.reply.text.setTextIsSelectable(false)
         fixture.reply.text.setOnTouchListener { _, event ->
@@ -1422,7 +1373,6 @@ class ForumContentSelectionViewTest {
         }
         fixture.surface.selectionChangeObserverForTest = { selectionChanges += it }
       }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
       scenario.onActivity {
         try {
           val (x, y) = fixture.pointInText(fixture.reply.text, utf16Offset = 2)
@@ -1480,11 +1430,9 @@ class ForumContentSelectionViewTest {
   @Test
   fun ordinaryChildKeepsReceivingMovesWhenSelectionBecomesEnabledDuringItsGesture() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
       val received = mutableListOf<Int>()
       val selectionChanges = mutableListOf<Map<String, Any>>()
-      scenario.onActivity { activity ->
-        fixture = SurfaceFixture(activity)
+      val fixture = scenario.mountAndWaitForIdle { fixture ->
         fixture.mountOnly(fixture.reply)
         fixture.reply.text.setTextIsSelectable(false)
         fixture.reply.text.setOnTouchListener { _, event ->
@@ -1495,7 +1443,6 @@ class ForumContentSelectionViewTest {
         fixture.surface.commitProps()
         fixture.surface.selectionChangeObserverForTest = { selectionChanges += it }
       }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
       scenario.onActivity {
         try {
           val (x, y) = fixture.pointInText(fixture.reply.text, utf16Offset = 2)
@@ -1587,12 +1534,10 @@ class ForumContentSelectionViewTest {
   @Test
   fun ordinaryLinkClickRunsOnceBeforeActiveSelectionCancels() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
       lateinit var selectionTarget: Pair<Float, Float>
       var linkClickCount = 0
       var replaceSelectionOnClick = false
-      scenario.onActivity { activity ->
-        fixture = SurfaceFixture(activity)
+      val fixture = scenario.mountAndWaitForIdle { fixture ->
         fixture.installSecondLink {
           linkClickCount += 1
           if (replaceSelectionOnClick) {
@@ -1603,7 +1548,6 @@ class ForumContentSelectionViewTest {
         }
         fixture.mountTogether(fixture.first, fixture.second)
       }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
 
       scenario.onActivity {
         fixture.tap(fixture.pointInText(fixture.second.text, utf16Offset = 2))
@@ -1682,9 +1626,7 @@ class ForumContentSelectionViewTest {
   @Test
   fun movePastToleranceAndBackWithinOneAndroidEventCancelsLongPress() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
-      scenario.onActivity { activity -> fixture = SurfaceFixture(activity) }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+      val fixture = scenario.mountAndWaitForIdle()
 
       for ((dx, dy) in listOf(8f to 0f, 0f to 8f)) {
         lateinit var target: Pair<Float, Float>
@@ -1718,9 +1660,7 @@ class ForumContentSelectionViewTest {
   @Test
   fun recycleAndAutoScrollPreserveLogicalRangeAndFixedCopy() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
-      scenario.onActivity { activity -> fixture = SurfaceFixture(activity) }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+      val fixture = scenario.mountAndWaitForIdle()
 
       scenario.onActivity {
         val target = fixture.pointInText(fixture.first.text, utf16Offset = 5)
@@ -1787,20 +1727,10 @@ class ForumContentSelectionViewTest {
   @Test
   fun handleCrossingKeepsAnchorIdentityAndRevisionChangeCancels() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
-      lateinit var target: Pair<Float, Float>
-      scenario.onActivity { activity ->
-        fixture = SurfaceFixture(activity)
+      val fixture = scenario.mountAndWaitForIdle { fixture ->
         fixture.mountTogether(fixture.first, fixture.last)
       }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-      scenario.onActivity {
-        target = fixture.pointInText(fixture.first.text, utf16Offset = 5)
-        fixture.gestureDownTime = SystemClock.uptimeMillis()
-        fixture.send(MotionEvent.ACTION_DOWN, target.first, target.second, fixture.gestureDownTime)
-      }
-      Thread.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 120L)
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+      val target = holdLongPressSelection(scenario, fixture, utf16Offset = 5)
 
       scenario.onActivity {
         fixture.send(MotionEvent.ACTION_UP, target.first, target.second, fixture.gestureDownTime)
@@ -1852,7 +1782,6 @@ class ForumContentSelectionViewTest {
   @Test
   fun unmountedSelectionEndpointsRepaintInReverseMountOrderWithoutReversingTheCopiedText() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
       lateinit var rows: List<TextView>
       lateinit var clean: List<Bitmap>
       lateinit var highlighted: List<Bitmap>
@@ -1860,8 +1789,7 @@ class ForumContentSelectionViewTest {
       lateinit var target: Pair<Float, Float>
       lateinit var selection: ForumSelectionRange
       var copied: String? = null
-      scenario.onActivity { activity ->
-        fixture = SurfaceFixture(activity)
+      val fixture = scenario.mountAndWaitForIdle { fixture ->
         fixture.surface.clipboardWriterForTest = { clip -> copied = clip.getItemAt(0).text.toString() }
         fixture.surface.pendingRevision = "reverse-mount-order"
         fixture.surface.pendingRows = listOf(
@@ -1873,7 +1801,6 @@ class ForumContentSelectionViewTest {
         fixture.mountTogether(fixture.first, fixture.inline, fixture.last)
         rows = listOf(fixture.first.text, fixture.inline.text, fixture.last.text)
       }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
       scenario.onActivity {
         clean = rows.map(fixture::drawFirstTextLine)
         inlineGeometry = fixture.geometry(fixture.inline.text, 1, 2)
@@ -1930,17 +1857,14 @@ class ForumContentSelectionViewTest {
   @Test
   fun replacementSpanBoundaryAffinityPreservesGeometry() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
       lateinit var geometryBeforeSelection: TextGeometry
       lateinit var inlineTarget: Pair<Float, Float>
       var inlineGestureDownTime = 0L
-      scenario.onActivity { activity ->
-        fixture = SurfaceFixture(activity)
+      val fixture = scenario.mountAndWaitForIdle { fixture ->
         fixture.mountOnly(fixture.inline)
         fixture.surface.pendingRevision = "revision-inline"
         fixture.surface.commitProps()
       }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
       scenario.onActivity {
         geometryBeforeSelection = fixture.geometry(fixture.inline.text, 1, 2)
         inlineTarget = fixture.pointInLayout(fixture.inline.text, 2, 4f)
@@ -2009,10 +1933,8 @@ class ForumContentSelectionViewTest {
   @Test
   fun stablePreDrawReusesOwnerAlignmentUntilTheTextLayoutChanges() {
     ActivityScenario.launch(ForumSelectionTestActivity::class.java).use { scenario ->
-      lateinit var fixture: SurfaceFixture
       lateinit var target: Pair<Float, Float>
-      scenario.onActivity { activity -> fixture = SurfaceFixture(activity) }
-      InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+      val fixture = scenario.mountAndWaitForIdle()
 
       scenario.onActivity {
         target = fixture.pointInText(fixture.first.text, utf16Offset = 5)
@@ -2647,17 +2569,7 @@ class ForumContentSelectionViewTest {
       val clipped = Rect(bounds).apply {
         intersect(0, 0, firstBitmap.width, firstBitmap.height)
       }
-      if (clipped.isEmpty) return 0
-      val rowWidth = clipped.width()
-      val first = IntArray(rowWidth)
-      val second = IntArray(rowWidth)
-      var count = 0
-      for (y in clipped.top until clipped.bottom) {
-        firstBitmap.getPixels(first, 0, rowWidth, clipped.left, y, rowWidth, 1)
-        secondBitmap.getPixels(second, 0, rowWidth, clipped.left, y, rowWidth, 1)
-        count += first.indices.count { first[it] != second[it] }
-      }
-      return count
+      return countPixelDifferences(firstBitmap, secondBitmap, clipped)
     }
 
     private fun differenceCountExcluding(
@@ -2840,13 +2752,26 @@ class ForumContentSelectionViewTest {
     return bitmap
   }
 
+  private fun ActivityScenario<ForumSelectionTestActivity>.mountAndWaitForIdle(
+    configure: (SurfaceFixture) -> Unit = {}
+  ): SurfaceFixture {
+    lateinit var fixture: SurfaceFixture
+    onActivity { activity ->
+      fixture = SurfaceFixture(activity)
+      configure(fixture)
+    }
+    InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+    return fixture
+  }
+
   private fun holdLongPressSelection(
     scenario: ActivityScenario<ForumSelectionTestActivity>,
-    fixture: SurfaceFixture
+    fixture: SurfaceFixture,
+    utf16Offset: Int = 1
   ): Pair<Float, Float> {
     lateinit var target: Pair<Float, Float>
     scenario.onActivity {
-      target = fixture.pointInText(fixture.first.text, utf16Offset = 1)
+      target = fixture.pointInText(fixture.first.text, utf16Offset)
       fixture.gestureDownTime = SystemClock.uptimeMillis()
       fixture.send(MotionEvent.ACTION_DOWN, target.first, target.second, fixture.gestureDownTime)
     }
@@ -3203,30 +3128,7 @@ class ForumContentSelectionViewTest {
       val bottom = (
         top + (32f * activity.resources.displayMetrics.density).roundToInt()
         ).coerceAtMost(first.height)
-      return changedPixelCount(first, second, 0, top, first.width, bottom)
-    }
-
-    fun changedPixelCount(first: Bitmap, second: Bitmap): Int =
-      changedPixelCount(first, second, 0, 0, first.width, first.height)
-
-    private fun changedPixelCount(
-      first: Bitmap,
-      second: Bitmap,
-      left: Int,
-      top: Int,
-      right: Int,
-      bottom: Int
-    ): Int {
-      check(first.width == second.width && first.height == second.height)
-      var changed = 0
-      for (y in top until bottom) {
-        for (x in left until right) {
-          if (first.getPixel(x, y) != second.getPixel(x, y)) {
-            changed += 1
-          }
-        }
-      }
-      return changed
+      return countPixelDifferences(first, second, Rect(0, top, first.width, bottom))
     }
 
     fun close() {
@@ -3235,7 +3137,7 @@ class ForumContentSelectionViewTest {
       activity.finish()
     }
 
-    private fun textCell(nativeId: String, value: String): Cell {
+    private fun textCell(nativeId: String, value: CharSequence): Cell {
       val text = TextView(reactContext).apply {
         this.text = value
         setTextIsSelectable(true)
@@ -3255,49 +3157,19 @@ class ForumContentSelectionViewTest {
       )
     }
 
-    private fun mediaCell(nativeId: String): Cell {
-      val text = TextView(reactContext).apply {
-        this.text = SpannableString("0").also {
-          it.setSpan(FixedReplacementSpan(24), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        }
-        setTextIsSelectable(true)
-        layoutParams = FrameLayout.LayoutParams(
-          ViewGroup.LayoutParams.MATCH_PARENT,
-          ViewGroup.LayoutParams.MATCH_PARENT
-        )
+    private fun mediaCell(nativeId: String): Cell = textCell(
+      nativeId,
+      SpannableString("0").also {
+        it.setSpan(FixedReplacementSpan(24), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
       }
-      return Cell(
-        FrameLayout(reactContext).apply {
-          clipChildren = false
-          clipToPadding = false
-          setTag(R.id.view_tag_native_id, nativeId)
-          addView(text)
-        },
-        text
-      )
-    }
+    )
 
-    private fun inlineCell(nativeId: String): Cell {
-      val text = TextView(reactContext).apply {
-        this.text = SpannableString("A0B").also {
-          it.setSpan(FixedReplacementSpan(24), 1, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        }
-        setTextIsSelectable(true)
-        layoutParams = FrameLayout.LayoutParams(
-          ViewGroup.LayoutParams.MATCH_PARENT,
-          ViewGroup.LayoutParams.MATCH_PARENT
-        )
+    private fun inlineCell(nativeId: String): Cell = textCell(
+      nativeId,
+      SpannableString("A0B").also {
+        it.setSpan(FixedReplacementSpan(24), 1, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
       }
-      return Cell(
-        FrameLayout(reactContext).apply {
-          clipChildren = false
-          clipToPadding = false
-          setTag(R.id.view_tag_native_id, nativeId)
-          addView(text)
-        },
-        text
-      )
-    }
+    )
 
   }
 
@@ -3329,11 +3201,7 @@ class ForumContentSelectionViewTest {
         val right = (handle.x.roundToInt() + horizontalRadius).coerceAtMost(selected.width - 1)
         val top = (handle.y.roundToInt() + 1).coerceAtLeast(0)
         val bottom = (handle.y.roundToInt() + verticalExtent).coerceAtMost(selected.height - 1)
-        for (y in top..bottom) {
-          for (x in left..right) {
-            if (selected.getPixel(x, y) != clean.getPixel(x, y)) changed += 1
-          }
-        }
+        changed += countPixelDifferences(selected, clean, Rect(left, top, right + 1, bottom + 1))
       }
       return changed
     }

@@ -7,7 +7,7 @@ import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import { IconButton } from './ButtonControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { NavigationGlass } from '@/ui/navigation/NavigationGlass';
-import { fontFamilyValue, readerRadii, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
+import { createUiTypography, readerRadii, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
 import {
   ComposerKeyboardHost,
   type ComposerKeyboardHostHandle,
@@ -16,6 +16,7 @@ import {
 import Animated, { useAnimatedStyle, useEvent, useSharedValue } from 'react-native-reanimated';
 
 function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
+  const ui = createUiTypography(settings);
   return StyleSheet.create({
     root: {
       flex: 1,
@@ -45,21 +46,8 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     },
     header: { minHeight: 48, flexDirection: 'row', alignItems: 'center', gap: 12 },
     headerCopy: { flex: 1, minWidth: 0, gap: 2 },
-    title: {
-      color: theme.ink,
-      fontFamily: fontFamilyValue(settings.uiFontFamily),
-      fontSize: Math.round(17 * settings.uiFontScale),
-      lineHeight: Math.round(22 * settings.uiFontScale),
-      includeFontPadding: false,
-      fontWeight: '600'
-    },
-    subtitle: {
-      color: theme.muted,
-      fontFamily: fontFamilyValue(settings.uiFontFamily),
-      fontSize: Math.round(12 * settings.uiFontScale),
-      lineHeight: Math.round(17 * settings.uiFontScale),
-      includeFontPadding: false
-    }
+    title: ui.weightedText('600', theme.ink, 17, 22),
+    subtitle: ui.text(theme.muted, 12, 17)
   });
 }
 

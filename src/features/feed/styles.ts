@@ -97,12 +97,7 @@ export function createFeedStyles(theme: ReaderTheme, settings: ReaderStyleSettin
     },
     linuxDoFilterButtonText: {
       flexShrink: 1,
-      color: theme.dark ? theme.primary : theme.primaryStrong,
-      fontFamily: ui.fontFamily,
-      fontSize: ui.size(12),
-      fontWeight: '500',
-      includeFontPadding: false,
-      lineHeight: ui.size(17)
+      ...ui.weightedText('500', theme.dark ? theme.primary : theme.primaryStrong, 12, 17)
     },
     linuxDoFilterMenu: {
       position: 'absolute',
@@ -117,8 +112,7 @@ export function createFeedStyles(theme: ReaderTheme, settings: ReaderStyleSettin
       elevation: 3
     },
     linuxDoFilterMenuSectionText: {
-      ...ui.text(theme.muted, 11),
-      fontWeight: '600',
+      ...ui.weightedText('600', theme.muted, 11),
       letterSpacing: 0,
       paddingHorizontal: 12,
       paddingTop: 6,

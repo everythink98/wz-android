@@ -24,6 +24,18 @@ function buildVirtualizedReplyItems(options: Parameters<typeof buildVirtualizedR
   return buildVirtualizedReplyItemsFromPlan(options);
 }
 
+function unquotedReplyOptions(source: Source, topicId: string, replies: Reply[]) {
+  return {
+    expandedQuotes: {},
+    loadedQuotedReplies: {},
+    loadingQuotedFloors: {},
+    replies,
+    repliesByFloor: new Map<number, Reply>(),
+    source,
+    topicId
+  };
+}
+
 const reply: Reply = {
   author: 'alice',
   contentHtml: '<p>Hello</p>',
@@ -157,30 +169,16 @@ describe('topic reply list model', () => {
   });
 
   it('treats absent signature content as a neutral single-cell budget', () => {
-    const items = buildVirtualizedReplyItems({
-      expandedQuotes: {},
-      loadedQuotedReplies: {},
-      loadingQuotedFloors: {},
-      replies: [reply],
-      repliesByFloor: new Map(),
-      source: 'nodeseek',
-      topicId: '42'
-    });
+    const items = buildVirtualizedReplyItems(unquotedReplyOptions('nodeseek', '42', [reply]));
 
     expect(items).toEqual([expect.objectContaining({ plannedRowCount: 1, reply, type: 'reply' })]);
   });
 
   it('promotes a poll-only reply into a parent-list content row', () => {
     const poll = { name: 'choice', options: [{ id: 'yes', label: 'Yes' }] };
-    const items = buildVirtualizedReplyItems({
-      expandedQuotes: {},
-      loadedQuotedReplies: {},
-      loadingQuotedFloors: {},
-      replies: [{ ...reply, contentHtml: '', polls: [poll] }],
-      repliesByFloor: new Map(),
-      source: 'linuxdo',
-      topicId: '42'
-    });
+    const items = buildVirtualizedReplyItems(
+      unquotedReplyOptions('linuxdo', '42', [{ ...reply, contentHtml: '', polls: [poll] }])
+    );
 
     expect(items.map((item) => item.type)).toEqual(['replyStart', 'replyContent', 'replyEnd']);
     expect(items[1]).toMatchObject({ content: { poll, type: 'poll' }, type: 'replyContent' });
@@ -195,15 +193,7 @@ describe('topic reply list model', () => {
         (_, index) => `<img src="https://img.example.com/${index}.jpg">`
       ).join('')}</p>`
     };
-    const items = buildVirtualizedReplyItems({
-      expandedQuotes: {},
-      loadedQuotedReplies: {},
-      loadingQuotedFloors: {},
-      replies: [imageReply],
-      repliesByFloor: new Map(),
-      source: 'nodeseek',
-      topicId: '863650'
-    });
+    const items = buildVirtualizedReplyItems(unquotedReplyOptions('nodeseek', '863650', [imageReply]));
 
     expect(items[0]?.type).toBe('replyStart');
     expect(topicListItemSpacing(items[0]!, items[1]!)).toBe(8);
@@ -237,15 +227,7 @@ describe('topic reply list model', () => {
       signatureHtml: `<p>${images('signature')}</p>`
     };
 
-    const items = buildVirtualizedReplyItems({
-      expandedQuotes: {},
-      loadedQuotedReplies: {},
-      loadingQuotedFloors: {},
-      replies: [mediaReply],
-      repliesByFloor: new Map(),
-      source: 'nodeseek',
-      topicId: '863652'
-    });
+    const items = buildVirtualizedReplyItems(unquotedReplyOptions('nodeseek', '863652', [mediaReply]));
 
     expect(items.map((item) => item.type)).toEqual(['replyStart', 'replyContent', 'replySignatureContent', 'replyEnd']);
     expect(items.find((item) => item.type === 'replyContent')?.content).toMatchObject({
@@ -265,15 +247,7 @@ describe('topic reply list model', () => {
       signatureHtml: '<p>short signature</p>'
     };
 
-    const items = buildVirtualizedReplyItems({
-      expandedQuotes: {},
-      loadedQuotedReplies: {},
-      loadingQuotedFloors: {},
-      replies: [cheapReply],
-      repliesByFloor: new Map(),
-      source: 'nodeseek',
-      topicId: '863653'
-    });
+    const items = buildVirtualizedReplyItems(unquotedReplyOptions('nodeseek', '863653', [cheapReply]));
 
     expect(items).toEqual([
       expect.objectContaining({ networkMediaCount: 1, plannedRowCount: 2, reply: cheapReply, type: 'reply' })
@@ -299,15 +273,7 @@ describe('topic reply list model', () => {
       signatureHtml: signature
     };
 
-    const items = buildVirtualizedReplyItems({
-      expandedQuotes: {},
-      loadedQuotedReplies: {},
-      loadingQuotedFloors: {},
-      replies: [combinedReply],
-      repliesByFloor: new Map(),
-      source: 'nodeseek',
-      topicId: '863654'
-    });
+    const items = buildVirtualizedReplyItems(unquotedReplyOptions('nodeseek', '863654', [combinedReply]));
 
     expect(items.map((item) => item.type)).toEqual(['replyStart', 'replyContent', 'replySignatureContent', 'replyEnd']);
   });
@@ -321,15 +287,7 @@ describe('topic reply list model', () => {
       signatureHtml: nested('signature')
     };
 
-    const items = buildVirtualizedReplyItems({
-      expandedQuotes: {},
-      loadedQuotedReplies: {},
-      loadingQuotedFloors: {},
-      replies: [deepReply],
-      repliesByFloor: new Map(),
-      source: 'nodeseek',
-      topicId: '863655'
-    });
+    const items = buildVirtualizedReplyItems(unquotedReplyOptions('nodeseek', '863655', [deepReply]));
 
     expect(items).toEqual([expect.objectContaining({ reply: deepReply, type: 'reply' })]);
   });
@@ -411,15 +369,7 @@ describe('topic reply list model', () => {
       signatureHtml
     };
 
-    const items = buildVirtualizedReplyItems({
-      expandedQuotes: {},
-      loadedQuotedReplies: {},
-      loadingQuotedFloors: {},
-      replies: [unsafeReply],
-      repliesByFloor: new Map(),
-      source: 'nodeseek',
-      topicId: '863651'
-    });
+    const items = buildVirtualizedReplyItems(unquotedReplyOptions('nodeseek', '863651', [unsafeReply]));
 
     expect(items).toHaveLength(1);
     const rendered = items[0];

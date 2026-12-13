@@ -9,6 +9,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.mockwebserver.MockResponse
@@ -104,11 +105,23 @@ class ImageDownloadTest {
     }
   }
 
-  private fun withDownload(response: MockResponse, test: (MockWebServer, File) -> Unit) {
+  private fun withDownload(path: String, response: MockResponse, test: MockWebServer.(Call, File) -> Unit) {
     val directory = Files.createTempDirectory("image-download-test").toFile()
     MockWebServer().use { server ->
       server.enqueue(response)
-      try { test(server, directory) } finally { directory.deleteRecursively() }
+      try {
+        val call = OkHttpClient().newCall(Request.Builder().url(server.url(path)).build())
+        server.test(call, directory)
+      } finally {
+        directory.deleteRecursively()
+      }
+    }
+  }
+
+  private fun assertRejectedDownload(path: String, response: MockResponse) {
+    withDownload(path, response) { call, directory ->
+      assertThrows(IOException::class.java) { streamImageDownload(call, directory) {} }
+      assertEquals(0, directory.listFiles()!!.size)
     }
   }
 
@@ -117,8 +130,7 @@ class ImageDownloadTest {
       byteArrayOf(0, 0, 0, 20).copyInto(this)
       "ftypavif".toByteArray().copyInto(this, 4)
     }
-    withDownload(MockResponse().setHeader("Content-Type", "image/jpeg").setBody(Buffer().write(bytes))) { server, directory ->
-      val call = OkHttpClient().newCall(Request.Builder().url(server.url("/wrong.jpg")).build())
+    withDownload("/wrong.jpg", MockResponse().setHeader("Content-Type", "image/jpeg").setBody(Buffer().write(bytes))) { call, directory ->
       val result = streamImageDownload(call, directory) {}
       assertEquals(bytes.size.toLong(), result.byteCount)
       assertEquals("image/avif", result.contentType)
@@ -145,38 +157,28 @@ class ImageDownloadTest {
     for (prefix in listOf("<!-- origin error -->", "<!-- ${" ".repeat(1024)} -->")) {
       val html = "\uFEFF  $prefix\n<!DOCTYPE html><html><body>missing image</body></html>"
       for (type in listOf("text/html", "image/png", "image/svg+xml")) {
-        withDownload(MockResponse().setHeader("Content-Type", type).setBody(html)) { server, directory ->
-          val call = OkHttpClient().newCall(Request.Builder().url(server.url("/image.png")).build())
-          assertThrows(IOException::class.java) { streamImageDownload(call, directory) {} }
-          assertEquals(0, directory.listFiles()!!.size)
-        }
+        assertRejectedDownload("/image.png", MockResponse().setHeader("Content-Type", type).setBody(html))
       }
     }
   }
 
   @Test fun genericResponsesUseTheSvgRootWithinTheBoundedPrefix() {
     val svg = """<?xml version="1.0"?><!-- illustration --><svg xmlns="http://www.w3.org/2000/svg"/>"""
-    withDownload(MockResponse().setHeader("Content-Type", "application/octet-stream").setBody(svg)) { server, directory ->
-      val call = OkHttpClient().newCall(Request.Builder().url(server.url("/wrong.gif")).build())
+    withDownload("/wrong.gif", MockResponse().setHeader("Content-Type", "application/octet-stream").setBody(svg)) { call, directory ->
       val result = streamImageDownload(call, directory) {}
       assertEquals("image/svg+xml", result.contentType)
       assertEquals("svg", result.file.extension)
       assertEquals(svg, result.file.readText())
     }
     for (text in listOf("<html>$svg</html>", " ".repeat(1024) + svg)) {
-      withDownload(MockResponse().setBody(text)) { server, directory ->
-        val call = OkHttpClient().newCall(Request.Builder().url(server.url("/false.svg")).build())
-        assertThrows(IOException::class.java) { streamImageDownload(call, directory) {} }
-        assertEquals(0, directory.listFiles()!!.size)
-      }
+      assertRejectedDownload("/false.svg", MockResponse().setBody(text))
     }
   }
 
   @Test fun declaredSvgCanReadAValidRootAfterALongProlog() {
     val svg = "<?xml version=\"1.0\"?><!--${"x".repeat(1400)}--><svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"1\" height=\"1\"/></svg>"
     for (type in listOf("image/svg+xml", "application/svg+xml; charset=UTF-8")) {
-      withDownload(MockResponse().setHeader("Content-Type", type).setBody(svg)) { server, directory ->
-        val call = OkHttpClient().newCall(Request.Builder().url(server.url("/original.jpg")).build())
+      withDownload("/original.jpg", MockResponse().setHeader("Content-Type", type).setBody(svg)) { call, directory ->
         val result = streamImageDownload(call, directory) {}
         assertEquals("image/svg+xml", result.contentType)
         assertEquals("svg", result.file.extension)
@@ -187,40 +189,26 @@ class ImageDownloadTest {
 
   @Test fun declaredSvgFallbackStillRequiresValidXmlWithinTheReadBudget() {
     val shortInvalid = "<svg><g></svg>"
-    withDownload(MockResponse().setHeader("Content-Type", "image/svg+xml").setBody(shortInvalid)) { server, directory ->
-      val call = OkHttpClient().newCall(Request.Builder().url(server.url("/ordinary.svg")).build())
-      assertThrows(IOException::class.java) { streamImageDownload(call, directory) {} }
-      assertEquals(0, directory.listFiles()!!.size)
-    }
+    assertRejectedDownload("/ordinary.svg", MockResponse().setHeader("Content-Type", "image/svg+xml").setBody(shortInvalid))
     val prolog = "<!--${"x".repeat(1400)}-->"
     val svgDocuments = listOf("$prolog<svg><g></svg>", "$prolog<!DOCTYPE svg><svg/>", "<!--${"x".repeat(MAX_SVG_BYTES)}--><svg/>")
     for (svg in svgDocuments) {
-      withDownload(MockResponse().setHeader("Content-Type", "image/svg+xml").setChunkedBody(svg, 8192)) { server, directory ->
-        val call = OkHttpClient().newCall(Request.Builder().url(server.url("/original.svg")).build())
-        assertThrows(IOException::class.java) { streamImageDownload(call, directory) {} }
-        assertEquals(0, directory.listFiles()!!.size)
-      }
+      assertRejectedDownload("/original.svg", MockResponse().setHeader("Content-Type", "image/svg+xml").setChunkedBody(svg, 8192))
     }
   }
 
   @Test fun declaredImageRejectsAnHtmlFragmentButKeepsAnSvgWithANamespacePrefix() {
     val fragment = """<meta charset="utf-8"><main>Image unavailable</main>"""
-    withDownload(MockResponse().setHeader("Content-Type", "image/png").setBody(fragment)) { server, directory ->
-      val call = OkHttpClient().newCall(Request.Builder().url(server.url("/original.png")).build())
-      assertThrows(IOException::class.java) { streamImageDownload(call, directory) {} }
-      assertEquals(0, directory.listFiles()!!.size)
-    }
+    assertRejectedDownload("/original.png", MockResponse().setHeader("Content-Type", "image/png").setBody(fragment))
     val svg = "\uFEFF" + """<?xml version="1.0"?><s:svg xmlns:s="http://www.w3.org/2000/svg"/>"""
-    withDownload(MockResponse().setHeader("Content-Type", "image/svg+xml").setBody(svg)) { server, directory ->
-      val call = OkHttpClient().newCall(Request.Builder().url(server.url("/original.svg")).build())
+    withDownload("/original.svg", MockResponse().setHeader("Content-Type", "image/svg+xml").setBody(svg)) { call, directory ->
       assertEquals(svg, streamImageDownload(call, directory) {}.file.readText())
     }
   }
 
   @Test fun cancellationBetweenChunksClosesResponseAndDeletesPartialFile() {
     val bytes = ByteArray(100000).apply { pngSignature.copyInto(this) }
-    withDownload(MockResponse().setHeader("Content-Type", "image/png").setBody(Buffer().write(bytes))) { server, directory ->
-      val call = OkHttpClient().newCall(Request.Builder().url(server.url("/image.png")).build())
+    withDownload("/image.png", MockResponse().setHeader("Content-Type", "image/png").setBody(Buffer().write(bytes))) { call, directory ->
       var chunks = 0
       assertThrows(IOException::class.java) {
         streamImageDownload(call, directory) { if (++chunks == 3) throw IOException("canceled") }
@@ -233,8 +221,7 @@ class ImageDownloadTest {
   @Test fun limitsKnownAndChunkedRasterWritesAndPreservesTheExactBoundary() {
     val prefix = ByteArray(1024).apply { pngSignature.copyInto(this) }
     val oversized = MockResponse().setBody(Buffer().write(prefix)).setHeader("Content-Length", 128L * 1024 * 1024 + 1)
-    withDownload(oversized) { server, directory ->
-      val call = OkHttpClient().newCall(Request.Builder().url(server.url("/declared-image")).build())
+    withDownload("/declared-image", oversized) { call, directory ->
       val failure = assertThrows(IOException::class.java) {
         streamImageDownload(call, directory, openOutput = { error("oversized image opened a writer") }) {}
       }
@@ -245,8 +232,7 @@ class ImageDownloadTest {
       val bytes = ByteArray(64 + extra).apply { pngSignature.copyInto(this) }
       val response = MockResponse().setHeader("Content-Type", "image/png")
       if (chunked) response.setChunkedBody(Buffer().write(bytes), 8) else response.setBody(Buffer().write(bytes))
-      withDownload(response) { server, directory ->
-        val call = OkHttpClient().newCall(Request.Builder().url(server.url("/image")).build())
+      withDownload("/image", response) { call, directory ->
         if (extra == 0) {
           assertEquals(64L, streamImageDownload(call, directory, maxRasterBytes = 64) {}.file.length())
         } else {
@@ -258,12 +244,11 @@ class ImageDownloadTest {
   }
 
   @Test fun cancellingTheCoroutineClosesABlockedNetworkRead() {
-    withDownload(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)) { server, directory ->
-      val call = OkHttpClient().newCall(Request.Builder().url(server.url("/image")).build())
+    withDownload("/image", MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)) { call, directory ->
       runBlocking {
         val transfer = launch(Dispatchers.IO) { downloadCancellableImage(call, directory) {} }
         try {
-          assertNotNull(server.takeRequest(3, TimeUnit.SECONDS))
+          assertNotNull(takeRequest(3, TimeUnit.SECONDS))
           transfer.cancel()
           withTimeout(2000) { transfer.join() }
           assertTrue(call.isCanceled())
@@ -276,8 +261,7 @@ class ImageDownloadTest {
   }
 
   @Test fun cancellationAtFilePublicationDoesNotDeliverOrLeaveTheDownloadedImage() {
-    withDownload(MockResponse().setHeader("Content-Type", "image/png").setBody(Buffer().write(pngSignature))) { server, directory ->
-      val call = OkHttpClient().newCall(Request.Builder().url(server.url("/cover.png")).build())
+    withDownload("/cover.png", MockResponse().setHeader("Content-Type", "image/png").setBody(Buffer().write(pngSignature))) { call, directory ->
       val unrelated = File(directory, "existing.png").apply { writeText("keep") }
       assertThrows(IOException::class.java) {
         streamImageDownload(call, directory) {
@@ -294,8 +278,7 @@ class ImageDownloadTest {
       val response = MockResponse().setHeader("Content-Type", "image/png").setBody(Buffer().write(bytes))
       if (timeout) response.throttleBody(8192, 2, TimeUnit.SECONDS)
       else response.setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
-      withDownload(response) { server, directory ->
-        val call = OkHttpClient().newCall(Request.Builder().url(server.url("/body.png")).build())
+      withDownload("/body.png", response) { call, directory ->
         if (timeout) call.timeout().timeout(750, TimeUnit.MILLISECONDS)
         var outputOpened = false
         assertThrows(IOException::class.java) {

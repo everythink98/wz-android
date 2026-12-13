@@ -113,6 +113,7 @@ async function runSearchOptions<Item>(
 }
 
 type SearchPageParam = number | { page: number; continuation?: LinuxDoSearchContinuation; cursor?: string };
+type SearchPages = InfiniteData<RemoteSearchSourceResult, SearchPageParam>;
 
 function searchPageNumber(param: SearchPageParam) {
   return typeof param === 'number' ? param : param.page;
@@ -126,13 +127,25 @@ function nextSearchPageParam(group: SearchGroup, previous: SearchPageParam): Sea
     : page;
 }
 
+function sameSearchPage(left: SearchPageParam, right: SearchPageParam) {
+  if (left === right) return true;
+  // Unrelated cursors can carry an entire buffered page. Compare their numbers before hashing.
+  if (left != null && right != null && searchPageNumber(left) !== searchPageNumber(right)) return false;
+  return hashKey([left]) === hashKey([right]);
+}
+
+export function retainedSearchPage(data: SearchPages | undefined, param: SearchPageParam) {
+  const index = data?.pageParams.findLastIndex((previous) => sameSearchPage(previous, param)) ?? -1;
+  return data?.pages[index]?.group;
+}
+
 function shareSearchPages(previous: unknown, next: unknown) {
-  const data = next as InfiniteData<RemoteSearchSourceResult, SearchPageParam>;
+  const data = next as SearchPages;
   const last = data.pages.length - 1;
   if (
     last > 0 &&
     data.pages[last - 1]?.group.timedOut &&
-    hashKey([data.pageParams[last - 1]]) === hashKey([data.pageParams[last]])
+    sameSearchPage(data.pageParams[last - 1], data.pageParams[last])
   ) {
     // The response already contains the retained matches. Replace the partial page before observers see it.
     return replaceEqualDeep(previous, {
@@ -141,12 +154,6 @@ function shareSearchPages(previous: unknown, next: unknown) {
     });
   }
   return replaceEqualDeep(previous, data);
-}
-
-function firstSearchPageData(
-  result: RemoteSearchSourceResult
-): InfiniteData<RemoteSearchSourceResult, SearchPageParam> {
-  return { pages: [result], pageParams: [1] };
 }
 
 function searchCacheKey(
@@ -189,7 +196,20 @@ function searchErrorKind(error?: SourceErrorInfo): SearchGroup['errorKind'] {
   return error?.reason === 'query-too-short' || error?.reason === 'invalid-query' ? 'invalid-query' : error?.kind;
 }
 
-function searchGroupForUnexpectedError(source: Source, error: unknown): SearchGroup {
+function externalSearchGroup(source: Source, externalSearchUrl: string): SearchGroup {
+  return {
+    source,
+    label: sourceLabel(source),
+    items: [],
+    externalSearchUrl,
+    settled: true,
+    hasMore: false,
+    nextPage: null
+  };
+}
+
+function searchGroupForError(source: Source, error: unknown): SearchGroup {
+  if (error instanceof SearchPageError) return error.result.group;
   const sourceError = sourceErrorFromUnknown(source, error);
   return {
     source,
@@ -206,12 +226,12 @@ function searchGroupForUnexpectedError(source: Source, error: unknown): SearchGr
 function mergeSearchPages(pages: RemoteSearchSourceResult[]): SearchGroup | null {
   if (!pages.length) return null;
   // Preserve distinct first-page hits for the same topic, but let any hit refine its access notice.
-  const merged = new TopicMerge(pages[0].group.items);
+  const merged = new TopicMerge(
+    pages[0].group.items,
+    pages.map(({ group }) => group.items)
+  );
   let authNotice: SearchGroup['authNotice'];
-  for (const { group } of pages) {
-    merged.append(group.items);
-    authNotice = group.authNotice || authNotice;
-  }
+  for (const { group } of pages) authNotice = group.authNotice || authNotice;
   return { ...pages.at(-1)!.group, items: merged.items, authNotice };
 }
 
@@ -567,9 +587,9 @@ export function useSearchController({
       if (hashKey(pageKey) !== hashKey(targetKey)) return;
       const targetState = queryClient.getQueryState(targetKey);
       if (targetState?.data !== undefined) return;
-      queryClient.setQueryData<InfiniteData<RemoteSearchSourceResult, SearchPageParam>>(
+      queryClient.setQueryData<SearchPages>(
         targetKey,
-        firstSearchPageData(preview.data),
+        { pages: [preview.data], pageParams: [1] },
         { updatedAt: preview.dataUpdatedAt }
       );
     },
@@ -599,8 +619,7 @@ export function useSearchController({
     ),
     initialPageParam: 1,
     queryFn: ({ pageParam, signal }) => {
-      const cached = queryClient.getQueryData<InfiniteData<RemoteSearchSourceResult, SearchPageParam>>(singleSearchKey);
-      const index = cached?.pageParams.findLastIndex((param) => hashKey([param]) === hashKey([pageParam])) ?? -1;
+      const cached = queryClient.getQueryData<SearchPages>(singleSearchKey);
       return readSearchPage(
         singleSearchPlan,
         submittedSearch?.query || '',
@@ -608,13 +627,10 @@ export function useSearchController({
         signal,
         submittedSort,
         submittedFilter,
-        cached?.pages[index]?.group
+        retainedSearchPage(cached, pageParam)
       );
     },
-    getNextPageParam: (lastPage, _pages, lastPageParam) => {
-      const group = lastPage.group;
-      return nextSearchPageParam(group, lastPageParam);
-    }
+    getNextPageParam: (last, _pages, param) => nextSearchPageParam(last.group, param)
   };
   const [singleSearchQuery, refreshSearchFirstPage] = useFirstPageInfiniteQuery(singleSearchOptions);
 
@@ -622,23 +638,10 @@ export function useSearchController({
     () =>
       overviewSources.map((source, index): SearchGroup => {
         const externalSearchUrl = aggregateExternalSearchUrls[index];
-        if (externalSearchUrl) {
-          return {
-            source,
-            label: sourceLabel(source),
-            items: [],
-            externalSearchUrl,
-            settled: true,
-            hasMore: false,
-            nextPage: null
-          };
-        }
+        if (externalSearchUrl) return externalSearchGroup(source, externalSearchUrl);
         const query = aggregateQueries[index];
         if (query.error) {
-          const failed =
-            query.error instanceof SearchPageError
-              ? query.error.result.group
-              : searchGroupForUnexpectedError(source, query.error);
+          const failed = searchGroupForError(source, query.error);
           if (query.data) {
             return {
               ...query.data.group,
@@ -677,22 +680,12 @@ export function useSearchController({
   );
   const singleGroup = useMemo<SearchGroup | null>(() => {
     if (!submittedSearchSourceIncluded) return null;
-    if (singleExternalSearchUrl) {
-      return {
-        source: submittedSource,
-        label: sourceLabel(submittedSource),
-        items: [],
-        externalSearchUrl: singleExternalSearchUrl,
-        settled: true,
-        hasMore: false,
-        nextPage: null
-      };
-    }
+    if (singleExternalSearchUrl) return externalSearchGroup(submittedSource, singleExternalSearchUrl);
     let merged = mergedSinglePages;
     const error = singleSearchQuery.error;
-    if (merged && error) {
-      const failed =
-        error instanceof SearchPageError ? error.result.group : searchGroupForUnexpectedError(submittedSource, error);
+    const failed = error && searchGroupForError(submittedSource, error);
+    if (!merged) return failed ? { ...failed, loading: singleSearchQuery.isFetching } : null;
+    if (failed) {
       const retryPage = singleSearchQuery.isFetchNextPageError && error instanceof SearchPageError ? error.page : null;
       merged = {
         ...merged,
@@ -702,23 +695,11 @@ export function useSearchController({
         retainedResults: { retryPage }
       };
     }
-    if (merged) {
-      return {
-        ...merged,
-        loading: singleSearchQuery.isFetching && !singleSearchQuery.isFetchingNextPage,
-        loadingMore: singleSearchQuery.isFetchingNextPage
-      };
-    }
-    if (singleSearchQuery.error instanceof SearchPageError) {
-      return { ...singleSearchQuery.error.result.group, loading: singleSearchQuery.isFetching };
-    }
-    if (singleSearchQuery.error) {
-      return {
-        ...searchGroupForUnexpectedError(submittedSource, singleSearchQuery.error),
-        loading: singleSearchQuery.isFetching
-      };
-    }
-    return null;
+    return {
+      ...merged,
+      loading: singleSearchQuery.isFetching && !singleSearchQuery.isFetchingNextPage,
+      loadingMore: singleSearchQuery.isFetchingNextPage
+    };
   }, [
     mergedSinglePages,
     singleSearchQuery.error,
@@ -864,8 +845,7 @@ export function useSearchController({
       ) {
         return 'stale';
       }
-      const current =
-        queryClient.getQueryState<InfiniteData<RemoteSearchSourceResult, SearchPageParam>>(singleSearchKey);
+      const current = queryClient.getQueryState<SearchPages>(singleSearchKey);
       if (!current || current.fetchStatus !== 'idle') return 'stale';
       const last = current.data?.pages.at(-1);
       const group = last?.group ?? null;

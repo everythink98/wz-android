@@ -1,3 +1,4 @@
+import { runProofCleanup } from './proof-cleanup.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -110,8 +111,8 @@ const proofBuildId = randomUUID().replaceAll('-', '');
 const initScript = path.join(fixture, 'init.gradle');
 /** @type {'unchanged' | 'revoke-required'} */
 let imagePermissionPolicy = 'unchanged';
-/** @type {{ kind: 'none' } | { kind: 'failed', error: unknown }} */
-let businessFailure = { kind: 'none' };
+/** @type {{ error: unknown } | undefined} */
+let businessFailure;
 
 function gradle(args) {
   const wrapper = path.join(android, process.platform === 'win32' ? 'gradlew.bat' : 'gradlew');
@@ -311,12 +312,10 @@ ${
     runInstrumentation('com.wz.reader.NetworkImagePressureInstrumentedTest', [], 180_000);
   }
 } catch (error) {
-  businessFailure = { kind: 'failed', error };
+  businessFailure = { error };
   throw error;
 } finally {
-  /** @type {unknown[]} */
-  const errors = [];
-  for (const cleanup of [
+  runProofCleanup(businessFailure, 'Image proof and cleanup failed', [
     () => {
       if (imagePermissionPolicy === 'revoke-required')
         execFileSync('adb', [
@@ -336,16 +335,5 @@ ${
     },
     // Never leave a loopback-enabled test APK in the normal release output location.
     () => gradle([':app:assembleRelease'])
-  ]) {
-    try {
-      cleanup();
-    } catch (error) {
-      errors.push(error);
-    }
-  }
-  if (errors.length) {
-    if (businessFailure.kind === 'failed') errors.unshift(businessFailure.error);
-    if (errors.length === 1) throw errors[0];
-    throw new AggregateError(errors, 'Image proof and cleanup failed');
-  }
+  ]);
 }

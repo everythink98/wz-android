@@ -31,17 +31,14 @@ import type {
   UserIdentity,
   UserDetails
 } from '@/domain/forum/models';
-import { type Fetcher } from '@/platform/network/request';
+import { type RequestOptions } from '@/platform/network/request';
 import type { BrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { unsupportedSourceRead } from './readAggregation';
 
-type ReadOptions = {
+type ReadOptions = RequestOptions & {
   source: Source;
-  fetcher?: Fetcher;
   discourseAuth?: LinuxDoReadAuth;
-  signal?: AbortSignal;
-  timeoutMs?: number;
 };
 
 type SiteReadOptions = ReadOptions & {

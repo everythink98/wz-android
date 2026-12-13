@@ -4,6 +4,15 @@ import { draftFromTopicEdit } from '@/domain/forum/topicComposer';
 import { rejectUnauthorizedResponse, RequestTimeoutError, withRequestBeforeSend } from '@/platform/network/request';
 import { editLinuxDoTopic, loadLinuxDoTopicEditContext } from './topicEditing';
 
+function readEditContext(transport: ReturnType<typeof createTopicEditTransport>) {
+  return loadLinuxDoTopicEditContext({
+    ...transport,
+    userAgent: 'test',
+    topicId: '123',
+    identityKey: 'linuxdo:42'
+  });
+}
+
 describe('linux.do own opening edits', () => {
   it('retains a definite HTTP 401 rejection when the authenticated transport classifies the write before parsing', async () => {
     const transport = createTopicEditTransport('linuxdo');
@@ -132,12 +141,7 @@ describe('linux.do own opening edits', () => {
 
   it('holds the body PUT until the confirmed metadata checkpoint finishes', async () => {
     const transport = createTopicEditTransport('linuxdo');
-    const context = await loadLinuxDoTopicEditContext({
-      ...transport,
-      userAgent: 'test',
-      topicId: '123',
-      identityKey: 'linuxdo:42'
-    });
+    const context = await readEditContext(transport);
     vi.useFakeTimers();
     const pending = Promise.withResolvers<void>();
     const entered = Promise.withResolvers<void>();
@@ -172,12 +176,7 @@ describe('linux.do own opening edits', () => {
 
   it('retains confirmed metadata as partial when the body is rejected before dispatch', async () => {
     const transport = createTopicEditTransport('linuxdo');
-    const context = await loadLinuxDoTopicEditContext({
-      ...transport,
-      userAgent: 'test',
-      topicId: '123',
-      identityKey: 'linuxdo:42'
-    });
+    const context = await readEditContext(transport);
     const draft = { ...draftFromTopicEdit(context), title: '新标题', body: '新正文' };
     const fetcher = vi.fn(transport.fetcher).mockImplementation(async (url, init) => {
       if (new URL(url).pathname === '/session/csrf' && transport.writes().length > 0)
@@ -198,12 +197,7 @@ describe('linux.do own opening edits', () => {
 
   it('retains both confirmed receipts as unknown when the body checkpoint cannot be persisted', async () => {
     const transport = createTopicEditTransport('linuxdo');
-    const context = await loadLinuxDoTopicEditContext({
-      ...transport,
-      userAgent: 'test',
-      topicId: '123',
-      identityKey: 'linuxdo:42'
-    });
+    const context = await readEditContext(transport);
     const draft = { ...draftFromTopicEdit(context), title: '新标题', body: '新正文' };
     let checkpoints = 0;
     const result = await editLinuxDoTopic({
@@ -255,32 +249,20 @@ describe('linux.do own opening edits', () => {
   it('uses the first post id, preserves exact raw text and separates topic and body permissions', async () => {
     const transport = createTopicEditTransport('linuxdo');
     transport.state.canEditBody = false;
-    const context = await loadLinuxDoTopicEditContext({
-      ...transport,
-      userAgent: 'test',
-      topicId: '123',
-      identityKey: 'linuxdo:42'
-    });
+    const context = await readEditContext(transport);
     expect(context).toMatchObject({
       postId: 789,
       original: { body: transport.state.body },
       permissions: { title: true, body: false, tags: true }
     });
     transport.state.owner = '84';
-    await expect(
-      loadLinuxDoTopicEditContext({ ...transport, userAgent: 'test', topicId: '123', identityKey: 'linuxdo:42' })
-    ).rejects.toThrow('本人');
+    await expect(readEditContext(transport)).rejects.toThrow('本人');
     expect(transport.writes()).toHaveLength(0);
   });
 
   it('checkpoints metadata before body and retries only unfinished changes after a rejection', async () => {
     const transport = createTopicEditTransport('linuxdo');
-    const context = await loadLinuxDoTopicEditContext({
-      ...transport,
-      userAgent: 'test',
-      topicId: '123',
-      identityKey: 'linuxdo:42'
-    });
+    const context = await readEditContext(transport);
     const draft = { ...draftFromTopicEdit(context), title: '新的主帖标题', body: '更新的主帖正文' };
     transport.respond((path) =>
       path === '/posts/789.json' ? Response.json({ errors: ['正文拒绝'] }, { status: 422 }) : undefined
@@ -317,12 +299,7 @@ describe('linux.do own opening edits', () => {
     const transport = createTopicEditTransport('linuxdo');
     transport.state.canEditTopic = false;
     transport.state.canEditBody = false;
-    const context = await loadLinuxDoTopicEditContext({
-      ...transport,
-      userAgent: 'test',
-      topicId: '123',
-      identityKey: 'linuxdo:42'
-    });
+    const context = await readEditContext(transport);
     const draft = {
       ...draftFromTopicEdit(context),
       source: 'linuxdo' as const,
@@ -338,12 +315,7 @@ describe('linux.do own opening edits', () => {
 
   it.each([409, 500])('keeps HTTP %s conflicts or unknown results without retrying', async (status) => {
     const transport = createTopicEditTransport('linuxdo');
-    const context = await loadLinuxDoTopicEditContext({
-      ...transport,
-      userAgent: 'test',
-      topicId: '123',
-      identityKey: 'linuxdo:42'
-    });
+    const context = await readEditContext(transport);
     transport.respond(() => Response.json({ error_type: 'edit_conflict', errors: ['changed'] }, { status }));
     const result = await editLinuxDoTopic({
       ...transport,
@@ -479,12 +451,7 @@ describe('linux.do own opening edits', () => {
 
   it('stops before body if the metadata receipt cannot be persisted', async () => {
     const transport = createTopicEditTransport('linuxdo');
-    const context = await loadLinuxDoTopicEditContext({
-      ...transport,
-      userAgent: 'test',
-      topicId: '123',
-      identityKey: 'linuxdo:42'
-    });
+    const context = await readEditContext(transport);
     const result = await editLinuxDoTopic({
       ...transport,
       userAgent: 'test',

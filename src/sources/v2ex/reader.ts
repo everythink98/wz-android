@@ -6,7 +6,7 @@ import {
   fetchWithTimeout,
   RequestCanceledError,
   withAbortableTimeout,
-  type Fetcher
+  type RequestOptions
 } from '@/platform/network/request';
 import type {
   CategoriesResponse,
@@ -64,11 +64,8 @@ const V2EX_LAST_REPLY_MARKER = /最后回复来自|lastly replied by|last reply 
 type V2exRecentPosition = { page: number; firstId?: string };
 type V2exFeedCursor = { seenIds: Set<string>; recent?: V2exRecentPosition };
 
-export interface V2exOptions {
+export interface V2exOptions extends RequestOptions {
   cursor?: string | null;
-  fetcher?: Fetcher;
-  signal?: AbortSignal;
-  timeoutMs?: number;
 }
 
 type V2exReplyDocument = { root: HTMLElement; linkedPages: number[] };
@@ -133,41 +130,66 @@ function normalizeApiTopic(raw: unknown): Topic | null {
   };
 }
 
+function htmlMemberUrl(link: HTMLElement | null | undefined, name: string) {
+  const href = link?.getAttribute('href');
+  if (!href) return name ? memberUrl(name) : undefined;
+  return /^\/member\/[\w-]+$/.test(href) ? BASE_URL + href : absoluteUrl(href, BASE_URL);
+}
+
 export function normalizeHtmlTopic(element: HTMLElement, fallbackCategory?: string): Topic | null {
-  const link = element.querySelector('.topic-link');
+  const fields: Partial<Record<'link' | 'node' | 'avatar' | 'info' | 'author' | 'time' | 'count', HTMLElement>> = {};
+  const badges: HTMLElement[] = [];
+  const scopes = new Map<HTMLElement, { info?: HTMLElement; author?: boolean; right?: boolean }>();
+  // The first info block owns the time, but any info block can contain the preferred author.
+  for (const node of element.getElementsByTagName('*')) {
+    const parent = node.parentNode && scopes.get(node.parentNode);
+    const tag = node.localName;
+    const names = node.getAttribute('class')?.split(/\s+/);
+    const info = parent?.info ?? (names?.includes('topic_info') ? node : undefined);
+    const right = parent?.right || (tag === 'td' && node.getAttribute('align') === 'right');
+    if (node.childNodes.length && (info || right))
+      scopes.set(node, { info, right, author: parent?.author || (tag === 'strong' && !!parent?.info) });
+    if (tag === 'a' && parent?.author && node.getAttribute('href')?.startsWith('/member/')) fields.author ??= node;
+    const inInfo = parent?.info && parent.info === fields.info;
+    if (inInfo && (tag === 'time' || (tag === 'span' && node.getAttribute('title') !== undefined)))
+      fields.time ??= node;
+    if (!names) continue;
+    if (names.includes('topic-link')) fields.link ??= node;
+    if (names.includes('topic_info')) fields.info ??= node;
+    if (tag === 'a' && names.includes('node')) fields.node ??= node;
+    if (tag === 'img' && names.includes('avatar')) fields.avatar ??= node;
+    if (names.includes('count_livid')) fields.count ??= node;
+    else if (!names.includes('count_orange')) continue;
+    if (parent?.right) badges.push(node);
+  }
+  const { link, node: nodeLink, info } = fields;
   const href = link?.getAttribute('href') || '';
   const id = href.match(/\/t\/(\d+)/)?.[1];
   const title = elementText(link);
   if (!id || !title) {
     return null;
   }
-  const nodeLink = element.querySelector('a.node');
   const categoryId = nodeIdFromHref(nodeLink?.getAttribute('href')) || fallbackCategory;
   const memberLink =
-    element.querySelector('.topic_info strong a[href^="/member/"]') ||
+    fields.author ||
     element.querySelector('strong a[href^="/member/"]') ||
     element.querySelector('a[href^="/member/"]');
-  const memberHref = memberLink?.getAttribute('href') || '';
-  const memberName =
-    elementText(memberLink) || elementText(element.querySelector('.small.fade strong, .fade.small strong'));
-  const avatar = element.querySelector('img.avatar')?.getAttribute('src');
-  const info = element.querySelector('.topic_info');
+  const memberName = elementText(memberLink) || elementText(element.querySelector('.small.fade strong'));
+  const avatar = fields.avatar?.getAttribute('src');
   const infoText = info
     ? elementText(info)
     : element
-        .querySelectorAll('.small.fade, .fade.small')
+        .querySelectorAll('.small.fade')
         .map((node) => elementText(node))
         .filter(Boolean)
         .join(' • ');
-  const timeElement = info?.querySelector('time, span[title]') || element.querySelector('time[datetime], span[title]');
+  const timeElement = fields.time || element.querySelector('time[datetime], span[title]');
   const visibleTime = timeElement?.rawTagName === 'time' ? elementText(timeElement) : '';
   const timestamp = timeElement?.getAttribute('datetime') || timeElement?.getAttribute('title');
   const replyBadge =
-    element.querySelector(
-      `td[align="right"] a[href*="/t/${id}#reply"].count_livid,td[align="right"] a[href*="/t/${id}#reply"].count_orange`
-    ) ||
-    element.querySelector('td[align="right"] .count_livid,td[align="right"] .count_orange') ||
-    element.querySelector('.count_livid');
+    badges.find((badge) => badge.localName === 'a' && badge.getAttribute('href')?.includes(`/t/${id}#reply`)) ??
+    badges[0] ??
+    fields.count;
   const replyCount = v2exStructuredCount(replyBadge?.text) ?? v2exStructuredCount(href.match(/#reply(\d+)/)?.[1]);
   const parsedTime =
     toV2exHtmlIsoString(timestamp) || (/^\d{4}[-/]/.test(visibleTime) ? toV2exHtmlIsoString(visibleTime) : '');
@@ -186,7 +208,7 @@ export function normalizeHtmlTopic(element: HTMLElement, fallbackCategory?: stri
     author: memberName,
     authorAvatar: absoluteUrl(avatar, BASE_URL),
     authorId: memberName || undefined,
-    authorUrl: memberHref ? absoluteUrl(memberHref, BASE_URL) : memberName ? memberUrl(memberName) : undefined,
+    authorUrl: htmlMemberUrl(memberLink, memberName),
     categoryId,
     category: elementText(nodeLink) || categoryId,
     url: `${BASE_URL}/t/${id}`,
@@ -218,16 +240,11 @@ function v2exReplyTargetAuthor(value: unknown) {
   return plain ? plain[1] : undefined;
 }
 
-function parseV2exThanksCount(value: unknown) {
-  const raw = String(value || '');
+function parseV2exThanksCount(item: HTMLElement) {
+  const raw = item.innerHTML || item.text;
   const text = textContentFromHtml(raw);
-  const hasThanksText = /(thanks?|感谢|谢)/i.test(text);
-  const hasHeartIcon = /(?:^|[/_-])heart/i.test(raw);
-  if (!hasThanksText && !hasHeartIcon) {
-    return undefined;
-  }
-  const count = parsePositiveInteger(text);
-  return count > 0 ? count : undefined;
+  if (!/(thanks?|感谢|谢)/i.test(text) && !/(?:^|[/_-])heart/i.test(raw)) return;
+  return parsePositiveInteger(text) || undefined;
 }
 
 function interactionTypeName(value: unknown) {
@@ -315,16 +332,12 @@ function parseV2exTopicUpvoteCount(root: ReturnType<typeof parseHtml>) {
 }
 
 function parseV2exTags(root: ReturnType<typeof parseHtml>) {
-  const seen = new Set<string>();
-  const tags: string[] = [];
+  const tags = new Set<string>();
   for (const element of root.querySelectorAll('a.tag')) {
     const tag = elementText(element);
-    if (tag && !seen.has(tag)) {
-      seen.add(tag);
-      tags.push(tag);
-    }
+    if (tag) tags.add(tag);
   }
-  return tags;
+  return [...tags];
 }
 
 function parseV2exSupplements(root: ReturnType<typeof parseHtml>) {
@@ -384,33 +397,41 @@ function parseV2exReplyDetail(
   const replies: Reply[] = [];
   for (const element of rows) {
     const commentId = v2exRowCommentId(element);
-    const floor = v2exRowFloor(element);
-    const replyTimeCandidate = element
-      .querySelectorAll('.ago, .fade.small, .small.fade, time')
-      .find((item) => parseV2exThanksCount(item.innerHTML || item.text) === undefined);
-    const replyTimeText = elementText(replyTimeCandidate);
+    const fields: Partial<Record<'floor' | 'content' | 'avatar' | 'ago' | 'time', HTMLElement>> = {};
+    let authorLevelLabel: string | undefined;
+    let thanksCount: number | undefined;
+    // Use the decoded class attribute so entity-separated names match the original CSS selectors.
+    for (const node of element.querySelectorAll('[class], time')) {
+      const names = node.getAttribute('class')?.split(/\s+/) ?? [];
+      if (names.includes('no')) fields.floor ??= node;
+      if (names.includes('reply_content')) fields.content ??= node;
+      if (names.includes('avatar') && node.localName === 'img') fields.avatar ??= node;
+      if (names.includes('badge') && names.includes('pro')) authorLevelLabel = 'Pro';
+      const ago = names.includes('ago');
+      if (ago) fields.ago ??= node;
+      const small = names.includes('small');
+      const time = !fields.time && (ago || node.localName === 'time' || (small && names.includes('fade')));
+      if (!time && (!small || thanksCount)) continue;
+      const thanks = parseV2exThanksCount(node);
+      if (small) thanksCount ??= thanks;
+      if (time && !thanks) fields.time = node;
+    }
+    const floor = parsePositiveInteger(fields.floor?.text);
+    const replyTimeText = elementText(fields.time);
     const createdAt =
       toV2exHtmlIsoString(
-        element.querySelector('.ago')?.getAttribute('title') ||
-          replyTimeCandidate?.getAttribute('datetime') ||
-          replyTimeCandidate?.getAttribute('title')
+        fields.ago?.getAttribute('title') || fields.time?.getAttribute('datetime') || fields.time?.getAttribute('title')
       ) ||
       (/^\d{4}[-/]/.test(replyTimeText) ? toV2exHtmlIsoString(replyTimeText) : '') ||
       replyTimeText.match(V2EX_RELATIVE_TIME)?.[0] ||
       '';
-    const replyContent = element.querySelector('.reply_content')?.innerHTML || '';
-    const thanksCount = element
-      .querySelectorAll('.small')
-      .map((item) => parseV2exThanksCount(item.innerHTML || item.text))
-      .find((count): count is number => typeof count === 'number');
+    const replyContent = fields.content?.innerHTML || '';
     const replyTarget = v2exReplyTarget(replyContent);
-    const authorLevelLabel = element.querySelector('.badge.pro') ? 'Pro' : undefined;
     const authorLink =
       element.querySelector('strong a[href^="/member/"]') ||
       element.querySelector('a.dark[href^="/member/"]') ||
       element.querySelector('a[href^="/member/"]');
     const author = elementText(authorLink);
-    const authorHref = authorLink?.getAttribute('href') || '';
     const preparedContent = prepareSanitizedForumContent(replyContent, {
       baseUrl: BASE_URL,
       role: 'reply',
@@ -422,8 +443,8 @@ function parseV2exReplyDetail(
     replies.push({
       author,
       authorId: author || undefined,
-      authorAvatar: absoluteUrl(element.querySelector('img.avatar')?.getAttribute('src'), BASE_URL),
-      authorUrl: authorHref ? absoluteUrl(authorHref, BASE_URL) : author ? memberUrl(author) : undefined,
+      authorAvatar: absoluteUrl(fields.avatar?.getAttribute('src'), BASE_URL),
+      authorUrl: htmlMemberUrl(authorLink, author),
       contentHtml,
       preparedContent,
       createdAt,
@@ -449,7 +470,7 @@ function parseV2exLinkedTopicPages(root: HTMLElement, id: string) {
   const topicPageUrl = `${BASE_URL}${expectedPath}`;
   for (const link of root.querySelectorAll(TOPIC_PAGE_CONTROLS)) {
     const rawHref = v2exPageControlHref(link);
-    if (!rawHref) continue;
+    if (!rawHref.includes('?')) continue;
     const isPager =
       link.rawTagName.toLowerCase() !== 'a' ||
       link.classList.contains('page_normal') ||
@@ -479,17 +500,6 @@ function parseV2exLinkedTopicPages(root: HTMLElement, id: string) {
 function v2exReplyDocument(html: string, id: string): V2exReplyDocument {
   const root = parseHtml(html);
   return { root, linkedPages: parseV2exLinkedTopicPages(root, id) };
-}
-
-function parseV2exHtmlDetail(html: string, id: string) {
-  const page = v2exReplyDocument(html, id);
-  return {
-    ...parseV2exReplyDetail(page, id),
-    accessRequirement: v2exHtmlAccessRequirement(page.root),
-    supplementHtml: parseV2exSupplements(page.root),
-    tags: parseV2exTags(page.root),
-    upvoteCount: parseV2exTopicUpvoteCount(page.root)
-  };
 }
 
 function uniqueV2exReplies(replies: readonly Reply[], target?: ReplyLocationTarget) {
@@ -659,10 +669,7 @@ function parseV2exTabPage(html: string) {
   const rows = (list ?? main ?? root).querySelectorAll('.cell.item');
   const items = mergeTopics(
     [],
-    rows.flatMap((row) => {
-      const topic = normalizeHtmlTopic(row);
-      return topic ? [topic] : [];
-    })
+    rows.map((row) => normalizeHtmlTopic(row)).filter((topic) => topic !== null)
   );
   const hasRecentLink = (main ?? root).querySelectorAll('a[href]').some((link) => {
     const href = link.getAttribute('href') || '';
@@ -673,14 +680,17 @@ function parseV2exTabPage(html: string) {
 
 function parseV2exListPage(html: string, page: number, path: string, fallbackCategory?: string) {
   const root = parseHtml(html);
-  const items = root
-    .querySelectorAll('.cell')
-    .map((element) => normalizeHtmlTopic(element, fallbackCategory))
-    .filter(Boolean) as Topic[];
+  const items: Topic[] = [];
+  let candidateCount = 0;
+  for (const cell of root.querySelectorAll('.cell')) {
+    if (/(?:^|\s)item(?:$|\s)/.test(cell.getAttribute('class') || '')) candidateCount++;
+    const topic = normalizeHtmlTopic(cell, fallbackCategory);
+    if (topic) items.push(topic);
+  }
   const expectedOrigin = new URL(BASE_URL).origin;
   const hasMore = root.querySelectorAll(PAGE_CONTROLS).some((control) => {
     const rawHref = v2exPageControlHref(control);
-    if (!rawHref) return false;
+    if (!rawHref || (page >= 1 && !rawHref.includes('?'))) return false;
     try {
       const url = new URL(rawHref, BASE_URL);
       return (
@@ -694,8 +704,7 @@ function parseV2exListPage(html: string, page: number, path: string, fallbackCat
       return false;
     }
   });
-  const candidateCount = Math.max(items.length, root.querySelectorAll('.cell.item').length);
-  return { items, hasMore, candidateCount };
+  return { items, hasMore, candidateCount: Math.max(items.length, candidateCount) };
 }
 
 function v2exContinuationStart(items: Topic[], firstId?: string) {
@@ -1128,14 +1137,18 @@ export async function getV2exTopic(
     })
   ]);
   const { topic, raw: rawTopic } = requestedV2exTopic(topicData, id);
-  const htmlDetail = detailHtml ? parseV2exHtmlDetail(detailHtml, id) : null;
+  const page = detailHtml ? v2exReplyDocument(detailHtml, id) : null;
+  const htmlDetail = page && parseV2exReplyDetail(page, id);
+  const tags = page && parseV2exTags(page.root);
+  const upvoteCount = page && parseV2exTopicUpvoteCount(page.root);
   const preparedContent = prepareSanitizedForumContent(
-    appendV2exSupplementHtml(v2exApiContentHtml(rawTopic), htmlDetail?.supplementHtml || ''),
+    appendV2exSupplementHtml(v2exApiContentHtml(rawTopic), page ? parseV2exSupplements(page.root) : ''),
     { baseUrl: BASE_URL, role: 'opening', source: 'v2ex', topicId: id }
   );
-  const htmlAccessRequirement = !textContentFromHtml(preparedContent.contentHtml)
-    ? htmlDetail?.accessRequirement
-    : undefined;
+  const htmlAccessRequirement =
+    page && !topic.accessRequirement && !textContentFromHtml(preparedContent.contentHtml)
+      ? v2exHtmlAccessRequirement(page.root)
+      : undefined;
   const replies = visibleV2exHtmlReplyPage(htmlDetail, 1);
   const htmlReplyCount = htmlDetail?.replyCountConflict ? undefined : htmlDetail?.replyCount;
   const htmlReplyNodeCount = htmlDetail?.replyNodeCount || 0;
@@ -1154,9 +1167,9 @@ export async function getV2exTopic(
   const result = {
     ...topic,
     mediaReferrer: { documentUrl: topic.url },
-    ...(typeof htmlDetail?.upvoteCount === 'number' ? { upvoteCount: htmlDetail.upvoteCount } : {}),
+    ...(typeof upvoteCount === 'number' ? { upvoteCount } : {}),
     ...(typeof htmlDetail?.viewCount === 'number' ? { viewCount: htmlDetail.viewCount } : {}),
-    ...(htmlDetail?.tags.length ? { tags: htmlDetail.tags } : {}),
+    ...(tags?.length ? { tags } : {}),
     replyCount,
     ...(replyWindowComplete && replyCount !== undefined ? { replyWatermark: replyCount } : {}),
     replyCompleteness: replyWindowComplete ? ('complete' as const) : ('partial' as const),
@@ -1165,7 +1178,7 @@ export async function getV2exTopic(
     replies,
     replyHasMore: replyNextPage !== null,
     replyNextPage,
-    ...(!topic.accessRequirement && htmlAccessRequirement ? { accessRequirement: htmlAccessRequirement } : {})
+    ...(htmlAccessRequirement ? { accessRequirement: htmlAccessRequirement } : {})
   };
   return annotateSourceDiagnosticSummary(result, {
     parserVariant,

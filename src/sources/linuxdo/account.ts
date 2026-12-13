@@ -22,10 +22,10 @@ import {
   textExcerptFromPlainText,
   toIsoString
 } from '@/domain/forum/html';
+import { stripDiscourseCalloutMarkersFromExcerpt } from '@/domain/forum/callouts';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnostics/diagnostics';
 import { proveForumReadResponse } from '@/sources/forumSourceReadAttempt';
-import { stripDiscourseCalloutMarkersFromExcerpt } from '@/sources/discourse/content';
 import { discourseAccountCount } from '@/sources/discourse/level';
 import { discourseDisplayName } from '@/sources/discourse/model';
 import {

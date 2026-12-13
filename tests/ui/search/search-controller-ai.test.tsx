@@ -1,8 +1,9 @@
-import { lastTopicPage } from '../../helpers/topicPage';
+import { lastTopicPage, verificationRequiredPage } from '../../helpers/topicPage';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { projectTestAccountSessions, testAccountUser } from '../../helpers/accountSessions';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook, waitFor } from '@testing-library/react-native';
+import { actAndWait } from '../../helpers/actAndWait';
 import { useLayoutEffect } from 'react';
 import { useSearchCandidateQueries } from '@/features/search/DiscourseFilterPickers';
 import { useSearchController } from '@/features/search/useSearchController';
@@ -11,7 +12,7 @@ import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { DEFAULT_SEARCH_FILTERS, type SearchFilterState } from '@/domain/forum/searchFilters';
 import { createSiteSessionStates } from '@/domain/session/siteSessionState';
-import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
+import type { SiteSessionState, SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { createReadGateway, type ReadGateway } from '@/sources/readGateway';
 import type { SearchResponse, Source, Topic } from '@/domain/forum/models';
@@ -58,41 +59,27 @@ const LINUXDO_RELEVANCE_FILTERS: SearchFilterState = {
   linuxdo: { ...DEFAULT_SEARCH_FILTERS.linuxdo, order: 'relevance' }
 };
 
+function loggedInSession(site: SessionSource): SiteSessionState {
+  return {
+    currentUser: testAccountUser(site),
+    site,
+    status: 'logged-in',
+    cookieSummary: ['session-present'],
+    isVerifying: false
+  };
+}
+
 const loggedInSessions = projectTestAccountSessions(
   createSiteSessionStates({
-    linuxdo: {
-      currentUser: testAccountUser('linuxdo'),
-      site: 'linuxdo',
-      status: 'logged-in',
-      cookieSummary: ['session-present'],
-      isVerifying: false
-    },
-    nodeseek: {
-      currentUser: testAccountUser('nodeseek'),
-      site: 'nodeseek',
-      status: 'logged-in',
-      cookieSummary: ['session-present'],
-      isVerifying: false
-    }
+    linuxdo: loggedInSession('linuxdo'),
+    nodeseek: loggedInSession('nodeseek')
   })
 );
 
 const loggedInYaohuoSessions = projectTestAccountSessions(
   createSiteSessionStates({
-    linuxdo: {
-      currentUser: testAccountUser('linuxdo'),
-      site: 'linuxdo',
-      status: 'logged-in',
-      cookieSummary: ['session-present'],
-      isVerifying: false
-    },
-    nodeseek: {
-      currentUser: testAccountUser('nodeseek'),
-      site: 'nodeseek',
-      status: 'logged-in',
-      cookieSummary: ['session-present'],
-      isVerifying: false
-    },
+    linuxdo: loggedInSession('linuxdo'),
+    nodeseek: loggedInSession('nodeseek'),
     yaohuo: {
       site: 'yaohuo',
       status: 'logged-in',
@@ -141,16 +128,18 @@ function createGateway({
   } as unknown as ReadGateway;
 }
 
+function createGatewayWithBareSemanticMock(searchTopics: ReadGateway['searchTopics']) {
+  return createGateway({ searchSemanticTopics: jest.fn<ReadGateway['searchSemanticTopics']>(), searchTopics });
+}
+
+function firstSearchPage(items: Topic[]) {
+  return { items, errors: {}, hasMore: true, nextPage: 2 };
+}
+
 async function reconcileSameIdentity(source: SessionSource): Promise<AccountReconcileResult> {
   return {
     status: 'same',
-    session: {
-      currentUser: testAccountUser(source),
-      site: source,
-      status: 'logged-in',
-      cookieSummary: ['session-present'],
-      isVerifying: false
-    }
+    session: loggedInSession(source)
   };
 }
 
@@ -245,6 +234,13 @@ function renderSearchController(
   );
 }
 
+function runSearch(
+  hook: Awaited<ReturnType<typeof renderSearchController>>,
+  options: Parameters<typeof hook.result.current.runSearch>[0]
+) {
+  return actAndWait(() => hook.result.current.runSearch(options));
+}
+
 async function prepareLinuxDoSearch(hook: Awaited<ReturnType<typeof renderSearchController>>, query: string) {
   await act(async () => {
     hook.result.current.setSearchSource('linuxdo');
@@ -308,9 +304,7 @@ describe('linux.do AI search controller', () => {
     active = false;
     await hook.rerender(undefined);
 
-    await act(async () => {
-      await queuedSubmit({ query: 'candidate', source: 'linuxdo' });
-    });
+    await actAndWait(() => queuedSubmit({ query: 'candidate', source: 'linuxdo' }));
     expect(onOpenExternalSearch).not.toHaveBeenCalled();
     expect(searchTopics).not.toHaveBeenCalled();
     expect(hook.result.current.recentSearches).toEqual([]);
@@ -324,19 +318,13 @@ describe('linux.do AI search controller', () => {
       nextPage: page === 1 ? 2 : null
     }));
     const hook = await renderSearchController(createGateway({ searchTopics }));
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'first', source: 'v2ex' });
-    });
+    await runSearch(hook, { query: 'first', source: 'v2ex' });
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.nextPage).toBe(2));
     const queuedPage = hook.result.current.loadMoreSearchSource;
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'second', source: 'v2ex' });
-    });
+    await runSearch(hook, { query: 'second', source: 'v2ex' });
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.items[0]?.id).toBe('second'));
 
-    await act(async () => {
-      await queuedPage('v2ex', 2);
-    });
+    await actAndWait(() => queuedPage('v2ex', 2));
     expect(searchTopics.mock.calls.map(([{ query, page }]) => [query, page])).toEqual([
       ['first', 1],
       ['second', 1]
@@ -370,9 +358,7 @@ describe('linux.do AI search controller', () => {
       },
       { wrapper: QueryTestWrapper }
     );
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'initial', source: 'v2ex' });
-    });
+    await runSearch(hook, { query: 'initial', source: 'v2ex' });
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.items.length).toBe(1));
     commits.length = 0;
     await act(() => hook.result.current.setSearchQuery('initial '));
@@ -390,9 +376,7 @@ describe('linux.do AI search controller', () => {
 
     expect(hook.result.current.searchBusy).toBe(false);
     await prepareLinuxDoSearch(hook, 'codex');
-    await act(async () => {
-      await hook.result.current.runSearch();
-    });
+    await actAndWait(() => hook.result.current.runSearch());
 
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(hook.result.current.searchBusy).toBe(false));
@@ -405,9 +389,7 @@ describe('linux.do AI search controller', () => {
     );
     const hook = await renderSearchController(createGateway({ searchTopics }));
     for (const [index, query] of ['alpha', 'beta', 'alpha', 'alpha'].entries()) {
-      await act(async () => {
-        await hook.result.current.runSearch({ source: 'linuxdo', query });
-      });
+      await actAndWait(() => hook.result.current.runSearch({ source: 'linuxdo', query }));
       await waitFor(() => expect(hook.result.current.searchGroups[0]?.items[0]?.title).toBe(`${query}-${index + 1}`));
     }
     expect(searchTopics).toHaveBeenCalledTimes(4);
@@ -435,9 +417,7 @@ describe('linux.do AI search controller', () => {
       });
     expect(aggregatePreviewQueries.map(({ queryKey }) => queryKey[1])).toEqual([]);
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'codex', source: 'all' });
-    });
+    await runSearch(hook, { query: 'codex', source: 'all' });
 
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(4));
     await waitFor(() =>
@@ -456,9 +436,7 @@ describe('linux.do AI search controller', () => {
     const hook = await renderSearchController(createGateway({ searchTopics }));
     await prepareLinuxDoSearch(hook, 'same key');
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'same key', source: 'linuxdo' });
-    });
+    await runSearch(hook, { query: 'same key', source: 'linuxdo' });
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.items).toEqual([standardTopic]));
     const settledItems = hook.result.current.searchGroups[0]!.items;
 
@@ -491,30 +469,15 @@ describe('linux.do AI search controller', () => {
       hook.result.current.setSearchQuery('old query');
     });
     await waitFor(() => expect(hook.result.current.searchQuery).toBe('old query'));
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'old query', source: 'nodeseek' });
-    });
+    await runSearch(hook, { query: 'old query', source: 'nodeseek' });
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(1));
 
     await act(async () => {
       hook.result.current.setSearchQuery('replacement');
-      pending.resolve({
-        items: [],
-        errors: {
-          nodeseek: {
-            kind: 'verification-required',
-            message: '旧请求需要验证',
-            verificationRequired: true
-          }
-        },
-        hasMore: false,
-        nextPage: null
-      });
+      pending.resolve(verificationRequiredPage('nodeseek', '旧请求需要验证'));
       await pending.promise;
     });
-    await act(async () => {
-      await Promise.resolve();
-    });
+    await actAndWait(() => Promise.resolve());
 
     expect(hook.result.current.searchQuery).toBe('replacement');
     expect(showNodeSeekVerification).not.toHaveBeenCalled();
@@ -535,9 +498,7 @@ describe('linux.do AI search controller', () => {
       ['linuxdo', 'https://www.google.com/search?q=site%3Alinux.do+%22AI+agent%22+-windows'],
       ['nodeseek', 'https://www.google.com/search?q=site%3Anodeseek.com+%22AI+agent%22+-windows']
     ] as const) {
-      await act(async () => {
-        await hook.result.current.runSearch({ query: '  "AI agent" -windows  ', source });
-      });
+      await actAndWait(() => hook.result.current.runSearch({ query: '  "AI agent" -windows  ', source }));
       await waitFor(() =>
         expect(hook.result.current.searchGroups).toEqual([
           expect.objectContaining({
@@ -551,9 +512,7 @@ describe('linux.do AI search controller', () => {
       expect(onOpenExternalSearch).toHaveBeenLastCalledWith(expectedUrl);
     }
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: '"AI agent" -windows', source: 'all' });
-    });
+    await runSearch(hook, { query: '"AI agent" -windows', source: 'all' });
     await waitFor(() => expect(hook.result.current.searchGroups).toHaveLength(2));
     expect(onOpenExternalSearch).toHaveBeenCalledTimes(2);
     expect(searchTopics).not.toHaveBeenCalled();
@@ -564,18 +523,7 @@ describe('linux.do AI search controller', () => {
     const restartedSearch = Promise.withResolvers<SearchResponse>();
     const searchTopics = jest
       .fn<ReadGateway['searchTopics']>()
-      .mockResolvedValueOnce({
-        items: [],
-        errors: {
-          linuxdo: {
-            kind: 'verification-required',
-            message: 'linux.do 需要验证',
-            verificationRequired: true
-          }
-        },
-        hasMore: false,
-        nextPage: null
-      })
+      .mockResolvedValueOnce(verificationRequiredPage('linuxdo', 'linux.do 需要验证'))
       .mockImplementation(async () => restartedSearch.promise);
     const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
     const readGateway = createGateway({ searchTopics });
@@ -601,9 +549,7 @@ describe('linux.do AI search controller', () => {
     );
     await prepareLinuxDoSearch(hook, 'codex');
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'codex', source: 'linuxdo' });
-    });
+    await runSearch(hook, { query: 'codex', source: 'linuxdo' });
     await waitFor(() => expect(showLinuxDoVerification).toHaveBeenCalledTimes(1));
     const recovery = showLinuxDoVerification.mock.calls[0]?.[1] as ReadRecovery;
 
@@ -659,9 +605,7 @@ describe('linux.do AI search controller', () => {
       { wrapper: QueryTestWrapper }
     );
     await prepareLinuxDoSearch(hook, 'codex');
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'codex', source: 'linuxdo' });
-    });
+    await runSearch(hook, { query: 'codex', source: 'linuxdo' });
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(1));
 
     active = false;
@@ -669,18 +613,7 @@ describe('linux.do AI search controller', () => {
     await hook.rerender(undefined);
     await waitFor(() => expect(requestSignal?.aborted).toBe(true));
     await act(async () => {
-      pendingSearch.resolve({
-        items: [],
-        errors: {
-          linuxdo: {
-            kind: 'verification-required',
-            message: '离开页面后的旧请求',
-            verificationRequired: true
-          }
-        },
-        hasMore: false,
-        nextPage: null
-      });
+      pendingSearch.resolve(verificationRequiredPage('linuxdo', '离开页面后的旧请求'));
       await pendingSearch.promise;
     });
 
@@ -790,26 +723,11 @@ describe('linux.do AI search controller', () => {
     const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
     const searchTopics = jest
       .fn<ReadGateway['searchTopics']>()
-      .mockResolvedValueOnce({
-        items: [],
-        errors: {
-          linuxdo: {
-            kind: 'verification-required',
-            message: 'linux.do 需要验证',
-            verificationRequired: true
-          }
-        },
-        hasMore: false,
-        nextPage: null
-      })
+      .mockResolvedValueOnce(verificationRequiredPage('linuxdo', 'linux.do 需要验证'))
       .mockResolvedValue(lastTopicPage([standardTopic]));
-    const hook = await renderSearchController(
-      createGateway({
-        searchSemanticTopics: jest.fn<ReadGateway['searchSemanticTopics']>(),
-        searchTopics
-      }),
-      { showLinuxDoVerification }
-    );
+    const hook = await renderSearchController(createGatewayWithBareSemanticMock(searchTopics), {
+      showLinuxDoVerification
+    });
     await prepareLinuxDoSearch(hook, 'codex');
 
     await act(async () => {
@@ -837,19 +755,13 @@ describe('linux.do AI search controller', () => {
     });
     expect(searchTopics).toHaveBeenCalledTimes(1);
     expect(showLinuxDoVerification).toHaveBeenCalledTimes(1);
-    await act(async () => {
-      await expect(recovery.resume()).resolves.toBe('completed');
-    });
+    await actAndWait(() => expect(recovery.resume()).resolves.toBe('completed'));
     expect(searchTopics).toHaveBeenCalledTimes(2);
     await waitFor(() => expect(showLinuxDoVerification).toHaveBeenCalledTimes(1));
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'replacement', source: 'linuxdo' });
-    });
+    await runSearch(hook, { query: 'replacement', source: 'linuxdo' });
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(3));
     const reads = searchTopics.mock.calls.length;
-    await act(async () => {
-      await expect(recovery.resume()).resolves.toBe('stale');
-    });
+    await actAndWait(() => expect(recovery.resume()).resolves.toBe('stale'));
     expect(searchTopics).toHaveBeenCalledTimes(reads);
   });
 
@@ -857,30 +769,8 @@ describe('linux.do AI search controller', () => {
     const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
     const searchTopics = jest
       .fn<ReadGateway['searchTopics']>()
-      .mockResolvedValueOnce({
-        items: [],
-        errors: {
-          linuxdo: {
-            kind: 'verification-required',
-            message: 'linux.do 需要验证',
-            verificationRequired: true
-          }
-        },
-        hasMore: false,
-        nextPage: null
-      })
-      .mockResolvedValueOnce({
-        items: [],
-        errors: {
-          linuxdo: {
-            kind: 'verification-required',
-            message: 'linux.do 仍需验证',
-            verificationRequired: true
-          }
-        },
-        hasMore: false,
-        nextPage: null
-      })
+      .mockResolvedValueOnce(verificationRequiredPage('linuxdo', 'linux.do 需要验证'))
+      .mockResolvedValueOnce(verificationRequiredPage('linuxdo', 'linux.do 仍需验证'))
       .mockResolvedValueOnce({
         items: [],
         errors: {
@@ -895,19 +785,13 @@ describe('linux.do AI search controller', () => {
     const hook = await renderSearchController(createGateway({ searchTopics }), { showLinuxDoVerification });
     await prepareLinuxDoSearch(hook, 'recovery');
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'recovery', source: 'linuxdo' });
-    });
+    await runSearch(hook, { query: 'recovery', source: 'linuxdo' });
     await waitFor(() => expect(showLinuxDoVerification).toHaveBeenCalledTimes(1));
     const recovery = showLinuxDoVerification.mock.calls[0]?.[1];
 
-    await act(async () => {
-      await expect(recovery?.resume()).resolves.toBe('verification-required');
-    });
+    await actAndWait(() => expect(recovery?.resume()).resolves.toBe('verification-required'));
     await waitFor(() => expect(showLinuxDoVerification).toHaveBeenCalledTimes(1));
-    await act(async () => {
-      await expect(recovery?.resume()).resolves.toBe('failed');
-    });
+    await actAndWait(() => expect(recovery?.resume()).resolves.toBe('failed'));
     expect(showLinuxDoVerification).toHaveBeenCalledTimes(1);
     expect(searchTopics).toHaveBeenCalledTimes(3);
   });
@@ -922,32 +806,12 @@ describe('linux.do AI search controller', () => {
     const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
     const searchTopics = jest
       .fn<ReadGateway['searchTopics']>()
-      .mockResolvedValueOnce({
-        items: [standardTopic],
-        errors: {},
-        hasMore: true,
-        nextPage: 2
-      })
-      .mockResolvedValueOnce({
-        items: [],
-        errors: {
-          linuxdo: {
-            kind: 'verification-required',
-            message: 'linux.do 需要验证',
-            verificationRequired: true
-          }
-        },
-        hasMore: false,
-        nextPage: null
-      })
+      .mockResolvedValueOnce(firstSearchPage([standardTopic]))
+      .mockResolvedValueOnce(verificationRequiredPage('linuxdo', 'linux.do 需要验证'))
       .mockResolvedValueOnce(lastTopicPage([secondPageTopic]));
-    const hook = await renderSearchController(
-      createGateway({
-        searchSemanticTopics: jest.fn<ReadGateway['searchSemanticTopics']>(),
-        searchTopics
-      }),
-      { showLinuxDoVerification }
-    );
+    const hook = await renderSearchController(createGatewayWithBareSemanticMock(searchTopics), {
+      showLinuxDoVerification
+    });
     await prepareLinuxDoSearch(hook, 'codex');
 
     await act(async () => {
@@ -961,9 +825,7 @@ describe('linux.do AI search controller', () => {
       });
     });
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.nextPage).toBe(2));
-    await act(async () => {
-      await hook.result.current.loadMoreSearchSource('linuxdo', 2);
-    });
+    await actAndWait(() => hook.result.current.loadMoreSearchSource('linuxdo', 2));
 
     await waitFor(() => expect(showLinuxDoVerification).toHaveBeenCalledTimes(1));
     const recovery = showLinuxDoVerification.mock.calls[0]?.[1] as ReadRecovery;
@@ -977,9 +839,7 @@ describe('linux.do AI search controller', () => {
       loadingMore: false
     });
 
-    await act(async () => {
-      await expect(recovery.resume()).resolves.toBe('completed');
-    });
+    await actAndWait(() => expect(recovery.resume()).resolves.toBe('completed'));
 
     expect(searchTopics).toHaveBeenCalledTimes(3);
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.items).toEqual([standardTopic, secondPageTopic]));
@@ -996,22 +856,16 @@ describe('linux.do AI search controller', () => {
     const searchTopics = jest
       .fn<ReadGateway['searchTopics']>()
       .mockResolvedValueOnce({ items: [topic('1')], errors: {}, timedOut: true, hasMore: false, nextPage: null })
-      .mockResolvedValueOnce({ items: [topic('2')], errors: {}, hasMore: true, nextPage: 2 })
+      .mockResolvedValueOnce(firstSearchPage([topic('2')]))
       .mockResolvedValueOnce({ items: [topic('3')], errors: {}, timedOut: true, hasMore: false, nextPage: null })
       .mockResolvedValueOnce(lastTopicPage([topic('3'), topic('4')]));
     const hook = await renderSearchController(createGateway({ searchTopics }));
     const group = () => hook.result.current.searchGroups[0];
-    await act(async () => {
-      await hook.result.current.runSearch({ source: 'v2ex', query: 'partial' });
-    });
+    await actAndWait(() => hook.result.current.runSearch({ source: 'v2ex', query: 'partial' }));
     await waitFor(() => expect(group()).toMatchObject({ items: [topic('1')], retainedResults: { retryPage: 1 } }));
-    await act(async () => {
-      await hook.result.current.loadMoreSearchSource('v2ex', 1, true);
-    });
+    await actAndWait(() => hook.result.current.loadMoreSearchSource('v2ex', 1, true));
     await waitFor(() => expect(group()).toMatchObject({ items: [topic('1'), topic('2')], nextPage: 2 }));
-    await act(async () => {
-      await hook.result.current.loadMoreSearchSource('v2ex', 2);
-    });
+    await actAndWait(() => hook.result.current.loadMoreSearchSource('v2ex', 2));
     await waitFor(() =>
       expect(group()).toMatchObject({ items: [topic('1'), topic('2'), topic('3')], retainedResults: { retryPage: 2 } })
     );
@@ -1022,9 +876,7 @@ describe('linux.do AI search controller', () => {
       if (data?.pageParams) observedPages.push([...data.pageParams]);
     });
     try {
-      await act(async () => {
-        await hook.result.current.loadMoreSearchSource('v2ex', 2, true);
-      });
+      await actAndWait(() => hook.result.current.loadMoreSearchSource('v2ex', 2, true));
     } finally {
       unsubscribe();
     }
@@ -1046,9 +898,7 @@ describe('linux.do AI search controller', () => {
     );
     const hook = await renderSearchController(createGateway({ searchTopics }));
     const group = () => hook.result.current.searchGroups.find(({ source }) => source === 'v2ex');
-    await act(async () => {
-      await hook.result.current.runSearch({ source: 'all', query: 'partial-overview' });
-    });
+    await actAndWait(() => hook.result.current.runSearch({ source: 'all', query: 'partial-overview' }));
     await waitFor(() => expect(group()).toMatchObject({ items: [], timedOut: true, error: expect.any(String) }));
     await act(async () => {
       hook.result.current.retrySearchSource('v2ex');
@@ -1084,21 +934,18 @@ describe('linux.do AI search controller', () => {
         nextPage: null
       };
     });
-    const hook = await renderSearchController(
-      createGateway({
-        searchSemanticTopics: jest.fn<ReadGateway['searchSemanticTopics']>(),
-        searchTopics
-      }),
-      { showLinuxDoVerification, sessionViewModels: loggedInYaohuoSessions, showNodeSeekVerification, showYaohuoLogin }
-    );
+    const hook = await renderSearchController(createGatewayWithBareSemanticMock(searchTopics), {
+      showLinuxDoVerification,
+      sessionViewModels: loggedInYaohuoSessions,
+      showNodeSeekVerification,
+      showYaohuoLogin
+    });
     await act(async () => {
       hook.result.current.setSearchQuery('codex');
     });
     await waitFor(() => expect(hook.result.current.searchQuery).toBe('codex'));
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'codex', source: 'all' });
-    });
+    await runSearch(hook, { query: 'codex', source: 'all' });
 
     await waitFor(() =>
       expect(hook.result.current.searchGroups.find(({ source }) => source === 'nodeseek')?.error).toBe(
@@ -1134,9 +981,7 @@ describe('linux.do AI search controller', () => {
         order: 'relevance'
       });
     });
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'codex', source: 'all' });
-    });
+    await runSearch(hook, { query: 'codex', source: 'all' });
 
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(4));
     const expectedFilters = {
@@ -1203,9 +1048,7 @@ describe('linux.do AI search controller', () => {
       });
       const hook = await renderSearchController(gateway, { getEnabledSearchSources: () => ['v2ex'] });
       try {
-        await act(async () => {
-          await hook.result.current.runSearch({ query: 'keep -excluded', source: 'all' });
-        });
+        await runSearch(hook, { query: 'keep -excluded', source: 'all' });
         await waitFor(() => expect(hook.result.current.searchGroups[0]?.loading).toBe(false));
         expect(hook.result.current.searchGroups[0]?.error).toBeUndefined();
         if (emptyFirstPage) {
@@ -1227,9 +1070,7 @@ describe('linux.do AI search controller', () => {
           expect(group.nextPage).toEqual(expect.any(Number));
           const previousIds = group.items.map(({ id }) => id);
           const previousRequests = fetcher.mock.calls.length;
-          await act(async () => {
-            await hook.result.current.loadMoreSearchSource('v2ex', group.nextPage!);
-          });
+          await actAndWait(() => hook.result.current.loadMoreSearchSource('v2ex', group.nextPage!));
           await waitFor(() => expect(hook.result.current.searchGroups[0]?.nextPage).not.toBe(group.nextPage));
           expect(fetcher).toHaveBeenCalledTimes(previousRequests + 1);
           expect(hook.result.current.searchGroups[0].items.slice(0, previousIds.length).map(({ id }) => id)).toEqual(
@@ -1271,9 +1112,7 @@ describe('linux.do AI search controller', () => {
       sessionViewModels: loggedInYaohuoSessions
     });
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'codex', source: 'all' });
-    });
+    await runSearch(hook, { query: 'codex', source: 'all' });
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(4));
     await waitFor(() =>
       expect(hook.result.current.searchGroups.find(({ source }) => source === 'v2ex')?.items).toEqual(v2exTopics)
@@ -1313,9 +1152,7 @@ describe('linux.do AI search controller', () => {
       }
     );
 
-    await act(async () => {
-      await hook.result.current.loadMoreSearchSource('v2ex', 2);
-    });
+    await actAndWait(() => hook.result.current.loadMoreSearchSource('v2ex', 2));
 
     expect(searchTopics).toHaveBeenCalledTimes(5);
     expect(searchTopics.mock.calls[4]?.[0]).toMatchObject({ source: 'v2ex', page: 2 });
@@ -1329,9 +1166,7 @@ describe('linux.do AI search controller', () => {
         })
       ])
     );
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'codex', source: 'v2ex' });
-    });
+    await runSearch(hook, { query: 'codex', source: 'v2ex' });
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.items).toEqual(v2exTopics));
     expect(searchTopics.mock.calls.slice(5).map(([request]) => request.page)).toEqual([1]);
   });
@@ -1351,9 +1186,7 @@ describe('linux.do AI search controller', () => {
       );
       const gateway = createGateway({ searchTopics });
       const hook = await renderSearchController(gateway, { sessionViewModels: loggedInYaohuoSessions });
-      await act(async () => {
-        await hook.result.current.runSearch({ query: 'cached pages', source: 'all' });
-      });
+      await runSearch(hook, { query: 'cached pages', source: 'all' });
       await waitFor(() =>
         expect(hook.result.current.searchGroups.find(({ source }) => source === 'v2ex')?.items).toEqual([preview])
       );
@@ -1402,9 +1235,7 @@ describe('linux.do AI search controller', () => {
         sort: 'relevance'
       });
     });
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'codex', source: 'all' });
-    });
+    await runSearch(hook, { query: 'codex', source: 'all' });
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(4));
 
     await act(async () => {
@@ -1424,28 +1255,17 @@ describe('linux.do AI search controller', () => {
     const showLogin = jest.fn<(message?: string) => void>();
     const searchTopics = jest
       .fn<ReadGateway['searchTopics']>()
-      .mockResolvedValueOnce({
-        items: [{ ...standardTopic, source: 'yaohuo' }],
-        errors: {},
-        hasMore: true,
-        nextPage: 2
-      })
+      .mockResolvedValueOnce(firstSearchPage([{ ...standardTopic, source: 'yaohuo' }]))
       .mockRejectedValue(Object.assign(new Error('请登录妖火'), { kind: 'login-required' as const }));
     const hook = await renderSearchController(createGateway({ searchTopics }), {
       sessionViewModels: loggedInYaohuoSessions,
       showYaohuoLogin: showLogin
     });
-    await act(async () => {
-      await hook.result.current.runSearch({ source: 'yaohuo', query: 'test' });
-    });
+    await actAndWait(() => hook.result.current.runSearch({ source: 'yaohuo', query: 'test' }));
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.items).toHaveLength(1));
-    await act(async () => {
-      await hook.result.current.loadMoreSearchSource('yaohuo', 2);
-    });
+    await actAndWait(() => hook.result.current.loadMoreSearchSource('yaohuo', 2));
     await waitFor(() => expect(showLogin).toHaveBeenCalledTimes(1));
-    await act(async () => {
-      await hook.result.current.loadMoreSearchSource('yaohuo', 2, true);
-    });
+    await actAndWait(() => hook.result.current.loadMoreSearchSource('yaohuo', 2, true));
     await waitFor(() => expect(showLogin).toHaveBeenCalledTimes(2));
   });
 
@@ -1463,9 +1283,7 @@ describe('linux.do AI search controller', () => {
     });
 
     try {
-      await act(async () => {
-        await hook.result.current.runSearch({ query: 'codex', source: 'yaohuo' });
-      });
+      await runSearch(hook, { query: 'codex', source: 'yaohuo' });
       await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(1));
       await act(async () => hook.result.current.retrySearchSource('yaohuo'));
       expect(searchTopics).toHaveBeenCalledTimes(1);
@@ -1517,17 +1335,13 @@ describe('linux.do AI search controller', () => {
       }
     );
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'codex', source: 'yaohuo' });
-    });
+    await runSearch(hook, { query: 'codex', source: 'yaohuo' });
     await waitFor(() => expect(showYaohuoLogin).toHaveBeenCalledTimes(1));
 
     await act(async () => hook.rerender(undefined));
     authSurfaceOpen = false;
     await act(async () => hook.rerender(undefined));
-    await act(async () => {
-      await appQueryClient.refetchQueries({ queryKey: ['forum', 'yaohuo', 'search'] });
-    });
+    await actAndWait(() => appQueryClient.refetchQueries({ queryKey: ['forum', 'yaohuo', 'search'] }));
 
     expect(showYaohuoLogin).toHaveBeenCalledTimes(1);
 
@@ -1546,9 +1360,7 @@ describe('linux.do AI search controller', () => {
     }));
     const hook = await renderSearchController(createGateway({ searchTopics }));
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'codex', source: 'nodeseek' });
-    });
+    await runSearch(hook, { query: 'codex', source: 'nodeseek' });
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.error).toBe('NodeSeek 首次搜索失败'));
 
     const query = appQueryClient
@@ -1585,9 +1397,7 @@ describe('linux.do AI search controller', () => {
     });
     const hook = await renderSearchController(createGateway({ searchTopics }));
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'codex', source: 'all' });
-    });
+    await runSearch(hook, { query: 'codex', source: 'all' });
     await waitFor(() =>
       expect(hook.result.current.searchGroups.find(({ source }) => source === 'nodeseek')).toMatchObject({
         items: [nodeSeekTopic],
@@ -1595,9 +1405,7 @@ describe('linux.do AI search controller', () => {
       })
     );
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'codex', source: 'all' });
-    });
+    await runSearch(hook, { query: 'codex', source: 'all' });
 
     await waitFor(() =>
       expect(hook.result.current.searchGroups.find(({ source }) => source === 'nodeseek')).toMatchObject({
@@ -1642,20 +1450,12 @@ describe('linux.do AI search controller', () => {
       }
       return lastTopicPage([]);
     });
-    const hook = await renderSearchController(
-      createGateway({
-        searchSemanticTopics: jest.fn<ReadGateway['searchSemanticTopics']>(),
-        searchTopics
-      }),
-      { notify }
-    );
+    const hook = await renderSearchController(createGatewayWithBareSemanticMock(searchTopics), { notify });
     await act(async () => {
       hook.result.current.setSearchQuery('codex');
     });
     await waitFor(() => expect(hook.result.current.searchQuery).toBe('codex'));
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'codex', source: 'all' });
-    });
+    await runSearch(hook, { query: 'codex', source: 'all' });
     notify.mockClear();
 
     await act(async () => {
@@ -1686,20 +1486,9 @@ describe('linux.do AI search controller', () => {
     const notify = jest.fn<(message: string) => void>();
     const searchTopics = jest
       .fn<ReadGateway['searchTopics']>()
-      .mockResolvedValueOnce({
-        items: [standardTopic],
-        errors: {},
-        hasMore: true,
-        nextPage: 2
-      })
+      .mockResolvedValueOnce(firstSearchPage([standardTopic]))
       .mockResolvedValueOnce(lastTopicPage([{ ...standardTopic, id: '2', url: 'https://linux.do/t/2' }]));
-    const hook = await renderSearchController(
-      createGateway({
-        searchSemanticTopics: jest.fn<ReadGateway['searchSemanticTopics']>(),
-        searchTopics
-      }),
-      { notify }
-    );
+    const hook = await renderSearchController(createGatewayWithBareSemanticMock(searchTopics), { notify });
     await prepareLinuxDoSearch(hook, 'codex');
     const filters = {
       ...DEFAULT_SEARCH_FILTERS,
@@ -1710,9 +1499,7 @@ describe('linux.do AI search controller', () => {
       void hook.result.current.runSearch({ query: 'codex', source: 'linuxdo', filters });
     });
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.nextPage).toBe(2));
-    await act(async () => {
-      await hook.result.current.loadMoreSearchSource('linuxdo', 2);
-    });
+    await actAndWait(() => hook.result.current.loadMoreSearchSource('linuxdo', 2));
 
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.items).toHaveLength(2));
     expect(notify).not.toHaveBeenCalled();
@@ -1720,12 +1507,7 @@ describe('linux.do AI search controller', () => {
 
   it('submits a query override with the current source and stores one recent entry', async () => {
     const searchTopics = jest.fn<ReadGateway['searchTopics']>().mockResolvedValue(lastTopicPage([standardTopic]));
-    const hook = await renderSearchController(
-      createGateway({
-        searchSemanticTopics: jest.fn<ReadGateway['searchSemanticTopics']>(),
-        searchTopics
-      })
-    );
+    const hook = await renderSearchController(createGatewayWithBareSemanticMock(searchTopics));
     await act(async () => {
       hook.result.current.setSearchSource('linuxdo');
     });
@@ -1775,9 +1557,7 @@ describe('linux.do AI search controller', () => {
       const hook = await renderSearchController(gateway);
       try {
         await waitFor(() => expect(hook.result.current.recentSearches).toEqual(original));
-        await act(async () => {
-          await hook.result.current.runSearch({ query: 'B', source: 'v2ex' });
-        });
+        await runSearch(hook, { query: 'B', source: 'v2ex' });
         await waitFor(() => expect(writes).toHaveLength(1));
         await act(async () => hook.result.current.removeRecentSearch('B'));
         expect(hook.result.current.recentSearches).toEqual(original);
@@ -1824,9 +1604,7 @@ describe('linux.do AI search controller', () => {
         })
       );
       try {
-        await act(async () => {
-          await hook.result.current.runSearch({ query: 'B', source: 'v2ex' });
-        });
+        await runSearch(hook, { query: 'B', source: 'v2ex' });
         await waitFor(() => expect(writes).toHaveLength(1));
         if (newerIntent) await act(async () => hook.result.current.removeRecentSearch('B'));
         await act(async () => {
@@ -1839,9 +1617,7 @@ describe('linux.do AI search controller', () => {
           expect(saved).toBe('[]');
         } else {
           expect(writes).toHaveLength(1);
-          await act(async () => {
-            await hook.result.current.runSearch({ query: 'B', source: 'v2ex' });
-          });
+          await runSearch(hook, { query: 'B', source: 'v2ex' });
           await waitFor(() => expect(saved).toBe('["B"]'));
         }
         expect(writes).toHaveLength(2);
@@ -1859,12 +1635,7 @@ describe('linux.do AI search controller', () => {
     const storedHistory = Promise.withResolvers<string | null>();
     mockStorageGetItem.mockImplementationOnce(async () => storedHistory.promise);
     const searchTopics = jest.fn<ReadGateway['searchTopics']>().mockResolvedValue(lastTopicPage([standardTopic]));
-    const hook = await renderSearchController(
-      createGateway({
-        searchSemanticTopics: jest.fn<ReadGateway['searchSemanticTopics']>(),
-        searchTopics
-      })
-    );
+    const hook = await renderSearchController(createGatewayWithBareSemanticMock(searchTopics));
 
     await act(async () => {
       await hook.result.current.runSearch({ query: 'removed before restore', source: 'linuxdo' });
@@ -1899,15 +1670,11 @@ describe('linux.do AI search controller', () => {
     const fullQuery = displayedQuery + ' over the history cap';
     const restoredQuery = displayedQuery.toLowerCase();
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: fullQuery, source: 'v2ex' });
-    });
+    await actAndWait(() => hook.result.current.runSearch({ query: fullQuery, source: 'v2ex' }));
     expect(hook.result.current.recentSearches).toEqual([displayedQuery]);
     await act(async () => hook.result.current.removeRecentSearch(displayedQuery));
     expect(hook.result.current.recentSearches).toEqual([]);
-    await act(async () => {
-      await hook.result.current.runSearch({ query: fullQuery.toLowerCase(), source: 'v2ex' });
-    });
+    await actAndWait(() => hook.result.current.runSearch({ query: fullQuery.toLowerCase(), source: 'v2ex' }));
     expect(hook.result.current.recentSearches).toEqual([restoredQuery]);
 
     await act(async () => {
@@ -1961,9 +1728,7 @@ describe('linux.do AI search controller', () => {
       let latestSaved: string[];
       try {
         await waitFor(() => expect(hook.result.current.recentSearches).toEqual(['saved query']));
-        await act(async () => {
-          await hook.result.current.runSearch({ query: 'last successful search', source: 'v2ex' });
-        });
+        await runSearch(hook, { query: 'last successful search', source: 'v2ex' });
         latestSaved = ['last successful search', 'saved query'];
         await waitFor(() => expect(JSON.parse(stored)).toEqual(latestSaved));
         mockStorageSetItem.mockImplementationOnce(() => pending.promise);
@@ -2011,13 +1776,9 @@ describe('linux.do AI search controller', () => {
     });
     try {
       await waitFor(() => expect(hook.result.current.recentSearches).toEqual(['saved query']));
-      await act(async () => {
-        await hook.result.current.runSearch({ query: 'first search', source: 'v2ex' });
-      });
+      await runSearch(hook, { query: 'first search', source: 'v2ex' });
       await waitFor(() => expect(mockStorageSetItem).toHaveBeenCalledTimes(1));
-      await act(async () => {
-        await hook.result.current.runSearch({ query: 'second search', source: 'v2ex' });
-      });
+      await runSearch(hook, { query: 'second search', source: 'v2ex' });
       const latest = ['second search', 'first search', 'saved query'];
       expect(hook.result.current.recentSearches).toEqual(latest);
       await act(async () => pending.reject(new Error('temporary local write failure')));
@@ -2063,17 +1824,10 @@ describe('linux.do AI search controller', () => {
       .mockRejectedValueOnce(new Error('storage unavailable'))
       .mockResolvedValueOnce(JSON.stringify(['saved query']));
     const searchTopics = jest.fn<ReadGateway['searchTopics']>().mockResolvedValue(lastTopicPage([standardTopic]));
-    const hook = await renderSearchController(
-      createGateway({
-        searchSemanticTopics: jest.fn<ReadGateway['searchSemanticTopics']>(),
-        searchTopics
-      })
-    );
+    const hook = await renderSearchController(createGatewayWithBareSemanticMock(searchTopics));
     await waitFor(() => expect(mockStorageGetItem).toHaveBeenCalledTimes(1));
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'new query', source: 'linuxdo' });
-    });
+    await runSearch(hook, { query: 'new query', source: 'linuxdo' });
 
     await waitFor(() => {
       expect(mockStorageGetItem).toHaveBeenCalledTimes(2);
@@ -2132,7 +1886,7 @@ describe('linux.do AI search controller', () => {
     expect(hook.result.current.searchBusy).toBe(true);
 
     await act(async () => {
-      firstStandard.resolve({ items: [standardTopic], errors: {}, hasMore: true, nextPage: 2 });
+      firstStandard.resolve(firstSearchPage([standardTopic]));
       await searchPromise;
     });
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.items.map((topic) => topic.id)).toEqual(['1']));
@@ -2141,9 +1895,7 @@ describe('linux.do AI search controller', () => {
     expect(hook.result.current.searchGroups[0]?.items.map((topic) => topic.id)).toEqual(['1', 'ai-2']);
     expect(hook.result.current.searchGroups[0]?.items[1]?.isAiGenerated).toBe(true);
 
-    await act(async () => {
-      await hook.result.current.loadMoreSearchSource('linuxdo', 2);
-    });
+    await actAndWait(() => hook.result.current.loadMoreSearchSource('linuxdo', 2));
     await waitFor(() =>
       expect(hook.result.current.searchGroups[0]?.items.map((topic) => topic.id)).toEqual(['1', '2', 'ai-2'])
     );
@@ -2259,13 +2011,9 @@ describe('linux.do AI search controller', () => {
       let epochs = initialForumSessionEpochs;
       const hook = await renderSearchController(createGateway({ searchTopics }), { getSessionEpochs: () => epochs });
       const submit = { query: '分页重搜', source: 'v2ex' as const };
-      await act(async () => {
-        await hook.result.current.runSearch(submit);
-      });
+      await actAndWait(() => hook.result.current.runSearch(submit));
       await waitFor(() => expect(hook.result.current.searchGroups[0]?.nextPage).toBe(2));
-      await act(async () => {
-        await hook.result.current.loadMoreSearchSource('v2ex', 2);
-      });
+      await actAndWait(() => hook.result.current.loadMoreSearchSource('v2ex', 2));
       let pagination: Promise<unknown> | undefined;
       await act(async () => {
         pagination = hook.result.current.loadMoreSearchSource('v2ex', 3);
@@ -2286,13 +2034,9 @@ describe('linux.do AI search controller', () => {
         });
         if (transition === 'unrelated session change') {
           epochs = { ...epochs, nodeseek: epochs.nodeseek + 1 };
-          await act(async () => {
-            await hook.rerender(undefined);
-          });
+          await actAndWait(() => hook.rerender(undefined));
         } else if (transition === 'changed query') {
-          await act(async () => {
-            await hook.result.current.runSearch({ ...submit, query: '新搜索词' });
-          });
+          await actAndWait(() => hook.result.current.runSearch({ ...submit, query: '新搜索词' }));
         }
         await act(async () => {
           release.resolve();
@@ -2321,20 +2065,10 @@ describe('linux.do AI search controller', () => {
     };
     const searchTopics = jest
       .fn<ReadGateway['searchTopics']>()
-      .mockResolvedValueOnce({
-        items: [standardTopic],
-        errors: {},
-        hasMore: true,
-        nextPage: 2
-      })
+      .mockResolvedValueOnce(firstSearchPage([standardTopic]))
       .mockRejectedValueOnce(new Error('第二页请求失败'))
       .mockResolvedValueOnce(lastTopicPage([secondPageTopic]));
-    const hook = await renderSearchController(
-      createGateway({
-        searchSemanticTopics: jest.fn<ReadGateway['searchSemanticTopics']>(),
-        searchTopics
-      })
-    );
+    const hook = await renderSearchController(createGatewayWithBareSemanticMock(searchTopics));
     await prepareLinuxDoSearch(hook, 'codex');
 
     await act(async () => {
@@ -2342,9 +2076,7 @@ describe('linux.do AI search controller', () => {
     });
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.nextPage).toBe(2));
     const settledItems = hook.result.current.searchGroups[0]!.items;
-    await act(async () => {
-      await hook.result.current.loadMoreSearchSource('linuxdo', 2);
-    });
+    await actAndWait(() => hook.result.current.loadMoreSearchSource('linuxdo', 2));
 
     await waitFor(() =>
       expect(hook.result.current.searchGroups[0]).toMatchObject({
@@ -2357,9 +2089,7 @@ describe('linux.do AI search controller', () => {
     );
     expect(hook.result.current.searchGroups[0]?.items).toBe(settledItems);
 
-    await act(async () => {
-      await hook.result.current.loadMoreSearchSource('linuxdo', 2);
-    });
+    await actAndWait(() => hook.result.current.loadMoreSearchSource('linuxdo', 2));
 
     expect(searchTopics.mock.calls.map(([request]) => request.page)).toEqual([1, 2, 2]);
     await waitFor(() =>
@@ -2391,7 +2121,7 @@ describe('linux.do AI search controller', () => {
         };
       }
       if (page === 1) {
-        return { items: [standardTopic], errors: {}, hasMore: true, nextPage: 2 };
+        return firstSearchPage([standardTopic]);
       }
       if (page === 2) {
         return { items: [secondPageTopic], errors: {}, hasMore: true, nextPage: 3 };
@@ -2401,18 +2131,12 @@ describe('linux.do AI search controller', () => {
     const hook = await renderSearchController(createGateway({ searchTopics }));
     await prepareLinuxDoSearch(hook, 'refresh pagination');
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'refresh pagination', source: 'linuxdo' });
-    });
+    await runSearch(hook, { query: 'refresh pagination', source: 'linuxdo' });
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.nextPage).toBe(2));
-    await act(async () => {
-      await hook.result.current.loadMoreSearchSource('linuxdo', 2);
-    });
+    await actAndWait(() => hook.result.current.loadMoreSearchSource('linuxdo', 2));
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.items.map(({ id }) => id)).toEqual(['1', '2']));
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'refresh pagination', source: 'linuxdo' });
-    });
+    await runSearch(hook, { query: 'refresh pagination', source: 'linuxdo' });
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.error).toBe('刷新首页失败'));
     expect(hook.result.current.searchGroups[0]?.items.map(({ id }) => id)).toEqual(['1', '2']);
     await act(async () => {
@@ -2432,12 +2156,7 @@ describe('linux.do AI search controller', () => {
     };
     const searchTopics = jest
       .fn<ReadGateway['searchTopics']>()
-      .mockResolvedValueOnce({
-        items: [standardTopic],
-        errors: {},
-        hasMore: true,
-        nextPage: 2
-      })
+      .mockResolvedValueOnce(firstSearchPage([standardTopic]))
       .mockResolvedValueOnce({
         items: [partialTopic],
         errors: {
@@ -2449,21 +2168,14 @@ describe('linux.do AI search controller', () => {
         hasMore: true,
         nextPage: 3
       });
-    const hook = await renderSearchController(
-      createGateway({
-        searchSemanticTopics: jest.fn<ReadGateway['searchSemanticTopics']>(),
-        searchTopics
-      })
-    );
+    const hook = await renderSearchController(createGatewayWithBareSemanticMock(searchTopics));
     await prepareLinuxDoSearch(hook, 'codex');
 
     await act(async () => {
       void hook.result.current.runSearch({ query: 'codex', source: 'linuxdo', filters: DEFAULT_SEARCH_FILTERS });
     });
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.nextPage).toBe(2));
-    await act(async () => {
-      await hook.result.current.loadMoreSearchSource('linuxdo', 2);
-    });
+    await actAndWait(() => hook.result.current.loadMoreSearchSource('linuxdo', 2));
 
     await waitFor(() =>
       expect(hook.result.current.searchGroups[0]).toMatchObject({
@@ -2485,12 +2197,7 @@ describe('linux.do AI search controller', () => {
     };
     const searchTopics = jest
       .fn<ReadGateway['searchTopics']>()
-      .mockResolvedValueOnce({
-        items: [standardTopic],
-        errors: {},
-        hasMore: true,
-        nextPage: 2
-      })
+      .mockResolvedValueOnce(firstSearchPage([standardTopic]))
       .mockResolvedValueOnce(
         annotateSourceDiagnosticSummary(
           {
@@ -2509,21 +2216,14 @@ describe('linux.do AI search controller', () => {
         )
       )
       .mockResolvedValueOnce(lastTopicPage([secondPageTopic]));
-    const hook = await renderSearchController(
-      createGateway({
-        searchSemanticTopics: jest.fn<ReadGateway['searchSemanticTopics']>(),
-        searchTopics
-      })
-    );
+    const hook = await renderSearchController(createGatewayWithBareSemanticMock(searchTopics));
     await prepareLinuxDoSearch(hook, 'codex');
 
     await act(async () => {
       void hook.result.current.runSearch({ query: 'codex', source: 'linuxdo', filters: DEFAULT_SEARCH_FILTERS });
     });
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.nextPage).toBe(2));
-    await act(async () => {
-      await hook.result.current.loadMoreSearchSource('linuxdo', 2);
-    });
+    await actAndWait(() => hook.result.current.loadMoreSearchSource('linuxdo', 2));
 
     await waitFor(() =>
       expect(hook.result.current.searchGroups[0]).toMatchObject({
@@ -2536,9 +2236,7 @@ describe('linux.do AI search controller', () => {
       })
     );
 
-    await act(async () => {
-      await hook.result.current.loadMoreSearchSource('linuxdo', 2);
-    });
+    await actAndWait(() => hook.result.current.loadMoreSearchSource('linuxdo', 2));
 
     expect(searchTopics.mock.calls.map(([request]) => request.page)).toEqual([1, 2, 2]);
     await waitFor(() =>
@@ -2554,35 +2252,17 @@ describe('linux.do AI search controller', () => {
   it('preserves existing results when a whole-source retry parses empty', async () => {
     const searchTopics = jest
       .fn<ReadGateway['searchTopics']>()
-      .mockResolvedValueOnce({
-        items: [standardTopic],
-        errors: {},
-        hasMore: true,
-        nextPage: 2
-      })
+      .mockResolvedValueOnce(firstSearchPage([standardTopic]))
       .mockResolvedValueOnce(
-        annotateSourceDiagnosticSummary(
-          {
-            items: [],
-            errors: {},
-            hasMore: true,
-            nextPage: 2
-          },
-          {
-            parserVariant: 'discourse-search',
-            candidateCount: 2,
-            validCount: 0,
-            droppedCount: 2,
-            isExpectedEmpty: false
-          }
-        )
+        annotateSourceDiagnosticSummary(firstSearchPage([]), {
+          parserVariant: 'discourse-search',
+          candidateCount: 2,
+          validCount: 0,
+          droppedCount: 2,
+          isExpectedEmpty: false
+        })
       );
-    const hook = await renderSearchController(
-      createGateway({
-        searchSemanticTopics: jest.fn<ReadGateway['searchSemanticTopics']>(),
-        searchTopics
-      })
-    );
+    const hook = await renderSearchController(createGatewayWithBareSemanticMock(searchTopics));
     await prepareLinuxDoSearch(hook, 'codex');
     await act(async () => {
       void hook.result.current.runSearch({ query: 'codex', source: 'linuxdo', filters: DEFAULT_SEARCH_FILTERS });
@@ -2617,13 +2297,7 @@ describe('linux.do AI search controller', () => {
       hasMore: true,
       nextPage: 2
     });
-    const hook = await renderSearchController(
-      createGateway({
-        searchSemanticTopics: jest.fn<ReadGateway['searchSemanticTopics']>(),
-        searchTopics
-      }),
-      { notify }
-    );
+    const hook = await renderSearchController(createGatewayWithBareSemanticMock(searchTopics), { notify });
     await prepareLinuxDoSearch(hook, 'codex');
 
     await act(async () => {
@@ -2655,42 +2329,12 @@ describe('linux.do AI search controller', () => {
     };
     const searchTopics = jest
       .fn<ReadGateway['searchTopics']>()
-      .mockResolvedValueOnce({
-        items: [nodeSeekTopic],
-        errors: {},
-        hasMore: true,
-        nextPage: 2
-      })
-      .mockResolvedValueOnce({
-        items: [],
-        errors: {
-          nodeseek: {
-            kind: 'verification-required',
-            message: 'NodeSeek 需要验证',
-            verificationRequired: true
-          }
-        },
-        hasMore: false,
-        nextPage: null
-      })
-      .mockResolvedValueOnce({
-        items: [],
-        errors: {
-          nodeseek: {
-            kind: 'verification-required',
-            message: 'NodeSeek 仍需验证',
-            verificationRequired: true
-          }
-        },
-        hasMore: false,
-        nextPage: null
-      })
+      .mockResolvedValueOnce(firstSearchPage([nodeSeekTopic]))
+      .mockResolvedValueOnce(verificationRequiredPage('nodeseek', 'NodeSeek 需要验证'))
+      .mockResolvedValueOnce(verificationRequiredPage('nodeseek', 'NodeSeek 仍需验证'))
       .mockResolvedValueOnce(lastTopicPage([secondPageTopic]));
     const onVerificationRequired = jest.fn<(message: string, recovery: ReadRecovery) => void>();
-    const gateway = createGateway({
-      searchSemanticTopics: jest.fn<ReadGateway['searchSemanticTopics']>(),
-      searchTopics
-    });
+    const gateway = createGatewayWithBareSemanticMock(searchTopics);
     const ordinaryReadPlan = gateway.getReadPlan;
     gateway.getReadPlan = (source, operation) =>
       source === 'nodeseek'
@@ -2715,13 +2359,7 @@ describe('linux.do AI search controller', () => {
           reconcileIdentityStatus: reconcileSameIdentity,
           sessionViewModels: projectTestAccountSessions(
             createSiteSessionStates({
-              nodeseek: {
-                currentUser: testAccountUser('nodeseek'),
-                site: 'nodeseek',
-                status: 'logged-in',
-                cookieSummary: ['session-present'],
-                isVerifying: false
-              }
+              nodeseek: loggedInSession('nodeseek')
             })
           ),
           active: true,
@@ -2742,9 +2380,7 @@ describe('linux.do AI search controller', () => {
       void hook.result.current.runSearch({ query: 'codex', source: 'nodeseek', filters: DEFAULT_SEARCH_FILTERS });
     });
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.nextPage).toBe(2));
-    await act(async () => {
-      await hook.result.current.loadMoreSearchSource('nodeseek', 2);
-    });
+    await actAndWait(() => hook.result.current.loadMoreSearchSource('nodeseek', 2));
 
     expect(hook.result.current.searchGroups[0]).toMatchObject({
       items: [expect.objectContaining({ id: '1' })],
@@ -2856,9 +2492,7 @@ describe('linux.do AI search controller', () => {
     const hook = await renderSearchController(createGateway({ searchSemanticTopics, searchTopics }));
     await prepareLinuxDoSearch(hook, 'first');
 
-    await act(async () => {
-      await hook.result.current.runSearch({ filters: LINUXDO_RELEVANCE_FILTERS });
-    });
+    await actAndWait(() => hook.result.current.runSearch({ filters: LINUXDO_RELEVANCE_FILTERS }));
     await act(async () => {
       hook.result.current.setSearchQuery('second');
     });
@@ -2916,14 +2550,10 @@ describe('linux.do AI search controller', () => {
       createGateway({ searchSemanticTopics, searchTopics: async () => ({ ...result, items: [standardTopic] }) })
     );
     await prepareLinuxDoSearch(hook, '已有搜索');
-    await act(async () => {
-      await hook.result.current.runSearch({ source: 'linuxdo', filters: LINUXDO_RELEVANCE_FILTERS });
-    });
+    await actAndWait(() => hook.result.current.runSearch({ source: 'linuxdo', filters: LINUXDO_RELEVANCE_FILTERS }));
     await waitFor(() => expect(hook.result.current.linuxDoAiState.status).toBe('ready'));
     await act(async () => hook.result.current.toggleLinuxDoAiSearch());
-    await act(async () => {
-      await appQueryClient.invalidateQueries({ queryKey: ['forum', 'linuxdo', 'semantic-search'] });
-    });
+    await actAndWait(() => appQueryClient.invalidateQueries({ queryKey: ['forum', 'linuxdo', 'semantic-search'] }));
     await waitFor(() => expect(hook.result.current.linuxDoAiState.status).toBe('error'));
     expect(hook.result.current.searchGroups[0].items.map((item) => item.id)).toContain(aiOnlyTopic.id);
     try {
@@ -3028,9 +2658,7 @@ describe('linux.do AI search controller', () => {
       onOpenExternalSearch
     });
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'codex', source: 'linuxdo' });
-    });
+    await runSearch(hook, { query: 'codex', source: 'linuxdo' });
     await waitFor(() => expect(reconcileIdentityStatus).toHaveBeenCalledTimes(1));
     await act(async () => hook.rerender(undefined));
     await waitFor(() =>
@@ -3055,13 +2683,7 @@ describe('linux.do AI search controller', () => {
     });
     const reconcileIdentityStatus = jest.fn<(source: SessionSource) => Promise<AccountReconcileResult>>(async () => ({
       status: 'same',
-      session: {
-        currentUser: testAccountUser('linuxdo'),
-        site: 'linuxdo',
-        status: 'logged-in',
-        cookieSummary: ['session-present'],
-        isVerifying: false
-      }
+      session: loggedInSession('linuxdo')
     }));
     const onOpenExternalSearch = jest.fn<(url: string) => void>();
     const hook = await renderSearchController(createGateway({ searchTopics }), {
@@ -3069,9 +2691,7 @@ describe('linux.do AI search controller', () => {
       onOpenExternalSearch
     });
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'codex', source: 'linuxdo' });
-    });
+    await runSearch(hook, { query: 'codex', source: 'linuxdo' });
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.error).toBe(rateLimitMessage));
 
     expect(reconcileIdentityStatus).toHaveBeenCalledTimes(1);
@@ -3098,9 +2718,7 @@ describe('linux.do AI search controller', () => {
     }));
     const hook = await renderSearchController(createGateway({ searchTopics }), { reconcileIdentityStatus });
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'codex', source: 'all' });
-    });
+    await runSearch(hook, { query: 'codex', source: 'all' });
     await waitFor(() => expect(hook.result.current.searchBusy).toBe(false));
 
     expect(reconcileIdentityStatus).toHaveBeenCalledTimes(1);
@@ -3250,9 +2868,7 @@ describe('linux.do AI search controller', () => {
       { wrapper: QueryTestWrapper }
     );
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'identity scope', source: 'linuxdo' });
-    });
+    await runSearch(hook, { query: 'identity scope', source: 'linuxdo' });
     expect(searchTopics).not.toHaveBeenCalled();
     expect(onOpenExternalSearch).toHaveBeenCalledTimes(1);
     expect(hook.result.current.searchGroups[0]).toMatchObject({
@@ -3291,9 +2907,7 @@ describe('linux.do AI search controller', () => {
     };
     const hook = await renderSearchController(createGateway({ searchTopics }), { sessionViewModels: unknownSessions });
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'aggregate pending', source: 'all' });
-    });
+    await runSearch(hook, { query: 'aggregate pending', source: 'all' });
     await waitFor(() => expect(hook.result.current.searchBusy).toBe(false));
 
     expect(searchTopics.mock.calls.map(([request]) => request.source)).toEqual(['v2ex', 'linuxdo']);
@@ -3323,9 +2937,7 @@ describe('linux.do AI search controller', () => {
       reconcileIdentityStatus
     });
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'aggregate terminal', source: 'all' });
-    });
+    await runSearch(hook, { query: 'aggregate terminal', source: 'all' });
     await waitFor(() => expect(hook.result.current.searchGroups).toHaveLength(1));
     expect(searchTopics).not.toHaveBeenCalled();
     await waitFor(() => expect(hook.result.current.searchBusy).toBe(false));
@@ -3342,9 +2954,7 @@ describe('linux.do AI search controller', () => {
     expect(reconcileIdentityStatus).toHaveBeenCalledTimes(1);
     expect(reconcileIdentityStatus).toHaveBeenLastCalledWith('yaohuo');
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'single terminal', source: 'yaohuo' });
-    });
+    await runSearch(hook, { query: 'single terminal', source: 'yaohuo' });
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.error).toBe('登录状态核对失败，请重试'));
     expect(searchTopics).not.toHaveBeenCalled();
     expect(reconcileIdentityStatus).toHaveBeenCalledTimes(1);
@@ -3431,9 +3041,7 @@ describe('linux.do AI search controller', () => {
     );
     const hook = await renderSearchController(createGateway({ searchTopics }));
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'stable aggregate', source: 'all' });
-    });
+    await runSearch(hook, { query: 'stable aggregate', source: 'all' });
     await waitFor(() => expect(hook.result.current.searchBusy).toBe(false));
     const searchGroups = hook.result.current.searchGroups;
 
@@ -3449,9 +3057,7 @@ describe('linux.do AI search controller', () => {
     );
     const hook = await renderSearchController(createGateway({ searchTopics }));
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'stable single', source: 'v2ex' });
-    });
+    await runSearch(hook, { query: 'stable single', source: 'v2ex' });
     await waitFor(() => expect(hook.result.current.searchBusy).toBe(false));
     const searchGroups = hook.result.current.searchGroups;
 
@@ -3483,9 +3089,7 @@ describe('linux.do AI search controller', () => {
       getEnabledSearchSources: () => enabledSearchSources
     });
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'enabled sources', source: 'all' });
-    });
+    await runSearch(hook, { query: 'enabled sources', source: 'all' });
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(2));
 
     enabledSearchSources = ['v2ex'];
@@ -3510,9 +3114,7 @@ describe('linux.do AI search controller', () => {
       getEnabledSearchSources: () => enabledSearchSources
     });
 
-    await act(async () => {
-      await hook.result.current.runSearch({ query: 'ordered sources', source: 'all' });
-    });
+    await runSearch(hook, { query: 'ordered sources', source: 'all' });
     await waitFor(() => expect(hook.result.current.searchBusy).toBe(false));
     expect(searchTopics).toHaveBeenCalledTimes(2);
 
@@ -3531,19 +3133,14 @@ describe('linux.do AI search controller', () => {
     expect(hook.result.current.searchGroups).toEqual([]);
     expect(hook.result.current.searchBusy).toBe(false);
     expect(hook.result.current.searchQuery).toBe('ordered sources');
-    await act(async () => {
-      await hook.result.current.runSearch();
-    });
+    await actAndWait(() => hook.result.current.runSearch());
     expect(searchTopics).toHaveBeenCalledTimes(2);
   });
 
   it('gates a disabled direct Search across queries, retries, pagination, AI and filter candidates', async () => {
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ source }) => ({
-      items: [{ ...standardTopic, source, id: `${source}-result` }],
-      errors: {},
-      hasMore: true,
-      nextPage: 2
-    }));
+    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ source }) =>
+      firstSearchPage([{ ...standardTopic, source, id: `${source}-result` }])
+    );
     const searchSemanticTopics = jest.fn<ReadGateway['searchSemanticTopics']>(async () => {
       throw new Error('AI unavailable');
     });

@@ -3,6 +3,7 @@ import type { Reply, TopicDetail, TopicPoll, TopicPollOption } from '@/domain/fo
 import { transformHtmlSegments } from '@/domain/forum/htmlSegments';
 import {
   absoluteUrl,
+  createClosestElementLookup,
   createForumTextIndex,
   elementText,
   escapeHtmlText,
@@ -43,9 +44,17 @@ import {
   normalizeNodeSeekPollPlaceholderNodes,
   normalizeNodeSeekVoteMarkers
 } from './polls';
+import { mayContainNodeSeekMarkers } from './markerMarkup';
 import { NODESEEK_STARDUST_PLACEHOLDER_TAG, normalizeNodeSeekStardustMarkers } from './stardustMarkup';
 
 const BASE_URL = NODESEEK_BASE_URL;
+
+// Plain site paths need no escaping. Keep URL parsing for host, query, fragment and dot segments.
+function authorLink(value: unknown) {
+  return typeof value === 'string' && /^\/[\w-][\w/-]*(?:\.[\w-]+)?$/.test(value)
+    ? BASE_URL + value
+    : absoluteUrl(value, BASE_URL);
+}
 
 const renderedTag =
   /<\/?(?:a|article|b|blockquote|br|code|del|details|div|em|figure|h[1-6]|hr|i|iframe|img|li|ol|p|pre|section|span|strong|table|u|ul|video)(?=[\s/>])[^>]*>/i;
@@ -157,6 +166,7 @@ export function prepareNodeSeekForumContent(
     source: 'nodeseek',
     topicId,
     transformRoot: (root) => {
+      if (!pollIds.length && !mayContainNodeSeekMarkers(html)) return;
       normalizeNodeSeekVoteMarkers(root, pollIds);
       normalizeNodeSeekStardustMarkers(root);
       if (pollIds.length) normalizeRenderedNodeSeekPollRoot(root, pollIds);
@@ -330,11 +340,31 @@ function nodeSeekPollLowerBound<T>(values: readonly T[], start: number, position
   return low;
 }
 
+const reactionKeywords = {
+  upvote: ['点赞', 'good-one', 'upvote'],
+  like: ['加鸡腿', 'chicken-leg'],
+  dislike: ['反对', 'bad-one', 'oppose', 'dislike'],
+  collection: ['收藏', 'star', 'favorite', 'collect', 'bookmark']
+};
+
 function nodeSeekElementIndex(root: HTMLElement) {
   const nodes = [root, ...root.querySelectorAll('*')];
-  const ranges = new Map<Node, { start: number; end: number }>(
-    nodes.map((node, index) => [node, { start: index, end: index }])
-  );
+  const ranges = new Map<Node, { start: number; end: number }>();
+  const selections: Record<string, HTMLElement[]> = Object.create(null);
+  // Only plain names are selector keys: the literal tag <img.avatar> is not img.avatar.
+  function indexName(name: string, node: HTMLElement) {
+    if (!/^\.?[\w-]+$/.test(name)) return;
+    const matches = (selections[name] ??= []);
+    if (matches.at(-1) !== node) matches.push(node);
+  }
+  for (let index = 0; index < nodes.length; index++) {
+    const node = nodes[index];
+    ranges.set(node, { start: index, end: index });
+    if (!index) continue;
+    indexName((node.rawTagName || '').toLowerCase(), node);
+    for (const name of node.getAttribute('class')?.match(/\S+/g) ?? []) indexName('.' + name, node);
+  }
+
   for (let index = nodes.length - 1; index >= 0; index--) {
     const range = ranges.get(nodes[index])!;
     for (const child of nodes[index].childNodes) {
@@ -343,15 +373,19 @@ function nodeSeekElementIndex(root: HTMLElement) {
     }
   }
   const position = (node: HTMLElement) => ranges.get(node)!.start;
-  const selections = new Map<string, HTMLElement[]>();
   const selected = (selector: string) => {
-    let candidates = selections.get(selector);
-    if (!candidates) {
-      candidates = root.querySelectorAll(selector);
-      selections.set(selector, candidates);
+    if (selections[selector]) return selections[selector];
+    // When several alternatives occur, the CSS matcher preserves their joint document order.
+    if (/^\.?[\w-]+(?:, \.?[\w-]+)*$/.test(selector)) {
+      const groups = selector
+        .split(', ')
+        .map((name) => selections[name])
+        .filter((group) => group?.length);
+      if (groups.length < 2) return (selections[selector] = groups[0] ?? []);
     }
-    return candidates;
+    return (selections[selector] = root.querySelectorAll(selector));
   };
+
   const first = (candidates: readonly HTMLElement[], form: HTMLElement) => {
     const range = ranges.get(form)!;
     const candidate = candidates[nodeSeekPollLowerBound(candidates, range.start + 1, position)];
@@ -364,105 +398,53 @@ function nodeSeekElementIndex(root: HTMLElement) {
       nodeSeekPollLowerBound(candidates, range.end + 1, position)
     );
   };
-  const textValues = new Map<HTMLElement, string>();
-  const htmlValues = new Map<HTMLElement, string>();
-  const text = (node: HTMLElement | null | undefined) => {
-    if (!node) return '';
-    let value = textValues.get(node);
-    if (value === undefined) {
-      value = elementText(node);
-      textValues.set(node, value);
-    }
-    return value;
-  };
-  const html = (node: HTMLElement | null | undefined) => {
-    if (!node) return '';
-    let value = htmlValues.get(node);
-    if (value === undefined) {
-      value = node.innerHTML;
-      htmlValues.set(node, value);
-    }
-    return value;
-  };
-  const scoped = new Map<string, (scope: HTMLElement) => HTMLElement | undefined>();
-  // A descendant selector requires its qualifying ancestor inside the row, not merely elsewhere in the document.
-  // The maximum ancestor position skips nonmatching overlaps without rescanning each nested row's candidates.
-  function scopedFirst(key: string, candidates: HTMLElement[], ancestorSelector: string, selfSelector = '') {
-    let find = scoped.get(key);
-    if (find) return find;
-    if (!candidates.length) {
-      find = () => undefined;
-      scoped.set(key, find);
-      return find;
-    }
-    const ancestors = new Set(selected(ancestorSelector));
-    const self = new Set(selfSelector ? selected(selfSelector) : []);
-    const nearest = new Map<Node, number>();
-    for (const node of nodes) {
-      const parent = node.parentNode;
-      nearest.set(node, ancestors.has(node) ? position(node) : parent ? (nearest.get(parent) ?? -1) : -1);
-    }
-    let size = 1;
-    while (size < candidates.length) size *= 2;
-    const maximum = new Float64Array(size * 2).fill(-1);
-    candidates.forEach((node, index) => {
-      const parent = node.parentNode;
-      maximum[size + index] = self.has(node) ? Infinity : parent ? (nearest.get(parent) ?? -1) : -1;
-    });
-    for (let index = size - 1; index > 0; index--)
-      maximum[index] = Math.max(maximum[index * 2], maximum[index * 2 + 1]);
-    function search(
-      index: number,
-      start: number,
-      end: number,
-      from: number,
-      to: number,
-      scopeStart: number
-    ): HTMLElement | undefined {
-      if (end <= from || start >= to || maximum[index] <= scopeStart) return undefined;
-      if (end - start === 1) return candidates[start];
-      const middle = (start + end) >>> 1;
-      return (
-        search(index * 2, start, middle, from, to, scopeStart) ||
-        search(index * 2 + 1, middle, end, from, to, scopeStart)
-      );
-    }
-    find = (scope) => {
-      const range = ranges.get(scope)!;
-      return search(
-        1,
-        0,
-        size,
-        nodeSeekPollLowerBound(candidates, range.start + 1, position),
-        nodeSeekPollLowerBound(candidates, range.end + 1, position),
-        range.start
-      );
+  function cachedText(read: (node: HTMLElement) => string) {
+    const values = new Map<HTMLElement, string>();
+    return (node: HTMLElement | null | undefined) => {
+      if (!node) return '';
+      let value = values.get(node);
+      if (value === undefined) {
+        value = read(node);
+        values.set(node, value);
+      }
+      return value;
     };
-    scoped.set(key, find);
-    return find;
   }
-  let authors: HTMLElement[] | undefined;
-  const menuHaystacks = new Map<HTMLElement, string>();
-  const reactionCandidates = new Map<string, HTMLElement[]>();
-  const labels = new Map<string, HTMLElement[]>();
-  let labelsReady = false;
-  function prepareLabels() {
-    if (labelsReady) return;
-    labelsReady = true;
-    for (const label of selected('label')) {
-      const inputId = label.getAttribute('for');
-      if (inputId !== undefined) {
-        const candidates = labels.get(inputId) || [];
-        candidates.push(label);
-        labels.set(inputId, candidates);
+  const text = cachedText(elementText);
+  const html = cachedText((node) => node.innerHTML);
+  const menuText = cachedText((item) =>
+    [item.getAttribute('title'), item.getAttribute('aria-label'), item.getAttribute('class'), html(item)]
+      .join(' ')
+      .toLowerCase()
+  );
+
+  // The qualifying ancestor must be inside the row. In document order the first
+  // candidate wins for every enclosing row, so each scope is filled at most once.
+  function scopedFirst(candidates: HTMLElement[], ancestor: string, self?: string) {
+    const matches = new Map<HTMLElement, HTMLElement>();
+    if (!candidates.length) return matches;
+    const closest = createClosestElementLookup(selected(ancestor));
+    const direct = self && new Set(selected(self));
+    for (const candidate of candidates) {
+      if (!candidate.parentNode) continue;
+      const anchor = direct && direct.has(candidate) ? candidate : closest(candidate.parentNode);
+      for (let scope = anchor?.parentNode; scope && !matches.has(scope); scope = scope.parentNode) {
+        matches.set(scope, candidate);
       }
     }
+    return matches;
   }
+
+  let authors: HTMLElement[] | undefined;
+  let avatars: Map<HTMLElement, HTMLElement> | undefined;
+  const reactions = new Map<keyof typeof reactionKeywords, Map<HTMLElement, HTMLElement>>();
+  let labels: Map<string, HTMLElement[]> | undefined;
   let hiddenIds: HTMLElement[] | undefined;
   return {
     nodes,
-    first(selector: string, form: HTMLElement) {
-      return first(selected(selector), form);
+    ranges,
+    first(selector: string, scope: HTMLElement | null | undefined) {
+      return scope ? first(selected(selector), scope) : undefined;
     },
     all(selector: string, scope: HTMLElement) {
       return all(selected(selector), scope);
@@ -474,39 +456,49 @@ function nodeSeekElementIndex(root: HTMLElement) {
       return text(first(authors, scope));
     },
     avatar(scope: HTMLElement) {
-      return scopedFirst(
-        'avatar',
+      if (!selections.img?.length) return undefined;
+      avatars ??= scopedFirst(
         selected('.comment-author img, .reply-author img, a[href*="/space/"] img, img.avatar'),
         '.comment-author, .reply-author, a[href*="/space/"]',
         'img.avatar'
-      )(scope);
+      );
+      return avatars.get(scope);
     },
-    reaction(keywords: string[], scope: HTMLElement) {
-      const key = keywords.join('|');
-      let candidates = reactionCandidates.get(key);
-      if (!candidates) {
-        candidates = selected('.comment-menu .menu-item').filter((item) => {
-          let haystack = menuHaystacks.get(item);
-          if (haystack === undefined) {
-            haystack = [
-              item.getAttribute('title'),
-              item.getAttribute('aria-label'),
-              item.getAttribute('class'),
-              html(item)
-            ]
-              .join(' ')
-              .toLowerCase();
-            menuHaystacks.set(item, haystack);
-          }
-          return keywords.some((keyword) => haystack.includes(keyword.toLowerCase()));
+    reaction(kind: keyof typeof reactionKeywords, scope: HTMLElement | null) {
+      if (!scope || !selections['.comment-menu']?.length) return {};
+      let matches = reactions.get(kind);
+      if (!matches) {
+        const candidates = selected('.comment-menu .menu-item').filter((item) => {
+          const description = menuText(item);
+          return reactionKeywords[kind].some((keyword) => description.includes(keyword));
         });
-        reactionCandidates.set(key, candidates);
+        matches = scopedFirst(candidates, '.comment-menu');
+        reactions.set(kind, matches);
       }
-      return scopedFirst('reaction:' + key, candidates, '.comment-menu')(scope);
+      const item = matches.get(scope);
+      if (!item) return {};
+      const count = optionalInteger(
+        text(first(selected('span'), item)) ||
+          item.getAttribute('data-count') ||
+          item.getAttribute('title') ||
+          text(item)
+      );
+      const clicked = item.getAttribute('class')?.split(/\s+/).includes('clicked') || undefined;
+      return { count, clicked };
     },
     label(inputId: string, form: HTMLElement) {
-      prepareLabels();
-      return inputId ? first(labels.get(inputId) || [], form) : undefined;
+      if (!inputId) return undefined;
+      if (!labels) {
+        labels = new Map();
+        for (const label of selected('label')) {
+          const id = label.getAttribute('for');
+          if (!id) continue;
+          const candidates = labels.get(id) || [];
+          candidates.push(label);
+          labels.set(id, candidates);
+        }
+      }
+      return first(labels.get(inputId) || [], form);
     },
     hiddenId(form: HTMLElement) {
       hiddenIds ||= selected('input[type="hidden"]').filter(
@@ -517,12 +509,7 @@ function nodeSeekElementIndex(root: HTMLElement) {
       return first(hiddenIds, form);
     },
     inputs(form: HTMLElement) {
-      const candidates = selected('input[type="radio"], input[type="checkbox"]');
-      const range = ranges.get(form)!;
-      return candidates.slice(
-        nodeSeekPollLowerBound(candidates, range.start + 1, position),
-        nodeSeekPollLowerBound(candidates, range.end + 1, position)
-      );
+      return all(selected('input[type="radio"], input[type="checkbox"]'), form);
     }
   };
 }
@@ -767,12 +754,14 @@ export function normalizeReplies(
   {
     skipFirst,
     floorOffset = 0,
+    prepareLimit = Infinity,
     contentOverrides = [],
     skipUnmatchedContent = false,
     lockedForEdit = false
   }: {
     skipFirst: boolean;
     floorOffset?: number;
+    prepareLimit?: number;
     contentOverrides?: readonly Reply[];
     skipUnmatchedContent?: boolean;
     lockedForEdit?: boolean;
@@ -790,7 +779,7 @@ export function normalizeReplies(
     if (!isRecord(comment)) continue;
     const poster = isRecord(comment.poster) ? comment.poster : {};
     const authorId = nodeSeekEmbeddedUserId(poster);
-    const authorUrl = absoluteUrl(poster.profile, BASE_URL) || (authorId ? nodeSeekSpaceUrl(authorId) : undefined);
+    const authorUrl = authorLink(poster.profile) || (authorId ? nodeSeekSpaceUrl(authorId) : undefined);
     const authorLevelLabel = nodeSeekRoleLabel(poster);
     const rawMarkdown = typeof comment.markdown === 'string' ? comment.markdown : '';
     const contentMarkdown = nodeSeekEditableMarkdown(rawMarkdown, comment.content);
@@ -801,7 +790,8 @@ export function normalizeReplies(
       (commentId ? overridesByCommentId.get(commentId) : undefined) ||
       (!commentId || !onSameFloor?.commentId ? onSameFloor : undefined);
     const renderedBody = nodeSeekReplyHasBody(contentOverride);
-    const skipContent = skipUnmatchedContent && !contentOverride;
+    // Keep validating off-page authors, times and reactions. Only defer their HTML and signature.
+    const skipContent = replies.length >= prepareLimit || (skipUnmatchedContent && !contentOverride);
     const preparedContent = renderedBody
       ? contentOverride?.preparedContent
       : skipContent
@@ -813,7 +803,7 @@ export function normalizeReplies(
     const signatureHtml = contentOverride?.signatureHtml || preparedSignature?.contentHtml;
     replies.push({
       author: String(poster.name || ''),
-      authorAvatar: absoluteUrl(poster.avatar, BASE_URL),
+      authorAvatar: authorLink(poster.avatar),
       authorId: authorId || undefined,
       authorUrl,
       ...(authorLevelLabel ? { authorLevelLabel } : {}),
@@ -875,6 +865,7 @@ export function normalizePostData(
         : undefined;
   const allReplies = normalizeReplies(comments, {
     skipFirst: true,
+    prepareLimit: replyLimit < 0 ? Infinity : replyLimit,
     contentOverrides: rendered?.replies,
     skipUnmatchedContent: Boolean(rendered?.replies.length),
     lockedForEdit
@@ -898,15 +889,14 @@ export function normalizePostData(
         undefined;
   const accessRequirement = accessRequirementFromObject(data);
   const authorId = nodeSeekEmbeddedUserId(op) || nodeSeekEmbeddedUserId(poster);
-  const authorUrl =
-    absoluteUrl(op.profile || poster.profile, BASE_URL) || (authorId ? nodeSeekSpaceUrl(authorId) : undefined);
+  const authorUrl = authorLink(op.profile || poster.profile) || (authorId ? nodeSeekSpaceUrl(authorId) : undefined);
   const authorLevelLabel = nodeSeekRoleLabel(poster) || nodeSeekRoleLabel(op);
   return {
     source: 'nodeseek',
     id,
     title: String(data.title || ''),
     author: String(op.name || poster.name || ''),
-    authorAvatar: absoluteUrl(op.avatar || poster.avatar, BASE_URL),
+    authorAvatar: authorLink(op.avatar || poster.avatar),
     authorId: authorId || undefined,
     authorUrl,
     ...(authorLevelLabel ? { authorLevelLabel } : {}),
@@ -1055,11 +1045,11 @@ export function mergeRenderedNodeSeekTopic(rendered: TopicDetail, embedded?: Top
   };
 }
 
-function renderedNodeSeekTime(element: ReturnType<ReturnType<typeof parseHtml>['querySelector']>) {
+function renderedNodeSeekTime(element: HTMLElement | null | undefined) {
   return toIsoString(element?.getAttribute('datetime') || element?.getAttribute('title') || elementText(element));
 }
 
-function renderedNodeSeekCommentId(element: ReturnType<ReturnType<typeof parseHtml>['querySelectorAll']>[number]) {
+function renderedNodeSeekCommentId(element: HTMLElement) {
   const dataCommentId = nodeSeekPositiveId(element.getAttribute('data-comment-id'));
   if (dataCommentId) {
     return dataCommentId;
@@ -1070,47 +1060,29 @@ function renderedNodeSeekCommentId(element: ReturnType<ReturnType<typeof parseHt
 
 type NodeSeekElementIndex = ReturnType<typeof nodeSeekElementIndex>;
 
-function renderedNodeSeekFirst(
-  element: HTMLElement | null | undefined,
-  selector: string,
-  elements: NodeSeekElementIndex
-) {
-  return element ? elements.first(selector, element) || null : null;
-}
-
-function renderedNodeSeekAll(
-  element: HTMLElement | null | undefined,
-  selector: string,
-  elements: NodeSeekElementIndex
-) {
-  return element ? elements.all(selector, element) : [];
-}
-
-function renderedNodeSeekAuthor(element: HTMLElement | null | undefined, elements: NodeSeekElementIndex) {
-  if (!element) {
-    return '';
-  }
+function renderedNodeSeekAuthor(element: HTMLElement, elements: NodeSeekElementIndex) {
   return (
-    elements.text(renderedNodeSeekFirst(element, '.author-name', elements)) ||
-    elements.text(renderedNodeSeekFirst(element, '.comment-author', elements)) ||
-    elements.text(renderedNodeSeekFirst(element, '.reply-author', elements)) ||
-    elements.author(element) ||
-    ''
+    elements.text(elements.first('.author-name', element)) ||
+    elements.text(elements.first('.comment-author', element)) ||
+    elements.text(elements.first('.reply-author', element)) ||
+    elements.author(element)
   );
 }
 
-function renderedNodeSeekAvatar(element: HTMLElement | null | undefined, elements: NodeSeekElementIndex) {
-  if (!element) {
-    return undefined;
-  }
-  return absoluteUrl(elements.avatar(element)?.getAttribute('src'), BASE_URL);
+function renderedNodeSeekAuthorFields(element: HTMLElement, elements: NodeSeekElementIndex) {
+  const href = elements.first('a[href*="/space/"]', element)?.getAttribute('href') || '';
+  const authorLevelLabel = renderedNodeSeekRoleLabel(element, elements);
+  return {
+    author: renderedNodeSeekAuthor(element, elements),
+    authorAvatar: authorLink(elements.avatar(element)?.getAttribute('src')),
+    authorId: href.match(/\/space\/(\d+)/)?.[1],
+    authorUrl: href ? authorLink(href) : undefined,
+    ...(authorLevelLabel ? { authorLevelLabel } : {})
+  };
 }
 
-function renderedNodeSeekFloor(
-  element: ReturnType<ReturnType<typeof parseHtml>['querySelectorAll']>[number],
-  elements: NodeSeekElementIndex
-) {
-  const linkFloor = parsePositiveInteger(elements.text(renderedNodeSeekFirst(element, '.floor-link', elements)));
+function renderedNodeSeekFloor(element: HTMLElement, elements: NodeSeekElementIndex) {
+  const linkFloor = parsePositiveInteger(elements.text(elements.first('.floor-link', element)));
   if (linkFloor) {
     return linkFloor;
   }
@@ -1118,63 +1090,39 @@ function renderedNodeSeekFloor(
   return /^\d+$/.test(id) ? Number(id) : undefined;
 }
 
-function renderedNodeSeekReactionItem(
-  element: HTMLElement | null | undefined,
-  keywords: string[],
-  elements: NodeSeekElementIndex
-) {
-  return element ? elements.reaction(keywords, element) || null : null;
+function renderedNodeSeekReactions(element: HTMLElement | null, elements: NodeSeekElementIndex) {
+  const upvote = elements.reaction('upvote', element);
+  const like = elements.reaction('like', element);
+  const dislike = elements.reaction('dislike', element);
+  return {
+    upvoteCount: upvote.count,
+    likeCount: like.count,
+    dislikeCount: dislike.count,
+    upvoted: upvote.clicked,
+    liked: like.clicked,
+    disliked: dislike.clicked
+  };
 }
 
-function renderedNodeSeekReactionCount(
-  element: HTMLElement | null | undefined,
-  keywords: string[],
-  elements: NodeSeekElementIndex
-) {
-  const item = renderedNodeSeekReactionItem(element, keywords, elements);
-  if (!item) {
-    return undefined;
-  }
-  return optionalInteger(
-    elements.text(renderedNodeSeekFirst(item, 'span', elements)) ||
-      item.getAttribute('data-count') ||
-      item.getAttribute('title') ||
-      elements.text(item)
-  );
-}
-
-function renderedNodeSeekReactionClicked(
-  element: HTMLElement | null | undefined,
-  keywords: string[],
-  elements: NodeSeekElementIndex
-) {
-  const item = renderedNodeSeekReactionItem(element, keywords, elements);
-  return item
-    ? String(item.getAttribute('class') || '')
-        .split(/\s+/)
-        .includes('clicked') || undefined
-    : undefined;
-}
-
-function renderedNodeSeekSignature(element: HTMLElement | null | undefined, elements: NodeSeekElementIndex) {
-  const signature = renderedNodeSeekFirst(element, '.signature, .post-signature, .content-signature', elements);
+function renderedNodeSeekSignature(element: HTMLElement, elements: NodeSeekElementIndex) {
+  const signature = elements.first('.signature, .post-signature, .content-signature', element);
   const html = elements.html(signature);
   return html ? prepareNodeSeekForumContent(html, { role: 'signature' }) : undefined;
 }
 
-function renderedNodeSeekIsOp(element: HTMLElement | null | undefined, elements: NodeSeekElementIndex) {
+function renderedNodeSeekIsOp(element: HTMLElement, elements: NodeSeekElementIndex) {
   return (
     Boolean(
-      renderedNodeSeekFirst(element, '.is-poster, .poster-badge', elements) ||
-      elements.text(renderedNodeSeekFirst(element, '.role-tag', elements)).trim() === '楼主'
+      elements.first('.is-poster, .poster-badge', element) ||
+      elements.text(elements.first('.role-tag', element)).trim() === '楼主'
     ) || undefined
   );
 }
 
-function renderedNodeSeekRoleLabel(element: HTMLElement | null | undefined, elements: NodeSeekElementIndex) {
-  const authorInfo =
-    renderedNodeSeekFirst(element, '.author-info, .post-info, .comment-author, .reply-author', elements) || element;
-  const labels = renderedNodeSeekAll(authorInfo, '.role-tag, .nsk-badge', elements)
+function renderedNodeSeekRoleLabel(element: HTMLElement, elements: NodeSeekElementIndex) {
+  const authorInfo = elements.first('.author-info, .post-info, .comment-author, .reply-author', element) || element;
+  const labels = elements
+    .all('.role-tag, .nsk-badge', authorInfo)
     .filter(
       (badge) =>
         !String(badge.getAttribute('class') || '')
@@ -1209,52 +1157,39 @@ function nodeSeekRenderedTitle(root: ReturnType<typeof parseHtml>, restrictedNot
   return restrictedNotice ? '受限帖子' : title;
 }
 
-function nodeSeekRestrictedNotice(root: ReturnType<typeof parseHtml>, nodes: readonly HTMLElement[]) {
-  const textIndex = createForumTextIndex(root, new Set(root.querySelectorAll('script, style')));
-  const facts = new Map<Node, { start: number; end: number; media: boolean }>();
-  const mediaTags = new Set(['img', 'video', 'pre', 'code']);
-  for (let index = nodes.length - 1; index >= 0; index--) {
-    const node = nodes[index];
-    const fact = { start: index, end: index, media: mediaTags.has(String(node.rawTagName || '').toLowerCase()) };
-    for (const child of node.childNodes) {
-      const childFact = facts.get(child);
-      fact.media ||= childFact?.media === true;
-      fact.end = Math.max(fact.end, childFact?.end ?? index);
-    }
-    facts.set(node, fact);
-  }
-  const text = (node: HTMLElement | null | undefined) => {
-    const segment = node && textIndex.range(node)[0];
-    return segment ? segment.tape.text.slice(segment.start, segment.end).replace(/\s+/g, ' ').trim() : '';
-  };
-  const restricted = root.querySelector('.restricted-post') || root.querySelector('.post-restricted');
-  const restrictedText = text(restricted);
+function nodeSeekRestrictedNotice(root: HTMLElement, elements: NodeSeekElementIndex) {
+  const { nodes, ranges } = elements;
+  const textIndex = createForumTextIndex(undefined, new Set(elements.all('script, style', root)));
+  const text = (segment?: ForumTextSegment) =>
+    segment ? segment.tape.text.slice(segment.start, segment.end).replace(/\s+/g, ' ').trim() : '';
+  const restricted = elements.first('.restricted-post', root) || elements.first('.post-restricted', root);
+  const restrictedText = restricted ? text(textIndex.range(restricted)[0]) : '';
   if (accessRequirementFromPlainText(restrictedText)) return restrictedText;
   const readableContent = root
     .querySelectorAll('.post-content, .comment-content, .reply-content, .content-item .content')
-    .some((node) => textIndex.hasText(node) || node.childNodes.some((child) => facts.get(child)?.media));
+    .some((node) => textIndex.hasText(node) || elements.first('img, video, pre, code', node));
   if (readableContent) return '';
   function findNotice(candidates: HTMLElement[], minLength = 0) {
     const negatives: { through: number; segment: ForumTextSegment }[] = [];
     for (const node of candidates) {
-      const fact = facts.get(node)!;
+      const fact = ranges.get(node)!;
       while (negatives.length && negatives[negatives.length - 1].through < fact.start) negatives.pop();
       const segment = textIndex.range(node)[0];
       if (!segment) continue;
       const negative = negatives[negatives.length - 1]?.segment;
       if (negative?.tape === segment.tape && segment.start >= negative.start && segment.end <= negative.end) continue;
-      const value = text(node);
+      const value = text(segment);
       if (value.length >= minLength && accessRequirementFromPlainText(value)) return value;
       // DOM order controls lifetime; only a subrange of the same negative text snapshot can be skipped.
       negatives.push({ through: fact.end, segment });
     }
     return '';
   }
-  const explicitText = findNotice(root.querySelectorAll('.empty-state, .notice, .alert'));
+  const explicitText = findNotice(elements.all('.empty-state, .notice, .alert', root));
   if (explicitText) return explicitText;
   if (!root.querySelector('#nsk-body')) return '';
   const bodyLeft = root.querySelector('#nsk-body-left') || root.querySelector('#nsk-body');
-  const bodyRange = bodyLeft && facts.get(bodyLeft);
+  const bodyRange = bodyLeft && ranges.get(bodyLeft);
   return findNotice(
     (bodyRange ? nodes.slice(bodyRange.start + 1, bodyRange.end + 1) : []).filter(
       (node) => !['script', 'style', 'svg'].includes(String(node.rawTagName || '').toLowerCase())
@@ -1267,14 +1202,15 @@ export function parseRenderedNodeSeekTopicHtml(
   document: NodeSeekPageDocument,
   id: string,
   replyLimit = 30,
-  page = 1
+  page = 1,
+  linkedLastPage?: number
 ): TopicDetail | null {
   const { html, root } = document;
-  const firstContentItem = root.querySelector('.content-item');
+  const elements = nodeSeekElementIndex(root);
+  const firstContentItem = elements.first('.content-item', root) ?? null;
   const contentRows = root.querySelectorAll(
     '.content-item, .comment-item, .comment-list > li, .comments > li, [id^="comment-"]'
   );
-  const elements = nodeSeekElementIndex(root);
   const firstContentItemIsReplyContainer = String(firstContentItem?.rawTagName || '').toLowerCase() === 'li';
   const identifiedFirstReply = Boolean(
     page > 1 &&
@@ -1284,11 +1220,7 @@ export function parseRenderedNodeSeekTopicHtml(
       (firstContentItemIsReplyContainer &&
         (renderedNodeSeekAuthor(firstContentItem, elements) ||
           hasRenderableHtmlContent(
-            renderedNodeSeekFirst(
-              firstContentItem,
-              '.post-content, .comment-content, .reply-content, .content',
-              elements
-            )?.innerHTML
+            elements.first('.post-content, .comment-content, .reply-content, .content', firstContentItem)?.innerHTML
           ))))
   );
   const markdownByCommentId = new Map<number, unknown>();
@@ -1330,37 +1262,16 @@ export function parseRenderedNodeSeekTopicHtml(
     const floor = sourceFloor(row);
     return floor === undefined ? undefined : markdownByFloor.get(floor);
   };
-  const restrictedNotice = nodeSeekRestrictedNotice(root, elements.nodes);
+  const restrictedNotice = nodeSeekRestrictedNotice(root, elements);
   let contentElement =
-    firstContentItem?.querySelector('.post-content') || firstContentItem?.querySelector('.content') || null;
+    elements.first('.post-content', firstContentItem) || elements.first('.content', firstContentItem) || null;
   if (!contentElement) {
-    const contents = root.querySelectorAll('.post-content');
-    const ancestors = new Map<HTMLElement, { article: boolean; detail: boolean }>();
-    function contextFor(node: HTMLElement) {
-      const pending: HTMLElement[] = [];
-      let current: HTMLElement | null = node;
-      while (current && !ancestors.has(current)) {
-        pending.push(current);
-        current = current.parentNode;
-      }
-      let context = (current && ancestors.get(current)) || { article: false, detail: false };
-      while (pending.length) {
-        const parent = pending.pop()!;
-        context = {
-          article: context.article || String(parent.rawTagName || '').toLowerCase() === 'article',
-          detail:
-            context.detail ||
-            String(parent.getAttribute('class') || '')
-              .split(/\s+/)
-              .includes('post-detail')
-        };
-        ancestors.set(parent, context);
-      }
-      return context;
-    }
+    const contents = elements.all('.post-content', root);
+    const article = createClosestElementLookup('article');
+    const detail = createClosestElementLookup('.post-detail');
     contentElement =
-      contents.find((node) => node.parentNode && contextFor(node.parentNode).article) ||
-      contents.find((node) => node.parentNode && contextFor(node.parentNode).detail) ||
+      contents.find((node) => node.parentNode && article(node.parentNode)) ||
+      contents.find((node) => node.parentNode && detail(node.parentNode)) ||
       contents[0] ||
       null;
   }
@@ -1412,80 +1323,53 @@ export function parseRenderedNodeSeekTopicHtml(
     renderedContentHtml ? renderedPolls.html : contentHtml,
     sourceMarkdownFor(firstContentItem)
   );
+  const replyBody = (row: HTMLElement) =>
+    elements.first('.post-content, .comment-content, .reply-content, .content', row);
   const replyRows = contentRows.filter((row) => {
     if (row === firstContentItem && !identifiedFirstReply) return false;
-    const replyContent = renderedNodeSeekFirst(
-      row,
-      '.post-content, .comment-content, .reply-content, .content',
-      elements
-    );
     return Boolean(
       renderedNodeSeekCommentId(row) ||
       renderedNodeSeekFloor(row, elements) ||
       renderedNodeSeekAuthor(row, elements) ||
-      hasRenderableHtmlContent(replyContent?.innerHTML)
+      hasRenderableHtmlContent(elements.html(replyBody(row)))
     );
   });
-  const allReplies = replyRows.map((row) => {
-    const replyContent = renderedNodeSeekFirst(
-      row,
-      '.post-content, .comment-content, .reply-content, .content',
-      elements
-    );
+  const hasLocalRemainder = replyRows.length > replyLimit;
+  const replies = replyRows.slice(0, replyLimit).map((row) => {
     const preparedContent = prepareNodeSeekForumContent(
-      nodeSeekTerminalSourceHtml(elements.html(replyContent), sourceMarkdownFor(row)),
+      nodeSeekTerminalSourceHtml(elements.html(replyBody(row)), sourceMarkdownFor(row)),
       { role: 'reply' }
     );
     const preparedSignature = renderedNodeSeekSignature(row, elements);
-    const authorHref = renderedNodeSeekFirst(row, 'a[href*="/space/"]', elements)?.getAttribute('href') || '';
-    const authorId = authorHref.match(/\/space\/(\d+)/)?.[1];
-    const authorLevelLabel = renderedNodeSeekRoleLabel(row, elements);
     return {
-      author: renderedNodeSeekAuthor(row, elements),
-      authorAvatar: renderedNodeSeekAvatar(row, elements),
-      authorId,
-      authorUrl: authorHref ? absoluteUrl(authorHref, BASE_URL) : undefined,
-      ...(authorLevelLabel ? { authorLevelLabel } : {}),
+      ...renderedNodeSeekAuthorFields(row, elements),
       contentHtml: preparedContent.contentHtml,
       preparedContent,
-      createdAt: renderedNodeSeekTime(renderedNodeSeekFirst(row, 'time', elements)) || '',
+      createdAt: renderedNodeSeekTime(elements.first('time', row)) || '',
       floor: renderedNodeSeekFloor(row, elements),
       commentId: renderedNodeSeekCommentId(row),
-      upvoteCount: renderedNodeSeekReactionCount(row, ['点赞', 'good-one', 'upvote'], elements),
-      likeCount: renderedNodeSeekReactionCount(row, ['加鸡腿', 'chicken-leg'], elements),
-      dislikeCount: renderedNodeSeekReactionCount(row, ['反对', 'bad-one', 'oppose', 'dislike'], elements),
-      upvoted: renderedNodeSeekReactionClicked(row, ['点赞', 'good-one', 'upvote'], elements),
-      liked: renderedNodeSeekReactionClicked(row, ['加鸡腿', 'chicken-leg'], elements),
-      disliked: renderedNodeSeekReactionClicked(row, ['反对', 'bad-one', 'oppose', 'dislike'], elements),
+      ...renderedNodeSeekReactions(row, elements),
       isOp: renderedNodeSeekIsOp(row, elements),
-      hot: Boolean(renderedNodeSeekFirst(row, '.hot-badge', elements)) || undefined,
-      pinned: Boolean(renderedNodeSeekFirst(row, '.pined-badge, .pinned-badge, .pin-badge', elements)) || undefined,
+      hot: Boolean(elements.first('.hot-badge', row)) || undefined,
+      pinned: Boolean(elements.first('.pined-badge, .pinned-badge, .pin-badge', row)) || undefined,
       signatureHtml: preparedSignature?.contentHtml,
       ...(preparedSignature ? { preparedSignature } : {})
     };
   });
-  const replies = allReplies.slice(0, replyLimit);
   const finalPage = Math.max(
-    lastNodeSeekPostPage(document, id, page),
+    linkedLastPage ?? lastNodeSeekPostPage(document, id, page),
     isRecord(postData) ? (nodeSeekEmbeddedPostPageCount(postData) ?? page) : page
   );
   const declaredCount = isRecord(postData) ? nodeSeekExplicitReplyCount(postData) : undefined;
   const lastReplyAt =
-    finalPage === page && (page > 1 || declaredCount === undefined || declaredCount === allReplies.length)
-      ? allReplies.at(-1)?.createdAt || undefined
+    finalPage === page && (page > 1 || declaredCount === undefined || declaredCount === replyRows.length)
+      ? renderedNodeSeekTime(elements.first('time', replyRows.at(-1))) || undefined
       : undefined;
-  const authorHref = renderedNodeSeekFirst(authorContainer, 'a[href*="/space/"]', elements)?.getAttribute('href') || '';
-  const authorId = authorHref.match(/\/space\/(\d+)/)?.[1];
-  const authorLevelLabel = renderedNodeSeekRoleLabel(authorContainer, elements);
   return {
     source: 'nodeseek',
     id,
     title,
-    author: renderedNodeSeekAuthor(authorContainer, elements),
-    authorAvatar: renderedNodeSeekAvatar(authorContainer, elements),
-    authorId,
-    authorUrl: authorHref ? absoluteUrl(authorHref, BASE_URL) : undefined,
-    ...(authorLevelLabel ? { authorLevelLabel } : {}),
+    ...renderedNodeSeekAuthorFields(authorContainer, elements),
     categoryId: categoryHref.match(/\/categories\/([^/?#]+)/)?.[1],
     category: elementText(categoryLink) || undefined,
     url: nodeSeekTopicUrl(id),
@@ -1496,20 +1380,11 @@ export function parseRenderedNodeSeekTopicHtml(
     ...(renderedPolls.polls ? { polls: renderedPolls.polls } : {}),
     ...(accessRequirement ? { accessRequirement } : {}),
     commentId: firstContentItem ? renderedNodeSeekCommentId(firstContentItem) : undefined,
-    upvoteCount: renderedNodeSeekReactionCount(firstContentItem, ['点赞', 'good-one', 'upvote'], elements),
-    likeCount: renderedNodeSeekReactionCount(firstContentItem, ['加鸡腿', 'chicken-leg'], elements),
-    dislikeCount: renderedNodeSeekReactionCount(firstContentItem, ['反对', 'bad-one', 'oppose', 'dislike'], elements),
-    upvoted: renderedNodeSeekReactionClicked(firstContentItem, ['点赞', 'good-one', 'upvote'], elements),
-    liked: renderedNodeSeekReactionClicked(firstContentItem, ['加鸡腿', 'chicken-leg'], elements),
-    disliked: renderedNodeSeekReactionClicked(firstContentItem, ['反对', 'bad-one', 'oppose', 'dislike'], elements),
-    collectionCount: renderedNodeSeekReactionCount(
-      firstContentItem,
-      ['收藏', 'star', 'favorite', 'collect', 'bookmark'],
-      elements
-    ),
+    ...renderedNodeSeekReactions(firstContentItem, elements),
+    collectionCount: elements.reaction('collection', firstContentItem).count,
     replies,
-    replyHasMore: allReplies.length > replyLimit,
-    replyNextPage: allReplies.length > replyLimit ? 1 : null,
-    replyNextOffset: allReplies.length > replyLimit ? replies.length : null
+    replyHasMore: hasLocalRemainder,
+    replyNextPage: hasLocalRemainder ? 1 : null,
+    replyNextOffset: hasLocalRemainder ? replies.length : null
   };
 }

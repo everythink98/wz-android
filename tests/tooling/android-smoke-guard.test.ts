@@ -699,12 +699,7 @@ describe('Android release evidence guards', () => {
     }
   });
 
-  it.each([
-    ['missing', ''],
-    ['duplicate', 'firstInstallTime=2026-07-26 16:51:37\nfirstInstallTime=2026-08-20 12:00:00\n'],
-    ['changed', 'firstInstallTime=2026-08-20 12:00:00\n'],
-    ['unreadable', new Error('raw-dumpsys-payload')]
-  ])('prioritizes %s firstInstallTime over replacement install failure', (_, postInstallOutput) => {
+  function runReplacementAttempt(install: 'success' | 'failure', postInstallOutput: string | Error) {
     const events: string[] = [];
     let packageReads = 0;
     let installCalls = 0;
@@ -712,7 +707,7 @@ describe('Android release evidence guards', () => {
       events.push(`adb:${args.join(' ')}`);
       if (args[2] === 'install') {
         installCalls += 1;
-        throw new Error('replacement install failed');
+        if (install === 'failure') throw new Error('replacement install failed');
       }
       if (args.includes('dumpsys')) {
         packageReads += 1;
@@ -739,6 +734,16 @@ describe('Android release evidence guards', () => {
       failure = error;
     }
 
+    return { failure, events, packageReads, installCalls };
+  }
+
+  it.each([
+    ['missing', ''],
+    ['duplicate', 'firstInstallTime=2026-07-26 16:51:37\nfirstInstallTime=2026-08-20 12:00:00\n'],
+    ['changed', 'firstInstallTime=2026-08-20 12:00:00\n'],
+    ['unreadable', new Error('raw-dumpsys-payload')]
+  ])('prioritizes %s firstInstallTime over replacement install failure', (_, postInstallOutput) => {
+    const { failure, events, packageReads, installCalls } = runReplacementAttempt('failure', postInstallOutput);
     expect(String(failure)).toMatch(/BLOCKED_BY_ENV.*firstInstallTime/);
     expect(String(failure)).not.toContain('replacement install failed');
     expect(String(failure)).not.toContain('raw-dumpsys-payload');
@@ -756,35 +761,7 @@ describe('Android release evidence guards', () => {
     ],
     ['unreadable', new Error('raw-post-install-payload')]
   ])('freezes after a successful replacement install when post-install identity is %s', (_, output) => {
-    const events: string[] = [];
-    let packageReads = 0;
-    let installCalls = 0;
-    const runAdbCommand = (args: string[]) => {
-      events.push(`adb:${args.join(' ')}`);
-      if (args[2] === 'install') installCalls += 1;
-      if (!args.includes('dumpsys')) return '';
-      packageReads += 1;
-      if (!installCalls) return 'firstInstallTime=2026-07-26 16:51:37\n';
-      if (output instanceof Error) throw output;
-      return output;
-    };
-    let failure: unknown;
-
-    try {
-      runApkSanity({
-        apkPath: 'candidate.apk',
-        device: { id: 'emulator-5554', name: 'WZ Pixel API 35' },
-        runAdbCommand,
-        runAgentDeviceCommand: (args: string[]) => {
-          events.push(`agent:${args.join(' ')}`);
-          return '';
-        },
-        verifySessionLog: () => undefined
-      });
-    } catch (error) {
-      failure = error;
-    }
-
+    const { failure, events, packageReads, installCalls } = runReplacementAttempt('success', output);
     expect(String(failure)).toBe(
       'Error: BLOCKED_BY_ENV：覆盖安装后无法读取 com.wz.reader 的 firstInstallTime，已停止设备变更。'
     );
@@ -796,32 +773,10 @@ describe('Android release evidence guards', () => {
   });
 
   it('reports replacement install failure after unchanged firstInstallTime', () => {
-    let packageReads = 0;
-    let installCalls = 0;
-    let failure: unknown;
-
-    try {
-      runApkSanity({
-        apkPath: 'candidate.apk',
-        device: { id: 'emulator-5554', name: 'WZ Pixel API 35' },
-        runAdbCommand: (args: string[]) => {
-          if (args[2] === 'install') {
-            installCalls += 1;
-            throw new Error('replacement install failed');
-          }
-          if (args.includes('dumpsys')) {
-            packageReads += 1;
-            return 'firstInstallTime=2026-07-26 16:51:37\n';
-          }
-          return '';
-        },
-        runAgentDeviceCommand: () => '',
-        verifySessionLog: () => undefined
-      });
-    } catch (error) {
-      failure = error;
-    }
-
+    const { failure, packageReads, installCalls } = runReplacementAttempt(
+      'failure',
+      'firstInstallTime=2026-07-26 16:51:37\n'
+    );
     expect(String(failure)).toContain('BLOCKED_BY_ENV：覆盖安装失败');
     expect(String(failure)).toContain('replacement install failed');
     expect(packageReads).toBe(3);

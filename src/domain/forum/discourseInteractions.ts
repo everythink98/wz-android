@@ -1,4 +1,4 @@
-import { findClusterBreak } from '@codemirror/state';
+import { findClusterBreak } from '@marijn/find-cluster-break';
 import type { Reply } from './models';
 import type { DiscourseEmojiUrlMap } from './discourseReactions';
 

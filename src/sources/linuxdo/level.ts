@@ -22,7 +22,8 @@ import {
   fetchWithTimeout,
   RequestCanceledError,
   REQUEST_CANCELED_MESSAGE,
-  type Fetcher
+  type Fetcher,
+  type RequestOptions
 } from '@/platform/network/request';
 import { ConnectLevelError, LINUXDO_CONNECT_HOME, parseLinuxDoConnectProgress } from './connectLevel';
 import { assertLinuxDoCurrentSession, LINUXDO_BASE_URL } from './protocol';
@@ -435,11 +436,8 @@ export async function getLinuxDoLevelProfile({
   timeoutMs,
   expectedUsername,
   isCurrent
-}: {
+}: RequestOptions & {
   userAgent?: string;
-  fetcher?: Fetcher;
-  signal?: AbortSignal;
-  timeoutMs?: number;
   expectedUsername?: string;
   isCurrent?: () => boolean;
 }): Promise<LinuxDoLevelProfile> {

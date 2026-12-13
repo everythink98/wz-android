@@ -17,10 +17,7 @@ export function createLibraryStyles(theme: ReaderTheme, settings: ReaderStyleSet
       gap: 10,
       minHeight: 44
     },
-    menuLabel: {
-      ...ui.text(theme.ink, 15),
-      fontWeight: '600'
-    },
+    menuLabel: ui.weightedText('600', theme.ink, 15),
     meta: ui.text(theme.muted, 12, 17),
 
     toolbarRow: {
@@ -93,10 +90,7 @@ export function createLibraryStyles(theme: ReaderTheme, settings: ReaderStyleSet
       paddingHorizontal: 10,
       paddingVertical: 6
     },
-    libraryInlineActionText: {
-      ...ui.text(theme.ink, 12),
-      fontWeight: '500'
-    },
+    libraryInlineActionText: ui.weightedText('500', theme.ink, 12),
     libraryActionGlyph: { width: 18, height: 18 },
     libraryIconAction: {
       alignItems: 'center',
@@ -106,8 +100,7 @@ export function createLibraryStyles(theme: ReaderTheme, settings: ReaderStyleSet
       width: 48
     },
     librarySectionTitle: {
-      ...ui.text(theme.muted, 12),
-      fontWeight: '600',
+      ...ui.weightedText('600', theme.muted, 12),
       letterSpacing: 0,
       paddingHorizontal: 16,
       paddingTop: 12,

@@ -4,7 +4,11 @@ import { assert, describe, expect, it, vi } from 'vitest';
 import { beginDiagnosticTrace, finishDiagnosticTrace, setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import type { ForumNotification, NotificationPage } from '@/domain/notifications/models';
-import { buildSourceNotificationDigest, runNotificationBackgroundWorker } from './notificationWorker';
+import {
+  buildSourceNotificationDigest,
+  runNotificationBackgroundWorker,
+  type NotificationWorkerDependencies
+} from './notificationWorker';
 import {
   clearNotificationSourceForContentDisable,
   defaultNotificationState,
@@ -87,6 +91,31 @@ function testRecord(state: NotificationState) {
   return recordNotificationDelivery;
 }
 
+type Worker = NotificationWorkerDependencies;
+
+function runNodeSeekWorker(
+  state: NotificationState,
+  {
+    network,
+    store,
+    system,
+    ...options
+  }: Partial<Omit<Worker, 'sources' | 'network' | 'store' | 'system'>> & {
+    network?: Partial<Worker['network']>;
+    store: Pick<Worker['store'], 'record'> & Partial<Worker['store']>;
+    system: Pick<Worker['system'], 'presentDigest'> & Partial<Worker['system']>;
+  }
+) {
+  return runNotificationBackgroundWorker({
+    sources: ['nodeseek'],
+    sourceAllowed,
+    ...options,
+    network: { ...nodeSeekNetwork(), ...network },
+    store: { load: async () => state, clearForContentDisable, ...store },
+    system: { permissionGranted, reconcileDigests, dismissDigest, ...system }
+  });
+}
+
 describe('background notification digest', () => {
   it.each(['failure', 'partial'] as const)(
     'rejects parser %s for delivery while preserving safe diagnostics at every level',
@@ -102,12 +131,9 @@ describe('background notification digest', () => {
       const recordedEvents = captureDiagnosticEvents();
       try {
         const parentTrace = beginDiagnosticTrace('app', 'notification-background-task');
-        const result = await runNotificationBackgroundWorker({
-          sources: ['nodeseek'],
+        const result = await runNodeSeekWorker(state, {
           parentTrace,
-          sourceAllowed,
           network: {
-            restoreProxy: async () => undefined,
             probeAccess: async () => ({ identityKey: 'nodeseek:PRIVATE_USER', userId: 'PRIVATE_USER' }),
             listPage: async () =>
               annotateSourceDiagnosticSummary(
@@ -119,8 +145,8 @@ describe('background notification digest', () => {
                 }
               )
           },
-          store: { load: async () => state, clearForContentDisable, record: testRecord(state) },
-          system: { permissionGranted, reconcileDigests, presentDigest: vi.fn(), dismissDigest }
+          store: { record: testRecord(state) },
+          system: { presentDigest: vi.fn() }
         });
         expect(result).toEqual({ status: 'success', delivered: 0, failedSources: 1, timedOut: false });
         finishDiagnosticTrace(parentTrace, 'success');
@@ -163,17 +189,12 @@ describe('background notification digest', () => {
     const record = testRecord(state);
     const events = captureDiagnosticEvents();
     try {
-      const result = await runNotificationBackgroundWorker({
-        sources: ['nodeseek'],
-        sourceAllowed,
+      const result = await runNodeSeekWorker(state, {
         network: {
-          restoreProxy: async () => undefined,
           probeAccess: async () => ({ identityKey: 'nodeseek:PRIVATE_USER', userId: 'PRIVATE_USER' }),
           listPage: async () => ({ quality: 'complete' as const, items: [item], cursor: null, hasMore: false })
         },
         store: {
-          load: async () => state,
-          clearForContentDisable,
           record: async (...args) => ({
             ...(await record(...args)),
             rollback: async () => {
@@ -182,8 +203,6 @@ describe('background notification digest', () => {
           })
         },
         system: {
-          permissionGranted,
-          reconcileDigests,
           presentDigest: async (_source, _digest, identifier) => identifier,
           dismissDigest: async () => {
             throw new Error('network PRIVATE_DISMISS');
@@ -405,25 +424,10 @@ describe('background notification digest', () => {
     const listPage = vi.fn();
     const presentDigest = vi.fn();
 
-    const result = await runNotificationBackgroundWorker({
-      sources: ['nodeseek'],
-      sourceAllowed,
-      network: {
-        restoreProxy: async () => undefined,
-        probeAccess,
-        listPage
-      },
-      store: {
-        load: async () => state,
-        record: vi.fn(),
-        clearForContentDisable
-      },
-      system: {
-        permissionGranted: async () => false,
-        reconcileDigests,
-        presentDigest,
-        dismissDigest
-      }
+    const result = await runNodeSeekWorker(state, {
+      network: { probeAccess, listPage },
+      store: { record: vi.fn() },
+      system: { permissionGranted: async () => false, presentDigest }
     });
 
     expect(result).toEqual({ status: 'success', delivered: 0, failedSources: 0, timedOut: false });
@@ -459,20 +463,11 @@ describe('background notification digest', () => {
     const state = enabledNodeSeekState();
     const probeAccess = vi.fn();
 
-    const result = await runNotificationBackgroundWorker({
-      sources: ['nodeseek'],
+    const result = await runNodeSeekWorker(state, {
       sourceAllowed: async () => false,
-      network: {
-        restoreProxy: async () => undefined,
-        probeAccess,
-        listPage: vi.fn()
-      },
-      store: {
-        load: async () => state,
-        record: vi.fn(),
-        clearForContentDisable
-      },
-      system: { permissionGranted, reconcileDigests, presentDigest: vi.fn(), dismissDigest }
+      network: { probeAccess, listPage: vi.fn() },
+      store: { record: vi.fn() },
+      system: { presentDigest: vi.fn() }
     });
 
     expect(result).toEqual({ status: 'success', delivered: 0, failedSources: 0, timedOut: false });
@@ -484,23 +479,17 @@ describe('background notification digest', () => {
     let allowed = true;
     const listPage = vi.fn();
 
-    await runNotificationBackgroundWorker({
-      sources: ['nodeseek'],
+    await runNodeSeekWorker(state, {
       sourceAllowed: async () => allowed,
       network: {
-        restoreProxy: async () => undefined,
         probeAccess: async () => {
           allowed = false;
           return { identityKey: 'nodeseek:7', userId: '7' };
         },
         listPage
       },
-      store: {
-        load: async () => state,
-        record: vi.fn(),
-        clearForContentDisable
-      },
-      system: { permissionGranted, reconcileDigests, presentDigest: vi.fn(), dismissDigest }
+      store: { record: vi.fn() },
+      system: { presentDigest: vi.fn() }
     });
 
     expect(listPage).not.toHaveBeenCalled();
@@ -521,12 +510,9 @@ describe('background notification digest', () => {
       const record = vi.fn(testRecord(state));
       const clearForContentDisable = vi.fn();
 
-      const result = await runNotificationBackgroundWorker({
-        sources: ['nodeseek'],
-        sourceAllowed,
+      const result = await runNodeSeekWorker(state, {
         privateAccessAllowed: () => accessCurrent,
         network: {
-          restoreProxy: async () => undefined,
           probeAccess: async () => {
             accessCurrent = allowed;
             return nodeSeekWorkerAccess();
@@ -535,8 +521,8 @@ describe('background notification digest', () => {
         },
         flow,
         foregroundRows: flow === 'foreground' ? foregroundRows : undefined,
-        store: { load: async () => state, clearForContentDisable, record },
-        system: { permissionGranted, reconcileDigests, presentDigest: vi.fn(), dismissDigest }
+        store: { clearForContentDisable, record },
+        system: { presentDigest: vi.fn() }
       });
 
       expect(result).toMatchObject({ status: 'success', failedSources: 0, delivered: 0 });
@@ -554,23 +540,16 @@ describe('background notification digest', () => {
     let allowed = true;
     const record = vi.fn();
 
-    await runNotificationBackgroundWorker({
-      sources: ['nodeseek'],
+    await runNodeSeekWorker(state, {
       sourceAllowed: async () => allowed,
       network: {
-        restoreProxy: async () => undefined,
-        probeAccess: nodeSeekWorkerAccess,
         listPage: async () => {
           allowed = false;
           return { quality: 'complete' as const, items: [], cursor: null, hasMore: false };
         }
       },
-      store: {
-        load: async () => state,
-        record,
-        clearForContentDisable
-      },
-      system: { permissionGranted, reconcileDigests, presentDigest: vi.fn(), dismissDigest }
+      store: { record },
+      system: { presentDigest: vi.fn() }
     });
 
     expect(record).not.toHaveBeenCalled();
@@ -622,20 +601,11 @@ describe('background notification digest', () => {
       return persist(...args);
     });
 
-    const result = await runNotificationBackgroundWorker({
-      sources: ['nodeseek'],
+    const result = await runNodeSeekWorker(state, {
       sourceAllowed: () => allowed,
-      network: {
-        restoreProxy: async () => undefined,
-        probeAccess: nodeSeekWorkerAccess,
-        listPage: async () => ({ quality: 'complete' as const, items: [], cursor: null, hasMore: false })
-      },
-      store: {
-        load: async () => state,
-        record,
-        clearForContentDisable
-      },
-      system: { permissionGranted, reconcileDigests, presentDigest: vi.fn(), dismissDigest }
+      network: { listPage: async () => ({ quality: 'complete' as const, items: [], cursor: null, hasMore: false }) },
+      store: { record },
+      system: { presentDigest: vi.fn() }
     });
 
     expect(record).toHaveBeenCalledOnce();
@@ -652,20 +622,16 @@ describe('background notification digest', () => {
     const presentDigest = vi.fn(async (_source, _digest, identifier) => identifier);
     const dismiss = vi.fn(async () => undefined);
 
-    await runNotificationBackgroundWorker({
-      sources: ['nodeseek'],
+    await runNodeSeekWorker(state, {
       sourceAllowed: async () => allowed,
-      network: nodeSeekNetwork(),
       store: {
-        load: async () => state,
         record: async (...args: Parameters<typeof atomicRecord>) => {
           const recorded = await atomicRecord(...args);
           allowed = false;
           return { ...recorded, rollback };
-        },
-        clearForContentDisable
+        }
       },
-      system: { permissionGranted, reconcileDigests, presentDigest, dismissDigest: dismiss }
+      system: { presentDigest, dismissDigest: dismiss }
     });
 
     expect(rollback).toHaveBeenCalledTimes(1);
@@ -712,18 +678,10 @@ describe('background notification digest', () => {
     const record = vi.fn(testRecord(state));
     const dismiss = vi.fn(async () => undefined);
 
-    await runNotificationBackgroundWorker({
-      sources: ['nodeseek'],
+    await runNodeSeekWorker(state, {
       sourceAllowed: async () => allowed,
-      network: nodeSeekNetwork(),
-      store: {
-        load: async () => state,
-        record,
-        clearForContentDisable
-      },
+      store: { record },
       system: {
-        permissionGranted,
-        reconcileDigests,
         presentDigest: async () => {
           allowed = false;
           return 'android-id';
@@ -753,12 +711,9 @@ describe('background notification digest', () => {
       };
     });
 
-    const operation = runNotificationBackgroundWorker({
-      sources: ['nodeseek'],
+    const operation = runNodeSeekWorker(state, {
       sourceAllowed: async () => allowed,
-      network: nodeSeekNetwork(),
       store: {
-        load: async () => state,
         record: async (...args) => {
           identifierStarted.resolve();
           await identifierFinished.promise;
@@ -767,12 +722,7 @@ describe('background notification digest', () => {
         },
         clearForContentDisable
       },
-      system: {
-        permissionGranted,
-        reconcileDigests,
-        presentDigest: async () => 'android-id',
-        dismissDigest: dismiss
-      }
+      system: { presentDigest: async () => 'android-id', dismissDigest: dismiss }
     });
 
     await identifierStarted.promise;
@@ -913,20 +863,10 @@ describe('background notification digest', () => {
     const record = vi.fn();
     const presentDigest = vi.fn();
 
-    const result = await runNotificationBackgroundWorker({
-      sources: ['nodeseek'],
-      sourceAllowed,
-      network: {
-        restoreProxy: async () => undefined,
-        probeAccess: async () => ({ identityKey: 'nodeseek:8', userId: '8' }),
-        listPage
-      },
-      store: {
-        load: async () => state,
-        record,
-        clearForContentDisable
-      },
-      system: { permissionGranted, reconcileDigests, presentDigest, dismissDigest }
+    const result = await runNodeSeekWorker(state, {
+      network: { probeAccess: async () => ({ identityKey: 'nodeseek:8', userId: '8' }), listPage },
+      store: { record },
+      system: { presentDigest }
     });
 
     expect(result).toEqual({ status: 'success', delivered: 0, failedSources: 0, timedOut: false });
@@ -964,23 +904,16 @@ describe('background notification digest', () => {
     const presentDigest = vi.fn();
     const dismissDigest = vi.fn();
 
-    const operation = runNotificationBackgroundWorker({
-      sources: ['nodeseek'],
-      sourceAllowed,
+    const operation = runNodeSeekWorker(state, {
       network: {
-        restoreProxy: async () => undefined,
         probeAccess: async () => {
           probeStarted.resolve();
           return probeResult.promise;
         },
         listPage
       },
-      store: {
-        load: async () => state,
-        record,
-        clearForContentDisable
-      },
-      system: { permissionGranted, reconcileDigests, presentDigest, dismissDigest }
+      store: { record, clearForContentDisable },
+      system: { presentDigest, dismissDigest }
     });
 
     await probeStarted.promise;
@@ -1010,12 +943,10 @@ describe('background notification digest', () => {
         hasMore: true
       }));
 
-      const result = await runNotificationBackgroundWorker({
-        sources: ['nodeseek'],
-        sourceAllowed,
-        network: { restoreProxy: async () => undefined, probeAccess: nodeSeekWorkerAccess, listPage },
-        store: { load: async () => state, record, clearForContentDisable },
-        system: { permissionGranted, reconcileDigests, presentDigest, dismissDigest }
+      const result = await runNodeSeekWorker(state, {
+        network: { listPage },
+        store: { record },
+        system: { presentDigest }
       });
 
       expect(result).toEqual({ status: 'success', delivered: 0, failedSources: 1, timedOut: false });
@@ -1035,20 +966,10 @@ describe('background notification digest', () => {
       return { quality: 'complete' as const, items: [], cursor: 'page-2', hasMore: true };
     });
 
-    await runNotificationBackgroundWorker({
-      sources: ['nodeseek'],
-      sourceAllowed,
-      network: {
-        restoreProxy: async () => undefined,
-        probeAccess: nodeSeekWorkerAccess,
-        listPage
-      },
-      store: {
-        load: async () => state,
-        record,
-        clearForContentDisable
-      },
-      system: { permissionGranted, reconcileDigests, presentDigest: vi.fn(), dismissDigest: vi.fn() }
+    await runNodeSeekWorker(state, {
+      network: { listPage },
+      store: { record, clearForContentDisable },
+      system: { presentDigest: vi.fn(), dismissDigest: vi.fn() }
     });
 
     expect(listPage).toHaveBeenCalledTimes(1);
@@ -1065,19 +986,10 @@ describe('background notification digest', () => {
     const dismiss = vi.fn();
     const visibleNotifications = new Set(['existing-digest']);
 
-    const result = await runNotificationBackgroundWorker({
-      sources: ['nodeseek'],
-      sourceAllowed,
+    const result = await runNodeSeekWorker(state, {
       privateAccessAllowed: async () => accessCurrent,
-      network: nodeSeekNetwork(),
-      store: {
-        load: async () => state,
-        record,
-        clearForContentDisable
-      },
+      store: { record, clearForContentDisable },
       system: {
-        permissionGranted,
-        reconcileDigests,
         presentDigest: async () => {
           visibleNotifications.add('new-digest');
           accessCurrent = false;
@@ -1113,23 +1025,16 @@ describe('background notification digest', () => {
     const atomicRecord = testRecord(state);
     const visibleNotifications = new Set(['existing-digest']);
 
-    const result = await runNotificationBackgroundWorker({
-      sources: ['nodeseek'],
-      sourceAllowed,
+    const result = await runNodeSeekWorker(state, {
       privateAccessAllowed: async () => accessCurrent,
-      network: nodeSeekNetwork(),
       store: {
-        load: async () => state,
         record: async (...args) => {
           const recorded = await atomicRecord(...args);
           accessCurrent = false;
           return { ...recorded, rollback: rollbackCompound };
-        },
-        clearForContentDisable
+        }
       },
       system: {
-        permissionGranted,
-        reconcileDigests,
         presentDigest: async () => {
           visibleNotifications.add('new-digest');
           return 'new-digest';
@@ -1174,21 +1079,15 @@ describe('background notification digest', () => {
       const visibleNotifications = new Set([previousIdentifier]);
       let canNotify = true;
 
-      const result = await runNotificationBackgroundWorker({
-        sources: ['nodeseek'],
-        sourceAllowed,
-        network: nodeSeekNetwork(),
+      const result = await runNodeSeekWorker(state, {
         store: {
-          load: async () => state,
           record: async (...args) => {
             const recorded = await atomicRecord(...args);
             return { ...recorded, rollback: rollbackCompound };
-          },
-          clearForContentDisable
+          }
         },
         system: {
           permissionGranted: async () => canNotify,
-          reconcileDigests,
           presentDigest: async (_source, _digest, identifier) => {
             visibleNotifications.add(identifier);
             return identifier;
@@ -1275,22 +1174,14 @@ describe('background notification digest', () => {
     const events = captureDiagnosticEvents();
 
     try {
-      await runNotificationBackgroundWorker({
-        sources: ['nodeseek'],
-        sourceAllowed,
+      await runNodeSeekWorker(state, {
         network: {
-          restoreProxy: async () => undefined,
-          probeAccess: nodeSeekWorkerAccess,
           listPage: async () => {
             throw new Error('PRIVATE_BACKGROUND_FAILURE');
           }
         },
-        store: {
-          load: async () => state,
-          record: vi.fn(),
-          clearForContentDisable
-        },
-        system: { permissionGranted, reconcileDigests, presentDigest: vi.fn(), dismissDigest }
+        store: { record: vi.fn() },
+        system: { presentDigest: vi.fn() }
       });
     } finally {
       setDiagnosticWriter(null);
@@ -1314,10 +1205,8 @@ describe('background notification digest', () => {
     const record = vi.fn(testRecord(state));
     const listPage = vi.fn();
     const presentDigest = vi.fn(async (_source, _digest, identifier) => identifier);
-    const result = await runNotificationBackgroundWorker({
+    const result = await runNodeSeekWorker(state, {
       flow: 'foreground',
-      sources: ['nodeseek'],
-      sourceAllowed,
       foregroundRows: () => [
         { ...reply, id: 'seen', unread: false },
         { ...reply, id: 'seen' },
@@ -1326,9 +1215,9 @@ describe('background notification digest', () => {
         reply,
         { ...reply, actor: { name: '重复' } }
       ],
-      network: { ...nodeSeekNetwork(), listPage },
-      store: { load: async () => state, record, clearForContentDisable },
-      system: { permissionGranted, reconcileDigests, presentDigest, dismissDigest }
+      network: { listPage },
+      store: { record },
+      system: { presentDigest }
     });
     expect(result).toMatchObject({ delivered: 1, failedSources: 0 });
     expect(listPage).not.toHaveBeenCalled();
@@ -1354,23 +1243,15 @@ describe('background notification digest', () => {
       async (_source: string, _digest: ReturnType<typeof buildSourceNotificationDigest>) => 'android-id'
     );
 
-    const result = await runNotificationBackgroundWorker({
-      sources: ['nodeseek'],
-      sourceAllowed,
-      network: {
-        restoreProxy: async () => undefined,
-        probeAccess: nodeSeekWorkerAccess,
-        listPage: async () => ({ quality: 'complete' as const, items, cursor: null, hasMore: false })
-      },
+    const result = await runNodeSeekWorker(state, {
+      network: { listPage: async () => ({ quality: 'complete' as const, items, cursor: null, hasMore: false }) },
       store: {
-        load: async () => state,
         record: async (...args: Parameters<typeof recordNotificationDelivery>) => {
           recordedIds = args[2];
           return testRecord(state)(...args);
-        },
-        clearForContentDisable
+        }
       },
-      system: { permissionGranted, reconcileDigests, presentDigest, dismissDigest }
+      system: { presentDigest }
     });
 
     expect(result).toEqual({ status: 'success', delivered: 60, failedSources: 0, timedOut: false });
@@ -1511,19 +1392,14 @@ describe('background notification digest', () => {
     const dismiss = vi.fn(async () => undefined);
     const atomicRecord = testRecord(state);
 
-    const result = await runNotificationBackgroundWorker({
-      sources: ['nodeseek'],
-      sourceAllowed,
-      network: nodeSeekNetwork(),
+    const result = await runNodeSeekWorker(state, {
       store: {
-        load: async () => state,
         record: async (...args) => {
           changeState(state);
           return atomicRecord(...args);
-        },
-        clearForContentDisable
+        }
       },
-      system: { permissionGranted, reconcileDigests, presentDigest, dismissDigest: dismiss }
+      system: { presentDigest, dismissDigest: dismiss }
     });
 
     expect(result).toEqual({ status: 'success', delivered: 0, failedSources: 0, timedOut: false });
@@ -1538,18 +1414,10 @@ describe('background notification digest', () => {
     const visibleNotifications = new Set<string>();
     const record = vi.fn(testRecord(state));
 
-    const result = await runNotificationBackgroundWorker({
-      sources: ['nodeseek'],
-      sourceAllowed,
-      network: nodeSeekNetwork(),
-      store: {
-        load: async () => state,
-        record,
-        clearForContentDisable
-      },
+    const result = await runNodeSeekWorker(state, {
+      store: { record },
       system: {
         permissionGranted: async () => true,
-        reconcileDigests,
         presentDigest: async () => {
           visibleNotifications.add('wz-message-nodeseek:7');
           state.globalEnabled = false;
@@ -1573,24 +1441,14 @@ describe('background notification digest', () => {
     const nativeAcknowledgement = Promise.withResolvers<void>();
     const record = vi.fn(testRecord(state));
 
-    const operation = runNotificationBackgroundWorker({
-      sources: ['nodeseek'],
-      sourceAllowed,
-      network: nodeSeekNetwork(),
-      store: {
-        load: async () => state,
-        record,
-        clearForContentDisable
-      },
+    const operation = runNodeSeekWorker(state, {
+      store: { record },
       system: {
-        permissionGranted,
-        reconcileDigests,
         presentDigest: async (_source, _digest, identifier) => {
           presentStarted.resolve();
           await nativeAcknowledgement.promise;
           return identifier;
-        },
-        dismissDigest
+        }
       }
     });
 
@@ -1621,24 +1479,17 @@ describe('background notification digest', () => {
     const events: string[] = [];
     const atomicRecord = testRecord(state);
 
-    const operation = runNotificationBackgroundWorker({
-      sources: ['nodeseek'],
-      sourceAllowed,
+    const operation = runNodeSeekWorker(state, {
       deadlineMs: 5,
-      network: nodeSeekNetwork(),
       store: {
-        load: async () => state,
         record: async (...args) => {
           commitStarted.resolve();
           await releaseCommit.promise;
           const recorded = await atomicRecord(...args);
           return recorded;
-        },
-        clearForContentDisable
+        }
       },
       system: {
-        permissionGranted,
-        reconcileDigests,
         presentDigest: async (_source, _digest, identifier) => identifier,
         dismissDigest: async (identifier) => {
           events.push(`dismiss:${identifier}`);
@@ -1682,27 +1533,17 @@ describe('background notification digest', () => {
         await releaseDismiss.promise;
       });
 
-      const operation = runNotificationBackgroundWorker({
-        sources: ['nodeseek'],
-        sourceAllowed,
+      const operation = runNodeSeekWorker(state, {
         deadlineMs: 5,
-        network: nodeSeekNetwork(),
         store: {
-          load: async () => state,
           record: async () => {
             commitStarted.resolve();
             await releaseCommit.promise;
             if (outcome === 'rejected') throw new Error('storage unavailable');
             return { committed: false, newIds: ['new'], rollback };
-          },
-          clearForContentDisable
+          }
         },
-        system: {
-          permissionGranted,
-          reconcileDigests,
-          presentDigest: async (_source, _digest, identifier) => identifier,
-          dismissDigest: dismiss
-        }
+        system: { presentDigest: async (_source, _digest, identifier) => identifier, dismissDigest: dismiss }
       });
 
       await commitStarted.promise;
@@ -1713,27 +1554,15 @@ describe('background notification digest', () => {
       expect(dismiss).not.toHaveBeenCalled();
       expect(rollback).not.toHaveBeenCalled();
 
-      const second = runNotificationBackgroundWorker({
-        sources: ['nodeseek'],
-        sourceAllowed,
+      const second = runNodeSeekWorker(state, {
         deadlineMs: 500,
-        network: {
-          restoreProxy: async () => undefined,
-          probeAccess: nodeSeekWorkerAccess,
-          listPage: async () => ({ quality: 'complete' as const, items: [], cursor: null, hasMore: false })
-        },
-        store: {
-          load: async () => state,
-          record: testRecord(state),
-          clearForContentDisable
-        },
+        network: { listPage: async () => ({ quality: 'complete' as const, items: [], cursor: null, hasMore: false }) },
+        store: { record: testRecord(state) },
         system: {
-          permissionGranted,
           reconcileDigests: async (_source, _identityKey, currentIdentifier) => {
             secondReconciled.resolve(currentIdentifier);
           },
-          presentDigest: vi.fn(),
-          dismissDigest
+          presentDigest: vi.fn()
         }
       });
       releaseCommit.resolve();
@@ -1821,9 +1650,7 @@ describe('background notification digest', () => {
         identityKey: 'nodeseek:cleanup',
         baselineReady: true
       };
-      const worker = runNotificationBackgroundWorker({
-        sources: ['nodeseek'],
-        sourceAllowed,
+      const worker = runNodeSeekWorker(state, {
         deadlineMs: 10,
         captureDeliverySettlement: (settlement) => {
           drain = settlement;
@@ -1832,7 +1659,6 @@ describe('background notification digest', () => {
           });
         },
         network: {
-          restoreProxy: async () => undefined,
           probeAccess: async () => ({ identityKey: 'nodeseek:cleanup', userId: 'cleanup' }),
           listPage: async () => ({
             quality: 'complete' as const,
@@ -1852,10 +1678,8 @@ describe('background notification digest', () => {
             hasMore: false
           })
         },
-        store: { load: async () => state, record: testRecord(state), clearForContentDisable },
+        store: { record: testRecord(state) },
         system: {
-          permissionGranted,
-          reconcileDigests,
           presentDigest: async () => {
             throw new Error('native presentation failed');
           },
@@ -1900,9 +1724,7 @@ describe('background notification digest', () => {
       target: { type: 'information' as const }
     };
 
-    const first = runNotificationBackgroundWorker({
-      sources: ['nodeseek'],
-      sourceAllowed,
+    const first = runNodeSeekWorker(state, {
       deadlineMs: 5,
       captureDeliverySettlement: (settlement) => {
         deliveryDrain = settlement;
@@ -1911,55 +1733,37 @@ describe('background notification digest', () => {
         });
       },
       network: {
-        restoreProxy: async () => undefined,
-        probeAccess: nodeSeekWorkerAccess,
         listPage: async () => ({ quality: 'complete' as const, items: [item], cursor: null, hasMore: false })
       },
       store: {
-        load: async () => state,
         record: async (...args) => {
           commitStarted.resolve();
           await releaseCommit.promise;
           return atomicRecord(...args);
-        },
-        clearForContentDisable
+        }
       },
-      system: {
-        permissionGranted,
-        reconcileDigests,
-        presentDigest: async (_source, _digest, identifier) => identifier,
-        dismissDigest
-      }
+      system: { presentDigest: async (_source, _digest, identifier) => identifier }
     });
 
     await commitStarted.promise;
     expect(await first).toMatchObject({ status: 'failed', reason: 'deadline' });
     const settledAtDeadline = deliverySettled;
 
-    const second = runNotificationBackgroundWorker({
-      sources: ['nodeseek'],
-      sourceAllowed,
+    const second = runNodeSeekWorker(state, {
       deadlineMs: 500,
       network: {
-        restoreProxy: async () => undefined,
         probeAccess: async () => {
           await allowSecondProbe.promise;
           return { identityKey: 'nodeseek:7', userId: '7' };
         },
         listPage: async () => ({ quality: 'complete' as const, items: [item], cursor: null, hasMore: false })
       },
-      store: {
-        load: async () => state,
-        record: atomicRecord,
-        clearForContentDisable
-      },
+      store: { record: atomicRecord },
       system: {
-        permissionGranted,
         reconcileDigests: async (_source, _identityKey, currentIdentifier) => {
           secondReconciled.resolve(currentIdentifier);
         },
-        presentDigest: vi.fn(),
-        dismissDigest
+        presentDigest: vi.fn()
       }
     });
 
@@ -2166,32 +1970,23 @@ describe('background notification digest', () => {
     ]);
     const order: string[] = [];
 
-    await runNotificationBackgroundWorker({
-      sources: ['nodeseek'],
-      sourceAllowed,
+    await runNodeSeekWorker(state, {
       network: {
-        restoreProxy: async () => undefined,
         probeAccess: async () => {
           order.push('probe');
           return { identityKey: 'nodeseek:7', userId: '7' };
         },
         listPage: async () => ({ quality: 'complete' as const, items: [], cursor: null, hasMore: false })
       },
-      store: {
-        load: async () => state,
-        record: testRecord(state),
-        clearForContentDisable
-      },
+      store: { record: testRecord(state) },
       system: {
-        permissionGranted,
         reconcileDigests: async (_source, _identityKey, current) => {
           order.push('reconcile');
           for (const identifier of [...visibleNotifications]) {
             if (identifier !== current) visibleNotifications.delete(identifier);
           }
         },
-        presentDigest: vi.fn(),
-        dismissDigest
+        presentDigest: vi.fn()
       }
     });
 

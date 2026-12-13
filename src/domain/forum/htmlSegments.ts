@@ -14,52 +14,18 @@ function isNonAsciiAttrNameChar(code: number) {
   return code >= 0xa0 && !(code >= 0xfdd0 && code <= 0xfdef) && code !== 0xfffe && code !== 0xffff;
 }
 
-function isAttrWordChar(code: number) {
-  return isAsciiAlpha(code) || (code >= 48 && code <= 57) || code === 95 || isNonAsciiAttrNameChar(code);
-}
-
 function isAttrNameStart(code: number) {
-  return (
-    isAsciiAlpha(code) ||
-    code === 95 || // _
-    code === 58 || // :
-    code === 91 || // [
-    code === 40 || // (
-    code === 64 || // @
-    code === 35 || // #
-    code === 42 || // *
-    code === 63 || // ?
-    code === 46 || // .
-    code === 36 || // $
-    isNonAsciiAttrNameChar(code)
-  );
-}
-
-function isAttrNameChar(code: number) {
-  if (code <= 32 || (code >= 127 && code <= 159)) return false;
-  if (
-    code === 34 || // "
-    code === 38 || // &
-    code === 39 || // '
-    code === 47 || // /
-    code === 60 || // <
-    code === 61 || // =
-    code === 62 || // >
-    code === 96 // `
-  ) {
-    return false;
-  }
-  return code < 0xa0 || isNonAsciiAttrNameChar(code);
+  return isAsciiAlpha(code) || isNonAsciiAttrNameChar(code) || '_:[(@#*?.$'.includes(String.fromCharCode(code));
 }
 
 function scanAttrNameEnd(html: string, start: number, limit: number) {
-  let cursor = start;
   let hasWordChar = false;
-  while (cursor < limit) {
+  let cursor = start;
+  for (; cursor < limit; cursor++) {
     const code = html.charCodeAt(cursor);
-    if (!isAttrNameChar(code)) break;
-    if (isAttrWordChar(code)) hasWordChar = true;
-    cursor += 1;
+    if (isAsciiAlpha(code) || (code >= 48 && code <= 57) || code === 95 || isNonAsciiAttrNameChar(code)) {
+      hasWordChar = true;
+    } else if (code <= 32 || code >= 127 || '"&\'/<=>`'.includes(html[cursor])) break;
   }
   return hasWordChar ? cursor : -1;
 }
@@ -86,37 +52,14 @@ function matchesAsciiTagName(html: string, start: number, lowerTagName: string) 
 }
 
 function scanWordConditionalEnd(html: string, start: number) {
-  if (start + 5 >= html.length || html.charCodeAt(start + 2) !== 91) return -1;
-  if (matchesAsciiTagName(html, start + 3, 'if')) {
-    const afterIf = html.charCodeAt(start + 5);
-    if (!isAsciiWhitespace(afterIf) && afterIf !== 33 && afterIf !== 40 && afterIf !== 93) return -1;
-    let cursor = start + 5;
-    while (cursor < html.length) {
-      const code = html.charCodeAt(cursor);
-      if (code === 60 || code === 62) return -1;
-      if (code === 93 && cursor + 1 < html.length && html.charCodeAt(cursor + 1) === 62) {
-        return cursor + 2;
-      }
-      cursor += 1;
-    }
-    return -1;
-  }
-  let cursor = -1;
-  if (matchesAsciiTagName(html, start + 3, 'endif')) {
-    cursor = start + 8;
-  } else if (matchesAsciiTagName(html, start + 3, 'else')) {
-    cursor = start + 7;
-  }
-  if (cursor < 0) return -1;
-  while (cursor < html.length && isAsciiWhitespace(html.charCodeAt(cursor))) cursor += 1;
-  return cursor + 1 < html.length && html.charCodeAt(cursor) === 93 && html.charCodeAt(cursor + 1) === 62
-    ? cursor + 2
-    : -1;
+  const conditional = /<!\[(?:if(?=[\t\n\f\r !(\]])[^<>]*|(?:endif|else)[\t\n\f\r ]*)\]>/iy;
+  conditional.lastIndex = start;
+  return conditional.test(html) ? conditional.lastIndex : -1;
 }
 
 function rawTextElementName(html: string, start: number, end: number): 'script' | 'style' | '' {
   const nameStart = start + 1;
-  if (nameStart >= end || !isAsciiAlpha(html.charCodeAt(nameStart))) return '';
+  if (html[nameStart] !== 's' && html[nameStart] !== 'S') return '';
   if (matchesAsciiTagName(html, nameStart, 'script')) {
     const after = nameStart + 6;
     if (after < end && !isTagNameChar(html.charCodeAt(after))) return 'script';
@@ -226,37 +169,21 @@ export function transformHtmlSegments(
     if (failedDoctypeStarts?.[cursor]) return -1;
     visitedDoctypeStarts.length = 0;
     visitedDoctypeStarts.push(cursor);
-    let sawQuote = false;
-    const markFailed = () => {
-      if (!sawQuote && visitedDoctypeStarts.length <= 1) return;
-      failedDoctypeStarts ??= new Uint8Array(html.length + 1);
-      for (const offset of visitedDoctypeStarts) failedDoctypeStarts[offset] = 1;
-    };
-    while (cursor < html.length) {
-      if (failedDoctypeStarts?.[cursor]) {
-        markFailed();
-        return -1;
-      }
+    while (cursor < html.length && !failedDoctypeStarts?.[cursor]) {
       const code = html.charCodeAt(cursor);
       if (code === 62) return cursor + 1;
-      if (code === 60) {
-        markFailed();
-        return -1;
-      }
+      if (code === 60) break;
       if (code === 34 || code === 39) {
         visitedDoctypeStarts.push(cursor);
-        sawQuote = true;
-        const closeQuote = html.indexOf(code === 34 ? '"' : "'", cursor + 1);
-        if (closeQuote < 0) {
-          markFailed();
-          return -1;
-        }
-        cursor = closeQuote + 1;
-        continue;
+        cursor = html.indexOf(html[cursor], cursor + 1);
+        if (cursor < 0) break;
       }
-      cursor += 1;
+      cursor++;
     }
-    markFailed();
+    if (visitedDoctypeStarts.length > 1) {
+      failedDoctypeStarts ??= new Uint8Array(html.length + 1);
+      for (const offset of visitedDoctypeStarts) failedDoctypeStarts[offset] = 1;
+    }
     return -1;
   };
 
@@ -271,87 +198,44 @@ export function transformHtmlSegments(
     }
     if (!isAsciiWhitespace(afterName)) return -1;
 
-    let attrCount = 0;
-    let sawQuote = false;
     visitedAttrStarts.length = 0;
-    const markFailed = (persist: boolean) => {
-      if (!persist) return;
-      failedAttrStarts ??= new Uint8Array(html.length + 1);
-      for (const offset of visitedAttrStarts) failedAttrStarts[offset] = 1;
-    };
-
-    while (true) {
-      while (cursor < html.length && isAsciiWhitespace(html.charCodeAt(cursor))) cursor += 1;
-      if (cursor >= html.length) {
-        markFailed(attrCount > 0 || sawQuote);
-        return -1;
-      }
+    while (cursor < html.length) {
+      while (isAsciiWhitespace(html.charCodeAt(cursor))) cursor++;
       const code = html.charCodeAt(cursor);
       if (code === 62) return cursor + 1;
-      if (code === 47) {
-        if (cursor + 1 < html.length && html.charCodeAt(cursor + 1) === 62) return cursor + 2;
-        markFailed(attrCount > 0 || sawQuote);
-        return -1;
-      }
-      if (failedAttrStarts?.[cursor]) {
-        markFailed(true);
-        return -1;
-      }
+      if (code === 47 && html.charCodeAt(cursor + 1) === 62) return cursor + 2;
+      if (failedAttrStarts?.[cursor]) break;
       const nameEnd = scanAttrNameEnd(html, cursor, html.length);
-      if (nameEnd < 0) {
-        markFailed(attrCount > 0 || sawQuote);
-        return -1;
-      }
-      const requiresValue = !isAttrNameStart(code);
+      if (nameEnd < 0) break;
       visitedAttrStarts.push(cursor);
       cursor = nameEnd;
-      while (cursor < html.length && isAsciiWhitespace(html.charCodeAt(cursor))) cursor += 1;
-      if (cursor < html.length && html.charCodeAt(cursor) === 61) {
-        cursor += 1;
-        while (cursor < html.length && isAsciiWhitespace(html.charCodeAt(cursor))) cursor += 1;
-        if (cursor >= html.length) {
-          markFailed(true);
-          return -1;
-        }
-        const valueStart = html.charCodeAt(cursor);
-        if (valueStart === 34 || valueStart === 39) {
-          sawQuote = true;
-          const closeQuote = html.indexOf(valueStart === 34 ? '"' : "'", cursor + 1);
-          if (closeQuote < 0) {
-            markFailed(true);
-            return -1;
-          }
-          cursor = closeQuote + 1;
-        } else {
-          const unquotedStart = cursor;
-          while (cursor < html.length && isUnquotedAttrValueChar(html.charCodeAt(cursor))) cursor += 1;
-          if (cursor === unquotedStart) {
-            markFailed(attrCount > 0 || sawQuote);
-            return -1;
-          }
-          if (cursor < html.length && !isAsciiWhitespace(html.charCodeAt(cursor)) && html.charCodeAt(cursor) !== 62) {
-            markFailed(attrCount > 0 || sawQuote);
-            return -1;
-          }
-          if (html.charCodeAt(cursor) === 62 && html.charCodeAt(cursor - 1) === 47) {
-            trailingUnquotedValueStart = unquotedStart - start;
-          }
-        }
-        attrCount += 1;
+      while (isAsciiWhitespace(html.charCodeAt(cursor))) cursor++;
+      if (html.charCodeAt(cursor) !== 61) {
+        if (!isAttrNameStart(code)) break;
+        if (cursor === nameEnd && html[cursor] !== '>' && !html.startsWith('/>', cursor)) break;
         continue;
       }
-      if (
-        requiresValue ||
-        (cursor === nameEnd &&
-          (cursor >= html.length ||
-            (html.charCodeAt(cursor) !== 62 &&
-              !(html.charCodeAt(cursor) === 47 && html.charCodeAt(cursor + 1) === 62))))
-      ) {
-        markFailed(attrCount > 0 || sawQuote);
-        return -1;
+      cursor++;
+      while (isAsciiWhitespace(html.charCodeAt(cursor))) cursor++;
+      const quote = html[cursor];
+      if (quote === '"' || quote === "'") {
+        cursor = html.indexOf(quote, cursor + 1);
+        if (cursor < 0) break;
+        cursor++;
+      } else {
+        const valueStart = cursor;
+        while (cursor < html.length && isUnquotedAttrValueChar(html.charCodeAt(cursor))) cursor++;
+        if (cursor === valueStart || (!isAsciiWhitespace(html.charCodeAt(cursor)) && html[cursor] !== '>')) break;
+        if (html[cursor] === '>' && html[cursor - 1] === '/') trailingUnquotedValueStart = valueStart - start;
       }
-      attrCount += 1;
     }
+
+    // A quoted value can span apparent tags. Only a later attribute can be revisited.
+    if (visitedAttrStarts.length > 1) {
+      failedAttrStarts ??= new Uint8Array(html.length + 1);
+      for (const offset of visitedAttrStarts) failedAttrStarts[offset] = 1;
+    }
+    return -1;
   };
 
   const scanTagEnd = (start: number) => {

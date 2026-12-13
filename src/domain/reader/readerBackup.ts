@@ -11,31 +11,31 @@ export function utf8ByteLength(value: string) {
   return new TextEncoder().encode(value).byteLength;
 }
 
+function isRecordKey(key: string) {
+  const separator = key.indexOf(':');
+  return separator > 0 && separator < key.length - 1 && Object.hasOwn(sourceCatalog, key.slice(0, separator));
+}
+
 function stripSensitive(value: unknown, depth = 0, path = ''): unknown {
-  if (depth > MAX_BACKUP_OBJECT_DEPTH) {
-    return undefined;
-  }
   if (Array.isArray(value)) {
+    if (depth === MAX_BACKUP_OBJECT_DEPTH) return [];
     return value.map((item) => stripSensitive(item, depth + 1, `${path}[]`)).filter((item) => item !== undefined);
   }
-  if (!value || typeof value !== 'object') {
-    return value;
-  }
-  const next: [string, unknown][] = [];
+  if (!isRecord(value)) return value;
+  const next: Record<string, unknown> = {};
+  if (depth === MAX_BACKUP_OBJECT_DEPTH) return next;
   const recordMap = /^(?:deletedRecords\.)?(?:favorites|history|followedUsers)$/.test(path);
-  for (const [key, item] of Object.entries(value)) {
-    const separator = key.indexOf(':');
-    const recordKey =
-      recordMap && separator > 0 && separator < key.length - 1 && Object.hasOwn(sourceCatalog, key.slice(0, separator));
-    if (!recordKey && SENSITIVE_KEY_PATTERN.test(key)) {
-      continue;
-    }
-    const clean = stripSensitive(item, depth + 1, path ? `${path}.${key}` : key);
-    if (clean !== undefined) {
-      next.push([key, clean]);
-    }
+  for (const key of Object.keys(value)) {
+    const item = value[key];
+    if (item === undefined || (SENSITIVE_KEY_PATTERN.test(key) && !(recordMap && isRecordKey(key)))) continue;
+    const clean =
+      item && typeof item === 'object' ? stripSensitive(item, depth + 1, path ? `${path}.${key}` : key) : item;
+    // Keep reserved keys visible to validation without invoking the prototype setter.
+    if (key === '__proto__')
+      Object.defineProperty(next, key, { value: clean, enumerable: true, writable: true, configurable: true });
+    else next[key] = clean;
   }
-  return Object.fromEntries(next);
+  return next;
 }
 
 export function exportReaderBackupJson(value: unknown) {

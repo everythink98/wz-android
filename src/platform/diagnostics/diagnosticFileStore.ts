@@ -155,20 +155,14 @@ async function beforeDiagnosticDeadline<T>(read: () => Promise<T>, deadline: num
 
 function flushPendingDiagnosticLines() {
   if (diagnosticFlush.pending.phase === 'scheduled') diagnosticFlush.pending.phase = 'waiting';
-  if (diagnosticFlush.native.phase === 'occupied') return;
-  const pending = diagnosticFlush.pending.phase === 'empty' ? [] : diagnosticFlush.pending.chunks;
+  if (diagnosticFlush.native.phase === 'occupied' || diagnosticFlush.pending.phase === 'empty') return;
+  const { chunks: pending, byteLength } = diagnosticFlush.pending;
   diagnosticFlush.pending = { phase: 'empty' };
   const native = nativeDiagnosticJournal();
-  if (native?.appendBatch && pending.length) {
-    const lines = decoder.decode(
-      joinedBytes(
-        pending,
-        pending.reduce((sum, bytes) => sum + bytes.byteLength, 0)
-      )
-    );
-    const byteCount = pending.reduce((sum, bytes) => sum + bytes.byteLength, 0);
-    const batch: NativeDiagnosticBatch = { lines, byteLength: byteCount, watchdog: 'armed' };
-    diagnosticFlush.queuedNativeBytes += byteCount;
+  if (native?.appendBatch) {
+    const lines = decoder.decode(joinedBytes(pending, byteLength));
+    const batch: NativeDiagnosticBatch = { lines, byteLength, watchdog: 'armed' };
+    diagnosticFlush.queuedNativeBytes += byteLength;
     diagnosticFlush.native = { phase: 'occupied', batch };
     const timeout = setTimeout(() => {
       batch.watchdog = 'expired';

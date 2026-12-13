@@ -32,8 +32,7 @@ export function createMoreAccountStyles(theme: ReaderTheme, settings: ReaderStyl
     },
 
     levelTitle: {
-      ...ui.text(theme.ink, 18, 24),
-      fontWeight: '600',
+      ...ui.weightedText('600', theme.ink, 18, 24),
       letterSpacing: 0
     },
     levelMetaRow: {
@@ -46,8 +45,7 @@ export function createMoreAccountStyles(theme: ReaderTheme, settings: ReaderStyl
     },
     levelBadge: {
       overflow: 'hidden',
-      ...ui.text(accent, 11, 16),
-      fontWeight: '700',
+      ...ui.weightedText('700', accent, 11, 16),
       backgroundColor: theme.surface,
       borderColor: alphaColor(theme.primary, theme.dark ? 0.22 : 0.16),
       borderRadius: readerRadii.badge,
@@ -70,10 +68,7 @@ export function createMoreAccountStyles(theme: ReaderTheme, settings: ReaderStyl
     levelTabActive: {
       borderBottomColor: theme.primary
     },
-    levelTabText: {
-      ...ui.text(theme.muted, 13, 18),
-      fontWeight: '500'
-    },
+    levelTabText: ui.weightedText('500', theme.muted, 13, 18),
     levelTabTextActive: {
       color: accent,
       fontWeight: '600'
@@ -92,13 +87,11 @@ export function createMoreAccountStyles(theme: ReaderTheme, settings: ReaderStyl
     },
     levelRequirementLabel: {
       flex: 1,
-      ...ui.text(theme.ink, 13, 18),
-      fontWeight: '600'
+      ...ui.weightedText('600', theme.ink, 13, 18)
     },
     levelRequirementValue: {
       flexShrink: 1,
-      ...ui.text(theme.muted, 12, 17),
-      fontWeight: '600',
+      ...ui.weightedText('600', theme.muted, 12, 17),
       fontVariant: ['tabular-nums'],
       textAlign: 'right'
     },
@@ -144,8 +137,7 @@ export function createMoreAccountStyles(theme: ReaderTheme, settings: ReaderStyl
     },
     levelChangeText: {
       flexShrink: 1,
-      ...ui.text(accent, 12, 17),
-      fontWeight: '600',
+      ...ui.weightedText('600', accent, 12, 17),
       textAlign: 'right'
     },
     levelChangeDanger: {
@@ -188,13 +180,9 @@ export function createMoreAccountStyles(theme: ReaderTheme, settings: ReaderStyl
       borderBottomWidth: StyleSheet.hairlineWidth,
       paddingVertical: 8
     },
-    levelStatLabel: {
-      ...ui.text(theme.muted, 11, 15),
-      fontWeight: '500'
-    },
+    levelStatLabel: ui.weightedText('500', theme.muted, 11, 15),
     levelStatValue: {
-      ...ui.text(theme.ink, 15, 20),
-      fontWeight: '700',
+      ...ui.weightedText('700', theme.ink, 15, 20),
       fontVariant: ['tabular-nums']
     },
     levelEmptyState: {

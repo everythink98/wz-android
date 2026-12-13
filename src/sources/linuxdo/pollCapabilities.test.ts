@@ -1,5 +1,6 @@
 import { jsonResponse } from '../../../tests/helpers/jsonResponse';
 import { describe, expect, it, vi } from 'vitest';
+import type { Fetcher } from '@/platform/network/request';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import {
@@ -14,6 +15,33 @@ import {
   loadLinuxDoComposerRules,
   normalizeLinuxDoPollCapabilities
 } from './pollCapabilities';
+
+function readRequiredComposerRules(transport: Fetcher) {
+  return runForumSourceReadAttempt(
+    'linuxdo',
+    transport,
+    (scopedFetcher) =>
+      loadLinuxDoComposerRules(
+        { fetcher: scopedFetcher, userAgent: 'ua', expectedIdentityKey: 'linuxdo:reader' },
+        true
+      ),
+    () => true
+  );
+}
+
+function readPollCapabilities(transport: Fetcher) {
+  return runForumSourceReadAttempt(
+    'linuxdo',
+    transport,
+    (scopedFetcher) =>
+      fetchLinuxDoPollCapabilities({
+        fetcher: scopedFetcher,
+        userAgent: 'ua',
+        expectedIdentityKey: 'linuxdo:reader'
+      }),
+    () => true
+  );
+}
 
 describe('LinuxDo poll capabilities', () => {
   it.each([
@@ -179,32 +207,11 @@ describe('LinuxDo poll capabilities', () => {
         return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 2 });
       });
 
-    await expect(
-      runForumSourceReadAttempt(
-        'linuxdo',
-        makeFetcher(),
-        (scopedFetcher) =>
-          loadLinuxDoComposerRules(
-            { fetcher: scopedFetcher, userAgent: 'ua', expectedIdentityKey: 'linuxdo:reader' },
-            true
-          ),
-        () => true
-      )
-    ).rejects.toThrow('其他站点');
+    await expect(readRequiredComposerRules(makeFetcher())).rejects.toThrow('其他站点');
     expect(siteCommit).not.toHaveBeenCalled();
     expect(latestCommit).not.toHaveBeenCalled();
 
-    const capabilities = await runForumSourceReadAttempt(
-      'linuxdo',
-      makeFetcher(),
-      (scopedFetcher) =>
-        fetchLinuxDoPollCapabilities({
-          fetcher: scopedFetcher,
-          userAgent: 'ua',
-          expectedIdentityKey: 'linuxdo:reader'
-        }),
-      () => true
-    );
+    const capabilities = await readPollCapabilities(makeFetcher());
     expect(capabilities.maxOptions).toBe(10);
     expect(siteCommit).toHaveBeenCalledTimes(1);
     expect(latestCommit).not.toHaveBeenCalled();
@@ -233,31 +240,8 @@ describe('LinuxDo poll capabilities', () => {
           return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 2 });
         });
 
-      await expect(
-        runForumSourceReadAttempt(
-          'linuxdo',
-          makeFetcher(),
-          (scopedFetcher) =>
-            loadLinuxDoComposerRules(
-              { fetcher: scopedFetcher, userAgent: 'ua', expectedIdentityKey: 'linuxdo:reader' },
-              true
-            ),
-          () => true
-        )
-      ).rejects.toThrow('其他站点');
-      await expect(
-        runForumSourceReadAttempt(
-          'linuxdo',
-          makeFetcher(),
-          (scopedFetcher) =>
-            fetchLinuxDoPollCapabilities({
-              fetcher: scopedFetcher,
-              userAgent: 'ua',
-              expectedIdentityKey: 'linuxdo:reader'
-            }),
-          () => true
-        )
-      ).rejects.toThrow('其他站点');
+      await expect(readRequiredComposerRules(makeFetcher())).rejects.toThrow('其他站点');
+      await expect(readPollCapabilities(makeFetcher())).rejects.toThrow('其他站点');
       expect(siteCommit).not.toHaveBeenCalled();
       expect(latestCommit).not.toHaveBeenCalled();
     }
@@ -287,34 +271,14 @@ describe('LinuxDo poll capabilities', () => {
 
     try {
       await expect(
-        runForumSourceReadAttempt(
-          'linuxdo',
-          makeFetcher('other-user', 'https://linux.do/session/current.json', true),
-          (scopedFetcher) =>
-            fetchLinuxDoPollCapabilities({
-              fetcher: scopedFetcher,
-              userAgent: 'ua',
-              expectedIdentityKey: 'linuxdo:reader'
-            }),
-          () => true
-        )
+        readPollCapabilities(makeFetcher('other-user', 'https://linux.do/session/current.json', true))
       ).rejects.toMatchObject({ reason: 'account-recheck-required', loginRequired: true });
       expect(siteCommit).not.toHaveBeenCalled();
       expect(sessionCommit).not.toHaveBeenCalled();
       expect(latestCommit).not.toHaveBeenCalled();
       expect(events.some((event) => event.recoveryDecision === 'accepted')).toBe(false);
 
-      const verified = await runForumSourceReadAttempt(
-        'linuxdo',
-        makeFetcher('reader', 'https://linux.do/session/current.json', true),
-        (scopedFetcher) =>
-          fetchLinuxDoPollCapabilities({
-            fetcher: scopedFetcher,
-            userAgent: 'ua',
-            expectedIdentityKey: 'linuxdo:reader'
-          }),
-        () => true
-      );
+      const verified = await readPollCapabilities(makeFetcher('reader', 'https://linux.do/session/current.json', true));
       expect(verified.maxOptions).toBe(12);
       expect(verified.canUseStaffResults).toBe(true);
       expect(siteCommit).toHaveBeenCalledTimes(1);
@@ -366,36 +330,9 @@ describe('LinuxDo poll capabilities', () => {
         });
 
       try {
-        await expect(
-          runForumSourceReadAttempt(
-            'linuxdo',
-            makeFetcher(),
-            (scopedFetcher) =>
-              fetchLinuxDoPollCapabilities({
-                fetcher: scopedFetcher,
-                userAgent: 'ua',
-                expectedIdentityKey: 'linuxdo:reader'
-              }),
-            () => true
-          )
-        ).rejects.toThrow('其他页面');
+        await expect(readPollCapabilities(makeFetcher())).rejects.toThrow('其他页面');
 
-        await expect(
-          runForumSourceReadAttempt(
-            'linuxdo',
-            makeFetcher(),
-            (scopedFetcher) =>
-              loadLinuxDoComposerRules(
-                {
-                  fetcher: scopedFetcher,
-                  userAgent: 'ua',
-                  expectedIdentityKey: 'linuxdo:reader'
-                },
-                true
-              ),
-            () => true
-          )
-        ).rejects.toThrow('其他页面');
+        await expect(readRequiredComposerRules(makeFetcher())).rejects.toThrow('其他页面');
 
         expect(siteCommit).not.toHaveBeenCalled();
         expect(sessionCommit).not.toHaveBeenCalled();
@@ -433,19 +370,7 @@ describe('LinuxDo poll capabilities', () => {
         return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 3 });
       });
 
-      await expect(
-        runForumSourceReadAttempt(
-          'linuxdo',
-          fetcher,
-          (scopedFetcher) =>
-            fetchLinuxDoPollCapabilities({
-              fetcher: scopedFetcher,
-              userAgent: 'ua',
-              expectedIdentityKey: 'linuxdo:reader'
-            }),
-          () => true
-        )
-      ).rejects.toBeInstanceOf(LinuxDoCloudflareError);
+      await expect(readPollCapabilities(fetcher)).rejects.toBeInstanceOf(LinuxDoCloudflareError);
       expect(siteCommit).not.toHaveBeenCalled();
       expect(sessionCommit).not.toHaveBeenCalled();
       expect(latestCommit).not.toHaveBeenCalled();
@@ -468,17 +393,7 @@ describe('LinuxDo poll capabilities', () => {
       return withResponseUrl(jsonResponse({}), url);
     });
 
-    const failure = await runForumSourceReadAttempt(
-      'linuxdo',
-      fetcher,
-      (scopedFetcher) =>
-        fetchLinuxDoPollCapabilities({
-          fetcher: scopedFetcher,
-          userAgent: 'ua',
-          expectedIdentityKey: 'linuxdo:reader'
-        }),
-      () => true
-    ).catch((error: unknown) => error);
+    const failure = await readPollCapabilities(fetcher).catch((error: unknown) => error);
     expect(failure).toBeInstanceOf(Error);
     expect(failure).not.toBeInstanceOf(LinuxDoCloudflareError);
     expect((failure as Error).message).toContain('其他页面');
@@ -510,19 +425,7 @@ describe('LinuxDo poll capabilities', () => {
     });
 
     try {
-      await expect(
-        runForumSourceReadAttempt(
-          'linuxdo',
-          fetcher,
-          (scopedFetcher) =>
-            fetchLinuxDoPollCapabilities({
-              fetcher: scopedFetcher,
-              userAgent: 'ua',
-              expectedIdentityKey: 'linuxdo:reader'
-            }),
-          () => true
-        )
-      ).rejects.toThrow('其他页面');
+      await expect(readPollCapabilities(fetcher)).rejects.toThrow('其他页面');
       expect(siteCommit).not.toHaveBeenCalled();
       expect(sessionCommit).not.toHaveBeenCalled();
       expect(latestCommit).not.toHaveBeenCalled();

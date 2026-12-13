@@ -1,3 +1,4 @@
+import { runProofCleanup } from './proof-cleanup.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { installDeviceApk, readIsolatedDeviceApk } from './device-apk-install.mjs';
 import { readProofAvd, selectConnectedProofDevice } from './isolated-proof-avd.mjs';
@@ -292,66 +293,60 @@ export async function runDiagnosticDeviceProof() {
   } finally {
     const errors = [];
     const status = () => (proofPassed && restorePassed && errors.length === 0 ? 'PASS' : 'FAILED');
-    for (const cleanup of [
-      () => {
-        if (restorePolicy === 'rebuild-and-reinstall') adb('shell', 'am', 'force-stop', packageName);
-      },
-      () => {
-        // Restore the ordinary entry so no test-only crash surface remains in the release output or AVD.
-        if (restorePolicy !== 'unchanged') {
-          const composer = spawnSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['run', 'build:composer'], {
-            cwd: root,
-            shell: process.platform === 'win32',
-            stdio: 'inherit'
-          });
-          if (composer.error) throw composer.error;
-          if (composer.status !== 0) throw new Error('Composer build failed while restoring the production entry.');
-          gradle([':app:assembleRelease']);
-          if (restorePolicy === 'rebuild-and-reinstall') {
-            installDeviceApk({
-              adb,
-              pkg: packageName,
-              apk: productionApk,
-              expected: proofInstallation,
-              previousApk: path.join(fixture, 'installed-proof.apk')
+    runProofCleanup(
+      primaryFailure,
+      'Diagnostic proof cleanup failed',
+      [
+        () => {
+          if (restorePolicy === 'rebuild-and-reinstall') adb('shell', 'am', 'force-stop', packageName);
+        },
+        () => {
+          // Restore the ordinary entry so no test-only crash surface remains in the release output or AVD.
+          if (restorePolicy !== 'unchanged') {
+            const composer = spawnSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['run', 'build:composer'], {
+              cwd: root,
+              shell: process.platform === 'win32',
+              stdio: 'inherit'
             });
+            if (composer.error) throw composer.error;
+            if (composer.status !== 0) throw new Error('Composer build failed while restoring the production entry.');
+            gradle([':app:assembleRelease']);
+            if (restorePolicy === 'rebuild-and-reinstall') {
+              installDeviceApk({
+                adb,
+                pkg: packageName,
+                apk: productionApk,
+                expected: proofInstallation,
+                previousApk: path.join(fixture, 'installed-proof.apk')
+              });
+            }
           }
-        }
-        restorePassed = restorePolicy !== 'device-frozen';
-      },
-      () => {
-        if (path.dirname(path.resolve(fixture)) !== path.resolve(scratchRoot))
-          throw new Error('Invalid proof cleanup path.');
-        rmSync(fixture, { recursive: true, force: true });
-      },
-      () => {
-        writeFileSync(
-          reportPath,
-          `${JSON.stringify({ status: status(), serial, symbols, scenarios: results, restorePassed }, null, 2)}\n`
-        );
-      },
-      () => {
-        process.stdout.write(
-          `${JSON.stringify({
-            status: status(),
-            serial,
+          restorePassed = restorePolicy !== 'device-frozen';
+        },
+        () => {
+          if (path.dirname(path.resolve(fixture)) !== path.resolve(scratchRoot))
+            throw new Error('Invalid proof cleanup path.');
+          rmSync(fixture, { recursive: true, force: true });
+        },
+        () => {
+          writeFileSync(
             reportPath,
-            scenarios: results.map(({ mode, buildId, previousExit }) => ({ mode, buildId, previousExit }))
-          })}\n`
-        );
-      }
-    ]) {
-      try {
-        cleanup();
-      } catch (error) {
-        errors.push(error);
-      }
-    }
-    if (errors.length) {
-      if (primaryFailure) errors.unshift(primaryFailure.error);
-      if (errors.length === 1) throw errors[0];
-      throw new AggregateError(errors, 'Diagnostic proof cleanup failed');
-    }
+            `${JSON.stringify({ status: status(), serial, symbols, scenarios: results, restorePassed }, null, 2)}\n`
+          );
+        },
+        () => {
+          process.stdout.write(
+            `${JSON.stringify({
+              status: status(),
+              serial,
+              reportPath,
+              scenarios: results.map(({ mode, buildId, previousExit }) => ({ mode, buildId, previousExit }))
+            })}\n`
+          );
+        }
+      ],
+      errors
+    );
   }
   return { reportPath, scenarios: results };
 }

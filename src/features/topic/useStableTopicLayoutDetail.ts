@@ -4,9 +4,9 @@ import { hasSameYaohuoTopicLayout } from './model/topicContentIdentity';
 
 export function useStableTopicLayoutDetail(topicDetail: TopicDetail | null) {
   const stableDetailRef = useRef(topicDetail);
-  const stableDetail = hasSameYaohuoTopicLayout(stableDetailRef.current, topicDetail)
-    ? stableDetailRef.current
-    : topicDetail;
+  const previous = stableDetailRef.current;
+  const stableDetail =
+    previous === topicDetail || hasSameYaohuoTopicLayout(previous, topicDetail) ? previous : topicDetail;
   useLayoutEffect(() => {
     stableDetailRef.current = stableDetail;
   }, [stableDetail]);

@@ -1,3 +1,4 @@
+import { encodeNodeSeekPayload } from '../../../tests/helpers/nodeSeekPayload';
 import { Buffer } from 'node:buffer';
 import { describe, expect, it, vi } from 'vitest';
 import type { Fetcher } from '@/platform/network/request';
@@ -46,9 +47,7 @@ describe('NodeSeek private account data', () => {
     });
     expect(fetcher).toHaveBeenCalledTimes(1);
     const other = { ...homepage, userId: '9' };
-    const currentHome = Buffer.from(
-      JSON.stringify({ user: { member_id: 7, member_name: 'alice', coin: 12, stardust: 0 } })
-    ).toString('base64');
+    const currentHome = encodeNodeSeekPayload({ user: { member_id: 7, member_name: 'alice', coin: 12, stardust: 0 } });
     const readCurrent = vi
       .fn<Fetcher>()
       .mockResolvedValueOnce(incompleteProfile())
@@ -91,9 +90,7 @@ describe('NodeSeek private account data', () => {
   });
 
   it('reads the signed-in homepage once when the profile times out and propagates other errors', async () => {
-    const embedded = Buffer.from(
-      JSON.stringify({ user: { member_id: 7, member_name: 'alice', coin: 9, stardust: 0 } })
-    ).toString('base64');
+    const embedded = encodeNodeSeekPayload({ user: { member_id: 7, member_name: 'alice', coin: 9, stardust: 0 } });
     const fetcher = vi
       .fn<Fetcher>()
       .mockRejectedValueOnce(new Error('NodeSeek 页面读取超时'))
@@ -107,6 +104,15 @@ describe('NodeSeek private account data', () => {
     await expect(getNodeSeekAccountOverview({ userId: '7', fetcher: denied })).rejects.toThrow();
     expect(denied).toHaveBeenCalledTimes(1);
   });
+  it('checks complete scripts before data attributes and falls back after a broken script', () => {
+    const data = encodeNodeSeekPayload({ posts: [1] });
+    const script = encodeNodeSeekPayload({ posts: [2] });
+    const html = `<div data-extra="eyJ! ${data}"></div><script src="app.js"></script>`;
+    expect(extractNodeSeekEmbeddedData(`${html}<SCRIPT>eyJA ${script}</ScRiPt>`)).toEqual({ posts: [2] });
+    expect(extractNodeSeekEmbeddedData(`${html}<script>${script}`)).toEqual({ posts: [1] });
+    expect(extractNodeSeekEmbeddedData(`<div data-extra="${data}`)).toBeNull();
+  });
+
   it('decodes unpadded embedded account data and preserves malformed UTF-8 bytes in a profile field', () => {
     const prefix = Buffer.from('{"user":{"name":"');
     const suffix = Buffer.from('"}}');
@@ -119,24 +125,22 @@ describe('NodeSeek private account data', () => {
   });
 
   it('reads the current account overview without dropping zero balances or public profile fields', async () => {
-    const embedded = Buffer.from(
-      JSON.stringify({
-        user: {
-          member_id: 7,
-          member_name: 'alice',
-          rank: 2,
-          coin: 0,
-          stardust: 4,
-          nPost: 3,
-          nComment: 5,
-          follows: 1,
-          fans: 0,
-          collectionCount: 6,
-          bio: '简介',
-          created_at: '2024-01-01T00:00:00.000Z'
-        }
-      })
-    ).toString('base64');
+    const embedded = encodeNodeSeekPayload({
+      user: {
+        member_id: 7,
+        member_name: 'alice',
+        rank: 2,
+        coin: 0,
+        stardust: 4,
+        nPost: 3,
+        nComment: 5,
+        follows: 1,
+        fans: 0,
+        collectionCount: 6,
+        bio: '简介',
+        created_at: '2024-01-01T00:00:00.000Z'
+      }
+    });
     const fetcher = vi.fn<Fetcher>(async (url) =>
       String(url).includes('/api/account/getInfo/')
         ? Response.json({ success: true, detail: { member_name: 'alice' } })
@@ -165,9 +169,7 @@ describe('NodeSeek private account data', () => {
   });
 
   it('preserves signed financial balances from the account overview', async () => {
-    const embedded = Buffer.from(
-      JSON.stringify({ user: { member_id: 7, member_name: 'alice', coin: -2, stardust: -4 } })
-    ).toString('base64');
+    const embedded = encodeNodeSeekPayload({ user: { member_id: 7, member_name: 'alice', coin: -2, stardust: -4 } });
     expect(
       await getNodeSeekAccountOverview({
         userId: '7',

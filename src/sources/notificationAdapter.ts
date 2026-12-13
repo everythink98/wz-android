@@ -11,16 +11,13 @@ import type {
   PrivateTopicTimings
 } from '@/domain/notifications/models';
 import type { ChatDeliveryReader } from '@/domain/notifications/chatDelivery';
-import type { Fetcher } from '@/platform/network/request';
+import type { RequestOptions } from '@/platform/network/request';
 import type { NodeSeekNotificationSearchIncomplete } from '@/domain/forum/replySearchContinuation';
 
-export interface NotificationAdapterAccess {
-  fetcher?: Fetcher;
+export interface NotificationAdapterAccess extends RequestOptions {
   identityKey: string;
   userId: string;
   username?: string;
-  signal?: AbortSignal;
-  timeoutMs?: number;
   userAgent?: string;
   nodeSeekScan?: NodeSeekNotificationSearchIncomplete;
 }

@@ -69,25 +69,20 @@ const NativeRecentFrame = requireNativeComponent<
 >('WzSearchHistoryFrame');
 
 function SearchInputField({
-  busy,
   query,
   styles,
   theme,
   onQueryChange,
   onSearch
 }: {
-  busy: boolean;
   query: string;
   styles: SearchStyles;
   theme: ReaderTheme;
   onQueryChange: (value: string) => void;
-  onSearch: () => void;
+  onSearch?: () => void;
 }) {
   const inputRef = useRef<ComponentRef<typeof Searchbar>>(null);
-  const submitDisabled = busy || !query.trim();
-  const submitSearch = () => {
-    if (!submitDisabled) onSearch();
-  };
+  const submitSearch = () => onSearch?.();
   return (
     <Searchbar
       ref={inputRef}
@@ -133,7 +128,7 @@ function SearchInputField({
               size="lg"
               label="搜索"
               variant="ghost"
-              disabled={submitDisabled}
+              disabled={!onSearch}
               onPress={submitSearch}
             />
           </View>
@@ -389,16 +384,17 @@ export const SearchScreen = memo(function SearchScreen({
     });
     return items;
   }, [completedPagination, resultItems, showSearchGroups, visibleSearchGroups, visibleSearchSource]);
-  const listItems = useMemo(
+  const recentItems = useMemo(
     () =>
       showIdleRecentSearches
         ? [
             { type: 'recentHeader' as const },
             ...recentSearches.map((recentQuery) => ({ type: 'recentSearch' as const, query: recentQuery }))
           ]
-        : resultItemsWithFeedback,
-    [recentSearches, resultItemsWithFeedback, showIdleRecentSearches]
+        : undefined,
+    [recentSearches, showIdleRecentSearches]
   );
+  const listItems = recentItems ?? resultItemsWithFeedback;
   const settledSearchSources = visibleSearchSource === 'all' ? expectedSearchSources : [visibleSearchSource];
   const searchGroupsSettled = settledSearchSources.every((source) => {
     const group = visibleSearchGroups.find((candidate) => candidate.source === source);
@@ -689,7 +685,10 @@ export const SearchScreen = memo(function SearchScreen({
     },
     [styles]
   );
+  const inputSearch = !busy && hasSearchTerm ? submitSearch : undefined;
   const aiControlActive = linuxDoAiVisible && active;
+  const retryAi = linuxDoAiVisible && onRetryLinuxDoAiSearch;
+  const toggleAi = linuxDoAiVisible && onToggleLinuxDoAiSearch;
   const filterEntry = useMemo(
     () =>
       filterSource && (
@@ -703,12 +702,11 @@ export const SearchScreen = memo(function SearchScreen({
     () => (
       <View style={[styles.stack, styles.listHeader]}>
         <SearchInputField
-          busy={busy}
           query={query}
           styles={styles}
           theme={theme}
           onQueryChange={onQueryChange}
-          onSearch={() => submitSearch()}
+          onSearch={inputSearch}
         />
         <View style={styles.searchScopeBar}>
           <PillRail
@@ -720,14 +718,14 @@ export const SearchScreen = memo(function SearchScreen({
             onChange={changeSearchSource}
           />
           {filterEntry}
-          {linuxDoAiVisible ? (
+          {retryAi && toggleAi ? (
             <LinuxDoAiControl
               active={aiControlActive}
               state={linuxDoAiState}
               styles={styles}
               theme={theme}
-              onRetry={onRetryLinuxDoAiSearch}
-              onToggle={onToggleLinuxDoAiSearch}
+              onRetry={retryAi}
+              onToggle={toggleAi}
             />
           ) : null}
           {linuxDoAiState.noExactMatches ? <EmptyText text="没有完全匹配的结果，以下是相关结果。" /> : null}
@@ -736,18 +734,16 @@ export const SearchScreen = memo(function SearchScreen({
     ),
     [
       aiControlActive,
-      busy,
+      inputSearch,
       changeSearchSource,
       enabledSearchSourceItems,
       linuxDoAiState,
-      linuxDoAiVisible,
       onQueryChange,
-      onRetryLinuxDoAiSearch,
-      onToggleLinuxDoAiSearch,
+      retryAi,
+      toggleAi,
       query,
       filterEntry,
       styles,
-      submitSearch,
       theme,
       visibleSearchSource
     ]

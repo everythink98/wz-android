@@ -71,6 +71,22 @@ function cleanCsrfToken(value: string) {
   return token || randomNodeSeekContentToken();
 }
 
+function jsonRequest(path: string, payload: Record<string, unknown>): NodeSeekActionRequest {
+  return {
+    path,
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload)
+  };
+}
+
+function signedJsonRequest(path: string, payload: Record<string, unknown>, fallbackErrorMessage?: string) {
+  const request = jsonRequest(path, payload);
+  request.headers['x-dynamic-sign'] = NODESEEK_VOTE_API_HEADERS['x-dynamic-sign'];
+  if (fallbackErrorMessage) request.fallbackErrorMessage = fallbackErrorMessage;
+  return request;
+}
+
 export function buildNodeSeekReplyRequest({
   postId,
   content,
@@ -102,20 +118,14 @@ export function buildNodeSeekReplyRequest({
     ? `${targetAuthor ? `@${targetAuthor} ` : ''}[#${targetFloor}](${targetUrl})\n\n${content}`
     : content;
 
-  return {
-    path: '/api/content/new-comment',
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      referer: `${NODESEEK_BASE_URL}/post-${cleanPostId}-1`,
-      'csrf-token': cleanCsrf
-    },
-    body: JSON.stringify({
-      content: finalContent,
-      mode: 'new-comment',
-      postId: cleanPostId
-    })
-  };
+  const request = jsonRequest('/api/content/new-comment', {
+    content: finalContent,
+    mode: 'new-comment',
+    postId: cleanPostId
+  });
+  request.headers.referer = `${NODESEEK_BASE_URL}/post-${cleanPostId}-1`;
+  request.headers['csrf-token'] = cleanCsrf;
+  return request;
 }
 
 export function buildNodeSeekEditReplyRequest({
@@ -131,19 +141,13 @@ export function buildNodeSeekEditReplyRequest({
     throw new Error('请输入回复内容');
   }
   const cleanCsrf = cleanCsrfToken(csrfToken);
-  return {
-    path: '/api/content/edit-comment',
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'csrf-token': cleanCsrf
-    },
-    body: JSON.stringify({
-      commentId: cleanPositiveInteger(commentId, '评论 id'),
-      content,
-      mode: 'edit-comment'
-    })
-  };
+  const request = jsonRequest('/api/content/edit-comment', {
+    commentId: cleanPositiveInteger(commentId, '评论 id'),
+    content,
+    mode: 'edit-comment'
+  });
+  request.headers['csrf-token'] = cleanCsrf;
+  return request;
 }
 
 export function buildNodeSeekInteractionRequest({
@@ -163,17 +167,10 @@ export function buildNodeSeekInteractionRequest({
     like: '/api/statistics/like',
     dislike: '/api/statistics/dislike'
   };
-  return {
-    path: paths[type],
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json'
-    },
-    body: JSON.stringify({
-      commentId: cleanPositiveInteger(commentId, '评论 id'),
-      action: 'add'
-    })
-  };
+  return jsonRequest(paths[type], {
+    commentId: cleanPositiveInteger(commentId, '评论 id'),
+    action: 'add'
+  });
 }
 
 export function buildNodeSeekCollectionRequest({
@@ -183,17 +180,10 @@ export function buildNodeSeekCollectionRequest({
   postId: string | number;
   collected?: boolean;
 }): NodeSeekActionRequest {
-  return {
-    path: '/api/statistics/collection',
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json'
-    },
-    body: JSON.stringify({
-      postId: cleanPositiveInteger(postId, '帖子 id'),
-      action: collected ? 'remove' : 'add'
-    })
-  };
+  return jsonRequest('/api/statistics/collection', {
+    postId: cleanPositiveInteger(postId, '帖子 id'),
+    action: collected ? 'remove' : 'add'
+  });
 }
 
 export function buildNodeSeekAttendanceRequest({
@@ -214,28 +204,15 @@ export function buildNodeSeekVoteRequest({ optionIds }: { optionIds: (string | n
   if (!ids.length) {
     throw new Error('请选择投票选项');
   }
-  return {
-    path: '/api/vote/voteforitem',
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'x-dynamic-sign': NODESEEK_VOTE_API_HEADERS['x-dynamic-sign']
-    },
-    body: JSON.stringify({ ids })
-  };
+  return signedJsonRequest('/api/vote/voteforitem', { ids });
 }
 
 export function buildNodeSeekPollLockRequest({ pollId }: { pollId: string | number }): NodeSeekActionRequest {
-  return {
-    path: `/api/vote/lock/${cleanPositiveInteger(pollId, '投票 id')}`,
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'x-dynamic-sign': NODESEEK_VOTE_API_HEADERS['x-dynamic-sign']
-    },
-    body: JSON.stringify({ locked: true }),
-    fallbackErrorMessage: '投票锁定失败'
-  };
+  return signedJsonRequest(
+    `/api/vote/lock/${cleanPositiveInteger(pollId, '投票 id')}`,
+    { locked: true },
+    '投票锁定失败'
+  );
 }
 
 export function buildNodeSeekPollCreateRequest({
@@ -248,15 +225,12 @@ export function buildNodeSeekPollCreateRequest({
   if (!title) throw new Error('请输入投票标题');
   if (items.length < 2) throw new Error('投票至少需要两个选项');
   if (new Set(items).size !== items.length) throw new Error('投票选项不能重复');
-  return {
-    path: '/api/vote/info',
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'x-dynamic-sign': NODESEEK_VOTE_API_HEADERS['x-dynamic-sign']
-    },
-    body: JSON.stringify({ title, multiple: Boolean(poll.multiple), isPublic: Boolean(poll.isPublic), items })
-  };
+  return signedJsonRequest('/api/vote/info', {
+    title,
+    multiple: Boolean(poll.multiple),
+    isPublic: Boolean(poll.isPublic),
+    items
+  });
 }
 
 export function buildNodeSeekStardustPrepareRequest({
@@ -264,16 +238,11 @@ export function buildNodeSeekStardustPrepareRequest({
 }: {
   receiverId: string | number;
 }): NodeSeekActionRequest {
-  return {
-    path: '/api/stardust/payment-prepare',
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'x-dynamic-sign': NODESEEK_VOTE_API_HEADERS['x-dynamic-sign']
-    },
-    body: JSON.stringify({ receiver_id: cleanPositiveInteger(receiverId, '收款人 id'), origin: NODESEEK_BASE_URL }),
-    fallbackErrorMessage: '获取支付基础信息失败'
-  };
+  return signedJsonRequest(
+    '/api/stardust/payment-prepare',
+    { receiver_id: cleanPositiveInteger(receiverId, '收款人 id'), origin: NODESEEK_BASE_URL },
+    '获取支付基础信息失败'
+  );
 }
 
 export function buildNodeSeekStardustSendRequest({
@@ -283,21 +252,16 @@ export function buildNodeSeekStardustSendRequest({
 }): NodeSeekActionRequest {
   const refId = normalizeNodeSeekStardustRefId(receive.refId);
   if (!refId) throw new Error('Ref ID 必须为大于等于 100 的安全整数');
-  return {
-    path: '/api/stardust/send',
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'x-dynamic-sign': NODESEEK_VOTE_API_HEADERS['x-dynamic-sign']
-    },
-    body: JSON.stringify({
+  return signedJsonRequest(
+    '/api/stardust/send',
+    {
       member_id: cleanPositiveInteger(receive.receiverMemberId, '收款人 id'),
       diff: cleanPositiveInteger(receive.amount, 'Stardust 数额'),
       ref_id: refId,
       onetime: receive.oneTime
-    }),
-    fallbackErrorMessage: '转账失败'
-  };
+    },
+    '转账失败'
+  );
 }
 
 export function nodeSeekActionErrorMessage(data: unknown, status: number, fallbackErrorMessage?: string) {

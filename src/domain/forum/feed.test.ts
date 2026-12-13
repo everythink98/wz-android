@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { dateTime } from './presentation';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
-import { applyFeedFilter, balanceTopicsBySource, mergeTopics } from './feed';
+import { applyFeedFilter, balanceTopicsBySource, mergeTopics, TopicMerge } from './feed';
 import type { Topic } from './models';
 
 describe('Android feed logic helpers', () => {
@@ -146,6 +146,30 @@ describe('Android feed logic helpers', () => {
     expect(externalA.duplicateSources).toBeUndefined();
     expect(merged[0]).not.toBe(externalA);
     expect(merged[0].duplicateSources).toEqual(['NodeSeek']);
+  });
+
+  it.each(['update', 'in-place'])('keeps the first URL for cross-site matching after an %s change', (change) => {
+    const original = { ...topic };
+    const merged = new TopicMerge([original]);
+    const updated = { ...topic, url: 'https://example.com/changed' };
+    if (change === 'update') merged.update(updated, (_, incoming) => incoming);
+    else original.url = updated.url;
+    const separate: Topic = { ...updated, source: 'v2ex', id: '2' };
+    merged.append([{ ...topic, source: 'v2ex' }, separate]);
+
+    expect(merged.items).toEqual([{ ...updated, duplicateSources: ['V2EX'] }, separate]);
+  });
+
+  it.each(['update', 'in-place'])('matches the current source after an %s change between pages', (change) => {
+    const original = { ...topic };
+    const merged = new TopicMerge();
+    merged.append([original]);
+    const moved: Topic = { ...original, source: 'v2ex' };
+    if (change === 'update') merged.update(original, () => moved);
+    else original.source = moved.source;
+    merged.append([{ ...topic, id: '2' }]);
+
+    expect(merged.items).toEqual([{ ...moved, duplicateSources: ['NodeSeek'] }]);
   });
 
   it('keeps a folded cross-site link from changing the visible topic or consuming another row', () => {

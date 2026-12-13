@@ -46,6 +46,19 @@ export function currentRecoveryRoute() {
   return { key, tab, reading };
 }
 
+export function appRouteKeys() {
+  const keys = new Set<string>();
+  function collect(state: NavigationState | PartialState<NavigationState>) {
+    for (const route of state.routes) {
+      if (route.key !== undefined) keys.add(route.key);
+      if (route.state !== undefined) collect(route.state);
+    }
+  }
+  const root = navigationRef.getRootState();
+  if (root) collect(root);
+  return keys;
+}
+
 export function hasAppRoute(key: string) {
   const root = navigationRef.getRootState();
   const contains = (state: NavigationState | PartialState<NavigationState>): boolean =>

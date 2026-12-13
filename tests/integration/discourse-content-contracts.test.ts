@@ -1,11 +1,8 @@
 import { HTMLElement } from 'node-html-parser';
 import { describe, expect, it, vi } from 'vitest';
 
-import {
-  discourseAvatarUrl,
-  normalizeDiscourseCallouts,
-  stripDiscourseCalloutMarkersFromExcerpt
-} from '@/sources/discourse/content';
+import { discourseAvatarUrl, normalizeDiscourseCallouts } from '@/sources/discourse/content';
+import { stripDiscourseCalloutMarkersFromExcerpt } from '@/domain/forum/callouts';
 import { compileForumContent, discoursePollPlaceholder } from '@/domain/forum/topicContentSplit';
 import { prepareLinuxDoContent, sanitizeLinuxDoContentHtml } from '@/sources/linuxdo/parser';
 import { forumNodeText, parseForumContentHtml } from '@/domain/forum/html';
@@ -333,6 +330,8 @@ describe('portable Discourse content parts', () => {
 
   it('strips Callout markers only from Discourse excerpts', () => {
     expect(stripDiscourseCalloutMarkersFromExcerpt('[!warning]- 注意\n正文 [!tip]+ 建议')).toBe('注意\n正文 建议');
+    const open = '[!'.repeat(2048);
+    expect(stripDiscourseCalloutMarkersFromExcerpt('[!][!a\n[!c]+ \t正文' + open)).toBe('[!]正文' + open);
   });
 
   it('accepts only string HTTP(S) Discourse avatars without throwing', () => {

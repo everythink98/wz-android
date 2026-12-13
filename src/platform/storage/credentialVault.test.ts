@@ -29,6 +29,39 @@ import type { CredentialSite } from '@/domain/session/sessionContracts';
 
 const secureStore = SecureStore as typeof SecureStore & { __store: Map<string, string> };
 
+function seedLegacyCredential() {
+  secureStore.__store.set(
+    'site-login-credential.nodeseek.summary',
+    JSON.stringify({
+      version: 1,
+      site: 'nodeseek',
+      protection: 'biometric',
+      state: 'saved'
+    })
+  );
+  secureStore.__store.set(
+    'site-login-credential.nodeseek.value',
+    JSON.stringify({
+      version: 1,
+      site: 'nodeseek',
+      account: 'legacy-account',
+      password: 'legacy-password',
+      updatedAt: 1
+    })
+  );
+}
+
+function failSummaryWrite(message: string) {
+  vi.mocked(SecureStore.setItemAsync)
+    .mockImplementationOnce(storeValue)
+    .mockImplementationOnce(storeValue)
+    .mockRejectedValueOnce(new Error(message));
+}
+
+async function storeValue(key: string, value: string) {
+  secureStore.__store.set(key, value);
+}
+
 describe('credential vault', () => {
   beforeEach(() => {
     secureStore.__store.clear();
@@ -36,9 +69,7 @@ describe('credential vault', () => {
     authorizeDeletion.mockReset().mockResolvedValue(undefined);
     vi.mocked(SecureStore.canUseBiometricAuthentication).mockReturnValue(true);
     vi.mocked(SecureStore.getItemAsync).mockImplementation(async (key) => secureStore.__store.get(key) ?? null);
-    vi.mocked(SecureStore.setItemAsync).mockImplementation(async (key, value) => {
-      secureStore.__store.set(key, value);
-    });
+    vi.mocked(SecureStore.setItemAsync).mockImplementation(storeValue);
     vi.mocked(SecureStore.deleteItemAsync).mockImplementation(async (key) => {
       secureStore.__store.delete(key);
     });
@@ -92,25 +123,7 @@ describe('credential vault', () => {
   });
 
   it('continues to read credentials saved before value slots were introduced', async () => {
-    secureStore.__store.set(
-      'site-login-credential.nodeseek.summary',
-      JSON.stringify({
-        version: 1,
-        site: 'nodeseek',
-        protection: 'biometric',
-        state: 'saved'
-      })
-    );
-    secureStore.__store.set(
-      'site-login-credential.nodeseek.value',
-      JSON.stringify({
-        version: 1,
-        site: 'nodeseek',
-        account: 'legacy-account',
-        password: 'legacy-password',
-        updatedAt: 1
-      })
-    );
+    seedLegacyCredential();
 
     await expect(credentialVault.readForFill('nodeseek')).resolves.toMatchObject({
       account: 'legacy-account',
@@ -202,14 +215,7 @@ describe('credential vault', () => {
   });
 
   it('removes a partially written secret when summary persistence fails', async () => {
-    vi.mocked(SecureStore.setItemAsync)
-      .mockImplementationOnce(async (key, value) => {
-        secureStore.__store.set(key, value);
-      })
-      .mockImplementationOnce(async (key, value) => {
-        secureStore.__store.set(key, value);
-      })
-      .mockRejectedValueOnce(new Error('summary write failed'));
+    failSummaryWrite('summary write failed');
 
     await expect(
       credentialVault.save('nodeseek', {
@@ -225,9 +231,7 @@ describe('credential vault', () => {
   it('preserves the previous credential when an update fails before switching slots', async () => {
     await credentialVault.save('nodeseek', { account: 'old-account', password: 'old-password' });
     vi.mocked(SecureStore.setItemAsync)
-      .mockImplementationOnce(async (key, value) => {
-        secureStore.__store.set(key, value);
-      })
+      .mockImplementationOnce(storeValue)
       .mockRejectedValueOnce(new Error('summary write failed'));
 
     await expect(
@@ -272,25 +276,7 @@ describe('credential vault', () => {
   });
 
   it('retains every pending cleanup across consecutive updates', async () => {
-    secureStore.__store.set(
-      'site-login-credential.nodeseek.summary',
-      JSON.stringify({
-        version: 1,
-        site: 'nodeseek',
-        protection: 'biometric',
-        state: 'saved'
-      })
-    );
-    secureStore.__store.set(
-      'site-login-credential.nodeseek.value',
-      JSON.stringify({
-        version: 1,
-        site: 'nodeseek',
-        account: 'legacy-account',
-        password: 'legacy-password',
-        updatedAt: 1
-      })
-    );
+    seedLegacyCredential();
     vi.mocked(SecureStore.deleteItemAsync).mockImplementation(async (key) => {
       if (key === 'site-login-credential.nodeseek.value' || key === 'site-login-credential.nodeseek.value.0') {
         throw new Error('cleanup failed');
@@ -340,14 +326,7 @@ describe('credential vault', () => {
   });
 
   it('keeps invalidated metadata when rollback cannot delete the secret', async () => {
-    vi.mocked(SecureStore.setItemAsync)
-      .mockImplementationOnce(async (key, value) => {
-        secureStore.__store.set(key, value);
-      })
-      .mockImplementationOnce(async (key, value) => {
-        secureStore.__store.set(key, value);
-      })
-      .mockRejectedValueOnce(new Error('summary write failed'));
+    failSummaryWrite('summary write failed');
     vi.mocked(SecureStore.deleteItemAsync).mockRejectedValueOnce(new Error('cleanup failed'));
 
     await expect(
@@ -367,14 +346,7 @@ describe('credential vault', () => {
 
   it('tracks a staged update when switching the summary and rollback cleanup both fail', async () => {
     await credentialVault.save('nodeseek', { account: 'old-account', password: 'old-password' });
-    vi.mocked(SecureStore.setItemAsync)
-      .mockImplementationOnce(async (key, value) => {
-        secureStore.__store.set(key, value);
-      })
-      .mockImplementationOnce(async (key, value) => {
-        secureStore.__store.set(key, value);
-      })
-      .mockRejectedValueOnce(new Error('summary switch failed'));
+    failSummaryWrite('summary switch failed');
     vi.mocked(SecureStore.deleteItemAsync).mockRejectedValueOnce(new Error('rollback cleanup failed'));
 
     await expect(

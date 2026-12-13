@@ -91,30 +91,30 @@ const TopicSelectionContext = createContext<TopicSelectionContextValue>({
 });
 const TopicSelectionRowContext = createContext(false);
 
-function hashRevision(parts: readonly string[]) {
-  let hash = 0x811c9dc5;
-  for (const part of parts) {
-    for (let index = 0; index < part.length; index += 1) {
-      hash ^= part.charCodeAt(index);
-      hash = Math.imul(hash, 0x01000193);
-    }
-    hash ^= 0;
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return (hash >>> 0).toString(36);
+const FNV_OFFSET = 0x811c9dc5 | 0;
+
+function hashPart(part: string, hash = FNV_OFFSET) {
+  for (let i = 0; i < part.length; i++) hash = Math.imul(hash ^ part.charCodeAt(i), 0x01000193);
+  return Math.imul(hash, 0x01000193); // NUL separator after every part.
+}
+
+function nativeRowId(sessionHash: number, rowKey: string) {
+  return `topic-selection-${(hashPart(rowKey, sessionHash) >>> 0).toString(36)}`;
 }
 
 function nativeRowsFor(sessionKey: string, items: readonly TopicSelectionItem[]) {
   const seen = new Set<string>();
-  const rows: NativeSelectionRow[] = [];
-  let valid = true;
-  for (const item of items) {
-    if (!item.rowKey || seen.has(item.rowKey)) valid = false;
+  const sessionHash = hashPart(sessionKey);
+  let revision = FNV_OFFSET;
+  const rows = items.map((item) => {
     seen.add(item.rowKey);
-    const nativeId = `topic-selection-${hashRevision([sessionKey, item.rowKey])}`;
-    rows.push({ ...item, nativeId });
-  }
-  const documentKey = `${sessionKey}:${hashRevision(rows.flatMap((row) => [row.documentId, row.rowKey, row.selectionToken]))}`;
+    revision = hashPart(item.documentId, revision);
+    revision = hashPart(item.rowKey, revision);
+    revision = hashPart(item.selectionToken, revision);
+    return { ...item, nativeId: nativeRowId(sessionHash, item.rowKey) };
+  });
+  const valid = seen.size === items.length && !seen.has('');
+  const documentKey = `${sessionKey}:${(revision >>> 0).toString(36)}`;
   return { sessionKey, documentKey, rows, valid };
 }
 
@@ -343,7 +343,8 @@ export function useTopicSelectionHorizontalTarget(offset: SharedValue<number>, m
   const { enabled, sessionKey, registerHorizontalTarget } = useContext(TopicSelectionContext);
   const opening = useContext(TopicSelectionRowContext);
   const id = useId();
-  const nativeID = enabled && opening ? `topic-horizontal-${hashRevision([sessionKey, id])}` : undefined;
+  const nativeID =
+    enabled && opening ? `topic-horizontal-${(hashPart(id, hashPart(sessionKey)) >>> 0).toString(36)}` : undefined;
   useLayoutEffect(() => {
     if (nativeID) return registerHorizontalTarget(nativeID, { offset, maximum });
   }, [nativeID, offset, maximum, registerHorizontalTarget]);
@@ -355,7 +356,7 @@ export function useTopicSelectionRowRef(rowKey?: string) {
   const ref = useRef<ViewInstance>(null);
   return {
     active: enabled,
-    nativeID: enabled && rowKey ? `topic-selection-${hashRevision([sessionKey, rowKey])}` : undefined,
+    nativeID: enabled && rowKey ? nativeRowId(hashPart(sessionKey), rowKey) : undefined,
     ref
   };
 }

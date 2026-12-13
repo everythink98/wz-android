@@ -836,7 +836,11 @@ function removeAutoClosedLightboxParagraphs(root: HTMLElement, markup: string) {
   if (shells.length) transformForumElements(root, shells, () => []);
 }
 
-function sanitizeElementAttributes(node: HTMLElement, baseUrl: string, absoluteAttributeBase: string | undefined) {
+function sanitizeElementAttributes(
+  node: HTMLElement,
+  baseUrl: string,
+  absoluteAttributeBase: () => string | undefined
+) {
   const tagName = nodeTagName(node);
   for (const [name, rawValue] of Object.entries(node.rawAttributes)) {
     const lower = name.toLowerCase();
@@ -868,7 +872,7 @@ function sanitizeElementAttributes(node: HTMLElement, baseUrl: string, absoluteA
       lower === 'icon-src'
     ) {
       const value = decodeHtmlAttribute(rawValue);
-      const attributeBase = /^https?:\/\//i.test(value) ? absoluteAttributeBase : baseUrl;
+      const attributeBase = /^https?:\/\//i.test(value) ? absoluteAttributeBase() : baseUrl;
       next =
         (tagName === FORUM_AUDIO_TAG || tagName === FORUM_VIDEO_TAG) && lower === 'src'
           ? sanitizedHttpMediaUrl(value, attributeBase)
@@ -887,7 +891,8 @@ function sanitizeElementAttributes(node: HTMLElement, baseUrl: string, absoluteA
 export function sanitizeContentHtmlWithRoot(
   html: unknown,
   baseUrl: string,
-  transformRoot?: (root: HTMLElement) => void
+  transformRoot?: (root: HTMLElement) => void,
+  afterSanitizeRoot?: (root: HTMLElement) => void
 ) {
   const normalizedHtml = normalizeForumMarkupForSanitization(html);
   const root = parseForumContentHtml(normalizedHtml);
@@ -912,11 +917,12 @@ export function sanitizeContentHtmlWithRoot(
   if (markup.includes('bilibili.com')) sanitizeNsVideoImages(root, baseUrl);
   if (markup.includes('<aside')) sanitizeDiscourseOneboxes(root, baseUrl);
   if (markup.includes('<div')) removeForumImageMetadata(root);
-  // Validate the base once; fully qualified HTTP URLs still use the standard URL parser.
-  const absoluteAttributeBase = parseUrl(baseUrl, baseUrl) ? undefined : baseUrl;
+  // Preserve invalid-base handling, but only validate once when an absolute HTTP URL needs it.
+  let validBase: boolean | undefined;
+  const absoluteAttributeBase = () => ((validBase ??= !!parseUrl(baseUrl, baseUrl)) ? undefined : baseUrl);
   for (const node of root.querySelectorAll('*')) sanitizeElementAttributes(node, baseUrl, absoluteAttributeBase);
-  const contentHtml = root.toString();
-  return { contentHtml, root, svgCandidates };
+  afterSanitizeRoot?.(root);
+  return { contentHtml: root.toString(), root, svgCandidates };
 }
 
 export function sanitizeContentHtml(html: unknown, baseUrl: string, transformRoot?: (root: HTMLElement) => void) {

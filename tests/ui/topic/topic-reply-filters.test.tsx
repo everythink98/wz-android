@@ -164,6 +164,12 @@ function replyListScrollEvent(y: number, correction = 0, cycleId?: number) {
 let mockBodyMediaViewportRowKeys: readonly string[] = [];
 let mockOriginalImageUpgradeStates: { enabled: boolean; html: string }[] = [];
 
+function reportViewableRows(items: readonly TopicListItem[], ...rows: TopicListItem[]) {
+  return lastFlashListProps.onViewableItemsChanged({
+    viewableItems: rows.map((item) => ({ index: items.indexOf(item), isViewable: true, item }))
+  });
+}
+
 function lastReplyListIndex(floor: number) {
   return ((lastFlashListProps.data || []) as { reply?: Reply }[]).findIndex((item) => item.reply?.floor === floor);
 }
@@ -794,6 +800,48 @@ const topicPoll: TopicPoll = {
   ]
 };
 
+function topicWithReplies(source: TopicDetail['source'], id: string, url: string, replies: Reply[]): TopicDetail {
+  return { ...topic, contentHtml: '<p>opening body</p>', id, replies, replyCount: replies.length, source, url };
+}
+
+function pendingReadingEntry(location: TopicLocationTarget | undefined, positioned?: () => void) {
+  return {
+    ready: true,
+    positionReady: false,
+    windowReady: true,
+    windowLoaded: jest.fn(),
+    anchor: undefined,
+    location,
+    baseline: undefined,
+    highest: undefined,
+    positioned: positioned ?? jest.fn(),
+    failed: jest.fn()
+  };
+}
+
+function linuxDoTopicWithHeart(): TopicDetail {
+  return {
+    ...topic,
+    source: 'linuxdo',
+    reactionSummary: [{ id: 'heart', count: 1 }],
+    url: 'https://linux.do/t/topic-1'
+  };
+}
+
+function writableLinuxDoTopic(): TopicDetail {
+  return { ...topic, source: 'linuxdo', url: 'https://linux.do/t/1', canCreatePost: true };
+}
+
+function mockMeasuredReplyRows() {
+  mockGetLayout.mockImplementation((index) => ({
+    x: 0,
+    y: index * 100,
+    width: 320,
+    height: 100,
+    isHeightMeasured: true
+  }));
+}
+
 function HtmlRendererIdentityHarness({
   onRender,
   selectedTopic,
@@ -872,9 +920,9 @@ function TopicFilterHarness({
   repliesError = null,
   repliesLoading = false,
   sessionOverride,
-  selectedTopic = topic,
-  topicReplies = sourceReplies,
   topicDetail = topic,
+  selectedTopic = topicDetail ?? topic,
+  topicReplies = sourceReplies,
   topicError = null,
   topicFavorite = false,
   topicBusy = false,
@@ -1169,9 +1217,7 @@ describe('NodeSeek reply count availability', () => {
       url: 'https://www.nodeseek.com/post-topic-1-1',
       replyCount: undefined as unknown as number
     };
-    const view = await render(
-      <TopicFilterHarness selectedTopic={nodeSeekTopic} topicDetail={nodeSeekTopic} topicReplies={sourceReplies} />
-    );
+    const view = await render(<TopicFilterHarness topicDetail={nodeSeekTopic} topicReplies={sourceReplies} />);
 
     expect(view.getByTestId('topic-detail-loaded')).toBeTruthy();
     expect(view.queryByText('3 条')).toBeNull();
@@ -1222,12 +1268,12 @@ describe('Topic reply filters', () => {
     const view = await render(<TopicFilterHarness selectedTopic={next} topicDetail={null} topicBusy />);
     expect(view.queryByTestId('topic-screen-nodeseek-928562')).toBeNull();
 
-    await view.rerender(<TopicFilterHarness selectedTopic={first} topicDetail={first} />);
+    await view.rerender(<TopicFilterHarness topicDetail={first} />);
     const firstScreen = within(view.getByTestId('topic-screen-nodeseek-863650'));
     expect(firstScreen.getByTestId('topic-detail-loaded')).toBeTruthy();
     expect(firstScreen.getByTestId('topic-opening-title')).toHaveTextContent(first.title);
 
-    await view.rerender(<TopicFilterHarness selectedTopic={next} topicDetail={next} />);
+    await view.rerender(<TopicFilterHarness topicDetail={next} />);
     const nextScreen = within(view.getByTestId('topic-screen-nodeseek-928562'));
     expect(nextScreen.getByTestId('topic-detail-loaded')).toBeTruthy();
     expect(nextScreen.getByTestId('topic-opening-title')).toHaveTextContent(next.title);
@@ -1243,7 +1289,7 @@ describe('Topic reply filters', () => {
     );
     const images = Array.from({ length: 8 }, (_, index) => `<img src="https://images.example/${index}.jpg">`);
     const detail = { ...topic, contentHtml: `<p>${images.join(separator)}</p>`, replyCount: 0, replies: [] };
-    const screen = await render(<TopicFilterHarness selectedTopic={detail} topicDetail={detail} topicReplies={[]} />);
+    const screen = await render(<TopicFilterHarness topicDetail={detail} topicReplies={[]} />);
     const data = lastFlashListProps.data as TopicListItem[];
     const rows = data.flatMap((item, index) =>
       item.type === 'topicContent' && item.content.type === 'content' && item.content.row.type === 'richText'
@@ -1279,7 +1325,7 @@ describe('Topic reply filters', () => {
   it('shares the non-selectable HTML configuration across mounted replies', async () => {
     mockHtmlConfigMounted.mockClear();
     const detail = { ...topic, contentHtml: '' };
-    const view = await render(<TopicFilterHarness selectedTopic={detail} topicDetail={detail} />);
+    const view = await render(<TopicFilterHarness topicDetail={detail} />);
     expect(view.getByTestId('topic-detail-loaded')).toBeTruthy();
     expect(lastFlashListItemTypes.filter((type) => type.startsWith('reply')).length).toBeGreaterThan(1);
     expect(mockHtmlConfigMounted.mock.calls.filter(([selectable]) => selectable === false)).toHaveLength(1);
@@ -1297,12 +1343,7 @@ describe('Topic reply filters', () => {
         replies: sourceReplies
       };
       const page = (loading: boolean) => (
-        <TopicFilterHarness
-          selectedTopic={loaded}
-          topicDetail={loaded}
-          topicReplies={loading ? [] : sourceReplies}
-          repliesLoading={loading}
-        />
+        <TopicFilterHarness topicDetail={loaded} topicReplies={loading ? [] : sourceReplies} repliesLoading={loading} />
       );
       const view = await render(page(true));
       await act(() => lastFlashListProps.onLoad());
@@ -1334,9 +1375,7 @@ describe('Topic reply filters', () => {
     const uriB = replies[2].authorAvatar;
     const callsFor = <T,>(calls: readonly (readonly [T])[], value: T) => calls.filter(([key]) => key === value).length;
     mockRealViewportCells = true;
-    const view = await render(
-      <TopicFilterHarness selectedTopic={detail} topicDetail={detail} topicReplies={replies} />
-    );
+    const view = await render(<TopicFilterHarness topicDetail={detail} topicReplies={replies} />);
     let control: Awaited<ReturnType<typeof render>> | undefined;
     try {
       const data = lastFlashListProps.data as TopicListItem[];
@@ -1477,12 +1516,7 @@ describe('Topic reply filters', () => {
     const detail: TopicDetail = { ...topic, source: 'linuxdo', contentHtml: '', replies: [], replyCount: 2 };
     const onLocateReply = jest.fn(async (_target: ReplyLocationTarget) => 'completed');
     const tree = (reply: Reply) => (
-      <TopicFilterHarness
-        onLocateReply={onLocateReply}
-        selectedTopic={detail}
-        topicDetail={detail}
-        topicReplies={[reply]}
-      />
+      <TopicFilterHarness onLocateReply={onLocateReply} topicDetail={detail} topicReplies={[reply]} />
     );
     mockRecycledReplySlot = true;
     const view = await render(tree(firstReply));
@@ -1522,7 +1556,7 @@ describe('Topic reply filters', () => {
     'keeps %s reply filters outside horizontal scroll surfaces',
     async (source) => {
       const detail = { ...topic, source };
-      const view = await render(<TopicFilterHarness selectedTopic={detail} topicDetail={detail} />);
+      const view = await render(<TopicFilterHarness topicDetail={detail} />);
       let ancestor = view.getByLabelText('全部，已选择').parent;
       while (ancestor) {
         expect(ancestor.props.horizontal).not.toBe(true);
@@ -1542,7 +1576,7 @@ describe('Topic reply filters', () => {
     'keeps %s reply search above the keyboard through empty results and repeated keyboard layouts',
     async (source) => {
       const detail = { ...topic, source };
-      const view = await render(<TopicFilterHarness selectedTopic={detail} topicDetail={detail} />);
+      const view = await render(<TopicFilterHarness topicDetail={detail} />);
       const viewport = () => view.getByTestId('topic-keyboard-viewport');
       const layout = (height: number) =>
         fireEvent(viewport(), 'layout', {
@@ -1595,7 +1629,6 @@ describe('Topic reply filters', () => {
       const session = useTopicSessionController({ notify: () => undefined, topic: detail });
       return (
         <TopicFilterHarness
-          selectedTopic={detail}
           topicDetail={detail}
           sessionOverride={session}
           canUseNodeSeekActions
@@ -1651,14 +1684,7 @@ describe('Topic reply filters', () => {
     const detail = { ...topic, source: 'nodeseek' as const };
     function Harness() {
       const session = useTopicSessionController({ notify: () => undefined, topic: detail });
-      return (
-        <TopicFilterHarness
-          selectedTopic={detail}
-          topicDetail={detail}
-          sessionOverride={session}
-          canUseNodeSeekActions
-        />
-      );
+      return <TopicFilterHarness topicDetail={detail} sessionOverride={session} canUseNodeSeekActions />;
     }
     const view = await render(<Harness />);
     const viewport = () => view.getByTestId('topic-keyboard-viewport');
@@ -1698,7 +1724,7 @@ describe('Topic reply filters', () => {
         .mockImplementation((_relative, callback) => callback(0, 640, 368, 52));
       mockMeasureTopicViewport.mockImplementation((callback) => callback(0, 80, 400, 420));
       mockScrollToOffset.mockImplementation(() => undefined);
-      const view = await render(<TopicFilterHarness selectedTopic={detail} topicDetail={detail} topicReplies={[]} />);
+      const view = await render(<TopicFilterHarness topicDetail={detail} topicReplies={[]} />);
       const layoutList = (height: number) =>
         act(() => lastFlashListProps.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 400, height } } }));
       const showKeyboard = () =>
@@ -1758,12 +1784,10 @@ describe('Topic reply filters', () => {
 
         await fireEvent(view.getByLabelText('评论内查找'), 'focus');
         await act(() => lastFlashListProps.onContentSizeChange(400, 800));
-        await view.rerender(
-          <TopicFilterHarness active={false} selectedTopic={detail} topicDetail={detail} topicReplies={[]} />
-        );
+        await view.rerender(<TopicFilterHarness active={false} topicDetail={detail} topicReplies={[]} />);
         await act(() => measurements.splice(0).forEach((measure) => measure(16, 480, 368, 52)));
         expect(mockScrollToOffset).not.toHaveBeenCalled();
-        await view.rerender(<TopicFilterHarness selectedTopic={detail} topicDetail={detail} topicReplies={[]} />);
+        await view.rerender(<TopicFilterHarness topicDetail={detail} topicReplies={[]} />);
         measureLayout.mockImplementation((_relative, callback) => callback(0, 640, 368, 60));
         await act(() => measurements.splice(0).forEach((measure) => measure(16, 480, 368, 60)));
         expect(mockScrollToOffset).toHaveBeenLastCalledWith({ animated: false, offset: 292 });
@@ -1804,7 +1828,6 @@ describe('Topic reply filters', () => {
         return (
           <TopicFilterHarness
             active={active}
-            selectedTopic={selected}
             topicDetail={selected}
             topicReplies={window}
             prepareContent={false}
@@ -1888,7 +1911,6 @@ describe('Topic reply filters', () => {
       const rows = (floors: number[]) => floors.map((floor) => ({ ...sourceReplies[0], commentId: floor, floor }));
       const tree = (floors: number[], boundary?: number) => (
         <TopicFilterHarness
-          selectedTopic={detail}
           topicDetail={detail}
           topicReplies={rows(floors)}
           unreadReplyCount={5}
@@ -1919,12 +1941,7 @@ describe('Topic reply filters', () => {
       contentHtml: `<aside class="quote" data-post="${postNumber}" data-topic="2686247" data-username="alice"><div class="title"><img width="24" height="24" src="https://example.com/alice.png"><a href="https://linux.do/t/2686247/${postNumber}">引用主题</a></div><blockquote>preview</blockquote></aside>`
     };
     const view = await render(
-      <TopicFilterHarness
-        selectedTopic={quoteTopic}
-        topicDetail={quoteTopic}
-        onOpenTopic={onOpenTopic}
-        onLocateReply={onLocateReply}
-      />
+      <TopicFilterHarness topicDetail={quoteTopic} onOpenTopic={onOpenTopic} onLocateReply={onLocateReply} />
     );
     const quoteCard = within(view.getByTestId(`topic-quote-2686247-${postNumber}`));
     expect(quoteCard.getByText('引用主题').props.numberOfLines).toBe(2);
@@ -1947,7 +1964,6 @@ describe('Topic reply filters', () => {
     const opening = { ...topic, source: 'linuxdo' as const, commentId: 100, replies: [], replyCount: 0 };
     const tree = (requestId: number, location?: TopicLocationTarget) => (
       <TopicFilterHarness
-        selectedTopic={opening}
         topicDetail={opening}
         topicReplies={[]}
         location={location}
@@ -1990,7 +2006,7 @@ describe('Topic reply filters', () => {
 
   it('shows an ended empty Yaohuo topic without reply tools or an error state', async () => {
     const ended: TopicDetail = { ...topic, source: 'yaohuo', closed: true, replyCount: 0, replies: [] };
-    const view = await render(<TopicFilterHarness topicDetail={ended} selectedTopic={ended} topicReplies={[]} />);
+    const view = await render(<TopicFilterHarness topicDetail={ended} topicReplies={[]} />);
     expect(view.getByText('已结束')).toBeTruthy();
     expect(view.getByText('暂无回复')).toBeTruthy();
     expect(view.queryByLabelText('写回复')).toBeNull();
@@ -2002,9 +2018,7 @@ describe('Topic reply filters', () => {
 
   it('keeps existing replies and reading tools visible after a Yaohuo topic ends', async () => {
     const ended: TopicDetail = { ...topic, source: 'yaohuo', closed: true, replyCount: sourceReplies.length };
-    const view = await render(
-      <TopicFilterHarness topicDetail={ended} selectedTopic={ended} topicReplies={sourceReplies} />
-    );
+    const view = await render(<TopicFilterHarness topicDetail={ended} topicReplies={sourceReplies} />);
     expect(view.getByText('已结束')).toBeTruthy();
     expect(view.getByLabelText('评论内查找')).toBeTruthy();
     expect(view.getByLabelText('回复排序，当前正序')).toBeTruthy();
@@ -2029,9 +2043,7 @@ describe('Topic reply filters', () => {
     };
     const topicReplies = [{ ...sourceReplies[0], authorId: '20', authorLevelLabel: '活跃' }];
     try {
-      const view = await render(
-        <TopicFilterHarness selectedTopic={topicDetail} topicDetail={topicDetail} topicReplies={topicReplies} />
-      );
+      const view = await render(<TopicFilterHarness topicDetail={topicDetail} topicReplies={topicReplies} />);
       expect(await view.findByTestId('topic-detail-loaded')).toBeTruthy();
       expect(view.getByText('管理')).toBeTruthy();
       expect(view.getByText('活跃')).toBeTruthy();
@@ -2141,7 +2153,6 @@ describe('Topic reply filters', () => {
       <TopicFilterHarness
         decisionForOverride={decisionFor}
         sessionOverride={hook.result.current}
-        selectedTopic={closedTopic}
         topicDetail={closedTopic}
         topicReplies={[editableReply]}
       />
@@ -2177,7 +2188,6 @@ describe('Topic reply filters', () => {
     const view = await render(
       <TopicFilterHarness
         loadedQuotedReplies={{ [`linuxdo:${acceptedTopic.id}:${acceptedFloor}`]: acceptedReply }}
-        selectedTopic={acceptedTopic}
         topicDetail={acceptedTopic}
         topicReplies={[]}
       />
@@ -2205,9 +2215,7 @@ describe('Topic reply filters', () => {
     mockNodeSeekTopicReactionStats.mockReturnValue([{ label: '点赞', value: 7 }]);
 
     try {
-      const view = await render(
-        <TopicFilterHarness selectedTopic={nodeSeekTopic} topicDetail={nodeSeekTopic} topicReplies={[]} />
-      );
+      const view = await render(<TopicFilterHarness topicDetail={nodeSeekTopic} topicReplies={[]} />);
 
       expect(mockNodeSeekTopicReactionStats).toHaveBeenCalledTimes(1);
       expect(view.getByTestId('readonly-stat-点赞').props.children).toBe('点赞 7');
@@ -2357,7 +2365,6 @@ describe('Topic reply filters', () => {
       <TopicFilterHarness
         onLoadMoreReplies={loadMore}
         replyHasMore
-        selectedTopic={targetTopic}
         targetReply={{ commentId: 11640077, floor: 21 }}
         topicDetail={targetTopic}
         topicReplies={pages[2]}
@@ -2412,42 +2419,46 @@ describe('Topic reply filters', () => {
       };
       const locateReply = jest.fn(async () => 'completed');
       mockScrollToIndex.mockClear();
-      const view = await render(
-        <TopicFilterHarness
-          nodeSeekUserId={nodeSeekUserId}
-          onLocateReply={locateReply}
-          selectedTopic={targetTopic}
-          topicDetail={targetTopic}
-          topicReplies={replies}
-        />
-      );
-      const target = view.getByRole('link', { name: '定位回复目标，第 3 楼' });
-      const otherTarget = view.getByRole('link', { name: '定位回复目标，第 4 楼' });
+      jest.useFakeTimers();
+      try {
+        const view = await render(
+          <TopicFilterHarness
+            nodeSeekUserId={nodeSeekUserId}
+            onLocateReply={locateReply}
+            topicDetail={targetTopic}
+            topicReplies={replies}
+          />
+        );
+        const target = view.getByRole('link', { name: '定位回复目标，第 3 楼' });
+        const otherTarget = view.getByRole('link', { name: '定位回复目标，第 4 楼' });
 
-      await fireEvent.press(target);
-      await waitFor(() => {
-        expect(locateReply).toHaveBeenCalledTimes(1);
-        expect(mockScrollToIndex).toHaveBeenCalledTimes(1);
-      });
-      const targetHighlightStyle = () =>
-        StyleSheet.flatten(view.getByTestId('reply-floor-3').parent?.parent?.props.style);
-      expect(targetHighlightStyle()?.backgroundColor).toBeTruthy();
-      await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 1_850));
-      });
-      expect(targetHighlightStyle()?.backgroundColor).toBeUndefined();
-      await fireEvent.press(target);
-      await waitFor(() => expect(mockScrollToIndex).toHaveBeenCalledTimes(2));
-      expect(targetHighlightStyle()?.backgroundColor).toBeTruthy();
-      await fireEvent.press(otherTarget);
-      await waitFor(() => expect(mockScrollToIndex).toHaveBeenCalledTimes(3));
-      await fireEvent.press(target);
-      await waitFor(() => expect(mockScrollToIndex).toHaveBeenCalledTimes(4));
+        await fireEvent.press(target);
+        await waitFor(() => {
+          expect(locateReply).toHaveBeenCalledTimes(1);
+          expect(mockScrollToIndex).toHaveBeenCalledTimes(1);
+        });
+        const targetHighlightStyle = () =>
+          StyleSheet.flatten(view.getByTestId('reply-floor-3').parent?.parent?.props.style);
+        expect(targetHighlightStyle()?.backgroundColor).toBeTruthy();
+        await act(async () => jest.advanceTimersByTimeAsync(1_799));
+        expect(targetHighlightStyle()?.backgroundColor).toBeTruthy();
+        await act(async () => jest.advanceTimersByTimeAsync(51));
+        expect(targetHighlightStyle()?.backgroundColor).toBeUndefined();
+        await fireEvent.press(target);
+        await waitFor(() => expect(mockScrollToIndex).toHaveBeenCalledTimes(2));
+        expect(targetHighlightStyle()?.backgroundColor).toBeTruthy();
+        await fireEvent.press(otherTarget);
+        await waitFor(() => expect(mockScrollToIndex).toHaveBeenCalledTimes(3));
+        await fireEvent.press(target);
+        await waitFor(() => expect(mockScrollToIndex).toHaveBeenCalledTimes(4));
 
-      expect(locateReply).toHaveBeenCalledTimes(4);
-      expect(mockScrollToIndex).toHaveBeenLastCalledWith(
-        expect.objectContaining({ animated: true, index: lastReplyListIndex(3), viewPosition: 0 })
-      );
+        expect(locateReply).toHaveBeenCalledTimes(4);
+        expect(mockScrollToIndex).toHaveBeenLastCalledWith(
+          expect.objectContaining({ animated: true, index: lastReplyListIndex(3), viewPosition: 0 })
+        );
+      } finally {
+        jest.useRealTimers();
+      }
     }
   );
 
@@ -2462,16 +2473,9 @@ describe('Topic reply filters', () => {
         category: '开发调优'
       };
       const entry = {
+        ...pendingReadingEntry(stage === 'cached' ? undefined : { kind: 'reply', target: { floor: 2 } }),
         ready: stage === 'positioning',
-        positionReady: false,
-        windowReady: false,
-        windowLoaded: jest.fn(),
-        anchor: undefined,
-        location: stage === 'cached' ? undefined : ({ kind: 'reply', target: { floor: 2 } } as const),
-        baseline: undefined,
-        highest: undefined,
-        positioned: jest.fn(),
-        failed: jest.fn()
+        windowReady: false
       };
       const view = await render(
         <TopicFilterHarness
@@ -2493,7 +2497,6 @@ describe('Topic reply filters', () => {
       expect(view.queryByTestId('topic-detail-loaded')).toBeNull();
       await view.rerender(
         <TopicFilterHarness
-          selectedTopic={targetTopic}
           topicDetail={targetTopic}
           readingEntry={{ ...entry, ready: true, positionReady: true, windowReady: true }}
         />
@@ -2640,22 +2643,10 @@ describe('Topic reply filters', () => {
       const positioned = jest.fn();
       const tree = (windowReady: boolean) => (
         <TopicFilterHarness
-          selectedTopic={targetTopic}
           topicDetail={targetTopic}
           topicReplies={replies(windowReady ? 171 : 20)}
           location={location}
-          readingEntry={{
-            ready: true,
-            positionReady: false,
-            windowReady,
-            windowLoaded: jest.fn(),
-            anchor: undefined,
-            location,
-            baseline: 180,
-            highest: 250,
-            positioned,
-            failed: jest.fn()
-          }}
+          readingEntry={{ ...pendingReadingEntry(location, positioned), windowReady, baseline: 180, highest: 250 }}
         />
       );
       mockScrollToIndex.mockClear();
@@ -2694,7 +2685,6 @@ describe('Topic reply filters', () => {
     };
     const tree = (targetReplyRequestId: number) => (
       <TopicFilterHarness
-        selectedTopic={targetTopic}
         targetReply={{ floor: 3 }}
         targetReplyRequestId={targetReplyRequestId}
         topicDetail={targetTopic}
@@ -2753,12 +2743,7 @@ describe('Topic reply filters', () => {
     const selected = { ...topic, source: 'nodeseek' as const, replies, replyCount: 250 };
     const locate = jest.fn(async (_target: ReplyLocationTarget) => 'failed');
     const view = await render(
-      <TopicFilterHarness
-        selectedTopic={selected}
-        topicDetail={selected}
-        topicReplies={replies}
-        onLocateReply={locate}
-      />
+      <TopicFilterHarness topicDetail={selected} topicReplies={replies} onLocateReply={locate} />
     );
     await fireEvent.press(view.getByRole('link', { name: '定位回复目标，第 181 楼' }));
     expect(locate).toHaveBeenCalledWith({ floor: 181 });
@@ -2782,7 +2767,6 @@ describe('Topic reply filters', () => {
     };
     const tree = (items: Reply[]) => (
       <TopicFilterHarness
-        selectedTopic={targetTopic}
         topicDetail={targetTopic}
         topicReplies={items}
         onLocateReply={locateReply}
@@ -2876,12 +2860,7 @@ describe('Topic reply filters', () => {
       mockGetFirstItemOffset.mockImplementation(() => headerHeight);
       try {
         const view = await render(
-          <TopicFilterHarness
-            selectedTopic={tallTopic}
-            topicDetail={tallTopic}
-            topicReplies={replies}
-            readingRuntime={reading}
-          />
+          <TopicFilterHarness topicDetail={tallTopic} topicReplies={replies} readingRuntime={reading} />
         );
         const floor = content === 'opening' ? 1 : 2;
         const items = lastFlashListProps.data as TopicListItem[];
@@ -2915,22 +2894,10 @@ describe('Topic reply filters', () => {
           floor === 1 ? { kind: 'opening' } : { kind: 'reply', target: { floor, readingResume: true } };
         const reopened = await render(
           <TopicFilterHarness
-            selectedTopic={tallTopic}
             topicDetail={tallTopic}
             topicReplies={replies}
             location={location}
-            readingEntry={{
-              ready: true,
-              positionReady: false,
-              windowReady: true,
-              windowLoaded: jest.fn(),
-              anchor,
-              location,
-              baseline: floor,
-              highest: 4,
-              positioned: jest.fn(),
-              failed: jest.fn()
-            }}
+            readingEntry={{ ...pendingReadingEntry(location), anchor, baseline: floor, highest: 4 }}
           />
         );
         await waitFor(() => expect(mockScrollToIndex).toHaveBeenCalledTimes(1));
@@ -3074,9 +3041,7 @@ describe('Topic reply filters', () => {
         )
       );
       nativeAnchor.connect(hook.result.current);
-      const view = await render(
-        <TopicFilterHarness selectedTopic={tallTopic} topicDetail={tallTopic} topicReplies={replies} />
-      );
+      const view = await render(<TopicFilterHarness topicDetail={tallTopic} topicReplies={replies} />);
       targetIndex = lastReplyListIndex(1);
       expect(lastFlashListItemTypes[targetIndex]).toBe('reply');
       for (const height of [240, 1800]) {
@@ -3156,18 +3121,10 @@ describe('Topic reply filters', () => {
         active={active}
         targetReply={{ floor, readingResume: change === 'projected position' }}
         targetReplyRequestId={requestId}
-        readingEntry={{
-          ready: true,
-          positionReady: false,
-          windowReady: true,
-          windowLoaded: jest.fn(),
-          anchor: undefined,
-          location: { kind: 'reply', target: { floor, readingResume: change === 'projected position' } },
-          baseline: undefined,
-          highest: undefined,
-          positioned,
-          failed: jest.fn()
-        }}
+        readingEntry={pendingReadingEntry(
+          { kind: 'reply', target: { floor, readingResume: change === 'projected position' } },
+          positioned
+        )}
       />
     );
     try {
@@ -3334,23 +3291,11 @@ describe('Topic reply filters', () => {
       mockScrollToIndex.mockImplementation(() => undefined);
       const positioned = jest.fn();
       const location: TopicLocationTarget = { kind: 'reply', target: { floor: 2, readingResume: true } };
-      const entry = {
-        ready: true,
-        positionReady: false,
-        windowReady: true,
-        windowLoaded: jest.fn(),
-        anchor: undefined,
-        location,
-        baseline: undefined,
-        highest: undefined,
-        positioned,
-        failed: jest.fn()
-      };
+      const entry = pendingReadingEntry(location, positioned);
       const detail: TopicDetail = { ...topic, source: 'linuxdo', contentHtml: '<p>Opening before the target</p>' };
       try {
         const view = await render(
           <TopicFilterHarness
-            selectedTopic={detail}
             topicDetail={detail}
             topicReplies={[sourceReplies[1]]}
             location={location}
@@ -3416,18 +3361,7 @@ describe('Topic reply filters', () => {
       mockFlashListLayoutReady = false;
       mockScrollToIndex.mockImplementation(() => undefined);
       const location: TopicLocationTarget = { kind: 'reply', target: { floor: 2, readingResume: true } };
-      const entry = {
-        ready: true,
-        positionReady: false,
-        windowReady: true,
-        windowLoaded: jest.fn(),
-        anchor: undefined,
-        location,
-        baseline: undefined,
-        highest: undefined,
-        positioned: jest.fn(),
-        failed: jest.fn()
-      };
+      const entry = pendingReadingEntry(location);
       const view = await render(<TopicFilterHarness location={location} readingEntry={entry} />);
       await act(() => {
         lastFlashListProps.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 320, height: 700 } } });
@@ -3466,18 +3400,7 @@ describe('Topic reply filters', () => {
       .mockImplementation((value) => Math.round(value * 2.625) / 2.625);
     const positioned = jest.fn();
     const location: TopicLocationTarget = { kind: 'reply', target: { floor: 2, readingResume: true } };
-    const entry = {
-      ready: true,
-      positionReady: false,
-      windowReady: true,
-      windowLoaded: jest.fn(),
-      anchor: undefined,
-      location,
-      baseline: undefined,
-      highest: undefined,
-      positioned,
-      failed: jest.fn()
-    };
+    const entry = pendingReadingEntry(location, positioned);
     try {
       const view = await render(<TopicFilterHarness location={location} readingEntry={entry} />);
       const row = (lastFlashListProps.data as TopicListItem[])[lastReplyListIndex(2)];
@@ -3573,18 +3496,7 @@ describe('Topic reply filters', () => {
       const view = await render(
         <TopicFilterHarness
           location={{ kind: 'opening' }}
-          readingEntry={{
-            ready: true,
-            positionReady: false,
-            windowReady: true,
-            windowLoaded: jest.fn(),
-            anchor: undefined,
-            location: { kind: 'opening' },
-            baseline: undefined,
-            highest: undefined,
-            positioned,
-            failed: jest.fn()
-          }}
+          readingEntry={pendingReadingEntry({ kind: 'opening' }, positioned)}
         />
       );
       expect(positioned).toHaveBeenCalledTimes(1);
@@ -3701,22 +3613,17 @@ describe('Topic reply filters', () => {
         }
       }
     };
-    hook.result.current.acceptScrollOffset(
-      nativeOffset,
-      ++timestamp,
-      manager.getMaxScrollOffset(),
-      nativeAnchor.stamp(0)
-    );
+    const acceptNativeOffset = (requestId?: number) =>
+      hook.result.current.acceptScrollOffset(
+        nativeOffset,
+        ++timestamp,
+        manager.getMaxScrollOffset(),
+        nativeAnchor.stamp(requestId)
+      );
+    acceptNativeOffset(0);
     hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
     if (eventOrder.endsWith('before correction acknowledgement') || eventOrder === 'disable pending correction') {
-      expect(
-        hook.result.current.acceptScrollOffset(
-          nativeOffset,
-          ++timestamp,
-          manager.getMaxScrollOffset(),
-          nativeAnchor.stamp(0)
-        )
-      ).toBe(true);
+      expect(acceptNativeOffset(0)).toBe(true);
       beforeHeight += 300;
       hook.result.current.applyOffsetCorrection();
       expect(anchorDelta).toBe(300);
@@ -3732,14 +3639,7 @@ describe('Topic reply filters', () => {
         expect(
           hook.result.current.beginScrollInteraction('drag', ++timestamp, nativeOffset, nativeAnchor.stamp(0))
         ).toBe(true);
-        expect(
-          hook.result.current.acceptScrollOffset(
-            nativeOffset,
-            ++timestamp,
-            manager.getMaxScrollOffset(),
-            nativeAnchor.stamp(0)
-          )
-        ).toBe(true);
+        expect(acceptNativeOffset(0)).toBe(true);
         logicalOffset = nativeOffset;
         hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
         const targetScreenY = beforeHeight - nativeOffset;
@@ -3747,14 +3647,7 @@ describe('Topic reply filters', () => {
         hook.result.current.applyOffsetCorrection();
         expect(anchorDelta).toBe(100);
         nativeOffset += anchorDelta;
-        expect(
-          hook.result.current.acceptScrollOffset(
-            nativeOffset,
-            ++timestamp,
-            manager.getMaxScrollOffset(),
-            nativeAnchor.stamp()
-          )
-        ).toBe(true);
+        expect(acceptNativeOffset()).toBe(true);
         logicalOffset = nativeOffset;
         hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
         expect(beforeHeight - nativeOffset).toBe(targetScreenY);
@@ -3763,34 +3656,15 @@ describe('Topic reply filters', () => {
         hook.result.current.handlerMethods.scrollToOffset({ offset: target, animated: false });
         expect(nativeScroll).toHaveBeenLastCalledWith(expect.objectContaining({ y: target, animated: false }));
         nativeOffset = target;
-        if (
-          hook.result.current.acceptScrollOffset(
-            nativeOffset,
-            ++timestamp,
-            manager.getMaxScrollOffset(),
-            nativeAnchor.stamp(0)
-          )
-        ) {
+        if (acceptNativeOffset(0)) {
           logicalOffset = nativeOffset;
         }
         nativeScroll.mockClear();
         nativeOffset += anchorDelta;
-        hook.result.current.acceptScrollOffset(
-          nativeOffset,
-          ++timestamp,
-          manager.getMaxScrollOffset(),
-          nativeAnchor.stamp()
-        );
+        acceptNativeOffset();
         expect(nativeScroll).toHaveBeenLastCalledWith(expect.objectContaining({ y: target, animated: false }));
         nativeOffset = nativeScroll.mock.calls.at(-1)![0].y;
-        expect(
-          hook.result.current.acceptScrollOffset(
-            nativeOffset,
-            ++timestamp,
-            manager.getMaxScrollOffset(),
-            nativeAnchor.stamp()
-          )
-        ).toBe(true);
+        expect(acceptNativeOffset()).toBe(true);
         logicalOffset = nativeOffset;
         expect(nativeOffset).toBe(target);
       }
@@ -4073,7 +3947,7 @@ describe('Topic reply filters', () => {
     };
     lastFlashListItemTypes = [];
 
-    await render(<TopicFilterHarness selectedTopic={longTopic} topicDetail={longTopic} topicReplies={[]} />);
+    await render(<TopicFilterHarness topicDetail={longTopic} topicReplies={[]} />);
 
     const contentItemCount = lastFlashListItemTypes.filter((type) => type === 'topicContent').length;
     expect(contentItemCount).toBeGreaterThan(1);
@@ -4100,9 +3974,7 @@ describe('Topic reply filters', () => {
     const compiledRow = (item: TopicListItem) =>
       item.type === 'topicContent' && item.content.type !== 'accessNotice' ? item.content.row : null;
     mockBodyMediaViewportRowKeys = [];
-    const view = await render(
-      <TopicFilterHarness selectedTopic={terminalTopic} topicDetail={terminalTopic} topicReplies={[]} />
-    );
+    const view = await render(<TopicFilterHarness topicDetail={terminalTopic} topicReplies={[]} />);
     const initialItems = lastFlashListProps.data as TopicListItem[];
     const headerItem = initialItems.find((item) => compiledRow(item)?.type === 'terminalReportHeader');
     const headerRow = headerItem ? compiledRow(headerItem) : null;
@@ -4116,15 +3988,7 @@ describe('Topic reply filters', () => {
     if (!imageItem || !codeTabId) throw new Error('terminal body missing');
     expect(compiledRow(imageItem)?.networkMediaCount).toBe(1);
 
-    await act(() =>
-      lastFlashListProps.onViewableItemsChanged({
-        viewableItems: [headerItem, imageItem].map((item) => ({
-          index: initialItems.indexOf(item),
-          isViewable: true,
-          item
-        }))
-      })
-    );
+    await act(() => reportViewableRows(initialItems, headerItem, imageItem));
     expect(mockBodyMediaViewportRowKeys).toContain(imageItem.key);
 
     await fireEvent.press(view.getByRole('tab', { name: 'Code' }));
@@ -4134,15 +3998,7 @@ describe('Topic reply filters', () => {
       compiledRow(item)?.ancestorFrames.some((frame) => frame.kind === 'terminalTab' && frame.tabId === codeTabId)
     );
     if (!codeHeaderItem || !codeItem) throw new Error('selected code body missing');
-    await act(() =>
-      lastFlashListProps.onViewableItemsChanged({
-        viewableItems: [codeHeaderItem, codeItem].map((item) => ({
-          index: codeItems.indexOf(item),
-          isViewable: true,
-          item
-        }))
-      })
-    );
+    await act(() => reportViewableRows(codeItems, codeHeaderItem, codeItem));
     expect(mockBodyMediaViewportRowKeys).toContain(codeItem.key);
 
     await fireEvent.press(view.getByRole('tab', { name: 'Long image' }));
@@ -4159,19 +4015,11 @@ describe('Topic reply filters', () => {
       createdAt: '2026-08-23T07:17:00.000Z',
       floor: 12
     };
-    const detailsTopic: TopicDetail = {
-      ...topic,
-      contentHtml: '<p>opening body</p>',
-      id: '889473',
-      replies: [detailsReply],
-      replyCount: 1,
-      source: 'nodeseek',
-      url: 'https://www.nodeseek.com/post-889473-1'
-    };
+    const detailsTopic: TopicDetail = topicWithReplies('nodeseek', '889473', 'https://www.nodeseek.com/post-889473-1', [
+      detailsReply
+    ]);
     mockBodyMediaViewportRowKeys = [];
-    const view = await render(
-      <TopicFilterHarness selectedTopic={detailsTopic} topicDetail={detailsTopic} topicReplies={[detailsReply]} />
-    );
+    const view = await render(<TopicFilterHarness topicDetail={detailsTopic} topicReplies={[detailsReply]} />);
     const collapsedItems = lastFlashListProps.data as TopicListItem[];
     const headerItem = collapsedItems.find(
       (item) => item.type === 'replyContent' && item.content.type === 'disclosureHeader'
@@ -4181,17 +4029,7 @@ describe('Topic reply filters', () => {
       false
     );
 
-    await act(() =>
-      lastFlashListProps.onViewableItemsChanged({
-        viewableItems: [
-          {
-            index: collapsedItems.indexOf(headerItem),
-            isViewable: true,
-            item: headerItem
-          }
-        ]
-      })
-    );
+    await act(() => reportViewableRows(collapsedItems, headerItem));
     await fireEvent.press(view.getByRole('button', { name: '哼' }));
 
     const expandedItems = lastFlashListProps.data as TopicListItem[];
@@ -4212,30 +4050,21 @@ describe('Topic reply filters', () => {
       signatureHtml:
         '<details><summary>Signature media</summary><p><img src="https://img.example.com/signature.png"></p></details>'
     };
-    const signatureTopic: TopicDetail = {
-      ...topic,
-      contentHtml: '<p>opening body</p>',
-      id: 'signature-first-expansion',
-      replies: [signatureReply],
-      replyCount: 1,
-      source: 'linuxdo',
-      url: 'https://linux.do/t/signature-first-expansion'
-    };
-    mockBodyMediaViewportRowKeys = [];
-    const view = await render(
-      <TopicFilterHarness selectedTopic={signatureTopic} topicDetail={signatureTopic} topicReplies={[signatureReply]} />
+    const signatureTopic: TopicDetail = topicWithReplies(
+      'linuxdo',
+      'signature-first-expansion',
+      'https://linux.do/t/signature-first-expansion',
+      [signatureReply]
     );
+    mockBodyMediaViewportRowKeys = [];
+    const view = await render(<TopicFilterHarness topicDetail={signatureTopic} topicReplies={[signatureReply]} />);
     const collapsedItems = lastFlashListProps.data as TopicListItem[];
     const headerItem = collapsedItems.find(
       (item) => item.type === 'replySignatureContent' && item.content.type === 'disclosureHeader'
     );
     if (!headerItem) throw new Error('signature details header missing');
 
-    await act(() =>
-      lastFlashListProps.onViewableItemsChanged({
-        viewableItems: [{ index: collapsedItems.indexOf(headerItem), isViewable: true, item: headerItem }]
-      })
-    );
+    await act(() => reportViewableRows(collapsedItems, headerItem));
     await fireEvent.press(view.getByRole('button', { name: 'Signature media' }));
 
     const imageItem = (lastFlashListProps.data as TopicListItem[]).find(
@@ -4253,19 +4082,14 @@ describe('Topic reply filters', () => {
       createdAt: '2026-08-23T07:17:00.000Z',
       floor: 12
     };
-    const initialTopic: TopicDetail = {
-      ...topic,
-      contentHtml: '<p>opening body</p>',
-      id: '889473-stable-media-window',
-      replies: [detailsReply],
-      replyCount: 1,
-      source: 'nodeseek',
-      url: 'https://www.nodeseek.com/post-889473-1'
-    };
-    mockBodyMediaViewportRowKeys = [];
-    const view = await render(
-      <TopicFilterHarness selectedTopic={initialTopic} topicDetail={initialTopic} topicReplies={[detailsReply]} />
+    const initialTopic: TopicDetail = topicWithReplies(
+      'nodeseek',
+      '889473-stable-media-window',
+      'https://www.nodeseek.com/post-889473-1',
+      [detailsReply]
     );
+    mockBodyMediaViewportRowKeys = [];
+    const view = await render(<TopicFilterHarness topicDetail={initialTopic} topicReplies={[detailsReply]} />);
     const initialItems = lastFlashListProps.data as TopicListItem[];
     const headerItem = initialItems.find(
       (item) => item.type === 'replyContent' && item.content.type === 'disclosureHeader'
@@ -4289,13 +4113,7 @@ describe('Topic reply filters', () => {
       floor: 11
     };
     const updatedTopic = { ...initialTopic, replies: [insertedReply, detailsReply], replyCount: 2 };
-    await view.rerender(
-      <TopicFilterHarness
-        selectedTopic={updatedTopic}
-        topicDetail={updatedTopic}
-        topicReplies={[insertedReply, detailsReply]}
-      />
-    );
+    await view.rerender(<TopicFilterHarness topicDetail={updatedTopic} topicReplies={[insertedReply, detailsReply]} />);
 
     const updatedItems = lastFlashListProps.data as TopicListItem[];
     const updatedHeaderIndex = updatedItems.findIndex((item) => item.key === headerItem.key);
@@ -4306,11 +4124,7 @@ describe('Topic reply filters', () => {
     await fireEvent.press(view.getByLabelText('倒序'));
     const reorderedTopic = { ...updatedTopic, replies: [detailsReply, insertedReply] };
     await view.rerender(
-      <TopicFilterHarness
-        selectedTopic={reorderedTopic}
-        topicDetail={reorderedTopic}
-        topicReplies={[detailsReply, insertedReply]}
-      />
+      <TopicFilterHarness topicDetail={reorderedTopic} topicReplies={[detailsReply, insertedReply]} />
     );
 
     const reorderedKeys = (lastFlashListProps.data as TopicListItem[]).map((item) => item.key);
@@ -4334,9 +4148,7 @@ describe('Topic reply filters', () => {
       url: 'https://linux.do/t/topic/callout-first-expansion'
     };
     mockBodyMediaViewportRowKeys = [];
-    const view = await render(
-      <TopicFilterHarness selectedTopic={calloutTopic} topicDetail={calloutTopic} topicReplies={[]} />
-    );
+    const view = await render(<TopicFilterHarness topicDetail={calloutTopic} topicReplies={[]} />);
     const collapsedItems = lastFlashListProps.data as TopicListItem[];
     const headerItem = collapsedItems.find(
       (item) =>
@@ -4344,11 +4156,7 @@ describe('Topic reply filters', () => {
     );
     if (!headerItem) throw new Error('callout header missing');
 
-    await act(() =>
-      lastFlashListProps.onViewableItemsChanged({
-        viewableItems: [{ index: collapsedItems.indexOf(headerItem), isViewable: true, item: headerItem }]
-      })
-    );
+    await act(() => reportViewableRows(collapsedItems, headerItem));
     await fireEvent.press(view.getByRole('button', { name: 'Warning' }));
 
     const imageItem = (lastFlashListProps.data as TopicListItem[]).find(
@@ -4369,19 +4177,14 @@ describe('Topic reply filters', () => {
       createdAt: '2026-08-23T07:18:00.000Z',
       floor: 13
     };
-    const nestedTopic: TopicDetail = {
-      ...topic,
-      contentHtml: '<p>opening body</p>',
-      id: 'nested-first-expansion',
-      replies: [nestedReply],
-      replyCount: 1,
-      source: 'nodeseek',
-      url: 'https://www.nodeseek.com/post-nested-first-expansion-1'
-    };
-    mockBodyMediaViewportRowKeys = [];
-    const view = await render(
-      <TopicFilterHarness selectedTopic={nestedTopic} topicDetail={nestedTopic} topicReplies={[nestedReply]} />
+    const nestedTopic: TopicDetail = topicWithReplies(
+      'nodeseek',
+      'nested-first-expansion',
+      'https://www.nodeseek.com/post-nested-first-expansion-1',
+      [nestedReply]
     );
+    mockBodyMediaViewportRowKeys = [];
+    const view = await render(<TopicFilterHarness topicDetail={nestedTopic} topicReplies={[nestedReply]} />);
     const collapsedItems = lastFlashListProps.data as TopicListItem[];
     const outerHeader = collapsedItems.find(
       (item) =>
@@ -4389,11 +4192,7 @@ describe('Topic reply filters', () => {
     );
     if (!outerHeader) throw new Error('outer details header missing');
 
-    await act(() =>
-      lastFlashListProps.onViewableItemsChanged({
-        viewableItems: [{ index: collapsedItems.indexOf(outerHeader), isViewable: true, item: outerHeader }]
-      })
-    );
+    await act(() => reportViewableRows(collapsedItems, outerHeader));
     await fireEvent.press(view.getByRole('button', { name: 'Outer' }));
 
     const outerExpandedItems = lastFlashListProps.data as TopicListItem[];
@@ -4402,11 +4201,7 @@ describe('Topic reply filters', () => {
         item.type === 'replyContent' && item.content.type === 'disclosureHeader' && item.content.titleLabel === 'Inner'
     );
     if (!innerHeader) throw new Error('inner details header missing');
-    await act(() =>
-      lastFlashListProps.onViewableItemsChanged({
-        viewableItems: [{ index: outerExpandedItems.indexOf(innerHeader), isViewable: true, item: innerHeader }]
-      })
-    );
+    await act(() => reportViewableRows(outerExpandedItems, innerHeader));
     await fireEvent.press(view.getByRole('button', { name: 'Inner' }));
 
     const imageItem = (lastFlashListProps.data as TopicListItem[]).find(
@@ -4506,15 +4301,12 @@ describe('Topic reply filters', () => {
         }
       ]
     };
-    const quoteTopic: TopicDetail = {
-      ...topic,
-      contentHtml: '<p>opening body</p>',
-      id: 'reply-quote-viewport',
-      replies: [quotingReply],
-      replyCount: 1,
-      source: 'linuxdo',
-      url: 'https://linux.do/t/topic/reply-quote-viewport'
-    };
+    const quoteTopic: TopicDetail = topicWithReplies(
+      'linuxdo',
+      'reply-quote-viewport',
+      'https://linux.do/t/topic/reply-quote-viewport',
+      [quotingReply]
+    );
     const props = {
       loadedQuotedReplies: { 'linuxdo:342888:1': quotedReply },
       selectedTopic: quoteTopic,
@@ -4527,11 +4319,7 @@ describe('Topic reply filters', () => {
     const summaryItem = collapsedItems.find((item) => item.type === 'replyQuoteSummary');
     if (!summaryItem) throw new Error('reply quote summary missing');
 
-    await act(() =>
-      lastFlashListProps.onViewableItemsChanged({
-        viewableItems: [{ index: collapsedItems.indexOf(summaryItem), isViewable: true, item: summaryItem }]
-      })
-    );
+    await act(() => reportViewableRows(collapsedItems, summaryItem));
     await view.rerender(<TopicFilterHarness expandedQuotes={{ [instanceKey]: true }} {...props} />);
 
     const imageItem = (lastFlashListProps.data as TopicListItem[]).find(
@@ -4566,7 +4354,6 @@ describe('Topic reply filters', () => {
     const view = await render(
       <TopicFilterHarness
         loadedQuotedReplies={{ [referenceKey]: acceptedReply }}
-        selectedTopic={acceptedTopic}
         topicDetail={acceptedTopic}
         topicReplies={[]}
       />
@@ -4576,11 +4363,7 @@ describe('Topic reply filters', () => {
     const headerItem = collapsedItems.find((item) => item.type === 'topicAcceptedAnswer');
     if (!headerItem) throw new Error('accepted-answer header missing');
 
-    await act(() =>
-      lastFlashListProps.onViewableItemsChanged({
-        viewableItems: [{ index: collapsedItems.indexOf(headerItem), isViewable: true, item: headerItem }]
-      })
-    );
+    await act(() => reportViewableRows(collapsedItems, headerItem));
     await fireEvent.press(view.getByLabelText('展开已采纳答案'));
 
     const imageItem = (lastFlashListProps.data as TopicListItem[]).find(
@@ -4595,13 +4378,7 @@ describe('Topic reply filters', () => {
     expect(currentGate()).toBe(true);
     await act(() => lastFlashListProps.onViewableItemsChanged({ viewableItems: [] }));
     expect(currentGate()).toBe(false);
-    await act(() =>
-      lastFlashListProps.onViewableItemsChanged({
-        viewableItems: [
-          { index: (lastFlashListProps.data as TopicListItem[]).indexOf(imageItem), isViewable: true, item: imageItem }
-        ]
-      })
-    );
+    await act(() => reportViewableRows(lastFlashListProps.data as TopicListItem[], imageItem));
     expect(currentGate()).toBe(true);
   });
 
@@ -4627,34 +4404,23 @@ describe('Topic reply filters', () => {
       createdAt: '2026-08-23T07:59:00.000Z',
       floor
     });
-    const baseTopic: TopicDetail = {
-      ...topic,
-      contentHtml: '<p>opening body</p>',
-      id: 'ordinary-media-window-mutations',
-      replies: [anchorReply, trailingReply],
-      replyCount: 2,
-      source: 'nodeseek',
-      url: 'https://www.nodeseek.com/post-ordinary-media-window-mutations-1'
-    };
+    const baseTopic: TopicDetail = topicWithReplies(
+      'nodeseek',
+      'ordinary-media-window-mutations',
+      'https://www.nodeseek.com/post-ordinary-media-window-mutations-1',
+      [anchorReply, trailingReply]
+    );
     const mutations = ['insert', 'prepend', 'append', 'pagination', 'reorder', 'delete'] as const;
 
     for (const mutation of mutations) {
       mockBodyMediaViewportRowKeys = [];
       const view = await render(
-        <TopicFilterHarness
-          selectedTopic={baseTopic}
-          topicDetail={baseTopic}
-          topicReplies={[anchorReply, trailingReply]}
-        />
+        <TopicFilterHarness topicDetail={baseTopic} topicReplies={[anchorReply, trailingReply]} />
       );
       const initialItems = lastFlashListProps.data as TopicListItem[];
       const anchorItem = initialItems.find((item) => 'reply' in item && item.reply.commentId === anchorReply.commentId);
       if (!anchorItem) throw new Error(`anchor row missing for ${mutation}`);
-      await act(() =>
-        lastFlashListProps.onViewableItemsChanged({
-          viewableItems: [{ index: initialItems.indexOf(anchorItem), isViewable: true, item: anchorItem }]
-        })
-      );
+      await act(() => reportViewableRows(initialItems, anchorItem));
       const stableRowKeys = [...mockBodyMediaViewportRowKeys];
 
       if (mutation === 'reorder') {
@@ -4676,7 +4442,6 @@ describe('Topic reply filters', () => {
           <TopicFilterHarness
             replyHasMore={mutation === 'pagination'}
             replyHasPrevious={mutation === 'pagination'}
-            selectedTopic={nextTopic}
             topicDetail={nextTopic}
             topicReplies={nextReplies}
           />
@@ -4698,19 +4463,15 @@ describe('Topic reply filters', () => {
       createdAt: '2026-08-23T08:10:00.000Z',
       floor: 50
     };
-    const epochTopic: TopicDetail = {
-      ...topic,
-      contentHtml: '<p>opening body</p>',
-      id: 'media-session-epoch',
-      replies: [epochReply],
-      replyCount: 1,
-      source: 'nodeseek',
-      url: 'https://www.nodeseek.com/post-media-session-epoch-1'
-    };
+    const epochTopic: TopicDetail = topicWithReplies(
+      'nodeseek',
+      'media-session-epoch',
+      'https://www.nodeseek.com/post-media-session-epoch-1',
+      [epochReply]
+    );
     const tree = (mediaSessionIdentity: string) => (
       <TopicFilterHarness
         mediaSessionIdentity={mediaSessionIdentity}
-        selectedTopic={epochTopic}
         topicDetail={epochTopic}
         topicReplies={[epochReply]}
       />
@@ -4720,11 +4481,7 @@ describe('Topic reply filters', () => {
     const initialItems = lastFlashListProps.data as TopicListItem[];
     const epochItem = initialItems.find((item) => 'reply' in item && item.reply.commentId === epochReply.commentId);
     if (!epochItem) throw new Error('epoch media row missing');
-    await act(() =>
-      lastFlashListProps.onViewableItemsChanged({
-        viewableItems: [{ index: initialItems.indexOf(epochItem), isViewable: true, item: epochItem }]
-      })
-    );
+    await act(() => reportViewableRows(initialItems, epochItem));
     expect(mockBodyMediaViewportRowKeys).toContain(epochItem.key);
 
     await view.rerender(tree('nodeseek:epoch-2'));
@@ -4748,7 +4505,7 @@ describe('Topic reply filters', () => {
       source: 'nodeseek',
       url: 'https://www.nodeseek.com/post-890382-1'
     };
-    await render(<TopicFilterHarness selectedTopic={article} topicDetail={article} topicReplies={[]} />);
+    await render(<TopicFilterHarness topicDetail={article} topicReplies={[]} />);
     const openingItems = (lastFlashListProps.data as TopicListItem[]).filter(
       (item): item is Extract<TopicListItem, { type: 'topicContent' }> => item.type === 'topicContent'
     );
@@ -4784,9 +4541,7 @@ describe('Topic reply filters', () => {
     lastFlashListItemKeys = [];
     lastFlashListItemTypes = [];
 
-    await render(
-      <TopicFilterHarness selectedTopic={imageTopic} topicDetail={imageTopic} topicReplies={[imageReply]} />
-    );
+    await render(<TopicFilterHarness topicDetail={imageTopic} topicReplies={[imageReply]} />);
 
     const replyStartIndex = lastFlashListItemTypes.indexOf('replyStart');
     const replyEndIndex = lastFlashListItemTypes.indexOf('replyEnd', replyStartIndex + 1);
@@ -4817,7 +4572,7 @@ describe('Topic reply filters', () => {
     };
     lastFlashListItemTypes = [];
 
-    await render(<TopicFilterHarness selectedTopic={pollTopic} topicDetail={pollTopic} topicReplies={[pollReply]} />);
+    await render(<TopicFilterHarness topicDetail={pollTopic} topicReplies={[pollReply]} />);
 
     const replyStartIndex = lastFlashListItemTypes.indexOf('replyStart');
     const replyEndIndex = lastFlashListItemTypes.indexOf('replyEnd', replyStartIndex + 1);
@@ -4855,9 +4610,7 @@ describe('Topic reply filters', () => {
       source: 'linuxdo',
       url: 'https://linux.do/t/split-details'
     };
-    const view = await render(
-      <TopicFilterHarness selectedTopic={detailsTopic} topicDetail={detailsTopic} topicReplies={[detailsReply]} />
-    );
+    const view = await render(<TopicFilterHarness topicDetail={detailsTopic} topicReplies={[detailsReply]} />);
 
     expect(view.getAllByText('Main header')).toHaveLength(1);
     expect(view.getAllByText('Reply header')).toHaveLength(1);
@@ -4897,18 +4650,10 @@ describe('Topic reply filters', () => {
       floor: 9,
       replyTarget: { author: { name: 'target-author' }, floor: 5 }
     };
-    const codeTopic: TopicDetail = {
-      ...topic,
-      contentHtml: '<p>opening body</p>',
-      id: '2556285',
-      replies: [codeReply],
-      replyCount: 1,
-      source: 'linuxdo',
-      url: 'https://linux.do/t/topic/2556285'
-    };
-    const view = await render(
-      <TopicFilterHarness selectedTopic={codeTopic} topicDetail={codeTopic} topicReplies={[codeReply]} />
-    );
+    const codeTopic: TopicDetail = topicWithReplies('linuxdo', '2556285', 'https://linux.do/t/topic/2556285', [
+      codeReply
+    ]);
+    const view = await render(<TopicFilterHarness topicDetail={codeTopic} topicReplies={[codeReply]} />);
 
     const replyItem = (lastFlashListProps.data as TopicListItem[]).find(
       (item) => item.type === 'reply' && item.reply.floor === 9
@@ -4995,9 +4740,7 @@ describe('Topic reply filters', () => {
     };
 
     try {
-      const view = await render(
-        <TopicFilterHarness selectedTopic={imageTopic} topicDetail={imageTopic} topicReplies={[]} />
-      );
+      const view = await render(<TopicFilterHarness topicDetail={imageTopic} topicReplies={[]} />);
       await view.unmount();
 
       const aggregateEvents = recordedEvents.filter((event) => event.operation === 'topic-body-media');
@@ -5023,9 +4766,7 @@ describe('Topic reply filters', () => {
 
     try {
       const layoutTopic: TopicDetail = { ...topic, contentHtml: '<p>opening body</p>' };
-      const view = await render(
-        <TopicFilterHarness selectedTopic={layoutTopic} topicDetail={layoutTopic} topicReplies={sourceReplies} />
-      );
+      const view = await render(<TopicFilterHarness topicDetail={layoutTopic} topicReplies={sourceReplies} />);
       now = 1_100;
       await view.rerender(
         <TopicFilterHarness selectedTopic={layoutTopic} topicDetail={{ ...layoutTopic }} topicReplies={sourceReplies} />
@@ -5062,9 +4803,7 @@ describe('Topic reply filters', () => {
     const recordedEvents = captureDiagnosticEvents();
 
     try {
-      const view = await render(
-        <TopicFilterHarness selectedTopic={videoTopic} topicDetail={videoTopic} topicReplies={[]} />
-      );
+      const view = await render(<TopicFilterHarness topicDetail={videoTopic} topicReplies={[]} />);
       expect(view.queryAllByTestId('topic-managed-video-admitted')).toHaveLength(0);
       expect(view.getAllByTestId('topic-managed-video-waiting')).toHaveLength(5);
 
@@ -5213,12 +4952,7 @@ describe('Topic reply filters', () => {
     const discussion = { ...topic, source: 'linuxdo' as const, id: '2885866', replies: rows };
     const prefetch = jest.fn();
     const view = await render(
-      <TopicFilterHarness
-        selectedTopic={discussion}
-        topicDetail={discussion}
-        topicReplies={rows}
-        onToggleTopicBodyQuote={prefetch}
-      />
+      <TopicFilterHarness topicDetail={discussion} topicReplies={rows} onToggleTopicBodyQuote={prefetch} />
     );
     const items = lastFlashListProps.data as TopicListItem[];
     const headers = items.filter((item) => item.type === 'replyQuoteSummary');
@@ -5237,7 +4971,6 @@ describe('Topic reply filters', () => {
     const nextSessionPrefetch = jest.fn();
     await view.rerender(
       <TopicFilterHarness
-        selectedTopic={discussion}
         topicDetail={discussion}
         topicReplies={rows}
         mediaSessionIdentity="linuxdo:next"
@@ -5297,7 +5030,6 @@ describe('Topic reply filters', () => {
       <TopicFilterHarness
         expandedQuotes={{ [`topic:${topicId}:linuxdo:${topicId}:2`]: true }}
         loadedQuotedReplies={{ [`linuxdo:${topicId}:2`]: cachedReply }}
-        selectedTopic={quoteTopic}
         topicDetail={quoteTopic}
         topicReplies={[currentReply]}
       />
@@ -5333,7 +5065,6 @@ describe('Topic reply filters', () => {
     const view = await render(
       <TopicFilterHarness
         loadedQuotedReplies={{ [`linuxdo:${acceptedTopic.id}:4`]: acceptedReply }}
-        selectedTopic={acceptedTopic}
         topicDetail={acceptedTopic}
         topicReplies={[]}
       />
@@ -5399,7 +5130,6 @@ describe('Topic reply filters', () => {
     const view = await render(
       <TopicFilterHarness
         loadedQuotedReplies={{ [referenceKey]: acceptedReply }}
-        selectedTopic={acceptedTopic}
         topicDetail={acceptedTopic}
         topicReplies={[]}
       />
@@ -5566,36 +5296,17 @@ describe('Topic reply filters', () => {
     });
     mockCompileForumContent.mockClear();
     const view = await render(
-      <TopicFilterHarness
-        prepareContent={false}
-        selectedTopic={openingTopic}
-        topicDetail={openingTopic}
-        topicReplies={[]}
-      />
+      <TopicFilterHarness prepareContent={false} topicDetail={openingTopic} topicReplies={[]} />
     );
     expect(mockCompileForumContent).not.toHaveBeenCalled();
 
     const likedTopic = { ...openingTopic, liked: true };
-    await view.rerender(
-      <TopicFilterHarness
-        prepareContent={false}
-        selectedTopic={likedTopic}
-        topicDetail={likedTopic}
-        topicReplies={[]}
-      />
-    );
+    await view.rerender(<TopicFilterHarness prepareContent={false} topicDetail={likedTopic} topicReplies={[]} />);
     expect(mockCompileForumContent).not.toHaveBeenCalled();
 
     const changedBodyTopic = prepareTopicContent({ ...likedTopic, contentHtml: '<p>changed opening body</p>' });
     mockCompileForumContent.mockClear();
-    await view.rerender(
-      <TopicFilterHarness
-        prepareContent={false}
-        selectedTopic={changedBodyTopic}
-        topicDetail={changedBodyTopic}
-        topicReplies={[]}
-      />
-    );
+    await view.rerender(<TopicFilterHarness prepareContent={false} topicDetail={changedBodyTopic} topicReplies={[]} />);
     expect(mockCompileForumContent).not.toHaveBeenCalled();
   });
 
@@ -5604,9 +5315,7 @@ describe('Topic reply filters', () => {
       ...topic,
       contentHtml: '<p>opening post <img src="https://img.example.com/opening.png"></p>'
     };
-    const view = await render(
-      <TopicFilterHarness selectedTopic={topicWithImage} topicDetail={topicWithImage} topicReplies={[]} />
-    );
+    const view = await render(<TopicFilterHarness topicDetail={topicWithImage} topicReplies={[]} />);
     const imageItem = (lastFlashListProps.data as TopicListItem[]).find(
       (item) =>
         item.type === 'topicContent' && item.content.type === 'content' && item.content.row.networkMediaCount === 1
@@ -5614,13 +5323,7 @@ describe('Topic reply filters', () => {
     if (!imageItem) throw new Error('opening image row missing');
     expect(view.getByTestId('topic-html-block-deferred')).toBeTruthy();
 
-    await act(() =>
-      lastFlashListProps.onViewableItemsChanged({
-        viewableItems: [
-          { index: (lastFlashListProps.data as TopicListItem[]).indexOf(imageItem), isViewable: true, item: imageItem }
-        ]
-      })
-    );
+    await act(() => reportViewableRows(lastFlashListProps.data as TopicListItem[], imageItem));
     expect(view.getByTestId('topic-html-block-ready')).toBeTruthy();
 
     await act(() => lastFlashListProps.onViewableItemsChanged({ viewableItems: [] }));
@@ -5649,21 +5352,17 @@ describe('Topic reply filters', () => {
       ],
       signatureHtml: '<p>signature image <img src="https://img.example.com/signature.png"></p>'
     };
-    const replyTopic: TopicDetail = {
-      ...topic,
-      contentHtml: '<p>opening body</p>',
-      id: 'reply-original-viewport',
-      replies: [reply],
-      replyCount: 1,
-      source: 'linuxdo',
-      url: 'https://linux.do/t/topic/reply-original-viewport'
-    };
+    const replyTopic: TopicDetail = topicWithReplies(
+      'linuxdo',
+      'reply-original-viewport',
+      'https://linux.do/t/topic/reply-original-viewport',
+      [reply]
+    );
     mockOriginalImageUpgradeStates = [];
     const view = await render(
       <TopicFilterHarness
         expandedQuotes={{ 'reply:comment:222:linuxdo:342888:1': true }}
         loadedQuotedReplies={{ 'linuxdo:342888:1': quotedReply }}
-        selectedTopic={replyTopic}
         topicDetail={replyTopic}
         topicReplies={[reply]}
       />
@@ -5728,9 +5427,7 @@ describe('Topic reply filters', () => {
       url: 'https://linux.do/t/topic/206'
     };
     mockScrollToIndex.mockClear();
-    const view = await render(
-      <TopicFilterHarness selectedTopic={solvedTopic} topicDetail={solvedTopic} topicReplies={topicReplies} />
-    );
+    const view = await render(<TopicFilterHarness topicDetail={solvedTopic} topicReplies={topicReplies} />);
 
     const answerCard = within(view.getByTestId('topic-accepted-answer'));
     expect(answerCard.getByText('楼主昵称')).toBeTruthy();
@@ -5786,7 +5483,6 @@ describe('Topic reply filters', () => {
     const view = await render(
       <TopicFilterHarness
         onToggleTopicBodyQuote={onToggleTopicBodyQuote}
-        selectedTopic={solvedTopic}
         topicDetail={solvedTopic}
         topicReplies={[sourceReplies[0]]}
       />
@@ -5823,7 +5519,6 @@ describe('Topic reply filters', () => {
       <TopicFilterHarness
         loadedQuotedReplies={{ [referenceKey]: loadedAnswer }}
         onToggleTopicBodyQuote={onToggleTopicBodyQuote}
-        selectedTopic={solvedTopic}
         topicDetail={solvedTopic}
         topicReplies={[sourceReplies[0]]}
       />
@@ -5869,7 +5564,6 @@ describe('Topic reply filters', () => {
     const view = await render(
       <TopicFilterHarness
         onToggleTopicBodyQuote={onToggleTopicBodyQuote}
-        selectedTopic={restrictedTopic}
         topicDetail={restrictedTopic}
         topicReplies={[]}
       />
@@ -5902,12 +5596,7 @@ describe('Topic reply filters', () => {
     mockScrollToIndex.mockClear();
     const onLocateReply = jest.fn(async (_target: ReplyLocationTarget) => 'completed');
     const view = await render(
-      <TopicFilterHarness
-        onLocateReply={onLocateReply}
-        selectedTopic={solvedTopic}
-        topicDetail={solvedTopic}
-        topicReplies={topicReplies}
-      />
+      <TopicFilterHarness onLocateReply={onLocateReply} topicDetail={solvedTopic} topicReplies={topicReplies} />
     );
 
     await fireEvent.press(view.getByLabelText('回复排序，当前正序'));
@@ -5952,12 +5641,7 @@ describe('Topic reply filters', () => {
   });
 
   it('retries the emoji catalog after a same-topic refresh', async () => {
-    const linuxdoTopic: TopicDetail = {
-      ...topic,
-      source: 'linuxdo',
-      reactionSummary: [{ id: 'heart', count: 1 }],
-      url: 'https://linux.do/t/topic-1'
-    };
+    const linuxdoTopic = linuxDoTopicWithHeart();
     const recovered = Promise.withResolvers<DiscourseEmojiUrlMap>();
     const getDiscourseEmojiUrls = jest
       .fn(() => recovered.promise)
@@ -5969,7 +5653,6 @@ describe('Topic reply filters', () => {
       <TopicFilterHarness
         getDiscourseEmojiUrls={getDiscourseEmojiUrls}
         onRefreshWholeTopic={onRefreshWholeTopic}
-        selectedTopic={linuxdoTopic}
         topicDetail={linuxdoTopic}
         topicError={{ kind: 'ordinary', message: 'temporary topic failure', retryable: true }}
       />
@@ -5993,12 +5676,7 @@ describe('Topic reply filters', () => {
   });
 
   it('keeps cached Topic reaction icons while backgrounded and on return without another request', async () => {
-    const linuxDoTopic: TopicDetail = {
-      ...topic,
-      source: 'linuxdo',
-      reactionSummary: [{ id: 'heart', count: 1 }],
-      url: 'https://linux.do/t/topic-1'
-    };
+    const linuxDoTopic = linuxDoTopicWithHeart();
     const getDiscourseEmojiUrls = jest.fn(async () => ({ heart: 'https://linux.do/network-heart.png' }));
     const queryKey = forumQueryKeys.emojiUrls('linuxdo');
     appQueryClient.setQueryData(queryKey, {
@@ -6006,12 +5684,7 @@ describe('Topic reply filters', () => {
     });
     try {
       const tree = (active: boolean) => (
-        <TopicFilterHarness
-          active={active}
-          getDiscourseEmojiUrls={getDiscourseEmojiUrls}
-          selectedTopic={linuxDoTopic}
-          topicDetail={linuxDoTopic}
-        />
+        <TopicFilterHarness active={active} getDiscourseEmojiUrls={getDiscourseEmojiUrls} topicDetail={linuxDoTopic} />
       );
       const view = await render(tree(true));
 
@@ -6027,12 +5700,7 @@ describe('Topic reply filters', () => {
   });
 
   it('keeps a loaded linux.do emoji catalog for the App process', async () => {
-    const linuxDoTopic: TopicDetail = {
-      ...topic,
-      source: 'linuxdo',
-      reactionSummary: [{ id: 'heart', count: 1 }],
-      url: 'https://linux.do/t/topic-1'
-    };
+    const linuxDoTopic = linuxDoTopicWithHeart();
     const getDiscourseEmojiUrls = jest.fn(async () => ({ heart: 'https://linux.do/session-heart.png' }));
     const defaultOptions = appQueryClient.getDefaultOptions();
     appQueryClient.setDefaultOptions({
@@ -6042,11 +5710,7 @@ describe('Topic reply filters', () => {
     appQueryClient.removeQueries({ queryKey: forumQueryKeys.emojiUrls('linuxdo'), exact: true });
     try {
       const first = await render(
-        <TopicFilterHarness
-          getDiscourseEmojiUrls={getDiscourseEmojiUrls}
-          selectedTopic={linuxDoTopic}
-          topicDetail={linuxDoTopic}
-        />
+        <TopicFilterHarness getDiscourseEmojiUrls={getDiscourseEmojiUrls} topicDetail={linuxDoTopic} />
       );
       await waitFor(() => {
         expect(first.getByTestId('reaction-heart').props.children).toContain('https://linux.do/session-heart.png');
@@ -6063,11 +5727,7 @@ describe('Topic reply filters', () => {
       }
 
       const second = await render(
-        <TopicFilterHarness
-          getDiscourseEmojiUrls={getDiscourseEmojiUrls}
-          selectedTopic={linuxDoTopic}
-          topicDetail={linuxDoTopic}
-        />
+        <TopicFilterHarness getDiscourseEmojiUrls={getDiscourseEmojiUrls} topicDetail={linuxDoTopic} />
       );
       expect(second.getByTestId('reaction-heart').props.children).toContain('https://linux.do/session-heart.png');
       expect(getDiscourseEmojiUrls).toHaveBeenCalledTimes(1);
@@ -6095,12 +5755,7 @@ describe('Topic reply filters', () => {
     const queryKey = forumQueryKeys.emojiUrls('linuxdo');
     appQueryClient.removeQueries({ queryKey, exact: true });
     const tree = (active = true) => (
-      <TopicFilterHarness
-        active={active}
-        getDiscourseEmojiUrls={getDiscourseEmojiUrls}
-        selectedTopic={linuxDoTopic}
-        topicDetail={linuxDoTopic}
-      />
+      <TopicFilterHarness active={active} getDiscourseEmojiUrls={getDiscourseEmojiUrls} topicDetail={linuxDoTopic} />
     );
     const view = await render(tree());
     await waitFor(() => expect(getDiscourseEmojiUrls).toHaveBeenCalledTimes(1));
@@ -6149,11 +5804,7 @@ describe('Topic reply filters', () => {
     const queryKey = forumQueryKeys.emojiUrls('linuxdo');
     appQueryClient.removeQueries({ queryKey, exact: true });
     const view = await render(
-      <TopicFilterHarness
-        getDiscourseEmojiUrls={getDiscourseEmojiUrls}
-        selectedTopic={linuxDoTopic}
-        topicDetail={linuxDoTopic}
-      />
+      <TopicFilterHarness getDiscourseEmojiUrls={getDiscourseEmojiUrls} topicDetail={linuxDoTopic} />
     );
     await waitFor(() => expect(appQueryClient.getQueryState(queryKey)?.status).toBe('error'));
     jest.useFakeTimers();
@@ -6169,12 +5820,7 @@ describe('Topic reply filters', () => {
   });
 
   it('restarts an unfinished emoji catalog after leaving and reentering the topic', async () => {
-    const linuxDoTopic: TopicDetail = {
-      ...topic,
-      source: 'linuxdo',
-      reactionSummary: [{ id: 'heart', count: 1 }],
-      url: 'https://linux.do/t/topic-1'
-    };
+    const linuxDoTopic = linuxDoTopicWithHeart();
     let attempts = 0;
     const getDiscourseEmojiUrls = jest.fn(
       async (_options: { signal?: AbortSignal; source: DiscourseSource }): Promise<DiscourseEmojiUrlMap> => {
@@ -6187,21 +5833,13 @@ describe('Topic reply filters', () => {
     appQueryClient.removeQueries({ queryKey, exact: true });
     try {
       const first = await render(
-        <TopicFilterHarness
-          getDiscourseEmojiUrls={getDiscourseEmojiUrls}
-          selectedTopic={linuxDoTopic}
-          topicDetail={linuxDoTopic}
-        />
+        <TopicFilterHarness getDiscourseEmojiUrls={getDiscourseEmojiUrls} topicDetail={linuxDoTopic} />
       );
       await waitFor(() => expect(getDiscourseEmojiUrls).toHaveBeenCalledTimes(1));
       await first.unmount();
 
       const second = await render(
-        <TopicFilterHarness
-          getDiscourseEmojiUrls={getDiscourseEmojiUrls}
-          selectedTopic={linuxDoTopic}
-          topicDetail={linuxDoTopic}
-        />
+        <TopicFilterHarness getDiscourseEmojiUrls={getDiscourseEmojiUrls} topicDetail={linuxDoTopic} />
       );
       await waitFor(() => {
         expect(second.getByTestId('reaction-heart').props.children).toContain('https://linux.do/recovered-heart.png');
@@ -6223,9 +5861,7 @@ describe('Topic reply filters', () => {
         '<p>投票前正文<br><forum-nodeseek-poll id="source-poll"></forum-nodeseek-poll><br>投票后正文 <img class="sticker" src="/sticker.png"></p>',
       polls: [topicPoll]
     };
-    const view = await render(
-      <TopicFilterHarness canUseNodeSeekActions selectedTopic={nodeSeekTopic} topicDetail={nodeSeekTopic} />
-    );
+    const view = await render(<TopicFilterHarness canUseNodeSeekActions topicDetail={nodeSeekTopic} />);
 
     const blocks = view.getAllByTestId(/^(topic-html-block-deferred|topic-poll-nodeseek)$/);
     expect(blocks.map((block) => block.props.testID)).toEqual([
@@ -6239,7 +5875,7 @@ describe('Topic reply filters', () => {
 
   it('shows the V2EX topic vote count without exposing a vote action', async () => {
     const v2exTopic: TopicDetail = { ...topic, contentHtml: '<p>正文</p>', upvoteCount: 336 };
-    const view = await render(<TopicFilterHarness selectedTopic={v2exTopic} topicDetail={v2exTopic} />);
+    const view = await render(<TopicFilterHarness topicDetail={v2exTopic} />);
 
     expect(view.getByTestId('readonly-stat-UP 票').props.children).toBe('UP 票 336');
     expect(view.queryByTestId('topic-poll-v2ex')).toBeNull();
@@ -6252,7 +5888,7 @@ describe('Topic reply filters', () => {
     const titleStyle = StyleSheet.flatten(heading().props.style);
     const lineWrapping = heading().props.textBreakStrategy;
     const authorStyle = StyleSheet.flatten(view.getByTestId('topic-author').props.style);
-    await view.rerender(<TopicFilterHarness selectedTopic={titleOnly} topicDetail={titleOnly} />);
+    await view.rerender(<TopicFilterHarness topicDetail={titleOnly} />);
 
     expect(StyleSheet.flatten(heading().props.style)).toEqual(titleStyle);
     expect(heading().props.textBreakStrategy).toBe(lineWrapping);
@@ -6270,7 +5906,7 @@ describe('Topic reply filters', () => {
     const detail: TopicDetail = { ...topic, source: 'nodeseek', url: 'https://www.nodeseek.com/post-2-1' };
     const allowed = jest.fn<TopicActionDecisionFor>(() => ({ allowed: true, reason: 'allowed' }));
     const tree = (decisionFor: TopicActionDecisionFor) => (
-      <TopicFilterHarness selectedTopic={detail} topicDetail={detail} decisionForOverride={decisionFor} />
+      <TopicFilterHarness topicDetail={detail} decisionForOverride={decisionFor} />
     );
     const view = await render(tree(allowed));
     expect(view.getByText('收藏')).toBeTruthy();
@@ -6295,9 +5931,7 @@ describe('Topic reply filters', () => {
       id: 'nodeseek-actions',
       url: 'https://www.nodeseek.com/post-2-1'
     };
-    const view = await render(
-      <TopicFilterHarness canUseNodeSeekActions selectedTopic={nodeSeekTopic} topicDetail={nodeSeekTopic} />
-    );
+    const view = await render(<TopicFilterHarness canUseNodeSeekActions topicDetail={nodeSeekTopic} />);
 
     expect(view.getByText('收藏')).toBeTruthy();
 
@@ -6307,9 +5941,7 @@ describe('Topic reply filters', () => {
       id: 'linuxdo-actions',
       url: 'https://linux.do/t/topic-1'
     };
-    await view.rerender(
-      <TopicFilterHarness canUseLinuxDoActions selectedTopic={linuxDoTopic} topicDetail={linuxDoTopic} />
-    );
+    await view.rerender(<TopicFilterHarness canUseLinuxDoActions topicDetail={linuxDoTopic} />);
     expect(view.getByText('收藏')).toBeTruthy();
   });
 
@@ -6334,7 +5966,6 @@ describe('Topic reply filters', () => {
     await view.rerender(
       <TopicFilterHarness
         canUseNodeSeekActions
-        selectedTopic={nodeSeekTopic}
         topicDetail={nodeSeekTopic}
         onReplyComposerOpenChange={onReplyComposerOpenChange}
       />
@@ -6347,20 +5978,10 @@ describe('Topic reply filters', () => {
 
   it('opens the floor picker above its left footer and sends typed floors to the in-page locator', async () => {
     jest.mocked(nativeHostMocks.view.measureInWindow).mockImplementation((callback) => callback(16, 650, 112, 56));
-    const writableTopic: TopicDetail = {
-      ...topic,
-      source: 'linuxdo',
-      url: 'https://linux.do/t/1',
-      canCreatePost: true
-    };
+    const writableTopic = writableLinuxDoTopic();
     const onLocateReply = jest.fn(async (_target: ReplyLocationTarget) => 'completed');
     const view = await render(
-      <TopicFilterHarness
-        canUseLinuxDoActions
-        onLocateReply={onLocateReply}
-        selectedTopic={writableTopic}
-        topicDetail={writableTopic}
-      />
+      <TopicFilterHarness canUseLinuxDoActions onLocateReply={onLocateReply} topicDetail={writableTopic} />
     );
     const button = view.getByLabelText('跳到楼层');
     const reply = view.getByLabelText('写回复');
@@ -6400,7 +6021,7 @@ describe('Topic reply filters', () => {
     try {
       jest.mocked(nativeHostMocks.view.measureInWindow).mockImplementation((callback) => callback(16, 650, 112, 56));
       const largeTopic: TopicDetail = { ...topic, source: 'linuxdo', replyWatermark: 90_000 };
-      const view = await render(<TopicFilterHarness selectedTopic={largeTopic} topicDetail={largeTopic} />);
+      const view = await render(<TopicFilterHarness topicDetail={largeTopic} />);
       await fireEvent.press(view.getByLabelText('跳到楼层'));
       const width = StyleSheet.flatten(view.getByTestId('topic-reply-floor-menu').props.style).width;
       expect(width).toBeGreaterThanOrEqual(24 + 28 * (2 + 5 / 2));
@@ -6411,26 +6032,13 @@ describe('Topic reply filters', () => {
   });
 
   it('shows the last visible floor at the end and lets the reader select a floor directly', async () => {
-    mockGetLayout.mockImplementation((index) => ({
-      x: 0,
-      y: index * 100,
-      width: 320,
-      height: 100,
-      isHeightMeasured: true
-    }));
-    const writableTopic: TopicDetail = {
-      ...topic,
-      source: 'linuxdo',
-      url: 'https://linux.do/t/1',
-      canCreatePost: true,
-      replyWatermark: 120
-    };
+    mockMeasuredReplyRows();
+    const writableTopic: TopicDetail = { ...writableLinuxDoTopic(), replyWatermark: 120 };
     const onLocateReply = jest.fn(async (_target: ReplyLocationTarget) => 'completed');
     const screen = (positionReady: boolean) => (
       <TopicFilterHarness
         canUseLinuxDoActions
         onLocateReply={onLocateReply}
-        selectedTopic={writableTopic}
         topicDetail={writableTopic}
         readingEntry={{
           ready: positionReady,
@@ -6512,13 +6120,7 @@ describe('Topic reply filters', () => {
   });
 
   it('reports the lowest on-screen reply in descending order even when its floor number is smaller', async () => {
-    mockGetLayout.mockImplementation((index) => ({
-      x: 0,
-      y: index * 100,
-      width: 320,
-      height: 100,
-      isHeightMeasured: true
-    }));
+    mockMeasuredReplyRows();
     const view = await render(<TopicFilterHarness />);
     await fireEvent.press(view.getByLabelText('回复排序，当前正序'));
     await fireEvent.press(view.getByLabelText('倒序'));
@@ -6561,16 +6163,8 @@ describe('Topic reply filters', () => {
       now: () => now
     });
     const detail: TopicDetail = { ...topic, source: 'linuxdo' };
-    mockGetLayout.mockImplementation((index) => ({
-      x: 0,
-      y: index * 100,
-      width: 320,
-      height: 100,
-      isHeightMeasured: true
-    }));
-    const view = await render(
-      <TopicFilterHarness selectedTopic={detail} topicDetail={detail} readingRuntime={reading} />
-    );
+    mockMeasuredReplyRows();
+    const view = await render(<TopicFilterHarness topicDetail={detail} readingRuntime={reading} />);
     const rows: TopicListItem[] = lastFlashListProps.data;
     const first = rows.findIndex((row) => topicListReadingFloor(row) === 2);
     const next = rows.findIndex((row) => topicListReadingFloor(row) === 3);
@@ -6591,15 +6185,8 @@ describe('Topic reply filters', () => {
   });
 
   it('hides the topic reply action while reading down and reveals it on a deliberate upward scroll', async () => {
-    const writableTopic: TopicDetail = {
-      ...topic,
-      source: 'linuxdo',
-      url: 'https://linux.do/t/1',
-      canCreatePost: true
-    };
-    const screen = (item = writableTopic) => (
-      <TopicFilterHarness canUseLinuxDoActions selectedTopic={item} topicDetail={item} />
-    );
+    const writableTopic = writableLinuxDoTopic();
+    const screen = (item = writableTopic) => <TopicFilterHarness canUseLinuxDoActions topicDetail={item} />;
     const view = await render(screen());
     const bottomPadding = StyleSheet.flatten(lastFlashListProps.contentContainerStyle).paddingBottom;
     const scroll = async (y: number) =>
@@ -6643,19 +6230,13 @@ describe('Topic reply filters', () => {
   });
 
   it('reserves room for the floating reply action and keeps the reading layout and draft during composition', async () => {
-    const writableTopic: TopicDetail = {
-      ...topic,
-      source: 'linuxdo',
-      url: 'https://linux.do/t/1',
-      canCreatePost: true
-    };
+    const writableTopic = writableLinuxDoTopic();
     const hook = await renderHook(() => useTopicSessionController({ notify: jest.fn(), topic: writableTopic }));
     const screen = (appActive = true) => (
       <TopicFilterHarness
         active={appActive}
         canUseLinuxDoActions
         composerRouteFocused
-        selectedTopic={writableTopic}
         topicDetail={writableTopic}
         sessionOverride={hook.result.current}
       />
@@ -6731,13 +6312,13 @@ describe('Topic reply filters', () => {
       const view = await render(<TopicFilterHarness topicDetail={null} topicBusy />);
       expect(view.getByRole('header', { name: topic.title })).toBeVisible();
       expect(view.getByLabelText('正在加载正文')).toBeVisible();
-      await view.rerender(<TopicFilterHarness topicDetail={detail} />);
+      await view.rerender(<TopicFilterHarness selectedTopic={topic} topicDetail={detail} />);
       expect(view.getByRole('header', { name: topic.title })).toBeVisible();
       expect(view.queryByTestId('topic-detail-loaded')).toBeNull();
       expect(view.queryByLabelText('正在定位阅读位置')).toBeNull();
       await act(() => jest.advanceTimersByTime(200));
       mockFlashListLayoutReady = true;
-      await view.rerender(<TopicFilterHarness topicDetail={detail} />);
+      await view.rerender(<TopicFilterHarness selectedTopic={topic} topicDetail={detail} />);
       expect(view.getByRole('header', { name: topic.title })).toBeVisible();
       expect(view.getByTestId('topic-detail-loaded')).toBeVisible();
       expect(view.queryByLabelText('正在加载正文', { includeHiddenElements: true })).toBeNull();
@@ -6772,13 +6353,7 @@ describe('Topic reply filters', () => {
     await fireEvent.press(view.getByLabelText('更多操作'));
     await fireEvent.press(view.getByLabelText('刷新全文'));
     const nextTopic = { ...topic, id: 'another-topic', title: '正在读的主题' };
-    await view.rerender(
-      <TopicFilterHarness
-        selectedTopic={nextTopic}
-        topicDetail={nextTopic}
-        onRefreshWholeTopic={() => second.promise}
-      />
-    );
+    await view.rerender(<TopicFilterHarness topicDetail={nextTopic} onRefreshWholeTopic={() => second.promise} />);
     expect(view.queryByLabelText('正在刷新全文')).toBeNull();
     await fireEvent.press(view.getByLabelText('更多操作'));
     await fireEvent.press(view.getByLabelText('刷新全文'));
@@ -6872,9 +6447,7 @@ describe('Topic reply filters', () => {
       replyHasMore: true,
       replyNextPage: null
     };
-    const view = await render(
-      <TopicFilterHarness replyRowsPartial selectedTopic={partialTopic} topicDetail={partialTopic} />
-    );
+    const view = await render(<TopicFilterHarness replyRowsPartial topicDetail={partialTopic} />);
 
     expect(view.getByText('部分评论未能读取，已显示 3 条')).toBeTruthy();
     expect(view.getByText('3 条')).toBeTruthy();
@@ -6885,16 +6458,13 @@ describe('Topic reply filters', () => {
     expect(view.queryByLabelText('已到最新回复')).toBeNull();
 
     const unknownCountTopic = { ...partialTopic, replyCount: undefined };
-    await view.rerender(
-      <TopicFilterHarness replyRowsPartial selectedTopic={unknownCountTopic} topicDetail={unknownCountTopic} />
-    );
+    await view.rerender(<TopicFilterHarness replyRowsPartial topicDetail={unknownCountTopic} />);
     expect(view.getByText('部分评论未能读取，已显示 3 条')).toBeTruthy();
 
     await view.rerender(
       <TopicFilterHarness
         replyRowsPartial
         repliesError={{ kind: 'ordinary', message: '回复总数仍未同步', retryable: true }}
-        selectedTopic={partialTopic}
         topicDetail={partialTopic}
       />
     );
@@ -6919,12 +6489,7 @@ describe('Topic reply filters', () => {
       replyNextPage: null
     };
     const view = await render(
-      <TopicFilterHarness
-        replyRowsPartial
-        selectedTopic={partialTopic}
-        topicDetail={partialTopic}
-        topicReplies={sourceReplies}
-      />
+      <TopicFilterHarness replyRowsPartial topicDetail={partialTopic} topicReplies={sourceReplies} />
     );
 
     expect(view.getByText('部分评论未能读取，已显示 3 条')).toBeTruthy();
@@ -6945,7 +6510,6 @@ describe('Topic reply filters', () => {
     const view = await render(
       <TopicFilterHarness
         replyRowsPartial
-        selectedTopic={syncingTopic}
         targetReply={{ floor: 2 }}
         topicDetail={syncingTopic}
         topicReplies={prefix}
@@ -6956,12 +6520,7 @@ describe('Topic reply filters', () => {
 
     const completeTopic = { ...syncingTopic, replies: sourceReplies, replyHasMore: false };
     await view.rerender(
-      <TopicFilterHarness
-        selectedTopic={completeTopic}
-        targetReply={{ floor: 2 }}
-        topicDetail={completeTopic}
-        topicReplies={sourceReplies}
-      />
+      <TopicFilterHarness targetReply={{ floor: 2 }} topicDetail={completeTopic} topicReplies={sourceReplies} />
     );
 
     await waitFor(() => expect(mockScrollToIndex).toHaveBeenCalledTimes(1));
@@ -7102,7 +6661,6 @@ describe('Topic reply filters', () => {
       const windowTopic: TopicDetail = { ...topic, source, url, contentHtml: '<p>opening before the reply window</p>' };
       const tree = (hasPrevious: boolean, location?: TopicLocationTarget) => (
         <TopicFilterHarness
-          selectedTopic={windowTopic}
           topicDetail={windowTopic}
           topicReplies={sourceReplies}
           replyHasPrevious={hasPrevious}
@@ -7149,7 +6707,6 @@ describe('Topic reply filters', () => {
           replyPreviousCursor={{ kind: 'cursor', page: 2, offset: 30 }}
           onLoadMoreReplies={onLoadMoreReplies}
           onLoadPreviousReplies={onLoadPreviousReplies}
-          selectedTopic={windowTopic}
           topicDetail={windowTopic}
           topicReplies={windowReplies}
         />
@@ -7388,12 +6945,7 @@ describe('Topic reply filters', () => {
       const loadMore = jest.fn<() => void>();
       const windowTopic: TopicDetail = { ...topic, source, url, replies: sourceReplies, replyCount: 30 };
       const view = await render(
-        <TopicFilterHarness
-          replyHasMore
-          onLoadMoreReplies={loadMore}
-          selectedTopic={windowTopic}
-          topicDetail={windowTopic}
-        />
+        <TopicFilterHarness replyHasMore onLoadMoreReplies={loadMore} topicDetail={windowTopic} />
       );
       if (order === 'newest') {
         await fireEvent.press(view.getByLabelText('回复排序，当前正序'));
@@ -7769,7 +7321,6 @@ describe('Topic reply filters', () => {
       <TopicFilterHarness
         prepareContent={false}
         replyHasPrevious={hasPrevious}
-        selectedTopic={openingTopic}
         topicDetail={openingTopic}
         topicReplies={replies}
       />
@@ -8163,7 +7714,12 @@ describe('Topic reply filters', () => {
       floor: 0
     };
     const view = await render(
-      <TopicFilterHarness location={{ kind: 'opening' }} replyHasPrevious topicDetail={anchorTopic} />
+      <TopicFilterHarness
+        location={{ kind: 'opening' }}
+        replyHasPrevious
+        selectedTopic={topic}
+        topicDetail={anchorTopic}
+      />
     );
     let prefixExpansion = 0;
     let earlierExpansion = 0;
@@ -8318,6 +7874,7 @@ describe('Topic reply filters', () => {
       <TopicFilterHarness
         location={{ kind: 'opening' }}
         replyHasPrevious={retainsWindowStart}
+        selectedTopic={topic}
         topicDetail={anchorTopic}
         topicReplies={[earlierReply, ...sourceReplies]}
       />
@@ -8343,6 +7900,7 @@ describe('Topic reply filters', () => {
           <TopicFilterHarness
             location={{ kind: 'opening' }}
             replyHasPrevious
+            selectedTopic={topic}
             topicDetail={anchorTopic}
             topicReplies={[{ ...earlierReply, commentId: 998, floor: -1 }, earlierReply, ...sourceReplies]}
           />
@@ -8482,6 +8040,7 @@ describe('Topic reply filters', () => {
         <TopicFilterHarness
           location={{ kind: 'opening' }}
           replyHasPrevious
+          selectedTopic={topic}
           topicDetail={anchorTopic}
           topicReplies={[earlierReply, ...sourceReplies, { ...earlierReply, commentId: 1000, floor: 4 }]}
         />
@@ -8615,6 +8174,7 @@ describe('Topic reply filters', () => {
       <TopicFilterHarness
         location={{ kind: 'opening' }}
         replyHasPrevious={retainsWindowStart}
+        selectedTopic={topic}
         topicDetail={anchorTopic}
         topicReplies={[earlierReply, ...sourceReplies]}
       />
@@ -8655,12 +8215,7 @@ describe('Topic reply filters', () => {
       bookmarkId: 987
     };
     const view = await render(
-      <TopicFilterHarness
-        canUseYaohuoActions
-        onYaohuoFavorite={onYaohuoFavorite}
-        selectedTopic={yaohuoTopic}
-        topicDetail={yaohuoTopic}
-      />
+      <TopicFilterHarness canUseYaohuoActions onYaohuoFavorite={onYaohuoFavorite} topicDetail={yaohuoTopic} />
     );
 
     const cancelButton = view.getByLabelText('取消收藏');
@@ -8679,7 +8234,6 @@ describe('Topic reply filters', () => {
       <TopicFilterHarness
         canUseYaohuoActions
         onYaohuoFavorite={onYaohuoFavorite}
-        selectedTopic={unfavoritedYaohuoTopic}
         topicDetail={unfavoritedYaohuoTopic}
       />
     );
@@ -8695,12 +8249,7 @@ describe('Topic reply filters', () => {
       url: 'https://www.yaohuo.me/bbs-123.html'
     };
     const view = await render(
-      <TopicFilterHarness
-        canUseYaohuoActions
-        onYaohuoFavorite={onYaohuoFavorite}
-        selectedTopic={yaohuoTopic}
-        topicDetail={yaohuoTopic}
-      />
+      <TopicFilterHarness canUseYaohuoActions onYaohuoFavorite={onYaohuoFavorite} topicDetail={yaohuoTopic} />
     );
 
     const unknownButton = view.getByLabelText('收藏状态未加载');
@@ -8723,7 +8272,6 @@ describe('Topic reply filters', () => {
       <TopicFilterHarness
         canUseYaohuoActions
         onYaohuoFavorite={onYaohuoFavorite}
-        selectedTopic={unfavoritedTopic}
         topicDetail={unfavoritedTopic}
         yaohuoVisualBookmarked={false}
       />
@@ -8735,7 +8283,6 @@ describe('Topic reply filters', () => {
       <TopicFilterHarness
         canUseYaohuoActions
         onYaohuoFavorite={onYaohuoFavorite}
-        selectedTopic={unfavoritedTopic}
         topicDetail={unfavoritedTopic}
         yaohuoVisualBookmarked
       />
@@ -9012,7 +8559,6 @@ describe('Topic reply filters', () => {
     const view = await render(
       <TopicFilterHarness
         canUseLinuxDoActions
-        selectedTopic={incompleteTopic}
         topicDetail={incompleteTopic}
         onDiscourseBookmark={onDiscourseBookmark}
         decisionForOverride={(request) =>
@@ -9030,7 +8576,6 @@ describe('Topic reply filters', () => {
     await view.rerender(
       <TopicFilterHarness
         canUseLinuxDoActions
-        selectedTopic={unbookmarkedTopic}
         topicDetail={unbookmarkedTopic}
         onDiscourseBookmark={onDiscourseBookmark}
         decisionForOverride={() => ({ allowed: true, reason: 'allowed' })}
@@ -9043,7 +8588,6 @@ describe('Topic reply filters', () => {
     await view.rerender(
       <TopicFilterHarness
         canUseLinuxDoActions
-        selectedTopic={validTopic}
         topicDetail={validTopic}
         onDiscourseBookmark={onDiscourseBookmark}
         decisionForOverride={() => ({ allowed: true, reason: 'allowed' })}

@@ -1,3 +1,4 @@
+import { runProofCleanup } from './proof-cleanup.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
@@ -18,8 +19,8 @@ const remote = `/data/local/tmp/wz-reader-boundaries-${randomUUID()}.jar`;
 const results = [];
 /** @type {'unchanged' | 'collapse-required'} */
 let appearanceRestorePolicy = 'unchanged';
-/** @type {{ kind: 'none' } | { kind: 'failed', error: unknown }} */
-let businessFailure = { kind: 'none' };
+/** @type {{ error: unknown } | undefined} */
+let businessFailure;
 try {
   adb('push', path.join(evidence, 'touch.jar'), remote);
   for (const surface of ['more', 'rail']) {
@@ -87,28 +88,15 @@ try {
     }
   }
 } catch (error) {
-  businessFailure = { kind: 'failed', error };
+  businessFailure = { error };
   throw error;
 } finally {
-  /** @type {unknown[]} */
-  const errors = [];
-  for (const cleanup of [
+  runProofCleanup(businessFailure, 'Scroll proof and cleanup failed', [
     () => adb('shell', 'rm', '-f', remote),
     () => {
       if (appearanceRestorePolicy === 'collapse-required') device('press', 'label="收起外观"');
     }
-  ]) {
-    try {
-      cleanup();
-    } catch (error) {
-      errors.push(error);
-    }
-  }
-  if (errors.length) {
-    if (businessFailure.kind === 'failed') errors.unshift(businessFailure.error);
-    if (errors.length === 1) throw errors[0];
-    throw new AggregateError(errors, 'Scroll proof and cleanup failed');
-  }
+  ]);
 }
 assert(
   results.every((result) => Math.abs(result.movement - result.expected) <= 4),

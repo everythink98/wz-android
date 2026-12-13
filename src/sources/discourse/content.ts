@@ -77,13 +77,15 @@ function calloutMarker(blockquote: HTMLElement) {
   }
   const key = match[1].trim().toLowerCase();
   return {
+    blockquote,
+    paragraphIndex,
     definition: Object.prototype.hasOwnProperty.call(DISCOURSE_CALLOUT_REGISTRY, key)
       ? DISCOURSE_CALLOUT_REGISTRY[key]
       : DEFAULT_CALLOUT,
     fold: match[2] === '-' ? ('collapsed' as const) : match[2] === '+' ? ('expanded' as const) : undefined,
-    match,
+    length: match[0].length,
     paragraph,
-    rawMatch,
+    raw: Boolean(rawMatch),
     textNode
   };
 }
@@ -175,6 +177,7 @@ function removeEmptyMarkerWrapper(textNode: TextNode, paragraph: HTMLElement) {
 }
 
 function stripForgedCalloutSemantics(node: HTMLElement) {
+  if (!node.rawAttrs) return;
   const attributes = Object.keys(node.attributes);
   for (const name of attributes) {
     if (name.toLowerCase().startsWith('data-forum-callout')) node.removeAttribute(name);
@@ -204,20 +207,20 @@ function stripCalloutTitleInlineStyles(nodes: Node[]) {
   }
 }
 
-function normalizeCallout(blockquote: HTMLElement) {
-  const marker = calloutMarker(blockquote);
-  if (!marker) return;
-  if (marker.rawMatch) {
-    marker.textNode.rawText = marker.textNode.rawText.slice(marker.rawMatch[0].length);
+type CalloutMarker = NonNullable<ReturnType<typeof calloutMarker>>;
+
+function normalizeCallout(marker: CalloutMarker) {
+  const { blockquote } = marker;
+  if (marker.raw) {
+    marker.textNode.rawText = marker.textNode.rawText.slice(marker.length);
   } else {
-    marker.textNode.textContent = marker.textNode.text.slice(marker.match[0].length);
+    marker.textNode.textContent = marker.textNode.text.slice(marker.length);
   }
   removeEmptyMarkerWrapper(marker.textNode, marker.paragraph);
   const title = splitInlineNodes(
     marker.paragraph.childNodes.filter((node) => !isElementNode(node) || nodeHasMeaningfulContent(node))
   );
-  const paragraphIndex = blockquote.childNodes.indexOf(marker.paragraph);
-  const remaining = blockquote.childNodes.slice(paragraphIndex + 1);
+  const remaining = blockquote.childNodes.slice(marker.paragraphIndex + 1);
   marker.paragraph.set_content(title.afterMeaningful ? title.after : []);
   if (title.afterMeaningful) remaining.unshift(marker.paragraph);
   const titleNodes = title.beforeMeaningful ? title.before : [new TextNode(marker.definition.title)];
@@ -243,9 +246,7 @@ function normalizeCallout(blockquote: HTMLElement) {
 }
 
 export function discourseContentNeedsCalloutNormalization(html: unknown) {
-  if (typeof html !== 'string') {
-    return false;
-  }
+  if (typeof html !== 'string') return false;
   const decoded = decodeHtmlAttribute(html);
   return decoded.includes('[!') || /data-forum-callout|forum-callout-/i.test(decoded);
 }
@@ -256,26 +257,20 @@ export function normalizeDiscourseCallouts(root: HTMLElement) {
     if (parent.rawTagName?.toLowerCase() === 'blockquote' && calloutMarker(parent)) inherited++;
   }
   // Count markers in the original tree, then rewrite descendants before their ancestors.
-  const blockquotes: HTMLElement[] = [];
+  const markers: CalloutMarker[] = [];
   const pending = root.children.map((node) => ({ node, depth: inherited })).reverse();
   while (pending.length) {
     const { node, depth } = pending.pop()!;
     stripForgedCalloutSemantics(node);
-    let childDepth = depth;
-    if (node.rawTagName.toLowerCase() === 'blockquote') {
-      if (calloutMarker(node)) childDepth++;
-      if (childDepth <= MAX_CALLOUT_DEPTH) blockquotes.push(node);
-    }
+    const marker = node.rawTagName.toLowerCase() === 'blockquote' ? calloutMarker(node) : undefined;
+    const childDepth = marker ? depth + 1 : depth;
+    if (marker && childDepth <= MAX_CALLOUT_DEPTH) markers.push(marker);
     const children = node.children;
     for (let index = children.length - 1; index >= 0; index--) {
       pending.push({ node: children[index], depth: childDepth });
     }
   }
-  blockquotes.reverse().forEach(normalizeCallout);
-}
-
-export function stripDiscourseCalloutMarkersFromExcerpt(value: unknown) {
-  return String(value || '').replace(/\[![^\]]+\][+-]?[ \t]*/gim, '');
+  markers.reverse().forEach(normalizeCallout);
 }
 
 export function discourseAvatarUrl(value: unknown, baseUrl: string) {

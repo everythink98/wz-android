@@ -344,6 +344,12 @@ describe('Android feature helpers', () => {
     );
   });
 
+  it('preserves complete entity spellings and escapes only the parts split by a match', () => {
+    expect(highlightHtml('&fjlig;&fjlig;', 'jf')).toBe('f<mark>jf</mark>j');
+    expect(highlightHtml('&fjlig; &#x1f600;', 'fj 😀')).toBe('<mark>&fjlig;</mark> <mark>&#x1f600;</mark>');
+    expect(highlightHtml('&fjlig; &unknown;', 'f j &')).toBe('<mark>f</mark><mark>j</mark> <mark>&amp;</mark>unknown;');
+  });
+
   it('never inserts search highlights into quoted html attributes containing greater-than signs', () => {
     expect(highlightHtml('<p><a title="VPS > private link">visible link</a></p>', 'link')).toBe(
       '<p><a title="VPS > private link">visible <mark>link</mark></a></p>'

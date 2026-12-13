@@ -33,14 +33,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       backgroundColor: theme.mist,
       borderColor: 'transparent'
     },
-    pillText: {
-      color: theme.muted,
-      fontFamily: ui.fontFamily,
-      fontSize: ui.size(11),
-      lineHeight: ui.size(16),
-      includeFontPadding: false,
-      fontWeight: '500'
-    },
+    pillText: ui.weightedText('500', theme.muted, 11, 16),
     pillTextActive: { color: selectedColor, fontWeight: '600' },
     segmentRail: {
       flexDirection: 'row',
@@ -85,14 +78,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       paddingBottom: 5
     },
     subtabActive: { borderBottomColor: selectedColor },
-    subtabText: {
-      color: theme.muted,
-      fontFamily: ui.fontFamily,
-      fontSize: ui.size(12),
-      lineHeight: ui.size(16),
-      includeFontPadding: false,
-      fontWeight: '500'
-    },
+    subtabText: ui.weightedText('500', theme.muted, 12, 16),
     subtabTextActive: { color: selectedColor, fontWeight: '600' },
     tabRail: {
       gap: 22,
@@ -110,12 +96,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     compactTab: { minWidth: undefined, minHeight: 40 },
     tabActive: { borderBottomColor: selectedColor },
     tabText: {
-      color: theme.muted,
-      fontFamily: ui.fontFamily,
-      fontSize: ui.size(13),
-      lineHeight: ui.size(18),
-      includeFontPadding: false,
-      fontWeight: '500',
+      ...ui.weightedText('500', theme.muted, 13, 18),
       textAlign: 'center'
     },
     tabTextActive: { color: selectedColor, fontWeight: '600' },
@@ -128,7 +109,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       rowGap: 4,
       paddingVertical: 2
     },
-    settingTitle: { ...ui.text(theme.ink, 14, 20), fontWeight: '500' },
+    settingTitle: ui.weightedText('500', theme.ink, 14, 20),
     settingRail: {
       flexDirection: 'row',
       width: Math.max(174, ui.size(198)),

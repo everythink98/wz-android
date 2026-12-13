@@ -1,6 +1,8 @@
-import { lastTopicPage } from '../../helpers/topicPage';
+import { linuxDoWebViewMessage } from '../../helpers/linuxDoWebViewMessage';
+import { lastTopicPage, verificationRequiredPage } from '../../helpers/topicPage';
 import { afterEach } from '@jest/globals';
 import { act, render, renderHook as renderNativeHook, waitFor } from '@testing-library/react-native';
+import { actAndWait } from '../../helpers/actAndWait';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { onlineManager } from '@tanstack/react-query';
 import { useFeedController } from '@/features/feed/useFeedController';
@@ -21,7 +23,7 @@ import { initialForumSessionEpochs, type ForumSessionEpochs } from '@/platform/q
 import { resetForumSourceQueries } from '@/features/account/sessionQueryOwnership';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { sessionSources, sourceValues, type SessionSource, type Source } from '@/domain/forum/sourceCatalog';
-import type { Category, FeedResponse, SourceErrors, Topic } from '@/domain/forum/models';
+import type { Category, FeedResponse, FeedSource, SourceErrors, Topic } from '@/domain/forum/models';
 import { aggregateForumReadPlan, resolveForumReadPlan, type ForumReadOperation } from '@/domain/forum/readPlan';
 import { isSessionSource } from '@/domain/forum/sourceCatalog';
 import { QueryTestWrapper } from '../QueryTestWrapper';
@@ -34,6 +36,18 @@ function renderHook<Result>(callback: () => Result) {
 const defaultEnabledSourcesKey = projectContentSourcePreferences(
   createEmptyReaderData().settings.contentSources
 ).enabledSourcesKey;
+
+type LastFeedPage<T> = { items: T[]; errors: Record<string, never>; hasMore: false; nextPage: null };
+
+type FirstFeedPageWithCursor<T> = {
+  items: T[];
+  errors: Record<string, never>;
+  hasMore: true;
+  nextCursor: string;
+  nextPage: 2;
+};
+
+type CategoryList<T> = { items: T[]; errors: Record<string, never> };
 
 type FeedRuntimeOptions = Omit<
   Parameters<typeof useFeedController>[0],
@@ -99,6 +113,10 @@ function feedTopic<S extends 'nodeseek' | 'linuxdo' | 'v2ex'>(
   return { source, id, title, url, author: 'alice', createdAt: '2026-07-20T00:00:00.000Z', replyCount: 0, ...details };
 }
 
+function firstFeedPage<T>(items: T[], nextCursor: string): FirstFeedPageWithCursor<T> {
+  return { items, errors: {}, hasMore: true, nextCursor, nextPage: 2 };
+}
+
 function feedGateway({
   getCategories = jest.fn(async () => ({ items: [], errors: {} })),
   getFeed = jest.fn(async () => lastTopicPage([]))
@@ -113,6 +131,16 @@ function feedGateway({
   ) => Promise<{ items: Category[]; errors?: SourceErrors }>;
 } = {}) {
   return { getCategories, getFeed } as ReadGateway;
+}
+
+function feedRuntimeFixture() {
+  return {
+    notify: jest.fn(),
+    readerData: createEmptyReaderData(),
+    showLinuxDoVerification: jest.fn(),
+    showNodeSeekVerification: jest.fn(),
+    showYaohuoLogin: jest.fn()
+  };
 }
 
 function useFeedRuntime({
@@ -163,6 +191,39 @@ function useFeedRuntime({
     enabledSourcesKey: sourceProjection.enabledSourcesKey,
     readGateway,
     catalogCategories: catalog.categories
+  });
+}
+
+function cachedFeed(items: Topic[]) {
+  return {
+    pages: [{ ...lastTopicPage(items), page: 1 }],
+    pageParams: [{ page: 1 }]
+  };
+}
+
+function initialAggregateFeedKey() {
+  return forumQueryKeys.feed({
+    enabledSourcesKey: defaultEnabledSourcesKey,
+    readPlanScope: aggregateReadPlanScope('feed'),
+    scope: initialForumSessionEpochs,
+    source: 'all'
+  });
+}
+
+function renderCachedFeed(readGateway: ReadGateway) {
+  return renderNativeHook(() => useFeedRuntime({ readGateway }), { wrapper: QueryTestWrapper });
+}
+
+function switchFeedSource(hook: { result: { current: ReturnType<typeof useFeedRuntime> } }, source: FeedSource) {
+  return act(async () => {
+    hook.result.current.changeFeedSource(source);
+  });
+}
+
+function resolveSingleTopicFeed<T extends Topic>(pending: PromiseWithResolvers<LastFeedPage<T>>, topic: T) {
+  return act(async () => {
+    pending.resolve(lastTopicPage([topic]));
+    await pending.promise;
   });
 }
 
@@ -248,12 +309,10 @@ describe('Feed controller sessions', () => {
         })
       );
       try {
-        await act(async () => hook.result.current.changeFeedSource('nodeseek'));
+        await switchFeedSource(hook, 'nodeseek');
         await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([firstTopic]));
         if (operation !== 'categories') {
-          await act(async () => {
-            await hook.result.current.loadFeed();
-          });
+          await actAndWait(() => hook.result.current.loadFeed());
         }
         await waitFor(() => expect(showNodeSeekVerification).toHaveBeenCalledTimes(1));
         const recovery = showNodeSeekVerification.mock.calls[0][1];
@@ -334,9 +393,7 @@ describe('Feed controller sessions', () => {
       })
     );
     await waitFor(() => expect(hook.result.current.feedOutcomeKind).toBe('empty'));
-    await act(async () => {
-      await hook.result.current.refreshFeed();
-    });
+    await actAndWait(() => hook.result.current.refreshFeed());
     await waitFor(() => expect(hook.result.current.feedOutcomeKind).toBe('error'));
     let retry: Promise<void> | undefined;
     await act(async () => {
@@ -405,16 +462,12 @@ describe('Feed controller sessions', () => {
       active = false;
       await hook.rerender(undefined);
     } else {
-      await act(async () => {
-        hook.result.current.changeFeedSource('v2ex');
-      });
+      await switchFeedSource(hook, 'v2ex');
       await waitFor(() => expect(hook.result.current.activeFeedState.hasMore).toBe(true));
     }
     const expectedCalls = change === 'focus' ? 1 : 2;
     expect(getFeed).toHaveBeenCalledTimes(expectedCalls);
-    await act(async () => {
-      await queuedRead();
-    });
+    await actAndWait(() => queuedRead());
     expect(getFeed).toHaveBeenCalledTimes(expectedCalls);
   });
 
@@ -598,7 +651,7 @@ describe('Feed controller sessions', () => {
     );
     await waitFor(() => expect(getCategories).toHaveBeenCalledTimes(1));
     expect(getCategories.mock.calls.map(([request]) => request.source)).toEqual(['linuxdo']);
-    await act(async () => hook.result.current.changeFeedSource('v2ex'));
+    await switchFeedSource(hook, 'v2ex');
     await waitFor(() => expect(hook.result.current.categories).toEqual([category]));
     expect(getCategories).toHaveBeenCalledTimes(2);
     deferSecondaryCatalogs = false;
@@ -650,7 +703,7 @@ describe('Feed controller sessions', () => {
         })
       );
       try {
-        await act(async () => hook.result.current.changeFeedSource('yaohuo'));
+        await switchFeedSource(hook, 'yaohuo');
         await waitFor(() => expect(catalogReads).toBeGreaterThan(0));
         await waitFor(() => expect(hook.result.current.shownFeedItems).toMatchObject([{ category: '妖火茶馆' }]));
         const initialCatalogReads = catalogReads;
@@ -729,9 +782,7 @@ describe('Feed controller sessions', () => {
     await waitFor(() => expect(identities()).toEqual(['linuxdo:1']));
     expect(hook.result.current.activeFeedState.hasMore).toBe(false);
     const initialRequests = fetcher.mock.calls.length;
-    await act(async () => {
-      await hook.result.current.loadFeed();
-    });
+    await actAndWait(() => hook.result.current.loadFeed());
     expect(fetcher).toHaveBeenCalledTimes(initialRequests);
 
     await act(async () => {
@@ -802,12 +853,7 @@ describe('Feed controller sessions', () => {
     const topic: Topic = feedTopic('v2ex', 'runtime-recovered', '重建后的列表', {
       createdAt: '2026-08-14T00:00:00.000Z'
     });
-    const recoveredFeed = Promise.withResolvers<{
-      items: Topic[];
-      errors: Record<string, never>;
-      hasMore: false;
-      nextPage: null;
-    }>();
+    const recoveredFeed = Promise.withResolvers<LastFeedPage<Topic>>();
     const getFeed = jest.fn(async ({ source }: { source: string }) =>
       source === 'v2ex' ? recoveredFeed.promise : lastTopicPage([])
     );
@@ -820,17 +866,14 @@ describe('Feed controller sessions', () => {
       })
     );
 
-    await act(async () => hook.result.current.changeFeedSource('v2ex'));
+    await switchFeedSource(hook, 'v2ex');
     await waitFor(() =>
       expect(getFeed).toHaveBeenCalledWith(expect.objectContaining({ source: 'v2ex' }), expect.any(Object))
     );
     expect(hook.result.current.feedBusy).toBe(true);
     expect(hook.result.current.feedOutcomeKind).toBeUndefined();
 
-    await act(async () => {
-      recoveredFeed.resolve(lastTopicPage([topic]));
-      await recoveredFeed.promise;
-    });
+    await resolveSingleTopicFeed(recoveredFeed, topic);
 
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([topic]));
     expect(hook.result.current.feedBusy).toBe(false);
@@ -839,12 +882,7 @@ describe('Feed controller sessions', () => {
   });
 
   it('leaves Loading and reports the error when the runtime recovery replay also fails', async () => {
-    const failedFeed = Promise.withResolvers<{
-      items: Topic[];
-      errors: Record<string, never>;
-      hasMore: false;
-      nextPage: null;
-    }>();
+    const failedFeed = Promise.withResolvers<LastFeedPage<Topic>>();
     const getFeed = jest.fn(async ({ source }: { source: string }) =>
       source === 'v2ex' ? failedFeed.promise : lastTopicPage([])
     );
@@ -857,7 +895,7 @@ describe('Feed controller sessions', () => {
       })
     );
 
-    await act(async () => hook.result.current.changeFeedSource('v2ex'));
+    await switchFeedSource(hook, 'v2ex');
     await waitFor(() => expect(hook.result.current.feedBusy).toBe(true));
 
     await act(async () => {
@@ -994,7 +1032,7 @@ describe('Feed controller sessions', () => {
     );
 
     await waitFor(() => expect(getFeed).toHaveBeenCalledTimes(1));
-    await act(async () => hook.result.current.changeFeedSource('v2ex'));
+    await switchFeedSource(hook, 'v2ex');
     await waitFor(() => expect(getFeed).toHaveBeenCalledTimes(2));
     await act(async () => hook.result.current.setCategoryFilter('qna'));
     await waitFor(() => expect(getFeed).toHaveBeenCalledTimes(3));
@@ -1202,18 +1240,7 @@ describe('Feed controller sessions', () => {
       if (session === 'changed') sessionEpochs = { ...initialForumSessionEpochs, linuxdo: 1 };
       await hook.rerender({});
       await act(async () => {
-        pendingFeed.resolve({
-          items: [],
-          errors: {
-            linuxdo: {
-              kind: 'verification-required',
-              message: '离开页面后的旧请求',
-              verificationRequired: true
-            }
-          },
-          hasMore: false,
-          nextPage: null
-        });
+        pendingFeed.resolve(verificationRequiredPage('linuxdo', '离开页面后的旧请求'));
         await pendingFeed.promise;
       });
       expect(getFeed).toHaveBeenCalledTimes(1);
@@ -1246,18 +1273,13 @@ describe('Feed controller sessions', () => {
     const getCategories = jest.fn(async ({ signal }: { signal: AbortSignal }) => {
       categorySignals.push(signal);
       if (categorySignals.length === 1) {
-        return new Promise<{ items: never[]; errors: Record<string, never> }>((_resolve, reject) => {
+        return new Promise<CategoryList<never>>((_resolve, reject) => {
           signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
         });
       }
       return { items: [], errors: {} };
     });
-    const pendingFeed = Promise.withResolvers<{
-      items: never[];
-      errors: Record<string, never>;
-      hasMore: false;
-      nextPage: null;
-    }>();
+    const pendingFeed = Promise.withResolvers<LastFeedPage<never>>();
     const feedSignals: AbortSignal[] = [];
     const getFeed = jest.fn(async ({ signal }: { signal: AbortSignal }) => {
       feedSignals.push(signal);
@@ -1340,15 +1362,7 @@ describe('Feed controller sessions', () => {
         if (source !== 'v2ex') {
           return lastTopicPage([]);
         }
-        return page === 1
-          ? {
-              items: [topics[0]],
-              errors: {},
-              hasMore: true as const,
-              nextCursor: 'v2ex-next',
-              nextPage: 2 as const
-            }
-          : lastTopicPage([topics[1]]);
+        return page === 1 ? firstFeedPage([topics[0]], 'v2ex-next') : lastTopicPage([topics[1]]);
       }
     );
     const readGateway = feedGateway({ getFeed });
@@ -1363,9 +1377,7 @@ describe('Feed controller sessions', () => {
     );
 
     await waitFor(() => expect(getFeed).toHaveBeenCalledTimes(1));
-    await act(async () => {
-      hook.result.current.changeFeedSource('v2ex');
-    });
+    await switchFeedSource(hook, 'v2ex');
     await waitFor(() => {
       expect(hook.result.current.feedSource).toBe('v2ex');
       expect(hook.result.current.activeFeedState.items).toEqual([topics[0]]);
@@ -1436,9 +1448,7 @@ describe('Feed controller sessions', () => {
     );
 
     await waitFor(() => expect(getFeed).toHaveBeenCalledTimes(1));
-    await act(async () => {
-      hook.result.current.changeFeedSource('linuxdo');
-    });
+    await switchFeedSource(hook, 'linuxdo');
     await waitFor(() =>
       expect(hook.result.current.activeFeedState.items).toEqual([
         { ...topic, source: 'linuxdo', url: 'https://linux.do/t/saved-recovery-topic' }
@@ -1470,7 +1480,7 @@ describe('Feed controller sessions', () => {
     const categorySignals: AbortSignal[] = [];
     const getCategories = jest.fn(async ({ signal }: { signal: AbortSignal }) => {
       categorySignals.push(signal);
-      return new Promise<{ items: never[]; errors: Record<string, never> }>((_resolve, reject) => {
+      return new Promise<CategoryList<never>>((_resolve, reject) => {
         signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
       });
     });
@@ -1498,7 +1508,7 @@ describe('Feed controller sessions', () => {
   });
 
   it('does not replay a stale single-source category panel when shared categories settle on Search', async () => {
-    const sharedCategories = Promise.withResolvers<{ items: never[]; errors: Record<string, never> }>();
+    const sharedCategories = Promise.withResolvers<CategoryList<never>>();
     const getCategories = jest.fn(async ({ source }: { source: string }) => {
       if (source !== 'nodeseek') {
         return sharedCategories.promise;
@@ -1519,7 +1529,7 @@ describe('Feed controller sessions', () => {
         readGateway
       })
     );
-    await act(async () => hook.result.current.changeFeedSource('nodeseek'));
+    await switchFeedSource(hook, 'nodeseek');
     await waitFor(() => expect(showNodeSeekVerification).toHaveBeenCalledTimes(1));
     showNodeSeekVerification.mockClear();
 
@@ -1530,9 +1540,7 @@ describe('Feed controller sessions', () => {
       await sharedCategories.promise.catch(() => undefined);
     });
 
-    await act(async () => {
-      await Promise.resolve();
-    });
+    await actAndWait(() => Promise.resolve());
     expect(showNodeSeekVerification).not.toHaveBeenCalled();
   });
 
@@ -1564,7 +1572,7 @@ describe('Feed controller sessions', () => {
       })
     );
 
-    await act(async () => hook.result.current.changeFeedSource('yaohuo'));
+    await switchFeedSource(hook, 'yaohuo');
     await waitFor(() => expect(showYaohuoLogin).toHaveBeenCalledTimes(1));
 
     const readsBeforeOpen = getFeed.mock.calls.length;
@@ -1598,8 +1606,8 @@ describe('Feed controller sessions', () => {
     expect(getFeed).toHaveBeenCalledTimes(readsBeforeSameCategory);
     expect(showYaohuoLogin).toHaveBeenCalledTimes(3);
 
-    await act(async () => hook.result.current.changeFeedSource('linuxdo'));
-    await act(async () => hook.result.current.changeFeedSource('yaohuo'));
+    await switchFeedSource(hook, 'linuxdo');
+    await switchFeedSource(hook, 'yaohuo');
     await waitFor(() => expect(showYaohuoLogin).toHaveBeenCalledTimes(4));
   });
 
@@ -1619,23 +1627,10 @@ describe('Feed controller sessions', () => {
       source === 'v2ex' ? v2exFeed.promise : lastTopicPage([])
     );
     const readGateway = feedGateway({ getCategories, getFeed });
-    const readerData = createEmptyReaderData();
-    const notify = jest.fn();
-    const showLinuxDoVerification = jest.fn();
-    const showNodeSeekVerification = jest.fn();
-    const showYaohuoLogin = jest.fn();
-    const hook = await renderHook(() =>
-      useFeedRuntime({
-        notify,
-        readerData,
-        showLinuxDoVerification,
-        showNodeSeekVerification,
-        showYaohuoLogin,
-        readGateway
-      })
-    );
+    const fixture = feedRuntimeFixture();
+    const hook = await renderHook(() => useFeedRuntime({ ...fixture, readGateway }));
 
-    await act(async () => hook.result.current.changeFeedSource('v2ex'));
+    await switchFeedSource(hook, 'v2ex');
     await waitFor(() =>
       expect(getFeed).toHaveBeenCalledWith(expect.objectContaining({ source: 'v2ex' }), expect.any(Object))
     );
@@ -1670,25 +1665,11 @@ describe('Feed controller sessions', () => {
         return lastTopicPage([nodeSeekReads === 1 ? oldTopic : newTopic]);
       })
     });
-    const notify = jest.fn();
-    const readerData = createEmptyReaderData();
-    const showLinuxDoVerification = jest.fn();
-    const showNodeSeekVerification = jest.fn();
-    const showYaohuoLogin = jest.fn();
+    const fixture = feedRuntimeFixture();
     let sessionEpochs = initialForumSessionEpochs;
-    const hook = await renderHook(() =>
-      useFeedRuntime({
-        sessionEpochs,
-        notify,
-        readerData,
-        showLinuxDoVerification,
-        showNodeSeekVerification,
-        showYaohuoLogin,
-        readGateway
-      })
-    );
+    const hook = await renderHook(() => useFeedRuntime({ sessionEpochs, ...fixture, readGateway }));
 
-    await act(async () => hook.result.current.changeFeedSource('nodeseek'));
+    await switchFeedSource(hook, 'nodeseek');
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([oldTopic]));
 
     await act(async () => {
@@ -1703,41 +1684,11 @@ describe('Feed controller sessions', () => {
 
   it('never exposes a warm private feed before this runtime confirms its source identity', async () => {
     const oldPrivateTopic = feedTopic('nodeseek', 'previous-runtime-private', '上次运行的私有主题');
-    const safeTopic = {
-      ...oldPrivateTopic,
-      source: 'v2ex' as const,
-      id: 'current-runtime-public',
-      title: '本次运行的公开主题',
-      url: 'https://www.v2ex.com/t/current-runtime-public'
-    };
-    const safeRead = Promise.withResolvers<{
-      items: (typeof safeTopic)[];
-      errors: Record<string, never>;
-      hasMore: false;
-      nextPage: null;
-    }>();
+    const safeTopic = feedTopic('v2ex', 'current-runtime-public', '本次运行的公开主题');
+    const safeRead = Promise.withResolvers<LastFeedPage<typeof safeTopic>>();
     const readGateway = feedGateway({ getFeed: jest.fn(async () => safeRead.promise) });
     appQueryClient.clear();
-    appQueryClient.setQueryData(
-      forumQueryKeys.feed({
-        enabledSourcesKey: defaultEnabledSourcesKey,
-        readPlanScope: aggregateReadPlanScope('feed'),
-        scope: initialForumSessionEpochs,
-        source: 'all'
-      }),
-      {
-        pages: [
-          {
-            items: [oldPrivateTopic],
-            errors: {},
-            hasMore: false,
-            nextPage: null,
-            page: 1
-          }
-        ],
-        pageParams: [{ page: 1 }]
-      }
-    );
+    appQueryClient.setQueryData(initialAggregateFeedKey(), cachedFeed([oldPrivateTopic]));
     const renderedKeys: string[][] = [];
     const hook = await renderNativeHook(
       () => {
@@ -1754,10 +1705,7 @@ describe('Feed controller sessions', () => {
     await waitFor(() => expect(readGateway.getFeed).toHaveBeenCalledTimes(1));
     expect(renderedKeys.some((keys) => keys.includes(topicKey(oldPrivateTopic)))).toBe(false);
 
-    await act(async () => {
-      safeRead.resolve(lastTopicPage([safeTopic]));
-      await safeRead.promise;
-    });
+    await resolveSingleTopicFeed(safeRead, safeTopic);
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([safeTopic]));
   });
 
@@ -1768,18 +1716,8 @@ describe('Feed controller sessions', () => {
     const cachedLatestTopic = { ...cachedTopic, id: 'cached-v2ex-latest', title: '不应保留的最新缓存' };
     const firstFreshTopic = { ...cachedTopic, id: 'fresh-v2ex-1', title: '第一次新请求' };
     const secondFreshTopic = { ...cachedTopic, id: 'fresh-v2ex-2', title: '第二次新请求' };
-    const firstV2exRead = Promise.withResolvers<{
-      items: Topic[];
-      errors: Record<string, never>;
-      hasMore: false;
-      nextPage: null;
-    }>();
-    const secondV2exRead = Promise.withResolvers<{
-      items: Topic[];
-      errors: Record<string, never>;
-      hasMore: false;
-      nextPage: null;
-    }>();
+    const firstV2exRead = Promise.withResolvers<LastFeedPage<Topic>>();
+    const secondV2exRead = Promise.withResolvers<LastFeedPage<Topic>>();
     let v2exReadCount = 0;
     const getFeed = jest.fn(async ({ source }: Parameters<ReadGateway['getFeed']>[0]) => {
       if (source === 'v2ex') {
@@ -1787,10 +1725,6 @@ describe('Feed controller sessions', () => {
         return v2exReadCount === 1 ? firstV2exRead.promise : secondV2exRead.promise;
       }
       return lastTopicPage([]);
-    });
-    const cachedFeed = (items: Topic[]) => ({
-      pages: [{ items, errors: {}, hasMore: false, nextPage: null, page: 1 }],
-      pageParams: [{ page: 1 }]
     });
     const defaultV2exKey = forumQueryKeys.feed({
       feedFilter: 'all',
@@ -1812,67 +1746,37 @@ describe('Feed controller sessions', () => {
       source: 'v2ex'
     });
     appQueryClient.clear();
-    appQueryClient.setQueryData(
-      forumQueryKeys.feed({
-        enabledSourcesKey: defaultEnabledSourcesKey,
-        readPlanScope: aggregateReadPlanScope('feed'),
-        scope: initialForumSessionEpochs,
-        source: 'all'
-      }),
-      cachedFeed([])
-    );
+    appQueryClient.setQueryData(initialAggregateFeedKey(), cachedFeed([]));
     appQueryClient.setQueryData(defaultV2exKey, cachedFeed([cachedTopic]));
     appQueryClient.setQueryData(latestV2exKey, cachedFeed([cachedLatestTopic]));
     appQueryClient.setQueryData(categoryV2exKey, cachedFeed([cachedLatestTopic]));
     const readGateway = feedGateway({ getFeed });
-    const hook = await renderNativeHook(
-      () =>
-        useFeedRuntime({
-          readGateway
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const hook = await renderCachedFeed(readGateway);
 
-    await act(async () => {
-      await Promise.resolve();
-    });
+    await actAndWait(() => Promise.resolve());
     expect(getFeed).not.toHaveBeenCalled();
 
-    await act(async () => {
-      hook.result.current.changeFeedSource('v2ex');
-    });
+    await switchFeedSource(hook, 'v2ex');
     await waitFor(() => expect(v2exReadCount).toBe(1));
     expect(hook.result.current.activeFeedState.items).toEqual([]);
     expect(appQueryClient.getQueryData(latestV2exKey)).toBeUndefined();
     expect(appQueryClient.getQueryData(categoryV2exKey)).toBeUndefined();
 
-    await act(async () => {
-      firstV2exRead.resolve(lastTopicPage([firstFreshTopic]));
-      await firstV2exRead.promise;
-    });
+    await resolveSingleTopicFeed(firstV2exRead, firstFreshTopic);
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([firstFreshTopic]));
 
-    await act(async () => {
-      hook.result.current.changeFeedSource('v2ex');
-    });
+    await switchFeedSource(hook, 'v2ex');
     expect(v2exReadCount).toBe(1);
     expect(hook.result.current.activeFeedState.items).toEqual([firstFreshTopic]);
 
-    await act(async () => {
-      hook.result.current.changeFeedSource('nodeseek');
-    });
+    await switchFeedSource(hook, 'nodeseek');
     await waitFor(() => expect(hook.result.current.feedSource).toBe('nodeseek'));
 
-    await act(async () => {
-      hook.result.current.changeFeedSource('v2ex');
-    });
+    await switchFeedSource(hook, 'v2ex');
     await waitFor(() => expect(v2exReadCount).toBe(2));
     expect(hook.result.current.activeFeedState.items).toEqual([]);
 
-    await act(async () => {
-      secondV2exRead.resolve(lastTopicPage([secondFreshTopic]));
-      await secondV2exRead.promise;
-    });
+    await resolveSingleTopicFeed(secondV2exRead, secondFreshTopic);
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([secondFreshTopic]));
   });
 
@@ -1891,13 +1795,7 @@ describe('Feed controller sessions', () => {
       }
     );
     const readGateway = feedGateway();
-    const hook = await renderNativeHook(
-      () =>
-        useFeedRuntime({
-          readGateway
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const hook = await renderCachedFeed(readGateway);
 
     expect(hook.result.current.categories).toEqual([cachedTargetCategory]);
     expect(
@@ -1906,35 +1804,12 @@ describe('Feed controller sessions', () => {
   });
 
   it('requests every selected source and keeps late results route-bound', async () => {
-    const cachedTopic: Topic = feedTopic('v2ex', 'cached-selected', '不得复用的温缓存目标', {
-      createdAt: '2026-07-30T00:00:00.000Z'
-    });
-    const lateTopic: Topic = {
-      ...cachedTopic,
-      source: 'nodeseek',
-      id: 'late-selected',
-      title: '迟到的 NodeSeek 结果',
-      url: 'https://www.nodeseek.com/post-late-selected-1'
-    };
-    const finalTopic: Topic = {
-      ...cachedTopic,
-      source: 'linuxdo',
-      id: 'final-selected',
-      title: '最终 linux.do 结果',
-      url: 'https://linux.do/t/final-selected'
-    };
-    const lateRead = Promise.withResolvers<{
-      items: Topic[];
-      errors: Record<string, never>;
-      hasMore: false;
-      nextPage: null;
-    }>();
-    const finalRead = Promise.withResolvers<{
-      items: Topic[];
-      errors: Record<string, never>;
-      hasMore: false;
-      nextPage: null;
-    }>();
+    const createdAt = '2026-07-30T00:00:00.000Z';
+    const cachedTopic: Topic = feedTopic('v2ex', 'cached-selected', '不得复用的温缓存目标', { createdAt });
+    const lateTopic: Topic = feedTopic('nodeseek', 'late-selected', '迟到的 NodeSeek 结果', { createdAt });
+    const finalTopic: Topic = feedTopic('linuxdo', 'final-selected', '最终 linux.do 结果', { createdAt });
+    const lateRead = Promise.withResolvers<LastFeedPage<Topic>>();
+    const finalRead = Promise.withResolvers<LastFeedPage<Topic>>();
     let v2exReadCount = 0;
     const getFeed = jest.fn(async ({ source }: Parameters<ReadGateway['getFeed']>[0]) => {
       if (source === 'v2ex') {
@@ -1951,20 +1826,8 @@ describe('Feed controller sessions', () => {
       }
       throw new Error(`unexpected Feed request: ${source}`);
     });
-    const cachedFeed = (items: Topic[]) => ({
-      pages: [{ items, errors: {}, hasMore: false, nextPage: null, page: 1 }],
-      pageParams: [{ page: 1 }]
-    });
     appQueryClient.clear();
-    appQueryClient.setQueryData(
-      forumQueryKeys.feed({
-        enabledSourcesKey: defaultEnabledSourcesKey,
-        readPlanScope: aggregateReadPlanScope('feed'),
-        scope: initialForumSessionEpochs,
-        source: 'all'
-      }),
-      cachedFeed([])
-    );
+    appQueryClient.setQueryData(initialAggregateFeedKey(), cachedFeed([]));
     appQueryClient.setQueryData(
       forumQueryKeys.feed({
         feedFilter: 'all',
@@ -1975,28 +1838,16 @@ describe('Feed controller sessions', () => {
       cachedFeed([cachedTopic])
     );
     const readGateway = feedGateway({ getFeed });
-    const hook = await renderNativeHook(
-      () =>
-        useFeedRuntime({
-          readGateway
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const hook = await renderCachedFeed(readGateway);
 
-    await act(async () => {
-      await Promise.resolve();
-    });
+    await actAndWait(() => Promise.resolve());
     expect(getFeed).not.toHaveBeenCalled();
 
-    await act(async () => {
-      hook.result.current.changeFeedSource('v2ex');
-    });
+    await switchFeedSource(hook, 'v2ex');
     await waitFor(() => expect(hook.result.current.activeFeedState.items[0]?.title).toBe('V2EX 新请求 1'));
     expect(getFeed).toHaveBeenCalledTimes(1);
 
-    await act(async () => {
-      hook.result.current.changeFeedSource('nodeseek');
-    });
+    await switchFeedSource(hook, 'nodeseek');
     await waitFor(() => expect(getFeed).toHaveBeenCalledTimes(2));
     expect(getFeed).toHaveBeenLastCalledWith(expect.objectContaining({ source: 'nodeseek' }), expect.any(Object));
     const nodeSeekControls = {
@@ -2004,9 +1855,7 @@ describe('Feed controller sessions', () => {
       setFilter: hook.result.current.setFeedFilter
     };
 
-    await act(async () => {
-      hook.result.current.changeFeedSource('linuxdo');
-    });
+    await switchFeedSource(hook, 'linuxdo');
     await waitFor(() => expect(getFeed).toHaveBeenCalledTimes(3));
 
     await act(async () => {
@@ -2020,15 +1869,10 @@ describe('Feed controller sessions', () => {
     expect(hook.result.current.feedFilter).toBe('latest');
     expect(hook.result.current.activeFeedState.items).not.toContainEqual(lateTopic);
 
-    await act(async () => {
-      finalRead.resolve(lastTopicPage([finalTopic]));
-      await finalRead.promise;
-    });
+    await resolveSingleTopicFeed(finalRead, finalTopic);
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([finalTopic]));
 
-    await act(async () => {
-      hook.result.current.changeFeedSource('v2ex');
-    });
+    await switchFeedSource(hook, 'v2ex');
     await waitFor(() => expect(hook.result.current.activeFeedState.items[0]?.title).toBe('V2EX 新请求 2'));
     expect(getFeed).toHaveBeenCalledTimes(4);
   });
@@ -2048,18 +1892,7 @@ describe('Feed controller sessions', () => {
         scope: initialForumSessionEpochs,
         source: 'nodeseek'
       }),
-      {
-        pages: [
-          {
-            items: [oldPrivateTopic],
-            errors: {},
-            hasMore: false,
-            nextPage: null,
-            page: 1
-          }
-        ],
-        pageParams: [{ page: 1 }]
-      }
+      cachedFeed([oldPrivateTopic])
     );
     appQueryClient.setQueryData(
       forumQueryKeys.categories('nodeseek', initialForumSessionEpochs, undefined, 'authenticated:0'),
@@ -2078,7 +1911,7 @@ describe('Feed controller sessions', () => {
       { wrapper: QueryTestWrapper }
     );
 
-    await act(async () => hook.result.current.changeFeedSource('nodeseek'));
+    await switchFeedSource(hook, 'nodeseek');
 
     expect(hook.result.current.activeFeedState.items).toEqual([]);
     expect(hook.result.current.categories).toEqual([]);
@@ -2160,18 +1993,8 @@ describe('Feed controller sessions', () => {
 
   it('aborts an in-flight aggregate plan before a narrower plan takes ownership', async () => {
     const safeTopic = feedTopic('v2ex', 'in-flight-bootstrap-safe', '启动中的公开主题');
-    const safeRead = Promise.withResolvers<{
-      items: (typeof safeTopic)[];
-      errors: Record<string, never>;
-      hasMore: false;
-      nextPage: null;
-    }>();
-    const nextRead = Promise.withResolvers<{
-      items: (typeof safeTopic)[];
-      errors: Record<string, never>;
-      hasMore: false;
-      nextPage: null;
-    }>();
+    const safeRead = Promise.withResolvers<LastFeedPage<typeof safeTopic>>();
+    const nextRead = Promise.withResolvers<LastFeedPage<typeof safeTopic>>();
     const firstAbort = jest.fn();
     let feedReadCount = 0;
     const readGateway = feedGateway({
@@ -2199,49 +2022,23 @@ describe('Feed controller sessions', () => {
     expect(firstAbort).toHaveBeenCalledTimes(1);
     expect(readGateway.getFeed).toHaveBeenCalledTimes(2);
 
-    await act(async () => {
-      safeRead.resolve(lastTopicPage([safeTopic]));
-      await safeRead.promise;
-    });
+    await resolveSingleTopicFeed(safeRead, safeTopic);
     expect(hook.result.current.activeFeedState.items).toEqual([]);
 
-    await act(async () => {
-      nextRead.resolve(lastTopicPage([safeTopic]));
-      await nextRead.promise;
-    });
+    await resolveSingleTopicFeed(nextRead, safeTopic);
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([safeTopic]));
   });
 
   it('does not roll back to older warm aggregate lists when the last startup barrier clears', async () => {
-    const oldSafeTopic = feedTopic('v2ex', 'warm-safe-old', '上次运行的公开主题', {
-      createdAt: '2026-07-19T00:00:00.000Z'
-    });
-    const safeTopic = {
-      ...oldSafeTopic,
-      id: 'bootstrap-safe-new',
-      title: '本次启动的公开主题',
-      url: 'https://www.v2ex.com/t/bootstrap-safe-new'
-    };
-    const fullTopic = {
-      ...safeTopic,
-      source: 'nodeseek' as const,
-      id: 'bootstrap-full-new',
-      title: '身份确认后的完整主题',
-      url: 'https://www.nodeseek.com/post-bootstrap-full-new-1'
-    };
+    const createdAt = '2026-07-19T00:00:00.000Z';
+    const oldSafeTopic = feedTopic('v2ex', 'warm-safe-old', '上次运行的公开主题', { createdAt });
+    const safeTopic = feedTopic('v2ex', 'bootstrap-safe-new', '本次启动的公开主题', { createdAt });
+    const fullTopic = feedTopic('nodeseek', 'bootstrap-full-new', '身份确认后的完整主题', { createdAt });
     const oldSafeCategory = { source: 'nodeseek' as const, id: 'warm-category-old', name: '上次运行的公开分类' };
     const safeCategory = { source: 'v2ex' as const, id: 'bootstrap-category-new', name: '本次启动的公开分类' };
     const fullCategory = { source: 'nodeseek' as const, id: 'bootstrap-category-full', name: '身份确认后的完整分类' };
-    const fullRead = Promise.withResolvers<{
-      items: (typeof fullTopic)[];
-      errors: Record<string, never>;
-      hasMore: false;
-      nextPage: null;
-    }>();
-    const fullCategoriesRead = Promise.withResolvers<{
-      items: (typeof safeCategory | typeof fullCategory)[];
-      errors: Record<string, never>;
-    }>();
+    const fullRead = Promise.withResolvers<LastFeedPage<typeof fullTopic>>();
+    const fullCategoriesRead = Promise.withResolvers<CategoryList<typeof safeCategory | typeof fullCategory>>();
     let feedReadCount = 0;
     const readGateway = feedGateway({
       getCategories: jest.fn(
@@ -2258,26 +2055,7 @@ describe('Feed controller sessions', () => {
       })
     });
     appQueryClient.clear();
-    appQueryClient.setQueryData(
-      forumQueryKeys.feed({
-        enabledSourcesKey: defaultEnabledSourcesKey,
-        readPlanScope: aggregateReadPlanScope('feed'),
-        scope: initialForumSessionEpochs,
-        source: 'all'
-      }),
-      {
-        pages: [
-          {
-            items: [oldSafeTopic],
-            errors: {},
-            hasMore: false,
-            nextPage: null,
-            page: 1
-          }
-        ],
-        pageParams: [{ page: 1 }]
-      }
-    );
+    appQueryClient.setQueryData(initialAggregateFeedKey(), cachedFeed([oldSafeTopic]));
     appQueryClient.setQueryData(
       forumQueryKeys.categories('nodeseek', initialForumSessionEpochs, undefined, 'authenticated:0'),
       {
@@ -2327,13 +2105,7 @@ describe('Feed controller sessions', () => {
     'keeps the safe list through a %s after the last startup barrier clears',
     async (outcome) => {
       const safeTopic = feedTopic('v2ex', 'bootstrap-safe', '启动期公开主题');
-      const fullTopic = {
-        ...safeTopic,
-        source: 'nodeseek' as const,
-        id: 'bootstrap-complete',
-        title: '身份确认后的主题',
-        url: 'https://www.nodeseek.com/post-bootstrap-complete-1'
-      };
+      const fullTopic = feedTopic('nodeseek', 'bootstrap-complete', '身份确认后的主题');
       const retainedTopics: Topic[] = [
         safeTopic,
         {
@@ -2343,12 +2115,7 @@ describe('Feed controller sessions', () => {
           url: 'https://linux.do/t/retained-private'
         }
       ];
-      const fullRead = Promise.withResolvers<{
-        items: (typeof fullTopic)[];
-        errors: Record<string, never>;
-        hasMore: false;
-        nextPage: null;
-      }>();
+      const fullRead = Promise.withResolvers<LastFeedPage<typeof fullTopic>>();
       let readCount = 0;
       const readGateway = feedGateway({
         getFeed: jest.fn(async () => {
@@ -2405,12 +2172,7 @@ describe('Feed controller sessions', () => {
   );
 
   it('returns to Loading when an identity transition has no safe topic to retain', async () => {
-    const fullRead = Promise.withResolvers<{
-      items: never[];
-      errors: Record<string, never>;
-      hasMore: false;
-      nextPage: null;
-    }>();
+    const fullRead = Promise.withResolvers<LastFeedPage<never>>();
     let readCount = 0;
     const readGateway = feedGateway({
       getFeed: jest.fn(async () => {
@@ -2442,14 +2204,9 @@ describe('Feed controller sessions', () => {
     const safeCategory = { source: 'v2ex' as const, id: 'v2ex', name: 'V2EX' };
     const privateCategory = { source: 'nodeseek' as const, id: 'nodeseek', name: 'NodeSeek' };
     const unchangedCategory = { source: 'linuxdo' as const, id: 'linuxdo', name: 'linux.do' };
-    const fullRead = Promise.withResolvers<{
-      items: (typeof safeCategory | typeof privateCategory | typeof unchangedCategory)[];
-      errors: Record<string, never>;
-    }>();
-    const changedEpochRead = Promise.withResolvers<{
-      items: (typeof safeCategory)[];
-      errors: Record<string, never>;
-    }>();
+    const fullRead =
+      Promise.withResolvers<CategoryList<typeof safeCategory | typeof privateCategory | typeof unchangedCategory>>();
+    const changedEpochRead = Promise.withResolvers<CategoryList<typeof safeCategory>>();
     let nodeSeekReads = 0;
     const readGateway = feedGateway({
       getCategories: jest.fn(
@@ -2522,10 +2279,7 @@ describe('Feed controller sessions', () => {
     const changedCategory = { source: 'nodeseek' as const, id: 'direct-private', name: '旧账号分类' };
     const safeCategory = { source: 'v2ex' as const, id: 'direct-safe', name: 'V2EX 分类' };
     const unchangedCategory = { source: 'linuxdo' as const, id: 'direct-unchanged', name: 'linux.do 分类' };
-    const changedEpochRead = Promise.withResolvers<{
-      items: (typeof safeCategory)[];
-      errors: Record<string, never>;
-    }>();
+    const changedEpochRead = Promise.withResolvers<CategoryList<typeof safeCategory>>();
     let changedEpoch = false;
     let sessionEpochs = initialForumSessionEpochs;
     const getCategories = jest.fn(async ({ source }: { source: Source }) => {
@@ -2573,38 +2327,16 @@ describe('Feed controller sessions', () => {
 
   it('removes old-plan aggregate data across an epoch change', async () => {
     const oldTopic = feedTopic('nodeseek', 'old-account', '旧账号聚合主题');
-    const newTopic = {
-      ...oldTopic,
-      source: 'v2ex' as const,
-      id: 'new-epoch',
-      title: '新世代公开主题',
-      url: 'https://www.v2ex.com/t/new-epoch'
-    };
-    const dirtyPublicTopic = {
-      ...newTopic,
-      id: 'dirty-public',
-      title: '待对账期间刷新的公开主题',
-      url: 'https://www.v2ex.com/t/dirty-public'
-    };
-    const unchangedManagedTopic = {
-      ...newTopic,
-      source: 'linuxdo' as const,
-      id: 'unchanged-managed',
-      title: '未变化来源主题',
-      url: 'https://linux.do/t/unchanged-managed'
-    };
+    const newTopic = feedTopic('v2ex', 'new-epoch', '新世代公开主题');
+    const dirtyPublicTopic = feedTopic('v2ex', 'dirty-public', '待对账期间刷新的公开主题');
+    const unchangedManagedTopic = feedTopic('linuxdo', 'unchanged-managed', '未变化来源主题');
     const dirtyRead = Promise.withResolvers<{
       items: (typeof oldTopic | typeof dirtyPublicTopic | typeof unchangedManagedTopic)[];
       errors: SourceErrors;
       hasMore: false;
       nextPage: null;
     }>();
-    const newEpochRead = Promise.withResolvers<{
-      items: (typeof newTopic)[];
-      errors: Record<string, never>;
-      hasMore: false;
-      nextPage: null;
-    }>();
+    const newEpochRead = Promise.withResolvers<LastFeedPage<typeof newTopic>>();
     let readCount = 0;
     const readGateway = feedGateway({
       getFeed: jest.fn(async () => {
@@ -2665,48 +2397,17 @@ describe('Feed controller sessions', () => {
     expect(hook.result.current.activeFeedState.items).toEqual([dirtyPublicTopic, unchangedManagedTopic]);
     expect(notify).not.toHaveBeenCalled();
 
-    await act(async () => {
-      newEpochRead.resolve(lastTopicPage([newTopic]));
-      await newEpochRead.promise;
-    });
+    await resolveSingleTopicFeed(newEpochRead, newTopic);
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([newTopic]));
   });
 
   it('keeps public aggregate pages while dropping a changed private source', async () => {
     const changedTopic = feedTopic('nodeseek', 'direct-epoch-private', '旧账号主题');
-    const firstSafeTopic = {
-      ...changedTopic,
-      source: 'v2ex' as const,
-      id: 'direct-epoch-safe-first',
-      title: '第一页公开主题',
-      url: 'https://www.v2ex.com/t/direct-epoch-safe-first'
-    };
-    const secondSafeTopic = {
-      ...firstSafeTopic,
-      id: 'direct-epoch-safe-second',
-      title: '第二页公开主题',
-      url: 'https://www.v2ex.com/t/direct-epoch-safe-second'
-    };
-    const newEpochFirstRead = Promise.withResolvers<{
-      items: (typeof firstSafeTopic)[];
-      errors: Record<string, never>;
-      hasMore: true;
-      nextCursor: string;
-      nextPage: 2;
-    }>();
-    const newEpochSecondRead = Promise.withResolvers<{
-      items: (typeof secondSafeTopic)[];
-      errors: Record<string, never>;
-      hasMore: false;
-      nextPage: null;
-    }>();
-    const canceledRefreshRead = Promise.withResolvers<{
-      items: (typeof firstSafeTopic)[];
-      errors: Record<string, never>;
-      hasMore: true;
-      nextCursor: string;
-      nextPage: 2;
-    }>();
+    const firstSafeTopic = feedTopic('v2ex', 'direct-epoch-safe-first', '第一页公开主题');
+    const secondSafeTopic = feedTopic('v2ex', 'direct-epoch-safe-second', '第二页公开主题');
+    const newEpochFirstRead = Promise.withResolvers<FirstFeedPageWithCursor<typeof firstSafeTopic>>();
+    const newEpochSecondRead = Promise.withResolvers<LastFeedPage<typeof secondSafeTopic>>();
+    const canceledRefreshRead = Promise.withResolvers<FirstFeedPageWithCursor<typeof firstSafeTopic>>();
     let phase: 'initial' | 'changed-epoch' = 'initial';
     let changedEpochFirstPageReads = 0;
     let sessionEpochs = initialForumSessionEpochs;
@@ -2715,13 +2416,7 @@ describe('Feed controller sessions', () => {
     const getFeed = jest.fn(async ({ page = 1, signal }: { page?: number; cursor?: string; signal: AbortSignal }) => {
       if (phase === 'initial') {
         return page === 1
-          ? {
-              items: [changedTopic, firstSafeTopic],
-              errors: {},
-              hasMore: true as const,
-              nextCursor: 'direct-old-cursor',
-              nextPage: 2 as const
-            }
+          ? firstFeedPage([changedTopic, firstSafeTopic], 'direct-old-cursor')
           : lastTopicPage([secondSafeTopic]);
       }
       if (page !== 1) {
@@ -2752,21 +2447,13 @@ describe('Feed controller sessions', () => {
           return;
         }
         settleCanceledRefreshInLayout = false;
-        canceledRefreshRead.resolve({
-          items: [firstSafeTopic],
-          errors: {},
-          hasMore: true,
-          nextCursor: 'direct-new-cursor',
-          nextPage: 2
-        });
+        canceledRefreshRead.resolve(firstFeedPage([firstSafeTopic], 'direct-new-cursor'));
       }, [active]);
       return controller;
     });
 
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([changedTopic, firstSafeTopic]));
-    await act(async () => {
-      await hook.result.current.loadFeed();
-    });
+    await actAndWait(() => hook.result.current.loadFeed());
     await waitFor(() =>
       expect(hook.result.current.activeFeedState.items).toEqual([changedTopic, firstSafeTopic, secondSafeTopic])
     );
@@ -2783,13 +2470,7 @@ describe('Feed controller sessions', () => {
     expect(hook.result.current.activeFeedState.items).toEqual([firstSafeTopic, secondSafeTopic]);
 
     await act(async () => {
-      newEpochFirstRead.resolve({
-        items: [firstSafeTopic],
-        errors: {},
-        hasMore: true,
-        nextCursor: 'direct-new-cursor',
-        nextPage: 2
-      });
+      newEpochFirstRead.resolve(firstFeedPage([firstSafeTopic], 'direct-new-cursor'));
       await newEpochFirstRead.promise;
     });
     await waitFor(() => expect(hook.result.current.activeFeedState.hasMore).toBe(true));
@@ -2820,13 +2501,9 @@ describe('Feed controller sessions', () => {
     await hook.rerender({});
     expect(hook.result.current.activeFeedState.items).toEqual([firstSafeTopic]);
 
-    await act(async () => {
-      await hook.result.current.refreshFeed();
-    });
+    await actAndWait(() => hook.result.current.refreshFeed());
     expect(hook.result.current.activeFeedState.items).toEqual([firstSafeTopic]);
-    await act(async () => {
-      await hook.result.current.refreshFeed();
-    });
+    await actAndWait(() => hook.result.current.refreshFeed());
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([firstSafeTopic]));
 
     let loadMore: Promise<unknown> | undefined;
@@ -2853,58 +2530,19 @@ describe('Feed controller sessions', () => {
 
   it('removes authenticated aggregate pages when sources enter public plans', async () => {
     const changedTopic = feedTopic('nodeseek', 'changed-pending-source', '即将换号的来源');
-    const retainedTopic = {
-      ...changedTopic,
-      source: 'linuxdo' as const,
-      id: 'retained-pending-source',
-      title: '仍在对账的未变化来源',
-      url: 'https://linux.do/t/retained-pending-source'
-    };
-    const safeTopic = {
-      ...changedTopic,
-      source: 'v2ex' as const,
-      id: 'safe-source',
-      title: '安全来源',
-      url: 'https://www.v2ex.com/t/safe-source'
-    };
-    const secondSafeTopic = {
-      ...safeTopic,
-      id: 'safe-source-page-two',
-      title: '第二页安全来源',
-      url: 'https://www.v2ex.com/t/safe-source-page-two'
-    };
-    const barrierRead = Promise.withResolvers<{
-      items: (typeof safeTopic)[];
-      errors: Record<string, never>;
-      hasMore: false;
-      nextPage: null;
-    }>();
-    const changedEpochFirstRead = Promise.withResolvers<{
-      items: (typeof safeTopic)[];
-      errors: Record<string, never>;
-      hasMore: true;
-      nextCursor: string;
-      nextPage: 2;
-    }>();
-    const changedEpochSecondRead = Promise.withResolvers<{
-      items: (typeof secondSafeTopic)[];
-      errors: Record<string, never>;
-      hasMore: false;
-      nextPage: null;
-    }>();
+    const retainedTopic = feedTopic('linuxdo', 'retained-pending-source', '仍在对账的未变化来源');
+    const safeTopic = feedTopic('v2ex', 'safe-source', '安全来源');
+    const secondSafeTopic = feedTopic('v2ex', 'safe-source-page-two', '第二页安全来源');
+    const barrierRead = Promise.withResolvers<LastFeedPage<typeof safeTopic>>();
+    const changedEpochFirstRead = Promise.withResolvers<FirstFeedPageWithCursor<typeof safeTopic>>();
+    const changedEpochSecondRead = Promise.withResolvers<LastFeedPage<typeof secondSafeTopic>>();
     let phase: 'initial' | 'barrier' | 'changed-epoch' = 'initial';
     let identityBarriers: SessionSource[] = [];
     let sessionEpochs = initialForumSessionEpochs;
     const getFeed = jest.fn(async ({ page = 1 }: { page?: number; cursor?: string }) => {
       if (phase === 'initial') {
         return page === 1
-          ? {
-              items: [changedTopic, retainedTopic, safeTopic],
-              errors: {},
-              hasMore: true as const,
-              nextCursor: 'old-account-cursor',
-              nextPage: 2 as const
-            }
+          ? firstFeedPage([changedTopic, retainedTopic, safeTopic], 'old-account-cursor')
           : lastTopicPage([secondSafeTopic]);
       }
       if (phase === 'barrier') {
@@ -2924,9 +2562,7 @@ describe('Feed controller sessions', () => {
     await waitFor(() =>
       expect(hook.result.current.activeFeedState.items).toEqual([changedTopic, retainedTopic, safeTopic])
     );
-    await act(async () => {
-      await hook.result.current.loadFeed();
-    });
+    await actAndWait(() => hook.result.current.loadFeed());
     await waitFor(() =>
       expect(hook.result.current.activeFeedState.items).toEqual([
         changedTopic,
@@ -2940,10 +2576,7 @@ describe('Feed controller sessions', () => {
     identityBarriers = ['nodeseek', 'linuxdo'];
     await hook.rerender({});
     await waitFor(() => expect(readGateway.getFeed).toHaveBeenCalledTimes(3));
-    await act(async () => {
-      barrierRead.resolve(lastTopicPage([safeTopic]));
-      await barrierRead.promise;
-    });
+    await resolveSingleTopicFeed(barrierRead, safeTopic);
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([safeTopic]));
 
     phase = 'changed-epoch';
@@ -2959,13 +2592,7 @@ describe('Feed controller sessions', () => {
     expect(hook.result.current.activeFeedState.items).toEqual([safeTopic]);
 
     await act(async () => {
-      changedEpochFirstRead.resolve({
-        items: [safeTopic],
-        errors: {},
-        hasMore: true,
-        nextCursor: 'new-account-cursor',
-        nextPage: 2
-      });
+      changedEpochFirstRead.resolve(firstFeedPage([safeTopic], 'new-account-cursor'));
       await changedEpochFirstRead.promise;
     });
     await waitFor(() => expect(hook.result.current.activeFeedState.hasMore).toBe(true));
@@ -3002,36 +2629,22 @@ describe('Feed controller sessions', () => {
       }),
       feedTopic('v2ex', 'barrier-public-second', '第一页公开主题', { lastReplyAt: '2026-07-20T00:00:00.000Z' })
     ];
-    const secondPageTopic = feedTopic('nodeseek', 'barrier-private-third', '第二页高活跃待对账主题', {
+    const secondPageDetails = {
       author: 'carol',
       createdAt: '2026-07-18T00:00:00.000Z',
       lastReplyAt: '2026-07-27T00:00:00.000Z'
-    });
-    const secondPageSafeTopic = {
-      ...secondPageTopic,
-      source: 'v2ex' as const,
-      id: 'barrier-public-third',
-      title: '第二页公开主题',
-      url: 'https://www.v2ex.com/t/barrier-public-third'
     };
-    const barrierRead = Promise.withResolvers<{
-      items: (typeof firstPage)[number][];
-      errors: Record<string, never>;
-      hasMore: false;
-      nextPage: null;
-    }>();
+    const secondPageTopic = feedTopic('nodeseek', 'barrier-private-third', '第二页高活跃待对账主题', secondPageDetails);
+    const secondPageSafeTopic = feedTopic('v2ex', 'barrier-public-third', '第二页公开主题', secondPageDetails);
+    const barrierRead = Promise.withResolvers<LastFeedPage<(typeof firstPage)[number]>>();
     const releaseFirstRead = Promise.withResolvers<{
       items: (typeof firstPage)[number][];
       errors: Record<string, never>;
       hasMore: true;
       nextPage: 2;
     }>();
-    const releaseSecondRead = Promise.withResolvers<{
-      items: (typeof secondPageSafeTopic | typeof secondPageTopic)[];
-      errors: Record<string, never>;
-      hasMore: false;
-      nextPage: null;
-    }>();
+    const releaseSecondRead =
+      Promise.withResolvers<LastFeedPage<typeof secondPageSafeTopic | typeof secondPageTopic>>();
     let identityBarriers: SessionSource[] = [];
     let sessionEpochs = initialForumSessionEpochs;
     let barrierCycleStarted = false;
@@ -3061,9 +2674,7 @@ describe('Feed controller sessions', () => {
     await waitFor(() =>
       expect(hook.result.current.activeFeedState.items.map(topicKey)).toEqual(firstPage.map(topicKey))
     );
-    await act(async () => {
-      await hook.result.current.loadFeed();
-    });
+    await actAndWait(() => hook.result.current.loadFeed());
     await waitFor(() => expect(hook.result.current.activeFeedState.items.map(topicKey)).toEqual(loadedKeys));
     identityBarriers = ['nodeseek'];
     await hook.rerender({});
@@ -3133,9 +2744,7 @@ describe('Feed controller sessions', () => {
       hook.result.current.changeFeedSource('nodeseek');
       await Promise.resolve();
     });
-    await act(async () => {
-      await hook.result.current.refreshFeed();
-    });
+    await actAndWait(() => hook.result.current.refreshFeed());
 
     expect(getFeed.mock.calls.some(([request]) => request.source === 'nodeseek')).toBe(true);
     expect(getFeed.mock.calls.at(-1)?.[1]).toMatchObject({ plan: { cacheScope: 'public:omit' } });
@@ -3146,12 +2755,7 @@ describe('Feed controller sessions', () => {
 
   it('preserves the loaded feed page while verification resumes pagination', async () => {
     const firstTopic = feedTopic('linuxdo', 'first', '第一页主题');
-    const secondTopic = {
-      ...firstTopic,
-      id: 'second',
-      title: '第二页主题',
-      url: 'https://linux.do/t/second'
-    };
+    const secondTopic = feedTopic('linuxdo', 'second', '第二页主题');
     let pageTwoAttempts = 0;
     const readGateway = feedGateway({
       getFeed: jest.fn(async ({ source, page = 1 }: { source: string; page?: number }) => {
@@ -3163,42 +2767,17 @@ describe('Feed controller sessions', () => {
         }
         pageTwoAttempts += 1;
         return pageTwoAttempts === 1
-          ? {
-              items: [],
-              errors: {
-                linuxdo: {
-                  kind: 'verification-required' as const,
-                  message: 'linux.do 需要验证',
-                  verificationRequired: true
-                }
-              },
-              hasMore: false,
-              nextPage: null
-            }
+          ? verificationRequiredPage('linuxdo', 'linux.do 需要验证')
           : lastTopicPage([secondTopic]);
       })
     });
-    const readerData = createEmptyReaderData();
-    const notify = jest.fn();
-    const showLinuxDoVerification = jest.fn();
-    const showNodeSeekVerification = jest.fn();
-    const showYaohuoLogin = jest.fn();
-    const hook = await renderHook(() =>
-      useFeedRuntime({
-        notify,
-        readerData,
-        showLinuxDoVerification,
-        showNodeSeekVerification,
-        showYaohuoLogin,
-        readGateway
-      })
-    );
+    const fixture = feedRuntimeFixture();
+    const { showLinuxDoVerification } = fixture;
+    const hook = await renderHook(() => useFeedRuntime({ ...fixture, readGateway }));
 
-    await act(async () => hook.result.current.changeFeedSource('linuxdo'));
+    await switchFeedSource(hook, 'linuxdo');
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([firstTopic]));
-    await act(async () => {
-      await hook.result.current.loadFeed();
-    });
+    await actAndWait(() => hook.result.current.loadFeed());
 
     await waitFor(() => expect(showLinuxDoVerification).toHaveBeenCalledTimes(1));
     const recovery = showLinuxDoVerification.mock.calls[0]?.[1] as ReadRecovery;
@@ -3211,9 +2790,7 @@ describe('Feed controller sessions', () => {
       loadingMore: false
     });
 
-    await act(async () => {
-      await expect(recovery.resume()).resolves.toBe('completed');
-    });
+    await actAndWait(() => expect(recovery.resume()).resolves.toBe('completed'));
 
     expect(pageTwoAttempts).toBe(2);
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([firstTopic, secondTopic]));
@@ -3229,18 +2806,7 @@ describe('Feed controller sessions', () => {
         }
         linuxAttempts += 1;
         if (linuxAttempts <= 2) {
-          return {
-            items: [],
-            errors: {
-              linuxdo: {
-                kind: 'verification-required' as const,
-                message: 'linux.do 需要验证',
-                verificationRequired: true
-              }
-            },
-            hasMore: false,
-            nextPage: null
-          };
+          return verificationRequiredPage('linuxdo', 'linux.do 需要验证');
         }
         throw new Error('恢复后网络失败');
       })
@@ -3253,32 +2819,21 @@ describe('Feed controller sessions', () => {
       })
     );
 
-    await act(async () => hook.result.current.changeFeedSource('linuxdo'));
+    await switchFeedSource(hook, 'linuxdo');
     await waitFor(() => expect(showLinuxDoVerification).toHaveBeenCalledTimes(1));
     const recovery = showLinuxDoVerification.mock.calls[0]?.[1];
 
-    await act(async () => {
-      await expect(recovery?.resume()).resolves.toBe('verification-required');
-    });
+    await actAndWait(() => expect(recovery?.resume()).resolves.toBe('verification-required'));
     expect(showLinuxDoVerification).toHaveBeenCalledTimes(1);
-    await act(async () => {
-      await expect(recovery?.resume()).resolves.toBe('failed');
-    });
+    await actAndWait(() => expect(recovery?.resume()).resolves.toBe('failed'));
     expect(showLinuxDoVerification).toHaveBeenCalledTimes(1);
     expect(linuxAttempts).toBe(3);
   });
 
   it('resumes aggregate verification without changing or recursively reopening the Feed', async () => {
-    const v2exTopic = feedTopic('v2ex', 'aggregate-v2ex', '其他来源先正常显示', {
-      createdAt: '2026-08-17T00:00:00.000Z'
-    });
-    const linuxDoTopic = {
-      ...v2exTopic,
-      source: 'linuxdo' as const,
-      id: 'aggregate-linuxdo',
-      title: '验证后恢复的主题',
-      url: 'https://linux.do/t/aggregate-linuxdo'
-    };
+    const createdAt = '2026-08-17T00:00:00.000Z';
+    const v2exTopic = feedTopic('v2ex', 'aggregate-v2ex', '其他来源先正常显示', { createdAt });
+    const linuxDoTopic = feedTopic('linuxdo', 'aggregate-linuxdo', '验证后恢复的主题', { createdAt });
     let attempts = 0;
     const getFeed = jest.fn(
       async ({ source }: Parameters<ReadGateway['getFeed']>[0], _context?: Parameters<ReadGateway['getFeed']>[1]) => {
@@ -3330,16 +2885,12 @@ describe('Feed controller sessions', () => {
     ]);
     const initialReadPlanScopes = getFeed.mock.calls[0]?.[1]?.plan;
 
-    await act(async () => {
-      await expect(recovery.resume()).resolves.toBe('verification-required');
-    });
+    await actAndWait(() => expect(recovery.resume()).resolves.toBe('verification-required'));
     expect(hook.result.current.activeFeedState.items).toEqual([v2exTopic]);
     expect([hook.result.current.feedSource, Boolean(hook.result.current.verifyLinuxDoFeed)]).toEqual(['all', true]);
     expect(showLinuxDoVerification).toHaveBeenCalledTimes(2);
 
-    await act(async () => {
-      await expect(recovery.resume()).resolves.toBe('completed');
-    });
+    await actAndWait(() => expect(recovery.resume()).resolves.toBe('completed'));
 
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([v2exTopic, linuxDoTopic]));
     expect(hook.result.current).toMatchObject({ feedSource: 'all', feedOutcomeKind: 'data' });
@@ -3356,7 +2907,7 @@ describe('Feed controller sessions', () => {
 
   it('preserves loaded pages on a failed first-page refresh and replaces them on recovery', async () => {
     const firstTopic = feedTopic('linuxdo', 'first', '第一页主题');
-    const secondTopic = { ...firstTopic, id: 'second', title: '第二页主题', url: 'https://linux.do/t/second' };
+    const secondTopic = feedTopic('linuxdo', 'second', '第二页主题');
     let requestCount = 0;
     const getFeed = jest.fn(async ({ source, page = 1 }: { source: string; page?: number }) => {
       if (source !== 'linuxdo') return lastTopicPage([]);
@@ -3388,30 +2939,22 @@ describe('Feed controller sessions', () => {
       })
     );
 
-    await act(async () => hook.result.current.changeFeedSource('linuxdo'));
+    await switchFeedSource(hook, 'linuxdo');
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([firstTopic]));
-    await act(async () => {
-      await hook.result.current.loadFeed();
-    });
+    await actAndWait(() => hook.result.current.loadFeed());
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([firstTopic, secondTopic]));
-    await act(async () => {
-      await hook.result.current.refreshFeed();
-    });
+    await actAndWait(() => hook.result.current.refreshFeed());
     await waitFor(() => expect(showLinuxDoVerification).toHaveBeenCalledTimes(1));
     const recovery = showLinuxDoVerification.mock.calls[0]?.[1] as ReadRecovery;
     expect(hook.result.current.activeFeedState.items).toEqual([firstTopic, secondTopic]);
 
-    await act(async () => {
-      await expect(recovery.resume()).resolves.toBe('completed');
-    });
+    await actAndWait(() => expect(recovery.resume()).resolves.toBe('completed'));
 
     expect(
       getFeed.mock.calls.filter(([request]) => request.source === 'linuxdo').map(([request]) => request.page || 1)
     ).toEqual([1, 2, 1, 1]);
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([firstTopic]));
-    await act(async () => {
-      await hook.result.current.loadFeed();
-    });
+    await actAndWait(() => hook.result.current.loadFeed());
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([firstTopic, secondTopic]));
   });
 
@@ -3475,9 +3018,7 @@ describe('Feed controller sessions', () => {
         expect(hook.result.current.activeFeedState.items.map(topicKey)).toEqual(firstPage.map(topicKey))
       );
 
-      await act(async () => {
-        await hook.result.current.loadFeed();
-      });
+      await actAndWait(() => hook.result.current.loadFeed());
 
       await waitFor(() =>
         expect(hook.result.current.activeFeedState.items.map(topicKey)).toEqual([
@@ -3496,21 +3037,9 @@ describe('Feed controller sessions', () => {
           : { items: [], errors: { v2ex: { kind: 'ordinary' as const, message: '分类读取失败' } } }
       )
     });
-    const notify = jest.fn();
-    const readerData = createEmptyReaderData();
-    const showLinuxDoVerification = jest.fn();
-    const showNodeSeekVerification = jest.fn();
-    const showYaohuoLogin = jest.fn();
-    const hook = await renderHook(() =>
-      useFeedRuntime({
-        notify,
-        readerData,
-        showLinuxDoVerification,
-        showNodeSeekVerification,
-        showYaohuoLogin,
-        readGateway
-      })
-    );
+    const fixture = feedRuntimeFixture();
+    const { notify } = fixture;
+    const hook = await renderHook(() => useFeedRuntime({ ...fixture, readGateway }));
 
     await waitFor(() =>
       expect(readGateway.getCategories).toHaveBeenCalledWith(
@@ -3520,9 +3049,7 @@ describe('Feed controller sessions', () => {
     );
     await waitFor(() => expect(hook.result.current.feedBusy).toBe(false));
     expect(notify).not.toHaveBeenCalled();
-    await act(async () => {
-      hook.result.current.changeFeedSource('v2ex');
-    });
+    await switchFeedSource(hook, 'v2ex');
     await waitFor(() =>
       expect(readGateway.getCategories).toHaveBeenCalledWith(
         expect.objectContaining({ source: 'v2ex' }),
@@ -3553,30 +3080,13 @@ describe('Feed controller sessions', () => {
             };
       })
     });
-    const notify = jest.fn();
-    const readerData = createEmptyReaderData();
-    const showLinuxDoVerification = jest.fn();
-    const showNodeSeekVerification = jest.fn();
-    const showYaohuoLogin = jest.fn();
-    const hook = await renderHook(() =>
-      useFeedRuntime({
-        notify,
-        readerData,
-        showLinuxDoVerification,
-        showNodeSeekVerification,
-        showYaohuoLogin,
-        readGateway
-      })
-    );
+    const fixture = feedRuntimeFixture();
+    const hook = await renderHook(() => useFeedRuntime({ ...fixture, readGateway }));
 
-    await act(async () => {
-      hook.result.current.changeFeedSource('v2ex');
-    });
+    await switchFeedSource(hook, 'v2ex');
     await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([firstTopic]));
 
-    await act(async () => {
-      await hook.result.current.refreshFeed();
-    });
+    await actAndWait(() => hook.result.current.refreshFeed());
 
     expect(hook.result.current.activeFeedState.items).toEqual([firstTopic]);
     expect(hook.result.current.activeFeedState.nextCursor).toBe('page-2');
@@ -3585,14 +3095,9 @@ describe('Feed controller sessions', () => {
   it.each(['source-error', 'parse-empty'] as const)(
     'does not append partial aggregate load-more results after %s',
     async (failure) => {
-      const firstTopic = feedTopic('v2ex', 'first', '首屏主题', { createdAt: '2026-07-19T00:00:00.000Z' });
-      const partialTopic = {
-        ...firstTopic,
-        source: 'linuxdo' as const,
-        id: 'partial',
-        title: '半页主题',
-        url: 'https://linux.do/t/partial'
-      };
+      const createdAt = '2026-07-19T00:00:00.000Z';
+      const firstTopic = feedTopic('v2ex', 'first', '首屏主题', { createdAt });
+      const partialTopic = feedTopic('linuxdo', 'partial', '半页主题', { createdAt });
       const partialPage = {
         items: [partialTopic],
         errors: failure === 'source-error' ? { yaohuo: { kind: 'ordinary' as const, message: 'HTTP 500' } } : {},
@@ -3618,26 +3123,11 @@ describe('Feed controller sessions', () => {
             : secondPage
         )
       });
-      const readerData = createEmptyReaderData();
-      const notify = jest.fn();
-      const showLinuxDoVerification = jest.fn();
-      const showNodeSeekVerification = jest.fn();
-      const showYaohuoLogin = jest.fn();
-      const hook = await renderHook(() =>
-        useFeedRuntime({
-          notify,
-          readerData,
-          showLinuxDoVerification,
-          showNodeSeekVerification,
-          showYaohuoLogin,
-          readGateway
-        })
-      );
+      const fixture = feedRuntimeFixture();
+      const hook = await renderHook(() => useFeedRuntime({ ...fixture, readGateway }));
 
       await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([firstTopic]));
-      await act(async () => {
-        await hook.result.current.loadFeed();
-      });
+      await actAndWait(() => hook.result.current.loadFeed());
 
       expect(hook.result.current.activeFeedState.items).toEqual([firstTopic]);
       expect(hook.result.current.activeFeedState.nextCursor).toBe('page-2');
@@ -3721,14 +3211,12 @@ describe('Feed controller sessions', () => {
       );
       try {
         if (mode === 'linuxdo') {
-          await act(async () => hook.result.current.changeFeedSource('linuxdo'));
+          await switchFeedSource(hook, 'linuxdo');
         }
         await waitFor(() => expect(hook.result.current.activeFeedState.items).toHaveLength(30));
         requestedPages.length = 0;
 
-        await act(async () => {
-          await hook.result.current.loadFeed();
-        });
+        await actAndWait(() => hook.result.current.loadFeed());
         await waitFor(() => expect(hook.result.current.activeFeedState.loadingMore).toBe(false));
         expect(requestedPages).toEqual(['1']);
 
@@ -3865,9 +3353,7 @@ describe('Feed controller sessions', () => {
 
       await act(() => hook.result.current.setReadingFilter('all'));
       expect(observers('alice')).toBe(0);
-      await act(async () => {
-        await hook.result.current.loadFeed();
-      });
+      await actAndWait(() => hook.result.current.loadFeed());
       await waitFor(() => expect(hook.result.current.activeFeedState.items).toHaveLength(31));
       await waitFor(() => expect(reading.state()['2']?.server.lastReadPostNumber).toBe(7));
 
@@ -4259,7 +3745,7 @@ describe('Feed controller sessions', () => {
       f.partial({ m: 2 });
     });
 
-    it('wires real Feed and Account verification controller across initial block, dismiss, loadMore, identical refresh, manual reopen, and recovery', async () => {
+    function mockLinuxDoLogin() {
       const initSpy = jest
         .spyOn(linuxDoLoginInitialization, 'waitForLinuxDoLoginInitialization')
         .mockResolvedValue(true);
@@ -4277,6 +3763,63 @@ describe('Feed controller sessions', () => {
         },
         lastVerifiedAt: '2026-08-18T00:00:00.000Z'
       };
+      return { initSpy, loggedIn };
+    }
+
+    function useFeedVerificationPanel(loggedIn: SiteSessionState, notify: jest.Mock, noop: jest.Mock) {
+      const [panelVisible, setPanelVisible] = useState(false);
+      const [recoveryPanel, setRecoveryPanel] = useState<LinuxDoRecoveryPanel>({
+        phase: 'idle',
+        dedicated: false,
+        results: []
+      });
+      const visibleRef = useRef(false);
+      const sessionRef = useRef(0);
+      const webViewRef = useRef({ stopLoading: noop, injectJavaScript: noop });
+      const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+      const checkIdRef = useRef(0);
+
+      function options(
+        getRecoveryScope: () => string,
+        isRecoveryRouteFocused?: (key: string) => boolean
+      ): Parameters<typeof useVerificationController>[0] {
+        return {
+          changeNodeSeekLoginPanel: noop,
+          checkingRequestIdRef: checkIdRef,
+          closeYaohuoLoginPanel: noop,
+          commitLinuxDoWebViewUserAgent: noop,
+          getRecoveryScope,
+          isLinuxDoSurfaceVisible: () => visibleRef.current,
+          ...(isRecoveryRouteFocused ? { isRecoveryRouteFocused } : {}),
+          linuxDoWebViewMountTimerRef: timerRef,
+          linuxDoWebViewRef: webViewRef as never,
+          linuxDoWebViewSessionRef: sessionRef,
+          notify,
+          onLinuxDoSurfaceClosed: () => {
+            visibleRef.current = false;
+            setPanelVisible(false);
+          },
+          onLinuxDoSurfaceOpened: () => {
+            visibleRef.current = true;
+            setPanelVisible(true);
+          },
+          onLoginWebViewFailure: noop,
+          onRecoveryStateChanged: setRecoveryPanel,
+          reconcileAccountStatus: async () => ({ status: 'same', session: loggedIn }),
+          setChecking: noop,
+          setLinuxDoWebViewError: noop,
+          setLinuxDoWebViewKey: noop,
+          setLoadingLinuxDoPage: noop,
+          setMountLinuxDoWebView: noop,
+          updateLinuxDoSession: noop,
+          updateNodeSeekSession: noop
+        };
+      }
+      return { panelVisible, recoveryPanel, sessionRef, options };
+    }
+
+    it('wires real Feed and Account verification controller across initial block, dismiss, loadMore, identical refresh, manual reopen, and recovery', async () => {
+      const { initSpy, loggedIn } = mockLinuxDoLogin();
       let ph: 'partial' | 'empty' | 'ok' = 'partial';
       const getFeed = jest.fn(async ({ page = 1 }: { page?: number }) => {
         if (page > 1) return pg([v2], { ...more(3), errors: ldErr, validSources: ['v2ex'] });
@@ -4290,47 +3833,8 @@ describe('Feed controller sessions', () => {
       const readerData = readerDataWithEnabledSources(srcs);
       try {
         const hook = await renderHook(() => {
-          const [panelVisible, setPanelVisible] = useState(false);
-          const [recoveryPanel, setRecoveryPanel] = useState<LinuxDoRecoveryPanel>({
-            phase: 'idle',
-            dedicated: false,
-            results: []
-          });
-          const visibleRef = useRef(false);
-          const sessionRef = useRef(0);
-          const webViewRef = useRef({ stopLoading: noop, injectJavaScript: noop });
-          const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-          const checkIdRef = useRef(0);
-          const verification = useVerificationController({
-            changeNodeSeekLoginPanel: noop,
-            checkingRequestIdRef: checkIdRef,
-            closeYaohuoLoginPanel: noop,
-            commitLinuxDoWebViewUserAgent: noop,
-            getRecoveryScope: () => 'linuxdo:test',
-            isLinuxDoSurfaceVisible: () => visibleRef.current,
-            linuxDoWebViewMountTimerRef: timerRef,
-            linuxDoWebViewRef: webViewRef as never,
-            linuxDoWebViewSessionRef: sessionRef,
-            notify,
-            onLinuxDoSurfaceClosed: () => {
-              visibleRef.current = false;
-              setPanelVisible(false);
-            },
-            onLinuxDoSurfaceOpened: () => {
-              visibleRef.current = true;
-              setPanelVisible(true);
-            },
-            onLoginWebViewFailure: noop,
-            onRecoveryStateChanged: setRecoveryPanel,
-            reconcileAccountStatus: async () => ({ status: 'same', session: loggedIn }),
-            setChecking: noop,
-            setLinuxDoWebViewError: noop,
-            setLinuxDoWebViewKey: noop,
-            setLoadingLinuxDoPage: noop,
-            setMountLinuxDoWebView: noop,
-            updateLinuxDoSession: noop,
-            updateNodeSeekSession: noop
-          });
+          const { panelVisible, recoveryPanel, options } = useFeedVerificationPanel(loggedIn, notify, noop);
+          const verification = useVerificationController(options(() => 'linuxdo:test'));
           const feed = useFeedRuntime({
             linuxDoVerificationActive: panelVisible,
             notify,
@@ -4406,23 +3910,7 @@ describe('Feed controller sessions', () => {
     });
 
     it('resumes the original aggregate Feed read after switching tabs during probe wait, and invalidates stale recoveries on close, route removal, query switch, account switch, or new round', async () => {
-      const initSpy = jest
-        .spyOn(linuxDoLoginInitialization, 'waitForLinuxDoLoginInitialization')
-        .mockResolvedValue(true);
-      const loggedIn: SiteSessionState = {
-        site: 'linuxdo',
-        status: 'logged-in',
-        cookieSummary: ['_forum_session'],
-        isVerifying: false,
-        currentUser: {
-          source: 'linuxdo',
-          id: '42',
-          username: 'alice',
-          displayName: 'Alice',
-          url: 'https://linux.do/u/alice'
-        },
-        lastVerifiedAt: '2026-08-18T00:00:00.000Z'
-      };
+      const { initSpy, loggedIn } = mockLinuxDoLogin();
       const makeProbe = () => {
         const settled = Promise.withResolvers<void>();
         return {
@@ -4509,17 +3997,7 @@ describe('Feed controller sessions', () => {
           epochs: ForumSessionEpochs;
           scope: string;
         }) {
-          const [panelVisible, setPanelVisible] = useState(false);
-          const [recoveryPanel, setRecoveryPanel] = useState<LinuxDoRecoveryPanel>({
-            phase: 'idle',
-            dedicated: false,
-            results: []
-          });
-          const visibleRef = useRef(false);
-          const sessionRef = useRef(0);
-          const webViewRef = useRef({ stopLoading: noop, injectJavaScript: noop });
-          const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-          const checkIdRef = useRef(0);
+          const { panelVisible, recoveryPanel, sessionRef, options } = useFeedVerificationPanel(loggedIn, notify, noop);
           const routeKeyRef = useRef(routeKey);
           const scopeRef = useRef(scope);
           useLayoutEffect(() => {
@@ -4528,35 +4006,10 @@ describe('Feed controller sessions', () => {
           }, [routeKey, scope]);
           const verification = useVerificationController({
             fetcher: jest.fn() as never,
-            changeNodeSeekLoginPanel: noop,
-            checkingRequestIdRef: checkIdRef,
-            closeYaohuoLoginPanel: noop,
-            commitLinuxDoWebViewUserAgent: noop,
-            getRecoveryScope: () => scopeRef.current,
-            isLinuxDoSurfaceVisible: () => visibleRef.current,
-            isRecoveryRouteFocused: (key) => routeKeyRef.current === key,
-            linuxDoWebViewMountTimerRef: timerRef,
-            linuxDoWebViewRef: webViewRef as never,
-            linuxDoWebViewSessionRef: sessionRef,
-            notify,
-            onLinuxDoSurfaceClosed: () => {
-              visibleRef.current = false;
-              setPanelVisible(false);
-            },
-            onLinuxDoSurfaceOpened: () => {
-              visibleRef.current = true;
-              setPanelVisible(true);
-            },
-            onLoginWebViewFailure: noop,
-            onRecoveryStateChanged: setRecoveryPanel,
-            reconcileAccountStatus: async () => ({ status: 'same', session: loggedIn }),
-            setChecking: noop,
-            setLinuxDoWebViewError: noop,
-            setLinuxDoWebViewKey: noop,
-            setLoadingLinuxDoPage: noop,
-            setMountLinuxDoWebView: noop,
-            updateLinuxDoSession: noop,
-            updateNodeSeekSession: noop
+            ...options(
+              () => scopeRef.current,
+              (key) => routeKeyRef.current === key
+            )
           });
           const presented = Boolean(recoveryPanel.routeKey && routeKey === recoveryPanel.routeKey);
           useEffect(() => {
@@ -4617,19 +4070,13 @@ describe('Feed controller sessions', () => {
             await actP(() => {
               cur().verification.observeLinuxDoForumDocument(key, 'challenge-return');
               cur().verification.handleLinuxDoMessage(
-                {
-                  nativeEvent: {
-                    url: 'https://linux.do',
-                    data: JSON.stringify({
-                      type: 'linuxdo-webview',
-                      documentKey: `https://linux.do/latest:${1000 + key}`,
-                      status: 'logged-in',
-                      hasChallengeMarker: false,
-                      hasSessionInitialization: true,
-                      userAgent: 'agent'
-                    })
-                  }
-                } as never,
+                linuxDoWebViewMessage('https://linux.do', {
+                  documentKey: `https://linux.do/latest:${1000 + key}`,
+                  status: 'logged-in',
+                  hasChallengeMarker: false,
+                  hasSessionInitialization: true,
+                  userAgent: 'agent'
+                }),
                 key
               );
             });
@@ -4824,52 +4271,21 @@ describe('Feed controller sessions', () => {
           return null;
         }
         function P2Harness({ routeKey }: { routeKey: string }) {
-          const [panelVisible, setPanelVisible] = useState(false);
-          const [recoveryPanel, setRecoveryPanel] = useState<LinuxDoRecoveryPanel>({
-            phase: 'idle',
-            dedicated: false,
-            results: []
-          });
-          const visibleRef = useRef(false);
-          const sessionRef = useRef(0);
-          const webViewRef = useRef({ stopLoading: p2Noop, injectJavaScript: p2Noop });
-          const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-          const checkIdRef = useRef(0);
+          const { panelVisible, recoveryPanel, sessionRef, options } = useFeedVerificationPanel(
+            loggedIn,
+            p2Notify,
+            p2Noop
+          );
           const routeKeyRef = useRef(routeKey);
           useLayoutEffect(() => {
             routeKeyRef.current = routeKey;
           }, [routeKey]);
           const verification = useVerificationController({
             fetcher: jest.fn() as never,
-            changeNodeSeekLoginPanel: p2Noop,
-            checkingRequestIdRef: checkIdRef,
-            closeYaohuoLoginPanel: p2Noop,
-            commitLinuxDoWebViewUserAgent: p2Noop,
-            getRecoveryScope: () => 'linuxdo:u1',
-            isLinuxDoSurfaceVisible: () => visibleRef.current,
-            isRecoveryRouteFocused: (key) => routeKeyRef.current === key,
-            linuxDoWebViewMountTimerRef: timerRef,
-            linuxDoWebViewRef: webViewRef as never,
-            linuxDoWebViewSessionRef: sessionRef,
-            notify: p2Notify,
-            onLinuxDoSurfaceClosed: () => {
-              visibleRef.current = false;
-              setPanelVisible(false);
-            },
-            onLinuxDoSurfaceOpened: () => {
-              visibleRef.current = true;
-              setPanelVisible(true);
-            },
-            onLoginWebViewFailure: p2Noop,
-            onRecoveryStateChanged: setRecoveryPanel,
-            reconcileAccountStatus: async () => ({ status: 'same', session: loggedIn }),
-            setChecking: p2Noop,
-            setLinuxDoWebViewError: p2Noop,
-            setLinuxDoWebViewKey: p2Noop,
-            setLoadingLinuxDoPage: p2Noop,
-            setMountLinuxDoWebView: p2Noop,
-            updateLinuxDoSession: p2Noop,
-            updateNodeSeekSession: p2Noop
+            ...options(
+              () => 'linuxdo:u1',
+              (key) => routeKeyRef.current === key
+            )
           });
           const presented = Boolean(recoveryPanel.routeKey && routeKey === recoveryPanel.routeKey);
           useEffect(() => {
@@ -4915,19 +4331,13 @@ describe('Feed controller sessions', () => {
           await actP(() => {
             p2Cur().verification.observeLinuxDoForumDocument(p2Key, 'challenge-return');
             p2Cur().verification.handleLinuxDoMessage(
-              {
-                nativeEvent: {
-                  url: 'https://linux.do',
-                  data: JSON.stringify({
-                    type: 'linuxdo-webview',
-                    documentKey: `https://linux.do/latest:${2000 + p2Key}`,
-                    status: 'logged-in',
-                    hasChallengeMarker: false,
-                    hasSessionInitialization: true,
-                    userAgent: 'agent'
-                  })
-                }
-              } as never,
+              linuxDoWebViewMessage('https://linux.do', {
+                documentKey: `https://linux.do/latest:${2000 + p2Key}`,
+                status: 'logged-in',
+                hasChallengeMarker: false,
+                hasSessionInitialization: true,
+                userAgent: 'agent'
+              }),
               p2Key
             );
           });

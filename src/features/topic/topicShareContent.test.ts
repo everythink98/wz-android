@@ -261,6 +261,44 @@ describe('topic share content', () => {
     expect(html).not.toMatch(/<forum-(?!inline-image\b)|<details|<summary|<audio|<video|<iframe/);
   });
 
+  it('keeps spaces and nested replacements inside audio and terminal tabs', () => {
+    const { html } = prepareTopicShareContent({
+      ...topic,
+      contentHtml:
+        '  a <forum-terminal-tab title="abc">  x <forum-audio src="/foo.mp3">  y ' +
+        '<forum-nodeseek-stardust amount="3"></forum-nodeseek-stardust> z </forum-audio> b  </forum-terminal-tab>  c  '
+    });
+    expect(html).toBe(
+      '  a <section><p><strong>abc</strong></p>  x <p>音频 · <a href="https://linux.do/foo.mp3">https://linux.do/foo.mp3</a></p>' +
+        '  y <span>星尘支付 · 3 星尘，请在原站查看</span> z  b  </section>  c  '
+    );
+  });
+
+  it('selects the first nonempty poll key per marker and appends unmatched objects in order', () => {
+    const first = { id: '1', name: 'A', title: 'first', options: [] };
+    const marker = '<forum-nodeseek-poll id="1"></forum-nodeseek-poll>';
+    const { html } = prepareTopicShareContent({
+      ...topic,
+      contentHtml:
+        marker +
+        '<forum-discourse-poll name="A"></forum-discourse-poll>' +
+        marker +
+        '<forum-nodeseek-poll id=""></forum-nodeseek-poll><p>end</p>',
+      polls: [first, { ...first, title: 'other' }, first, { id: '', title: 'empty', options: [] }]
+    });
+    expect(parseForumContentHtml(html).textContent).toBe('firstfirstfirst投票，请在原站查看endotherempty');
+  });
+
+  it('enforces the body limit after expanding polls', () => {
+    expect(() =>
+      prepareTopicShareContent({
+        ...topic,
+        contentHtml: '<forum-discourse-poll name="p"></forum-discourse-poll>',
+        polls: [{ name: 'p', title: '字'.repeat(150_000), options: [] }]
+      })
+    ).toThrow('正文过长');
+  });
+
   it('keeps poll options at their authored position and includes unmarked polls without duplicating them', () => {
     const { html } = prepareTopicShareContent({
       ...topic,

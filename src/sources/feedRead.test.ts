@@ -1,11 +1,10 @@
+import { jsonResponse, jsonTextResponse, linuxDoListResponse } from '../../tests/helpers/jsonResponse';
+import { encodeNodeSeekPayload, nodeSeekRotatingTopic } from '../../tests/helpers/nodeSeekPayload';
 import { captureDiagnosticEvents } from '../../tests/helpers/diagnosticEvents';
 import { describe, expect, it, vi } from 'vitest';
 
-vi.mock('expo-secure-store', () => ({
-  getItemAsync: vi.fn(async () => null),
-  setItemAsync: vi.fn(async () => undefined),
-  deleteItemAsync: vi.fn(async () => undefined)
-}));
+const { emptySecureStore } = await vi.hoisted(() => import('../../tests/helpers/storageMocks'));
+vi.mock('expo-secure-store', emptySecureStore);
 
 import { getCategories, getFeed } from './feedRead';
 import { mergeTopics } from '@/domain/forum/feed';
@@ -43,12 +42,7 @@ it('fills aggregate pages with unique candidates and merges access before buffer
     posts_count: 1,
     ...(index === 0 ? { required_trust_level: 3 } : {})
   }));
-  const fetcher = vi.fn(
-    async () =>
-      new Response(JSON.stringify({ topic_list: { topics }, categories: [], users: [] }), {
-        headers: { 'content-type': 'application/json' }
-      })
-  );
+  const fetcher = vi.fn(async () => jsonResponse({ topic_list: { topics }, categories: [], users: [] }));
   const cursor = publicFeedCursor(['linuxdo'], { buffers: { linuxdo: buffered }, nextPages: { linuxdo: 2 } });
   const first = await getFeed({ source: 'all', page: 2, cursor, limit: 30, includedSources: ['linuxdo'], fetcher });
 
@@ -73,20 +67,10 @@ it('fills aggregate pages with unique candidates and merges access before buffer
   expect(fetcher).toHaveBeenCalledTimes(1);
 });
 
-const nodeSeekPayload = Buffer.from(
-  JSON.stringify({
-    rotateTopics: [
-      {
-        postId: 1,
-        titleText: 'NodeSeek',
-        titleLink: '/post-1-1',
-        op: { name: 'alice' },
-        time: { createdDate: '2026-05-20T00:00:00.000Z' }
-      }
-    ],
-    allCategory: [{ key: 'tech', cn_text: '技术' }]
-  })
-).toString('base64');
+const nodeSeekPayload = encodeNodeSeekPayload({
+  rotateTopics: [nodeSeekRotatingTopic(1, 'NodeSeek', 'alice', '2026-05-20T00:00:00.000Z')],
+  allCategory: [{ key: 'tech', cn_text: '技术' }]
+});
 
 describe('feed read', () => {
   const nodeSeekRow = (id: number, date: string, pinned = false) => `
@@ -350,22 +334,19 @@ describe('feed read', () => {
   it('drains a producer cursor to completion without reading its buffered page again', async () => {
     const fetcher = vi.fn(async (input: string) =>
       input.includes('linux.do')
-        ? new Response(
-            JSON.stringify({
-              topic_list: {
-                topics: [1, 2, 3].map((id) => ({
-                  id,
-                  title: `Producer ${id}`,
-                  slug: 'producer',
-                  created_at: `2026-05-20T00:00:0${4 - id}Z`,
-                  posts_count: 1
-                }))
-              },
-              categories: [],
-              users: []
-            }),
-            { headers: { 'content-type': 'application/json' } }
-          )
+        ? jsonResponse({
+            topic_list: {
+              topics: [1, 2, 3].map((id) => ({
+                id,
+                title: `Producer ${id}`,
+                slug: 'producer',
+                created_at: `2026-05-20T00:00:0${4 - id}Z`,
+                posts_count: 1
+              }))
+            },
+            categories: [],
+            users: []
+          })
         : new Response('<div id="Main"></div>')
     );
     const options = { source: 'all' as const, includedSources: ['linuxdo', 'v2ex'] as const, limit: 2, fetcher };
@@ -428,9 +409,7 @@ describe('feed read', () => {
 
   it('keeps a ready source when another provider identity fails before transport', async () => {
     vi.mocked(getDefaultAndroidWebViewUserAgent).mockRejectedValueOnce(new Error('provider unavailable'));
-    const fetcher = vi.fn(
-      async (_input: string) => new Response(JSON.stringify([{ node: { name: 'tech', title: 'Tech' } }]))
-    );
+    const fetcher = vi.fn(async (_input: string) => jsonTextResponse([{ node: { name: 'tech', title: 'Tech' } }]));
     const response = await getCategories({ source: 'all', includedSources: ['nodeseek', 'v2ex'], fetcher });
     expect(response.errors?.nodeseek).toBeTruthy();
     expect(response.items.some((item) => item.source === 'v2ex')).toBe(true);
@@ -447,8 +426,8 @@ describe('feed read', () => {
     vi.mocked(getDefaultAndroidWebViewUserAgent).mockReturnValue(provider);
     const fetcher = vi.fn(async (input: string, _init?: RequestInit) => {
       if (input.includes('nodeseek.com')) return new Response(`<script>${nodeSeekPayload}</script>`);
-      if (input.includes('v2ex.com')) return new Response(JSON.stringify([{ node: { name: 'tech', title: 'Tech' } }]));
-      return new Response(JSON.stringify({ category_list: { categories: [{ id: 1, name: 'Linux', slug: 'linux' }] } }));
+      if (input.includes('v2ex.com')) return jsonTextResponse([{ node: { name: 'tech', title: 'Tech' } }]);
+      return jsonTextResponse({ category_list: { categories: [{ id: 1, name: 'Linux', slug: 'linux' }] } });
     });
     try {
       const result = getCategories({
@@ -478,9 +457,7 @@ describe('feed read', () => {
       if (input.includes('nodeseek.com')) {
         return new Response(`<script>${nodeSeekPayload}</script>`);
       }
-      return new Response(JSON.stringify({ topic_list: { topics: [] }, categories: [] }), {
-        headers: { 'content-type': 'application/json' }
-      });
+      return jsonResponse({ topic_list: { topics: [] }, categories: [] });
     });
 
     await getFeed({ source: 'nodeseek', page: 2, category: 'tech', feedFilter: 'replyTime', fetcher });
@@ -500,42 +477,31 @@ describe('feed read', () => {
   });
 
   it('keeps all-source Android feed balanced across local source adapters', async () => {
-    const manyNodeSeekTopics = Buffer.from(
-      JSON.stringify({
-        rotateTopics: Array.from({ length: 4 }, (_, index) => ({
-          postId: 200 + index,
-          titleText: `NodeSeek ${index}`,
-          titleLink: `/post-${200 + index}-1`,
-          op: { name: 'alice' },
-          time: { createdDate: `2026-05-20T00:0${index}:00.000Z` }
-        }))
-      })
-    ).toString('base64');
+    const manyNodeSeekTopics = encodeNodeSeekPayload({
+      rotateTopics: Array.from({ length: 4 }, (_, index) =>
+        nodeSeekRotatingTopic(200 + index, `NodeSeek ${index}`, 'alice', `2026-05-20T00:0${index}:00.000Z`)
+      )
+    });
     const fetcher = vi.fn(async (input: string) => {
       if (input.includes('nodeseek.com')) {
         return new Response(`<script>${manyNodeSeekTopics}</script>`);
       }
       if (input.includes('linux.do')) {
-        return new Response(
-          JSON.stringify({
-            topic_list: {
-              topics: [
-                {
-                  id: 301,
-                  title: 'linux.do topic',
-                  slug: 'linux-topic',
-                  created_at: '2026-05-19T00:00:00.000Z',
-                  bumped_at: '2026-05-19T00:00:00.000Z',
-                  posts_count: 1
-                }
-              ]
-            },
-            users: []
-          }),
-          {
-            headers: { 'content-type': 'application/json' }
-          }
-        );
+        return jsonResponse({
+          topic_list: {
+            topics: [
+              {
+                id: 301,
+                title: 'linux.do topic',
+                slug: 'linux-topic',
+                created_at: '2026-05-19T00:00:00.000Z',
+                bumped_at: '2026-05-19T00:00:00.000Z',
+                posts_count: 1
+              }
+            ]
+          },
+          users: []
+        });
       }
       if (input === 'https://www.v2ex.com/?tab=all') {
         return new Response(`
@@ -546,22 +512,17 @@ describe('feed read', () => {
         `);
       }
       if (input.includes('/api/topics/latest.json')) {
-        return new Response(
-          JSON.stringify([
-            {
-              id: 401,
-              title: 'V2EX topic',
-              url: 'https://www.v2ex.com/t/401',
-              created: '2026-05-18T00:00:00.000Z',
-              replies: 0,
-              node: { name: 'create', title: '分享创造' },
-              member: { username: 'neo' }
-            }
-          ]),
+        return jsonResponse([
           {
-            headers: { 'content-type': 'application/json' }
+            id: 401,
+            title: 'V2EX topic',
+            url: 'https://www.v2ex.com/t/401',
+            created: '2026-05-18T00:00:00.000Z',
+            replies: 0,
+            node: { name: 'create', title: '分享创造' },
+            member: { username: 'neo' }
           }
-        );
+        ]);
       }
       if (input.includes('/recent?p=1')) {
         return new Response('');
@@ -670,17 +631,11 @@ describe('feed read', () => {
   });
 
   it('keeps overflow items available when paginating the aggregated Android feed', async () => {
-    const manyNodeSeekTopics = Buffer.from(
-      JSON.stringify({
-        rotateTopics: Array.from({ length: 4 }, (_, index) => ({
-          postId: 100 + index,
-          titleText: `NodeSeek ${index + 1}`,
-          titleLink: `/post-${100 + index}-1`,
-          op: { name: 'alice' },
-          time: { createdDate: `2026-05-20T00:0${index}:00.000Z` }
-        }))
-      })
-    ).toString('base64');
+    const manyNodeSeekTopics = encodeNodeSeekPayload({
+      rotateTopics: Array.from({ length: 4 }, (_, index) =>
+        nodeSeekRotatingTopic(100 + index, `NodeSeek ${index + 1}`, 'alice', `2026-05-20T00:0${index}:00.000Z`)
+      )
+    });
     const fetcher = vi.fn(async (input: string) => {
       if (input.includes('nodeseek.com/page-2')) {
         return new Response('<script></script>');
@@ -688,9 +643,7 @@ describe('feed read', () => {
       if (input.includes('nodeseek.com')) {
         return new Response(`<script>${manyNodeSeekTopics}</script>`);
       }
-      return new Response(JSON.stringify([]), {
-        headers: { 'content-type': 'application/json' }
-      });
+      return jsonResponse([]);
     });
 
     const first = await getFeed({ source: 'all', limit: 2, fetcher });
@@ -708,46 +661,18 @@ describe('feed read', () => {
   });
 
   it('keeps NodeSeek next pages available in the aggregated Android feed when the first source page is shorter than the aggregate fetch window', async () => {
-    const pageOne = Buffer.from(
-      JSON.stringify({
-        rotateTopics: [
-          {
-            postId: 201,
-            titleText: 'NodeSeek page 1 newer',
-            titleLink: '/post-201-1',
-            op: { name: 'alice' },
-            time: { createdDate: '2026-05-20T00:01:00.000Z' }
-          },
-          {
-            postId: 200,
-            titleText: 'NodeSeek page 1 older',
-            titleLink: '/post-200-1',
-            op: { name: 'alice' },
-            time: { createdDate: '2026-05-20T00:00:00.000Z' }
-          }
-        ]
-      })
-    ).toString('base64');
-    const pageTwo = Buffer.from(
-      JSON.stringify({
-        rotateTopics: [
-          {
-            postId: 199,
-            titleText: 'NodeSeek page 2 newer',
-            titleLink: '/post-199-1',
-            op: { name: 'alice' },
-            time: { createdDate: '2026-05-19T00:01:00.000Z' }
-          },
-          {
-            postId: 198,
-            titleText: 'NodeSeek page 2 older',
-            titleLink: '/post-198-1',
-            op: { name: 'alice' },
-            time: { createdDate: '2026-05-19T00:00:00.000Z' }
-          }
-        ]
-      })
-    ).toString('base64');
+    const pageOne = encodeNodeSeekPayload({
+      rotateTopics: [
+        nodeSeekRotatingTopic(201, 'NodeSeek page 1 newer', 'alice', '2026-05-20T00:01:00.000Z'),
+        nodeSeekRotatingTopic(200, 'NodeSeek page 1 older', 'alice', '2026-05-20T00:00:00.000Z')
+      ]
+    });
+    const pageTwo = encodeNodeSeekPayload({
+      rotateTopics: [
+        nodeSeekRotatingTopic(199, 'NodeSeek page 2 newer', 'alice', '2026-05-19T00:01:00.000Z'),
+        nodeSeekRotatingTopic(198, 'NodeSeek page 2 older', 'alice', '2026-05-19T00:00:00.000Z')
+      ]
+    });
     const fetcher = vi.fn(async (input: string) => {
       if (input.includes('nodeseek.com/page-2')) {
         return new Response(`<script>${pageTwo}</script>`);
@@ -756,13 +681,9 @@ describe('feed read', () => {
         return new Response(`<script>${pageOne}</script><a href="/page-2">下一页</a>`);
       }
       if (input.includes('linux.do')) {
-        return new Response(JSON.stringify({ topic_list: { topics: [] }, categories: [] }), {
-          headers: { 'content-type': 'application/json' }
-        });
+        return jsonResponse({ topic_list: { topics: [] }, categories: [] });
       }
-      return new Response(JSON.stringify([]), {
-        headers: { 'content-type': 'application/json' }
-      });
+      return jsonResponse([]);
     });
 
     const first = await getFeed({ source: 'all', limit: 2, fetcher });
@@ -786,9 +707,7 @@ describe('feed read', () => {
         return new Response('<script></script>');
       }
       if (input.includes('linux.do')) {
-        return new Response(JSON.stringify({ topic_list: { topics: [] }, categories: [] }), {
-          headers: { 'content-type': 'application/json' }
-        });
+        return jsonResponse({ topic_list: { topics: [] }, categories: [] });
       }
       if (input === 'https://www.v2ex.com/?tab=all') {
         return new Response(`
@@ -824,17 +743,16 @@ describe('feed read', () => {
   });
 
   it('does not over-fetch linux.do pages for the first aggregated Android feed page', async () => {
-    const nodeSeekPage = Buffer.from(
-      JSON.stringify({
-        rotateTopics: Array.from({ length: 30 }, (_item, index) => ({
-          postId: 600 - index,
-          titleText: `NodeSeek ${index}`,
-          titleLink: `/post-${600 - index}-1`,
-          op: { name: 'alice' },
-          time: { createdDate: `2026-05-20T00:${String(59 - index).padStart(2, '0')}:00.000Z` }
-        }))
-      })
-    ).toString('base64');
+    const nodeSeekPage = encodeNodeSeekPayload({
+      rotateTopics: Array.from({ length: 30 }, (_item, index) =>
+        nodeSeekRotatingTopic(
+          600 - index,
+          `NodeSeek ${index}`,
+          'alice',
+          `2026-05-20T00:${String(59 - index).padStart(2, '0')}:00.000Z`
+        )
+      )
+    });
     const fetcher = vi.fn(async (input: string) => {
       if (input.includes('nodeseek.com')) {
         return new Response(`<script>${nodeSeekPage}</script>`);
@@ -845,24 +763,19 @@ describe('feed read', () => {
       if (input.includes('linux.do/latest.json')) {
         const page = Number(new URL(input).searchParams.get('page') || '0');
         const baseId = 500 - page * 30;
-        return new Response(
-          JSON.stringify({
-            topic_list: {
-              more_topics_url: '/latest.json?page=next',
-              topics: Array.from({ length: 30 }, (_item, index) => ({
-                id: baseId - index,
-                title: `linux.do ${page}-${index}`,
-                slug: `linux-do-${page}-${index}`,
-                created_at: `2026-05-20T00:${String(29 - index).padStart(2, '0')}:00.000Z`,
-                posts_count: 1
-              }))
-            },
-            categories: []
-          }),
-          {
-            headers: { 'content-type': 'application/json' }
-          }
-        );
+        return jsonResponse({
+          topic_list: {
+            more_topics_url: '/latest.json?page=next',
+            topics: Array.from({ length: 30 }, (_item, index) => ({
+              id: baseId - index,
+              title: `linux.do ${page}-${index}`,
+              slug: `linux-do-${page}-${index}`,
+              created_at: `2026-05-20T00:${String(29 - index).padStart(2, '0')}:00.000Z`,
+              posts_count: 1
+            }))
+          },
+          categories: []
+        });
       }
       throw new Error(`unexpected ${input}`);
     });
@@ -877,48 +790,20 @@ describe('feed read', () => {
   });
 
   it('refills an exhausted source in the aggregated Android feed even when other source buffers can fill the page', async () => {
-    const nodeSeekPage = Buffer.from(
-      JSON.stringify({
-        rotateTopics: [
-          {
-            postId: 400,
-            titleText: 'NodeSeek newest',
-            titleLink: '/post-400-1',
-            op: { name: 'alice' },
-            time: { createdDate: '2026-05-19T00:04:30.000Z' }
-          },
-          {
-            postId: 399,
-            titleText: 'NodeSeek buffered newer',
-            titleLink: '/post-399-1',
-            op: { name: 'alice' },
-            time: { createdDate: '2026-05-19T00:03:00.000Z' }
-          },
-          {
-            postId: 398,
-            titleText: 'NodeSeek buffered older',
-            titleLink: '/post-398-1',
-            op: { name: 'alice' },
-            time: { createdDate: '2026-05-19T00:01:00.000Z' }
-          },
-          {
-            postId: 397,
-            titleText: 'NodeSeek buffered oldest',
-            titleLink: '/post-397-1',
-            op: { name: 'alice' },
-            time: { createdDate: '2026-05-19T00:00:00.000Z' }
-          }
-        ]
-      })
-    ).toString('base64');
+    const nodeSeekPage = encodeNodeSeekPayload({
+      rotateTopics: [
+        nodeSeekRotatingTopic(400, 'NodeSeek newest', 'alice', '2026-05-19T00:04:30.000Z'),
+        nodeSeekRotatingTopic(399, 'NodeSeek buffered newer', 'alice', '2026-05-19T00:03:00.000Z'),
+        nodeSeekRotatingTopic(398, 'NodeSeek buffered older', 'alice', '2026-05-19T00:01:00.000Z'),
+        nodeSeekRotatingTopic(397, 'NodeSeek buffered oldest', 'alice', '2026-05-19T00:00:00.000Z')
+      ]
+    });
     const fetcher = vi.fn(async (input: string) => {
       if (input.includes('nodeseek.com')) {
         return new Response(`<script>${nodeSeekPage}</script>`);
       }
       if (input.includes('linux.do')) {
-        return new Response(JSON.stringify({ topic_list: { topics: [] }, categories: [] }), {
-          headers: { 'content-type': 'application/json' }
-        });
+        return jsonResponse({ topic_list: { topics: [] }, categories: [] });
       }
       if (input === 'https://www.v2ex.com/?tab=all') {
         return new Response(`
@@ -953,17 +838,16 @@ describe('feed read', () => {
   });
 
   it('does not skip V2EX recent page one in the aggregated Android feed', async () => {
-    const nodeSeekPage = Buffer.from(
-      JSON.stringify({
-        rotateTopics: Array.from({ length: 30 }, (_item, index) => ({
-          postId: 900 - index,
-          titleText: `NodeSeek ${index}`,
-          titleLink: `/post-${900 - index}-1`,
-          op: { name: 'alice' },
-          time: { createdDate: `2026-05-19T00:${String(59 - index).padStart(2, '0')}:00.000Z` }
-        }))
-      })
-    ).toString('base64');
+    const nodeSeekPage = encodeNodeSeekPayload({
+      rotateTopics: Array.from({ length: 30 }, (_item, index) =>
+        nodeSeekRotatingTopic(
+          900 - index,
+          `NodeSeek ${index}`,
+          'alice',
+          `2026-05-19T00:${String(59 - index).padStart(2, '0')}:00.000Z`
+        )
+      )
+    });
     const item = (id: number, title: string, time: string, className = 'cell') => `
       <div class="${className}">
         <a class="topic-link" href="/t/${id}#reply0">${title}</a>
@@ -977,9 +861,7 @@ describe('feed read', () => {
         return new Response(`<script>${nodeSeekPage}</script>`);
       }
       if (input.includes('linux.do')) {
-        return new Response(JSON.stringify({ topic_list: { topics: [] }, categories: [] }), {
-          headers: { 'content-type': 'application/json' }
-        });
+        return jsonResponse({ topic_list: { topics: [] }, categories: [] });
       }
       if (input === 'https://www.v2ex.com/?tab=all') {
         return new Response(
@@ -1027,19 +909,9 @@ describe('feed read', () => {
   });
 
   it('retries a failed source on the next aggregated Android feed page', async () => {
-    const nodeSeekPage = Buffer.from(
-      JSON.stringify({
-        rotateTopics: [
-          {
-            postId: 700,
-            titleText: 'NodeSeek recovered',
-            titleLink: '/post-700-1',
-            op: { name: 'alice' },
-            time: { createdDate: '2026-05-20T00:03:00.000Z' }
-          }
-        ]
-      })
-    ).toString('base64');
+    const nodeSeekPage = encodeNodeSeekPayload({
+      rotateTopics: [nodeSeekRotatingTopic(700, 'NodeSeek recovered', 'alice', '2026-05-20T00:03:00.000Z')]
+    });
     let nodeSeekCalls = 0;
     const fetcher = vi.fn(async (input: string) => {
       if (input.includes('nodeseek.com')) {
@@ -1050,34 +922,27 @@ describe('feed read', () => {
         return new Response(`<script>${nodeSeekPage}</script>`);
       }
       if (input.includes('linux.do')) {
-        return new Response(
-          JSON.stringify({
-            topic_list: {
-              topics: [
-                {
-                  id: 710,
-                  title: 'linux.do topic',
-                  slug: 'linux-do-topic',
-                  created_at: '2026-05-20T00:02:00.000Z',
-                  posts_count: 1
-                }
-              ]
-            },
-            categories: []
-          }),
-          {
-            headers: { 'content-type': 'application/json' }
-          }
-        );
+        return jsonResponse({
+          topic_list: {
+            topics: [
+              {
+                id: 710,
+                title: 'linux.do topic',
+                slug: 'linux-do-topic',
+                created_at: '2026-05-20T00:02:00.000Z',
+                posts_count: 1
+              }
+            ]
+          },
+          categories: []
+        });
       }
       if (input === 'https://www.v2ex.com/?tab=all') {
         return new Response(`
           <div class="cell item"><a class="topic-link" href="/t/720#reply0">V2EX topic</a><a class="node" href="/go/create">分享创造</a><strong><a href="/member/neo">neo</a></strong><span title="2026-05-20 00:01:00 +08:00"></span></div>
         `);
       }
-      return new Response(JSON.stringify([]), {
-        headers: { 'content-type': 'application/json' }
-      });
+      return jsonResponse([]);
     });
 
     const first = await getFeed({ source: 'all', limit: 2, fetcher });
@@ -1096,19 +961,9 @@ describe('feed read', () => {
   });
 
   it('ends the current aggregate plan without blocked sources and reads them on a fresh plan', async () => {
-    const nodeSeekPage = Buffer.from(
-      JSON.stringify({
-        rotateTopics: [
-          {
-            postId: 730,
-            titleText: 'NodeSeek credential recovered',
-            titleLink: '/post-730-1',
-            op: { name: 'alice' },
-            time: { createdDate: '2026-05-20T00:03:00.000Z' }
-          }
-        ]
-      })
-    ).toString('base64');
+    const nodeSeekPage = encodeNodeSeekPayload({
+      rotateTopics: [nodeSeekRotatingTopic(730, 'NodeSeek credential recovered', 'alice', '2026-05-20T00:03:00.000Z')]
+    });
     let nodeSeekCalls = 0;
     const fetcher = vi.fn(async (input: string) => {
       if (input.includes('nodeseek.com')) {
@@ -1116,25 +971,20 @@ describe('feed read', () => {
         return new Response(`<script>${nodeSeekPage}</script>`);
       }
       if (input.includes('linux.do')) {
-        return new Response(
-          JSON.stringify({
-            topic_list: {
-              topics: [
-                {
-                  id: 740,
-                  title: 'linux.do available topic',
-                  slug: 'linux-do-available-topic',
-                  created_at: '2026-05-20T00:02:00.000Z',
-                  posts_count: 1
-                }
-              ]
-            },
-            categories: []
-          }),
-          {
-            headers: { 'content-type': 'application/json' }
-          }
-        );
+        return jsonResponse({
+          topic_list: {
+            topics: [
+              {
+                id: 740,
+                title: 'linux.do available topic',
+                slug: 'linux-do-available-topic',
+                created_at: '2026-05-20T00:02:00.000Z',
+                posts_count: 1
+              }
+            ]
+          },
+          categories: []
+        });
       }
       return new Response('');
     });
@@ -1233,20 +1083,17 @@ describe('feed read', () => {
       }
       if (input.includes('/api/topics/latest.json')) {
         return Promise.resolve(
-          new Response(
-            JSON.stringify([
-              {
-                id: 901,
-                title: 'V2EX ready',
-                url: 'https://www.v2ex.com/t/901',
-                created: '2026-05-20T00:00:00.000Z',
-                replies: 0,
-                node: { name: 'create', title: '分享创造' },
-                member: { username: 'neo' }
-              }
-            ]),
-            { headers: { 'content-type': 'application/json' } }
-          )
+          jsonResponse([
+            {
+              id: 901,
+              title: 'V2EX ready',
+              url: 'https://www.v2ex.com/t/901',
+              created: '2026-05-20T00:00:00.000Z',
+              replies: 0,
+              node: { name: 'create', title: '分享创造' },
+              member: { username: 'neo' }
+            }
+          ])
         );
       }
       return Promise.reject(new Error(`unexpected ${input}`));
@@ -1550,15 +1397,12 @@ describe('feed read', () => {
   it('confines aggregate categories to the included source snapshot', async () => {
     const fetcher = vi.fn(async (input: string) => {
       if (input === 'https://www.v2ex.com/api/topics/latest.json') {
-        return new Response(
-          JSON.stringify([
-            {
-              id: 1,
-              node: { name: 'create', title: '分享创造' }
-            }
-          ]),
-          { headers: { 'content-type': 'application/json' } }
-        );
+        return jsonResponse([
+          {
+            id: 1,
+            node: { name: 'create', title: '分享创造' }
+          }
+        ]);
       }
       throw new Error(`unexpected ${input}`);
     });
@@ -1579,9 +1423,6 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     posts_count: 1
   });
 
-  const json = (body: unknown) =>
-    new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } });
-
   it('continues to the first normal linux.do page when the pin index fails and the first page is all pins', async () => {
     const pins = [1, 2].map((id) => ({
       ...linuxDoTopic(id),
@@ -1599,8 +1440,9 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       const page = Number(url.searchParams.get('page') || 0);
       const topics =
         page === 0 ? pins : page === 1 ? [linuxDoTopic(1), linuxDoTopic(3)] : [linuxDoTopic(2), linuxDoTopic(4)];
-      return json({
-        topic_list: { topics, more_topics_url: page < 2 ? `/latest?order=created&page=${page + 1}` : null }
+      return linuxDoListResponse({
+        topics,
+        more_topics_url: page < 2 ? `/latest?order=created&page=${page + 1}` : null
       });
     });
     const options = {
@@ -1630,11 +1472,9 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     const requestedPages: (string | null)[] = [];
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (!url.searchParams.has('order')) return json({ topic_list: { topics: [] } });
+      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
       requestedPages.push(url.searchParams.get('page'));
-      return json({
-        topic_list: { topics: [linuxDoTopic(1)], more_topics_url: '/latest?order=created&page=1' }
-      });
+      return linuxDoListResponse({ topics: [linuxDoTopic(1)], more_topics_url: '/latest?order=created&page=1' });
     });
 
     const options = { source: 'all' as const, includedSources: ['linuxdo'] as const, limit: 30, fetcher };
@@ -1653,14 +1493,12 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     const pageRows = [linuxDoTopic(1), linuxDoTopic(2), linuxDoTopic(3)];
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (!url.searchParams.has('order')) return json({ topic_list: { topics: [] } });
+      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
       const pageParam = url.searchParams.get('page');
       requestedPages.push(pageParam);
-      return json({
-        topic_list: {
-          topics: pageParam === '3' ? [linuxDoTopic(4), linuxDoTopic(5), linuxDoTopic(6)] : pageRows,
-          more_topics_url: pageParam === '3' ? null : `/latest?order=created&page=${Number(pageParam || 0) + 1}`
-        }
+      return linuxDoListResponse({
+        topics: pageParam === '3' ? [linuxDoTopic(4), linuxDoTopic(5), linuxDoTopic(6)] : pageRows,
+        more_topics_url: pageParam === '3' ? null : `/latest?order=created&page=${Number(pageParam || 0) + 1}`
       });
     });
 
@@ -1693,16 +1531,14 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     const requestedPages: (string | null)[] = [];
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (!url.searchParams.has('order')) return json({ topic_list: { topics: [] } });
+      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
       const pageParam = url.searchParams.get('page');
       requestedPages.push(pageParam);
       const page = Number(pageParam || 0);
       if (page > 2) throw new Error('exceeded invalid page bound');
-      return json({
-        topic_list: {
-          topics: page === 0 ? [linuxDoTopic(1)] : page === 1 ? [{ id: 91 }] : [{}],
-          more_topics_url: '/latest?page=next'
-        }
+      return linuxDoListResponse({
+        topics: page === 0 ? [linuxDoTopic(1)] : page === 1 ? [{ id: 91 }] : [{}],
+        more_topics_url: '/latest?page=next'
       });
     });
 
@@ -1728,15 +1564,13 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       ]);
       const fetcher = vi.fn(async (input: string) => {
         const url = new URL(input);
-        if (!url.searchParams.has('order')) return json({ topic_list: { topics: [] } });
+        if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
         const pageParam = url.searchParams.get('page');
         requestedPages.push(pageParam);
         const page = Number(pageParam || 0);
-        return json({
-          topic_list: {
-            topics: pages.get(page) ?? [],
-            more_topics_url: page < 2 ? '/latest?page=next' : null
-          }
+        return linuxDoListResponse({
+          topics: pages.get(page) ?? [],
+          more_topics_url: page < 2 ? '/latest?page=next' : null
         });
       });
 
@@ -1775,15 +1609,13 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     const requestedPages: (string | null)[] = [];
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (!url.searchParams.has('order')) return json({ topic_list: { topics: [] } });
+      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
       const pageParam = url.searchParams.get('page');
       requestedPages.push(pageParam);
       const page = Number(pageParam || 0);
-      return json({
-        topic_list: {
-          topics: page === 0 ? [linuxDoTopic(1), linuxDoTopic(2)] : [linuxDoTopic(3)],
-          more_topics_url: '/latest?order=created&page=1'
-        }
+      return linuxDoListResponse({
+        topics: page === 0 ? [linuxDoTopic(1), linuxDoTopic(2)] : [linuxDoTopic(3)],
+        more_topics_url: '/latest?order=created&page=1'
       });
     });
 
@@ -1805,16 +1637,14 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       const pageParam = url.searchParams.get('page');
       requestedPages.push(pageParam);
       const page = Number(pageParam || 0);
-      return json({
-        topic_list: {
-          topics:
-            page === 1
-              ? Array.from({ length: 30 }, (_, index) => linuxDoTopic(31 + index))
-              : page === 2
-                ? [linuxDoTopic(61), linuxDoTopic(62)]
-                : [],
-          more_topics_url: page === 1 ? '/latest?order=created&page=2' : null
-        }
+      return linuxDoListResponse({
+        topics:
+          page === 1
+            ? Array.from({ length: 30 }, (_, index) => linuxDoTopic(31 + index))
+            : page === 2
+              ? [linuxDoTopic(61), linuxDoTopic(62)]
+              : [],
+        more_topics_url: page === 1 ? '/latest?order=created&page=2' : null
       });
     });
 
@@ -1879,9 +1709,9 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       if (url.searchParams.has('order')) {
         pages.push(url.searchParams.get('page'));
         expect(url.searchParams.get('category')).toBe('42');
-        return json({ topic_list: { topics: [linuxDoTopic(31)] } });
+        return linuxDoListResponse({ topics: [linuxDoTopic(31)] });
       }
-      return json({ topic_list: { topics: [] } });
+      return linuxDoListResponse({ topics: [] });
     });
     const result = await getFeed({
       source: 'all',
@@ -1905,9 +1735,9 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       }));
       const fetcher = vi.fn(async (input: string) => {
         const url = new URL(input);
-        if (url.pathname === '/filter.json') return json({ topic_list: { topics: [rows[0]] } });
-        if (url.searchParams.get('page')) return json({ topic_list: { topics: [linuxDoTopic(31)] } });
-        return json({ topic_list: { topics: rows, more_topics_url: '/latest?order=created&page=1' } });
+        if (url.pathname === '/filter.json') return linuxDoListResponse({ topics: [rows[0]] });
+        if (url.searchParams.get('page')) return linuxDoListResponse({ topics: [linuxDoTopic(31)] });
+        return linuxDoListResponse({ topics: rows, more_topics_url: '/latest?order=created&page=1' });
       });
       const options = {
         source: 'all' as const,
@@ -1937,12 +1767,10 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       const page = url.searchParams.get('page');
       linuxDoRequests.push([url.pathname, page]);
       if (!latestReady || page) return new Response(null, { status: 503 });
-      if (url.pathname === '/filter.json') return json({ topic_list: { topics: [pin] } });
-      return json({
-        topic_list: {
-          topics: [pin, ...Array.from({ length: 29 }, (_, index) => linuxDoTopic(index + 2))],
-          more_topics_url: '/latest?order=created&page=1'
-        }
+      if (url.pathname === '/filter.json') return linuxDoListResponse({ topics: [pin] });
+      return linuxDoListResponse({
+        topics: [pin, ...Array.from({ length: 29 }, (_, index) => linuxDoTopic(index + 2))],
+        more_topics_url: '/latest?order=created&page=1'
       });
     });
     const options = {
@@ -1984,17 +1812,15 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       const page = Number(pageParam || 0);
       const pinned = url.pathname === '/filter.json';
       if (!pinned) pages.push(pageParam);
-      return json({
-        topic_list: {
-          topics: topicsAt(page),
-          more_topics_url: pinned
-            ? page === 0
-              ? '/filter?q=in%3Apinned&page=1'
-              : null
-            : page < 2
-              ? `/latest?order=created&page=${page + 1}`
-              : null
-        }
+      return linuxDoListResponse({
+        topics: topicsAt(page),
+        more_topics_url: pinned
+          ? page === 0
+            ? '/filter?q=in%3Apinned&page=1'
+            : null
+          : page < 2
+            ? `/latest?order=created&page=${page + 1}`
+            : null
       });
     });
     const result = await getFeed({
@@ -2025,15 +1851,13 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
             '<div class="cell item"><a class="topic-link" href="/t/102#reply0">V2EX 102</a></div>'
         );
       }
-      if (!url.searchParams.has('order')) return json({ topic_list: { topics: [] } });
+      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
       const pageParam = url.searchParams.get('page');
       linuxDoPages.push(pageParam);
       const page = Number(pageParam || 0);
-      return json({
-        topic_list: {
-          topics: pages.get(page) ?? [],
-          more_topics_url: page < 2 ? '/latest?page=next' : null
-        }
+      return linuxDoListResponse({
+        topics: pages.get(page) ?? [],
+        more_topics_url: page < 2 ? '/latest?page=next' : null
       });
     });
 
@@ -2078,7 +1902,7 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
         const url = new URL(input);
         if (url.pathname === '/filter.json') {
           const filterPage = Number(url.searchParams.get('page') || 0);
-          return json({
+          return jsonResponse({
             categories: [{ id: 2, name: '公告', slug: 'announcements' }],
             topic_list: {
               topics: filterPage === 0 ? pinnedFirst30 : pinnedSecond30,
@@ -2099,7 +1923,7 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
                 : upstreamPage === 3
                   ? page3Regular
                   : [];
-        return json({
+        return jsonResponse({
           categories: [{ id: 2, name: '公告', slug: 'announcements' }],
           topic_list: {
             topics,
@@ -2149,34 +1973,28 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
             '<div class="cell item"><a class="topic-link" href="/t/503#reply0">V2EX 503</a><span title="2026-10-01 19:50:00 +08:00"></span></div>'
         );
       }
-      if (!url.searchParams.has('order')) return json({ topic_list: { topics: [] } });
+      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
       const upstreamPage = Number(url.searchParams.get('page') || 0);
       if (upstreamPage === 0) {
-        return json({
-          topic_list: {
-            topics: [linuxDoTopic(1), linuxDoTopic(2), linuxDoTopic(3), linuxDoTopic(4)],
-            more_topics_url: '/latest?order=created&page=1'
-          }
+        return linuxDoListResponse({
+          topics: [linuxDoTopic(1), linuxDoTopic(2), linuxDoTopic(3), linuxDoTopic(4)],
+          more_topics_url: '/latest?order=created&page=1'
         });
       }
       if (upstreamPage === 1) {
-        return json({
-          topic_list: {
-            topics: [
-              { ...linuxDoTopic(3), pinned: true, pinned_globally: true },
-              { ...linuxDoTopic(4), required_trust_level: 3 },
-              linuxDoTopic(5),
-              linuxDoTopic(6)
-            ],
-            more_topics_url: '/latest?order=created&page=2'
-          }
+        return linuxDoListResponse({
+          topics: [
+            { ...linuxDoTopic(3), pinned: true, pinned_globally: true },
+            { ...linuxDoTopic(4), required_trust_level: 3 },
+            linuxDoTopic(5),
+            linuxDoTopic(6)
+          ],
+          more_topics_url: '/latest?order=created&page=2'
         });
       }
-      return json({
-        topic_list: {
-          topics: [linuxDoTopic(3), linuxDoTopic(7)],
-          more_topics_url: null
-        }
+      return linuxDoListResponse({
+        topics: [linuxDoTopic(3), linuxDoTopic(7)],
+        more_topics_url: null
       });
     });
 
@@ -2228,26 +2046,22 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       let page1Reads = 0;
       const fetcher = vi.fn(async (input: string) => {
         const url = new URL(input);
-        if (!url.searchParams.has('order')) return json({ topic_list: { topics: [] } });
+        if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
         const upstreamPage = Number(url.searchParams.get('page') || 0);
         if (upstreamPage === 0) {
-          return json({ topic_list: { topics: page0, more_topics_url: '/latest?order=created&page=1' } });
+          return linuxDoListResponse({ topics: page0, more_topics_url: '/latest?order=created&page=1' });
         }
         if (upstreamPage === 1) {
           page1Reads += 1;
-          return json({
-            topic_list: {
-              topics: page1Reads === 1 ? initialPage1 : shiftedPage1,
-              more_topics_url: '/latest?order=created&page=2'
-            }
+          return linuxDoListResponse({
+            topics: page1Reads === 1 ? initialPage1 : shiftedPage1,
+            more_topics_url: '/latest?order=created&page=2'
           });
         }
         const topics = upstreamPage === 2 ? page2 : upstreamPage === 3 ? page3 : upstreamPage === 4 ? page4 : [];
-        return json({
-          topic_list: {
-            topics,
-            more_topics_url: upstreamPage < 4 ? `/latest?order=created&page=${upstreamPage + 1}` : null
-          }
+        return linuxDoListResponse({
+          topics,
+          more_topics_url: upstreamPage < 4 ? `/latest?order=created&page=${upstreamPage + 1}` : null
         });
       });
 
@@ -2288,33 +2102,29 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
         );
       }
       if (url.pathname === '/filter.json' || !url.searchParams.has('order')) {
-        return json({ topic_list: { topics: [] } });
+        return linuxDoListResponse({ topics: [] });
       }
       const upstreamPage = Number(url.searchParams.get('page') || 0);
       if (upstreamPage === 0) {
-        return json({
-          topic_list: {
-            topics: [
-              { ...linuxDoTopic(1), unseen: true, highest_post_number: 5 },
-              { ...linuxDoTopic(2), unseen: true, highest_post_number: 5 },
-              { ...linuxDoTopic(30), unseen: true, highest_post_number: 10 },
-              { ...linuxDoTopic(31), unseen: true, highest_post_number: 8 }
-            ],
-            more_topics_url: '/latest?order=created&page=1'
-          }
+        return linuxDoListResponse({
+          topics: [
+            { ...linuxDoTopic(1), unseen: true, highest_post_number: 5 },
+            { ...linuxDoTopic(2), unseen: true, highest_post_number: 5 },
+            { ...linuxDoTopic(30), unseen: true, highest_post_number: 10 },
+            { ...linuxDoTopic(31), unseen: true, highest_post_number: 8 }
+          ],
+          more_topics_url: '/latest?order=created&page=1'
         });
       }
-      return json({
-        topic_list: {
-          topics: hasUpdates
-            ? [
-                { ...linuxDoTopic(30), unseen: false, last_read_post_number: 7, highest_post_number: 12 },
-                { ...linuxDoTopic(31), unseen: false, highest_post_number: 8 },
-                { ...linuxDoTopic(32), unseen: true, highest_post_number: 6 }
-              ]
-            : [],
-          more_topics_url: null
-        }
+      return linuxDoListResponse({
+        topics: hasUpdates
+          ? [
+              { ...linuxDoTopic(30), unseen: false, last_read_post_number: 7, highest_post_number: 12 },
+              { ...linuxDoTopic(31), unseen: false, highest_post_number: 8 },
+              { ...linuxDoTopic(32), unseen: true, highest_post_number: 6 }
+            ]
+          : [],
+        more_topics_url: null
       });
     });
 
@@ -2362,15 +2172,13 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     ]);
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (!url.searchParams.has('order')) return json({ topic_list: { topics: [] } });
+      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
       const pageParam = url.searchParams.get('page');
       requestedPages.push(pageParam);
       const upstreamPage = Number(pageParam || 0);
-      return json({
-        topic_list: {
-          topics: pages.get(upstreamPage) ?? [],
-          more_topics_url: upstreamPage < 4 ? `/latest?order=created&page=${upstreamPage + 1}` : null
-        }
+      return linuxDoListResponse({
+        topics: pages.get(upstreamPage) ?? [],
+        more_topics_url: upstreamPage < 4 ? `/latest?order=created&page=${upstreamPage + 1}` : null
       });
     });
 
@@ -2402,16 +2210,14 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     );
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (!url.searchParams.has('order')) return json({ topic_list: { topics: [] } });
+      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
       const pageParam = url.searchParams.get('page');
       requestedPages.push(pageParam);
       const upstreamPage = Number(pageParam || 0);
       if (upstreamPage > 13) throw new Error('infinite 8-page aggregate loop');
-      return json({
-        topic_list: {
-          topics: upstreamPage < 8 ? pages[upstreamPage]! : [...pages[upstreamPage % 8]!].reverse(),
-          more_topics_url: `/latest?order=created&page=${upstreamPage + 1}`
-        }
+      return linuxDoListResponse({
+        topics: upstreamPage < 8 ? pages[upstreamPage]! : [...pages[upstreamPage % 8]!].reverse(),
+        more_topics_url: `/latest?order=created&page=${upstreamPage + 1}`
       });
     });
 
@@ -2446,31 +2252,25 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
             '<a href="/recent">更多新主题</a>'
         );
       }
-      if (!url.searchParams.has('order')) return json({ topic_list: { topics: [] } });
+      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
       const pageParam = url.searchParams.get('page');
       linuxDoPages.push(pageParam);
       const upstreamPage = Number(pageParam || 0);
       if (upstreamPage === 0) {
-        return json({
-          topic_list: {
-            topics: Array.from({ length: 16 }, (_, index) => linuxDoTopic(index + 1)),
-            more_topics_url: '/latest?order=created&page=1'
-          }
+        return linuxDoListResponse({
+          topics: Array.from({ length: 16 }, (_, index) => linuxDoTopic(index + 1)),
+          more_topics_url: '/latest?order=created&page=1'
         });
       }
       if (upstreamPage >= 1 && upstreamPage <= 6) {
-        return json({
-          topic_list: {
-            topics: [linuxDoTopic(upstreamPage)],
-            more_topics_url: `/latest?order=created&page=${upstreamPage + 1}`
-          }
+        return linuxDoListResponse({
+          topics: [linuxDoTopic(upstreamPage)],
+          more_topics_url: `/latest?order=created&page=${upstreamPage + 1}`
         });
       }
-      return json({
-        topic_list: {
-          topics: upstreamPage === 7 ? [linuxDoTopic(17), linuxDoTopic(18)] : [],
-          more_topics_url: null
-        }
+      return linuxDoListResponse({
+        topics: upstreamPage === 7 ? [linuxDoTopic(17), linuxDoTopic(18)] : [],
+        more_topics_url: null
       });
     });
 
@@ -2520,27 +2320,23 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     const requestedPages: (string | null)[] = [];
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (!url.searchParams.has('order')) return json({ topic_list: { topics: [] } });
+      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
       const pageParam = url.searchParams.get('page');
       requestedPages.push(pageParam);
       const upstreamPage = Number(pageParam || 0);
       if (upstreamPage === 0) {
-        return json({
-          topic_list: {
-            topics: Array.from({ length: 30 }, (_, index) => linuxDoTopic(index + 1)),
-            more_topics_url: '/latest?order=created&page=1'
-          }
+        return linuxDoListResponse({
+          topics: Array.from({ length: 30 }, (_, index) => linuxDoTopic(index + 1)),
+          more_topics_url: '/latest?order=created&page=1'
         });
       }
-      return json({
-        topic_list: {
-          topics: [
-            { ...linuxDoTopic(1), pinned: true, pinned_globally: true },
-            { ...linuxDoTopic(2), required_trust_level: 3 },
-            ...Array.from({ length: 30 }, (_, index) => linuxDoTopic(index + 31))
-          ],
-          more_topics_url: null
-        }
+      return linuxDoListResponse({
+        topics: [
+          { ...linuxDoTopic(1), pinned: true, pinned_globally: true },
+          { ...linuxDoTopic(2), required_trust_level: 3 },
+          ...Array.from({ length: 30 }, (_, index) => linuxDoTopic(index + 31))
+        ],
+        more_topics_url: null
       });
     });
 
@@ -2573,10 +2369,10 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
         const [b, tail] = pathname === '/' ? [200, '<a href="/recent">更多</a>'] : [150, ''];
         return new Response(Array.from({ length: 9 }, (_, i) => row(b - i)).join('') + tail);
       }
-      if (emptySite === 'linuxdo' || !searchParams.has('order')) return json({ topic_list: { topics: [] } });
+      if (emptySite === 'linuxdo' || !searchParams.has('order')) return linuxDoListResponse({ topics: [] });
       const first = !searchParams.get('page');
       const topics = first ? Array.from({ length: 9 }, (_, i) => linuxDoTopic(i + 1)) : [linuxDoTopic(101)];
-      return json({ topic_list: { topics, more_topics_url: first ? '/latest?order=created&page=1' : null } });
+      return linuxDoListResponse({ topics, more_topics_url: first ? '/latest?order=created&page=1' : null });
     });
     const opts = { source: 'all' as const, includedSources: ['v2ex', 'linuxdo'] as const, limit: 6, fetcher };
     const p1 = await getFeed(opts);

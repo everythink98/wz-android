@@ -6,7 +6,6 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.PorterDuff
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -101,12 +100,6 @@ internal fun isCurrentSvgPageError(
   errorUrl: String,
   isForMainFrame: Boolean
 ): Boolean = isForMainFrame && expectedPageUrl != null && expectedPageUrl == errorUrl
-
-private data class CanonicalSvg(
-  val bytes: ByteArray,
-  val base64: String,
-  val rootAttributes: SvgRootAttributes
-)
 
 internal data class SvgRootAttributes(
   val height: String?,
@@ -240,15 +233,13 @@ private fun validateBase64Envelope(value: String) {
   }
 }
 
-private fun canonicalSvg(svgBase64: String): CanonicalSvg {
+private fun decodeSvgBase64(svgBase64: String): ByteArray {
   validateBase64Envelope(svgBase64)
-  val bytes = try {
+  return try {
     Base64.decode(svgBase64, Base64.NO_WRAP)
   } catch (error: IllegalArgumentException) {
     throw SvgPosterException("svg_invalid_input", "SVG Base64 输入无效。", error)
   }
-  val rootAttributes = validatedSvgRootAttributes(decodeSvgText(bytes))
-  return CanonicalSvg(bytes, Base64.encodeToString(bytes, Base64.NO_WRAP), rootAttributes)
 }
 
 private fun decodeSvgText(bytes: ByteArray): String {
@@ -310,8 +301,7 @@ private fun positiveFinite(value: Double?): Double? =
 private fun parseViewBox(value: String?): Pair<Double, Double>? {
   val values = value
     ?.split(Regex("[\\s,]+"))
-    ?.filter { it.isNotEmpty() }
-    ?.mapNotNull { it.toDoubleOrNull() }
+    ?.mapNotNull(String::toDoubleOrNull)
     ?: return null
   if (values.size != 4) {
     return null
@@ -323,7 +313,7 @@ private fun parseViewBox(value: String?): Pair<Double, Double>? {
 
 private fun parseSvgLength(value: String?): Double? {
   val match = value?.let {
-    Regex("^\\s*([+]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?)\\s*([a-zA-Z%]*)\\s*$")
+    Regex("^\\s*([+]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?)\\s*(?:([a-zA-Z%]+)\\s*)?$")
       .matchEntire(it)
   } ?: return null
   val number = positiveFinite(match.groupValues[1].toDoubleOrNull()) ?: return null
@@ -341,7 +331,7 @@ private fun parseSvgLength(value: String?): Double? {
 }
 
 internal fun computeSvgPosterDimensions(screenWidthPx: Int, svg: String): PosterDimensions =
-  computeSvgPosterDimensions(screenWidthPx, validatedSvgRootAttributes(svg))
+  computeSvgPosterDimensions(screenWidthPx, svgDocumentDimensions(svg))
 
 internal fun svgDocumentDimensions(svg: String): SvgDocumentDimensions? =
   svgDocumentDimensions(validatedSvgRootAttributes(svg))
@@ -366,9 +356,9 @@ private fun svgDocumentDimensions(attributes: SvgRootAttributes): SvgDocumentDim
 
 private fun computeSvgPosterDimensions(
   screenWidthPx: Int,
-  attributes: SvgRootAttributes
+  documentDimensions: SvgDocumentDimensions?
 ): PosterDimensions {
-  val intrinsic = svgDocumentDimensions(attributes) ?: SvgDocumentDimensions(300.0, 150.0)
+  val intrinsic = documentDimensions ?: SvgDocumentDimensions(300.0, 150.0)
   val ratio = (intrinsic.height / intrinsic.width)
     .coerceIn(1.0 / MAX_POSTER_EDGE.toDouble(), MAX_POSTER_EDGE.toDouble())
   var width = screenWidthPx.coerceIn(1, MAX_POSTER_EDGE).toDouble()
@@ -515,46 +505,36 @@ internal fun findCachedSvgPoster(outputFile: File, valid: (File) -> Boolean): Bo
 
 private fun preparePoster(request: RenderRequest): PreparedPoster {
   request.cacheKey?.let(::validateSvgCacheKey)
-  val svg = canonicalSvg(request.svgBase64)
-  val dimensions = computeSvgPosterDimensions(
-    request.context.resources.displayMetrics.widthPixels,
-    svg.rootAttributes
-  )
-  val documentDimensions = svgDocumentDimensions(svg.rootAttributes)
+  val bytes = decodeSvgBase64(request.svgBase64)
+  val attributes = validatedSvgRootAttributes(decodeSvgText(bytes))
+  val screenWidthPx = request.context.resources.displayMetrics.widthPixels
+  val intrinsic = svgDocumentDimensions(attributes)
+  val dimensions = computeSvgPosterDimensions(screenWidthPx, intrinsic)
+  val documentDimensions = intrinsic
     ?: SvgDocumentDimensions(dimensions.width.toDouble(), dimensions.height.toDouble())
-  if (request.cacheKey == null) return PreparedPoster(
-    dimensions, documentDimensions, null,
-    buildSvgPosterHtml(svg.base64, dimensions.width, dimensions.height), false
-  )
-  val cacheDir = File(request.context.cacheDir, POSTER_CACHE_DIR)
-  if (!cacheDir.exists() && !cacheDir.mkdirs()) {
-    throw SvgPosterException("svg_cache_failed", "无法创建 SVG 海报缓存目录。")
+  val outputFile = request.cacheKey?.let { key ->
+    val cacheDir = File(request.context.cacheDir, POSTER_CACHE_DIR)
+    if (!cacheDir.exists() && !cacheDir.mkdirs()) {
+      throw SvgPosterException("svg_cache_failed", "无法创建 SVG 海报缓存目录。")
+    }
+    if (!cacheDir.isDirectory) {
+      throw SvgPosterException("svg_cache_failed", "SVG 海报缓存路径无效。")
+    }
+    val file = File(cacheDir, sha256PosterFileName(key, bytes, dimensions))
+    if (findCachedSvgPoster(file) { validCachedPoster(it, dimensions) }) {
+      return PreparedPoster(dimensions, documentDimensions, file, "", true)
+    }
+    if (file.exists()) file.delete()
+    file
   }
-  if (!cacheDir.isDirectory) {
-    throw SvgPosterException("svg_cache_failed", "SVG 海报缓存路径无效。")
-  }
-  val outputFile = File(cacheDir, sha256PosterFileName(request.cacheKey, svg.bytes, dimensions))
-  if (findCachedSvgPoster(outputFile) { validCachedPoster(it, dimensions) }) {
-    return PreparedPoster(dimensions, documentDimensions, outputFile, "", true)
-  }
-  if (outputFile.exists()) {
-    outputFile.delete()
-  }
-  return PreparedPoster(
-    dimensions,
-    documentDimensions,
-    outputFile,
-    buildSvgPosterHtml(svg.base64, dimensions.width, dimensions.height),
-    false
-  )
+  val html = buildSvgPosterHtml(Base64.encodeToString(bytes, Base64.NO_WRAP), dimensions.width, dimensions.height)
+  return PreparedPoster(dimensions, documentDimensions, outputFile, html, false)
 }
 
-internal fun drawSvgPosterBitmap(bitmap: Bitmap, draw: (Canvas) -> Unit): Bitmap {
+internal fun drawSvgPosterBitmap(dimensions: PosterDimensions, draw: (Bitmap) -> Unit): Bitmap {
+  val bitmap = Bitmap.createBitmap(dimensions.width, dimensions.height, Bitmap.Config.ARGB_8888)
   try {
-    val canvas = Canvas(bitmap)
-    canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-    draw(canvas)
-    return bitmap
+    return bitmap.also(draw)
   } catch (error: Throwable) {
     bitmap.recycle()
     throw error
@@ -584,6 +564,10 @@ internal class SvgPosterPublication {
       false
     }
   }
+}
+
+private class InlinePosterPng : ByteArrayOutputStream() {
+  fun dataUri() = "data:image/png;base64," + Base64.encodeToString(buf, 0, count, Base64.NO_WRAP)
 }
 
 internal fun encodeSvgPosterPng(bitmap: Bitmap, output: OutputStream) {
@@ -975,13 +959,8 @@ internal class SvgPosterRenderer(
     val prepared = request.capture() ?: return
     android.os.Trace.beginSection("WZ.Svg.Poster.Capture")
     val bitmap = try {
-      drawSvgPosterBitmap(
-        Bitmap.createBitmap(
-          prepared.dimensions.width,
-          prepared.dimensions.height,
-          Bitmap.Config.ARGB_8888
-        )
-      ) { canvas ->
+      drawSvgPosterBitmap(prepared.dimensions) { target ->
+        val canvas = Canvas(target)
         android.os.Trace.beginSection("WZ.Svg.Poster.Draw")
         try {
           view.draw(canvas)
@@ -1008,9 +987,9 @@ internal class SvgPosterRenderer(
         val uri = prepared.outputFile?.let { file ->
           if (!writePosterBitmap(request, bitmap, file, publication, encodePng)) return@submit
           Uri.fromFile(file).toString()
-        } ?: ByteArrayOutputStream().use { bytes ->
-          encodePng(bitmap, bytes)
-          "data:image/png;base64," + Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP)
+        } ?: InlinePosterPng().use { png ->
+          encodePng(bitmap, png)
+          png.dataUri()
         }
         mainHandler.post { succeed(request, prepared, uri) }
       } catch (error: OutOfMemoryError) {

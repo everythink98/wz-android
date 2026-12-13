@@ -168,12 +168,12 @@ function selectedLinuxDoTopicIds(pages: readonly FeedPage[]) {
 }
 
 function mergeFeedPages(pages: readonly FeedPage[], source: FeedSource) {
-  const merged = new TopicMerge();
+  const merged = new TopicMerge(
+    [],
+    pages.map((page) => page.items)
+  );
   const errors: SourceErrors = {};
-  for (const page of pages) {
-    merged.append(page.items);
-    Object.assign(errors, page.errors);
-  }
+  for (const page of pages) Object.assign(errors, page.errors);
 
   // Updates may refer to a topic that arrives on a later page.
   let changed = false;

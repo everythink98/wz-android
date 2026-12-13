@@ -10,7 +10,7 @@ import {
   REQUEST_CANCELED_MESSAGE,
   RequestCanceledError,
   withAbortableTimeout,
-  type Fetcher
+  type RequestOptions
 } from '@/platform/network/request';
 import type {
   AccessRequirement,
@@ -172,13 +172,10 @@ export type LinuxDoReadAuth = {
   onAccountFailure?: (reason: 'http-401' | 'account-recheck-required') => void;
 };
 
-export interface LinuxDoOptions {
+export interface LinuxDoOptions extends RequestOptions {
   browserFetchIntent?: BrowserFetchIntent;
   cursor?: string | null;
-  fetcher?: Fetcher;
   linuxDoAccess?: LinuxDoReadAuth;
-  signal?: AbortSignal;
-  timeoutMs?: number;
   trackVisit?: boolean;
   trackView?: boolean;
   expectPrivateMessage?: boolean;
@@ -418,14 +415,14 @@ export function normalizeTopic(
     accessRequirementFromObject(raw),
     category?.accessRequirement
   );
-  const createdBy = isRecord(raw.details) && isRecord(raw.details.created_by) ? raw.details.created_by : {};
-  const creatorUsername = recordText(createdBy, 'username');
+  const createdBy = isRecord(raw.details) && isRecord(raw.details.created_by) ? raw.details.created_by : undefined;
+  const creatorUsername = createdBy ? recordText(createdBy, 'username') : '';
   const username = (authorData && recordText(authorData, 'username')) || creatorUsername;
   const authorName =
     discourseDisplayName(authorData) ||
-    (username.toLowerCase() === creatorUsername.toLowerCase() ? discourseDisplayName(createdBy) : '') ||
+    (createdBy && username.toLowerCase() === creatorUsername.toLowerCase() && discourseDisplayName(createdBy)) ||
     username;
-  const authorAvatar = avatarUrl(authorData?.avatar_template || createdBy.avatar_template);
+  const authorAvatar = avatarUrl(authorData?.avatar_template || createdBy?.avatar_template);
   const authorLevelLabel = linuxDoLevelLabel(authorData) || linuxDoLevelLabel(createdBy);
   const reading = discourseReadingFromJson(raw);
   return {
@@ -876,8 +873,9 @@ async function readLinuxDoFeedWindow({
           (row) => isRecord(row) && isLinuxDoFeedPin(row, category, signedIn)
         );
         const { byId: pins } = normalizeLinuxDoFeedRows(scoped, page, categoryMap, category, signedIn, readingScope);
-        indexed = mergeTopicsWithLinuxDoMetadata(indexed, [...pins.values()]);
+        for (const pin of pins.values()) indexed.push(pin);
       }
+      if (pages.length > 1) indexed = mergeTopicsWithLinuxDoMetadata([], indexed);
     }
     const rawMoreTopicsUrl = isRecord(data.topic_list) ? data.topic_list.more_topics_url : undefined;
     const continuation: LinuxDoUpstreamContinuation = topics.length

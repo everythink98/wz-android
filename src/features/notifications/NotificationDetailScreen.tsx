@@ -63,7 +63,7 @@ import {
 import { ImagePreviewModal } from '@/ui/media/ImagePreviewModal';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
-import { notificationImageOriginalSource, notificationImagePreviewDescriptors } from './notificationImagePreview';
+import { createNotificationImagePreviewReader, notificationImageOriginalSource } from './notificationImagePreview';
 import { createForumStickerRenderers } from '@/ui/content/ForumStickerContent';
 import { FORUM_STICKER_ELEMENT_MODELS } from '@/ui/content/forumStickerElementModels';
 import { createConversationAutoScrollController } from './conversationAutoScroll';
@@ -489,14 +489,17 @@ export function NotificationDetailScreen({
     () => ({ ...sessionMediaContext, referrer: { documentUrl } }),
     [documentUrl, sessionMediaContext]
   );
-  const previewScope = `${conversationIdentity}:${mediaContext.sessionIdentity}`;
+  const { previewScope, readImages } = useMemo(
+    () => ({
+      previewScope: `${conversationIdentity}:${mediaContext.sessionIdentity}`,
+      readImages: createNotificationImagePreviewReader(documentUrl)
+    }),
+    [conversationIdentity, documentUrl, mediaContext.sessionIdentity]
+  );
   const [imagePreview, setImagePreview] = useState<{ scope: string; gallery: ImagePreviewList } | null>(null);
   const automaticScrollAllowed = routeActive && imagePreview?.scope !== previewScope;
   const automaticScrollAllowedRef = useCommittedRef(automaticScrollAllowed);
-  const imageDescriptors = useMemo(
-    () => notificationImagePreviewDescriptors(detail, documentUrl),
-    [detail, documentUrl]
-  );
+  const imageDescriptors = useMemo(() => readImages(detail), [detail, readImages]);
   const imageCatalog = useMemo(
     () =>
       projectImagePreviewCatalog(

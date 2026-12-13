@@ -20,6 +20,7 @@ import {
 } from '@/domain/forum/forumContentMedia';
 import {
   absoluteUrl,
+  createForumElementReplacements,
   escapeHtmlAttribute,
   escapeHtmlText,
   htmlElementAttribute,
@@ -70,19 +71,22 @@ function pollHtml(poll: TopicPoll) {
 
 export function prepareTopicShareContent(topic: TopicDetail): { html: string; imageCount: number } {
   assertContentSize(topic.contentHtml);
-  const originalText = textContentFromHtml(topic.contentHtml);
-  if (topic.accessRequirement && (!originalText || accessRequirementFromNoticeText(originalText))) {
-    throw new Error('当前没有权限读取正文，无法生成分享图片。');
+  if (topic.accessRequirement) {
+    const text = textContentFromHtml(topic.contentHtml);
+    if (!text || accessRequirementFromNoticeText(text)) throw new Error('当前没有权限读取正文，无法生成分享图片。');
   }
   if (!topic.contentHtml.trim()) throw new Error('正文尚未加载，无法生成分享图片。');
 
+  const changes = createForumElementReplacements();
   const { root, svgCandidates } = sanitizeContentHtmlWithRoot(topic.contentHtml, topic.url, (content) => {
     // Keep safe embeds as visible references before the reading sanitizer removes unsupported players.
     for (const frame of content.querySelectorAll('iframe')) {
-      frame.replaceWith(
+      changes.replace(
+        frame,
         `<${FORUM_SHARE_EMBED_TAG} href="${escapeHtmlAttribute(htmlElementAttribute(frame, 'src') || '')}"></${FORUM_SHARE_EMBED_TAG}>`
       );
     }
+    changes.applyAll();
     for (const image of content.querySelectorAll('img, forum-inline-image, forum-sticker')) {
       if (image.rawTagName.toLowerCase() !== 'img') {
         if (!htmlElementAttribute(image, 'alt') && image.textContent) {
@@ -104,12 +108,14 @@ export function prepareTopicShareContent(topic: TopicDetail): { html: string; im
   normalizeForumContentMediaNodes(root);
   const includedPolls = new Set<TopicPoll>();
   for (const node of root.querySelectorAll('*').reverse()) {
+    changes.apply(node);
     const tag = node.rawTagName.toLowerCase();
     const attribute = (name: string) => htmlElementAttribute(node, name) || '';
     if (tag === 'source' && node.parentNode?.rawTagName?.toLowerCase() === 'picture') {
-      node.remove();
+      changes.replace(node, []);
     } else if (tag === 'forum-link-card') {
-      node.replaceWith(
+      changes.replace(
+        node,
         `<section><p><strong>${escapeHtmlText(attribute('title') || attribute('site'))}</strong></p>` +
           `<p>${escapeHtmlText(attribute('description'))}</p>` +
           imageHtml(attribute('image-src'), attribute('title'), attribute('image-referrerpolicy')) +
@@ -125,7 +131,8 @@ export function prepareTopicShareContent(topic: TopicDetail): { html: string; im
     ) {
       const label =
         tag === FORUM_AUDIO_TAG ? '音频' : tag === 'iframe' || tag === FORUM_SHARE_EMBED_TAG ? '嵌入内容' : '视频';
-      node.replaceWith(
+      changes.replace(
+        node,
         imageHtml(
           attribute('poster') || attribute('data-fallback-src'),
           attribute('alt'),
@@ -136,27 +143,28 @@ export function prepareTopicShareContent(topic: TopicDetail): { html: string; im
           (tag === FORUM_AUDIO_TAG ? node.innerHTML : '')
       );
     } else if (tag === FORUM_DISCOURSE_POLL_TAG || tag === FORUM_NODESEEK_POLL_TAG) {
-      const poll = topic.polls?.find((candidate) =>
-        tag === FORUM_NODESEEK_POLL_TAG
-          ? Boolean(attribute('id')) && candidate.id === attribute('id')
-          : Boolean(attribute('name')) && candidate.name === attribute('name')
-      );
+      const field = tag === FORUM_NODESEEK_POLL_TAG ? 'id' : 'name';
+      const value = attribute(field);
+      const poll = value && topic.polls?.find((candidate) => candidate[field] === value);
       if (poll) includedPolls.add(poll);
-      node.replaceWith(poll ? pollHtml(poll) : linkedNotice('投票', ''));
+      changes.replace(node, poll ? pollHtml(poll) : linkedNotice('投票', ''));
     } else if (tag === 'forum-math-block' || tag === 'forum-math-inline') {
       node.tagName = tag === 'forum-math-block' ? 'pre' : 'code';
     } else if (tag === 'forum-terminal-tab') {
-      node.replaceWith(
+      changes.replace(
+        node,
         `<section><p><strong>${escapeHtmlText(attribute('title'))}</strong></p>${node.innerHTML}</section>`
       );
     } else if (node.classList.contains(FORUM_TERMINAL_CODE_CLASS)) {
       node.tagName = 'pre';
     } else if (tag === 'forum-reply-reference') {
-      node.replaceWith(
+      changes.replace(
+        node,
         `<span>${escapeHtmlText([attribute('data-mention'), attribute('data-floor')].filter(Boolean).join(' '))}</span>`
       );
     } else if (tag === 'forum-nodeseek-stardust') {
-      node.replaceWith(
+      changes.replace(
+        node,
         `<span>星尘支付${attribute('amount') ? ` · ${escapeHtmlText(attribute('amount'))} 星尘` : ''}，请在原站查看</span>`
       );
     } else if (tag === 'summary') {
@@ -165,6 +173,7 @@ export function prepareTopicShareContent(topic: TopicDetail): { html: string; im
       node.tagName = 'div';
     }
   }
+  changes.apply(root);
   for (const poll of topic.polls || []) {
     if (!includedPolls.has(poll)) root.insertAdjacentHTML('beforeend', pollHtml(poll));
   }
@@ -209,9 +218,11 @@ export function prepareTopicShareContent(topic: TopicDetail): { html: string; im
         if (svgCandidates?.get(node)?.some(({ url }) => url === src)) node.setAttribute('data-share-svg', 'true');
         if (dimensions?.width) node.setAttribute('data-share-width', String(dimensions.width));
         if (dimensions?.height) node.setAttribute('data-share-height', String(dimensions.height));
-      } else node.replaceWith(`<span>${escapeHtmlText(htmlElementAttribute(node, 'alt') || '图片地址无效')}</span>`);
+      } else
+        changes.replace(node, `<span>${escapeHtmlText(htmlElementAttribute(node, 'alt') || '图片地址无效')}</span>`);
     }
   }
+  changes.applyAll();
   const html = root.toString();
   assertContentSize(html);
   if (!imageCount && !textContentFromHtml(html)) throw new Error('正文没有可分享的文字或图片。');

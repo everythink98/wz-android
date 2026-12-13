@@ -2,6 +2,7 @@ import MarkdownIt from 'markdown-it';
 import { NODESEEK_URL } from '@/domain/forum/sourceUrls';
 import { nodeSeekStickerForCode } from '@/domain/forum/nodeSeekStickers';
 import { sanitizeContentHtml } from '@/domain/forum/contentSanitizer';
+import { mayContainNodeSeekMarkers } from './markerMarkup';
 import { normalizeNodeSeekStardustMarkers } from './stardustMarkup';
 
 export const MAX_NODESEEK_MARKDOWN_BYTES = 256 * 1024;
@@ -58,12 +59,18 @@ export function nodeSeekMarkdownCandidateHtml(markdown: unknown, allowHtmlBlock 
   const input = String(markdown || '');
   const oversized =
     input.length > MAX_NODESEEK_MARKDOWN_BYTES ||
-    new TextEncoder().encode(input).byteLength > MAX_NODESEEK_MARKDOWN_BYTES;
+    (input.length * 3 > MAX_NODESEEK_MARKDOWN_BYTES &&
+      new TextEncoder().encode(input).byteLength > MAX_NODESEEK_MARKDOWN_BYTES);
   if (oversized) return OVERSIZED_MARKDOWN_NOTICE;
   const renderer = allowHtmlBlock ? (markdownInHtml ??= createNodeSeekMarkdownRenderer(true)) : md;
   return renderer.render(input);
 }
 
 export function nodeSeekMarkdownToHtml(markdown: unknown) {
-  return sanitizeContentHtml(nodeSeekMarkdownCandidateHtml(markdown), NODESEEK_URL, normalizeNodeSeekStardustMarkers);
+  const html = nodeSeekMarkdownCandidateHtml(markdown);
+  return sanitizeContentHtml(
+    html,
+    NODESEEK_URL,
+    mayContainNodeSeekMarkers(html) ? normalizeNodeSeekStardustMarkers : undefined
+  );
 }

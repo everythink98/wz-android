@@ -113,6 +113,22 @@ function CoordinatorHarness({
   );
 }
 
+function singleProbe(id: string) {
+  return (
+    <CoordinatorHarness>
+      <MediaProbe id={id} />
+    </CoordinatorHarness>
+  );
+}
+
+function probeSession(topicRef: string) {
+  return { networkMediaCount: 1, plannedRowCount: 1, source: 'nodeseek' as const, topicRef };
+}
+
+function imageProbes(length: number) {
+  return Array.from({ length }, (_, index) => <MediaProbe id={`image-${index}`} key={index} />);
+}
+
 describe('TopicBodyMediaCoordinator', () => {
   it('admits distinct requests beyond duplicate instances and retains them while paused', async () => {
     jest.useFakeTimers();
@@ -358,11 +374,7 @@ describe('TopicBodyMediaCoordinator', () => {
   it('rotates the attachment once for timeout and once for the later explicit retry', async () => {
     jest.useFakeTimers();
     try {
-      const view = await render(
-        <CoordinatorHarness>
-          <MediaProbe id="timeout-attachment" />
-        </CoordinatorHarness>
-      );
+      const view = await render(singleProbe('timeout-attachment'));
       const firstAttachment = view.getByTestId('attachment-timeout-attachment').props.children;
 
       await act(() => jest.advanceTimersByTime(30_000));
@@ -376,11 +388,7 @@ describe('TopicBodyMediaCoordinator', () => {
       await fireEvent.press(view.getByLabelText('retry-timeout-attachment'));
       const explicitRetryAttachment = view.getByTestId('attachment-timeout-attachment').props.children;
       expect(explicitRetryAttachment).not.toBe(automaticRetryAttachment);
-      await view.rerender(
-        <CoordinatorHarness>
-          <MediaProbe id="timeout-attachment" />
-        </CoordinatorHarness>
-      );
+      await view.rerender(singleProbe('timeout-attachment'));
       expect(view.getByTestId('attachment-timeout-attachment').props.children).toBe(explicitRetryAttachment);
       await view.unmount();
     } finally {
@@ -390,14 +398,7 @@ describe('TopicBodyMediaCoordinator', () => {
 
   it('rotates a running attachment once for one runtime generation', async () => {
     const view = await render(
-      <CoordinatorHarness
-        diagnosticSession={{
-          networkMediaCount: 1,
-          plannedRowCount: 1,
-          source: 'nodeseek',
-          topicRef: 'topic-attachment-runtime'
-        }}
-      >
+      <CoordinatorHarness diagnosticSession={probeSession('topic-attachment-runtime')}>
         <MediaProbe id="runtime-attachment" />
       </CoordinatorHarness>
     );
@@ -431,30 +432,42 @@ describe('TopicBodyMediaCoordinator', () => {
     expect(view.getAllByText('idle')).toHaveLength(4);
   });
 
-  it('releases a running slot after a request is displayed and advances the next waiter', async () => {
-    const view = await render(
-      <CoordinatorHarness>
-        {Array.from({ length: 5 }, (_, index) => (
-          <MediaProbe id={`image-${index}`} key={index} />
-        ))}
+  it.each([false, true])('fills released slots in order and skips a busy identity (pause %s)', async (pause) => {
+    const tree = (paused = false) => (
+      <CoordinatorHarness paused={paused}>
+        {imageProbes(6)}
+        <MediaProbe id="image-2" probeKey="duplicate" />
+        <MediaProbe id="tail" />
+        <MediaProbe id="last" />
       </CoordinatorHarness>
     );
+    const view = await render(tree());
+    const status = (key: string) => view.getByTestId(`media-${key}`).props.children;
 
-    expect(view.getByTestId('media-image-4').props.children).toBe('idle');
+    expect(status('image-4')).toBe('idle');
     await fireEvent.press(view.getByLabelText('display-image-0'));
+    expect(status('image-4')).toBe('admitted');
+    expect(status('image-0')).toBe('admitted');
+    expect(status('image-5')).toBe('idle');
 
-    expect(view.getByTestId('media-image-4').props.children).toBe('admitted');
-    expect(view.getByTestId('media-image-0').props.children).toBe('admitted');
+    await fireEvent.press(view.getByLabelText('display-image-4'));
+    expect(status('image-5')).toBe('admitted');
+    expect(status('tail')).toBe('idle');
+    if (pause) await view.rerender(tree(true));
+    await fireEvent.press(view.getByLabelText('display-image-3'));
+    if (pause) {
+      expect(status('tail')).toBe('idle');
+      await view.rerender(tree());
+    }
+    expect(status('duplicate')).toBe('idle');
+    expect(status('tail')).toBe('admitted');
+    await fireEvent.press(view.getByLabelText('display-image-2'));
+    expect(status('duplicate')).toBe('admitted');
+    expect(status('last')).toBe('idle');
   });
 
   it('automatically retries one failed attempt without exceeding the running budget', async () => {
-    const view = await render(
-      <CoordinatorHarness>
-        {Array.from({ length: 5 }, (_, index) => (
-          <MediaProbe id={`image-${index}`} key={index} />
-        ))}
-      </CoordinatorHarness>
-    );
+    const view = await render(<CoordinatorHarness>{imageProbes(5)}</CoordinatorHarness>);
     const firstAttempt = view.getByTestId('attempt-image-0').props.children;
 
     await fireEvent.press(view.getByLabelText('error-image-0'));
@@ -544,12 +557,7 @@ describe('TopicBodyMediaCoordinator', () => {
     const onDiagnosticFinish = jest.fn((_aggregate: TopicBodyMediaAggregate) => undefined);
     const view = await render(
       <CoordinatorHarness
-        diagnosticSession={{
-          networkMediaCount: 1,
-          plannedRowCount: 1,
-          source: 'nodeseek',
-          topicRef: 'topic-runtime-restart'
-        }}
+        diagnosticSession={probeSession('topic-runtime-restart')}
         onDiagnosticFinish={onDiagnosticFinish}
       >
         <MediaProbe id="runtime-image" />
@@ -675,13 +683,7 @@ describe('TopicBodyMediaCoordinator', () => {
     jest.useFakeTimers();
     let timeoutSpy: jest.SpiedFunction<typeof setTimeout> | undefined;
     try {
-      const descriptors = (
-        <>
-          {Array.from({ length: 5 }, (_, index) => (
-            <MediaProbe id={`image-${index}`} key={index} />
-          ))}
-        </>
-      );
+      const descriptors = <>{imageProbes(5)}</>;
       const view = await render(<CoordinatorHarness paused>{descriptors}</CoordinatorHarness>);
       timeoutSpy = jest.spyOn(global, 'setTimeout');
       await view.rerender(<CoordinatorHarness>{descriptors}</CoordinatorHarness>);
@@ -714,11 +716,7 @@ describe('TopicBodyMediaCoordinator', () => {
     jest.useFakeTimers();
     jest.setSystemTime(0);
     try {
-      const view = await render(
-        <CoordinatorHarness>
-          <MediaProbe id="progressing" />
-        </CoordinatorHarness>
-      );
+      const view = await render(singleProbe('progressing'));
 
       await act(() => jest.advanceTimersByTime(20_000));
       await fireEvent.press(view.getByLabelText('progress-progressing'));
@@ -779,11 +777,7 @@ describe('TopicBodyMediaCoordinator', () => {
     jest.useFakeTimers();
     jest.setSystemTime(0);
     try {
-      const view = await render(
-        <CoordinatorHarness>
-          <MediaProbe id="duplicate-progress" />
-        </CoordinatorHarness>
-      );
+      const view = await render(singleProbe('duplicate-progress'));
 
       const firstAttempt = view.getByTestId('attempt-duplicate-progress').props.children;
       await act(() => jest.advanceTimersByTime(20_000));
@@ -802,9 +796,7 @@ describe('TopicBodyMediaCoordinator', () => {
   it('does not issue new permits while paused and cancels only unfinished sources while inactive', async () => {
     const probes = (active: boolean, paused: boolean) => (
       <CoordinatorHarness active={active} paused={paused}>
-        {Array.from({ length: 5 }, (_, index) => (
-          <MediaProbe id={`image-${index}`} key={index} />
-        ))}
+        {imageProbes(5)}
       </CoordinatorHarness>
     );
     const view = await render(probes(true, true));
@@ -920,11 +912,7 @@ describe('TopicBodyMediaCoordinator', () => {
   });
 
   it('allows only one explicit retry for a failed request in the topic session', async () => {
-    const view = await render(
-      <CoordinatorHarness>
-        <MediaProbe id="retryable" />
-      </CoordinatorHarness>
-    );
+    const view = await render(singleProbe('retryable'));
     const firstAttempt = view.getByTestId('attempt-retryable').props.children;
 
     await fireEvent.press(view.getByLabelText('error-retryable'));
@@ -1126,11 +1114,7 @@ describe('TopicBodyMediaCoordinator', () => {
   });
 
   it('re-enters the bounded retry lifecycle when displayed video or image later errors', async () => {
-    const view = await render(
-      <CoordinatorHarness>
-        <MediaProbe id="late-error" />
-      </CoordinatorHarness>
-    );
+    const view = await render(singleProbe('late-error'));
     await fireEvent.press(view.getByLabelText('display-late-error'));
     const displayedAttempt = view.getByTestId('attempt-late-error').props.children;
 
@@ -1259,15 +1243,7 @@ describe('TopicBodyMediaCoordinator', () => {
   it('records only the first finite first-row elapsed time for the route session', async () => {
     const onDiagnosticFinish = jest.fn<void, [TopicBodyMediaAggregate]>();
     const view = await render(
-      <CoordinatorHarness
-        diagnosticSession={{
-          networkMediaCount: 1,
-          plannedRowCount: 1,
-          source: 'nodeseek',
-          topicRef: 'topic-first-row'
-        }}
-        onDiagnosticFinish={onDiagnosticFinish}
-      >
+      <CoordinatorHarness diagnosticSession={probeSession('topic-first-row')} onDiagnosticFinish={onDiagnosticFinish}>
         <FirstRowMarkerProbe />
       </CoordinatorHarness>
     );
@@ -1363,15 +1339,7 @@ describe('TopicBodyMediaCoordinator', () => {
       throw new Error('diagnostic writer unavailable');
     });
     const view = await render(
-      <CoordinatorHarness
-        diagnosticSession={{
-          networkMediaCount: 1,
-          plannedRowCount: 1,
-          source: 'nodeseek',
-          topicRef: 'topic-opaque-1'
-        }}
-        onDiagnosticFinish={onDiagnosticFinish}
-      >
+      <CoordinatorHarness diagnosticSession={probeSession('topic-opaque-1')} onDiagnosticFinish={onDiagnosticFinish}>
         <PassiveMediaProbe id="image" />
       </CoordinatorHarness>
     );

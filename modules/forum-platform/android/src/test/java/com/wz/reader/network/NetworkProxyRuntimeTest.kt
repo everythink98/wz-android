@@ -1,5 +1,6 @@
 package com.wz.reader
 
+import java.io.BufferedReader
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -15,6 +16,7 @@ import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -250,6 +252,10 @@ class NetworkProxyRuntimeTest {
     }
   }
 
+  private fun loopbackDns() = object : okhttp3.Dns {
+    override fun lookup(hostname: String) = listOf(InetAddress.getByName("127.0.0.1"))
+  }
+
   @Test
   fun publicReadRetriesUseLatestClearanceWithoutAccountCookies() {
     for (source in listOf("linuxdo", "nodeseek")) {
@@ -342,9 +348,7 @@ class NetworkProxyRuntimeTest {
       }
       val reads = mutableListOf<String>()
       val client = OkHttpClient.Builder()
-        .dns(object : okhttp3.Dns {
-          override fun lookup(hostname: String) = listOf(InetAddress.getByName("127.0.0.1"))
-        })
+        .dns(loopbackDns())
         .cookieJar(JavaNetCookieJar(ReadOnlyWebViewCookieHandler(sourceForUri = { "nodeseek" }) {
           "session=account; cf_clearance=stale"
         }))
@@ -1043,38 +1047,66 @@ class NetworkProxyRuntimeTest {
     assertEquals(1, body.closeCount.get())
   }
 
+  private fun ExecutorService.executeAndSignal(done: CountDownLatch, task: () -> Unit) {
+    execute {
+      try {
+        task()
+      } finally {
+        done.countDown()
+      }
+    }
+  }
+
+  private fun ServerSocket.serveMediaRequests(
+    count: Int,
+    served: CountDownLatch,
+    respond: (Socket, Int) -> Unit
+  ): ExecutorService {
+    val executor = Executors.newSingleThreadExecutor()
+    executor.executeAndSignal(served) {
+      repeat(count) { index ->
+        accept().use { socket -> respond(socket, index) }
+      }
+    }
+    return executor
+  }
+
+  private fun readMediaHeaders(reader: BufferedReader): Map<String, String> {
+    val headers = mutableMapOf<String, String>()
+    while (true) {
+      val line = reader.readLine() ?: break
+      if (line.isEmpty()) break
+      val separator = line.indexOf(':')
+      if (separator > 0) {
+        headers[line.substring(0, separator).lowercase()] = line.substring(separator + 1).trim()
+      }
+    }
+    return headers
+  }
+
   @Test
   fun regTopic064OnlyCloudflareImageChallengesUseOneFallbackResponse() {
     val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
     val served = CountDownLatch(1)
-    val executor = Executors.newSingleThreadExecutor()
-    executor.execute {
-      try {
-        repeat(4) {
-          server.accept().use { socket ->
-            val reader = socket.getInputStream().bufferedReader()
-            val requestLine = reader.readLine().orEmpty()
-            while (!reader.readLine().isNullOrEmpty()) Unit
-            val path = requestLine.split(" ").getOrNull(1).orEmpty()
-            val status = if (path == "/rate") "429 Too Many Requests" else "403 Forbidden"
-            val challengeHeader = if (path == "/challenge" || path == "/write") {
-              "Cf-Mitigated: challenge\r\n"
-            } else {
-              ""
-            }
-            socket.getOutputStream().apply {
-              write(
-                (
-                  "HTTP/1.1 $status\r\n${challengeHeader}Content-Type: text/html\r\n" +
-                    "Content-Length: 0\r\nConnection: close\r\n\r\n"
-                ).toByteArray(Charsets.US_ASCII)
-              )
-              flush()
-            }
-          }
-        }
-      } finally {
-        served.countDown()
+    val executor = server.serveMediaRequests(4, served) { socket, _ ->
+      val reader = socket.getInputStream().bufferedReader()
+      val requestLine = reader.readLine().orEmpty()
+      while (!reader.readLine().isNullOrEmpty()) Unit
+      val path = requestLine.split(" ").getOrNull(1).orEmpty()
+      val status = if (path == "/rate") "429 Too Many Requests" else "403 Forbidden"
+      val challengeHeader = if (path == "/challenge" || path == "/write") {
+        "Cf-Mitigated: challenge\r\n"
+      } else {
+        ""
+      }
+      socket.getOutputStream().apply {
+        write(
+          (
+            "HTTP/1.1 $status\r\n${challengeHeader}Content-Type: text/html\r\n" +
+              "Content-Length: 0\r\nConnection: close\r\n\r\n"
+          ).toByteArray(Charsets.US_ASCII)
+        )
+        flush()
       }
     }
     val fallbackCount = AtomicInteger()
@@ -1149,31 +1181,14 @@ class NetworkProxyRuntimeTest {
     val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
     val receivedHeaders = mutableListOf<Map<String, String>>()
     val served = CountDownLatch(1)
-    val executor = Executors.newSingleThreadExecutor()
-    executor.execute {
-      try {
-        repeat(3) {
-          server.accept().use { socket ->
-            val reader = socket.getInputStream().bufferedReader()
-            reader.readLine()
-            val headers = mutableMapOf<String, String>()
-            while (true) {
-              val line = reader.readLine() ?: break
-              if (line.isEmpty()) break
-              val separator = line.indexOf(':')
-              if (separator > 0) {
-                headers[line.substring(0, separator).lowercase()] = line.substring(separator + 1).trim()
-              }
-            }
-            receivedHeaders.add(headers)
-            socket.getOutputStream().apply {
-              write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
-              flush()
-            }
-          }
-        }
-      } finally {
-        served.countDown()
+    val executor = server.serveMediaRequests(3, served) { socket, _ ->
+      val reader = socket.getInputStream().bufferedReader()
+      reader.readLine()
+      val headers = readMediaHeaders(reader)
+      receivedHeaders.add(headers)
+      socket.getOutputStream().apply {
+        write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+        flush()
       }
     }
     val sourceForUri: (java.net.URI) -> String? = { uri ->
@@ -1185,9 +1200,7 @@ class NetworkProxyRuntimeTest {
       "session=live"
     }
     val client = OkHttpClient.Builder()
-      .dns(object : okhttp3.Dns {
-        override fun lookup(hostname: String) = listOf(InetAddress.getByName("127.0.0.1"))
-      })
+      .dns(loopbackDns())
       .cookieJar(JavaNetCookieJar(handler))
       .addInterceptor(ForumMediaRequestInterceptor(sourceForUrl = { sourceForUri(java.net.URI("https", it.host, null, null)) }, defaultUserAgent = {
         defaultReads.incrementAndGet()
@@ -1260,36 +1273,19 @@ class NetworkProxyRuntimeTest {
     val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
     val requests = mutableListOf<Triple<String, String?, String?>>()
     val served = CountDownLatch(1)
-    val executor = Executors.newSingleThreadExecutor()
-    executor.execute {
-      try {
-        repeat(3) {
-          server.accept().use { socket ->
-            val reader = socket.getInputStream().bufferedReader()
-            val path = reader.readLine().split(" ")[1]
-            val headers = mutableMapOf<String, String>()
-            while (true) {
-              val line = reader.readLine() ?: break
-              if (line.isEmpty()) break
-              val separator = line.indexOf(':')
-              if (separator > 0) {
-                headers[line.substring(0, separator).lowercase()] = line.substring(separator + 1).trim()
-              }
-            }
-            requests.add(Triple(path, headers[FORUM_MEDIA_SOURCE_HEADER.lowercase()], headers["cookie"]))
-            val response = when (path) {
-              "/start" -> "HTTP/1.1 302 Found\r\nLocation: http://external.test:${server.localPort}/away\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-              "/away" -> "HTTP/1.1 302 Found\r\nLocation: http://same.test:${server.localPort}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-              else -> "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            }
-            socket.getOutputStream().apply {
-              write(response.toByteArray(Charsets.US_ASCII))
-              flush()
-            }
-          }
-        }
-      } finally {
-        served.countDown()
+    val executor = server.serveMediaRequests(3, served) { socket, _ ->
+      val reader = socket.getInputStream().bufferedReader()
+      val path = reader.readLine().split(" ")[1]
+      val headers = readMediaHeaders(reader)
+      requests.add(Triple(path, headers[FORUM_MEDIA_SOURCE_HEADER.lowercase()], headers["cookie"]))
+      val response = when (path) {
+        "/start" -> "HTTP/1.1 302 Found\r\nLocation: http://external.test:${server.localPort}/away\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "/away" -> "HTTP/1.1 302 Found\r\nLocation: http://same.test:${server.localPort}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        else -> "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+      }
+      socket.getOutputStream().apply {
+        write(response.toByteArray(Charsets.US_ASCII))
+        flush()
       }
     }
     val sourceForUri: (java.net.URI) -> String? = { uri ->
@@ -1301,9 +1297,7 @@ class NetworkProxyRuntimeTest {
       "session=live"
     }
     val client = OkHttpClient.Builder()
-      .dns(object : okhttp3.Dns {
-        override fun lookup(hostname: String) = listOf(InetAddress.getByName("127.0.0.1"))
-      })
+      .dns(loopbackDns())
       .cookieJar(JavaNetCookieJar(handler))
       .addInterceptor(ForumMediaRequestInterceptor(sourceForUrl = { sourceForUri(java.net.URI("https", it.host, null, null)) }, defaultUserAgent = { "provider-user-agent" }))
       .build()
@@ -1528,38 +1522,21 @@ class NetworkProxyRuntimeTest {
     val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
     val requests = mutableListOf<Pair<String, String?>>()
     val served = CountDownLatch(1)
-    val executor = Executors.newSingleThreadExecutor()
-    executor.execute {
-      try {
-        repeat(4) { index ->
-          server.accept().use { socket ->
-            val reader = socket.getInputStream().bufferedReader()
-            val path = reader.readLine().split(" ")[1]
-            val headers = mutableMapOf<String, String>()
-            while (true) {
-              val line = reader.readLine() ?: break
-              if (line.isEmpty()) break
-              val separator = line.indexOf(':')
-              if (separator > 0) {
-                headers[line.substring(0, separator).lowercase()] = line.substring(separator + 1).trim()
-              }
-            }
-            requests.add(path to headers["cookie"])
-            val body = "network-${index + 1}"
-            socket.getOutputStream().apply {
-              write((
-                "HTTP/1.1 200 OK\r\n" +
-                  "Cache-Control: public, max-age=3600\r\n" +
-                  "Content-Length: ${body.toByteArray().size}\r\n" +
-                  "Connection: close\r\n\r\n" +
-                  body
-              ).toByteArray(Charsets.US_ASCII))
-              flush()
-            }
-          }
-        }
-      } finally {
-        served.countDown()
+    val executor = server.serveMediaRequests(4, served) { socket, index ->
+      val reader = socket.getInputStream().bufferedReader()
+      val path = reader.readLine().split(" ")[1]
+      val headers = readMediaHeaders(reader)
+      requests.add(path to headers["cookie"])
+      val body = "network-${index + 1}"
+      socket.getOutputStream().apply {
+        write((
+          "HTTP/1.1 200 OK\r\n" +
+            "Cache-Control: public, max-age=3600\r\n" +
+            "Content-Length: ${body.toByteArray().size}\r\n" +
+            "Connection: close\r\n\r\n" +
+            body
+        ).toByteArray(Charsets.US_ASCII))
+        flush()
       }
     }
     val sourceForUri: (java.net.URI) -> String? = { uri ->
@@ -1569,9 +1546,7 @@ class NetworkProxyRuntimeTest {
     val cache = Cache(cacheDirectory, 1024L * 1024L)
     val handler = ReadOnlyWebViewCookieHandler(sourceForUri = sourceForUri) { "session=live" }
     val client = OkHttpClient.Builder()
-      .dns(object : okhttp3.Dns {
-        override fun lookup(hostname: String) = listOf(InetAddress.getByName("127.0.0.1"))
-      })
+      .dns(loopbackDns())
       .cache(cache)
       .cookieJar(JavaNetCookieJar(handler))
       .addInterceptor(ForumMediaRequestInterceptor(sourceForUrl = { sourceForUri(java.net.URI("https", it.host, null, null)) }, defaultUserAgent = { "provider-user-agent" }))
@@ -1791,6 +1766,13 @@ class NetworkProxyRuntimeTest {
     assertEquals(1, reapplied.interceptors.count { it is ForumMediaRequestInterceptor })
   }
 
+  private fun markedRead(url: String, source: String, cancelClass: String): Request =
+    Request.Builder()
+      .url(url)
+      .header(FORUM_READ_SOURCE_HEADER, source)
+      .header(FORUM_READ_CANCEL_CLASS_HEADER, cancelClass)
+      .build()
+
   @Test
   fun regProxy012CancelsOnlyExplicitlyOwnedReadRequests() {
     val media = Request.Builder().url("https://cdn.example.invalid/first.png")
@@ -1834,32 +1816,20 @@ class NetworkProxyRuntimeTest {
       assertFalse(
         isForumReadChannelRequest(
           "nodeseek",
-          Request.Builder()
-            .url("https://www.nodeseek.com/api/account/status")
-            .header(FORUM_READ_SOURCE_HEADER, "nodeseek")
-            .header(FORUM_READ_CANCEL_CLASS_HEADER, cancelClass)
-            .build()
+          markedRead("https://www.nodeseek.com/api/account/status", "nodeseek", cancelClass)
         )
       )
     }
     assertFalse(
       isForumReadChannelRequest(
         "nodeseek",
-        Request.Builder()
-          .url("https://linux.do/latest.json")
-          .header(FORUM_READ_SOURCE_HEADER, "linuxdo")
-          .header(FORUM_READ_CANCEL_CLASS_HEADER, "content")
-          .build()
+        markedRead("https://linux.do/latest.json", "linuxdo", "content")
       )
     )
     assertTrue(
       isForumReadChannelRequest(
         "nodeseek",
-        Request.Builder()
-          .url("https://www.nodeseek.com/post-1-1")
-          .header(FORUM_READ_SOURCE_HEADER, "nodeseek")
-          .header(FORUM_READ_CANCEL_CLASS_HEADER, "content")
-          .build()
+        markedRead("https://www.nodeseek.com/post-1-1", "nodeseek", "content")
       )
     )
     assertTrue(
@@ -1899,11 +1869,7 @@ class NetworkProxyRuntimeTest {
 
     listOf("content", "health").forEach { cancelClass ->
       client.newCall(
-        Request.Builder()
-          .url("https://www.nodeseek.com/" + cancelClass)
-          .header(FORUM_READ_SOURCE_HEADER, "nodeseek")
-          .header(FORUM_READ_CANCEL_CLASS_HEADER, cancelClass)
-          .build()
+        markedRead("https://www.nodeseek.com/" + cancelClass, "nodeseek", cancelClass)
       ).execute().close()
     }
 
@@ -2281,6 +2247,24 @@ class NetworkProxyRuntimeTest {
     }
   }
 
+  private fun OkHttpClient.Builder.holdResponse(started: CountDownLatch, release: CountDownLatch) =
+    addInterceptor { chain ->
+      started.countDown()
+      release.await(5, TimeUnit.SECONDS)
+      responseFor(chain.request())
+    }
+
+  private fun completionCallback(completed: CountDownLatch) = object : Callback {
+    override fun onFailure(call: Call, error: IOException) {
+      completed.countDown()
+    }
+
+    override fun onResponse(call: Call, response: Response) {
+      response.close()
+      completed.countDown()
+    }
+  }
+
   @Test
   fun regProxy010PublishesFreshRuntimeBeforeCanceledOldCallReleases() {
     val expectedGeneration = NetworkProxyRuntime.currentReadNetworkGeneration()
@@ -2294,33 +2278,17 @@ class NetworkProxyRuntimeTest {
     val release = CountDownLatch(1)
     val completed = CountDownLatch(6)
     val forumClient = NetworkProxyRuntime.configureManagedClient(OkHttpClient.Builder())
-      .addInterceptor { chain ->
-        started.countDown()
-        release.await(5, TimeUnit.SECONDS)
-        responseFor(chain.request())
-      }
+      .holdResponse(started, release)
       .build()
     val activeMediaClient = NetworkProxyRuntime.configureMediaClient(OkHttpClient.Builder())
-      .addInterceptor { chain ->
-        started.countDown()
-        release.await(5, TimeUnit.SECONDS)
-        responseFor(chain.request())
-      }
+      .holdResponse(started, release)
       .build()
     val calls = listOf(
       forumClient.newCall(
-        Request.Builder()
-          .url("https://www.nodeseek.com/running")
-          .header(FORUM_READ_SOURCE_HEADER, "nodeseek")
-          .header(FORUM_READ_CANCEL_CLASS_HEADER, "content")
-          .build()
+        markedRead("https://www.nodeseek.com/running", "nodeseek", "content")
       ),
       forumClient.newCall(
-        Request.Builder()
-          .url("https://www.nodeseek.com/queued")
-          .header(FORUM_READ_SOURCE_HEADER, "nodeseek")
-          .header(FORUM_READ_CANCEL_CLASS_HEADER, "content")
-          .build()
+        markedRead("https://www.nodeseek.com/queued", "nodeseek", "content")
       ),
       activeMediaClient.newCall(
         Request.Builder()
@@ -2337,23 +2305,10 @@ class NetworkProxyRuntimeTest {
       ),
       forumClient.newCall(Request.Builder().url("https://linux.do/unrelated").build()),
       forumClient.newCall(
-        Request.Builder()
-          .url("https://www.nodeseek.com/api/account/status")
-          .header(FORUM_READ_SOURCE_HEADER, "nodeseek")
-          .header(FORUM_READ_CANCEL_CLASS_HEADER, "health")
-          .build()
+        markedRead("https://www.nodeseek.com/api/account/status", "nodeseek", "health")
       )
     )
-    val callback = object : Callback {
-      override fun onFailure(call: Call, error: IOException) {
-        completed.countDown()
-      }
-
-      override fun onResponse(call: Call, response: Response) {
-        response.close()
-        completed.countDown()
-      }
-    }
+    val callback = completionCallback(completed)
 
     try {
       dispatcher.maxRequests = 3
@@ -2444,11 +2399,7 @@ class NetworkProxyRuntimeTest {
     val started = CountDownLatch(1)
     val release = CountDownLatch(1)
     val mediaClient = NetworkProxyRuntime.configureMediaClient(OkHttpClient.Builder())
-      .addInterceptor { chain ->
-        started.countDown()
-        release.await(5, TimeUnit.SECONDS)
-        responseFor(chain.request())
-      }
+      .holdResponse(started, release)
       .build()
     val oldDispatcher = mediaClient.dispatcher
     val completed = CountDownLatch(1)
@@ -2462,16 +2413,7 @@ class NetworkProxyRuntimeTest {
     )
     assertTrue(NetworkProxyRuntime.retainReadNetworkGeneration(expectedGeneration).retained)
     try {
-      videoCall.enqueue(object : Callback {
-        override fun onFailure(call: Call, error: IOException) {
-          completed.countDown()
-        }
-
-        override fun onResponse(call: Call, response: Response) {
-          response.close()
-          completed.countDown()
-        }
-      })
+      videoCall.enqueue(completionCallback(completed))
       assertTrue(started.await(5, TimeUnit.SECONDS))
 
       val recovery = NetworkProxyRuntime.recoverForumReadChannel("nodeseek", expectedGeneration)
@@ -3489,6 +3431,31 @@ class NetworkProxyRuntimeTest {
     }
   }
 
+  private fun answerConnect(accepted: Socket, status: String): BufferedReader {
+    val reader = accepted.getInputStream().bufferedReader()
+    while (!reader.readLine().isNullOrEmpty()) {
+    }
+    accepted.getOutputStream().apply {
+      write("HTTP/1.1 $status\r\n\r\n".toByteArray())
+      flush()
+    }
+    return reader
+  }
+
+  private fun signalTunnelClose(reader: BufferedReader, upstreamClosed: CountDownLatch) {
+    try {
+      if (reader.read() == -1) {
+        upstreamClosed.countDown()
+      }
+    } catch (_: SocketException) {
+      upstreamClosed.countDown()
+    }
+  }
+
+  private fun httpRelay(listener: ServerSocket) = LocalNetworkProxyServer(
+    NetworkProxyProfile("http", "127.0.0.1", listener.localPort, null, null)
+  )
+
   @Test
   fun stopClosesUpstreamSocketsForEstablishedTunnels() {
     val upstreamListener = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
@@ -3499,27 +3466,13 @@ class NetworkProxyRuntimeTest {
       val accepted = upstreamListener.accept()
       upstreamSocket.set(accepted)
       try {
-        val reader = accepted.getInputStream().bufferedReader()
-        while (!reader.readLine().isNullOrEmpty()) {
-        }
-        accepted.getOutputStream().apply {
-          write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray())
-          flush()
-        }
-        try {
-          if (reader.read() == -1) {
-            upstreamClosed.countDown()
-          }
-        } catch (_: SocketException) {
-          upstreamClosed.countDown()
-        }
+        val reader = answerConnect(accepted, "200 Connection Established")
+        signalTunnelClose(reader, upstreamClosed)
       } finally {
         accepted.close()
       }
     }
-    val server = LocalNetworkProxyServer(
-      NetworkProxyProfile("http", "127.0.0.1", upstreamListener.localPort, null, null)
-    )
+    val server = httpRelay(upstreamListener)
     server.start()
     val client = Socket("127.0.0.1", server.port)
     try {
@@ -3553,28 +3506,14 @@ class NetworkProxyRuntimeTest {
     upstreamExecutor.execute {
       val accepted = upstreamListener.accept()
       try {
-        val reader = accepted.getInputStream().bufferedReader()
-        while (!reader.readLine().isNullOrEmpty()) {
-        }
-        accepted.getOutputStream().apply {
-          write("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n".toByteArray())
-          flush()
-        }
+        val reader = answerConnect(accepted, "407 Proxy Authentication Required")
         accepted.shutdownOutput()
-        try {
-          if (reader.read() == -1) {
-            upstreamClosed.countDown()
-          }
-        } catch (_: SocketException) {
-          upstreamClosed.countDown()
-        }
+        signalTunnelClose(reader, upstreamClosed)
       } finally {
         accepted.close()
       }
     }
-    val probe = LocalNetworkProxyServer(
-      NetworkProxyProfile("http", "127.0.0.1", upstreamListener.localPort, null, null)
-    )
+    val probe = httpRelay(upstreamListener)
     try {
       probe.start()
       Socket("127.0.0.1", probe.port).use { client ->
@@ -3743,9 +3682,7 @@ class NetworkProxyRuntimeTest {
         }
       }
     }
-    val server = LocalNetworkProxyServer(
-      NetworkProxyProfile("http", "127.0.0.1", upstreamListener.localPort, null, null)
-    )
+    val server = httpRelay(upstreamListener)
     server.start()
     try {
       Socket("127.0.0.1", server.port).use { client ->
@@ -3813,9 +3750,7 @@ class NetworkProxyRuntimeTest {
         }
       }
     }
-    val server = LocalNetworkProxyServer(
-      NetworkProxyProfile("http", "127.0.0.1", upstreamListener.localPort, null, null)
-    )
+    val server = httpRelay(upstreamListener)
     server.start()
     val client = Socket("127.0.0.1", server.port)
     try {
@@ -3877,9 +3812,7 @@ class NetworkProxyRuntimeTest {
           }
         }
       }
-      val server = LocalNetworkProxyServer(
-        NetworkProxyProfile("http", "127.0.0.1", upstreamListener.localPort, null, null)
-      )
+      val server = httpRelay(upstreamListener)
       server.start()
       try {
         Socket("127.0.0.1", server.port).use { client ->
@@ -3919,13 +3852,7 @@ class NetworkProxyRuntimeTest {
     )
     val runner = Executors.newSingleThreadExecutor()
     val finished = CountDownLatch(1)
-    runner.execute {
-      try {
-        pipeBoth(left, right, copyExecutor, 10_000)
-      } finally {
-        finished.countDown()
-      }
-    }
+    runner.executeAndSignal(finished) { pipeBoth(left, right, copyExecutor, 10_000) }
     try {
       assertTrue("a rejected copy direction must release the tunnel", finished.await(2, TimeUnit.SECONDS))
       assertTrue("a rejected copy direction must close the client socket", left.isClosed)
@@ -3950,13 +3877,7 @@ class NetworkProxyRuntimeTest {
     val copyExecutor = Executors.newFixedThreadPool(2)
     val runner = Executors.newSingleThreadExecutor()
     val finished = CountDownLatch(1)
-    runner.execute {
-      try {
-        pipeBoth(left, right, copyExecutor, 100)
-      } finally {
-        finished.countDown()
-      }
-    }
+    runner.executeAndSignal(finished) { pipeBoth(left, right, copyExecutor, 100) }
     try {
       assertTrue("both copy directions must enter write", writesStarted.await(2, TimeUnit.SECONDS))
       assertTrue("blocked writes must not outlive the tunnel deadline", finished.await(2, TimeUnit.SECONDS))
@@ -3981,13 +3902,7 @@ class NetworkProxyRuntimeTest {
     val copyExecutor = Executors.newFixedThreadPool(2)
     val runner = Executors.newSingleThreadExecutor()
     val finished = CountDownLatch(1)
-    runner.execute {
-      try {
-        pipeBoth(left, right, copyExecutor, 400)
-      } finally {
-        finished.countDown()
-      }
-    }
+    runner.executeAndSignal(finished) { pipeBoth(left, right, copyExecutor, 400) }
     try {
       leftPeer.soTimeout = 2_000
       repeat(10) { value ->
@@ -4029,20 +3944,8 @@ class NetworkProxyRuntimeTest {
     upstreamExecutor.execute {
       upstreamListener.accept().use { accepted ->
         accepted.soTimeout = 2_000
-        val reader = accepted.getInputStream().bufferedReader()
-        while (!reader.readLine().isNullOrEmpty()) {
-        }
-        accepted.getOutputStream().apply {
-          write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray())
-          flush()
-        }
-        try {
-          if (reader.read() == -1) {
-            upstreamClosed.countDown()
-          }
-        } catch (_: SocketException) {
-          upstreamClosed.countDown()
-        }
+          val reader = answerConnect(accepted, "200 Connection Established")
+          signalTunnelClose(reader, upstreamClosed)
       }
     }
     val server = LocalNetworkProxyServer(
@@ -4373,16 +4276,14 @@ class NetworkProxyRuntimeTest {
 
   @Test
   fun singleShotUploadBlocks408And503RetriesAndPreservesOriginalHeaders() {
-    for (retryAfter in listOf(null, "0")) {
+    fun verifyRetryAfter(status: Int, retryAfter: String?, uploadFailure: () -> okhttp3.mockwebserver.MockResponse) {
       okhttp3.mockwebserver.MockWebServer().use { serverA ->
-        val response408 = okhttp3.mockwebserver.MockResponse().setResponseCode(408).setBody("timeout")
-        if (retryAfter != null) response408.setHeader("Retry-After", retryAfter)
-        serverA.enqueue(response408)
+        serverA.enqueue(uploadFailure())
         serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("unexpected-retry"))
 
         val client = managedUploadClient()
         val body = RepeatableMultipartUploadBody()
-        val uploadUrl = serverA.url("/upload-408")
+        val uploadUrl = serverA.url("/upload-$status")
         val request = Request.Builder()
           .url(uploadUrl)
           .header(UPLOAD_SINGLE_SHOT_HEADER, "1")
@@ -4391,7 +4292,7 @@ class NetworkProxyRuntimeTest {
 
         try {
           client.newCall(request).execute().use { response ->
-            assertEquals(408, response.code)
+            assertEquals(status, response.code)
             assertEquals(retryAfter, response.header("Retry-After"))
             assertEquals(uploadUrl, response.request.url)
           }
@@ -4405,17 +4306,18 @@ class NetworkProxyRuntimeTest {
         }
       }
 
-      // Belt-and-suspenders: even with a null request body, 408 Retry-After masking prevents retry and restores headers.
+      // Without a request body, masking Retry-After must still prevent a retry and restore the original header.
       okhttp3.mockwebserver.MockWebServer().use { serverA ->
-        val response408 = okhttp3.mockwebserver.MockResponse().setResponseCode(408)
-        if (retryAfter != null) response408.setHeader("Retry-After", retryAfter)
-        serverA.enqueue(response408)
+        val failure = okhttp3.mockwebserver.MockResponse().setResponseCode(status)
+        if (retryAfter != null) failure.setHeader("Retry-After", retryAfter)
+        serverA.enqueue(failure)
         serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200))
 
         val client = managedUploadClient()
-        val url = serverA.url("/null-body-408")
+        // Only the 408 case also checks the response URL.
+        val expectedUrl = if (status == 408) serverA.url("/null-body-408") else null
         val request = Request.Builder()
-          .url(url)
+          .url(expectedUrl ?: serverA.url("/null-body-503"))
           .header(UPLOAD_SINGLE_SHOT_HEADER, "1")
           .delete(null)
           .build()
@@ -4423,9 +4325,9 @@ class NetworkProxyRuntimeTest {
 
         try {
           client.newCall(request).execute().use { response ->
-            assertEquals(408, response.code)
+            assertEquals(status, response.code)
             assertEquals(retryAfter, response.header("Retry-After"))
-            assertEquals(url, response.request.url)
+            if (expectedUrl != null) assertEquals(expectedUrl, response.request.url)
           }
           assertEquals(1, serverA.requestCount)
         } finally {
@@ -4434,78 +4336,34 @@ class NetworkProxyRuntimeTest {
       }
     }
 
-    okhttp3.mockwebserver.MockWebServer().use { serverA ->
-      serverA.enqueue(
-        okhttp3.mockwebserver.MockResponse()
-          .setResponseCode(503)
-          .setHeader("Retry-After", "0")
-          .setBody("unavailable")
-      )
-      serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("unexpected-retry"))
-
-      val client = managedUploadClient()
-      val body = RepeatableMultipartUploadBody()
-      val uploadUrl = serverA.url("/upload-503")
-      val request = Request.Builder()
-        .url(uploadUrl)
-        .header(UPLOAD_SINGLE_SHOT_HEADER, "1")
-        .post(body)
-        .build()
-
-      try {
-        client.newCall(request).execute().use { response ->
-          assertEquals(503, response.code)
-          assertEquals("0", response.header("Retry-After"))
-          assertEquals(uploadUrl, response.request.url)
-        }
-        assertEquals(1, serverA.requestCount)
-        val recorded = requireNotNull(serverA.takeRequest(2, TimeUnit.SECONDS))
-        assertEquals("POST", recorded.method)
-        assertTrue(recorded.headers.names().none { it.equals(UPLOAD_SINGLE_SHOT_HEADER, ignoreCase = true) })
-        assertEquals(1, body.writeCount.get())
-      } finally {
-        client.connectionPool.evictAll()
+    for (retryAfter in listOf(null, "0")) {
+      verifyRetryAfter(408, retryAfter) {
+        val failure = okhttp3.mockwebserver.MockResponse().setResponseCode(408).setBody("timeout")
+        if (retryAfter != null) failure.setHeader("Retry-After", retryAfter)
+        failure
       }
     }
-
-    // Belt-and-suspenders: 503 + Retry-After: 0 with null request body also stays single-shot and restores Retry-After.
-    okhttp3.mockwebserver.MockWebServer().use { serverA ->
-      serverA.enqueue(
-        okhttp3.mockwebserver.MockResponse()
-          .setResponseCode(503)
-          .setHeader("Retry-After", "0")
-      )
-      serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200))
-
-      val client = managedUploadClient()
-      val request = Request.Builder()
-        .url(serverA.url("/null-body-503"))
-        .header(UPLOAD_SINGLE_SHOT_HEADER, "1")
-        .delete(null)
-        .build()
-      assertNull(request.body)
-
-      try {
-        client.newCall(request).execute().use { response ->
-          assertEquals(503, response.code)
-          assertEquals("0", response.header("Retry-After"))
-        }
-        assertEquals(1, serverA.requestCount)
-      } finally {
-        client.connectionPool.evictAll()
-      }
+    verifyRetryAfter(503, "0") {
+      okhttp3.mockwebserver.MockResponse()
+        .setResponseCode(503)
+        .setHeader("Retry-After", "0")
+        .setBody("unavailable")
     }
+  }
+
+  private fun enqueueWarmupAndDrop(serverA: okhttp3.mockwebserver.MockWebServer, retryBody: String) {
+    serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("warm"))
+    serverA.enqueue(
+      okhttp3.mockwebserver.MockResponse()
+        .setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_AFTER_REQUEST)
+    )
+    serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody(retryBody))
   }
 
   @Test
   fun singleShotUploadDoesNotRetryKeepAlivePostReceiveTcpDrop() {
     okhttp3.mockwebserver.MockWebServer().use { serverA ->
-      serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("warm"))
-      serverA.enqueue(
-        okhttp3.mockwebserver.MockResponse()
-          .setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_AFTER_REQUEST)
-      )
-      serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("unexpected-retry"))
+      enqueueWarmupAndDrop(serverA, retryBody = "unexpected-retry")
 
       val client = managedUploadClient {
         retryOnConnectionFailure(true)
@@ -4557,12 +4415,7 @@ class NetworkProxyRuntimeTest {
     // keep-alive drop), SingleShotUploadNetworkGuard still hard-fuses attempt 2 with ProtocolException
     // before any second wire exchange reaches Server A.
     okhttp3.mockwebserver.MockWebServer().use { serverA ->
-      serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("warm"))
-      serverA.enqueue(
-        okhttp3.mockwebserver.MockResponse()
-          .setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_AFTER_REQUEST)
-      )
-      serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("unexpected-retry"))
+      enqueueWarmupAndDrop(serverA, retryBody = "unexpected-retry")
       val downstreamAttempts = AtomicInteger(0)
       val client = managedUploadClient {
         retryOnConnectionFailure(true)
@@ -4654,30 +4507,29 @@ class NetworkProxyRuntimeTest {
 
   @Test
   fun groupedNegativeControlsWithoutSingleShotHeaderDemonstrateOkHttpRetriesAndRedirects() {
-    // Group 1: 408 under default retryOnConnectionFailure(true) -> 2 POSTs; under false -> 1 POST.
-    for ((retryOnFailure, expectedPosts, expectedStatus) in listOf(
-      Triple(true, 2, 200),
-      Triple(false, 1, 408)
-    )) {
+    fun checkRetry(status: Int, retryOnFailure: Boolean, expectedPosts: Int, expectedStatus: Int) {
       okhttp3.mockwebserver.MockWebServer().use { serverA ->
-        serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(408))
+        val failure = okhttp3.mockwebserver.MockResponse().setResponseCode(status)
+        if (status == 503) failure.setHeader("Retry-After", "0")
+        serverA.enqueue(failure)
         serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("retried"))
         val client = managedUploadClient { retryOnConnectionFailure(retryOnFailure) }
         val body = RepeatableMultipartUploadBody()
         try {
           client.newCall(
             Request.Builder()
-              .url(serverA.url("/neg-408"))
+              .url(serverA.url("/neg-$status"))
               .post(body)
               .build()
           ).execute().use { response ->
             assertEquals(expectedStatus, response.code)
           }
-          assertEquals(
-            "408 with retryOnConnectionFailure=$retryOnFailure must send $expectedPosts POST(s)",
-            expectedPosts,
-            serverA.requestCount
-          )
+          val message = if (status == 408) {
+            "408 with retryOnConnectionFailure=$retryOnFailure must send $expectedPosts POST(s)"
+          } else {
+            "503 + Retry-After: 0 with retryOnConnectionFailure=$retryOnFailure must still send 2 POSTs"
+          }
+          assertEquals(message, expectedPosts, serverA.requestCount)
           assertEquals(expectedPosts, body.writeCount.get())
         } finally {
           client.connectionPool.evictAll()
@@ -4685,46 +4537,17 @@ class NetworkProxyRuntimeTest {
       }
     }
 
-    // Group 2: 503 + Retry-After: 0 -> 2 POSTs under BOTH retryOnConnectionFailure(true) and (false).
-    for (retryOnFailure in listOf(true, false)) {
-      okhttp3.mockwebserver.MockWebServer().use { serverA ->
-        serverA.enqueue(
-          okhttp3.mockwebserver.MockResponse()
-            .setResponseCode(503)
-            .setHeader("Retry-After", "0")
-        )
-        serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("retried"))
-        val client = managedUploadClient { retryOnConnectionFailure(retryOnFailure) }
-        val body = RepeatableMultipartUploadBody()
-        try {
-          client.newCall(
-            Request.Builder()
-              .url(serverA.url("/neg-503"))
-              .post(body)
-              .build()
-          ).execute().use { response ->
-            assertEquals(200, response.code)
-          }
-          assertEquals(
-            "503 + Retry-After: 0 with retryOnConnectionFailure=$retryOnFailure must still send 2 POSTs",
-            2,
-            serverA.requestCount
-          )
-          assertEquals(2, body.writeCount.get())
-        } finally {
-          client.connectionPool.evictAll()
-        }
-      }
-    }
+    // Group 1: 408 follows retryOnConnectionFailure.
+    checkRetry(408, retryOnFailure = true, expectedPosts = 2, expectedStatus = 200)
+    checkRetry(408, retryOnFailure = false, expectedPosts = 1, expectedStatus = 408)
+
+    // Group 2: 503 + Retry-After: 0 retries under both settings.
+    checkRetry(503, retryOnFailure = true, expectedPosts = 2, expectedStatus = 200)
+    checkRetry(503, retryOnFailure = false, expectedPosts = 2, expectedStatus = 200)
 
     // Group 3: keep-alive post-receive TCP drop without single-shot header retries and sends 2 POSTs.
     okhttp3.mockwebserver.MockWebServer().use { serverA ->
-      serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("warm"))
-      serverA.enqueue(
-        okhttp3.mockwebserver.MockResponse()
-          .setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_AFTER_REQUEST)
-      )
-      serverA.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("retried"))
+      enqueueWarmupAndDrop(serverA, retryBody = "retried")
       val client = managedUploadClient { retryOnConnectionFailure(true) }
       val body = RepeatableMultipartUploadBody()
       try {
@@ -4867,9 +4690,7 @@ class NetworkProxyRuntimeTest {
       val client = NetworkProxyRuntime.configureManagedClient(OkHttpClient.Builder())
         .cookieJar(okhttp3.CookieJar.NO_COOKIES)
         .eventListener(okhttp3.EventListener.NONE)
-        .dns(object : okhttp3.Dns {
-          override fun lookup(hostname: String) = listOf(InetAddress.getByName("127.0.0.1"))
-        })
+        .dns(loopbackDns())
         .connectTimeout(3, TimeUnit.SECONDS)
         .readTimeout(3, TimeUnit.SECONDS)
         .build()

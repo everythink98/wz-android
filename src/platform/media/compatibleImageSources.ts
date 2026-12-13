@@ -1,6 +1,6 @@
 import { fromByteArray } from 'base64-js';
 import { LRUCache } from 'lru-cache';
-import { decodeLooseBase64, decodeResponseUtf8 } from '@/platform/network/responseBytes';
+import { decodeLooseBase64, decodeResponseUtf8, decodeStandardBase64 } from '@/platform/network/responseBytes';
 import { hasNoStoreDirective, isSvgContentType, positiveHeaderNumber } from './imageResponseHeaders';
 import type { ImageURISource } from 'react-native';
 import { normalizeImagePreviewUrl } from './imageRequestSource';
@@ -232,15 +232,23 @@ async function loadCompatibleSvgArtifact(
   if (signal.aborted) {
     return null;
   }
+  const encoded = nativeDocument?.base64;
+  const standard = encoded && decodeStandardBase64(encoded);
   const document =
     nativeDocument === undefined
       ? await fetchCompatibleSvgBytes(uri, headers, options.fetcher || fetch, fetchTimeoutMs, signal)
-      : nativeDocument && { bytes: decodeLooseBase64(nativeDocument.base64), noStore: nativeDocument.noStore === true };
+      : nativeDocument && {
+          bytes: standard || decodeLooseBase64(nativeDocument.base64),
+          noStore: nativeDocument.noStore === true
+        };
   const bytes = document?.bytes;
   if (signal.aborted || !bytes || bytes.length > MAX_SVG_DOCUMENT_BYTES) {
     return null;
   }
-  const svgBase64 = fromByteArray(bytes);
+  // A padded final group may contain non-zero unused bits. Preserve canonical output for loose input.
+  const tail = bytes.length % 3;
+  const svgBase64 =
+    standard && (!tail || encoded.endsWith(fromByteArray(bytes.subarray(-tail)))) ? encoded : fromByteArray(bytes);
   const remainingMs = remainingCompatibleSvgTime(deadlineAt);
   if (signal.aborted || remainingMs <= 0) {
     return null;
@@ -467,22 +475,27 @@ function rememberCompatibleSvgArtifact(identity: string, artifact: CompatibleSvg
   else compatibleSvgArtifactCache.set(identity, artifact);
 }
 
+// Keep an unterminated tail intact without rescanning it from every opener.
 function isAnimatedSvg(svg: string) {
-  const animationSource = svg.replace(/<!--[\s\S]*?-->/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
+  const strip = (token: string, end: string) => (end ? '' : token);
+  const animationSource = svg.replace(/<!--[\s\S]*?(-->|$)/g, strip).replace(/\/\*[\s\S]*?(\*\/|$)/g, strip);
   if (/<(?:[A-Za-z_][\w.-]*:)?(?:animate(?:color|motion|transform)?|discard|set)(?=[\s/>])/i.test(animationSource)) {
     return true;
   }
-  const cssAnimation = /(?:^|[;{"'])\s*(?:-\w+-)?(animation(?:-name)?)\s*:\s*([^;}"']*)/gim;
+  const cssAnimation = /(?:^|[;{"'])[^\S\r\n\u2028\u2029]*(?:-\w+-)?(animation(?:-name)?)\s*:\s*([^;}"']*)/gim;
   for (const declaration of animationSource.matchAll(cssAnimation)) {
     const property = declaration[1].toLowerCase();
-    const value = declaration[2].trim().replace(/\s*!important\s*$/i, '');
+    const value = declaration[2].replace(/!important\s*$/i, '').trim();
     if (property.endsWith('-name')) {
       if (value.split(',').some((name) => !CSS_ANIMATION_NAME_RESET_TOKENS.has(name.trim().toLowerCase()))) {
         return true;
       }
       continue;
     }
-    const withoutTimingFunctions = value.replace(/\b(?:cubic-bezier|linear|scroll|steps|view)\([^)]*\)/gi, ' ');
+    const withoutTimingFunctions = value.replace(
+      /\b(?:cubic-bezier|linear|scroll|steps|view)\([^)]*(\)|$)/gi,
+      (token, end) => (end ? ' ' : token)
+    );
     const withoutNumbers = withoutTimingFunctions.replace(
       /(^|[\s,(])[-+]?(?:\d*\.)?\d+(?:e[-+]?\d+)?(?:ms|s)?(?=$|[\s,)])/gi,
       '$1'

@@ -24,26 +24,23 @@ export function normalizeYaohuoEmoji(value: unknown): YaohuoEmoji | null {
 
 export type YaohuoLineBreak = '\r\n' | '\r' | '\n';
 
+const lineBreaks = /\r\n?|\n/g;
+
+export function yaohuoLineBreaks(raw: string) {
+  return (raw.match(lineBreaks) ?? []) as YaohuoLineBreak[];
+}
+
 export function splitYaohuoLines(raw: string) {
-  const lines: string[] = [];
-  const breaks: YaohuoLineBreak[] = [];
-  let from = 0;
-  for (const match of raw.matchAll(/\r\n|\r|\n/g)) {
-    lines.push(raw.slice(from, match.index));
-    breaks.push(match[0] as YaohuoLineBreak);
-    from = match.index + match[0].length;
-  }
-  lines.push(raw.slice(from));
-  return { lines, breaks };
+  return { lines: raw.split(raw.includes('\r') ? lineBreaks : '\n'), breaks: yaohuoLineBreaks(raw) };
 }
 
 export function joinYaohuoLines(lines: readonly string[], breaks: readonly YaohuoLineBreak[]) {
-  return lines
-    .map((line, index) => {
-      const eol = breaks[index] ?? '';
-      return line + (line === '' && eol === '\n' && breaks[index - 1] === '\r' ? '\r\n' : eol);
-    })
-    .join('');
+  let raw = '';
+  lines.forEach((line, index) => {
+    const eol = breaks[index] ?? '';
+    raw += line + (line === '' && eol === '\n' && breaks[index - 1] === '\r' ? '\r\n' : eol);
+  });
+  return raw;
 }
 
 export function yaohuoMediaUrl(value: string, allowRelative = false) {
@@ -107,10 +104,11 @@ export function yaohuoUbbAtoms(raw: string): YaohuoUbbAtom[] {
       const src = yaohuoMediaUrl(image, true);
       if (src) atoms.push({ ...location, kind: 'image', src });
     } else if (video) {
-      const [value, cover, ...extra] = video.split('|');
+      const [value, cover, extra] = video.split('|', 3);
+      if (extra !== undefined) continue;
       const src = yaohuoMediaUrl(value ?? '');
       const poster = cover === undefined ? undefined : yaohuoMediaUrl(cover);
-      if (src && poster !== null && !extra.length) atoms.push({ ...location, kind: 'video', src, poster });
+      if (src && poster !== null) atoms.push({ ...location, kind: 'video', src, poster });
     } else if (id && nick?.trim()) {
       atoms.push({ ...location, kind: 'mention', id: id.replace(/^0+/, ''), nick });
     }

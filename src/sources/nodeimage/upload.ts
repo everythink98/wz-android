@@ -3,7 +3,7 @@ import {
   fetchWithTimeout,
   isDefinitiveHttpRejection,
   withUploadTransport,
-  type Fetcher,
+  type RequestOptions,
   type UploadProgressEvent
 } from '@/platform/network/request';
 import {
@@ -57,13 +57,10 @@ export async function uploadNodeSeekReplyImage({
   signal,
   onProgress,
   timeoutMs = 30_000
-}: {
+}: RequestOptions & {
   apiKey: string;
   file: NormalizedReplyImageAsset;
-  fetcher?: Fetcher;
-  signal?: AbortSignal;
   onProgress?: (event: UploadProgressEvent) => void;
-  timeoutMs?: number;
 }) {
   const cleanApiKey = apiKey.trim();
   if (!cleanApiKey) {

@@ -15,6 +15,7 @@ import {
   FORUM_VIDEO_TAG
 } from './contentTags';
 import {
+  createClosestElementLookup,
   escapeHtmlAttribute,
   escapeHtmlText,
   forumNodeText,
@@ -402,6 +403,14 @@ type FragmentMetrics = {
 
 type NodeMetrics = FragmentMetrics & { elementDepth: number };
 
+type AnalyzedNode = NodeMetrics & {
+  selectionUnits?: readonly ForumSelectionUnit[];
+  directive: TypedForumContentDirective | null;
+  containsSemantic: boolean;
+  containsTypedDirective: boolean;
+};
+type NodeAnalysis = Map<PlanningNode, AnalyzedNode>;
+
 function createForumContentMaterializationBudget(metrics: NodeMetrics | null, regionCount: number) {
   return { metrics, regionCount };
 }
@@ -435,10 +444,10 @@ function combinedFragmentReserve(left: HtmlFragmentReserve, right: HtmlFragmentR
 
 function fragmentFromMetrics(
   html: string,
-  metrics: NodeMetrics,
-  serializedChars = metrics.serializedChars,
-  selectionUnits?: readonly ForumSelectionUnit[]
+  metrics: AnalyzedNode,
+  serializedChars = metrics.serializedChars
 ): HtmlFragment {
+  const { selectionUnits } = metrics;
   return {
     domNodes: metrics.domNodes,
     html,
@@ -514,6 +523,15 @@ function isDiscourseImageCarousel(node: PlanningNode) {
   );
 }
 
+function mediaSourceCount<T>(node: T, tag: string, read: (node: T, name: string) => string) {
+  if (tag === FORUM_LINK_CARD_TAG) return Number(!!read(node, 'icon-src')) + Number(!!read(node, 'image-src'));
+  if (tag === FORUM_VIDEO_STICKER_TAG) return Number(!!read(node, 'src')) + Number(!!read(node, 'data-fallback-src'));
+  if (tag === FORUM_VIDEO_TAG) return Number(!!read(node, 'src')) + Number(!!read(node, 'poster'));
+  if (tag === FORUM_INLINE_IMAGE_TAG || tag === FORUM_AUDIO_TAG || tag === FORUM_STICKER_TAG)
+    return Number(!!read(node, 'src'));
+  return 0;
+}
+
 function ownMediaSlots(node: PlanningNode, tagName = nodeTagName(node)) {
   if (tagName === 'video') {
     const nestedSource = node.querySelector?.('source');
@@ -522,25 +540,8 @@ function ownMediaSlots(node: PlanningNode, tagName = nodeTagName(node)) {
       Number(Boolean(nodeAttribute(node, 'poster')))
     );
   }
-  if (tagName === 'img' || tagName === 'audio' || tagName === 'iframe') {
-    return 1;
-  }
-  if (tagName === FORUM_AUDIO_TAG) {
-    return Number(Boolean(nodeAttribute(node, 'src')));
-  }
-  if (tagName === FORUM_VIDEO_TAG) {
-    return Number(Boolean(nodeAttribute(node, 'src'))) + Number(Boolean(nodeAttribute(node, 'poster')));
-  }
-  if (tagName === FORUM_VIDEO_STICKER_TAG) {
-    return Number(Boolean(nodeAttribute(node, 'src'))) + Number(Boolean(nodeAttribute(node, 'data-fallback-src')));
-  }
-  if (tagName === FORUM_INLINE_IMAGE_TAG || tagName === FORUM_STICKER_TAG) {
-    return Number(Boolean(nodeAttribute(node, 'src')));
-  }
-  if (tagName === FORUM_LINK_CARD_TAG) {
-    return Number(Boolean(nodeAttribute(node, 'icon-src'))) + Number(Boolean(nodeAttribute(node, 'image-src')));
-  }
-  return 0;
+  if (tagName === 'img' || tagName === 'audio' || tagName === 'iframe') return 1;
+  return mediaSourceCount(node, tagName, nodeAttribute);
 }
 
 const FORUM_SELECTION_BLOCK_TAGS = new Set([
@@ -570,77 +571,57 @@ function selectionTextUnit(text: string): ForumSelectionUnit {
   return { atom: { kind: 'text', text: collapseForumSelectionWhitespace(text) }, kind: 'atom' };
 }
 
-function trailingCollapsedBreakIndex(
-  children: readonly PlanningNode[],
-  selectionUnits: WeakMap<object, readonly ForumSelectionUnit[]>
-) {
+function trailingCollapsedBreakIndex(children: readonly PlanningNode[], analysis: NodeAnalysis) {
   for (let index = children.length - 1; index >= 0; index -= 1) {
     const child = children[index];
     const tagName = nodeTagName(child);
     if (tagName) return tagName === 'br' ? index : -1;
     // A text leaf contributes at most one unit, already decoded and whitespace-normalized.
-    const unit = selectionUnits.get(child)?.[0];
+    const unit = analysis.get(child)?.selectionUnits?.[0];
     if (unit?.kind === 'atom' && unit.atom.kind === 'text' && unit.atom.text !== ' ') return -1;
   }
   return -1;
 }
 
-function forumSelectionOwnerFromAtoms(atoms: readonly ForumSelectionAtom[]): ForumSelectionOwner | null {
-  let text = '';
-  const tape: { at: number; id?: string; text: string }[] = [];
-  let hasContent = false;
-  let lastKind: 'break' | 'collapsedBreak' | 'media' | 'text' | null = null;
-  let previousCollapsibleRight = false;
-  for (const atom of atoms) {
-    if (atom.kind === 'break') {
-      previousCollapsibleRight = true;
-      if (atom.collapsed) {
-        lastKind = 'collapsedBreak';
-      } else {
-        text += '\n';
-        hasContent = true;
-        lastKind = 'break';
-      }
-    } else if (atom.kind === 'text') {
-      let next = atom.text;
-      if (next.startsWith(' ') && (!hasContent || previousCollapsibleRight)) next = next.slice(1);
-      text += next;
-      if (next) {
-        hasContent = true;
-        previousCollapsibleRight = next.endsWith(' ') || next.endsWith('\n');
-        lastKind = 'text';
-      }
-    } else if (atom.kind === 'media') {
-      tape.push({ at: text.length, ...(atom.id ? { id: atom.id } : {}), text: atom.text });
-      hasContent = true;
-      lastKind = 'media';
-      previousCollapsibleRight = false;
-    }
-  }
-  if (lastKind === 'break' && text.endsWith('\n')) text = text.slice(0, -1);
-  else if (lastKind === 'text' && text.endsWith(' ')) text = text.slice(0, -1);
-  return text ? { tape, text, trailing: [] } : null;
-}
-
 function completeForumSelectionUnits(units: readonly ForumSelectionUnit[]) {
   const completed: ForumSelectionUnit[] = [];
-  let inlineAtoms: ForumSelectionAtom[] = [];
-  const flush = () => {
-    if (!inlineAtoms.length) return;
-    const owner = forumSelectionOwnerFromAtoms(inlineAtoms);
-    if (owner) completed.push({ kind: 'owner', owner });
-    else inlineAtoms.forEach((atom) => completed.push({ atom, kind: 'atom' }));
-    inlineAtoms = [];
-  };
-  for (const unit of units) {
-    if (unit.kind !== 'atom' || unit.atom.kind === 'separator') {
-      flush();
-      completed.push(unit);
+  let start = 0;
+  let text = '';
+  let tape: { at: number; id?: string; text: string }[] = [];
+  let collapseSpace = true;
+  let trimEnd = false;
+  for (let i = 0; i <= units.length; i++) {
+    const unit = units[i];
+    if (unit?.kind !== 'atom' || unit.atom.kind === 'separator') {
+      if (trimEnd) text = text.slice(0, -1);
+      if (text) completed.push({ kind: 'owner', owner: { tape, text, trailing: [] } });
+      // Without text, keep the media and breaks for the surrounding block to place.
+      else for (let j = start; j < i; j++) completed.push(units[j]);
+      if (unit) completed.push(unit);
+      start = i + 1;
+      text = '';
+      tape = [];
+      collapseSpace = true;
+      trimEnd = false;
+      continue;
+    }
+    const { atom } = unit;
+    if (atom.kind === 'break') {
+      collapseSpace = true;
+      trimEnd = !atom.collapsed;
+      if (trimEnd) text += '\n';
+    } else if (atom.kind === 'text') {
+      const next: string = collapseSpace && atom.text.startsWith(' ') ? atom.text.slice(1) : atom.text;
+      if (!next) continue;
+      text += next;
+      trimEnd = next.endsWith(' ');
+      collapseSpace = trimEnd || next.endsWith('\n');
     } else {
-      inlineAtoms.push(unit.atom);
+      tape.push({ at: text.length, ...(atom.id ? { id: atom.id } : {}), text: atom.text });
+      collapseSpace = false;
+      trimEnd = false;
     }
   }
-  flush();
   return completed;
 }
 
@@ -657,7 +638,7 @@ function forumSelectionUnitsWithBlockBreak(units: readonly ForumSelectionUnit[])
 function analyzedForumSelectionUnits(
   node: PlanningNode,
   tagName: string,
-  selectionUnits: WeakMap<object, readonly ForumSelectionUnit[]>
+  analysis: NodeAnalysis
 ): readonly ForumSelectionUnit[] {
   if (!tagName) {
     const text = planningNodeText(node);
@@ -695,21 +676,21 @@ function analyzedForumSelectionUnits(
     if (ownMediaSlots(node, tagName)) return [media];
     return label ? [selectionTextUnit(label)] : [];
   }
-  const childUnits = collectChildSelectionUnits(node.childNodes || [], selectionUnits);
+  const childUnits = collectChildSelectionUnits(node.childNodes || [], analysis);
   return FORUM_SELECTION_BLOCK_TAGS.has(tagName) ? forumSelectionUnitsWithBlockBreak(childUnits) : childUnits;
 }
 
 function collectChildSelectionUnits(
   children: readonly PlanningNode[],
-  selectionUnits: WeakMap<object, readonly ForumSelectionUnit[]>
+  analysis: NodeAnalysis
 ): readonly ForumSelectionUnit[] {
   if (!children.length) return [];
-  const trailingBreakIndex = trailingCollapsedBreakIndex(children, selectionUnits);
-  if (children.length === 1 && trailingBreakIndex < 0) return selectionUnits.get(children[0]) || [];
+  const trailingBreakIndex = trailingCollapsedBreakIndex(children, analysis);
+  if (children.length === 1 && trailingBreakIndex < 0) return analysis.get(children[0])?.selectionUnits || [];
   const units: ForumSelectionUnit[] = [];
   const end = trailingBreakIndex < 0 ? children.length : trailingBreakIndex;
   for (let i = 0; i < end; i++) {
-    const child = selectionUnits.get(children[i]);
+    const child = analysis.get(children[i])?.selectionUnits;
     if (!child) continue;
     for (const unit of child) units.push(unit);
   }
@@ -722,54 +703,49 @@ function analyzeNodes(
   typedDirectiveFromNode: (node: PlanningNode, tagName: string) => TypedForumContentDirective | null
 ) {
   const isBlockCodeNode = createBlockCodeClassifier();
-  const metrics = new WeakMap<object, NodeMetrics>();
-  const typedDirectives = new WeakMap<object, TypedForumContentDirective>();
-  const selectionUnits = new WeakMap<object, readonly ForumSelectionUnit[]>();
-  const containsSemantic = new WeakSet<object>();
-  const containsTypedDirective = new WeakSet<object>();
+  const analysis: NodeAnalysis = new Map();
   for (const node of postorder) {
     const children = node.childNodes || [];
     const tagName = nodeTagName(node);
     const textChars = tagName ? 0 : node.toString().length;
-    const nodeMetrics = {
+    const directive = tagName || children.length ? typedDirectiveFromNode(node, tagName) : null;
+    const info: AnalyzedNode = {
       domNodes: 1,
       elementDepth: 0,
-      mediaSlots: ownMediaSlots(node, tagName),
+      mediaSlots: tagName ? ownMediaSlots(node, tagName) : 0,
       serializedChars: tagName ? tagName.length * 2 + String(node.rawAttrs || '').length + 5 : textChars,
-      textChars
+      textChars,
+      directive,
+      containsTypedDirective: Boolean(directive),
+      containsSemantic:
+        Boolean(directive) ||
+        tagName === 'pre' ||
+        (tagName === 'code' && isBlockCodeNode(node)) ||
+        tagName === 'table' ||
+        tagName === 'details' ||
+        tagName === 'blockquote' ||
+        tagName === 'ol' ||
+        tagName === 'ul' ||
+        tagName === FORUM_TERMINAL_REPORT_TAG ||
+        tagName === FORUM_TERMINAL_TAB_TAG ||
+        (tagName === 'div' && (isDiscourseImageCarousel(node) || isTerminalCodeNode(node))) ||
+        PLANNED_ISLAND_TAGS.has(tagName)
     };
-    for (const child of children) addNodeMetrics(nodeMetrics, metrics.get(child)!);
-    if (tagName) nodeMetrics.elementDepth++;
-    metrics.set(node, nodeMetrics);
+    // Postorder gives each parent all its children's metrics and directives in one pass.
+    for (const child of children) {
+      const childInfo = analysis.get(child)!;
+      addNodeMetrics(info, childInfo);
+      info.containsSemantic ||= childInfo.containsSemantic;
+      info.containsTypedDirective ||= childInfo.containsTypedDirective;
+    }
+    if (tagName) info.elementDepth++;
     // Deeper containers cannot be emitted; their eventual bounded fragments own selection text.
-    if (nodeMetrics.elementDepth <= MAX_PLANNED_ELEMENT_DEPTH) {
-      selectionUnits.set(node, analyzedForumSelectionUnits(node, tagName, selectionUnits));
+    if (info.elementDepth <= MAX_PLANNED_ELEMENT_DEPTH) {
+      info.selectionUnits = analyzedForumSelectionUnits(node, tagName, analysis);
     }
-    if (!tagName && !children.length) continue;
-    const typedDirective = typedDirectiveFromNode(node, tagName);
-    if (typedDirective) typedDirectives.set(node, typedDirective);
-    if (typedDirective || children.some((child) => containsTypedDirective.has(child))) {
-      containsTypedDirective.add(node);
-    }
-    if (
-      typedDirective ||
-      tagName === 'pre' ||
-      (tagName === 'code' && isBlockCodeNode(node)) ||
-      tagName === 'table' ||
-      tagName === 'details' ||
-      tagName === 'blockquote' ||
-      tagName === 'ol' ||
-      tagName === 'ul' ||
-      tagName === FORUM_TERMINAL_REPORT_TAG ||
-      tagName === FORUM_TERMINAL_TAB_TAG ||
-      (tagName === 'div' && (isDiscourseImageCarousel(node) || isTerminalCodeNode(node))) ||
-      PLANNED_ISLAND_TAGS.has(tagName) ||
-      children.some((child) => containsSemantic.has(child))
-    ) {
-      containsSemantic.add(node);
-    }
+    analysis.set(node, info);
   }
-  return { containsSemantic, containsTypedDirective, isBlockCodeNode, metrics, selectionUnits, typedDirectives };
+  return { byNode: analysis, isBlockCodeNode };
 }
 
 function fragmentFitsRow(metrics: FragmentMetrics, reserved: HtmlFragmentReserve = EMPTY_FRAGMENT_RESERVE) {
@@ -886,9 +862,8 @@ function safeTextSplitIndex(value: string, desiredIndex: number) {
   let index = Math.max(1, Math.min(desiredIndex, value.length));
   const lastEntityStart = value.lastIndexOf('&', index - 1);
   const lastEntityEnd = value.lastIndexOf(';', index - 1);
-  if (lastEntityStart > lastEntityEnd) {
-    const nextEntityEnd = value.indexOf(';', lastEntityStart + 1);
-    if (nextEntityEnd >= index && nextEntityEnd - lastEntityStart <= 64) index = lastEntityStart;
+  if (lastEntityStart > lastEntityEnd && value.slice(index, lastEntityStart + 65).includes(';')) {
+    index = lastEntityStart;
   }
   while (index > 0 && index < value.length) {
     if (/[\uD800-\uDBFF]/.test(value[index - 1]) && /[\uDC00-\uDFFF]/.test(value[index])) {
@@ -941,12 +916,13 @@ function textFragments(text: string): HtmlFragment[] {
 }
 
 function continuationRawAttrs(rawAttrs: string, index: number) {
-  if (index === 0) return rawAttrs;
-  return rawAttrs.replace(/(?:^|\s+)(?:id|name)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '').trim();
+  return index ? rawAttrsWithoutValue(rawAttrs, 'id|name') : rawAttrs;
 }
 
 function rawAttrsWithoutValue(rawAttrs: string, name: string) {
-  return rawAttrs.replace(new RegExp(`(?:^|\\s+)${name}\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s>]+)`, 'gi'), '').trim();
+  // Consume unrelated whitespace as one run instead of retrying at each space.
+  const attribute = new RegExp(`(?:^|\\s+)(?:${name})\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s>]+)|(\\s+)`, 'gi');
+  return rawAttrs.replace(attribute, '$1').trim();
 }
 
 function rawAttrsWithValue(rawAttrs: string, name: string, value: string) {
@@ -964,19 +940,34 @@ function stripCompilerOwnedAttributes(html: string, preserveNavigation = false) 
   if (!/data-(?:wz|forum-reply)-/i.test(html)) return html;
   return html.replace(/<[a-z][a-z0-9-]*\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, (tag) =>
     tag.replace(
-      /"[^"]*"|'[^']*'|\s+(data-(?:wz|forum-reply)-[^\s=/>]+)(?=[\s=/>])(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/gi,
+      /"[^"]*"|'[^']*'|\s+(data-(?:wz|forum-reply)-[^\s=/>]+)(?=[\s=/>])(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?|\s+/gi,
       (match, compilerOwnedName: string | undefined) =>
         compilerOwnedName && (!preserveNavigation || /^data-wz-/i.test(compilerOwnedName)) ? '' : match
     )
   );
 }
 
-function stripCompilerOwnedNodeAttributes(root: HTMLElement) {
-  root.querySelectorAll('*').forEach((node) => {
-    Object.keys(node.rawAttributes).forEach((name) => {
-      if (/^data-(?:wz|forum-reply)-/i.test(name)) node.removeAttribute(name);
-    });
-  });
+// Site callbacks may insert children under a void tag. Inspect the tree, not its serialized HTML.
+function indexContentElements(body: HTMLElement | null, stripOwned = false) {
+  const asides: HTMLElement[] = [];
+  let links = false;
+  let media = false;
+  const pending = body ? [...body.childNodes].reverse() : [];
+  while (pending.length) {
+    const node = pending.pop()!;
+    if (!(node instanceof HTMLElement)) continue;
+    for (let i = node.childNodes.length - 1; i >= 0; i--) pending.push(node.childNodes[i]);
+    const tag = nodeTagName(node);
+    if (tag === 'aside') asides.push(node);
+    if (tag === 'a') links = true;
+    if (tag === 'img' || tag === FORUM_STICKER_TAG || tag === FORUM_VIDEO_STICKER_TAG) media = true;
+    if (stripOwned && node.rawAttrs) {
+      for (const name of Object.keys(node.rawAttributes)) {
+        if (/^data-(?:wz|forum-reply)-/i.test(name)) node.removeAttribute(name);
+      }
+    }
+  }
+  return { asides, links, media: media || asides.length > 0 };
 }
 
 function elementHtmlWithChildren(node: unknown, childrenHtml: string, rawAttrsOverride?: string) {
@@ -991,12 +982,20 @@ function generatedWrapperAttributeReserve(tagName: string, orderedListValue?: nu
 }
 
 const FALLBACK_MEDIA_TAG_PATTERN = new RegExp(
-  `<(?:img|audio|video|iframe|${FORUM_AUDIO_TAG}|${FORUM_VIDEO_TAG}|${FORUM_VIDEO_STICKER_TAG}|${FORUM_INLINE_IMAGE_TAG}|${FORUM_STICKER_TAG}|${FORUM_LINK_CARD_TAG})(?![a-z0-9-])[^>]*>`,
+  `<(img|audio|video|iframe|${FORUM_AUDIO_TAG}|${FORUM_VIDEO_TAG}|${FORUM_VIDEO_STICKER_TAG}|${FORUM_INLINE_IMAGE_TAG}|${FORUM_STICKER_TAG}|${FORUM_LINK_CARD_TAG})(?![a-z0-9-])[^>]*>`,
   'gi'
 );
 
+// Callers use fixed attribute names, never values from the document.
+const fallbackAttributePatterns = new Map<string, RegExp>();
+
 function rawFallbackAttribute(tag: string, name: string) {
-  const match = tag.match(new RegExp(`\\b${name}\\s*=\\s*(?:(["'])(.*?)\\1|([^\\s>]+))`, 'i'));
+  let pattern = fallbackAttributePatterns.get(name);
+  if (!pattern) {
+    pattern = new RegExp(`\\b${name}\\s*=\\s*(?:(["'])(.*?)\\1|([^\\s>]+))`, 'i');
+    fallbackAttributePatterns.set(name, pattern);
+  }
+  const match = pattern.exec(tag);
   const raw = match?.[2] ?? match?.[3] ?? '';
   return raw.includes('&') ? decodeHTMLAttribute(raw) : raw;
 }
@@ -1005,29 +1004,11 @@ function fallbackAttribute(tag: string, name: string) {
   return rawFallbackAttribute(tag, name).trim();
 }
 
-function fallbackMediaSlots(tag: string) {
-  const tagName = tag.match(/^<\s*([a-z][a-z0-9-]*)/i)?.[1]?.toLowerCase() || '';
-  if (tagName === 'video') {
-    return 1 + Number(Boolean(fallbackAttribute(tag, 'poster')));
-  }
-  if (tagName === FORUM_LINK_CARD_TAG) {
-    return Number(Boolean(fallbackAttribute(tag, 'icon-src'))) + Number(Boolean(fallbackAttribute(tag, 'image-src')));
-  }
-  if (tagName === FORUM_VIDEO_STICKER_TAG) {
-    return (
-      Number(Boolean(fallbackAttribute(tag, 'src'))) + Number(Boolean(fallbackAttribute(tag, 'data-fallback-src')))
-    );
-  }
-  if (tagName === FORUM_VIDEO_TAG) {
-    return Number(Boolean(fallbackAttribute(tag, 'src'))) + Number(Boolean(fallbackAttribute(tag, 'poster')));
-  }
-  if (tagName === FORUM_AUDIO_TAG) {
-    return Number(Boolean(fallbackAttribute(tag, 'src')));
-  }
-  if (tagName === FORUM_INLINE_IMAGE_TAG || tagName === FORUM_STICKER_TAG) {
-    return Number(Boolean(fallbackAttribute(tag, 'src')));
-  }
-  return 1;
+function fallbackMediaSlots(match: RegExpExecArray) {
+  const tag = match[0];
+  const name = match[1].toLowerCase();
+  if (name === 'video') return 1 + Number(Boolean(fallbackAttribute(tag, 'poster')));
+  return name.startsWith('forum-') ? mediaSourceCount(tag, name, fallbackAttribute) : 1;
 }
 
 function fallbackMediaFragments(html: string) {
@@ -1052,7 +1033,7 @@ function fallbackMediaFragments(html: string) {
   while ((match = FALLBACK_MEDIA_TAG_PATTERN.exec(html))) {
     const prefix = html.slice(consumedLength, match.index);
     const tag = match[0];
-    const mediaSlots = fallbackMediaSlots(tag);
+    const mediaSlots = fallbackMediaSlots(match);
     currentHtml += prefix;
     if (currentHtml && currentMediaSlots > 0 && currentMediaSlots + mediaSlots > MAX_MEDIA_PER_PLANNED_ROW) {
       flush();
@@ -1093,7 +1074,7 @@ function failClosedFallbackFragments(fragment: HtmlFragment) {
     const mediaFragment = {
       domNodes: 1,
       html,
-      mediaSlots: fallbackMediaSlots(match[0]),
+      mediaSlots: fallbackMediaSlots(match),
       serializedChars: html.length,
       textChars: 0
     };
@@ -1130,58 +1111,39 @@ function planForumContentFallback(clean: string): Pick<HtmlFragment, 'html' | 'm
 
 function packFragments(fragments: HtmlFragment[], reserved: HtmlFragmentReserve = EMPTY_FRAGMENT_RESERVE) {
   const groups: HtmlFragment[] = [];
-  let currentDomNodes = 0;
-  let currentHtml = '';
-  let currentMediaSlots = 0;
-  let currentSelectionUnits: ForumSelectionUnit[] = [];
-  let currentSerializedChars = 0;
-  let currentTextChars = 0;
-  const flush = () => {
-    if (!currentHtml) return;
-    groups.push({
-      domNodes: currentDomNodes,
-      html: currentHtml,
-      mediaSlots: currentMediaSlots,
-      ...(currentSelectionUnits.length ? { selectionUnits: currentSelectionUnits } : {}),
-      serializedChars: currentSerializedChars,
-      textChars: currentTextChars
-    });
-    currentDomNodes = 0;
-    currentHtml = '';
-    currentMediaSlots = 0;
-    currentSelectionUnits = [];
-    currentSerializedChars = 0;
-    currentTextChars = 0;
-  };
-  fragments.forEach((fragment) => {
-    const combined = {
-      domNodes: currentDomNodes + fragment.domNodes,
-      mediaSlots: currentMediaSlots + fragment.mediaSlots,
-      serializedChars: currentSerializedChars + fragment.serializedChars,
-      textChars: currentTextChars + fragment.textChars
-    };
-    if (
-      currentHtml &&
-      (!fragmentFitsRow(combined, reserved) || currentTextChars >= TARGET_TEXT_CHARS_PER_PLANNED_ROW)
-    ) {
-      flush();
+  for (let index = 0; index < fragments.length;) {
+    const first = fragments[index++];
+    let { domNodes, html, mediaSlots, serializedChars, textChars } = first;
+    const selectionUnits: ForumSelectionUnit[] = [];
+    if (first.selectionUnits) selectionUnits.push(...first.selectionUnits);
+    while (index < fragments.length) {
+      const next = fragments[index];
+      const combined = {
+        domNodes: domNodes + next.domNodes,
+        mediaSlots: mediaSlots + next.mediaSlots,
+        serializedChars: serializedChars + next.serializedChars,
+        textChars: textChars + next.textChars
+      };
+      if (html && (textChars >= TARGET_TEXT_CHARS_PER_PLANNED_ROW || !fragmentFitsRow(combined, reserved))) break;
+      index++;
+      html += next.html;
+      ({ domNodes, mediaSlots, serializedChars, textChars } = combined);
+      if (next.selectionUnits) selectionUnits.push(...next.selectionUnits);
     }
-    currentHtml += fragment.html;
-    currentDomNodes += fragment.domNodes;
-    currentMediaSlots += fragment.mediaSlots;
-    currentSelectionUnits.push(...(fragment.selectionUnits || []));
-    currentSerializedChars += fragment.serializedChars;
-    currentTextChars += fragment.textChars;
-  });
-  flush();
+    if (html)
+      groups.push({
+        domNodes,
+        html,
+        mediaSlots,
+        ...(selectionUnits.length ? { selectionUnits } : {}),
+        serializedChars,
+        textChars
+      });
+  }
   return groups;
 }
 
-function flattenDescendantsAtDepthLimit(
-  node: PlanningNode,
-  metrics: WeakMap<object, NodeMetrics>,
-  selectionUnits: WeakMap<object, readonly ForumSelectionUnit[]>
-) {
+function flattenDescendantsAtDepthLimit(node: PlanningNode, analysis: NodeAnalysis) {
   const fragments: HtmlFragment[] = [];
   const pending = [...(node.childNodes || [])].reverse();
   while (pending.length) {
@@ -1192,16 +1154,9 @@ function flattenDescendantsAtDepthLimit(
       continue;
     }
     if (ownMediaSlots(current) > 0 || !current.childNodes?.length) {
-      const currentMetrics = metrics.get(current);
+      const currentMetrics = analysis.get(current);
       if (currentMetrics && metricsFitRow(currentMetrics)) {
-        fragments.push(
-          fragmentFromMetrics(
-            current.toString(),
-            currentMetrics,
-            currentMetrics.serializedChars,
-            selectionUnits.get(current)
-          )
-        );
+        fragments.push(fragmentFromMetrics(current.toString(), currentMetrics));
       } else {
         fragments.push(fallbackNoticeFragment());
       }
@@ -1215,85 +1170,47 @@ function flattenDescendantsAtDepthLimit(
   return packFragments(fragments);
 }
 
-function continuousRichTextFragment(
-  node: PlanningNode,
-  metrics: NodeMetrics,
-  preservedParentDepth: number,
-  selectionUnits: readonly ForumSelectionUnit[] | undefined
-) {
+function continuousRichTextFragment(node: PlanningNode, metrics: AnalyzedNode, preservedParentDepth: number) {
   if (metrics.mediaSlots !== 0 || preservedParentDepth + metrics.elementDepth > MAX_PLANNED_ELEMENT_DEPTH) return null;
   const tagName = nodeTagName(node);
   const rawAttrs = String(node.rawAttrs || '').trim();
   if (tagName && tagName.length * 2 + rawAttrs.length + 5 >= MAX_SERIALIZED_CHARS_PER_PLANNED_ROW) return null;
   const html = node.toString();
-  return /^\s*(?:<(?:!--|!|\/)|&lt;!--|<p\b[^>]*>\s*&lt;!--)/i.test(html)
-    ? null
-    : fragmentFromMetrics(html, metrics, metrics.serializedChars, selectionUnits);
+  return /^\s*(?:<(?:!--|!|\/)|&lt;!--|<p\b[^>]*>\s*&lt;!--)/i.test(html) ? null : fragmentFromMetrics(html, metrics);
 }
 
 function fragmentNode(
   node: PlanningNode,
-  metrics: WeakMap<object, NodeMetrics>,
-  selectionUnits: WeakMap<object, readonly ForumSelectionUnit[]>,
+  analysis: NodeAnalysis,
   preservedParentDepth: number,
   nodePath: string,
   traversalDepth = 0,
   orderedListValue?: number,
   preservedParentReserve: HtmlFragmentReserve = EMPTY_FRAGMENT_RESERVE
 ): HtmlFragment[] {
-  const nodeMetrics = metrics.get(node) || {
-    domNodes: 1,
-    elementDepth: 0,
-    mediaSlots: ownMediaSlots(node),
-    serializedChars: node.toString().length,
-    textChars: 0
-  };
+  const nodeMetrics = analysis.get(node)!;
   const tagName = nodeTagName(node);
-  const continuousFragment = continuousRichTextFragment(
-    node,
-    nodeMetrics,
-    preservedParentDepth,
-    selectionUnits.get(node)
-  );
-  if (!tagName) {
-    return continuousFragment ? [continuousFragment] : textFragments(node.toString());
+  const fits = metricsFitRow(nodeMetrics, preservedParentDepth, preservedParentReserve);
+  if (tagName === 'summary' || PLANNED_ISLAND_TAGS.has(tagName)) {
+    return fits
+      ? [fragmentFromMetrics(node.toString(), nodeMetrics)]
+      : [fallbackNoticeFragment(tagName === 'summary' ? CONTENT_TOO_COMPLEX_SUMMARY_HTML : undefined)];
   }
-  if (tagName === 'summary') {
-    return metricsFitRow(nodeMetrics, preservedParentDepth, preservedParentReserve)
-      ? [fragmentFromMetrics(node.toString(), nodeMetrics, nodeMetrics.serializedChars, selectionUnits.get(node))]
-      : [fallbackNoticeFragment(CONTENT_TOO_COMPLEX_SUMMARY_HTML)];
+  const continuous = continuousRichTextFragment(node, nodeMetrics, preservedParentDepth);
+  if (continuous) return [continuous];
+  if (!tagName) return textFragments(node.toString());
+  if (tagName === 'li' && orderedListValue !== undefined && fits) {
+    const attrs = rawAttrsWithValue(String(node.rawAttrs || '').trim(), 'value', String(orderedListValue));
+    const html = elementHtmlWithChildren(node, (node.childNodes || []).join(''), attrs);
+    return [fragmentFromMetrics(html, nodeMetrics, html.length)];
   }
-  if (PLANNED_ISLAND_TAGS.has(tagName)) {
-    return metricsFitRow(nodeMetrics, preservedParentDepth, preservedParentReserve)
-      ? [fragmentFromMetrics(node.toString(), nodeMetrics, nodeMetrics.serializedChars, selectionUnits.get(node))]
-      : [fallbackNoticeFragment()];
+  if (fits) {
+    return [fragmentFromMetrics(node.toString(), nodeMetrics)];
   }
-  if (continuousFragment) return [continuousFragment];
-  if (
-    tagName === 'li' &&
-    orderedListValue !== undefined &&
-    metricsFitRow(nodeMetrics, preservedParentDepth, preservedParentReserve)
-  ) {
-    let listItemRawAttrs = String(node.rawAttrs || '').trim();
-    listItemRawAttrs = rawAttrsWithValue(listItemRawAttrs, 'value', String(orderedListValue));
-    const html = elementHtmlWithChildren(
-      node,
-      (node.childNodes || []).map((child) => child.toString()).join(''),
-      listItemRawAttrs
-    );
-    return [fragmentFromMetrics(html, nodeMetrics, html.length, selectionUnits.get(node))];
-  }
-  if (ownMediaSlots(node) > 0 || !node.childNodes?.length) {
-    return metricsFitRow(nodeMetrics, preservedParentDepth, preservedParentReserve)
-      ? [fragmentFromMetrics(node.toString(), nodeMetrics, nodeMetrics.serializedChars, selectionUnits.get(node))]
-      : [fallbackNoticeFragment()];
-  }
-  if (metricsFitRow(nodeMetrics, preservedParentDepth, preservedParentReserve) && orderedListValue === undefined) {
-    return [fragmentFromMetrics(node.toString(), nodeMetrics, nodeMetrics.serializedChars, selectionUnits.get(node))];
-  }
+  if (ownMediaSlots(node) > 0 || !node.childNodes?.length) return [fallbackNoticeFragment()];
 
   if (traversalDepth >= MAX_PLANNED_ELEMENT_DEPTH) {
-    return flattenDescendantsAtDepthLimit(node, metrics, selectionUnits);
+    return flattenDescendantsAtDepthLimit(node, analysis);
   }
 
   const rawAttrs = String(node.rawAttrs || '').trim();
@@ -1314,7 +1231,7 @@ function fragmentNode(
   let nextOrderedListValue = orderedListStart;
   const childFragments = node.childNodes.flatMap((child, childIndex) => {
     const childPreservedParentDepth = canPreserveWrapper ? preservedParentDepth + 1 : preservedParentDepth;
-    const childMetrics = metrics.get(child);
+    const childMetrics = analysis.get(child);
     if (
       discourseCallout &&
       isDiscourseCalloutTitle(child) &&
@@ -1330,8 +1247,7 @@ function fragmentNode(
     }
     return fragmentNode(
       child,
-      metrics,
-      selectionUnits,
+      analysis,
       childPreservedParentDepth,
       `${nodePath}.${childIndex}`,
       traversalDepth + 1,
@@ -1416,16 +1332,16 @@ function packAdjacentCompileHtml(
   return packed;
 }
 
+const VIDEO_ELEMENT = `<${FORUM_VIDEO_TAG}\\b([^>]*)>(?:(?!<\\/${FORUM_VIDEO_TAG}\\b)[\\s\\S])*<\\/${FORUM_VIDEO_TAG}\\s*>`;
+const DIRECT_VIDEO = new RegExp(`^${VIDEO_ELEMENT}$`, 'i');
+const COMPACT_VIDEO = new RegExp(
+  `^<div\\b(?=[^>]*\\bclass=(?:"${FORUM_COMPACT_CONTENT_CLASS}"|'${FORUM_COMPACT_CONTENT_CLASS}'))[^>]*>${VIDEO_ELEMENT}<\\/div\\s*>$`,
+  'i'
+);
+
 function standaloneForumVideo(html: string) {
-  const element = `<${FORUM_VIDEO_TAG}\\b([^>]*)>(?:(?!<\\/${FORUM_VIDEO_TAG}\\b)[\\s\\S])*<\\/${FORUM_VIDEO_TAG}\\s*>`;
-  const direct = html.match(new RegExp(`^${element}$`, 'i'));
-  const compact = html.match(
-    new RegExp(
-      `^<div\\b(?=[^>]*\\bclass=(?:"${FORUM_COMPACT_CONTENT_CLASS}"|'${FORUM_COMPACT_CONTENT_CLASS}'))[^>]*>${element}<\\/div\\s*>$`,
-      'i'
-    )
-  );
-  const attributes = direct?.[1] || compact?.[1] || '';
+  const attributes = DIRECT_VIDEO.exec(html)?.[1] || COMPACT_VIDEO.exec(html)?.[1];
+  if (!attributes) return null;
   const src = fallbackAttribute(attributes, 'src');
   if (!src) return null;
   const poster = fallbackAttribute(attributes, 'poster');
@@ -1449,10 +1365,10 @@ function compileRoleIncludesPolls(role: ForumContentCompileRole, source: Source)
 function forumPollMarker(source: Source, pollList: readonly TopicPoll[]) {
   const attribute = isDiscourseSource(source) ? 'name' : source === 'nodeseek' ? 'id' : null;
   if (!attribute) return null;
-  const polls = new Map<string, TopicPoll>();
+  let polls: Map<string, TopicPoll> | undefined;
   for (const poll of pollList) {
     const key = poll[attribute];
-    if (key) polls.set(key, poll);
+    if (key) (polls ??= new Map()).set(key, poll);
   }
   const tag = attribute === 'name' ? FORUM_DISCOURSE_POLL_TAG : FORUM_NODESEEK_POLL_TAG;
   return { attribute, polls, tag };
@@ -1468,7 +1384,7 @@ function compileFallbackSegments({
   source: Source;
 }) {
   const marker = forumPollMarker(source, pollList);
-  const matchedPolls = new Set<TopicPoll>();
+  let matchedPolls: Set<TopicPoll> | undefined;
   const segments: PlannedCompileSegment[] = [];
   const appendHtml = (value: string) => {
     if (!value.trim()) return;
@@ -1493,9 +1409,9 @@ function compileFallbackSegments({
     let match: RegExpExecArray | null;
     while ((match = markerPattern.exec(clean))) {
       appendHtml(clean.slice(consumedLength, match.index));
-      const poll = marker.polls.get(fallbackAttribute(match[0], marker.attribute));
+      const poll = marker.polls?.get(fallbackAttribute(match[0], marker.attribute));
       if (poll) {
-        matchedPolls.add(poll);
+        (matchedPolls ??= new Set()).add(poll);
         segments.push({ poll, type: 'poll' });
       }
       consumedLength = markerPattern.lastIndex;
@@ -1503,7 +1419,7 @@ function compileFallbackSegments({
     appendHtml(clean.slice(consumedLength));
   }
   for (const poll of pollList) {
-    if (!matchedPolls.has(poll)) segments.push({ poll, type: 'poll' });
+    if (!matchedPolls?.has(poll)) segments.push({ poll, type: 'poll' });
   }
   return packAdjacentCompileHtml(segments);
 }
@@ -1512,7 +1428,7 @@ function renderedHtmlMediaSlots(html: string) {
   let mediaSlots = 0;
   FALLBACK_MEDIA_TAG_PATTERN.lastIndex = 0;
   let match: RegExpExecArray | null;
-  while ((match = FALLBACK_MEDIA_TAG_PATTERN.exec(html))) mediaSlots += fallbackMediaSlots(match[0]);
+  while ((match = FALLBACK_MEDIA_TAG_PATTERN.exec(html))) mediaSlots += fallbackMediaSlots(match);
   return mediaSlots;
 }
 
@@ -1520,13 +1436,17 @@ function tableElementCount(html: string) {
   return html.match(/<[a-z][a-z0-9-]*\b[^>]*>/gi)?.length || 0;
 }
 
-function nodeMetricsFromRenderedHtml(html: string, kind: 'content' | 'table' = 'content'): NodeMetrics | null {
+function nodeMetricsFromRenderedHtml(
+  html: string,
+  kind: 'content' | 'table' = 'content',
+  mediaSlots?: number
+): NodeMetrics | null {
   const structure = fallbackStructureMetrics(html);
   if (structure.malformed) return null;
   return {
     domNodes: kind === 'table' ? tableElementCount(html) : structure.domNodes,
     elementDepth: structure.elementDepth,
-    mediaSlots: renderedHtmlMediaSlots(html),
+    mediaSlots: mediaSlots ?? renderedHtmlMediaSlots(html),
     serializedChars: html.length,
     textChars: html.replace(/<[^>]+>/g, '').length
   };
@@ -1731,7 +1651,8 @@ function prependAncestorFrame(
 }
 
 function semanticRowMetrics(row: CompiledForumContentRow): NodeMetrics | null {
-  if (row.type !== 'codeBlock') return 'html' in row ? nodeMetricsFromRenderedHtml(row.html) : null;
+  if (row.type !== 'codeBlock')
+    return 'html' in row ? nodeMetricsFromRenderedHtml(row.html, 'content', row.networkMediaCount) : null;
   return {
     domNodes: row.runs.length + 1,
     elementDepth: 2,
@@ -1782,7 +1703,7 @@ function tableCellRowSpan(node: PlanningNode, remainingSectionRows: number) {
   return value === 0 ? remainingSectionRows + 1 : Math.min(Math.max(value, 1), MAX_DOM_NODES_PER_PLANNED_ROW);
 }
 
-function semanticTableRows(table: PlanningNode, selectionUnitsByNode: WeakMap<object, readonly ForumSelectionUnit[]>) {
+function semanticTableRows(table: PlanningNode, analysis: NodeAnalysis) {
   const records: SemanticTableRow[] = [];
   const appendSectionRows = (
     children: readonly PlanningNode[],
@@ -1796,7 +1717,7 @@ function semanticTableRows(table: PlanningNode, selectionUnitsByNode: WeakMap<ob
         return tagName === 'td' || tagName === 'th';
       });
       const selectionUnits = cells.flatMap((cell, cellIndex) => {
-        const cellUnits = [...(selectionUnitsByNode.get(cell) || [])];
+        const cellUnits = [...(analysis.get(cell)?.selectionUnits || [])];
         const last = cellUnits.at(-1);
         if (last?.kind === 'atom' && last.atom.kind === 'separator' && last.atom.text === '\n') cellUnits.pop();
         return [
@@ -1871,6 +1792,11 @@ function nextTableSegment(
     const row = rows[index];
     budget.serializedChars += row.html.length;
     if (budget.serializedChars > MAX_SERIALIZED_CHARS_PER_PLANNED_ROW) break;
+    // Match the wrapper groups emitted by tableHtmlForRows, including repeated section names.
+    const previous = index > start ? rows[index - 1] : null;
+    if (row.sectionTag && (row.sectionTag !== previous?.sectionTag || row.sectionAttrs !== previous?.sectionAttrs)) {
+      budget.domNodes++;
+    }
     budget.domNodes += tableElementCount(row.html);
     budget.mediaSlots += renderedHtmlMediaSlots(row.html);
     budget.textChars += row.html.replace(/<[^>]+>/g, '').length;
@@ -1891,9 +1817,9 @@ function nextTableSegment(
 function tableRowsForNode(
   node: PlanningNode,
   nodePath: string,
-  selectionUnits: WeakMap<object, readonly ForumSelectionUnit[]>
+  analysis: NodeAnalysis
 ): CompiledForumContentRow[] | null {
-  const rows = semanticTableRows(node, selectionUnits);
+  const rows = semanticTableRows(node, analysis);
   if (!rows.length) return [];
   const segments = [];
   for (let start = 0; start < rows.length;) {
@@ -1949,13 +1875,12 @@ function wrapSemanticHtml(html: string, wrappers: readonly SemanticHtmlWrapper[]
 function plainSemanticRows(
   entries: readonly SemanticCompileEntry[],
   wrappers: readonly SemanticHtmlWrapper[],
-  metrics: WeakMap<object, NodeMetrics>,
-  selectionUnits: WeakMap<object, readonly ForumSelectionUnit[]>
+  analysis: NodeAnalysis
 ) {
   if (!entries.length) return [];
   const reserve = wrapperReserve(wrappers);
   const fragments = entries.flatMap((entry) =>
-    fragmentNode(entry.node, metrics, selectionUnits, wrappers.length, entry.path, 0, undefined, reserve)
+    fragmentNode(entry.node, analysis, wrappers.length, entry.path, 0, undefined, reserve)
   );
   const groups = packFragments(fragments, reserve);
   const semanticId = `node-${entries[0].path}`;
@@ -1994,16 +1919,10 @@ function semanticDirectiveRow(directive: TypedForumContentDirective, nodePath: s
   return directive.poll ? [{ ...base, poll: directive.poll, type: 'poll' }] : [];
 }
 
-function typedRowsInSubtree(
-  node: PlanningNode,
-  nodePath: string,
-  typedDirectives: WeakMap<object, TypedForumContentDirective>
-): CompiledForumContentRow[] {
-  const directive = typedDirectives.get(node);
+function typedRowsInSubtree(node: PlanningNode, nodePath: string, analysis: NodeAnalysis): CompiledForumContentRow[] {
+  const directive = analysis.get(node)?.directive;
   if (directive) return semanticDirectiveRow(directive, nodePath);
-  return (node.childNodes || []).flatMap((child, index) =>
-    typedRowsInSubtree(child, `${nodePath}.${index}`, typedDirectives)
-  );
+  return (node.childNodes || []).flatMap((child, index) => typedRowsInSubtree(child, `${nodePath}.${index}`, analysis));
 }
 
 function nodeHasClass(node: PlanningNode, className: string) {
@@ -2016,13 +1935,14 @@ function isTerminalCodeNode(node: PlanningNode) {
 
 // A code element is a block only when it stands alone. Recompute after any tree rewrite.
 function createBlockCodeClassifier() {
-  const hasSingleChild = new WeakMap<PlanningNode, boolean>();
+  let hasSingleChild: WeakMap<PlanningNode, boolean> | undefined;
   return (node: PlanningNode) => {
     if (nodeTagName(node) !== 'code') return false;
     const parent = node.parentNode;
     const parentTag = parent && nodeTagName(parent);
     if (!parent || !parentTag) return true;
     if (!/^(?:article|blockquote|body|details|div|li|section)$/.test(parentTag)) return false;
+    hasSingleChild ??= new WeakMap();
     let single = hasSingleChild.get(parent);
     if (single === undefined) {
       single = parent.childNodes?.filter(planningNodeHasContent).length === 1;
@@ -2053,35 +1973,34 @@ function boundedDisclosureTitle(node: PlanningNode | undefined, fallback: string
   return { html: html || fallback, label };
 }
 
-function disclosureHeaderRow({
-  calloutType,
-  defaultExpanded,
-  disclosureKind,
-  hasBody,
-  nodePath,
-  titleHtml,
-  titleLabel
-}: {
-  calloutType?: DiscourseCalloutType;
-  defaultExpanded: boolean;
-  disclosureKind: 'callout' | 'details';
-  hasBody: boolean;
-  nodePath: string;
-  titleHtml: string;
-  titleLabel: string;
-}): Extract<CompiledForumContentRow, { type: 'disclosureHeader' }> {
-  const semanticId = `node-${nodePath}`;
-  return {
-    ...semanticRowBase({ index: 0, length: hasBody ? 2 : 1, networkMediaCount: 0, semanticId }),
-    ...(calloutType ? { calloutType } : {}),
-    defaultExpanded,
-    disclosureKind,
-    hasBody,
-    selectionToken: forumSelectionTokenForBlockText(titleLabel),
-    titleHtml,
-    titleLabel,
-    type: 'disclosureHeader'
-  };
+function appendDisclosureRows(
+  rows: CompiledForumContentRow[],
+  body: readonly CompiledForumContentRow[],
+  title: PlanningNode | undefined,
+  frame: Extract<ForumContentAncestorFrameSeed, { kind: 'callout' | 'details' }>
+) {
+  const framedBody = prependAncestorFrame(body, frame, true);
+  const fallback = frame.kind === 'callout' ? DISCOURSE_CALLOUT_REGISTRY[frame.calloutType].title : '详情';
+  const { html, label } = boundedDisclosureTitle(title, fallback);
+  const hasBody = body.length > 0;
+  rows.push(
+    {
+      ...semanticRowBase({ index: 0, length: hasBody ? 2 : 1, networkMediaCount: 0, semanticId: frame.semanticId }),
+      ...(frame.kind === 'callout' ? { calloutType: frame.calloutType } : {}),
+      defaultExpanded: frame.defaultExpanded,
+      disclosureKind: frame.kind,
+      hasBody,
+      selectionToken: forumSelectionTokenForBlockText(label),
+      titleHtml: html,
+      titleLabel: label,
+      type: 'disclosureHeader'
+    },
+    ...framedBody
+  );
+}
+
+function semanticChildren(children: readonly PlanningNode[] | undefined, path: string): SemanticCompileEntry[] {
+  return (children || []).map((node, index) => ({ node, path: `${path}.${index}` }));
 }
 
 function terminalReportRows(
@@ -2090,48 +2009,41 @@ function terminalReportRows(
   wrappers: readonly SemanticHtmlWrapper[],
   context: SemanticCompileContext
 ): CompiledForumContentRow[] {
-  const childEntries = (node.childNodes || []).map((child, index) => ({ node: child, path: `${nodePath}.${index}` }));
+  const childEntries = semanticChildren(node.childNodes, nodePath);
   const tabEntries = childEntries.filter((entry) => nodeTagName(entry.node) === FORUM_TERMINAL_TAB_TAG);
   if (!tabEntries.length) return [compilerNoticeRow(nodePath)];
 
   const reportSemanticId = `node-${nodePath}`;
-  const tabs = tabEntries.map((entry, index) => ({
-    id: `${reportSemanticId}-tab-${index}`,
-    title: (() => {
-      const fallback = `Tab ${index + 1}`;
-      const title = nodeAttribute(entry.node, 'title').trim() || fallback;
-      return title.length <= MAX_UNSPLIT_TEXT_CHARS &&
-        JSON.stringify(title).length < MAX_SERIALIZED_CHARS_PER_PLANNED_ROW
-        ? title
-        : fallback;
-    })()
-  }));
-  const headerTabGroups: (typeof tabs)[] = [];
-  let currentHeaderTabs: typeof tabs = [];
+  const tabs = tabEntries.map((entry, index) => {
+    const fallback = `Tab ${index + 1}`;
+    const title = nodeAttribute(entry.node, 'title').trim() || fallback;
+    return {
+      id: `${reportSemanticId}-tab-${index}`,
+      title:
+        title.length <= MAX_UNSPLIT_TEXT_CHARS && JSON.stringify(title).length < MAX_SERIALIZED_CHARS_PER_PLANNED_ROW
+          ? title
+          : fallback
+    };
+  });
+  const headerTabGroups: (typeof tabs)[] = [[]];
+  // Count the opening bracket once, then a comma or the closing bracket with each tab.
+  let headerChars = 1;
   for (const tab of tabs) {
-    const candidate = [...currentHeaderTabs, tab];
+    const group = headerTabGroups.at(-1)!;
+    const chars = JSON.stringify(tab).length + 1;
     if (
-      currentHeaderTabs.length &&
-      (candidate.length + 1 > MAX_DOM_NODES_PER_PLANNED_ROW ||
-        JSON.stringify(candidate).length > MAX_SERIALIZED_CHARS_PER_PLANNED_ROW)
+      group.length &&
+      (group.length + 1 >= MAX_DOM_NODES_PER_PLANNED_ROW || headerChars + chars > MAX_SERIALIZED_CHARS_PER_PLANNED_ROW)
     ) {
-      headerTabGroups.push(currentHeaderTabs);
-      currentHeaderTabs = [];
-    }
-    currentHeaderTabs = [...currentHeaderTabs, tab];
+      headerTabGroups.push([tab]);
+      headerChars = 1;
+    } else group.push(tab);
+    headerChars += chars;
   }
-  if (currentHeaderTabs.length) headerTabGroups.push(currentHeaderTabs);
 
   const bodyRows = tabEntries.flatMap((entry, index) => {
     const tabId = tabs[index].id;
-    const rows = compileSemanticEntries(
-      (entry.node.childNodes || []).map((child, childIndex) => ({
-        node: child,
-        path: `${entry.path}.${childIndex}`
-      })),
-      wrappers,
-      context
-    );
+    const rows = compileSemanticEntries(semanticChildren(entry.node.childNodes, entry.path), wrappers, context);
     return prependAncestorFrame(
       rows,
       {
@@ -2174,19 +2086,15 @@ function compileSemanticEntries(
   context: SemanticCompileContext
 ): CompiledForumContentRow[] {
   const rows: CompiledForumContentRow[] = [];
-  let pending: SemanticCompileEntry[] = [];
-  const flush = () => {
-    rows.push(...plainSemanticRows(pending, wrappers, context.metrics, context.selectionUnits));
-    pending = [];
-  };
-  for (const entry of entries) {
+  let plainStart = 0;
+  for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index];
     const { node, path } = entry;
-    if (!context.containsSemantic.has(node)) {
-      pending.push(entry);
-      continue;
-    }
-    flush();
-    const directive = context.typedDirectives.get(node);
+    const info = context.byNode.get(node);
+    if (!info?.containsSemantic) continue;
+    if (plainStart < index) rows.push(...plainSemanticRows(entries.slice(plainStart, index), wrappers, context.byNode));
+    plainStart = index + 1;
+    const { directive } = info;
     if (directive) {
       rows.push(...semanticDirectiveRow(directive, path));
       continue;
@@ -2199,8 +2107,8 @@ function compileSemanticEntries(
         continue;
       }
     }
-    if (tagName === 'summary' && context.containsTypedDirective.has(node)) {
-      rows.push(compilerNoticeRow(path), ...typedRowsInSubtree(node, path, context.typedDirectives));
+    if (tagName === 'summary' && info.containsTypedDirective) {
+      rows.push(compilerNoticeRow(path), ...typedRowsInSubtree(node, path, context.byNode));
       continue;
     }
     if (tagName === FORUM_TERMINAL_REPORT_TAG) {
@@ -2208,20 +2116,14 @@ function compileSemanticEntries(
       continue;
     }
     if (tagName === FORUM_TERMINAL_TAB_TAG) {
-      rows.push(
-        ...compileSemanticEntries(
-          (node.childNodes || []).map((child, index) => ({ node: child, path: `${path}.${index}` })),
-          wrappers,
-          context
-        )
-      );
+      rows.push(...compileSemanticEntries(semanticChildren(node.childNodes, path), wrappers, context));
       continue;
     }
     if (PLANNED_ISLAND_TAGS.has(tagName)) {
       rows.push(
-        ...(context.containsTypedDirective.has(node)
-          ? [compilerNoticeRow(path), ...typedRowsInSubtree(node, path, context.typedDirectives)]
-          : plainSemanticRows([entry], wrappers, context.metrics, context.selectionUnits))
+        ...(info.containsTypedDirective
+          ? [compilerNoticeRow(path), ...typedRowsInSubtree(node, path, context.byNode)]
+          : plainSemanticRows([entry], wrappers, context.byNode))
       );
       continue;
     }
@@ -2238,51 +2140,33 @@ function compileSemanticEntries(
         if (nodeTagName(caption) !== 'caption') continue;
         rows.push(
           ...compileSemanticEntries(
-            (caption.childNodes || []).map((child, index) => ({
-              node: child,
-              path: `${path}.caption-${captionIndex}.${index}`
-            })),
+            semanticChildren(caption.childNodes, `${path}.caption-${captionIndex}`),
             wrappers,
             context
           )
         );
       }
       rows.push(
-        ...(context.containsTypedDirective.has(node)
+        ...(info.containsTypedDirective
           ? compileSemanticEntries(
-              (node.childNodes || [])
-                .map((child, index) => ({ node: child, path: `${path}.${index}` }))
-                .filter((child) => nodeTagName(child.node) !== 'caption'),
+              semanticChildren(node.childNodes, path).filter((child) => nodeTagName(child.node) !== 'caption'),
               [...wrappers, { node }],
               context
             )
-          : tableRowsForNode(node, path, context.selectionUnits) || [compilerNoticeRow(path)])
+          : tableRowsForNode(node, path, context.byNode) || [compilerNoticeRow(path)])
       );
       continue;
     }
     if (tagName === 'details') {
       const children = node.childNodes || [];
       const summary = children.find((child) => nodeTagName(child) === 'summary');
-      const bodyEntries = children
-        .map((child, index) => ({ node: child, path: `${path}.${index}` }))
-        .filter((child) => child.node !== summary);
-      const bodyRows = prependAncestorFrame(
-        compileSemanticEntries(bodyEntries, wrappers, context),
-        { defaultExpanded: nodeHasAttribute(node, 'open'), kind: 'details', semanticId: `node-${path}` },
-        true
-      );
-      const title = boundedDisclosureTitle(summary, '详情');
-      rows.push(
-        disclosureHeaderRow({
-          defaultExpanded: nodeHasAttribute(node, 'open'),
-          disclosureKind: 'details',
-          hasBody: bodyRows.length > 0,
-          nodePath: path,
-          titleHtml: title.html,
-          titleLabel: title.label
-        }),
-        ...bodyRows
-      );
+      const bodyEntries = semanticChildren(children, path).filter((child) => child.node !== summary);
+      const bodyRows = compileSemanticEntries(bodyEntries, wrappers, context);
+      appendDisclosureRows(rows, bodyRows, summary, {
+        defaultExpanded: nodeHasAttribute(node, 'open'),
+        kind: 'details',
+        semanticId: `node-${path}`
+      });
       continue;
     }
     if (tagName === 'blockquote' && context.recognizesDiscourseCallouts && isPlannedDiscourseCallout(node)) {
@@ -2291,39 +2175,20 @@ function compileSemanticEntries(
       const content = children.find((child) => nodeHasClass(child, DISCOURSE_CALLOUT_CONTENT_CLASS));
       const bodyNodes = content ? content.childNodes || [] : children.filter((child) => child !== title);
       const bodyRows = compileSemanticEntries(
-        bodyNodes.map((child, index) => ({ node: child, path: `${path}.${content ? 'content' : 'body'}.${index}` })),
+        semanticChildren(bodyNodes, `${path}.${content ? 'content' : 'body'}`),
         wrappers,
         context
       );
-      const calloutType = nodeAttribute(node, DISCOURSE_CALLOUT_TYPE_ATTRIBUTE) as DiscourseCalloutType;
-      const foldValue = nodeAttribute(node, DISCOURSE_CALLOUT_FOLD_ATTRIBUTE);
-      const fold = foldValue === 'collapsed' || foldValue === 'expanded' ? foldValue : undefined;
-      const framedBody = prependAncestorFrame(
-        bodyRows,
-        { calloutType, defaultExpanded: fold !== 'collapsed', kind: 'callout', semanticId: `node-${path}` },
-        true
-      );
-      const calloutTitle = boundedDisclosureTitle(title, DISCOURSE_CALLOUT_REGISTRY[calloutType].title);
-      rows.push(
-        disclosureHeaderRow({
-          calloutType,
-          defaultExpanded: fold !== 'collapsed',
-          disclosureKind: 'callout',
-          hasBody: framedBody.length > 0,
-          nodePath: path,
-          titleHtml: calloutTitle.html,
-          titleLabel: calloutTitle.label
-        }),
-        ...framedBody
-      );
+      appendDisclosureRows(rows, bodyRows, title, {
+        calloutType: nodeAttribute(node, DISCOURSE_CALLOUT_TYPE_ATTRIBUTE) as DiscourseCalloutType,
+        defaultExpanded: nodeAttribute(node, DISCOURSE_CALLOUT_FOLD_ATTRIBUTE) !== 'collapsed',
+        kind: 'callout',
+        semanticId: `node-${path}`
+      });
       continue;
     }
     if (tagName === 'blockquote') {
-      const bodyRows = compileSemanticEntries(
-        (node.childNodes || []).map((child, index) => ({ node: child, path: `${path}.${index}` })),
-        wrappers,
-        context
-      );
+      const bodyRows = compileSemanticEntries(semanticChildren(node.childNodes, path), wrappers, context);
       rows.push(...prependAncestorFrame(bodyRows, { kind: 'blockquote', semanticId: `node-${path}` }));
       continue;
     }
@@ -2342,17 +2207,10 @@ function compileSemanticEntries(
         const explicitMarker = Number.parseInt(nodeAttribute(child, 'value'), 10);
         const marker = ordered ? (Number.isNaN(explicitMarker) ? nextMarker : explicitMarker) : undefined;
         if (marker !== undefined) nextMarker = marker + 1;
-        const itemRows = compileSemanticEntries(
-          (child.childNodes || []).map((itemChild, itemIndex) => ({
-            node: itemChild,
-            path: `${childPath}.${itemIndex}`
-          })),
-          wrappers,
-          context
-        );
+        const itemRows = compileSemanticEntries(semanticChildren(child.childNodes, childPath), wrappers, context);
         const nonEmptyRows = itemRows.length
           ? itemRows
-          : plainSemanticRows([{ node: child, path: childPath }], wrappers, context.metrics, context.selectionUnits);
+          : plainSemanticRows([{ node: child, path: childPath }], wrappers, context.byNode);
         listRows.push(
           ...prependAncestorFrame(nonEmptyRows, {
             kind: 'listItem',
@@ -2371,7 +2229,7 @@ function compileSemanticEntries(
       );
       continue;
     }
-    const children = (node.childNodes || []).map((child, index) => ({ node: child, path: `${path}.${index}` }));
+    const children = semanticChildren(node.childNodes, path);
     const rawAttrs = String(node.rawAttrs || '').trim();
     const canPreserveWrapper =
       Boolean(tagName) &&
@@ -2379,7 +2237,8 @@ function compileSemanticEntries(
       tagName.length * 2 + rawAttrs.length + 5 < MAX_SERIALIZED_CHARS_PER_PLANNED_ROW;
     rows.push(...compileSemanticEntries(children, canPreserveWrapper ? [...wrappers, { node }] : wrappers, context));
   }
-  flush();
+  if (plainStart < entries.length)
+    rows.push(...plainSemanticRows(plainStart ? entries.slice(plainStart) : entries, wrappers, context.byNode));
   return rows;
 }
 
@@ -2388,10 +2247,10 @@ function imageGalleryRowForNode(
   nodePath: string,
   context: SemanticCompileContext
 ): Extract<CompiledForumContentRow, { type: 'imageGallery' }> | null {
-  if (!(node instanceof HTMLElement) || planningNodeText(node).trim() || context.containsTypedDirective.has(node))
+  const metrics = context.byNode.get(node);
+  if (!metrics || metrics.containsTypedDirective || !(node instanceof HTMLElement) || planningNodeText(node).trim())
     return null;
-  const metrics = context.metrics.get(node);
-  if (!metrics || !metricsFitRow({ ...metrics, mediaSlots: Math.min(3, metrics.mediaSlots) })) return null;
+  if (!metricsFitRow({ ...metrics, mediaSlots: Math.min(3, metrics.mediaSlots) })) return null;
   const images = node.querySelectorAll('img');
   if (metrics.mediaSlots !== images.length || images.some((image) => isInlineForumImage(image.attributes))) return null;
   const slides = images.map((image) => stripCompilerOwnedAttributes(image.toString(), true));
@@ -2404,42 +2263,10 @@ function imageGalleryRowForNode(
       networkMediaCount: Math.min(3, slides.length),
       semanticId: `node-${nodePath}`
     }),
-    selectionToken: forumSelectionTokenFromUnits(context.selectionUnits.get(node) || []),
+    selectionToken: forumSelectionTokenFromUnits(metrics.selectionUnits || []),
     slides: [first, ...rest],
     type: 'imageGallery'
   };
-}
-
-function semanticRowsFromParsedContent({
-  analysis,
-  nodes,
-  role,
-  source,
-  unmatchedPolls
-}: {
-  analysis: ReturnType<typeof analyzeNodes>;
-  nodes: readonly PlanningNode[];
-  role: ForumContentCompileRole;
-  source: Source;
-  unmatchedPolls: readonly TopicPoll[];
-}) {
-  const context: SemanticCompileContext = {
-    ...analysis,
-    recognizesDiscourseCallouts: isDiscourseSource(source)
-  };
-  const semanticNodes = sourceSemanticNodes(nodes, role);
-  const entries = semanticNodes.map((node, index) => ({ node, path: String(index) }));
-  const rootWrappers = semanticNodes === nodes ? [] : [{ node: nodes[0] }];
-  const rows = compileSemanticEntries(entries, rootWrappers, context);
-  unmatchedPolls.forEach((poll, index) => {
-    const semanticId = `unmatched-poll-${index}`;
-    rows.push({
-      ...semanticRowBase({ index: 0, length: 1, networkMediaCount: 0, semanticId }),
-      poll,
-      type: 'poll'
-    });
-  });
-  return rows;
 }
 
 function semanticRowsFromFallbackSegments(segments: readonly PlannedCompileSegment[]) {
@@ -2525,6 +2352,7 @@ function fallbackCompiledForumContent(
 
 function compileParsedForumContent({
   body,
+  elements = indexContentElements(body),
   pollList,
   raw,
   role,
@@ -2532,44 +2360,73 @@ function compileParsedForumContent({
   topicId
 }: ForumContentCompileOptions & {
   body: HTMLElement | null;
+  elements?: ReturnType<typeof indexContentElements>;
   pollList: readonly TopicPoll[];
   raw: string;
 }): CompiledForumContent {
   const marker = forumPollMarker(source, pollList);
-  const matchedPolls = new Set<TopicPoll>();
-  const extractsQuotes = role !== 'signature' && isDiscourseSource(source);
+  let matchedPolls: Set<TopicPoll> | undefined;
+  const { asides, links, media } = elements;
+  const extractsQuotes = role !== 'signature' && isDiscourseSource(source) && asides.length > 0;
   let previewImages: readonly ForumImagePreviewDescriptor[] = [];
   try {
-    const quotesByNode = new WeakMap<object, QuotedPostMetadata>();
-    if (extractsQuotes && body) {
-      for (const node of body.querySelectorAll('aside')) {
+    let quotesByNode: WeakMap<object, QuotedPostMetadata | null> | undefined;
+    if (extractsQuotes) {
+      quotesByNode = new WeakMap();
+      const closestAside = createClosestElementLookup(asides);
+      for (const node of asides) {
+        // An outer quote renders its own preview. If flattenSemanticLeaf unwraps it at the
+        // depth limit, only childless asides inside it can survive as standalone rows.
+        const parent = node.parentNode && closestAside(node.parentNode);
+        if (parent && quotesByNode.has(parent) && node.childNodes.length) {
+          quotesByNode.set(node, null);
+          continue;
+        }
         const quote = discourseQuotedPostMetadataFromNode(node, source, topicId);
         if (quote) quotesByNode.set(node, quote);
       }
     }
     if (body) {
-      if (source === 'nodeseek') markNodeSeekReplyReferenceNodes(body, `${sourceCatalog.nodeseek.baseUrl}/`);
+      const rebuilt =
+        source === 'nodeseek' && links && markNodeSeekReplyReferenceNodes(body, `${sourceCatalog.nodeseek.baseUrl}/`);
       if (source === 'v2ex') markV2exReplyReferenceNodes(body, topicId);
-      previewImages = normalizeForumContentMediaNodes(body).previewImages;
+      if (media || rebuilt) previewImages = normalizeForumContentMediaNodes(body).previewImages;
     }
     const bounded = boundedSemanticContentNodes(
       (body?.childNodes || []).filter(planningNodeHasContent) as PlanningNode[]
     );
     if (raw.trim() && !bounded.nodes.length) throw new Error('Parser returned no renderable content.');
+    const nodes = sourceSemanticNodes(bounded.nodes, role);
+    // Depth planning includes the compact wrapper. Its children supply the rows and selection.
+    const wrappers: SemanticHtmlWrapper[] = [];
+    if (nodes !== bounded.nodes) wrappers.push({ node: bounded.postorder.pop()! });
     const analysis = analyzeNodes(bounded.postorder, (node, tagName) => {
       if (marker && tagName === marker.tag) {
-        const poll = marker.polls.get(nodeAttribute(node, marker.attribute));
-        if (poll) matchedPolls.add(poll);
+        const poll = marker.polls?.get(nodeAttribute(node, marker.attribute));
+        if (poll) (matchedPolls ??= new Set()).add(poll);
         return { poll, type: 'poll' };
       }
-      if (extractsQuotes && tagName === 'aside') {
+      if (quotesByNode && tagName === 'aside') {
         const quote = quotesByNode.get(node);
         return quote ? { quote, type: 'quote' } : null;
       }
       return null;
     });
-    const unmatchedPolls = matchedPolls.size ? pollList.filter((poll) => !matchedPolls.has(poll)) : pollList;
-    const rows = semanticRowsFromParsedContent({ analysis, nodes: bounded.nodes, role, source, unmatchedPolls });
+    const unmatchedPolls = matchedPolls ? pollList.filter((poll) => !matchedPolls?.has(poll)) : pollList;
+    const entries = nodes.map((node, index) => ({ node, path: String(index) }));
+    const rows = compileSemanticEntries(entries, wrappers, {
+      ...analysis,
+      recognizesDiscourseCallouts: isDiscourseSource(source)
+    });
+    unmatchedPolls.forEach((poll, index) => {
+      const semanticId = `unmatched-poll-${index}`;
+      rows.push({
+        ...semanticRowBase({ index: 0, length: 1, networkMediaCount: 0, semanticId }),
+        poll,
+        type: 'poll'
+      });
+    });
+
     if (bounded.flattened) rows.unshift(compilerNoticeRow('complex-content'));
     return compiledForumContentResult(rows, rows.length === 1 ? semanticRowMetrics(rows[0]) : null, previewImages);
   } catch {
@@ -2637,28 +2494,25 @@ export function prepareSanitizedForumContent(
     transformRoot?: (root: HTMLElement) => void;
   }
 ): PreparedForumContent<CompiledForumContent> {
-  const sanitized = sanitizeContentHtmlWithRoot(String(html || ''), baseUrl, transformRoot);
-  afterSanitizeRoot?.(sanitized.root);
-  const contentRoot = sanitized.root;
-  const contentHtml = afterSanitizeRoot ? contentRoot.toString() : sanitized.contentHtml;
+  const { root, contentHtml } = sanitizeContentHtmlWithRoot(html, baseUrl, transformRoot, afterSanitizeRoot);
   const raw = stripCompilerOwnedAttributes(contentHtml.trim());
-  stripCompilerOwnedNodeAttributes(contentRoot);
-  normalizeForumUserMentionNodes(contentRoot);
-  if (raw && !contentRoot.childNodes.some((node) => node instanceof HTMLElement)) {
+  const elements = indexContentElements(root, true);
+  if (elements.links) normalizeForumUserMentionNodes(root);
+  if (raw && !root.childNodes.some((node) => node instanceof HTMLElement)) {
     const paragraph = new HTMLElement('p', {});
-    const children = [...contentRoot.childNodes];
-    contentRoot.set_content([paragraph]);
+    const children = [...root.childNodes];
+    root.set_content([paragraph]);
     paragraph.set_content(children);
   }
   if (role !== 'opening') {
     const wrapper = new HTMLElement('div', {}, `class="${FORUM_COMPACT_CONTENT_CLASS}"`);
-    const children = [...contentRoot.childNodes];
-    contentRoot.set_content([wrapper]);
+    const children = [...root.childNodes];
+    root.set_content([wrapper]);
     wrapper.set_content(children);
   }
   const options = { polls, role, source, topicId };
   const pollList = compileRoleIncludesPolls(role, source) ? polls || [] : [];
-  const plan = compileParsedForumContent({ body: contentRoot, pollList, raw, ...options });
+  const plan = compileParsedForumContent({ body: root, elements, pollList, raw, ...options });
   return preparedForumContent(contentHtml, plan, options);
 }
 

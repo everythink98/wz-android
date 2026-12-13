@@ -18,11 +18,9 @@ export function applyFeedFilter(
   filter: ReadingFilter,
   reading?: DiscourseVisitedState
 ) {
-  if (filter === 'unread') {
-    return items.filter((topic) => !isTopicVisited(data.history, topic, reading));
-  }
-  if (filter === 'read') {
-    return items.filter((topic) => isTopicVisited(data.history, topic, reading));
+  if (filter === 'read' || filter === 'unread') {
+    const read = filter === 'read';
+    return items.filter((topic) => isTopicVisited(data.history, topic, reading) === read);
   }
   if (filter === 'favorite') {
     return items.filter((topic) => Boolean(data.favorites[topicKey(topic)]));
@@ -30,8 +28,26 @@ export function applyFeedFilter(
   return items;
 }
 
-function duplicateExternalUrlKey(topic: Topic) {
-  return /\/(?:topic|t)\//i.test(topic.url) ? '' : topic.url.trim().toLowerCase();
+// Keep counts local to one list, without hashing freshly formatted row keys.
+export function createListOccurrenceCounter() {
+  const sources: Partial<Record<Topic['source'], Map<string, number>>> = Object.create(null);
+  return ({ source, id }: Pick<Topic, 'source' | 'id'>) => {
+    const ids = (sources[source] ??= new Map<string, number>());
+    const key = String(id);
+    const count = ids.get(key) ?? 0;
+    ids.set(key, count + 1);
+    return count;
+  };
+}
+
+const forumTopicPath = /\/(?:topic|t)\//i;
+
+function duplicateExternalUrlKey(url: string) {
+  return forumTopicPath.test(url) ? '' : url.trim().toLowerCase();
+}
+
+function snapshotUrl(url: string) {
+  return typeof url === 'string' ? url : duplicateExternalUrlKey(url);
 }
 
 // Use a fresh index for one projection. A null position marks a cross-site link
@@ -39,17 +55,29 @@ function duplicateExternalUrlKey(topic: Topic) {
 export class TopicMerge {
   readonly items: Topic[];
   private readonly positions = new Map<Topic['source'], Map<string, number | null>>();
-  private readonly externalLinks = new Map<string, number>();
+  private links: string[] | Map<string, number>;
 
-  constructor(retained: readonly Topic[] = []) {
+  constructor(retained: readonly Topic[] = [], pages: readonly (readonly Topic[])[] = []) {
     this.items = [...retained];
+    this.links = retained.map((topic) => snapshotUrl(topic.url));
     // Existing hits keep their positions, including multiple matches for a single topic.
     retained.forEach((topic, index) => {
       const ids = this.idsFor(topic.source);
       if (!ids.has(topic.id)) ids.set(topic.id, index);
-      const url = duplicateExternalUrlKey(topic);
-      if (url) this.externalLinks.set(url, index);
     });
+    for (const page of pages) this.extend(page);
+  }
+
+  // Defer URL normalization only while a synchronous projection contains one source.
+  private indexLinks() {
+    if (!Array.isArray(this.links)) return this.links;
+    const links = new Map<string, number>();
+    this.links.forEach((url, index) => {
+      const key = duplicateExternalUrlKey(url);
+      if (key) links.set(key, index);
+    });
+    this.links = links;
+    return links;
   }
 
   private idsFor(source: Topic['source']) {
@@ -62,6 +90,12 @@ export class TopicMerge {
   }
 
   append(page: readonly Topic[]) {
+    // Sources can change between calls. Compare new links against the original URL snapshots.
+    this.indexLinks();
+    this.extend(page);
+  }
+
+  private extend(page: readonly Topic[]) {
     for (const topic of page) {
       const ids = this.idsFor(topic.source);
       const index = ids.get(topic.id);
@@ -75,19 +109,23 @@ export class TopicMerge {
         continue;
       }
 
-      const url = duplicateExternalUrlKey(topic);
-      const linked = url ? this.externalLinks.get(url) : undefined;
-      if (linked !== undefined && this.items[linked].source !== topic.source) {
-        const existing = this.items[linked];
-        const labels = new Set(existing.duplicateSources);
-        labels.add(sourceLabel(topic.source));
-        this.items[linked] = { ...existing, duplicateSources: [...labels] };
-        ids.set(topic.id, null);
-        continue;
+      if (this.positions.size === 1 && Array.isArray(this.links)) {
+        this.links.push(snapshotUrl(topic.url));
+      } else {
+        const links = this.indexLinks();
+        const url = duplicateExternalUrlKey(topic.url);
+        const linked = url ? links.get(url) : undefined;
+        if (linked !== undefined && this.items[linked].source !== topic.source) {
+          const existing = this.items[linked];
+          const labels = new Set(existing.duplicateSources).add(sourceLabel(topic.source));
+          this.items[linked] = { ...existing, duplicateSources: [...labels] };
+          ids.set(topic.id, null);
+          continue;
+        }
+        if (url) links.set(url, this.items.length);
       }
 
       ids.set(topic.id, this.items.length);
-      if (url) this.externalLinks.set(url, this.items.length);
       this.items.push(topic);
     }
   }
@@ -104,35 +142,30 @@ export class TopicMerge {
 }
 
 export function mergeTopics(current: readonly Topic[], incoming: readonly Topic[]) {
-  const merged = new TopicMerge(current);
-  merged.append(incoming);
-  return merged.items;
+  return new TopicMerge(current, [incoming]).items;
 }
 
 export function sortFeedTopicsByTime(items: Topic[]) {
   const pinned: Topic[] = [];
   const regular: Topic[] = [];
   for (const topic of items) (topic.pinned === true ? pinned : regular).push(topic);
-  return [...pinned, ...sortTopicsByTime(regular)];
+  const sorted = sortTopicsByTime(regular);
+  return pinned.length ? pinned.concat(sorted) : sorted;
 }
 
 export function balanceTopicsBySource(items: Topic[]) {
   const buckets = new Map<Topic['source'], Topic[]>();
   for (const item of items) {
     const bucket = buckets.get(item.source);
-    if (bucket) {
-      bucket.push(item);
-    } else {
-      buckets.set(item.source, [item]);
-    }
+    if (bucket) bucket.push(item);
+    else buckets.set(item.source, [item]);
   }
-  const balanced: Topic[] = [];
-  for (let index = 0; balanced.length < items.length; index += 1) {
-    for (const bucket of buckets.values()) {
-      const next = bucket[index];
-      if (next) {
-        balanced.push(next);
-      }
+  const ordered = [...buckets.values()];
+  const balanced = new Array<Topic>(items.length);
+  let position = 0;
+  for (let index = 0; position < items.length; index++) {
+    for (const bucket of ordered) {
+      if (index < bucket.length) balanced[position++] = bucket[index];
     }
   }
   return balanced;

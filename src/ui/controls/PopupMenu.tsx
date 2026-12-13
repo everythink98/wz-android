@@ -20,12 +20,13 @@ import {
   readerRadii,
   type ReaderStyleSettings,
   alphaColor,
-  fontFamilyValue,
+  createUiTypography,
   type ReaderTheme
 } from '@/ui/theme/tokens';
 import { TOUCH_HIT_SLOP } from './touchTarget';
 
 function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
+  const ui = createUiTypography(settings);
   return StyleSheet.create({
     layer: {
       flex: 1
@@ -61,18 +62,11 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     itemLast: {
       borderBottomWidth: 0
     },
-    text: {
-      color: theme.ink,
-      fontFamily: fontFamilyValue(settings.uiFontFamily),
-      fontSize: Math.round(14 * settings.uiFontScale),
-      lineHeight: Math.round(20 * settings.uiFontScale),
-      includeFontPadding: false,
-      fontWeight: '500'
-    },
+    text: ui.weightedText('500', theme.ink, 14, 20),
     textCompact: {
-      fontSize: Math.round(13 * settings.uiFontScale),
+      fontSize: ui.size(13),
       includeFontPadding: false,
-      lineHeight: Math.round(18 * settings.uiFontScale)
+      lineHeight: ui.size(18)
     },
     textSelected: {
       color: theme.primary

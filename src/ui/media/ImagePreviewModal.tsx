@@ -79,7 +79,6 @@ import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { PreviewPageLoadLayer } from './PreviewPageLoadLayer';
 import { PreviewRegionImage, type PreviewRegionViewport } from './PreviewRegionImage';
 
-const EMPTY_PREVIEW_ITEMS: ImagePreviewItem[] = [];
 const IMAGE_LOAD_TIMEOUT_MS = 30_000;
 const PAGE_SWIPE_DISTANCE_RATIO = 0.18;
 const PAGE_SWIPE_VELOCITY = 800;
@@ -357,8 +356,7 @@ class PreviewRingController {
     private items: readonly ImagePreviewItem[],
     index: number,
     private overrideIndex: number | undefined,
-    private override: ImagePreviewItem | undefined,
-    private open: boolean
+    private override: ImagePreviewItem | undefined
   ) {
     this.currentRing = createPreviewRingState(items, index, overrideIndex, override);
     this.requestedIndex = this.currentRing.selectedIndex;
@@ -387,23 +385,22 @@ class PreviewRingController {
     return this.pendingExternalRebuild;
   }
 
+  private resetTransition() {
+    this.currentEpoch += 1;
+    this.transition = { phase: 'idle' };
+    this.pendingExternalRebuild = false;
+    this.lastAppliedRevision = 0;
+  }
+
   activate() {
-    if (!this.active) {
-      this.active = true;
-      this.currentEpoch += 1;
-      this.transition = { phase: 'idle' };
-      this.pendingExternalRebuild = false;
-      this.lastAppliedRevision = 0;
-    }
+    if (!this.active) this.resetTransition();
+    this.active = true;
     return this.currentEpoch;
   }
 
   deactivate() {
     this.active = false;
-    this.currentEpoch += 1;
-    this.transition = { phase: 'idle' };
-    this.pendingExternalRebuild = false;
-    this.lastAppliedRevision = 0;
+    this.resetTransition();
     return this.currentEpoch;
   }
 
@@ -419,35 +416,27 @@ class PreviewRingController {
   }
 
   rebuild(index: number) {
-    this.currentEpoch += 1;
+    this.resetTransition();
     this.currentRing = createPreviewRingState(this.items, index, this.overrideIndex, this.override);
-    this.transition = { phase: 'idle' };
-    this.pendingExternalRebuild = false;
     this.destination = this.currentRing.selectedIndex;
-    this.lastAppliedRevision = 0;
     return { count: this.items.length, epoch: this.currentEpoch, ring: this.currentRing };
   }
 
-  observeCatalog(
+  requestExternal(
     items: readonly ImagePreviewItem[],
+    index: number,
     overrideIndex: number | undefined,
     override: ImagePreviewItem | undefined,
-    open: boolean
+    pageIsBusy: () => boolean
   ) {
-    const reopening = open && !this.open;
-    const changed = this.items !== items || this.override !== override || this.overrideIndex !== overrideIndex;
+    const catalogChanged = this.items !== items || this.override !== override || this.overrideIndex !== overrideIndex;
+    if (!catalogChanged && this.requestedIndex === index) return 'unchanged';
     this.items = items;
     this.override = override;
     this.overrideIndex = overrideIndex;
-    this.open = open;
-    return { reopening, changed };
-  }
-
-  requestExternal(index: number, catalogChanged: boolean, reopening: boolean, pageIsBusy: () => boolean) {
-    if (!reopening && !catalogChanged && this.requestedIndex === index) return 'unchanged';
     this.requestedIndex = index;
     this.destination = clampIndex(index, this.items.length);
-    if (catalogChanged || reopening) {
+    if (catalogChanged) {
       return 'rebuild';
     }
     if (this.transitioning || pageIsBusy()) {
@@ -467,16 +456,18 @@ class PreviewRingController {
     return true;
   }
 
+  private shouldIgnoreStep(epoch: number, stepId: number) {
+    return (
+      !this.isCurrentEpoch(epoch) ||
+      stepId <= this.lastSettledStepId ||
+      this.transition.phase === 'committing' ||
+      (this.transition.phase === 'animating' && this.transition.stepId > stepId)
+    );
+  }
+
   beginStep(epoch: number, stepId: number, targetIndex: number, revision: number, resetZoomNow: boolean) {
-    if (!this.isCurrentEpoch(epoch) || stepId <= this.lastSettledStepId) {
-      return false;
-    }
-    if (this.transition.phase !== 'idle' && this.transition.stepId >= stepId) {
-      return false;
-    }
-    if (this.transition.phase === 'committing') {
-      return false;
-    }
+    if (this.shouldIgnoreStep(epoch, stepId)) return false;
+    if (this.transition.phase === 'animating' && this.transition.stepId === stepId) return false;
     const zoomReset = this.transition.phase === 'animating' && this.transition.zoomReset;
     this.transition = { phase: 'animating', stepId, zoomReset: zoomReset || resetZoomNow };
     if (revision > this.lastAppliedRevision) {
@@ -487,15 +478,7 @@ class PreviewRingController {
   }
 
   cancelStep(epoch: number, stepId: number, activeIndex: number, revision: number) {
-    if (!this.isCurrentEpoch(epoch) || stepId <= this.lastSettledStepId) {
-      return false;
-    }
-    if (this.transition.phase === 'committing') {
-      return false;
-    }
-    if (this.transition.phase === 'animating' && this.transition.stepId > stepId) {
-      return false;
-    }
+    if (this.shouldIgnoreStep(epoch, stepId)) return false;
     this.lastSettledStepId = stepId;
     this.transition = { phase: 'idle' };
     if (!this.pendingExternalRebuild && revision > this.lastAppliedRevision) {
@@ -514,15 +497,7 @@ class PreviewRingController {
     targetSlot: number,
     recycleSlot: number
   ) {
-    if (!this.isCurrentEpoch(epoch) || stepId <= this.lastSettledStepId) {
-      return null;
-    }
-    if (this.transition.phase === 'committing') {
-      return null;
-    }
-    if (this.transition.phase === 'animating' && this.transition.stepId > stepId) {
-      return null;
-    }
+    if (this.shouldIgnoreStep(epoch, stepId)) return null;
     const currentRing = this.currentRing;
     const target = currentRing.slots.find(({ slot }) => slot === targetSlot);
     if (target?.page?.index !== targetIndex || targetIndex !== currentRing.centerIndex + direction) {
@@ -591,14 +566,21 @@ function clampUnit(value: number) {
   return Math.min(1, Math.max(0, Number.isFinite(value) ? value : 0));
 }
 
-export function ImagePreviewModal(props: ImagePreviewModalProps) {
-  const sessionContext = useForumMediaRequestContext(props.preview?.contentSource);
+export function ImagePreviewModal({ preview, ...props }: ImagePreviewModalProps) {
+  const sessionContext = useForumMediaRequestContext(preview?.contentSource);
   const mediaContext = useMemo(
-    () => (props.preview?.referrer ? { ...sessionContext, referrer: props.preview.referrer } : sessionContext),
-    [props.preview?.referrer, sessionContext]
+    () => (preview?.referrer ? { ...sessionContext, referrer: preview.referrer } : sessionContext),
+    [preview?.referrer, sessionContext]
   );
-  if (!props.preview?.items.length) return null;
-  return <ImagePreviewModalContent key={mediaContext.sessionIdentity} {...props} mediaContext={mediaContext} />;
+  if (!preview?.items.length) return null;
+  return (
+    <ImagePreviewModalContent
+      key={mediaContext.sessionIdentity}
+      {...props}
+      preview={preview}
+      mediaContext={mediaContext}
+    />
+  );
 }
 
 function ImagePreviewModalContent({
@@ -610,17 +592,15 @@ function ImagePreviewModalContent({
   onSelect,
   onVisibleImageChange,
   onInteraction
-}: ImagePreviewModalProps & { mediaContext: ForumMediaRequestContext }) {
+}: ImagePreviewModalProps & { mediaContext: ForumMediaRequestContext; preview: ImagePreviewList }) {
   const { styles, theme } = useReaderThemeStyles(createStyles);
   const { width, height, scale: windowScale } = useWindowDimensions();
   const insets = useSafeAreaInsets();
-  const previewItems = preview?.items || EMPTY_PREVIEW_ITEMS;
-  const itemOverride = preview?.itemOverride;
-  const itemOverrideIndex = preview?.itemOverrideIndex;
+  const { items: previewItems, itemOverride, itemOverrideIndex } = preview;
   const previewCount = previewItems.length;
-  const requestedIndex = clampIndex(preview?.index ?? 0, previewCount);
+  const requestedIndex = clampIndex(preview.index ?? 0, previewCount);
   const [previewRing] = useState(
-    () => new PreviewRingController(previewItems, requestedIndex, itemOverrideIndex, itemOverride, Boolean(preview))
+    () => new PreviewRingController(previewItems, requestedIndex, itemOverrideIndex, itemOverride)
   );
   const [ring, setRing] = useState(() => previewRing.ring);
   const activeIndex = ring.selectedIndex;
@@ -821,29 +801,15 @@ function ImagePreviewModalContent({
   );
 
   useEffect(() => {
-    const previewOpen = Boolean(preview && previewCount > 0);
-    const { reopening, changed: catalogChanged } = previewRing.observeCatalog(
+    const result = previewRing.requestExternal(
       previewItems,
+      requestedIndex,
       itemOverrideIndex,
       itemOverride,
-      previewOpen
+      pageIsBusy
     );
-    if (!previewOpen) {
-      return;
-    }
-    if (reopening) {
-      closing.value = false;
-      overlayOpacity.value = 1;
-      pullTranslateY.value = 0;
-      setChromeVisible(true);
-      setActiveZoomed(false);
-      setAnimatedSvgZoomSuspended(false);
-    }
-    if (previewRing.requestExternal(requestedIndex, catalogChanged, reopening, pageIsBusy) === 'rebuild')
-      rebuildRing(requestedIndex);
+    if (result === 'rebuild') rebuildRing(requestedIndex);
   }, [
-    closing,
-    overlayOpacity,
     pageIsBusy,
     preview,
     previewCount,
@@ -851,7 +817,6 @@ function ImagePreviewModalContent({
     previewRing,
     itemOverride,
     itemOverrideIndex,
-    pullTranslateY,
     rebuildRing,
     requestedIndex
   ]);
@@ -1386,10 +1351,6 @@ function ImagePreviewModalContent({
     }),
     [pullTranslateY]
   );
-
-  if (!preview || previewCount === 0) {
-    return null;
-  }
 
   return (
     <Modal visible transparent animationType="none" onRequestClose={closePreview}>

@@ -21,16 +21,16 @@ const defaults: ConfigT = getDefaultConfig(root);
 type Transformed = Awaited<ReturnType<typeof transform>>;
 type ModuleExports = Record<string, unknown>;
 
-async function productionTransform(config: ConfigT, files: string[]) {
+async function productionTransform(files: string[], read: (filename: string) => Buffer = readFileSync) {
   // Let Metro resolve its blockList and ignored imports, then execute Expo's installed production worker.
   const transformFile: (filename: string) => Promise<Transformed> = await getTransformFn(
     [path.join(root, 'index.ts')],
     {
       transformFile: (filename: string, options: Parameters<typeof transform>[4]) =>
-        worker.transform(config.transformer, root, path.relative(root, filename), readFileSync(filename), options)
+        worker.transform(defaults.transformer, root, path.relative(root, filename), read(filename), options)
     },
     {},
-    config,
+    defaults,
     { dev: false, minify: true, platform: 'android', type: 'module', unstable_transformProfile: 'hermes-stable' },
     {}
   );
@@ -68,6 +68,70 @@ function evaluate(result: Transformed, load: (name: string) => ModuleExports) {
 }
 
 describe('production startup Metro transform', () => {
+  const fixture = 'src/ui/imports.ts';
+  const imports = `
+    import { Home as Start, House, type LucideProps } from 'lucide-react-native';
+    import { ActivityIndicator as Busy, List, DarkTheme, LightTheme as Day } from 'react-native-paper';
+    export const values = [Start, House, Busy, List.Item, DarkTheme, Day];`;
+  const compile = async (source: string) =>
+    (await productionTransform([fixture], () => Buffer.from(source))).get(fixture)!;
+
+  const load = (modules: Record<string, ModuleExports>) => (name: string) => {
+    if (name.startsWith('@babel/')) return nativeRequire(name);
+    expect(Object.keys(modules)).toContain(name);
+    nativeRequire.resolve(name);
+    return modules[name];
+  };
+
+  it('keeps icon aliases, Paper components and themes when narrowing Android imports', async () => {
+    const stubs: Record<string, ModuleExports> = {
+      'lucide-react-native/icons/house': { __esModule: true, default: 'house' },
+      'react-native-paper/lib/module/components/ActivityIndicator': { __esModule: true, default: 'busy' },
+      'react-native-paper/lib/module/components/List/List': { __esModule: true, Item: 'item' },
+      'react-native-paper/lib/module/theme/schemes/DarkTheme': { DarkTheme: 'dark' },
+      'react-native-paper/lib/module/theme/schemes/LightTheme': { LightTheme: 'light' }
+    };
+    const result = evaluate(await compile(imports), load(stubs));
+    expect(result.values).toEqual(['house', 'house', 'busy', 'item', 'dark', 'light']);
+
+    const roots = ['lucide-react-native', 'react-native-paper'];
+    for (const source of [
+      "import * as Icons from 'lucide-react-native'; import 'react-native-paper'; export { Icons };",
+      "import * as Paper from 'react-native-paper'; import 'lucide-react-native'; export { Paper };"
+    ]) {
+      const { dependencies } = await compile(source);
+      expect(dependencies.map(({ name }) => name)).toEqual(expect.arrayContaining(roots));
+    }
+  });
+
+  it('retains every binding when Android imports include an unmapped package export', async () => {
+    const source = `
+      import { Home as Start, Icon } from 'lucide-react-native';
+      import { List, isDynamicColorSupported } from 'react-native-paper';
+      export const values = [Start, Icon, List.Item, isDynamicColorSupported];`;
+    const roots = {
+      'lucide-react-native': { Home: 1, Icon: 2 },
+      'react-native-paper': { List: { Item: 3 }, isDynamicColorSupported: 4 }
+    };
+    expect(evaluate(await compile(source), load(roots)).values).toEqual([1, 2, 3, 4]);
+  });
+
+  it('keeps root package mocks in the Android Jest transform', () => {
+    const preset = nativeRequire(nativeRequire('../../jest.config.cjs').preset + '/jest-preset');
+    const [babel, options] = Object.entries(preset.transform).find(([pattern]) =>
+      new RegExp(pattern).test(fixture)
+    )![1] as [string, object];
+    const run = { config: { cwd: root, rootDir: root }, configString: '{}', instrument: false };
+    const { code } = nativeRequire(babel).createTransformer(options).process(imports, path.join(root, fixture), run);
+    const mocks: Record<string, ModuleExports> = {
+      'lucide-react-native': { Home: 1, House: 2 },
+      'react-native-paper': { ActivityIndicator: 3, List: { Item: 4 }, DarkTheme: 5, LightTheme: 6 }
+    };
+    const exports: ModuleExports = {};
+    runInNewContext(code, { exports, require: load(mocks) });
+    expect(exports.values).toEqual([1, 2, 3, 4, 5, 6]);
+  });
+
   it('registers the background task immediately and runs worker dependencies only when invoked', async () => {
     const filename = 'src/app/notificationBackgroundTask.ts';
     const proxyAuthority = 'src/platform/network/networkProxyAuthority.ts';
@@ -83,7 +147,7 @@ describe('production startup Metro transform', () => {
       '@/platform/concurrency/keyedSerialRunner',
       './networkProxy'
     ];
-    const modules = await productionTransform(defaults, [filename, proxyAuthority]);
+    const modules = await productionTransform([filename, proxyAuthority]);
     const loads = new Set<string>();
     let task: (() => Promise<unknown>) | undefined;
     const settings = { contentSources: { nodeseek: true } };
@@ -186,7 +250,7 @@ describe('production startup Metro transform', () => {
       'src/app/notificationBackgroundTask.ts',
       'src/platform/diagnostics/diagnosticBootstrap.ts'
     ];
-    const modules = await productionTransform(defaults, files);
+    const modules = await productionTransform(files);
     const events: string[] = [];
     const hide = vi.fn();
     const stubs: Record<string, ModuleExports> = {

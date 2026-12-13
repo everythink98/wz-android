@@ -12,12 +12,8 @@ type CompatibleSvgDocumentViewProps = Readonly<{
   onRenderProcessGone?: () => void;
 }>;
 
-type CompatibleSvgDocumentFrameProps = Readonly<{
-  documentDataUri: string;
-  onLoad?: () => void;
-  onError?: () => void;
-  onRenderProcessGone?: () => void;
-}>;
+type CompatibleSvgDocumentFrameProps = Omit<CompatibleSvgDocumentViewProps, 'artifact' | 'style'> &
+  Pick<CompatibleSvgArtifact, 'documentDataUri'>;
 
 type CompatibleSvgNavigationRequest = Readonly<{
   isTopFrame?: boolean;
@@ -35,23 +31,12 @@ const SVG_ERROR_MESSAGE = 'wz-svg-error';
 
 let nextDocumentInstanceId = 0;
 
-export function CompatibleSvgDocumentView({
-  artifact,
-  style,
-  onLoad,
-  onError,
-  onRenderProcessGone
-}: CompatibleSvgDocumentViewProps) {
-  const identity = `${artifact.requestIdentity}\u0000${artifact.documentDataUri}`;
+export function CompatibleSvgDocumentView({ artifact, style, ...events }: CompatibleSvgDocumentViewProps) {
+  const { requestIdentity, documentDataUri } = artifact;
+  const identity = useMemo(() => `${requestIdentity}\u0000${documentDataUri}`, [requestIdentity, documentDataUri]);
   return (
     <View testID="compatible-svg-document-container" pointerEvents="none" style={[componentStyles.container, style]}>
-      <CompatibleSvgDocumentFrame
-        key={identity}
-        documentDataUri={artifact.documentDataUri}
-        onError={onError}
-        onLoad={onLoad}
-        onRenderProcessGone={onRenderProcessGone}
-      />
+      <CompatibleSvgDocumentFrame key={identity} {...events} documentDataUri={documentDataUri} />
     </View>
   );
 }
@@ -73,7 +58,7 @@ function CompatibleSvgDocumentFrame({
   const readyMessage = `${SVG_READY_MESSAGE}:${instanceId}`;
   const errorMessage = `${SVG_ERROR_MESSAGE}:${instanceId}`;
 
-  const validDocumentDataUri = isSvgDocumentDataUri(documentDataUri);
+  const validDocumentDataUri = useMemo(() => isSvgDocumentDataUri(documentDataUri), [documentDataUri]);
   const source = useMemo(
     () => ({
       baseUrl: 'about:blank',

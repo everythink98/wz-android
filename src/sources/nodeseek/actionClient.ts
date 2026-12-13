@@ -1,7 +1,7 @@
 import { nodeSeekActionErrorMessage, type NodeSeekActionRequest } from './actionRequest';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { NODESEEK_VOTE_API_HEADERS, normalizeNodeSeekVoteInfo } from './polls';
-import { fetchWithTimeout, isDefinitiveHttpRejection, type Fetcher } from '@/platform/network/request';
+import { fetchWithTimeout, isDefinitiveHttpRejection, type RequestOptions } from '@/platform/network/request';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import { isRecord } from '@/domain/forum/html';
 import { isNodeSeekChallengeResponse, NODESEEK_BASE_URL } from './protocol';
@@ -85,11 +85,8 @@ export async function fetchNodeSeekVoteInfo({
   signal,
   timeoutMs,
   userAgent
-}: {
+}: RequestOptions & {
   pollId: string;
-  fetcher?: Fetcher;
-  signal?: AbortSignal;
-  timeoutMs?: number;
   userAgent?: string;
 }) {
   const cleanPollId = pollId.trim();
@@ -134,11 +131,8 @@ export async function runNodeSeekAction({
   signal,
   timeoutMs,
   userAgent
-}: {
+}: RequestOptions & {
   request: NodeSeekActionRequest;
-  fetcher?: Fetcher;
-  signal?: AbortSignal;
-  timeoutMs?: number;
   userAgent?: string;
 }) {
   const cleanUserAgent = (await resolveWebViewUserAgent(userAgent, signal)).trim();

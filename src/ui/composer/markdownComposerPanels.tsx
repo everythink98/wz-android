@@ -113,18 +113,23 @@ function selectToolbarState({ editor }: { editor: TiptapEditor | null }): Toolba
   const editorState = editor.state;
   const cached = toolbarStateByEditor.get(editor);
   if (cached?.editorState === editorState) return cached.toolbarState;
+
+  // At a cursor, nodesBetween would scan preceding siblings to find only the resolved ancestors.
+  const { empty, $from } = editorState.selection;
+  const inNode = (name: string) =>
+    empty ? Boolean(findParentNodeClosestToPos($from, (node) => node.type.name === name)) : editor.isActive(name);
   const toolbarState: ToolbarState = {
-    blockquote: editor.isActive('blockquote'),
+    blockquote: inNode('blockquote'),
     bold: editor.isActive('bold'),
-    bulletList: editor.isActive('bulletList'),
+    bulletList: inNode('bulletList'),
     code: editor.isActive('code'),
-    codeBlock: editor.isActive('codeBlock'),
-    heading: editor.isActive('heading') ? Number(editor.getAttributes('heading').level || 2) : 0,
+    codeBlock: inNode('codeBlock'),
+    heading: inNode('heading') ? Number(editor.getAttributes('heading').level || 2) : 0,
     italic: editor.isActive('italic'),
-    orderedList: editor.isActive('orderedList'),
+    orderedList: inNode('orderedList'),
     strike: editor.isActive('strike'),
-    table: editor.isActive('table'),
-    taskList: editor.isActive('taskList'),
+    table: inNode('table'),
+    taskList: inNode('taskList'),
     underline: editor.isActive('underline'),
     link: editor.isActive('link')
   };

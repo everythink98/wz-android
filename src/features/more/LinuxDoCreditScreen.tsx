@@ -34,8 +34,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     header: { gap: 6, paddingTop: 16, paddingBottom: 12 },
     title: { ...ui.text(theme.ink, 14, 21), fontWeight: '600' },
     balance: {
-      ...ui.text(theme.ink, 28),
-      fontWeight: '600',
+      ...ui.weightedText('600', theme.ink, 28),
       fontVariant: ['tabular-nums']
     },
     text: {
@@ -45,8 +44,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       flexBasis: '50%'
     },
     amount: {
-      ...ui.text(theme.ink, 16),
-      fontWeight: '600',
+      ...ui.weightedText('600', theme.ink, 16),
       fontVariant: ['tabular-nums'],
       maxWidth: '100%',
       marginLeft: 'auto'

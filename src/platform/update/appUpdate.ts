@@ -15,44 +15,26 @@ const GITHUB_RELEASE_APK_PATH_PREFIX = '/everythink98/wz-android/releases/downlo
 const SHA256_PATTERN = /^[a-f0-9]{64}$/i;
 const PINNED_RELEASE_SIGNER_SHA256 = cleanSha256(appConfig.expo.extra.releaseSignerSha256);
 
-export type AppUpdateInfo = {
-  version: string;
-  apkUrl: string;
-  notes: string;
+type ApkIdentity = {
   sha256: string;
   packageName: string;
   versionName: string;
   versionCode: number;
   signerSha256: string;
+};
+
+export type AppUpdateInfo = ApkIdentity & {
+  version: string;
+  apkUrl: string;
+  notes: string;
 };
 
 export function sameAppUpdate(left: AppUpdateInfo | null | undefined, right: AppUpdateInfo | null | undefined) {
   return Boolean(left && right && left.versionCode === right.versionCode && left.sha256 === right.sha256);
 }
 
-type ReleaseManifest = {
-  apkName: string;
-  sha256: string;
-  packageName: string;
-  versionName: string;
-  versionCode: number;
-  signerSha256: string;
-  gitSha?: string;
-  packageLockSha256?: string;
-  nodeVersion?: string;
-  npmVersion?: string;
-  javaVersion?: string;
-  gradleVersion?: string;
-  builtAbis?: string[];
-};
-
-type ApkInspection = {
-  sha256?: unknown;
-  packageName?: unknown;
-  versionName?: unknown;
-  versionCode?: unknown;
-  signerSha256?: unknown;
-};
+type ReleaseManifest = ApkIdentity & { apkName: string };
+type ApkInspection = Partial<Record<keyof ApkIdentity, unknown>>;
 
 export type ApkInstaller = {
   inspectApk?: (uri: string) => Promise<ApkInspection>;
@@ -236,10 +218,14 @@ export function getAppUpdateFromRelease(
   }
   const manifest = parseReleaseManifest(manifestValue, version);
   const apkUrl = releaseAssetUrl(release, release.tag_name, manifest.apkName);
+  return appUpdateInfo(version, apkUrl, typeof release.body === 'string' ? release.body : '', manifest);
+}
+
+function appUpdateInfo(version: string, apkUrl: string, notes: string, manifest: ReleaseManifest): AppUpdateInfo {
   return {
     version,
     apkUrl,
-    notes: typeof release.body === 'string' ? release.body : '',
+    notes,
     sha256: manifest.sha256,
     packageName: manifest.packageName,
     versionName: manifest.versionName,
@@ -300,16 +286,7 @@ export function parseSavedAppUpdate(value: unknown): AppUpdateInfo {
   if (typeof info.apkUrl !== 'string' || !isExpectedReleaseAssetUrl(info.apkUrl, `v${version}`, UPDATE_APK_NAME)) {
     throw new Error('更新记录下载地址不可信。');
   }
-  return {
-    version,
-    apkUrl: info.apkUrl,
-    notes: typeof info.notes === 'string' ? info.notes : '',
-    sha256: manifest.sha256,
-    packageName: manifest.packageName,
-    versionName: manifest.versionName,
-    versionCode: manifest.versionCode,
-    signerSha256: manifest.signerSha256
-  };
+  return appUpdateInfo(version, info.apkUrl, typeof info.notes === 'string' ? info.notes : '', manifest);
 }
 
 export async function verifyDownloadedApk(

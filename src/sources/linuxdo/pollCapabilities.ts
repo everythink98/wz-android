@@ -159,64 +159,41 @@ export async function loadLinuxDoComposerRules(
       accept: Object.keys(settings).length ? () => acceptForumReadResponse(response) : undefined
     };
   };
-  const readSite = async (): Promise<{ value: unknown; accept: () => void }> => {
+  const readRule = async (path: '/site.json' | typeof LINUXDO_CURRENT_SESSION_PATH) => {
+    const currentSession = path === LINUXDO_CURRENT_SESSION_PATH;
+    const invalidUrl = currentSession ? 'linux.do 当前账号接口返回了其他页面' : 'linux.do 发帖规则返回了其他站点的页面';
     let response: Response | undefined;
-    const siteFetcher: Fetcher = async (url, init) => {
-      const next = await fetcher(url, init);
-      response = next;
-      assertLinuxDoRuleResponseOrigin(next, { allowEmpty: true });
-      return next;
-    };
-    let value: unknown;
-    try {
-      value = await runLinuxDoAction({
-        fetcher: siteFetcher,
-        signal,
-        userAgent,
-        browserFetchIntent,
-        request: { path: '/site.json', method: 'GET', headers: {} }
-      });
-    } catch (error) {
-      if (response) rejectForumReadResponse(response);
-      throw error;
-    }
-    const siteResponse = response;
-    if (!siteResponse) throw new Error('linux.do 发帖规则返回了其他站点的页面');
-    assertLinuxDoRuleResponseOrigin(siteResponse, { allowEmpty: false });
-    return { value, accept: () => acceptForumReadResponse(siteResponse) };
-  };
-  const readSession = async (): Promise<{ value: unknown; accept: () => void }> => {
-    let response: Response | undefined;
-    const sessionFetcher: Fetcher = async (url, init) => {
+    const ruleFetcher: Fetcher = async (url, init) => {
       const next = await fetcher(url, init);
       response = next;
       if (next.url && !isLinuxDoResponseOrigin(next.url)) {
         rejectForumReadResponse(next);
-        throw new Error('linux.do 当前账号接口返回了其他页面');
+        throw new Error(invalidUrl);
       }
       return next;
     };
     let value: unknown;
     try {
       value = await runLinuxDoAction({
-        fetcher: sessionFetcher,
+        fetcher: ruleFetcher,
         signal,
         userAgent,
         browserFetchIntent,
-        request: { path: LINUXDO_CURRENT_SESSION_PATH, method: 'GET', headers: {} }
+        request: { path, method: 'GET', headers: {} }
       });
     } catch (error) {
       if (response) rejectForumReadResponse(response);
       throw error;
     }
-    const sessionResponse = response;
-    if (!sessionResponse) throw new Error('linux.do 当前账号接口返回了其他页面');
-    assertLinuxDoCurrentSessionResponseUrl(sessionResponse);
-    return { value, accept: () => acceptForumReadResponse(sessionResponse) };
+    const result = response;
+    if (!result) throw new Error(invalidUrl);
+    if (currentSession) assertLinuxDoCurrentSessionResponseUrl(result);
+    else assertLinuxDoRuleResponseOrigin(result, { allowEmpty: false });
+    return { value, accept: () => acceptForumReadResponse(result) };
   };
   const [siteResult, sessionResult, bootSettingsResult] = await Promise.all([
-    readSite(),
-    readSession(),
+    readRule('/site.json'),
+    readRule(LINUXDO_CURRENT_SESSION_PATH),
     settingsResponse().catch((error) => {
       if (requireSettings || signal?.aborted) throw error;
       return { settings: {}, accept: undefined };

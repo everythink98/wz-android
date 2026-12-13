@@ -1,7 +1,7 @@
 import type { BrowserFetchOwner } from '@/platform/network/browserFetchIntent';
 import { ACCESS_REQUIREMENT_NOTICE_PATTERN_SOURCE } from '@/domain/forum/accessRequirements';
 import { NODESEEK_BROWSER_GUEST_CONTROLS } from '@/platform/network/nodeSeekGuestControls';
-import { NODESEEK_SEARCH_REJECTION_SELECTOR } from './protocol';
+import { NODESEEK_SEARCH_REJECTION_SELECTOR, nodeSeekEmbeddedPatterns } from './protocol';
 import { NODESEEK_BROWSER_FETCH_TIMEOUT_MS, NODESEEK_BROWSER_POLL_INTERVAL_MS } from '@/sources/browserFetchTiming';
 
 export const NODESEEK_BROWSER_FETCH_SCRIPT = `
@@ -89,11 +89,21 @@ export const NODESEEK_BROWSER_FETCH_SCRIPT = `
       const bytes = new TextEncoder().encode(json);
       let binary = "";
       for (let index = 0; index < bytes.length; index += 8192) {
-        binary += String.fromCharCode(...bytes.slice(index, index + 8192));
+        binary += String.fromCharCode.apply(null, bytes.subarray(index, index + 8192));
       }
       return btoa(binary);
     }
     return btoa(unescape(encodeURIComponent(json)));
+  };
+  const decodeBase64Utf8 = (candidate) => {
+    try {
+      if (typeof atob === "function" && typeof Uint8Array.fromBase64 === "function" && typeof TextDecoder === "function") {
+        const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+        if (decoder.fatal && decoder.ignoreBOM) return decoder.decode(Uint8Array.fromBase64(candidate));
+      }
+    } catch {}
+    // atob returns one byte per character. Only literal % and non-ASCII bytes need escaping.
+    return decodeURIComponent(atob(candidate).replace(/[%\\x80-\\xff]/g, (char) => "%" + char.charCodeAt(0).toString(16)));
   };
   const windowConfigPostDataHtml = () => {
     const config = window.__config__;
@@ -195,12 +205,22 @@ export const NODESEEK_BROWSER_FETCH_SCRIPT = `
       const guestState = hasVisibleNodeSeekGuestControls() ? "anonymous" : "no-visible-guest-controls";
       return '<meta name="nodeseekAccountState" content="' + guestState + '">' + html;
     }
-    const scripts = [...html.matchAll(/<script\\b[^>]*>([\\s\\S]*?)<\\/script>/gi)].map((match) => match[1]);
-    const attributes = [...html.matchAll(/\\sdata-[\\w:-]+=["']([^"']*eyJ[A-Za-z0-9+/=]+[^"']*)["']/g)].map((match) => match[1]);
+    function* embeddedCandidates() {
+      for (const source of [${nodeSeekEmbeddedPatterns.sources.join(', ')}]) {
+        for (const [, content] of html.matchAll(source)) {
+          if (content === undefined) break;
+          for (const [candidate] of content.matchAll(${nodeSeekEmbeddedPatterns.candidate})) yield candidate;
+        }
+      }
+    }
     let embedded = {};
-    for (const candidate of [...scripts, ...attributes].flatMap((text) => text.match(/eyJ[A-Za-z0-9+/=]+/g) || [])) {
+    for (const candidate of embeddedCandidates()) {
+      // Candidate tokens contain no whitespace. Skip impossible Base64 tails before both decoders throw.
+      if (candidate.length % 4 === 1) continue;
+      const padding = candidate.indexOf("=");
+      if (padding >= 0 && (candidate.length % 4 !== 0 || padding < candidate.length - 2 || !candidate.endsWith("="))) continue;
       try {
-        const json = decodeURIComponent(Array.from(atob(candidate), (char) => "%" + char.charCodeAt(0).toString(16).padStart(2, "0")).join(""));
+        const json = decodeBase64Utf8(candidate);
         const parsed = JSON.parse(json);
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)
           && ["user", "currentUser", "current_user", "account", "postData", "rotateTopics", "topicList", "allCategory", "posts"].some((key) => parsed[key])) {

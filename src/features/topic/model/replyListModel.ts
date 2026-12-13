@@ -20,61 +20,39 @@ export type TopicReplyListItem =
   | { type: 'emptyReplies'; key: string }
   | ReplyRow;
 
-export type ReplyRow =
-  | {
-      type: 'reply';
-      key: string;
-      reply: Reply;
-      replyFloor: number;
-      bodyContent?: ReplyRenderableContent;
-      networkMediaCount?: number;
-      plannedRowCount?: number;
-      signatureContent?: ReplyRenderableContent;
-    }
-  | { type: 'replyStart'; key: string; reply: Reply; replyFloor: number }
-  | {
-      type: 'replyQuoteSummary';
-      key: string;
-      reply: Reply;
-      replyFloor: number;
-      quote: QuotedPostMetadata;
-      quotedReply?: Reply;
-      expanded: boolean;
-      loading: boolean;
-      hasContent: boolean;
-    }
-  | {
-      type: 'replyQuoteContent';
-      key: string;
-      contentToken: string;
-      reply: Reply;
-      replyFloor: number;
-      instanceKey: string;
-      measureForMaterialization: boolean;
-      reference: QuotedPostReference;
-      content: ReplyQuoteContent;
-      first: boolean;
-      last: boolean;
-    }
-  | {
-      type: 'replyContent';
-      key: string;
-      reply: Reply;
-      replyFloor: number;
-      content: ReplyQuoteContent;
-      first: boolean;
-      last: boolean;
-    }
-  | {
-      type: 'replySignatureContent';
-      key: string;
-      reply: Reply;
-      replyFloor: number;
-      content: ReplyRenderableContent;
-      first: boolean;
-      last: boolean;
-    }
-  | { type: 'replyEnd'; key: string; reply: Reply; replyFloor: number };
+type ReplyRowBase = { key: string; reply: Reply; replyFloor: number };
+type ReplySegment = { first: boolean; last: boolean };
+
+export type ReplyRow = ReplyRowBase &
+  (
+    | {
+        type: 'reply';
+        bodyContent?: ReplyRenderableContent;
+        networkMediaCount?: number;
+        plannedRowCount?: number;
+        signatureContent?: ReplyRenderableContent;
+      }
+    | { type: 'replyStart' }
+    | {
+        type: 'replyQuoteSummary';
+        quote: QuotedPostMetadata;
+        quotedReply?: Reply;
+        expanded: boolean;
+        loading: boolean;
+        hasContent: boolean;
+      }
+    | (ReplySegment & {
+        type: 'replyQuoteContent';
+        contentToken: string;
+        instanceKey: string;
+        measureForMaterialization: boolean;
+        reference: QuotedPostReference;
+        content: ReplyQuoteContent;
+      })
+    | (ReplySegment & { type: 'replyContent'; content: ReplyQuoteContent })
+    | (ReplySegment & { type: 'replySignatureContent'; content: ReplyRenderableContent })
+    | { type: 'replyEnd' }
+  );
 
 export type ReplyQuoteState = {
   expandedQuotes: Record<string, boolean>;
@@ -126,21 +104,10 @@ export function replyQuoteSlots(reply: Reply, source: Source | undefined): reado
   return slots;
 }
 
-function replyBodyRows(body: CompiledForumContent | undefined) {
-  const bodyRows: ReplyBodyRow[] = [];
-  const inlineQuoteOffsets: number[] = [];
-  for (const row of body?.rows ?? []) {
-    if (row.type === 'quote') {
-      inlineQuoteOffsets.push(bodyRows.length);
-      continue;
-    }
-    const key =
-      row.type === 'poll'
-        ? `poll:${row.keySuffix}:${row.poll.name || row.poll.id || stableTextHash(JSON.stringify(row.poll))}`
-        : `${row.type}:${row.semanticId}:${row.segmentIndex}`;
-    bodyRows.push({ content: row, key });
-  }
-  return { bodyRows, inlineQuoteOffsets };
+function replyRowKey(row: ReplyQuoteContent) {
+  return row.type === 'poll'
+    ? `poll:${row.keySuffix}:${row.poll.name || row.poll.id || stableTextHash(JSON.stringify(row.poll))}`
+    : `${row.type}:${row.semanticId}:${row.segmentIndex}`;
 }
 
 // A reply owns its row order and keys. Only the quote slots depend on the current window and expansion state.
@@ -149,12 +116,18 @@ function planReplyRows(reply: Reply, source: Source | undefined): PlannedReplyRo
   const key = getReplyKey(reply);
   const replyFloor = reply.floor ?? 0;
   const quotes = !reply.systemAction && reply.quotedPosts?.length ? replyQuoteSlots(reply, source) : [];
-  const { bodyRows, inlineQuoteOffsets } = replyBodyRows(content?.body);
+  const body = content?.body.rows ?? [];
   const signature = content?.signature.rows.filter((row) => row.type !== 'poll' && row.type !== 'quote') ?? [];
-  const bodyContent = bodyRows[0]?.content;
+  let bodyContent: ReplyQuoteContent | undefined;
+  let inlineCount = 0;
+  for (const row of body) {
+    if (row.type === 'quote') inlineCount++;
+    else bodyContent ??= row;
+  }
+  const bodyCount = body.length - inlineCount;
   if (
     !quotes.length &&
-    bodyRows.length <= 1 &&
+    bodyCount <= 1 &&
     signature.length <= 1 &&
     bodyContent?.type !== 'poll' &&
     (!content ||
@@ -169,38 +142,43 @@ function planReplyRows(reply: Reply, source: Source | undefined): PlannedReplyRo
         replyFloor,
         bodyContent,
         networkMediaCount: (bodyContent?.networkMediaCount ?? 0) + (signatureContent?.networkMediaCount ?? 0),
-        plannedRowCount: bodyRows.length + signature.length,
+        plannedRowCount: bodyCount + signature.length,
         signatureContent
       }
     ];
   }
 
   const rows: PlannedReplyRow[] = [{ type: 'replyStart', key, reply, replyFloor }];
+  // Excerpts without inline placeholders precede the body or follow the final inline quote.
+  let quoteIndex = 0;
   let bodyIndex = 0;
-  const appendBodyUntil = (end: number) => {
-    while (bodyIndex < end) {
-      const item = bodyRows[bodyIndex];
-      rows.push({
-        type: 'replyContent',
-        key: `${key}:body:${item.key}`,
-        reply,
-        replyFloor,
-        content: item.content,
-        first: bodyIndex === 0,
-        last: bodyIndex === bodyRows.length - 1
-      });
-      bodyIndex++;
+  if (!inlineCount) {
+    for (const slot of quotes) rows.push(slot);
+  }
+  for (const row of body) {
+    if (row.type === 'quote') {
+      inlineCount--;
+      while (quoteIndex < quotes.length) {
+        rows.push(quotes[quoteIndex++]);
+        if (inlineCount) break;
+      }
+      continue;
     }
-  };
-  quotes.forEach((slot, index) => {
-    appendBodyUntil(inlineQuoteOffsets[index] ?? 0);
-    rows.push(slot);
-  });
-  appendBodyUntil(bodyRows.length);
+    rows.push({
+      type: 'replyContent',
+      key: `${key}:body:${replyRowKey(row)}`,
+      reply,
+      replyFloor,
+      content: row,
+      first: bodyIndex === 0,
+      last: bodyIndex === bodyCount - 1
+    });
+    bodyIndex++;
+  }
   signature.forEach((row, index) => {
     rows.push({
       type: 'replySignatureContent',
-      key: `${key}:signature:${row.type}:${row.semanticId}:${row.segmentIndex}`,
+      key: `${key}:signature:${replyRowKey(row)}`,
       reply,
       replyFloor,
       content: row,
@@ -240,7 +218,10 @@ function quotedPostContent(reply: Reply, source: Source): QuotedPostContentEntry
     role: 'quoted-reply',
     source
   });
-  const { bodyRows: rows } = replyBodyRows(body);
+  const rows: ReplyBodyRow[] = [];
+  for (const content of body.rows) {
+    if (content.type !== 'quote') rows.push({ content, key: replyRowKey(content) });
+  }
   const entry = {
     source,
     rows,
@@ -366,11 +347,7 @@ export function buildReplyListItems({
   topicShowsAccessNotice: boolean;
 }): TopicReplyListItem[] {
   if (!canShowReplies || topicShowsAccessNotice) return [];
-  return [
-    { type: 'replyControls', key: 'reply-controls' },
-    ...(showWindowStart ? ([{ type: 'replyWindowStart', key: 'reply-window-start' }] as const) : []),
-    ...(replyItems.length
-      ? replyItems
-      : ([{ type: 'emptyReplies', key: 'empty-replies' }] satisfies TopicReplyListItem[]))
-  ];
+  const controls: TopicReplyListItem[] = [{ type: 'replyControls', key: 'reply-controls' }];
+  if (showWindowStart) controls.push({ type: 'replyWindowStart', key: 'reply-window-start' });
+  return controls.concat(replyItems.length ? replyItems : [{ type: 'emptyReplies', key: 'empty-replies' }]);
 }

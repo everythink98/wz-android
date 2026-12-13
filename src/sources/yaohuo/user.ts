@@ -1,6 +1,6 @@
 import type { Topic, UserDetails, UserTopicsPage, UserRepliesPage } from '@/domain/forum/models';
 import { sortTopicsByCreatedAt } from '@/domain/forum/html';
-import type { Fetcher } from '@/platform/network/request';
+import type { RequestOptions } from '@/platform/network/request';
 import {
   copySourceDiagnosticSummary,
   mergeSourceDiagnosticSummaries
@@ -20,7 +20,7 @@ import {
   yaohuoUserTopicNextPageUrlFromRoot
 } from './protocol';
 
-type UserReadOptions = { fetcher?: Fetcher; signal?: AbortSignal; timeoutMs?: number; cursor?: string | null };
+type UserReadOptions = RequestOptions & { cursor?: string | null };
 type YaohuoActivity = {
   topicsUrl: string;
   repliesUrl: string;

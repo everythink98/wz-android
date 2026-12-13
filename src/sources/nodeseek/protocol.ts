@@ -141,34 +141,24 @@ export function resolvedNodeSeekPostPage(document: NodeSeekPageDocument, id: str
   return null;
 }
 
-function nodeSeekPostPagerLinks(root: ReturnType<typeof parseHtml>) {
-  return [
-    ...root.querySelectorAll('.nsk-pager a[href]'),
-    ...root.querySelectorAll('[role="navigation"][aria-label="pagination"] a[href]'),
-    ...root.querySelectorAll('a[rel="next"][href]')
-  ];
-}
-
-export function nextNodeSeekPostPage(document: NodeSeekPageDocument, id: string, currentPage = 1) {
+export function nodeSeekPostPages(document: NodeSeekPageDocument, id: string, currentPage = 1) {
+  const links = document.root.querySelectorAll(
+    '.nsk-pager a[href], [role="navigation"][aria-label="pagination"] a[href], a[rel="next"][href]'
+  );
   let nextPage: number | null = null;
-  for (const link of nodeSeekPostPagerLinks(document.root)) {
+  let lastPage = currentPage;
+  for (const link of links) {
     const page = nodeSeekPostPageFromHref(link.getAttribute('href'), id);
-    if (page && page > currentPage && (!nextPage || page < nextPage)) {
-      nextPage = page;
+    if (page && page > currentPage) {
+      if (!nextPage || page < nextPage) nextPage = page;
+      if (page > lastPage) lastPage = page;
     }
   }
-  return nextPage;
+  return { nextPage, lastPage };
 }
 
 export function lastNodeSeekPostPage(document: NodeSeekPageDocument, id: string, currentPage = 1) {
-  let lastPage = currentPage;
-  for (const link of nodeSeekPostPagerLinks(document.root)) {
-    const page = nodeSeekPostPageFromHref(link.getAttribute('href'), id);
-    if (page && page > lastPage) {
-      lastPage = page;
-    }
-  }
-  return lastPage;
+  return nodeSeekPostPages(document, id, currentPage).lastPage;
 }
 
 export function nextNodeSeekListPage(document: NodeSeekPageDocument, currentPage = 1) {
@@ -190,14 +180,12 @@ export function nextNodeSeekListPage(document: NodeSeekPageDocument, currentPage
 
 export function withNodeSeekReplyPagination(
   topic: TopicDetail,
-  document: NodeSeekPageDocument,
-  id: string,
+  linkedNextPage: number | null,
+  postData: Record<string, unknown> | null,
   currentPage = 1
 ) {
-  const postData = document.embedded && isRecord(document.embedded.postData) ? document.embedded.postData : null;
   const pageCount = postData ? nodeSeekEmbeddedPostPageCount(postData) : undefined;
-  const nextPage =
-    nextNodeSeekPostPage(document, id, currentPage) || (pageCount && currentPage < pageCount ? currentPage + 1 : null);
+  const nextPage = linkedNextPage || (pageCount && currentPage < pageCount ? currentPage + 1 : null);
   if (!topic.replyHasMore && nextPage) {
     return {
       ...topic,
@@ -248,12 +236,22 @@ export function nodeSeekAccessRequirementFromListRow(
   return accessRequirementFromElements(row, [...row.children, row], title);
 }
 
-function embeddedCandidates(html: string) {
-  const scriptContents = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map((match) => match[1]);
-  const dataAttributes = [...html.matchAll(/\sdata-[\w:-]+=["']([^"']*eyJ[A-Za-z0-9+/=]+[^"']*)["']/g)].map(
-    (match) => match[1]
-  );
-  return [...scriptContents, ...dataAttributes].flatMap((content) => content.match(/eyJ[A-Za-z0-9+/=]+/g) || []);
+export const nodeSeekEmbeddedPatterns = {
+  sources: [
+    /<script\b(?![^<>]*>\s*<\/script>)(?:[^>]*>([\s\S]*?)<\/script>)?/gi,
+    /\sdata-[\w:-]+=["'](?=[^"']*?eyJ[A-Za-z0-9+\/=])([^"']*)["']/g
+  ],
+  candidate: /eyJ[A-Za-z0-9+\/=]+/g
+};
+
+function* embeddedCandidates(html: string) {
+  for (const source of nodeSeekEmbeddedPatterns.sources) {
+    for (const [, content] of html.matchAll(source)) {
+      // If this script has no closing tag, no later script can have one either.
+      if (content === undefined) break;
+      for (const [candidate] of content.matchAll(nodeSeekEmbeddedPatterns.candidate)) yield candidate;
+    }
+  }
 }
 
 export function extractNodeSeekEmbeddedData(html: string) {

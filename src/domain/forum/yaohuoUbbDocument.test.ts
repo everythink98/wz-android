@@ -34,6 +34,7 @@ describe('妖火 UBB 文本', () => {
       '[img]\n/a.gif[/img]',
       '[movie]https://example.invalid/v|[/movie]',
       '[movie]https://a.invalid/v|https://a.invalid/p|x[/movie]',
+      '[movie]https://a.invalid/v|https://a.invalid/p|[/movie]',
       '[url=/bbs/userinfo.aspx?touserid=0]@无效[/url]',
       '[img]',
       '[code]' + mention

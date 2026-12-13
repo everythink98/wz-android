@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook as renderNativeHook, waitFor } from '@testing-library/react-native';
+import { actAndWait } from '../../helpers/actAndWait';
 import type { ReadGateway } from '@/sources/readGateway';
 import type { LinuxDoLevelProfile } from '@/domain/forum/discourseLevel';
 import { resolveForumReadPlan } from '@/domain/forum/readPlan';
@@ -217,9 +218,7 @@ describe('account workflows with canonical identity reconciliation', () => {
     await waitFor(() => expect(mockManagedLinuxDoLevelProfile).toHaveBeenCalledTimes(1));
     overrides.sessionEpochs = { ...overrides.sessionEpochs, linuxdo: overrides.sessionEpochs.linuxdo + 1 };
     overrides.linuxDoLevelPlan = pendingLevelPlan;
-    await act(async () => {
-      await hook.rerender(undefined);
-    });
+    await actAndWait(() => hook.rerender(undefined));
     expect(settled).toHaveBeenCalledWith(false);
   });
 
@@ -253,9 +252,7 @@ describe('account workflows with canonical identity reconciliation', () => {
     overrides.linuxDoLevelPlan = confirmedLevelPlan;
     await hook.rerender({});
     expect(getLevelProfile).toHaveBeenCalledTimes(1);
-    await act(async () => {
-      await expect(recovery.resume()).resolves.toBe('completed');
-    });
+    await actAndWait(() => expect(recovery.resume()).resolves.toBe('completed'));
 
     expect(getLevelProfile).toHaveBeenCalledTimes(2);
     await waitFor(() => {
@@ -329,9 +326,7 @@ describe('account workflows with canonical identity reconciliation', () => {
     await hook.rerender({});
 
     await waitFor(() => expect(recoverySignal?.aborted).toBe(true));
-    await act(async () => {
-      await expect(resume).resolves.toBe('stale');
-    });
+    await actAndWait(() => expect(resume).resolves.toBe('stale'));
   });
 
   it('settles a pending Level command when its controller unmounts', async () => {
@@ -347,9 +342,7 @@ describe('account workflows with canonical identity reconciliation', () => {
       void hook.result.current.refreshLinuxDoLevel().then(settled);
     });
     await waitFor(() => expect(getLevelProfile).toHaveBeenCalledTimes(1));
-    await act(async () => {
-      await hook.unmount();
-    });
+    await actAndWait(() => hook.unmount());
     expect(signal?.aborted).toBe(true);
     expect(settled).toHaveBeenCalledWith(false);
     pending.resolve({ username: 'alice' } as LinuxDoLevelProfile);
@@ -373,12 +366,8 @@ describe('account workflows with canonical identity reconciliation', () => {
     await waitFor(() => expect(showLinuxDoVerification).toHaveBeenCalledTimes(1));
     const recovery = showLinuxDoVerification.mock.calls[0]?.[1];
     if (!recovery) throw new Error('Expected exact Level recovery');
-    await act(async () => {
-      await hook.unmount();
-    });
-    await act(async () => {
-      await expect(recovery.resume()).resolves.toBe('stale');
-    });
+    await actAndWait(() => hook.unmount());
+    await actAndWait(() => expect(recovery.resume()).resolves.toBe('stale'));
     expect(getLevelProfile).toHaveBeenCalledTimes(1);
     expect(notify).not.toHaveBeenCalled();
   });
@@ -547,9 +536,7 @@ describe('account workflows with canonical identity reconciliation', () => {
     const reconcileAccountStatus = jest.fn(async () => changed);
     const { hook } = await renderAccountController({ reconcileAccountStatus });
 
-    await act(async () => {
-      await expect(hook.result.current.checkNodeSeekAccount()).resolves.toBe(changed);
-    });
+    await actAndWait(() => expect(hook.result.current.checkNodeSeekAccount()).resolves.toBe(changed));
   });
 
   it('keeps unknown identity retryable without invoking a logout or clear path', async () => {
@@ -623,9 +610,7 @@ describe('account workflows with canonical identity reconciliation', () => {
       await expect(hook.result.current.checkNodeSeekAccount()).resolves.toMatchObject({ status: 'same' });
     });
     first.resolve({ status: 'changed', session: loggedInSession });
-    await act(async () => {
-      await expect(oldCheck).resolves.toMatchObject({ status: 'stale' });
-    });
+    await actAndWait(() => expect(oldCheck).resolves.toMatchObject({ status: 'stale' }));
 
     expect(notify.mock.calls.filter(([message]) => message === '已确认 NodeSeek当前账号。')).toHaveLength(1);
   });
@@ -639,9 +624,7 @@ describe('account workflows with canonical identity reconciliation', () => {
     });
 
     expect(clearLoginState).not.toHaveBeenCalled();
-    await act(async () => {
-      await hook.result.current.clearLogin();
-    });
+    await actAndWait(() => hook.result.current.clearLogin());
 
     expect(clearLoginState).toHaveBeenCalledTimes(1);
     expect(clearLoginState).toHaveBeenCalledWith('nodeseek');
@@ -655,9 +638,7 @@ describe('account workflows with canonical identity reconciliation', () => {
       webViewRef: ref({ reload }) as never
     });
 
-    await act(async () => {
-      await hook.result.current.clearLogin();
-    });
+    await actAndWait(() => hook.result.current.clearLogin());
 
     expect(reload).not.toHaveBeenCalled();
   });
@@ -672,9 +653,7 @@ describe('account workflows with canonical identity reconciliation', () => {
       resetLinuxDoWebView
     });
 
-    await act(async () => {
-      await hook.result.current.clearLinuxDoCookie();
-    });
+    await actAndWait(() => hook.result.current.clearLinuxDoCookie());
 
     expect(clearLoginState).toHaveBeenCalledTimes(1);
     expect(clearLoginState).toHaveBeenCalledWith('linuxdo');

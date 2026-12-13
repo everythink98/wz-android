@@ -12,7 +12,10 @@ describe('linux.do AI search model', () => {
       { ...standard[0], id: '3', title: 'AI only', isAiGenerated: true }
     ];
 
-    expect(mergeLinuxDoAiTopics(standard, ai, true).map((topic) => topic.id)).toEqual(['1', '2', '3']);
+    const otherSource = { ...standard[0], source: 'v2ex' as const };
+    const results = mergeLinuxDoAiTopics(standard, [...ai, { ...ai[1], title: 'later' }, otherSource], true);
+    expect(results).toEqual([...standard, ai[1], otherSource]);
+    expect(results[2]).toBe(ai[1]);
     expect(mergeLinuxDoAiTopics(standard, ai, false)).toBe(standard);
   });
 

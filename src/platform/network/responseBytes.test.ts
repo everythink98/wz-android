@@ -66,6 +66,23 @@ describe('remote response bytes', () => {
     expect(decodeResponseUtf8(new TextEncoder().encode(text))).toBe(text);
   });
 
+  it('keeps the BOM and each malformed byte when decoding a large response view', () => {
+    const text = '\uFEFF' + '正文😃'.repeat(512);
+    const bytes = new TextEncoder().encode('x' + text + 'xxx');
+    const view = bytes.subarray(1, -1);
+    expect(decodeResponseUtf8(view)).toBe(text + 'xx');
+    view.set([0xe2, 0x82], view.length - 2);
+    expect(decodeResponseUtf8(view)).toBe(text + '\uFFFD\uFFFD');
+  });
+
+  it('preserves split scalars and the next BOM between malformed bytes in an offset response', () => {
+    const text = '\uFEFF' + 'a'.repeat(8187) + '😀\uFEFF' + 'b'.repeat(8188) + '中\uFFFD';
+    const view = new TextEncoder().encode('x?' + text + '??x').subarray(1, -1);
+    view[0] = 0xff;
+    view.set([0xe2, 0x82], view.length - 2);
+    expect(decodeResponseUtf8(view)).toBe('\uFFFD' + text + '\uFFFD\uFFFD');
+  });
+
   it('decodes partial quartets, both base64 alphabets and input terminated by padding', () => {
     expect([...decodeLooseBase64('A')]).toEqual([]);
     expect([...decodeLooseBase64('AAAAA')]).toEqual([0, 0, 0]);

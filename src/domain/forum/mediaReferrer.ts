@@ -13,6 +13,11 @@ export interface MediaReferrerContext {
   documentPolicy?: MediaReferrerPolicy;
 }
 
+export function normalizeForumImageUrl(value: string) {
+  const clean = String(value || '').trim();
+  return clean.startsWith('//') ? `https:${clean}` : clean;
+}
+
 const MEDIA_REFERRER_POLICIES = new Set<MediaReferrerPolicy>([
   'no-referrer',
   'no-referrer-when-downgrade',

@@ -389,6 +389,13 @@ describe('Android manifest and plugin third-party intentFilter guard', () => {
       expect(content).not.toMatch(/intent-?filter/i);
     }
 
+    type IntentFilters = {
+      $?: Record<string, string>;
+      action?: { $: Record<string, string> }[];
+      category?: { $: Record<string, string> }[];
+      data?: { $: Record<string, string> }[];
+    }[];
+    type AndroidManifest<Activity> = { manifest: { application: { activity: Activity[] }[] } };
     const nodeRequire = createRequire(import.meta.url);
     const withDiscourseAuthRedirect = nodeRequire('../../plugins/withDiscourseAuthRedirect') as (config: {
       name: string;
@@ -399,36 +406,14 @@ describe('Android manifest and plugin third-party intentFilter guard', () => {
           manifest: (input: {
             name: string;
             slug: string;
-            modResults: {
-              manifest: {
-                application: {
-                  activity: {
-                    $: Record<string, string>;
-                    'intent-filter': {
-                      $?: Record<string, string>;
-                      action?: { $: Record<string, string> }[];
-                      category?: { $: Record<string, string> }[];
-                      data?: { $: Record<string, string> }[];
-                    }[];
-                  }[];
-                }[];
-              };
-            };
+            modResults: AndroidManifest<{
+              $: Record<string, string>;
+              'intent-filter': IntentFilters;
+            }>;
           }) => Promise<{
-            modResults: {
-              manifest: {
-                application: {
-                  activity: {
-                    'intent-filter': {
-                      $?: Record<string, string>;
-                      action?: { $: Record<string, string> }[];
-                      category?: { $: Record<string, string> }[];
-                      data?: { $: Record<string, string> }[];
-                    }[];
-                  }[];
-                }[];
-              };
-            };
+            modResults: AndroidManifest<{
+              'intent-filter': IntentFilters;
+            }>;
           }>;
         };
       };

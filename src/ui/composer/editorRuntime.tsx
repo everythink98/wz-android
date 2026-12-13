@@ -60,6 +60,7 @@ import {
   yaohuoSourceRange
 } from './yaohuoUbbEditors';
 import { Plugin } from '@tiptap/pm/state';
+import { undoDepth, redoDepth } from '@tiptap/pm/history';
 import { useEditor, useEditorState, EditorContent } from '@tiptap/react';
 import { useCommittedRef, useCommitRefValue } from '@/ui/hooks/useCommittedRef';
 import { pollsForSource, readPollsFromEditor } from './editorPendingPolls';
@@ -129,6 +130,19 @@ function wrapSelection(marker: string, placeholder: string) {
 
 function mapLines(text: string, format: (line: string, index: number) => string) {
   return text.split('\n').map(format).join('\n');
+}
+
+function prefixLines(prefix: string, placeholder: string) {
+  return (selected: string) => prefix + (selected || placeholder).replaceAll('\n', '\n' + prefix);
+}
+
+function richHistoryState(editor: TiptapEditor | null) {
+  if (!editor || editor.isDestroyed) {
+    const commands = editor?.can();
+    return { canUndo: commands?.undo() ?? false, canRedo: commands?.redo() ?? false };
+  }
+  const { state } = editor;
+  return { canUndo: undoDepth(state) > 0, canRedo: redoDepth(state) > 0 };
 }
 
 function postMessage(type: string, payload: unknown) {
@@ -416,11 +430,8 @@ function ActiveComposerEditorRuntime({
   );
   const richHistory = useEditorState({
     editor,
-    selector: ({ editor: currentEditor }) => {
-      if (builder !== 'more' || mode !== 'rich') return null;
-      const commands = currentEditor?.can();
-      return { canUndo: commands?.undo() ?? false, canRedo: commands?.redo() ?? false };
-    }
+    selector: ({ editor: currentEditor }) =>
+      builder === 'more' && mode === 'rich' ? richHistoryState(currentEditor) : null
   });
   const editorRef = useCommittedRef(editor);
   const getRichMarkdown = useCallback(() => {
@@ -553,9 +564,10 @@ function ActiveComposerEditorRuntime({
     if (!runtimeDocument.initialized) return;
     const currentEditor = editorRef.current;
     const currentMode = modeRef.current;
-    const commands = currentMode === 'rich' ? currentEditor?.can() : null;
     const isEmpty = () => {
       if (currentMode === 'rich') {
+        const first = currentEditor?.state.doc.firstChild;
+        if (first?.type.name === 'paragraph' && /^\S/.test(first.firstChild?.text ?? '')) return false;
         if (!currentEditor || currentEditor.isEmpty) return true;
         return currentEditor.state.doc.content.content.every(
           (node) =>
@@ -577,8 +589,7 @@ function ActiveComposerEditorRuntime({
       revision: revisionRef.current,
       mode: currentMode,
       isEmpty: isEmpty(),
-      canUndo: currentMode === 'source' || Boolean(commands?.undo()),
-      canRedo: currentMode === 'source' || Boolean(commands?.redo())
+      ...(currentMode === 'source' ? { canUndo: true, canRedo: true } : richHistoryState(currentEditor))
     });
   }, [editorRef, getSourceMarkdown, runtimeDocument]);
 
@@ -788,7 +799,7 @@ function ActiveComposerEditorRuntime({
           ...(markdown
             ? {
                 changes: ubb?.changes ?? { from: pending.from, to: pending.to, insert: markdown },
-                selection: { anchor: pending.from + source.state.toText(markdown).length }
+                selection: { anchor: pending.from + (ubb?.changes.insert ?? source.state.toText(markdown)).length }
               }
             : {})
         });
@@ -1468,7 +1479,7 @@ function ActiveComposerEditorRuntime({
     }
   };
 
-  const loadLinuxDoPollCapabilities = () => {
+  const loadLinuxDoPollCapabilities = useCallback(() => {
     if (pollCapabilities.pending) return;
     const request = runtimeDocument.requestHostAction(runtimeDocument.config, 'load-linuxdo-poll-capabilities');
     pollCapabilities.begin(request);
@@ -1489,7 +1500,7 @@ function ActiveComposerEditorRuntime({
         pollCapabilities.settled(request);
         publishPollCapabilities();
       });
-  };
+  }, [pollCapabilities, publishPollCapabilities, runtimeDocument]);
 
   const openLinuxPoll = () => {
     const selected = modeRef.current === 'rich' ? currentAtom(editor, 'forumPrivateBlock') : null;
@@ -1661,17 +1672,9 @@ function ActiveComposerEditorRuntime({
         if (current.site === 'linuxdo') applyFormat(wrapSelection('++', '下划线'), (chain) => chain.toggleUnderline());
         break;
       case 'quote':
-        return applyFormat(
-          (text) => mapLines(text || '引用内容', (line) => '> ' + line),
-          (chain) => chain.toggleBlockquote(),
-          'block'
-        );
+        return applyFormat(prefixLines('> ', '引用内容'), (chain) => chain.toggleBlockquote(), 'block');
       case 'list':
-        return applyFormat(
-          (text) => mapLines(text || '列表项', (line) => '- ' + line),
-          (chain) => chain.toggleBulletList(),
-          'block'
-        );
+        return applyFormat(prefixLines('- ', '列表项'), (chain) => chain.toggleBulletList(), 'block');
       case 'ordered-list':
         return applyFormat(
           (text) => mapLines(text || '列表项', (line, index) => `${index + 1}. ${line}`),
@@ -1679,11 +1682,7 @@ function ActiveComposerEditorRuntime({
           'block'
         );
       case 'task-list':
-        return applyFormat(
-          (text) => mapLines(text || '任务项', (line) => '- [ ] ' + line),
-          (chain) => chain.toggleTaskList(),
-          'block'
-        );
+        return applyFormat(prefixLines('- [ ] ', '任务项'), (chain) => chain.toggleTaskList(), 'block');
       case 'code':
         return applyFormat(
           (text) => (text.includes('\n') ? '```\n' + text + '\n```' : '`' + (text || '代码') + '`'),

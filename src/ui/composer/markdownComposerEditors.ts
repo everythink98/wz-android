@@ -258,12 +258,12 @@ export function flushInputForClose(view: EditorView | TiptapEditor['view']) {
 
 export function replaceCodeMirrorDocument(view: EditorView, value: string) {
   const { state } = view;
-  const insert = state.toText(value);
+  const change = state.field(yaohuoLineBreaksField, false)
+    ? yaohuoSourceChange(state, 0, state.doc.length, value)
+    : { changes: { from: 0, to: state.doc.length, insert: state.toText(value) } };
   view.dispatch({
-    ...(state.field(yaohuoLineBreaksField, false)
-      ? yaohuoSourceChange(state, 0, state.doc.length, value)
-      : { changes: { from: 0, to: state.doc.length, insert } }),
-    selection: { anchor: Math.min(insert.length, state.selection.main.head) },
+    ...change,
+    selection: { anchor: Math.min(change.changes.insert.length, state.selection.main.head) },
     annotations: CodeMirrorTransaction.addToHistory.of(false)
   });
 }
@@ -378,10 +378,6 @@ const pairedPrivateBlocks = [
   [/^\[wrap=[\s\S]*?\[\/wrap\]/i, 'scrolling']
 ] as const;
 
-function asciiLowerCase(text: string) {
-  return text.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
-}
-
 function privateBlockFromStart(source: string): PrivateBlock | null {
   // Marked passes the entire remaining draft to each block tokenizer.
   if (!/^[[$:<`]/.test(source)) return null;
@@ -402,8 +398,23 @@ function privateBlockFromStart(source: string): PrivateBlock | null {
   if (fenced) return { kind: fenced[1]!.toLowerCase(), raw: fenced[0] };
   const toc = source.match(/^(?:\[toc\]|<!-- toc -->)/i);
   if (toc) return { kind: 'toc', raw: toc[0] };
-  const unknownPair = source.match(/^\[([a-z][\w-]*)(?:[^\]\n]*)\][\s\S]*?\[\/\1\](?=\n|$)/i);
-  if (unknownPair) return { kind: 'private-block', raw: unknownPair[0] };
+  const opening = source.match(/^\[([a-z][\w-]*)(?![\w-])[^\]\n]*\]/i);
+  if (!opening) return null;
+  // Prefer the longest matching name, then the first such close. Retrying the
+  // whole draft for every shorter prefix made long Markdown links quadratic.
+  const name = opening[1]!.toLowerCase();
+  const closing = /\[\/([a-z][\w-]*)\](?=\n|$)/gi;
+  closing.lastIndex = opening[0].length;
+  let longest = 0;
+  let end = 0;
+  for (let match = closing.exec(source); match; match = closing.exec(source)) {
+    const tag = match[1]!;
+    if (tag.length <= longest || !name.startsWith(tag.toLowerCase())) continue;
+    longest = tag.length;
+    end = closing.lastIndex;
+    if (longest === name.length) break;
+  }
+  if (end) return { kind: 'private-block', raw: source.slice(0, end) };
   const unknownSingle = source.match(/^\[(?!date=)[a-z][^\]\n]*\](?=\n|$)/i);
   if (unknownSingle) return { kind: 'private-block', raw: unknownSingle[0] };
   return null;
@@ -455,10 +466,12 @@ function privateBlockPresentation(kind: string, raw: string) {
     };
   }
   if (kind === 'details') {
-    const summary = raw.slice(0, raw.indexOf(']') + 1).match(/=["']?([^\]"']+)/)?.[1] || '详情';
+    const start = raw.indexOf(']') + 1;
+    const summary = raw.slice(0, start).match(/=["']?([^\]"']+)/)?.[1] || '详情';
+    const end = raw.match(/^([\s\S]*)\[\/details\]/i)?.[1]?.length ?? -1;
     return {
       title: `详情 · ${summary}`,
-      body: raw.slice(raw.indexOf(']') + 1, asciiLowerCase(raw).lastIndexOf('[/details]')).trim()
+      body: raw.slice(start, end).trim()
     };
   }
   if (kind === 'spoiler') return { title: '剧透内容', body: '点击源码模式查看或编辑隐藏内容' };
@@ -649,14 +662,9 @@ const LinuxDoFootnoteDefinitionNode = TiptapNode.create({
 });
 
 function escapeGfmTableCell(value: string) {
-  let output = '';
-  let precedingBackslashes = 0;
-  for (const character of value) {
-    if (character === '|' && precedingBackslashes % 2 === 0) output += '\\';
-    output += character;
-    precedingBackslashes = character === '\\' ? precedingBackslashes + 1 : 0;
-  }
-  return output;
+  if (!value.includes('|')) return value;
+  // Consume escaped backslashes and pipes in pairs before escaping a bare pipe.
+  return value.replace(/\\[\\|]|\|/g, (token) => (token === '|' ? '\\|' : token));
 }
 
 export function setGfmColumnAlignment(editor: TiptapEditor, alignment: 'left' | 'center' | 'right') {
@@ -692,15 +700,45 @@ function listTokenizer(tokenizer: MarkdownTokenizer | undefined, prefix: RegExp)
   };
 }
 
+// Tiptap 3.31 separates blocks with two newlines. A second consecutive empty
+// paragraph emits &nbsp;, so leave that and all formatted content to the original renderer.
+function plainParagraphText(blocks: JSONContent[]) {
+  const paragraphs: string[] = [];
+  for (const block of blocks) {
+    const text = block.content?.[0];
+    if (
+      block.type !== 'paragraph' ||
+      block.marks?.length ||
+      (block.content?.length ?? 0) > 1 ||
+      (text && (text.type !== 'text' || text.marks?.length)) ||
+      (!text && paragraphs.at(-1) === '')
+    )
+      return;
+    paragraphs.push(text?.text ?? '');
+  }
+  return paragraphs.join('\n\n');
+}
+
 const ComposerStarterKit = StarterKit.extend({
   addExtensions() {
-    return (this.parent?.() ?? []).map((extension) =>
-      extension.name === 'orderedList' && extension instanceof TiptapNode
+    return (this.parent?.() ?? []).map((extension) => {
+      if (!(extension instanceof TiptapNode)) return extension;
+      if (extension.name === 'doc') {
+        return extension.extend({
+          renderMarkdown(node, helpers, context) {
+            const text = plainParagraphText(node.content ?? []);
+            return text === undefined
+              ? extension.config.renderMarkdown!(node, helpers, context)
+              : helpers.renderChildren([{ type: 'text', text }]);
+          }
+        });
+      }
+      return extension.name === 'orderedList'
         ? extension.extend({
             markdownTokenizer: listTokenizer(extension.config.markdownTokenizer, /^\s*[a-zA-Z0-9]+[.)]\s/)
           })
-        : extension
-    );
+        : extension;
+    });
   }
 });
 
@@ -1244,52 +1282,32 @@ export function sanitizePastedHtml(html: string) {
 }
 
 export function analyzeMarkdown(markdown: string, site: RuntimeConfig['site'] | undefined) {
-  if (site === 'yaohuo') {
-    const issues: ComposerValidationIssue[] =
-      markdown.length > MAX_COMPOSER_MARKDOWN_LENGTH ? [{ code: 'too-long', message: '正文超过允许长度' }] : [];
-    return {
-      markdown,
-      site,
-      issues,
-      activePolls: [],
-      stardust: [],
-      sourcePolls: [],
-      hasPollMarker: false,
-      isEmpty: !markdown.trim()
-    };
-  }
-  const hasPollMarker = markdown.includes(pendingPollPrefix);
+  const ubb = site === 'yaohuo';
+  const hasPollMarker = !ubb && markdown.includes(pendingPollPrefix);
   const hasStardust = site === 'nodeseek' && markdown.includes(stardustPrefix);
-  const hasPrivateTags = /\[(?:poll|details|spoiler)/i.test(markdown);
-  const hasTableCells = /<t[dh]/i.test(markdown);
+  const hasPrivateTags = !ubb && /\[(?:poll|details|spoiler)/i.test(markdown);
+  const hasTableCells = !ubb && /<t[dh]/i.test(markdown);
   // Code masking preserves offsets. A draft without any candidate validation markup needs no syntax tree.
   const activeMarkdown =
     hasPollMarker || hasStardust || hasPrivateTags || hasTableCells
       ? maskMarkdownCode(markdown, hasPrivateTags, markdownParser)
       : markdown;
   const issues: ComposerValidationIssue[] = [];
-  const lowerMarkdown = hasPrivateTags ? asciiLowerCase(activeMarkdown) : '';
   if (markdown.length > MAX_COMPOSER_MARKDOWN_LENGTH) {
     issues.push({ code: 'too-long', message: '正文超过允许长度' });
   }
-  for (const [opening, closing, code] of [
-    ['[poll', '[/poll]', 'linuxdo-poll'],
-    ['[details', '[/details]', 'linuxdo-details'],
-    ['[spoiler', '[/spoiler]', 'linuxdo-spoiler']
-  ] as const) {
-    let cursor = 0;
-    while ((cursor = lowerMarkdown.indexOf(opening, cursor)) >= 0) {
-      const next = lowerMarkdown[cursor + opening.length];
-      if (next && !/[\s=\]]/.test(next)) {
-        cursor += opening.length;
-        continue;
+  if (hasPrivateTags) {
+    for (const [tag, markers] of [
+      ['poll', /\[poll(?=[\s=\]]|$)|\[\/poll\]/gi],
+      ['details', /\[details(?=[\s=\]]|$)|\[\/details\]/gi],
+      ['spoiler', /\[spoiler(?=[\s=\]]|$)|\[\/spoiler\]/gi]
+    ] as const) {
+      let from: number | undefined;
+      for (let match = markers.exec(activeMarkdown); match; match = markers.exec(activeMarkdown)) {
+        from = match[0][1] === '/' ? undefined : (from ?? match.index);
       }
-      const closeAt = lowerMarkdown.indexOf(closing, cursor + opening.length);
-      if (closeAt < 0) {
-        issues.push({ code, message: `${opening} 缺少 ${closing}`, from: cursor, to: cursor + opening.length });
-        break;
-      }
-      cursor = closeAt + closing.length;
+      if (from !== undefined)
+        issues.push({ code: `linuxdo-${tag}`, message: `[${tag} 缺少 [/${tag}]`, from, to: from + tag.length + 1 });
     }
   }
   if (hasTableCells && htmlHasMergedTableCells(activeMarkdown)) {
@@ -1300,13 +1318,15 @@ export function analyzeMarkdown(markdown: string, site: RuntimeConfig['site'] | 
     markdown,
     site,
     issues,
-    isEmpty: composerMarkdownIsEmpty(markdown),
+    isEmpty: ubb ? !markdown.trim() : composerMarkdownIsEmpty(markdown),
     hasPollMarker,
     activePolls,
     sourcePolls:
       hasPollMarker && site === 'nodeseek' && activeMarkdown !== markdown
         ? nodeSeekPendingPollTokenRanges(markdown)
-        : activePolls,
+        : ubb
+          ? []
+          : activePolls,
     stardust: hasStardust ? nodeSeekStardustMarkerRanges(activeMarkdown) : []
   };
 }
@@ -1317,35 +1337,28 @@ export function validateMarkdown(
   pollsById: Map<string, PendingNodeSeekPoll>
 ) {
   const issues = [...analysis.issues];
-  for (const token of analysis.activePolls) {
-    if (!pollsById.has(token.localId)) {
-      issues.push({
-        code: 'missing-poll-sidecar',
-        message: '本地投票数据缺失，请移除后重新插入',
-        from: token.from,
-        to: token.to
-      });
+  for (const { localId, from, to } of analysis.activePolls) {
+    if (issues.length >= MAX_COMPOSER_VALIDATION_ISSUES) break;
+    if (!pollsById.has(localId)) {
+      issues.push({ code: 'missing-poll-sidecar', message: '本地投票数据缺失，请移除后重新插入', from, to });
     }
   }
   if (config?.site === 'nodeseek') {
-    analysis.stardust.forEach((range) => {
-      if (range.receive && !normalizeNodeSeekStardustRefId(range.receive.refId)) {
-        issues.push({
-          code: 'stardust-ref-invalid',
-          message: 'Ref ID 必须为大于等于 100 的安全整数',
-          from: range.from,
-          to: range.to
-        });
+    for (const { receive, from, to } of analysis.stardust) {
+      if (issues.length >= MAX_COMPOSER_VALIDATION_ISSUES) break;
+      if (!receive) continue;
+      if (!normalizeNodeSeekStardustRefId(receive.refId)) {
+        issues.push({ code: 'stardust-ref-invalid', message: 'Ref ID 必须为大于等于 100 的安全整数', from, to });
       }
-      if (range.receive && config.nodeSeekMemberId && range.receive.receiverMemberId !== config.nodeSeekMemberId) {
+      if (config.nodeSeekMemberId && receive.receiverMemberId !== config.nodeSeekMemberId) {
         issues.push({
           code: 'stardust-receiver-mismatch',
           message: '收款卡片属于其他账号，请替换为当前账号或移除',
-          from: range.from,
-          to: range.to
+          from,
+          to
         });
       }
-    });
+    }
   }
-  return issues.slice(0, MAX_COMPOSER_VALIDATION_ISSUES);
+  return issues.length > MAX_COMPOSER_VALIDATION_ISSUES ? issues.slice(0, MAX_COMPOSER_VALIDATION_ISSUES) : issues;
 }

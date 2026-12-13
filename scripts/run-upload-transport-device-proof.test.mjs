@@ -19,6 +19,13 @@ const BUILD_ID = 'fedcba9876543210fedcba9876543210';
 const PORT_A = 39082;
 const PORT_B = 39083;
 
+const PROOF_EXPECTATIONS = {
+  expectedToken: TOKEN,
+  expectedBuildId: BUILD_ID,
+  portA: PORT_A,
+  portB: PORT_B
+};
+
 function makeBaseReceipt(caseId, overrides = {}) {
   return {
     token: TOKEN,
@@ -160,10 +167,7 @@ test('verifyUploadTransportCase accepts valid Cases (a)-(e) and rejects wire/pro
       }
     }),
     metrics: makeMetrics('/redirect-307', { statusSent: 307 }),
-    expectedToken: TOKEN,
-    expectedBuildId: BUILD_ID,
-    portA: PORT_A,
-    portB: PORT_B
+    ...PROOF_EXPECTATIONS
   });
   assert.equal(redirectOk.passed, true);
   assert.equal(redirectOk.serverBReceivedBytes, 0);
@@ -182,10 +186,7 @@ test('verifyUploadTransportCase accepts valid Cases (a)-(e) and rejects wire/pro
           { statusSent: 307 },
           { connectionCount: 1, requestCount: 1, receivedBytes: 42 }
         ),
-        expectedToken: TOKEN,
-        expectedBuildId: BUILD_ID,
-        portA: PORT_A,
-        portB: PORT_B
+        ...PROOF_EXPECTATIONS
       }),
     /cross-origin Server B received traffic/
   );
@@ -199,10 +200,7 @@ test('verifyUploadTransportCase accepts valid Cases (a)-(e) and rejects wire/pro
         caseId: 'small-fast-200',
         receipt: makeBaseReceipt('small-fast-200'),
         metrics: leaked,
-        expectedToken: TOKEN,
-        expectedBuildId: BUILD_ID,
-        portA: PORT_A,
-        portB: PORT_B
+        ...PROOF_EXPECTATIONS
       }),
     /internal x-wz-\* header leaked/
   );
@@ -214,10 +212,7 @@ test('verifyUploadTransportCase accepts valid Cases (a)-(e) and rejects wire/pro
         caseId: 'headers-200-then-drop-mid-body',
         receipt: makeBaseReceipt('headers-200-then-drop-mid-body', { outcome: 'load', status: 200 }),
         metrics: makeMetrics('/headers-200-then-drop-mid-body', { statusSent: 200 }),
-        expectedToken: TOKEN,
-        expectedBuildId: BUILD_ID,
-        portA: PORT_A,
-        portB: PORT_B
+        ...PROOF_EXPECTATIONS
       }),
     /expected TypeError settlement/
   );
@@ -240,10 +235,7 @@ test('verifyUploadTransportCase accepts valid Cases (a)-(e) and rejects wire/pro
           }
         }),
         metrics: makeMetrics('/hang-after-upload-write', { disconnectedByClient: true, statusSent: null }),
-        expectedToken: TOKEN,
-        expectedBuildId: BUILD_ID,
-        portA: PORT_A,
-        portB: PORT_B
+        ...PROOF_EXPECTATIONS
       }),
     /expected RequestTimeoutError/
   );
@@ -273,10 +265,7 @@ test('explicitly distinguishes android-full-chain vs android-simulated-event and
           }
         }),
         metrics: makeMetrics('/slow-upload-exceeds-fixed-timeout'),
-        expectedToken: TOKEN,
-        expectedBuildId: BUILD_ID,
-        portA: PORT_A,
-        portB: PORT_B
+        ...PROOF_EXPECTATIONS
       }),
     /expected verificationKind=android-simulated-event/
   );
@@ -302,10 +291,7 @@ test('explicitly distinguishes android-full-chain vs android-simulated-event and
     caseId: 'cancel-in-sending-before-send',
     receipt: cancelBeforeSendReceipt,
     metrics: makeEmptyMetrics(),
-    expectedToken: TOKEN,
-    expectedBuildId: BUILD_ID,
-    portA: PORT_A,
-    portB: PORT_B
+    ...PROOF_EXPECTATIONS
   });
   assert.equal(cancelBeforeSendOk.passed, true);
   assert.equal(cancelBeforeSendOk.verificationKind, 'android-full-chain');
@@ -322,10 +308,7 @@ test('explicitly distinguishes android-full-chain vs android-simulated-event and
         caseId: 'cancel-in-sending-before-send',
         receipt: { ...cancelBeforeSendReceipt, mayHaveSent: true },
         metrics: makeEmptyMetrics(),
-        expectedToken: TOKEN,
-        expectedBuildId: BUILD_ID,
-        portA: PORT_A,
-        portB: PORT_B
+        ...PROOF_EXPECTATIONS
       }),
     /expected mayHaveSent === false/
   );
@@ -337,10 +320,7 @@ test('explicitly distinguishes android-full-chain vs android-simulated-event and
         caseId: 'cancel-in-sending-before-send',
         receipt: cancelBeforeSendReceipt,
         metrics: makeMetrics('/small-fast-200'),
-        expectedToken: TOKEN,
-        expectedBuildId: BUILD_ID,
-        portA: PORT_A,
-        portB: PORT_B
+        ...PROOF_EXPECTATIONS
       }),
     /expected Server A total POST === 0/
   );
@@ -368,10 +348,7 @@ test('explicitly distinguishes android-full-chain vs android-simulated-event and
     caseId: 'loaded-gt-total-then-valid-progress',
     receipt: loadedGtTotalReceipt,
     metrics: makeMetrics('/slow-upload-exceeds-fixed-timeout'),
-    expectedToken: TOKEN,
-    expectedBuildId: BUILD_ID,
-    portA: PORT_A,
-    portB: PORT_B
+    ...PROOF_EXPECTATIONS
   });
   assert.equal(loadedGtTotalOk.passed, true);
   assert.equal(loadedGtTotalOk.verificationKind, 'android-simulated-event');
@@ -391,10 +368,7 @@ test('explicitly distinguishes android-full-chain vs android-simulated-event and
           }
         },
         metrics: makeMetrics('/slow-upload-exceeds-fixed-timeout'),
-        expectedToken: TOKEN,
-        expectedBuildId: BUILD_ID,
-        portA: PORT_A,
-        portB: PORT_B
+        ...PROOF_EXPECTATIONS
       }),
     /must never transition into waiting-response/
   );

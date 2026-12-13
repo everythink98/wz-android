@@ -46,6 +46,8 @@ export interface DirectRequestOptions {
   timeoutMs?: number;
 }
 
+type YaohuoReadOptions = Pick<DirectRequestOptions, 'signal' | 'timeoutMs'> & { yaohuoFetcher?: Fetcher };
+
 type YaohuoHtmlRequestOptions = DirectRequestOptions & {
   validateLogin?: boolean;
 };
@@ -288,12 +290,7 @@ export async function getYaohuoTopicDirect({
   yaohuoFetcher,
   signal,
   timeoutMs
-}: {
-  topic: Topic;
-  yaohuoFetcher?: Fetcher;
-  signal?: AbortSignal;
-  timeoutMs?: number;
-}): Promise<TopicDetail> {
+}: YaohuoReadOptions & { topic: Topic }): Promise<TopicDetail> {
   const id = topicIdValue(topic.id);
   const topicUrl = topic.url || `${YAOHUO_BASE_URL}/bbs-${id}.html`;
   const { page: topicPage, root } = await fetchYaohuoDocument(topicUrl, yaohuoFetcher, { signal, timeoutMs });
@@ -430,16 +427,13 @@ export async function getYaohuoRepliesDirect({
   yaohuoFetcher,
   signal,
   timeoutMs
-}: {
+}: YaohuoReadOptions & {
   id: string;
   categoryId?: string;
   order: ReplyOrder;
   position: ReplyWindowPosition;
   limit?: number;
   replyCount?: number;
-  yaohuoFetcher?: Fetcher;
-  signal?: AbortSignal;
-  timeoutMs?: number;
 }): Promise<RepliesResponse> {
   let page = 1;
   let targetFloor: number | undefined;
@@ -592,15 +586,7 @@ export async function getYaohuoRepliesDirect({
   });
 }
 
-export async function checkYaohuoLoginDirect({
-  yaohuoFetcher,
-  signal,
-  timeoutMs
-}: {
-  yaohuoFetcher?: Fetcher;
-  signal?: AbortSignal;
-  timeoutMs?: number;
-}) {
+export async function checkYaohuoLoginDirect({ yaohuoFetcher, signal, timeoutMs }: YaohuoReadOptions) {
   const page = await fetchYaohuoHtml(`${YAOHUO_BASE_URL}/wapindex.aspx?sid=-2`, yaohuoFetcher, {
     signal,
     timeoutMs,

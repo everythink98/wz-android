@@ -182,9 +182,7 @@ function detailActorId(root: ChatNode) {
 }
 
 function sanitizeChatContent(html: string, detailUrl: string) {
-  const sanitized = sanitizeContentHtmlWithRoot(html, detailUrl);
-  markYaohuoFaceImages(sanitized.root);
-  return { ...sanitized, contentHtml: sanitized.root.toString() };
+  return sanitizeContentHtmlWithRoot(html, detailUrl, undefined, markYaohuoFaceImages);
 }
 
 function chatContent(value: string, detailUrl: string) {
@@ -194,7 +192,13 @@ function chatContent(value: string, detailUrl: string) {
       ''
     )
     .replace(/^(?:\s|&nbsp;)*回复内容\s*[：:]?(?:(?:\s|&nbsp;)*<br\s*\/?>(?:\s|&nbsp;)*)?/i, '')
-    .replace(/(?:(?:\s|&nbsp;)|<br\s*\/?>|\|)+$/gi, '');
+    .trimEnd();
+  if (/[;|>]$/.test(content)) {
+    for (const run of content.matchAll(/(?:[\s|]|&nbsp;|<br\s*\/?>)+/gi)) {
+      if (run.index + run[0].length === content.length)
+        return sanitizeChatContent(content.slice(0, run.index), detailUrl);
+    }
+  }
   return sanitizeChatContent(content, detailUrl);
 }
 

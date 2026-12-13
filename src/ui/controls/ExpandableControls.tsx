@@ -11,17 +11,10 @@ import Animated, {
   withTiming
 } from 'react-native-reanimated';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import {
-  createUiFontSizer,
-  readerRadii,
-  type ReaderStyleSettings,
-  fontFamilyValue,
-  type ReaderTheme
-} from '@/ui/theme/tokens';
+import { createUiTypography, readerRadii, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
 
 function createExpandableStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const fontFamily = fontFamilyValue(settings.uiFontFamily);
-  const fontSize = createUiFontSizer(settings);
+  const ui = createUiTypography(settings);
   return StyleSheet.create({
     group: {
       backgroundColor: theme.surface,
@@ -63,35 +56,15 @@ function createExpandableStyles(theme: ReaderTheme, settings: ReaderStyleSetting
     quietChevron: { width: 18, height: 18, opacity: 1 },
     quietTrailing: { flexShrink: 1, maxWidth: '75%', marginLeft: 'auto' },
     quietBody: { paddingTop: 0, paddingBottom: 4 },
-    menuLabel: {
-      color: theme.ink,
-      fontFamily,
-      fontSize: fontSize(15),
-      lineHeight: fontSize(20),
-      includeFontPadding: false,
-      fontWeight: '500'
-    },
+    menuLabel: ui.weightedText('500', theme.ink, 15, 20),
     menuChevron: { alignItems: 'center', justifyContent: 'center', width: 24, height: 24, opacity: 0.6 },
     trailing: { flexDirection: 'row', alignItems: 'center', gap: 6, maxWidth: '52%' },
     trailingValue: { flexShrink: 1, textAlign: 'right' },
     row: { marginVertical: 0, alignItems: 'center', gap: 10 },
     content: { paddingLeft: 0, paddingVertical: 0, minWidth: 0 },
     body: { gap: 10, paddingTop: 8 },
-    meta: {
-      color: theme.muted,
-      fontFamily,
-      fontSize: fontSize(12),
-      lineHeight: fontSize(17),
-      includeFontPadding: false
-    },
-    panelTitle: {
-      color: theme.ink,
-      fontFamily,
-      fontSize: fontSize(15),
-      lineHeight: fontSize(20),
-      includeFontPadding: false,
-      fontWeight: '600'
-    },
+    meta: ui.text(theme.muted, 12, 17),
+    panelTitle: ui.weightedText('600', theme.ink, 15, 20),
     disabled: { opacity: 0.45 }
   });
 }

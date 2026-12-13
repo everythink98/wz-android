@@ -3,6 +3,7 @@ import {
   isDefinitiveHttpRejection,
   withUploadTransport,
   type Fetcher,
+  type RequestOptions,
   type UploadProgressEvent
 } from '@/platform/network/request';
 import { isRecord } from '@/domain/forum/html';
@@ -200,11 +201,8 @@ export async function runLinuxDoAction({
   onUploadProgress,
   openingPostEdit = false,
   browserFetchIntent = { owner: 'write', priority: 'write' }
-}: {
+}: RequestOptions & {
   request: DiscourseActionRequest;
-  fetcher?: Fetcher;
-  signal?: AbortSignal;
-  timeoutMs?: number;
   userAgent?: string;
   csrfToken?: string;
   readingDiagnostics?: { trace: DiagnosticTrace; topicId: string };

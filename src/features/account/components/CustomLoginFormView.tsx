@@ -84,8 +84,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     },
     savedCredentialText: {
       flex: 1,
-      ...ui.text(theme.ink, 14, 20),
-      fontWeight: '500'
+      ...ui.weightedText('500', theme.ink, 14, 20)
     },
     savedCredentialFillButton: {
       minHeight: 48,
@@ -95,8 +94,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       gap: 10
     },
     sectionLabel: {
-      ...ui.text(theme.ink, 14, 20),
-      fontWeight: '600'
+      ...ui.weightedText('600', theme.ink, 14, 20)
     },
     inlineCaptchaSlot: {
       minHeight: 72,
@@ -149,14 +147,12 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       gap: 2
     },
     otherMethodsHeading: {
-      ...ui.text(theme.muted, 13, 18),
-      fontWeight: '500',
+      ...ui.weightedText('500', theme.muted, 13, 18),
       marginBottom: 4
     },
     otpWaitContent: { gap: 10 },
     otpWaitTitle: {
-      ...ui.text(theme.ink, 16),
-      fontWeight: '600'
+      ...ui.weightedText('600', theme.ink, 16)
     },
     otpWaitBody: ui.text(theme.muted, 13, 19),
     otpWaitActions: {

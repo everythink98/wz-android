@@ -1,23 +1,22 @@
-import { MathJaxNewcmFont } from '@mathjax/mathjax-newcm-font/js/svg.js';
-import './mathJaxNewcmSvgRanges';
-import { liteAdaptor } from '@mathjax/src/js/adaptors/liteAdaptor.js';
-import { HTMLHandler } from '@mathjax/src/js/handlers/html/HTMLHandler.js';
-import { TeX } from '@mathjax/src/js/input/tex.js';
-import '@mathjax/src/js/input/tex/ams/AmsConfiguration.js';
-import '@mathjax/src/js/input/tex/base/BaseConfiguration.js';
-import { BegingroupStack } from '@mathjax/src/js/input/tex/begingroup/BegingroupStack.js';
-import '@mathjax/src/js/input/tex/newcommand/NewcommandConfiguration.js';
-import '@mathjax/src/js/input/tex/noundefined/NoUndefinedConfiguration.js';
-import { mathjax } from '@mathjax/src/js/mathjax.js';
-import { SVG } from '@mathjax/src/js/output/svg.js';
+import { MathJaxNewcmFont } from '@mathjax/mathjax-newcm-font/mjs/svg.js';
+import { mathJaxSvgRanges } from './mathJaxNewcmSvgRanges';
+import { liteAdaptor } from '@mathjax/src/mjs/adaptors/liteAdaptor.js';
+import { HTMLHandler } from '@mathjax/src/mjs/handlers/html/HTMLHandler.js';
+import { TeX } from '@mathjax/src/mjs/input/tex.js';
+import '@mathjax/src/mjs/input/tex/ams/AmsConfiguration.js';
+import '@mathjax/src/mjs/input/tex/base/BaseConfiguration.js';
+import { BegingroupStack } from '@mathjax/src/mjs/input/tex/begingroup/BegingroupStack.js';
+import '@mathjax/src/mjs/input/tex/newcommand/NewcommandConfiguration.js';
+import '@mathjax/src/mjs/input/tex/noundefined/NoUndefinedConfiguration.js';
+import { mathjax } from '@mathjax/src/mjs/mathjax.js';
+import { SVG } from '@mathjax/src/mjs/output/svg.js';
 
 const EM = 16;
 const EX = 8;
 const CONTAINER_WIDTH = EM * 80;
 
-// Metro cannot resolve MathJax's computed import() paths. The ranges above register
-// their package-local data, and this synchronous no-op lets MathJax apply that data.
-mathjax.asyncLoad = async () => undefined;
+// MathJax applies each range synchronously, immediately after this callback returns.
+mathjax.asyncLoad = (file) => mathJaxSvgRanges.get(file.slice(file.lastIndexOf('/') + 1))?.();
 mathjax.asyncIsSynchronous = true;
 
 function createRenderer() {

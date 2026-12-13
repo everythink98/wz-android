@@ -13,10 +13,13 @@ import type {
 
 export type Stage1CaptchaTheme = 'light' | 'dark';
 
-type Stage1CaptchaHtmlOptions = {
+type Stage1CaptchaContext = {
   site: CustomLoginSite;
   provider: Stage1CaptchaProvider;
   nonce: string;
+};
+
+type Stage1CaptchaHtmlOptions = Stage1CaptchaContext & {
   siteKey?: string;
   theme?: Stage1CaptchaTheme;
   locale?: string;
@@ -24,103 +27,37 @@ type Stage1CaptchaHtmlOptions = {
   action?: string;
 };
 
-type Stage1BridgeMessage =
-  | {
-      type: 'stage1-status';
-      site: CustomLoginSite;
-      provider: Stage1CaptchaProvider;
-      nonce: string;
-      status: 'loading' | 'ready' | 'slow';
-    }
-  | {
-      type: 'stage1-challenge';
-      site: 'linuxdo';
-      provider: 'hcaptcha';
-      nonce: string;
-      open: boolean;
-    }
-  | {
-      type: 'stage1-token';
-      site: CustomLoginSite;
-      provider: Stage1CaptchaProvider;
-      nonce: string;
-      payload: Stage1CaptchaPayload;
-    }
-  | {
-      type: 'stage1-expired';
-      site: CustomLoginSite;
-      provider: Stage1CaptchaProvider;
-      nonce: string;
-    }
-  | {
-      type: 'stage1-close';
-      site: CustomLoginSite;
-      provider: Stage1CaptchaProvider;
-      nonce: string;
-      reason: 'userDismiss';
-    }
-  | {
-      type: 'stage1-error';
-      site: CustomLoginSite;
-      provider: Stage1CaptchaProvider;
-      nonce: string;
-      reason: 'load-timeout' | 'ready-timeout' | 'verify-timeout' | 'sdk-error' | 'verify-failed' | 'widget-error';
-      message: string;
-      code?: string;
-    };
+type Stage1BridgeMessage = Stage1CaptchaContext &
+  (
+    | { type: 'stage1-status'; status: 'loading' | 'ready' | 'slow' }
+    | { type: 'stage1-challenge'; site: 'linuxdo'; provider: 'hcaptcha'; open: boolean }
+    | { type: 'stage1-token'; payload: Stage1CaptchaPayload }
+    | { type: 'stage1-expired' }
+    | { type: 'stage1-close'; reason: 'userDismiss' }
+    | {
+        type: 'stage1-error';
+        reason: 'load-timeout' | 'ready-timeout' | 'verify-timeout' | 'sdk-error' | 'verify-failed' | 'widget-error';
+        message: string;
+        code?: string;
+      }
+  );
 
 type Stage2LegacyRedirectReason = 'nodeseek-email-signin' | 'nodeseek-risk-403' | 'yaohuo-risk' | 'cf-challenge';
 
-export type Stage2ResultMessage =
+type Stage2Submission = { writeSent: true } & (
   | {
-      type: 'stage2-result';
-      site: CustomLoginSite;
-      attemptId: string;
       outcome: 'logout-submit';
-      writeSent: true;
+      site: CustomLoginSite;
       status?: number;
       receipt?: 'discourse-logout' | 'nodeseek-response' | 'yaohuo-login-form';
     }
+  | { outcome: 'discourse-session'; site: 'linuxdo'; userId: string; username: string }
+  | { outcome: 'otp-redirected'; site: 'linuxdo' }
+  | { outcome: 'credential-submit'; site: CustomLoginSite; userId?: string; username?: string; status?: number }
+  | { outcome: 'require-2fa'; site: 'nodeseek'; otpSession: string }
   | {
-      type: 'stage2-result';
-      site: 'linuxdo';
-      attemptId: string;
-      outcome: 'discourse-session';
-      writeSent: true;
-      userId: string;
-      username: string;
-    }
-  | {
-      type: 'stage2-result';
-      site: 'linuxdo';
-      attemptId: string;
-      outcome: 'otp-redirected';
-      writeSent: true;
-    }
-  | {
-      type: 'stage2-result';
-      site: CustomLoginSite;
-      attemptId: string;
-      outcome: 'credential-submit';
-      writeSent: true;
-      userId?: string;
-      username?: string;
-      status?: number;
-    }
-  | {
-      type: 'stage2-result';
-      site: 'nodeseek';
-      attemptId: string;
       outcome: 'require-2fa';
-      writeSent: true;
-      otpSession: string;
-    }
-  | {
-      type: 'stage2-result';
       site: 'linuxdo';
-      attemptId: string;
-      outcome: 'require-2fa';
-      writeSent: true;
       reason: string;
       error?: string;
       totpEnabled?: boolean;
@@ -128,46 +65,24 @@ export type Stage2ResultMessage =
       securityKeyEnabled: boolean;
       hCaptchaTempExpiresAt?: number;
     }
-  | {
-      type: 'stage2-result';
-      site: CustomLoginSite;
-      attemptId: string;
-      outcome: 'redirect-legacy';
-      writeSent: boolean;
-      reason: Stage2LegacyRedirectReason;
-      targetUrl?: string;
-      message?: string;
-      status?: number;
-    }
-  | {
-      type: 'stage2-result';
-      site: CustomLoginSite;
-      attemptId: string;
-      outcome: 'rejected';
-      writeSent: boolean;
-      message: string;
-      code?: string;
-      reason?: string;
-      status?: number;
-    }
-  | {
-      type: 'stage2-result';
-      site: CustomLoginSite;
-      attemptId: string;
-      outcome: 'uncertain';
-      writeSent: boolean;
-      reason: string;
-      message?: string;
-      status?: number;
-    };
+);
 
-type Stage2BridgeMessage =
-  | {
-      type: 'stage2-ready';
-      site: CustomLoginSite;
-      attemptId: string;
-    }
-  | Stage2ResultMessage;
+type Stage2RedirectOrFailure = {
+  site: CustomLoginSite;
+  writeSent: boolean;
+  status?: number;
+} & (
+  | { outcome: 'redirect-legacy'; reason: Stage2LegacyRedirectReason; targetUrl?: string; message?: string }
+  | { outcome: 'rejected'; message: string; code?: string; reason?: string }
+  | { outcome: 'uncertain'; reason: string; message?: string }
+);
+
+export type Stage2ResultMessage = {
+  type: 'stage2-result';
+  attemptId: string;
+} & (Stage2Submission | Stage2RedirectOrFailure);
+
+type Stage2BridgeMessage = { type: 'stage2-ready'; site: CustomLoginSite; attemptId: string } | Stage2ResultMessage;
 
 export const STAGE1_CAPTCHA_DEFAULTS = {
   turnstile: {

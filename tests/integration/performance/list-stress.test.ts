@@ -5,6 +5,7 @@ import { topicKey } from '@/domain/reader/readerData';
 import { applyFeedFilter, balanceTopicsBySource, mergeTopics } from '@/domain/forum/feed';
 import { sortTopicsByCreatedAt } from '@/domain/forum/html';
 import { buildSearchListItems, type SearchGroup } from '@/features/search/listItems';
+import { createReplySearchCache, filterRepliesByQuery } from '@/features/topic/model/replySearch';
 import { createUserListItems, userListItemKey } from '@/features/user/userScreenItems';
 
 function measure<T>(name: string, operation: () => T) {
@@ -43,6 +44,21 @@ function topics(count: number): Topic[] {
 }
 
 describe('large production list derivations (host JS, without native cell rendering)', () => {
+  it.each([0, 16_384])('searches 100 uncached replies with %i spaces in the last code sample', (width) => {
+    const replies = Array.from({ length: 100 }, (_, i) => ({
+      author: `reader-${i}`,
+      createdAt: '',
+      contentHtml:
+        width && i === 99
+          ? `<pre><code>node-0${' '.repeat(width)}running: 0\n\n  Needle 🌐</code></pre>`
+          : `<p>第${i}楼 <a href="/tag">技术</a>分享 &amp; 😀 <code>node --version</code> ${i % 7 ? '测量' : 'Needle'} ✓</p>`
+    }));
+    const hits = measure(`topic.reply-search.100.gap-${width}`, () =>
+      filterRepliesByQuery(replies, 'needle', createReplySearchCache())
+    );
+    expect(hits).toEqual(replies.filter((_, i) => i % 7 === 0 || (width > 0 && i === 99)));
+  });
+
   it.each([1000, 10_000, 50_000])(
     'preserves reading membership, source order and access requirements through %i topic projections',
     (count) => {

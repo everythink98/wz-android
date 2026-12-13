@@ -308,8 +308,11 @@ describe('linux.do search', () => {
               }
             ],
             posts: [
+              { topic_id: 501, post_number: 2, username: 'earlier', blurb: 'Earlier result' },
               {
                 topic_id: 501,
+                post_number: 3,
+                username: 'reply-author',
                 blurb: '<span class="search-highlight">&amp;copy;</span> &#128; &#0; &#x1F600 &Lt; &Gt; &unknownref;'
               }
             ],
@@ -326,6 +329,7 @@ describe('linux.do search', () => {
 
     expect(result.items[0]).toMatchObject({
       id: '501',
+      matchedReplyAuthor: { author: 'reply-author' },
       title: 'Plain &copy; &amp; &#128; title',
       excerpt: '&copy; € \uFFFD 😀 ≪ ≫ &unknownref;'
     });
@@ -336,6 +340,7 @@ describe('linux.do search', () => {
     });
     expect(result.items[0]?.viewCount).toBeUndefined();
     expect(result.items[1]?.viewCount).toBeUndefined();
+    expect(result.items[1]?.matchedReplyAuthor).toBeUndefined();
   });
 
   it('decodes data-preloaded attribute JSON once without double-decoding embedded HTML entity text', async () => {

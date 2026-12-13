@@ -117,7 +117,7 @@ function parseListItem(
   const createdAt =
     toIsoString(postTime?.getAttribute('title'), '+08:00') || parseYaohuoDate(displayTimeText || metadata, now);
   const author = elementText(element.querySelector('.post-author')) || fallbackAuthor(text, title);
-  const authorLink = element.querySelector('a[href*="userinfo"], a[href*="touserid"]');
+  const authorLink = links.find((anchor) => /userinfo|touserid/.test(anchor.getAttribute('href') || ''));
   const authorHref = authorLink?.getAttribute('href') || '';
   const authorId = extractUserIdFromHref(authorHref);
   return {

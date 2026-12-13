@@ -83,11 +83,9 @@ export function parseLinuxDoPoll(raw: string): LinuxDoPollDraft | null {
   const values = new Map<string, string>();
   const unknownAttributes: string[] = [];
   for (const attribute of match[1]!.matchAll(/([^\s=]+)(?:=("[^"]*"|'[^']*'|[^\s]+))?/g)) {
-    const rawAttribute = attribute[0];
-    const key = String(attribute[1] || '').toLowerCase();
-    const value = unquote(String(attribute[2] || ''));
-    if (KNOWN_ATTRIBUTES.has(key)) values.set(key, value);
-    else unknownAttributes.push(rawAttribute);
+    const key = attribute[1]!.toLowerCase();
+    if (KNOWN_ATTRIBUTES.has(key)) values.set(key, unquote(attribute[2] ?? ''));
+    else unknownAttributes.push(attribute[0]);
   }
   const type = values.get('type');
   const results = values.get('results');
@@ -95,13 +93,11 @@ export function parseLinuxDoPoll(raw: string): LinuxDoPollDraft | null {
   const options: string[] = [];
   const unknownBodyLines: string[] = [];
   let title = '';
-  String(match[2] || '')
-    .split(/\r?\n/)
-    .forEach((line) => {
-      if (!title && /^#\s+/.test(line)) title = line.replace(/^#\s+/, '').trim();
-      else if (/^\s*[*+-]\s+/.test(line)) options.push(line.replace(/^\s*[*+-]\s+/, '').trim());
-      else if (line.trim()) unknownBodyLines.push(line);
-    });
+  for (const line of match[2]!.split(/\r?\n/)) {
+    if (!title && /^#\s/.test(line)) title = line.slice(1).trim();
+    else if (/^\s*[*+-]\s/.test(line)) options.push(line.trimStart().slice(1).trim());
+    else if (line.trim()) unknownBodyLines.push(line);
+  }
   return {
     type: type === 'multiple' || type === 'number' || type === 'ranked_choice' ? type : 'regular',
     name: values.get('name') || '',
@@ -134,10 +130,11 @@ const DISCOURSE_POLL_MAX_VALUE = 2_147_483_647;
 export function serializeLinuxDoPoll(draft: LinuxDoPollDraft, capabilities?: LinuxDoPollCapabilities | null) {
   const options = draft.options.map(cleanInline).filter(Boolean);
   if (capabilities?.canCreate === false) throw new Error('当前账号不能创建投票');
-  if (draft.type !== 'number' && capabilities?.maxOptions !== undefined && options.length > capabilities.maxOptions)
+  const numeric = draft.type === 'number';
+  if (!numeric && capabilities?.maxOptions !== undefined && options.length > capabilities.maxOptions)
     throw new Error(`投票最多允许 ${capabilities.maxOptions} 个选项`);
-  if (draft.type !== 'number' && options.length < 1) throw new Error('投票至少需要一个选项');
-  if (draft.type !== 'number' && new Set(options).size !== options.length) throw new Error('投票选项不能重复');
+  if (!numeric && options.length < 1) throw new Error('投票至少需要一个选项');
+  if (!numeric && new Set(options).size !== options.length) throw new Error('投票选项不能重复');
   if (draft.type === 'multiple') {
     if (options.length < 2) throw new Error('多选投票至少需要两个选项');
     if (!Number.isSafeInteger(draft.min) || draft.min < 1) throw new Error('最小值不正确');
@@ -145,7 +142,7 @@ export function serializeLinuxDoPoll(draft: LinuxDoPollDraft, capabilities?: Lin
     if (draft.min >= options.length) throw new Error('最小选择数必须小于选项数');
     if (draft.max > options.length) throw new Error('最大选择数不能超过选项数');
   }
-  if (draft.type === 'number') {
+  if (numeric) {
     if (!Number.isSafeInteger(draft.min) || draft.min < 0 || draft.min > DISCOURSE_POLL_MAX_VALUE)
       throw new Error('最小值不正确');
     if (!Number.isSafeInteger(draft.max) || draft.max < draft.min || draft.max > DISCOURSE_POLL_MAX_VALUE)
@@ -164,9 +161,8 @@ export function serializeLinuxDoPoll(draft: LinuxDoPollDraft, capabilities?: Lin
     name ? `name=${quote}${name}${quote}` : '',
     `type=${draft.type}`,
     `results=${draft.results}`,
-    draft.type === 'multiple' || draft.type === 'number' ? `min=${draft.min}` : '',
-    draft.type === 'multiple' || draft.type === 'number' ? `max=${draft.max}` : '',
-    draft.type === 'number' ? `step=${draft.step}` : '',
+    draft.type === 'multiple' || numeric ? `min=${draft.min} max=${draft.max}` : '',
+    numeric ? `step=${draft.step}` : '',
     `public=${draft.publicPoll ? 'true' : 'false'}`,
     draft.type === 'regular' || draft.type === 'multiple' ? `chartType=${draft.chartType}` : '',
     draft.dynamic ? 'dynamic=true' : '',
@@ -179,7 +175,7 @@ export function serializeLinuxDoPoll(draft: LinuxDoPollDraft, capabilities?: Lin
   ].filter(Boolean);
   const body = [
     draft.title.trim() ? `# ${cleanInline(draft.title)}` : '',
-    ...(draft.type === 'number' ? [] : options.map((option) => `* ${option}`)),
+    ...(numeric ? [] : options.map((option) => `* ${option}`)),
     ...draft.unknownBodyLines
   ].filter(Boolean);
   return `[poll ${attributes.join(' ')}]\n${body.join('\n')}\n[/poll]`;

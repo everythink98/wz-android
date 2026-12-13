@@ -114,8 +114,10 @@ export function LinuxDoPollPanel({
 }) {
   const { value: capabilities, busy, error: loadError } = snapshot;
   const blocked = !editing && capabilities?.canCreate === false;
-  const update = (changes: Partial<PollDraft>) =>
-    setForm((form) => ({ ...form, draft: { ...form.draft, ...changes } }));
+  const update = React.useCallback(
+    (changes: Partial<PollDraft>) => setForm((form) => ({ ...form, draft: { ...form.draft, ...changes } })),
+    [setForm]
+  );
   const { date, time } = linuxDoPollCloseParts(draft.close);
   const hideStaff = !capabilities?.canUseStaffResults;
   return (
@@ -242,12 +244,7 @@ export function LinuxDoPollPanel({
             />
             允许发布后添加或删除选项
           </label>
-          <LinuxDoGroupChooser
-            snapshot={snapshot}
-            selected={draft.groups}
-            onChange={(groups) => update({ groups })}
-            onRetry={onRetry}
-          />
+          <LinuxDoGroupChooser snapshot={snapshot} selected={draft.groups} update={update} onRetry={onRetry} />
           <div className="tiptap-field">
             <span>自动关闭时间</span>
             <div className="field-row">
@@ -277,17 +274,18 @@ export function LinuxDoPollPanel({
   );
 }
 
-function LinuxDoGroupChooser({
+const LinuxDoGroupChooser = React.memo(function LinuxDoGroupChooser({
   snapshot: { value: capabilities, error, busy: loading },
-  onChange,
+  update,
   onRetry,
   selected
 }: {
   snapshot: PollSnapshot;
-  onChange: (groups: string[]) => void;
+  update: (changes: Pick<PollDraft, 'groups'>) => void;
   onRetry: () => void;
   selected: string[];
 }) {
+  const onChange = (groups: string[]) => update({ groups });
   const [query, setQuery] = useState('');
   const available = capabilities?.groups || [];
   const availableByName = new Map(available.map((group) => [group.name, group]));
@@ -372,7 +370,7 @@ function LinuxDoGroupChooser({
       {error ? <PollRetry error={error} onRetry={onRetry} /> : null}
     </div>
   );
-}
+});
 
 function linuxDoPollCloseParts(close: string) {
   const date = new Date(close);

@@ -250,7 +250,10 @@ export function createBrowserFetchQueue<T extends BrowserFetchQueueRequest>({
       entry.abortHandler = () => cancel(request.id, '请求已取消');
       request.abortSignal?.addEventListener('abort', entry.abortHandler, { once: true });
       const rank = browserFetchPriorityRank(request.browserFetchIntent);
-      const index = queued.findIndex(({ request: other }) => browserFetchPriorityRank(other.browserFetchIntent) < rank);
+      const index =
+        rank === 1
+          ? -1
+          : queued.findIndex(({ request: other }) => browserFetchPriorityRank(other.browserFetchIntent) < rank);
       if (index < 0) queued.push(entry);
       else queued.splice(index, 0, entry);
       onQueued?.(request, queued.length);

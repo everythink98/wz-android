@@ -40,10 +40,14 @@ export function createReplySearchCache() {
   return {
     text,
     retain(replies: Reply[]) {
-      if (!entries.size) return;
-      const current = new Set(replies);
-      for (const [reply, entry] of entries) {
-        if (!current.has(reply)) remove(reply, entry);
+      const sparse = entries.size < replies.length;
+      let index = 0;
+      for (const reply of entries.keys()) {
+        if (sparse) index = replies.indexOf(reply, index);
+        if (index >= 0 && reply === replies[index++]) continue;
+        const current = new Set(replies);
+        for (const [key, entry] of entries) if (!current.has(key)) remove(key, entry);
+        break;
       }
     },
     clear() {

@@ -4,12 +4,11 @@ import {
   readerRadii,
   type ReaderStyleSettings,
   type ReaderTheme,
-  fontFamilyValue,
-  textSizeStyle
+  createUiTypography
 } from '@/ui/theme/tokens';
 
 export function createLoginWebViewStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const appFontFamily = fontFamilyValue(settings.uiFontFamily);
+  const ui = createUiTypography(settings);
   return StyleSheet.create({
     loginWebViewModal: {
       flex: 1,
@@ -35,22 +34,13 @@ export function createLoginWebViewStyles(theme: ReaderTheme, settings: ReaderSty
     loginWebViewHeaderWithBack: {
       paddingLeft: 8
     },
-    loginWebViewTitle: {
-      color: theme.ink,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(Math.round(17 * settings.uiFontScale)),
-      fontWeight: '600'
-    },
+    loginWebViewTitle: ui.weightedText('600', theme.ink, 17),
     loginWebViewTitleBlock: {
       flex: 1,
       gap: 3,
       paddingVertical: 2
     },
-    loginWebViewSubtitle: {
-      color: theme.muted,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(Math.round(12 * settings.uiFontScale), Math.round(18 * settings.uiFontScale))
-    },
+    loginWebViewSubtitle: ui.text(theme.muted, 12, 18),
     loginWebViewToolbar: {
       flexGrow: 0,
       flexShrink: 0,
@@ -98,10 +88,8 @@ export function createLoginWebViewStyles(theme: ReaderTheme, settings: ReaderSty
       paddingVertical: 10
     },
     loadingText: {
-      flexShrink: 1,
-      color: theme.dark ? theme.primary : theme.primaryStrong,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(Math.round(12 * settings.uiFontScale), Math.round(18 * settings.uiFontScale))
+      ...ui.text(theme.dark ? theme.primary : theme.primaryStrong, 12, 18),
+      flexShrink: 1
     },
     errorBox: {
       flexDirection: 'row',
@@ -116,10 +104,8 @@ export function createLoginWebViewStyles(theme: ReaderTheme, settings: ReaderSty
       padding: 12
     },
     errorText: {
-      flex: 1,
-      color: theme.danger,
-      fontFamily: appFontFamily,
-      ...textSizeStyle(Math.round(13 * settings.uiFontScale), Math.round(19 * settings.uiFontScale))
+      ...ui.text(theme.danger, 13, 19),
+      flex: 1
     },
     actions: {
       alignItems: 'center',

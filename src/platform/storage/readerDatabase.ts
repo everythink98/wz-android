@@ -44,6 +44,7 @@ interface ReaderMeta {
 }
 type RecordRow = { kind: ReaderCollection; key: string; value: string; time: number; ordinal: number; bytes: number };
 type CountRow = { kind: ReaderCollection; records: number; deleted: number };
+type RecordCount = Pick<CountRow, 'kind' | 'records'>;
 type MutableReaderMembership = Record<ReaderCollection, Record<string, true>>;
 type PayloadRow = Pick<RecordRow, 'kind' | 'key' | 'value'>;
 type SnapshotRow = PayloadRow & Pick<RecordRow, 'ordinal'>;
@@ -187,10 +188,8 @@ export async function removePrivateReaderRecords(
 
 async function validateReaderCleanupAccounting(sql: ReaderSql) {
   const { settings, counts } = await readReaderHeader(sql);
-  const totals = await sql.getAllAsync<Pick<CountRow, 'kind' | 'records'>>(
-    'SELECT kind, COUNT(*) AS records FROM reader_records GROUP BY kind'
-  );
-  verifyRecordCounts(counts, totals);
+  const rows = await sql.getAllAsync<RecordCount>('SELECT kind, COUNT(*) AS records FROM reader_records GROUP BY kind');
+  verifyRecordCounts(counts, rows);
   const accounting = await sql.getFirstAsync<{ valid: number }>(
     `SELECT bytes = ${readerBytesExpression} AND NOT EXISTS (
       SELECT 1 FROM reader_counts
@@ -298,30 +297,19 @@ async function readReaderHeader(sql: ReaderSql, current?: ReaderMeta) {
   const meta = current ?? (await readReaderMeta(sql));
   if (!meta || !['ready', 'cleanup_pending'].includes(meta.status)) throw new Error('本机资料状态不完整，未重置。');
   const settings = parseStoredReaderSettings(meta.settings);
-  const rows = await sql.getAllAsync<Pick<CountRow, 'kind' | 'records'>>('SELECT kind, records FROM reader_counts');
-  if (
-    rows.length !== readerCollections.length ||
-    readerCollections.some((kind) => !rows.some((row) => row.kind === kind))
-  ) {
-    throw new Error('本机资料计数不完整，未重置。');
-  }
+  const rows = await sql.getAllAsync<RecordCount>('SELECT kind, records FROM reader_counts');
+  const missing = readerCollections.some((kind) => !rows.some((row) => row.kind === kind));
+  if (rows.length !== readerCollections.length || missing) throw new Error('本机资料计数不完整，未重置。');
   const counts = { favorites: 0, history: 0, followedUsers: 0 };
-  for (const row of rows) counts[row.kind] = row.records;
+  for (const { kind, records } of rows) counts[kind] = records;
   return { settings, counts };
 }
 
-function verifyRecordCounts(
-  counts: ReaderState['counts'],
-  rows: Pick<RecordRow, 'kind' | 'key'>[] | Pick<CountRow, 'kind' | 'records'>[],
-  membership?: MutableReaderMembership
-) {
+function verifyRecordCounts(counts: ReaderState['counts'], rows: SnapshotRow[] | RecordCount[]) {
   const actual = { favorites: 0, history: 0, followedUsers: 0 };
   for (const row of rows) {
     if (!Object.hasOwn(actual, row.kind)) throw new Error('本机资料集合无法识别，未重置。');
-    if ('key' in row) {
-      actual[row.kind]++;
-      if (membership) membership[row.kind][row.key] = true;
-    } else actual[row.kind] = row.records;
+    actual[row.kind] += 'records' in row ? row.records : 1;
   }
   if (readerCollections.some((kind) => actual[kind] !== counts[kind]))
     throw new Error('本机资料数量核对失败，未重置。');
@@ -332,12 +320,31 @@ export async function readVerifiedSnapshot(sql: ReaderSql, current?: ReaderMeta)
   return readSnapshot(sql, settings, counts);
 }
 
+// Preserve native per-key conversion for NULs, invalid UTF-8 and non-text or long keys marked by NUL.
+function decodeReaderKeys(bytes: Uint8Array): string[] | undefined {
+  try {
+    const json = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return json.includes('\\u0000') ? undefined : JSON.parse(json);
+  } catch {
+    return undefined;
+  }
+}
+
 export async function readReaderBootstrap(sql: ReaderSql): Promise<ReaderState> {
   const { settings, counts } = await readReaderHeader(sql);
   const membership: MutableReaderMembership = { favorites: {}, history: {}, followedUsers: {} };
-  // Payloads are deliberately absent from the normal startup query.
-  const rows = await sql.getAllAsync<Pick<RecordRow, 'kind' | 'key'>>('SELECT kind, key FROM reader_records');
-  verifyRecordCounts(counts, rows, membership);
+  const rows = await sql.getAllAsync<RecordCount & { keys: Uint8Array }>(
+    `SELECT kind, COUNT(*) AS records, CAST(json_group_array(
+       iif(typeof(key)='text' AND length(CAST(key AS BLOB))<=256, key, char(0))
+     ) AS BLOB) AS keys FROM reader_records GROUP BY kind`
+  );
+  verifyRecordCounts(counts, rows);
+  const keysByKind = 'SELECT key FROM reader_records WHERE kind=?';
+  for (const { kind, keys } of rows) {
+    const ids =
+      decodeReaderKeys(keys) ?? (await sql.getAllAsync<{ key: string }>(keysByKind, kind)).map((row) => row.key);
+    for (const id of ids) membership[kind][id] = true;
+  }
   return { ...membership, settings, counts };
 }
 
@@ -351,17 +358,26 @@ export async function readReaderCategories(
   request: Pick<ReaderPageRequest, 'collection' | 'sources'>
 ): Promise<Category[]> {
   if (request.collection === 'followedUsers' || !request.sources.length) return [];
+  // Read all keys from the covering index. For a subset, unary + keeps the value
+  // but lets SQLite filter with the source index before deduplicating.
+  const keys = sourceValues.every((source) => request.sources.includes(source))
+    ? 'SELECT DISTINCT categoryKey FROM records'
+    : 'SELECT DISTINCT +categoryKey FROM enabled';
   const rows = await sql.getAllAsync<{
     source: Category['source'];
     categoryKey: string;
     categoryLabel: string;
   }>(
-    `SELECT source, categoryKey, categoryLabel FROM (
-      SELECT source, categoryKey, categoryLabel,
-        ROW_NUMBER() OVER (PARTITION BY categoryKey ORDER BY (categoryLabel <> '') DESC, time DESC, ordinal DESC) AS position
-      FROM reader_records
-      WHERE kind = ? AND source IN (${request.sources.map(() => '?').join(',')}) AND categoryKey <> (source || ':')
-    ) WHERE position = 1 ORDER BY source, categoryKey`,
+    `WITH records AS NOT MATERIALIZED (
+       SELECT rowid AS id, source, categoryKey, categoryLabel, time, ordinal FROM reader_records WHERE kind = ?
+     ), enabled AS NOT MATERIALIZED (
+       SELECT * FROM records WHERE source IN (${request.sources.map(() => '?').join(',')}) AND categoryKey <> (source || ':')
+     ), categories(k) AS (${keys})
+     SELECT source, categoryKey, categoryLabel FROM categories CROSS JOIN reader_records
+     WHERE rowid = COALESCE(
+       (SELECT id FROM enabled WHERE categoryKey = k AND categoryLabel <> '' ORDER BY time DESC, ordinal DESC LIMIT 1),
+       (SELECT id FROM enabled WHERE categoryKey = k ORDER BY time DESC, ordinal DESC LIMIT 1)
+     ) ORDER BY source, categoryKey`,
     [request.collection, ...request.sources]
   );
   return rows.map((row) => {

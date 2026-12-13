@@ -49,6 +49,7 @@ import {
   DISCOURSE_CALLOUT_TITLE_CLASS,
   DISCOURSE_CALLOUT_TYPE_ATTRIBUTE
 } from '@/domain/forum/callouts';
+import { nonEmptyRichSnapshot } from './replySnapshot';
 
 jest.mock('scheduler', () => jest.requireActual('scheduler/unstable_mock'));
 
@@ -2894,14 +2895,7 @@ describe('Topic real child components', () => {
         expect(onCancelUpload.mock.invocationCallOrder[0]).toBeLessThan(
           webView.props.postMessageMock.mock.invocationCallOrder[snapshotCall]
         );
-        const snapshot = {
-          revision: 1,
-          markdown: '返回前最新正文',
-          mode: 'rich',
-          isEmpty: false,
-          validationIssues: [],
-          pendingNodeSeekPolls: []
-        };
+        const snapshot = nonEmptyRichSnapshot(1, '返回前最新正文');
         await fireEvent(webView, 'message', {
           nativeEvent: {
             data: JSON.stringify({ type: 'SNAPSHOT', payload: { requestId: requests[0].payload.requestId, snapshot } })
@@ -2974,14 +2968,7 @@ describe('Topic real child components', () => {
           type: 'SNAPSHOT',
           payload: {
             requestId: routeSnapshotRequest.payload.requestId,
-            snapshot: {
-              revision: 1,
-              markdown: '路由离开前的草稿',
-              mode: 'rich',
-              isEmpty: false,
-              validationIssues: [],
-              pendingNodeSeekPolls: []
-            }
+            snapshot: nonEmptyRichSnapshot(1, '路由离开前的草稿')
           }
         })
       }
@@ -3031,14 +3018,7 @@ describe('Topic real child components', () => {
           type: 'SNAPSHOT',
           payload: {
             documentEpoch: closedInit.payload.documentEpoch,
-            snapshot: {
-              revision: 1,
-              markdown: '迟到的编辑正文',
-              mode: 'rich',
-              isEmpty: false,
-              validationIssues: [],
-              pendingNodeSeekPolls: []
-            }
+            snapshot: nonEmptyRichSnapshot(1, '迟到的编辑正文')
           }
         })
       }
@@ -3071,14 +3051,7 @@ describe('Topic real child components', () => {
           payload: {
             requestId: request.payload.requestId,
             documentEpoch: reopenedInit.payload.documentEpoch,
-            snapshot: {
-              revision: 1,
-              markdown: '保留中的草稿',
-              mode: 'rich',
-              isEmpty: false,
-              validationIssues: [],
-              pendingNodeSeekPolls: []
-            }
+            snapshot: nonEmptyRichSnapshot(1, '保留中的草稿')
           }
         })
       }

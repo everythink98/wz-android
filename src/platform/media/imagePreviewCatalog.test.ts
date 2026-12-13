@@ -162,6 +162,27 @@ describe('image preview catalog', () => {
     });
   });
 
+  it('compares the effective Referer of the requested original or its thumbnail', () => {
+    const source = 'https://images.invalid/thumb.jpg';
+    const originalSource = 'https://www.v2ex.com/full.jpg';
+    const context = {
+      contentSource: 'v2ex',
+      referrer: { documentUrl: 'https://www.v2ex.com/t/42' },
+      sessionIdentity: 'v2ex:1'
+    } as const;
+    const first = { source, originalSource, referrerPolicy: 'origin' } as const;
+    const result = catalog([first], 300, 2, context);
+    expect(result.indexForUrl(source)).toBe(0);
+    expect(result.indexForUrl(source, undefined, originalSource)).toBeUndefined();
+    expect(result.indexForUrl(source, 'origin', originalSource)).toBe(0);
+
+    const mixed = catalog([first, { source, originalSource }], 300, 2, context);
+    expect(mixed.items).toHaveLength(2);
+    expect(mixed.indexForUrl(source, 'origin')).toBe(1);
+    expect(mixed.indexForUrl(source, 'origin', originalSource)).toBe(0);
+    expect(mixed.indexForUrl(source, undefined, originalSource)).toBe(1);
+  });
+
   it('links the responsive body URL and lightbox original to one media diagnostic ref', () => {
     const displayUrl = 'https://cdn.example.com/diagnostic-display-640.webp';
     const originalUrl = 'https://cdn.example.com/diagnostic-original.png';
@@ -295,7 +316,12 @@ describe('image preview catalog', () => {
     expect(
       selectImageDisplaySource({ ...attributes, srcset: attributes.srcset.replaceAll('w', 'x') }, NaN, 700)?.uri
     ).toBe('https://cdn.example.com/large-first.jpg');
-    for (const tail of ['https://cdn.example.com/mixed.jpg 2x', 'javascript:alert(1) 1600w', 'broken']) {
+    for (const tail of [
+      'https://cdn.example.com/mixed.jpg 2x',
+      'https://cdn.example.com:99999/large.jpg 1600w',
+      'javascript:alert(1) 1600w',
+      'broken'
+    ]) {
       expect(selectImageDisplaySource({ ...attributes, srcset: `${attributes.srcset}, ${tail}` }, 300, 2)).toEqual({
         uri: attributes.src,
         candidateKind: 'src'

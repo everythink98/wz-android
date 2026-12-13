@@ -36,6 +36,8 @@ import { COMPOSER_DRAFT, createComposerTransport } from '../composerSubmissionFi
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { act, fireEvent, render, waitFor } from '../render';
 
+type NotificationGateway = NotificationRouteRuntimeValue['gateway'];
+
 function replyConversation(source: 'linuxdo' | 'nodeseek', id: string): ForumNotification {
   return {
     ...notification,
@@ -83,7 +85,7 @@ describe('notification reply route', () => {
           reply: { format: 'markdown' as const }
         })),
         markRead: jest.fn(async () => ({ confirmed: true }))
-      } as unknown as NotificationRouteRuntimeValue['gateway'];
+      } as unknown as NotificationGateway;
       const getDiscourseEmojiUrls = jest
         .fn(async () => ({ heart: 'https://linux.do/network-heart.png' }))
         .mockRejectedValueOnce(new Error('temporary emoji failure'))
@@ -252,7 +254,7 @@ describe('notification reply route', () => {
       loadLinuxDoTemplates,
       markRead: jest.fn(async () => ({ confirmed: true })),
       recordLinuxDoTemplateUse
-    } as unknown as NotificationRouteRuntimeValue['gateway'];
+    } as unknown as NotificationGateway;
     const runtime = {
       ...routeRuntime(gateway),
       activeSources: ['linuxdo'],
@@ -407,7 +409,7 @@ describe('notification reply route', () => {
     const gateway = {
       ...conversationGatewayDefaults(privateNotification),
       replyToConversation
-    } as unknown as NotificationRouteRuntimeValue['gateway'];
+    } as unknown as NotificationGateway;
     const runtime = routeRuntime(gateway);
     const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
     const view = await render(
@@ -618,7 +620,7 @@ describe('notification reply route', () => {
     const gateway = {
       ...conversationGatewayDefaults(privateNotification),
       replyToConversation: jest.fn()
-    } as unknown as NotificationRouteRuntimeValue['gateway'];
+    } as unknown as NotificationGateway;
     const activeRuntime = routeRuntime(gateway);
     const renderRoute = (runtime: NotificationRouteRuntimeValue) =>
       notificationDetailTree(runtime, { notification: privateNotification, identityKey: 'nodeseek:new-account' });
@@ -659,7 +661,7 @@ describe('notification reply route', () => {
     const gateway = {
       ...conversationGatewayDefaults(privateNotification),
       replyToConversation
-    } as unknown as NotificationRouteRuntimeValue['gateway'];
+    } as unknown as NotificationGateway;
     const navigationRef = createNavigationContainerRef<FocusTestStackParamList>();
     const view = await render(
       <NotificationRouteRuntimeProvider value={routeRuntime(gateway)}>
@@ -707,17 +709,13 @@ describe('notification reply route', () => {
       const upload = Promise.withResolvers<{ markup: string }>();
       const ticket = { source: 'nodeseek' as const, identityKey, sessionEpoch: 0 };
       const session = Promise.withResolvers<typeof ticket>();
-      const replyToConversation = jest.fn<NotificationRouteRuntimeValue['gateway']['replyToConversation']>(
-        () => send.promise
-      );
-      const uploadReplyImage = jest.fn<NotificationRouteRuntimeValue['gateway']['uploadReplyImage']>(
-        () => upload.promise
-      );
+      const replyToConversation = jest.fn<NotificationGateway['replyToConversation']>(() => send.promise);
+      const uploadReplyImage = jest.fn<NotificationGateway['uploadReplyImage']>(() => upload.promise);
       const runtime = routeRuntime({
         ...conversationGatewayDefaults(item),
         replyToConversation,
         uploadReplyImage
-      } as unknown as NotificationRouteRuntimeValue['gateway']);
+      } as unknown as NotificationGateway);
       runtime.composer.ensureWritableSession = jest.fn(() => session.promise);
       const tree = (epoch: number) =>
         notificationDetailTree(
@@ -768,9 +766,7 @@ describe('notification reply route', () => {
       appQueryClient.clear();
       const item = replyConversation('nodeseek', 'conversation:editor');
       const identityKey = 'nodeseek:new-account';
-      const runtime = routeRuntime(
-        conversationGatewayDefaults(item) as unknown as NotificationRouteRuntimeValue['gateway']
-      );
+      const runtime = routeRuntime(conversationGatewayDefaults(item) as unknown as NotificationGateway);
       const ticket = Promise.withResolvers<{ source: 'nodeseek'; identityKey: string; sessionEpoch: number }>();
       runtime.composer.ensureWritableSession = () => ticket.promise;
       const tree = (epoch: number) =>
@@ -818,7 +814,7 @@ describe('notification reply route', () => {
     const gateway = {
       ...conversationGatewayDefaults(original),
       replyToConversation: jest.fn(async () => ({ confirmed: true }))
-    } as unknown as NotificationRouteRuntimeValue['gateway'];
+    } as unknown as NotificationGateway;
     const runtime = routeRuntime(gateway);
     const tree = (item: ForumNotification) =>
       notificationDetailTree(runtime, { notification: item, identityKey: 'nodeseek:new-account' });
@@ -908,7 +904,7 @@ describe('notification reply route', () => {
     };
     mockGetDocumentAsync.mockResolvedValueOnce(picked);
     const privateNotification = replyConversation('nodeseek', 'message:image');
-    const uploadReplyImage = jest.fn<NotificationRouteRuntimeValue['gateway']['uploadReplyImage']>(async () => ({
+    const uploadReplyImage = jest.fn<NotificationGateway['uploadReplyImage']>(async () => ({
       markup: '![reply.png](https://img.example/reply.png)'
     }));
     const replyToConversation = jest.fn();
@@ -916,7 +912,7 @@ describe('notification reply route', () => {
       ...conversationGatewayDefaults(privateNotification),
       replyToConversation,
       uploadReplyImage
-    } as unknown as NotificationRouteRuntimeValue['gateway'];
+    } as unknown as NotificationGateway;
     const runtime = routeRuntime(gateway);
     const ticket = {
       source: 'nodeseek' as const,
@@ -1195,7 +1191,7 @@ describe('notification reply route', () => {
       }
     };
     const uploadReplyImage = jest
-      .fn<NotificationRouteRuntimeValue['gateway']['uploadReplyImage']>()
+      .fn<NotificationGateway['uploadReplyImage']>()
       .mockResolvedValueOnce({ markup: '[img]https://img.meituan.net/pm.jpg[/img]' })
       .mockRejectedValueOnce(new RequestCanceledError())
       .mockImplementationOnce(async (_source, { dispatchState }) => {
@@ -1217,7 +1213,7 @@ describe('notification reply route', () => {
       readUnreadSnapshot: jest.fn(),
       replyToConversation: jest.fn(),
       uploadReplyImage
-    } as unknown as NotificationRouteRuntimeValue['gateway'];
+    } as unknown as NotificationGateway;
     const runtime: NotificationRouteRuntimeValue = {
       ...routeRuntime(gateway),
       activeSources: ['yaohuo'],
@@ -1341,7 +1337,7 @@ describe('notification reply route', () => {
       }
     };
     const uploadReplyImage = jest
-      .fn<NotificationRouteRuntimeValue['gateway']['uploadReplyImage']>()
+      .fn<NotificationGateway['uploadReplyImage']>()
       .mockResolvedValueOnce({ markup: '[img]https://img.meituan.net/pm-long.jpg[/img]' })
       .mockResolvedValueOnce({ markup: '[img]https://img.meituan.net/pm-dismiss.jpg[/img]' })
       .mockResolvedValueOnce({ markup: '[img]https://img.meituan.net/pm-submit.jpg[/img]' })
@@ -1361,7 +1357,7 @@ describe('notification reply route', () => {
       readUnreadSnapshot: jest.fn(),
       replyToConversation: mockReplyToConversation,
       uploadReplyImage
-    } as unknown as NotificationRouteRuntimeValue['gateway'];
+    } as unknown as NotificationGateway;
     const runtime: NotificationRouteRuntimeValue = {
       ...routeRuntime(gateway),
       activeSources: ['yaohuo'],
@@ -1532,7 +1528,7 @@ describe('notification reply route', () => {
       target: { type: 'private-conversation', conversationId: '9' }
     };
     const uploadReplyImage = jest
-      .fn<NotificationRouteRuntimeValue['gateway']['uploadReplyImage']>()
+      .fn<NotificationGateway['uploadReplyImage']>()
       .mockImplementationOnce(async (_source, { dispatchState }) => {
         dispatchState!.mayHaveSent = true;
         throw new Error('linux.do 请求失败：HTTP 503');
@@ -1560,7 +1556,7 @@ describe('notification reply route', () => {
       readUnreadSnapshot: jest.fn(),
       replyToConversation: jest.fn(),
       uploadReplyImage
-    } as unknown as NotificationRouteRuntimeValue['gateway'];
+    } as unknown as NotificationGateway;
     const runtime: NotificationRouteRuntimeValue = {
       ...routeRuntime(gateway),
       activeSources: ['linuxdo'],

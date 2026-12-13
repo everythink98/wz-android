@@ -1,22 +1,18 @@
 import type { HTMLElement } from 'node-html-parser';
-import { absoluteUrl } from '@/domain/forum/html';
+import { parseUrl } from '@/domain/forum/safeUrls';
+import { isForumHost } from '@/domain/forum/topicLinkIdentity.cjs';
 import { sourceCatalog } from '@/domain/forum/sourceCatalog';
 
 export const V2EX_BASE_URL: string = sourceCatalog.v2ex.baseUrl;
 export const SOV2EX_URL = 'https://www.sov2ex.com';
 
-function isV2exHost(hostname: string) {
-  const host = hostname.toLowerCase();
-  return host === 'v2ex.com' || host.endsWith('.v2ex.com');
-}
-
 export function safeV2exTopicUrl(id: string, raw?: unknown) {
   const fallback = `${V2EX_BASE_URL}/t/${id}`;
-  const href = absoluteUrl(raw, V2EX_BASE_URL);
-  if (!href) return fallback;
-  const { protocol, hostname, username, password } = new URL(href);
-  return (protocol === 'https:' || protocol === 'http:') && isV2exHost(hostname) && !username && !password
-    ? href
+  const url = parseUrl(raw, V2EX_BASE_URL);
+  if (!url) return fallback;
+  const { protocol, hostname, username, password } = url;
+  return (protocol === 'https:' || protocol === 'http:') && isForumHost(hostname, 'v2ex.com') && !username && !password
+    ? url.toString()
     : fallback;
 }
 

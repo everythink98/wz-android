@@ -212,6 +212,8 @@ interface FetchWithTimeoutOptions {
   timeoutMs?: number;
 }
 
+export type RequestOptions = Pick<FetchWithTimeoutOptions, 'fetcher' | 'signal' | 'timeoutMs'>;
+
 function scheduleRequestTimeout(callback: () => void, timeoutMs: number) {
   const timer = setTimeout(callback, timeoutMs);
   return () => clearTimeout(timer);

@@ -56,6 +56,17 @@ describe('forum content media normalization', () => {
       '/last.webp'
     ]);
   });
+
+  it('keeps commas inside descriptors and strips only the final delimiters of a URL token', () => {
+    const url = '/image/' + ','.repeat(8_192) + 'a';
+    expect(parseSrcsetCandidates(`${url},,, /b\tf(1, 2), /c 3x, /d f(4, 5`)).toEqual([
+      url,
+      '/b f(1, 2)',
+      '/c 3x',
+      '/d f(4, 5'
+    ]);
+  });
+
   const bigSticker =
     '<img class="sticker" width="100" height="100" src="https://www.nodeseek.com/static/image/sticker/ac/01.png" alt="large">';
   const smallEmoji = '<img class="emoji" width="20" src="https://img.example/emoji/joy.png" alt="joy">';

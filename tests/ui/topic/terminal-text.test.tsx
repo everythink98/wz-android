@@ -49,9 +49,9 @@ jest.mock('expo-modules-core', () => {
 });
 
 it('binds the selected terminal body to the same native report as the tapped tab across list row replacements', async () => {
-  const rows = compileForumContent({
+  const [sample, ...rows] = compileForumContent({
     html:
-      '<forum-terminal-report>' +
+      '<pre><code>unchanged</code></pre><forum-terminal-report>' +
       ['Basic', 'IP']
         .map(
           (tab) =>
@@ -62,11 +62,14 @@ it('binds the selected terminal body to the same native report as the tapped tab
     role: 'opening',
     source: 'nodeseek'
   }).rows;
+  if (sample?.type !== 'codeBlock') throw new Error('Expected a code block');
+  const code = <TopicContentBlock row={sample} query="change" contentWidth={320} />;
   function Fixture() {
     const store = useTopicSplitDisclosureStore('topic');
     return (
       <TopicSplitDisclosureProvider value={store}>
         <TopicSplitDisclosureScope scopeKey="opening">
+          {code}
           {rows.map(
             (row) =>
               (row.type === 'terminalReportHeader' || row.type === 'codeBlock') &&
@@ -82,7 +85,10 @@ it('binds the selected terminal body to the same native report as the tapped tab
   const report = screen.getByTestId('report-tabs').props.report;
   expect(report).toBeDefined();
   expect(screen.getByLabelText('Basic text').props.report).toBe(report);
+  const runs = screen.getByText('unchanged').props.children;
+  expect(runs).toHaveLength(3);
   await fireEvent.press(screen.getByRole('tab', { name: 'IP' }));
+  expect(screen.getByText('unchanged').props.children === runs).toBe(true);
   expect(screen.getByLabelText('IP text').props.report).toBe(report);
   expect(screen.getByRole('tab', { name: 'IP', selected: true })).toBeTruthy();
 });

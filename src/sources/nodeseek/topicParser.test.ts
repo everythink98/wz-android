@@ -158,6 +158,43 @@ describe('rendered nested reply rows', () => {
     }
   );
 
+  it('still validates metadata in embedded replies beyond the local page', () => {
+    const data = { comments: [{}, {}, { poster: { uid: '\ud800' } }] };
+    expect(() => normalizePostData(data, '42', 'https://www.nodeseek.com/post-42-1', 1)).toThrow(URIError);
+  });
+
+  it('keeps the cursor and final time without preparing the next page of rendered or embedded replies', () => {
+    const tail = '<p>' + '后一页 &amp; 正文'.repeat(4096) + '</p>';
+    const createdDate = '2026-10-12T00:00:00Z';
+    const document = parseNodeSeekPageDocument(
+      '<h1>Test</h1><div class="content-item"><article class="post-content">主楼</article></div>' +
+        '<div class="comment-item" data-comment-id="2"><div class="comment-content">可见</div></div>' +
+        `<div class="comment-item" data-comment-id="3"><div class="comment-content">${tail}</div><time datetime="${createdDate}"></time></div>`
+    );
+    const data = {
+      postPageCount: 1,
+      comments: [
+        { content: '主楼' },
+        null,
+        { commentId: 2, content: '可见' },
+        { commentId: 3, content: tail, createdDate }
+      ]
+    };
+    const parsed = [
+      withHtmlDecodedInputBudget(512, () => parseRenderedNodeSeekTopicHtml(document, '42', 1)),
+      withHtmlDecodedInputBudget(512, () => normalizePostData(data, '42', 'https://www.nodeseek.com/post-42-1', 1))
+    ];
+    for (const { result } of parsed) {
+      expect(result?.replies.map((item) => item.commentId)).toEqual([2]);
+      expect(result).toMatchObject({
+        replyHasMore: true,
+        replyNextPage: 1,
+        replyNextOffset: 1,
+        lastReplyAt: '2026-10-12T00:00:00.000Z'
+      });
+    }
+  });
+
   it('derives every overlapping reply row with bounded DOM work and keeps the local reply cursor', () => {
     const depth = 512;
     const html =
@@ -176,6 +213,22 @@ describe('rendered nested reply rows', () => {
     expect(limited?.replyHasMore).toBe(true);
     expect(limited?.replyNextOffset).toBe(30);
     expect(limited?.lastReplyAt).toBe('2026-10-11T00:00:00.000Z');
+  });
+
+  it('keeps the first eligible avatar and reaction in each nested row', () => {
+    const html =
+      '<h1>Audit</h1><div class="content-item"><article class="post-content">主楼</article></div>' +
+      '<div class="comment-item" data-comment-id="2"><a href="/space/2"><img src="/first.png"></a>' +
+      '<div class="comment-menu"><span class="menu-item" title="点赞" data-count="7"></span></div>' +
+      '<div class="comment-item" data-comment-id="3"><img class="avatar" src="/inner.png">' +
+      '<div class="comment-menu"><div class="menu-item clicked" title="点赞"><span>9</span></div></div></div></div>';
+    const topic = parseRenderedNodeSeekTopicHtml(parseNodeSeekPageDocument(html), '42');
+    expect(
+      topic?.replies.map(({ authorAvatar, upvoteCount, upvoted }) => [authorAvatar, upvoteCount, upvoted])
+    ).toEqual([
+      ['https://www.nodeseek.com/first.png', 7, undefined],
+      ['https://www.nodeseek.com/inner.png', 9, true]
+    ]);
   });
 
   it('keeps row-scoped ancestor requirements for avatars and reaction menus', () => {

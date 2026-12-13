@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  type TopicRecord,
   createEmptyReaderData,
   FONT_SCALE_MAX,
   FONT_SCALE_MIN,
@@ -39,6 +40,18 @@ const profile: UserProfile = {
   url: 'https://www.nodeseek.com/space/48872',
   topics: []
 };
+
+function sanitizeSavedFavorites(...records: TopicRecord[]) {
+  const favorites = Object.fromEntries(records.map((record) => [topicKey(record.topic), record]));
+  return sanitizeReaderData({ ...createEmptyReaderData(), favorites });
+}
+
+function sanitizeDeletedFavorites(favorites: Record<string, string>) {
+  return sanitizeReaderData({
+    ...createEmptyReaderData(),
+    deletedRecords: { favorites, history: {}, followedUsers: {} }
+  });
+}
 
 describe('Android reader data helpers', () => {
   it('preserves an explicit unread-dot setting and ignores older backups without that setting', () => {
@@ -234,14 +247,9 @@ describe('Android reader data helpers', () => {
       }
     };
 
-    const data = sanitizeReaderData({
-      ...createEmptyReaderData(),
-      favorites: {
-        [topicKey(readableInsideTopic)]: {
-          topic: readableInsideTopic,
-          savedAt: '2026-06-04T06:59:04.776Z'
-        }
-      }
+    const data = sanitizeSavedFavorites({
+      topic: readableInsideTopic,
+      savedAt: '2026-06-04T06:59:04.776Z'
     });
 
     expect(data.favorites[topicKey(readableInsideTopic)].topic.accessRequirement).toBeUndefined();
@@ -262,14 +270,9 @@ describe('Android reader data helpers', () => {
       }
     };
 
-    const data = sanitizeReaderData({
-      ...createEmptyReaderData(),
-      favorites: {
-        [topicKey(restrictedTopic)]: {
-          topic: restrictedTopic,
-          savedAt: '2026-06-04T06:59:04.776Z'
-        }
-      }
+    const data = sanitizeSavedFavorites({
+      topic: restrictedTopic,
+      savedAt: '2026-06-04T06:59:04.776Z'
     });
 
     expect(data.favorites[topicKey(restrictedTopic)].topic.accessRequirement).toEqual({
@@ -291,14 +294,9 @@ describe('Android reader data helpers', () => {
       }
     };
 
-    const data = sanitizeReaderData({
-      ...createEmptyReaderData(),
-      favorites: {
-        [topicKey(restrictedTopic)]: {
-          topic: restrictedTopic,
-          savedAt: '2026-06-04T06:59:04.776Z'
-        }
-      }
+    const data = sanitizeSavedFavorites({
+      topic: restrictedTopic,
+      savedAt: '2026-06-04T06:59:04.776Z'
     });
 
     expect(data.favorites[topicKey(restrictedTopic)].topic.accessRequirement).toMatchObject({
@@ -533,44 +531,28 @@ describe('Android reader data helpers', () => {
     const remoteOnly: Topic = { ...topic, id: '2', title: 'Remote only' };
     const sharedLocal: Topic = { ...topic, id: '3', title: 'Local newer' };
     const sharedRemote: Topic = { ...topic, id: '3', title: 'Remote older' };
-    const local = sanitizeReaderData({
-      ...createEmptyReaderData(),
-      favorites: {
-        [topicKey(localOnly)]: { topic: localOnly, savedAt: '2026-05-20T02:00:00.000Z' },
-        [topicKey(sharedLocal)]: { topic: sharedLocal, savedAt: '2026-05-20T03:00:00.000Z' }
-      }
-    });
-    const remote = sanitizeReaderData({
-      ...createEmptyReaderData(),
-      favorites: {
-        [topicKey(remoteOnly)]: { topic: remoteOnly, savedAt: '2026-05-20T04:00:00.000Z' },
-        [topicKey(sharedRemote)]: { topic: sharedRemote, savedAt: '2026-05-20T01:00:00.000Z' }
-      }
-    });
+    const local = sanitizeSavedFavorites(
+      { topic: localOnly, savedAt: '2026-05-20T02:00:00.000Z' },
+      { topic: sharedLocal, savedAt: '2026-05-20T03:00:00.000Z' }
+    );
+    const remote = sanitizeSavedFavorites(
+      { topic: remoteOnly, savedAt: '2026-05-20T04:00:00.000Z' },
+      { topic: sharedRemote, savedAt: '2026-05-20T01:00:00.000Z' }
+    );
 
     const merged = mergeReaderData(local, remote);
 
     expect(merged.favorites[topicKey(localOnly)]?.topic.title).toBe('Local only');
     expect(merged.favorites[topicKey(remoteOnly)]?.topic.title).toBe('Remote only');
     expect(merged.favorites[topicKey(sharedLocal)]?.topic.title).toBe('Local newer');
+    expect(local.favorites[topicKey(remoteOnly)]).toBeUndefined();
+    expect(remote.favorites[topicKey(localOnly)]).toBeUndefined();
   });
 
   it('lets newer deletion markers suppress older imported records', () => {
     const key = topicKey(topic);
-    const local = sanitizeReaderData({
-      ...createEmptyReaderData(),
-      deletedRecords: {
-        favorites: { [key]: '2026-05-20T05:00:00.000Z' },
-        history: {},
-        followedUsers: {}
-      }
-    });
-    const remote = sanitizeReaderData({
-      ...createEmptyReaderData(),
-      favorites: {
-        [key]: { topic, savedAt: '2026-05-20T04:00:00.000Z' }
-      }
-    });
+    const local = sanitizeDeletedFavorites({ [key]: '2026-05-20T05:00:00.000Z' });
+    const remote = sanitizeSavedFavorites({ topic, savedAt: '2026-05-20T04:00:00.000Z' });
 
     const merged = mergeReaderData(local, remote);
 
@@ -580,25 +562,14 @@ describe('Android reader data helpers', () => {
 
   it('lets newer imported records replace older local deletion markers', () => {
     const key = topicKey(topic);
-    const local = sanitizeReaderData({
-      ...createEmptyReaderData(),
-      deletedRecords: {
-        favorites: { [key]: '2026-05-20T03:00:00.000Z' },
-        history: {},
-        followedUsers: {}
-      }
-    });
-    const remote = sanitizeReaderData({
-      ...createEmptyReaderData(),
-      favorites: {
-        [key]: { topic, savedAt: '2026-05-20T04:00:00.000Z' }
-      }
-    });
+    const local = sanitizeDeletedFavorites({ [key]: '2026-05-20T03:00:00.000Z' });
+    const remote = sanitizeSavedFavorites({ topic, savedAt: '2026-05-20T04:00:00.000Z' });
 
     const merged = mergeReaderData(local, remote);
 
     expect(merged.favorites[key]?.topic.title).toBe('NodeSeek topic');
     expect(merged.deletedRecords.favorites[key]).toBeUndefined();
+    expect(local.deletedRecords.favorites[key]).toBe('2026-05-20T03:00:00.000Z');
   });
 
   it.each([999, 1000, 1001])('resolves deletion conflicts before retaining %s markers', (count) => {
@@ -629,12 +600,7 @@ describe('Android reader data helpers', () => {
       title: '妖火帖子',
       url: 'https://yaohuo.me/bbs-1.html'
     };
-    const local = sanitizeReaderData({
-      ...createEmptyReaderData(),
-      favorites: {
-        [topicKey(yaohuoTopic)]: { topic: yaohuoTopic, savedAt: '2026-05-20T02:00:00.000Z' }
-      }
-    });
+    const local = sanitizeSavedFavorites({ topic: yaohuoTopic, savedAt: '2026-05-20T02:00:00.000Z' });
 
     expect(local.favorites[topicKey(yaohuoTopic)]?.topic.title).toBe('妖火帖子');
   });
@@ -667,14 +633,7 @@ describe('Android reader data helpers', () => {
       favorites[`nodeseek:${index}`] = new Date(Date.UTC(2026, 4, 20, 0, index)).toISOString();
     }
 
-    const data = sanitizeReaderData({
-      ...createEmptyReaderData(),
-      deletedRecords: {
-        favorites,
-        history: {},
-        followedUsers: {}
-      }
-    });
+    const data = sanitizeDeletedFavorites(favorites);
 
     expect(Object.keys(data.deletedRecords.favorites)).toHaveLength(MAX_DELETED_RECORDS + 2);
     expect(data.deletedRecords.favorites['nodeseek:0']).toBeDefined();
@@ -742,14 +701,9 @@ describe('Android reader data helpers', () => {
       url: suppliedUrl
     };
 
-    const data = sanitizeReaderData({
-      ...createEmptyReaderData(),
-      favorites: {
-        [topicKey(unsafeTopic)]: {
-          topic: unsafeTopic,
-          savedAt: '2026-05-20T03:00:00.000Z'
-        }
-      }
+    const data = sanitizeSavedFavorites({
+      topic: unsafeTopic,
+      savedAt: '2026-05-20T03:00:00.000Z'
     });
 
     const url = data.favorites[topicKey(unsafeTopic)]?.topic.url || '';
@@ -806,14 +760,9 @@ describe('Android reader data helpers', () => {
       title: 'x'.repeat(MAX_READER_STRING_LENGTH + 1)
     };
 
-    const data = sanitizeReaderData({
-      ...createEmptyReaderData(),
-      favorites: {
-        [topicKey(unsafeTopic)]: {
-          topic: unsafeTopic,
-          savedAt: '2026-05-20T03:00:00.000Z'
-        }
-      }
+    const data = sanitizeSavedFavorites({
+      topic: unsafeTopic,
+      savedAt: '2026-05-20T03:00:00.000Z'
     });
 
     expect(data.favorites[topicKey(unsafeTopic)]).toBeUndefined();

@@ -91,6 +91,12 @@ export function createTopicEntryPrefetch(queryClient: QueryClient) {
   const pending = new Map<string, Admission>();
   const startedFetches = new WeakSet<Promise<unknown>>();
   const cache = queryClient.getQueryCache();
+  function cancelableFetch(key: string) {
+    const query = cache.get(key);
+    if (!query?.promise || !startedFetches.has(query.promise) || query.getObserversCount()) return;
+    for (const entry of pending.values()) if (entry.cacheKey === key) return;
+    return query;
+  }
   return {
     start({
       routeKey,
@@ -152,18 +158,16 @@ export function createTopicEntryPrefetch(queryClient: QueryClient) {
       const entry = pending.get(routeKey);
       return entry?.visit.key === queryHash ? entry.visit : undefined;
     },
-    discardRemoved(hasRoute: (routeKey: string) => boolean) {
+    discardRemoved(hasRoute: (routeKey: string) => boolean, readRoutes?: () => ReadonlySet<string>) {
+      let routes = pending.size > 1 ? readRoutes?.() : undefined;
       for (const [routeKey, entry] of pending) {
-        if (hasRoute(routeKey)) continue;
+        if (routes?.has(routeKey) ?? hasRoute(routeKey)) continue;
         pending.delete(routeKey);
-        const query = cache.get(entry.cacheKey);
-        if (
-          query?.promise &&
-          startedFetches.has(query.promise) &&
-          !query.getObserversCount() &&
-          ![...pending.values()].some(({ cacheKey }) => cacheKey === entry.cacheKey)
-        )
-          void query.cancel({ revert: true });
+        const query = cancelableFetch(entry.cacheKey);
+        if (!query) continue;
+        // Aborting a query can synchronously navigate before we inspect the next entry.
+        routes = undefined;
+        void query.cancel({ revert: true });
       }
     }
   };

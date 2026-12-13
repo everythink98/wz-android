@@ -1,3 +1,4 @@
+import { linuxDoWebViewMessage } from '../../../tests/helpers/linuxDoWebViewMessage';
 import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -511,18 +512,12 @@ describe('linux.do visible verification coordinator', () => {
       const key = linuxDoWebViewSessionRef.current;
       const ready = () =>
         controller.handleLinuxDoMessage(
-          {
-            nativeEvent: {
-              url: 'https://linux.do',
-              data: JSON.stringify({
-                type: 'linuxdo-webview',
-                documentKey: 'https://linux.do/latest:1',
-                status: 'logged-out',
-                hasChallengeMarker: false,
-                userAgent: 'agent'
-              })
-            }
-          } as never,
+          linuxDoWebViewMessage('https://linux.do', {
+            documentKey: 'https://linux.do/latest:1',
+            status: 'logged-out',
+            hasChallengeMarker: false,
+            userAgent: 'agent'
+          }),
           key
         );
       if (order === 'return-first') {
@@ -572,18 +567,12 @@ describe('linux.do visible verification coordinator', () => {
       controller.observeLinuxDoForumDocument(key, 'challenge-return');
       const ready = (status: string) =>
         controller.handleLinuxDoMessage(
-          {
-            nativeEvent: {
-              url: 'https://linux.do',
-              data: JSON.stringify({
-                type: 'linuxdo-webview',
-                documentKey: 'https://linux.do/latest:1',
-                status,
-                hasChallengeMarker: false,
-                userAgent: 'agent'
-              })
-            }
-          } as never,
+          linuxDoWebViewMessage('https://linux.do', {
+            documentKey: 'https://linux.do/latest:1',
+            status,
+            hasChallengeMarker: false,
+            userAgent: 'agent'
+          }),
           key
         );
       ready(initialStatus);
@@ -612,19 +601,13 @@ describe('linux.do visible verification coordinator', () => {
       controller.observeLinuxDoForumDocument(key, 'challenge-return');
       const ready = (trusted: boolean) =>
         controller.handleLinuxDoMessage(
-          {
-            nativeEvent: {
-              url: 'https://linux.do',
-              data: JSON.stringify({
-                type: 'linuxdo-webview',
-                documentKey: 'https://linux.do/latest:1',
-                userAgent: 'agent',
-                status: !trusted && evidence === 'unknown' ? 'unknown' : 'logged-in',
-                hasChallengeMarker:
-                  !trusted && evidence === 'missing-marker' ? undefined : !trusted && evidence === 'challenge'
-              })
-            }
-          } as never,
+          linuxDoWebViewMessage('https://linux.do', {
+            documentKey: 'https://linux.do/latest:1',
+            userAgent: 'agent',
+            status: !trusted && evidence === 'unknown' ? 'unknown' : 'logged-in',
+            hasChallengeMarker:
+              !trusted && evidence === 'missing-marker' ? undefined : !trusted && evidence === 'challenge'
+          }),
           key
         );
       ready(false);
@@ -673,18 +656,12 @@ describe('linux.do visible verification coordinator', () => {
     controller.observeLinuxDoForumDocument(key, 'challenge-return');
     const ready = (documentKey: string, status: string) =>
       controller.handleLinuxDoMessage(
-        {
-          nativeEvent: {
-            url: 'https://linux.do',
-            data: JSON.stringify({
-              type: 'linuxdo-webview',
-              documentKey,
-              status,
-              hasChallengeMarker: false,
-              userAgent: 'agent'
-            })
-          }
-        } as never,
+        linuxDoWebViewMessage('https://linux.do', {
+          documentKey,
+          status,
+          hasChallengeMarker: false,
+          userAgent: 'agent'
+        }),
         key
       );
     ready('https://linux.do/latest:1', exit.startsWith('unknown-') ? 'unknown' : 'logged-in');
@@ -712,18 +689,7 @@ describe('linux.do visible verification coordinator', () => {
     await controller.showLinuxDoVerification();
     const send = (status: string, userAgent: string, documentKey = 'https://linux.do/latest:1') =>
       controller.handleLinuxDoMessage(
-        {
-          nativeEvent: {
-            url: 'https://linux.do/latest',
-            data: JSON.stringify({
-              type: 'linuxdo-webview',
-              documentKey,
-              status,
-              userAgent,
-              hasChallengeMarker: true
-            })
-          }
-        } as never,
+        linuxDoWebViewMessage('https://linux.do/latest', { documentKey, status, userAgent, hasChallengeMarker: true }),
         linuxDoWebViewSessionRef.current
       );
     send('logged-out', 'current-agent');
@@ -798,20 +764,14 @@ describe('linux.do visible verification coordinator', () => {
       await controller.showLinuxDoVerification();
       if (state !== 'not-started') {
         controller.handleLinuxDoMessage(
-          {
-            nativeEvent: {
-              url: 'https://linux.do/latest',
-              data: JSON.stringify({
-                type: 'linuxdo-webview',
-                userAgent: 'agent',
-                documentKey: 'https://linux.do/latest:1',
-                status: 'logged-out',
-                hasChallengeMarker: true,
-                body: 'PRIVATE_PAGE_TEXT',
-                ip: '192.0.2.70'
-              })
-            }
-          } as never,
+          linuxDoWebViewMessage('https://linux.do/latest', {
+            userAgent: 'agent',
+            documentKey: 'https://linux.do/latest:1',
+            status: 'logged-out',
+            hasChallengeMarker: true,
+            body: 'PRIVATE_PAGE_TEXT',
+            ip: '192.0.2.70'
+          }),
           linuxDoWebViewSessionRef.current
         );
         egressMocks.start.mock.results[0].value.snapshot.mockReturnValue({
@@ -852,9 +812,7 @@ describe('linux.do visible verification coordinator', () => {
       await controller.showLinuxDoVerification();
       const send = (documentKey: string, url = nativeUrl) =>
         controller.handleLinuxDoMessage(
-          {
-            nativeEvent: { url, data: JSON.stringify({ type: 'linuxdo-webview', userAgent: 'agent', documentKey }) }
-          } as never,
+          linuxDoWebViewMessage(url, { userAgent: 'agent', documentKey }),
           linuxDoWebViewSessionRef.current
         );
       send('https://linux.do/latest:1', 'https://sub.linux.do/latest');
@@ -900,16 +858,7 @@ describe('linux.do visible verification coordinator', () => {
     const { controller, linuxDoWebViewSessionRef } = createController({ fetcher: vi.fn<Fetcher>() });
     await controller.showLinuxDoVerification();
     controller.handleLinuxDoMessage(
-      {
-        nativeEvent: {
-          url,
-          data: JSON.stringify({
-            type: 'linuxdo-webview',
-            userAgent: 'agent',
-            documentKey
-          })
-        }
-      } as never,
+      linuxDoWebViewMessage(url, { userAgent: 'agent', documentKey }),
       linuxDoWebViewSessionRef.current
     );
     expect(egressMocks.start).not.toHaveBeenCalled();
@@ -1259,18 +1208,12 @@ describe('linux.do visible verification coordinator', () => {
       if (entry === 'challenge-return') {
         controller.observeLinuxDoForumDocument(documentSession, 'challenge-return');
         controller.handleLinuxDoMessage(
-          {
-            nativeEvent: {
-              url: 'https://linux.do/latest',
-              data: JSON.stringify({
-                type: 'linuxdo-webview',
-                documentKey: 'https://linux.do/latest:91',
-                status: 'logged-in',
-                hasChallengeMarker: false,
-                userAgent: 'agent'
-              })
-            }
-          } as never,
+          linuxDoWebViewMessage('https://linux.do/latest', {
+            documentKey: 'https://linux.do/latest:91',
+            status: 'logged-in',
+            hasChallengeMarker: false,
+            userAgent: 'agent'
+          }),
           documentSession
         );
       } else check = controller.checkLinuxDoCookie();
@@ -1687,19 +1630,13 @@ describe('linux.do visible verification coordinator', () => {
       await controller.showLinuxDoVerification();
       if (pageInitialized)
         controller.handleLinuxDoMessage(
-          {
-            nativeEvent: {
-              url: 'https://linux.do',
-              data: JSON.stringify({
-                type: 'linuxdo-webview',
-                documentKey: 'https://linux.do/latest:1234',
-                userAgent: 'WebView fixture agent',
-                status: 'logged-in',
-                hasChallengeMarker,
-                hasSessionInitialization: true
-              })
-            }
-          } as never,
+          linuxDoWebViewMessage('https://linux.do', {
+            documentKey: 'https://linux.do/latest:1234',
+            userAgent: 'WebView fixture agent',
+            status: 'logged-in',
+            hasChallengeMarker,
+            hasSessionInitialization: true
+          }),
           linuxDoWebViewSessionRef.current
         );
       if (initialized) await controller.checkLinuxDoCookie();
@@ -1974,6 +1911,20 @@ describe('reading recovery ownership', () => {
     }
   );
 });
+
+function challengeSender(controller: ReturnType<typeof createController>['controller'], key: number) {
+  return (documentKey: string, status: string, hasChallengeMarker: boolean, hasSessionInitialization: boolean) =>
+    controller.handleLinuxDoMessage(
+      linuxDoWebViewMessage('https://linux.do', {
+        documentKey,
+        status,
+        hasChallengeMarker,
+        hasSessionInitialization,
+        userAgent: 'agent'
+      }),
+      key
+    );
+}
 
 describe('bounded recovery sessions', () => {
   it('replaces an expired local read with the current attempt without reopening the verification document', async () => {
@@ -2449,19 +2400,13 @@ describe('bounded recovery sessions', () => {
       controller.observeLinuxDoForumDocument(key, 'challenge-return');
       const send = (documentKey: string, hasChallengeMarker: boolean, status = 'logged-in') =>
         controller.handleLinuxDoMessage(
-          {
-            nativeEvent: {
-              url: 'https://linux.do',
-              data: JSON.stringify({
-                type: 'linuxdo-webview',
-                documentKey,
-                status,
-                hasChallengeMarker,
-                hasSessionInitialization: true,
-                userAgent: 'agent'
-              })
-            }
-          } as never,
+          linuxDoWebViewMessage('https://linux.do', {
+            documentKey,
+            status,
+            hasChallengeMarker,
+            hasSessionInitialization: true,
+            userAgent: 'agent'
+          }),
           key
         );
       send('https://linux.do/latest:100', false);
@@ -2521,19 +2466,13 @@ describe('bounded recovery sessions', () => {
       controller.observeLinuxDoForumDocument(key, 'challenge-return');
       const send = (documentKey: string, status: string, hasChallengeMarker?: boolean) =>
         controller.handleLinuxDoMessage(
-          {
-            nativeEvent: {
-              url: 'https://linux.do',
-              data: JSON.stringify({
-                type: 'linuxdo-webview',
-                documentKey,
-                status,
-                hasChallengeMarker,
-                hasSessionInitialization: status === 'logged-in',
-                userAgent: 'agent'
-              })
-            }
-          } as never,
+          linuxDoWebViewMessage('https://linux.do', {
+            documentKey,
+            status,
+            hasChallengeMarker,
+            hasSessionInitialization: status === 'logged-in',
+            userAgent: 'agent'
+          }),
           key
         );
       send('https://linux.do/latest:100', 'unknown', priorChallenge);
@@ -2553,19 +2492,13 @@ describe('bounded recovery sessions', () => {
     const key = linuxDoWebViewSessionRef.current;
     const send = (documentKey: string, status: string, hasChallengeMarker: boolean) =>
       controller.handleLinuxDoMessage(
-        {
-          nativeEvent: {
-            url: 'https://linux.do',
-            data: JSON.stringify({
-              type: 'linuxdo-webview',
-              documentKey,
-              status,
-              hasChallengeMarker,
-              hasSessionInitialization: status === 'logged-in',
-              userAgent: 'agent'
-            })
-          }
-        } as never,
+        linuxDoWebViewMessage('https://linux.do', {
+          documentKey,
+          status,
+          hasChallengeMarker,
+          hasSessionInitialization: status === 'logged-in',
+          userAgent: 'agent'
+        }),
         key
       );
     send('https://linux.do/latest:100', 'unknown', true);
@@ -2594,28 +2527,7 @@ describe('bounded recovery sessions', () => {
     await controller.showLinuxDoVerification('验证', { queryKey: recoveryQueryKeyFor('diag'), resume }, 'feed');
     const key = linuxDoWebViewSessionRef.current;
     controller.observeLinuxDoForumDocument(key, 'challenge-return');
-    const send = (
-      documentKey: string,
-      status: string,
-      hasChallengeMarker: boolean,
-      hasSessionInitialization: boolean
-    ) =>
-      controller.handleLinuxDoMessage(
-        {
-          nativeEvent: {
-            url: 'https://linux.do',
-            data: JSON.stringify({
-              type: 'linuxdo-webview',
-              documentKey,
-              status,
-              hasChallengeMarker,
-              hasSessionInitialization,
-              userAgent: 'agent'
-            })
-          }
-        } as never,
-        key
-      );
+    const send = challengeSender(controller, key);
     // Routine unknown/challenge reports must NOT emit autoCheckReason spam (even while unfocused).
     send('https://linux.do/latest?secret=PRIVATE_TOKEN:100', 'unknown', true, false);
     send('https://linux.do/latest?secret=PRIVATE_TOKEN:100', 'unknown', true, false);
@@ -2647,19 +2559,13 @@ describe('bounded recovery sessions', () => {
     const rKey = rev.linuxDoWebViewSessionRef.current;
     rev.controller.observeLinuxDoForumDocument(rKey, 'challenge-return');
     rev.controller.handleLinuxDoMessage(
-      {
-        nativeEvent: {
-          url: 'https://linux.do',
-          data: JSON.stringify({
-            type: 'linuxdo-webview',
-            documentKey: 'https://linux.do/latest:300',
-            status: 'logged-in',
-            hasChallengeMarker: false,
-            hasSessionInitialization: true,
-            userAgent: 'agent'
-          })
-        }
-      } as never,
+      linuxDoWebViewMessage('https://linux.do', {
+        documentKey: 'https://linux.do/latest:300',
+        status: 'logged-in',
+        hasChallengeMarker: false,
+        hasSessionInitialization: true,
+        userAgent: 'agent'
+      }),
       rKey
     );
     rev.controller.beginLinuxDoDocumentNavigation(rKey, 'https://linux.do/t/999');
@@ -2687,19 +2593,13 @@ describe('bounded recovery sessions', () => {
     controller.observeLinuxDoForumDocument(key, 'challenge-return');
     const send = (documentKey: string, status: string, hasSessionInitialization: boolean) =>
       controller.handleLinuxDoMessage(
-        {
-          nativeEvent: {
-            url: 'https://linux.do',
-            data: JSON.stringify({
-              type: 'linuxdo-webview',
-              documentKey,
-              status,
-              hasChallengeMarker: false,
-              hasSessionInitialization,
-              userAgent: 'agent'
-            })
-          }
-        } as never,
+        linuxDoWebViewMessage('https://linux.do', {
+          documentKey,
+          status,
+          hasChallengeMarker: false,
+          hasSessionInitialization,
+          userAgent: 'agent'
+        }),
         key
       );
     send('https://linux.do/latest:1', 'unknown', false);
@@ -2734,19 +2634,13 @@ describe('bounded recovery sessions', () => {
     const key = linuxDoWebViewSessionRef.current;
     controller.observeLinuxDoForumDocument(key, 'challenge-return');
     controller.handleLinuxDoMessage(
-      {
-        nativeEvent: {
-          url: 'https://linux.do',
-          data: JSON.stringify({
-            type: 'linuxdo-webview',
-            documentKey: 'https://linux.do/latest:100',
-            status: 'logged-in',
-            hasChallengeMarker: false,
-            hasSessionInitialization: true,
-            userAgent: 'agent'
-          })
-        }
-      } as never,
+      linuxDoWebViewMessage('https://linux.do', {
+        documentKey: 'https://linux.do/latest:100',
+        status: 'logged-in',
+        hasChallengeMarker: false,
+        hasSessionInitialization: true,
+        userAgent: 'agent'
+      }),
       key
     );
     // Switch to another in-app tab while waiting for the egress probe, let the probe settle, then return.
@@ -2789,19 +2683,13 @@ describe('bounded recovery sessions', () => {
     const invalidKey = invalid.linuxDoWebViewSessionRef.current;
     invalid.controller.observeLinuxDoForumDocument(invalidKey, 'challenge-return');
     invalid.controller.handleLinuxDoMessage(
-      {
-        nativeEvent: {
-          url: 'https://linux.do',
-          data: JSON.stringify({
-            type: 'linuxdo-webview',
-            documentKey: 'https://linux.do/latest:200',
-            status: 'logged-in',
-            hasChallengeMarker: false,
-            hasSessionInitialization: true,
-            userAgent: 'agent'
-          })
-        }
-      } as never,
+      linuxDoWebViewMessage('https://linux.do', {
+        documentKey: 'https://linux.do/latest:200',
+        status: 'logged-in',
+        hasChallengeMarker: false,
+        hasSessionInitialization: true,
+        userAgent: 'agent'
+      }),
       invalidKey
     );
     invalidFocused = false;
@@ -2841,19 +2729,13 @@ describe('bounded recovery sessions', () => {
     const disabledKey = disabled.linuxDoWebViewSessionRef.current;
     disabled.controller.observeLinuxDoForumDocument(disabledKey, 'challenge-return');
     disabled.controller.handleLinuxDoMessage(
-      {
-        nativeEvent: {
-          url: 'https://linux.do',
-          data: JSON.stringify({
-            type: 'linuxdo-webview',
-            documentKey: 'https://linux.do/latest:300',
-            status: 'logged-in',
-            hasChallengeMarker: false,
-            hasSessionInitialization: true,
-            userAgent: 'agent'
-          })
-        }
-      } as never,
+      linuxDoWebViewMessage('https://linux.do', {
+        documentKey: 'https://linux.do/latest:300',
+        status: 'logged-in',
+        hasChallengeMarker: false,
+        hasSessionInitialization: true,
+        userAgent: 'agent'
+      }),
       disabledKey
     );
     thirdFocused = false;
@@ -2892,28 +2774,7 @@ describe('bounded recovery sessions', () => {
       });
       const key = linuxDoWebViewSessionRef.current;
       controller.observeLinuxDoForumDocument(key, 'challenge-return');
-      const send = (
-        documentKey: string,
-        status: string,
-        hasChallengeMarker: boolean,
-        hasSessionInitialization: boolean
-      ) =>
-        controller.handleLinuxDoMessage(
-          {
-            nativeEvent: {
-              url: 'https://linux.do',
-              data: JSON.stringify({
-                type: 'linuxdo-webview',
-                documentKey,
-                status,
-                hasChallengeMarker,
-                hasSessionInitialization,
-                userAgent: 'agent'
-              })
-            }
-          } as never,
-          key
-        );
+      const send = challengeSender(controller, key);
 
       // 1. Old challenge page (Doc #1)
       send('https://linux.do/latest:100', 'unknown', true, false);

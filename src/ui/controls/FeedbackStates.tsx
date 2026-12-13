@@ -57,14 +57,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       justifyContent: 'center'
     },
     indicatorSpace: { width: 24, height: 24 },
-    loadingText: {
-      color: theme.muted,
-      fontFamily: ui.fontFamily,
-      fontSize: ui.size(13),
-      fontWeight: '500',
-      includeFontPadding: false,
-      lineHeight: ui.size(18)
-    },
+    loadingText: ui.weightedText('500', theme.muted, 13, 18),
     disabledCard: {
       width: '100%',
       alignItems: 'center',
@@ -80,8 +73,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     },
     routeState: { flex: 1, margin: 16, width: undefined },
     stateTitle: {
-      ...ui.text(theme.ink, 17),
-      fontWeight: '600',
+      ...ui.weightedText('600', theme.ink, 17),
       textAlign: 'center'
     },
     text: ui.text(theme.muted, 13, 19),

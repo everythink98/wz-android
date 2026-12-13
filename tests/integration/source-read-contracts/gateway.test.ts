@@ -1,3 +1,4 @@
+import { encodeNodeSeekPayload, encodeNodeSeekPostData } from '../../helpers/nodeSeekPayload';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { jsonResponse } from '../../helpers/jsonResponse';
 import { afterEach, assert, describe, expect, it, vi } from 'vitest';
@@ -37,15 +38,34 @@ import {
 import { recoverReadNetworkRuntime } from '@/platform/network/networkProxy';
 import { getReadNetworkRuntimeSnapshot } from '@/platform/network/readNetworkRuntime';
 
-vi.mock('expo-secure-store', () => ({
-  getItemAsync: vi.fn(async () => null),
-  setItemAsync: vi.fn(async () => undefined),
-  deleteItemAsync: vi.fn(async () => undefined)
-}));
+const { emptySecureStore } = await vi.hoisted(() => import('../../helpers/storageMocks'));
+vi.mock('expo-secure-store', emptySecureStore);
 
 vi.mock('react-native', () => ({ NativeModules: {} }));
 
 import { createReadGateway, html, nodeSeekPayload } from './fixtures';
+
+function nodeSeekFallback(defaultFetcher: Fetcher, webViewFetcher: Fetcher) {
+  return createNodeSeekWebViewFallbackFetcher({ defaultFetcher, webViewFetcher });
+}
+
+function linuxDoFallback(defaultFetcher: Fetcher, webViewFetcher: Fetcher) {
+  return createLinuxDoWebViewFallbackFetcher({ defaultFetcher, webViewFetcher });
+}
+
+function nodeSeekGateway(fetcher: Fetcher) {
+  return createReadGateway({ anonymousFetcher: fetcher, fetcher, nodeSeekUserAgent: () => 'NodeSeek UA' });
+}
+
+function challengeResponse(body: string) {
+  return new Response(body, { status: 403, headers: { 'cf-mitigated': 'challenge' } });
+}
+
+function failedDirectFetcher() {
+  return vi.fn(async () => {
+    throw new TypeError('Network request failed');
+  });
+}
 
 function readLinuxDoAccountWith(
   fetcher: Parameters<typeof readAccountStatus>[1]['fetcher'],
@@ -195,10 +215,7 @@ describe('Android local sources', () => {
       </header>
     `)
     );
-    const fetcher = createNodeSeekWebViewFallbackFetcher({
-      defaultFetcher: normalFetcher,
-      webViewFetcher
-    });
+    const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
     await expect(getNodeSeekCurrentUserIdentity({ fetcher })).rejects.toMatchObject({
       loginRequired: true,
@@ -223,10 +240,7 @@ describe('Android local sources', () => {
       <meta name="nodeseekAccountState" content="anonymous">
     `)
     );
-    const fetcher = createNodeSeekWebViewFallbackFetcher({
-      defaultFetcher: normalFetcher,
-      webViewFetcher
-    });
+    const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
     await expect(getNodeSeekCurrentUserIdentity({ fetcher })).rejects.toMatchObject({
       loginRequired: true,
@@ -249,10 +263,7 @@ describe('Android local sources', () => {
     const webViewFetcher = vi.fn(async () => {
       throw new Error('WebView should not run for explicit direct identity evidence');
     });
-    const fetcher = createNodeSeekWebViewFallbackFetcher({
-      defaultFetcher: normalFetcher,
-      webViewFetcher
-    });
+    const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
     await expect(getNodeSeekCurrentUserIdentity({ fetcher })).rejects.toMatchObject({
       loginRequired: true,
@@ -272,10 +283,7 @@ describe('Android local sources', () => {
     `)
     );
     const webViewFetcher = vi.fn(async () => html('<html>webview fallback should not be used</html>'));
-    const fetcher = createNodeSeekWebViewFallbackFetcher({
-      defaultFetcher: normalFetcher,
-      webViewFetcher
-    });
+    const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
     const topic = await getTopic({ source: 'nodeseek', id: '743010', fetcher });
 
@@ -285,10 +293,7 @@ describe('Android local sources', () => {
   });
 
   it('keeps WebView fallback disabled when the runtime disallows it', async () => {
-    const direct = new Response('<html><div class="cf-turnstile"></div></html>', {
-      status: 403,
-      headers: { 'cf-mitigated': 'challenge' }
-    });
+    const direct = challengeResponse('<html><div class="cf-turnstile"></div></html>');
     const webViewFetcher = vi.fn(async () => new Response('private'));
     const fetcher = createNodeSeekWebViewFallbackFetcher({
       allowWebViewFallback: () => false,
@@ -322,10 +327,7 @@ describe('Android local sources', () => {
       </ul>
     `)
     );
-    const fetcher = createNodeSeekWebViewFallbackFetcher({
-      defaultFetcher: normalFetcher,
-      webViewFetcher
-    });
+    const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
     const result = await getFeed({ source: 'nodeseek', fetcher });
 
@@ -352,10 +354,7 @@ describe('Android local sources', () => {
       </div>
     `)
     );
-    const fetcher = createNodeSeekWebViewFallbackFetcher({
-      defaultFetcher: normalFetcher,
-      webViewFetcher
-    });
+    const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
     const topic = await getTopic({ source: 'nodeseek', id: '743015', fetcher });
 
@@ -373,7 +372,7 @@ describe('Android local sources', () => {
     });
     const normalFetcher = vi.fn().mockResolvedValueOnce(direct).mockResolvedValueOnce(challenge);
     const webViewFetcher = vi.fn(async () => new Response('verified'));
-    const fetcher = createNodeSeekWebViewFallbackFetcher({ defaultFetcher: normalFetcher, webViewFetcher });
+    const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
     const url = 'https://www.nodeseek.com/api/example';
     const received = await fetcher(url);
     expect(received).toBe(direct);
@@ -392,7 +391,7 @@ describe('Android local sources', () => {
         )
     );
     const webViewFetcher = vi.fn(async () => html('<html>unexpected fallback</html>'));
-    const fetcher = createNodeSeekWebViewFallbackFetcher({ defaultFetcher: normalFetcher, webViewFetcher });
+    const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
     const topic = await getTopic({ source: 'nodeseek', id: '743015', fetcher });
 
@@ -411,7 +410,7 @@ describe('Android local sources', () => {
     const direct = new Response(body, { status: 403, headers: { 'content-type': 'text/html' } });
     const normalFetcher = vi.fn(async () => direct);
     const webViewFetcher = vi.fn(async () => html('<html>unexpected fallback</html>'));
-    const fetcher = createNodeSeekWebViewFallbackFetcher({ defaultFetcher: normalFetcher, webViewFetcher });
+    const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
     const response = await fetcher('https://www.nodeseek.com/post-743015-1');
 
@@ -423,22 +422,18 @@ describe('Android local sources', () => {
   });
 
   it('uses normal fetch for readable embedded NodeSeek details that include challenge scripts', async () => {
-    const directPayload = Buffer.from(
-      JSON.stringify({
-        postData: {
-          title: 'NodeSeek direct embedded detail',
-          op: { name: 'alice' },
-          comments: [
-            {
-              commentId: 1,
-              poster: { name: 'alice' },
-              markdown: '直接嵌入正文',
-              time: { createdDate: '2026-05-21T00:00:00.000Z' }
-            }
-          ]
+    const directPayload = encodeNodeSeekPostData({
+      title: 'NodeSeek direct embedded detail',
+      op: { name: 'alice' },
+      comments: [
+        {
+          commentId: 1,
+          poster: { name: 'alice' },
+          markdown: '直接嵌入正文',
+          time: { createdDate: '2026-05-21T00:00:00.000Z' }
         }
-      })
-    ).toString('base64');
+      ]
+    });
     const normalFetcher = vi.fn(async () =>
       html(`
       <script>${directPayload}</script>
@@ -453,10 +448,7 @@ describe('Android local sources', () => {
       </div>
     `)
     );
-    const fetcher = createNodeSeekWebViewFallbackFetcher({
-      defaultFetcher: normalFetcher,
-      webViewFetcher
-    });
+    const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
     const decode = vi.spyOn(JSON, 'parse');
     try {
@@ -484,10 +476,7 @@ describe('Android local sources', () => {
         )
       );
       const webViewFetcher = vi.fn(async () => jsonResponse({ ok: false, message: 'unexpected fallback' }));
-      const fetcher = createNodeSeekWebViewFallbackFetcher({
-        defaultFetcher: normalFetcher,
-        webViewFetcher
-      });
+      const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
       const response = await fetcher('https://www.nodeseek.com/api/account/status');
 
@@ -601,9 +590,7 @@ describe('Android local sources', () => {
     const defaultFetcher = vi.fn<typeof fetch>(async () =>
       html('<a class="Username" href="/space/7">alice</a><ul><li class="post-list-item">Feed</li></ul>')
     );
-    const payload = Buffer.from(
-      JSON.stringify({ user: { member_id: 7, member_name: 'alice', coin: 0, stardust: -2 } })
-    ).toString('base64');
+    const payload = encodeNodeSeekPayload({ user: { member_id: 7, member_name: 'alice', coin: 0, stardust: -2 } });
     const webViewFetcher = vi.fn<typeof fetch>(async () => html(`<script>${payload}</script>`));
     const fetcher = createNodeSeekWebViewFallbackFetcher({ defaultFetcher, webViewFetcher });
 
@@ -653,10 +640,7 @@ describe('Android local sources', () => {
     `)
     );
     const webViewFetcher = vi.fn(async () => html('<html>unexpected fallback</html>'));
-    const fetcher = createNodeSeekWebViewFallbackFetcher({
-      defaultFetcher: normalFetcher,
-      webViewFetcher
-    });
+    const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
     const response = await fetcher(`https://www.nodeseek.com${path}`);
 
@@ -691,10 +675,7 @@ describe('Android local sources', () => {
       </div>
     `)
       );
-      const fetcher = createNodeSeekWebViewFallbackFetcher({
-        defaultFetcher: normalFetcher,
-        webViewFetcher
-      });
+      const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
       const topic = await getTopic({ source: 'nodeseek', id: '743011', fetcher });
 
@@ -724,23 +705,14 @@ describe('Android local sources', () => {
     vi.useFakeTimers();
     let resolveFallback: ((response: Response) => void) | undefined;
     try {
-      const normalFetcher = vi.fn(
-        async () =>
-          new Response('<html><div class="cf-turnstile"></div></html>', {
-            status: 403,
-            headers: { 'cf-mitigated': 'challenge' }
-          })
-      );
+      const normalFetcher = vi.fn(async () => challengeResponse('<html><div class="cf-turnstile"></div></html>'));
       const webViewFetcher = vi.fn(
         () =>
           new Promise<Response>((resolve) => {
             resolveFallback = resolve;
           })
       );
-      const fetcher = createNodeSeekWebViewFallbackFetcher({
-        defaultFetcher: normalFetcher,
-        webViewFetcher
-      });
+      const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
       const topicPromise = getTopic({
         source: 'nodeseek',
@@ -783,11 +755,7 @@ describe('Android local sources', () => {
     const events = captureDiagnosticEvents();
     const trace = beginDiagnosticTrace('topic', 'open');
     const fallbackFetcher = createNodeSeekWebViewFallbackFetcher({
-      defaultFetcher: async () =>
-        new Response('<html><div class="cf-turnstile"></div></html>', {
-          status: 403,
-          headers: { 'cf-mitigated': 'challenge' }
-        }),
+      defaultFetcher: async () => challengeResponse('<html><div class="cf-turnstile"></div></html>'),
       webViewFetcher: async () =>
         html(`
         <a class="post-title" href="/post-743019-1">NodeSeek shared trace detail</a>
@@ -815,43 +783,32 @@ describe('Android local sources', () => {
   });
 
   it('keeps NodeSeek edit metadata when replies use the WebView fallback', async () => {
-    const payload = Buffer.from(
-      JSON.stringify({
-        postData: {
-          postId: 806638,
-          comments: [
-            {
-              commentId: 100,
-              floorIndex: 0,
-              poster: { name: 'gijia', uid: 18478 },
-              markdown: '论坛邮箱！',
-              time: { createdDate: '2026-07-04T06:06:00.000Z' }
-            },
-            {
-              commentId: 812345,
-              floorIndex: 12,
-              poster: { name: '凡想世界', uid: 54874, isMe: true },
-              markdown: 'Bd',
-              time: { createdDate: '2026-07-04T06:34:00.000Z' }
-            }
-          ]
+    const payload = encodeNodeSeekPostData({
+      postId: 806638,
+      comments: [
+        {
+          commentId: 100,
+          floorIndex: 0,
+          poster: { name: 'gijia', uid: 18478 },
+          markdown: '论坛邮箱！',
+          time: { createdDate: '2026-07-04T06:06:00.000Z' }
+        },
+        {
+          commentId: 812345,
+          floorIndex: 12,
+          poster: { name: '凡想世界', uid: 54874, isMe: true },
+          markdown: 'Bd',
+          time: { createdDate: '2026-07-04T06:34:00.000Z' }
         }
-      })
-    ).toString('base64');
-    const normalFetcher = vi.fn(
-      async () =>
-        new Response('<html><title>Just a moment...</title><div class="cf-turnstile"></div></html>', {
-          status: 403,
-          headers: { 'cf-mitigated': 'challenge' }
-        })
+      ]
+    });
+    const normalFetcher = vi.fn(async () =>
+      challengeResponse('<html><title>Just a moment...</title><div class="cf-turnstile"></div></html>')
     );
     const webViewFetcher = vi.fn(async () =>
       html(`<script id="temp-script" type="application/json">${payload}</script>`)
     );
-    const fetcher = createNodeSeekWebViewFallbackFetcher({
-      defaultFetcher: normalFetcher,
-      webViewFetcher
-    });
+    const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
     const replies = await getNodeSeekReplies('806638', {
       fetcher,
@@ -895,10 +852,7 @@ describe('Android local sources', () => {
         </div>
       `)
       );
-      const fetcher = createNodeSeekWebViewFallbackFetcher({
-        defaultFetcher: normalFetcher,
-        webViewFetcher
-      });
+      const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
       const topicPromise = getTopic({ source: 'nodeseek', id: '743012', fetcher });
       await vi.advanceTimersByTimeAsync(8000);
@@ -929,10 +883,7 @@ describe('Android local sources', () => {
         </ul>
       `)
       );
-      const fetcher = createNodeSeekWebViewFallbackFetcher({
-        defaultFetcher: normalFetcher,
-        webViewFetcher
-      });
+      const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
       const feedPromise = getFeed({ source: 'nodeseek', fetcher });
       await vi.advanceTimersByTimeAsync(8_000);
@@ -971,7 +922,7 @@ describe('Android local sources', () => {
         recoveryThreshold: 2,
         recoverReadChannel
       });
-      const gateway = createReadGateway({ anonymousFetcher: fetcher, fetcher, nodeSeekUserAgent: () => 'NodeSeek UA' });
+      const gateway = nodeSeekGateway(fetcher);
 
       const firstFallback = gateway.getFeed({ source: 'nodeseek' });
       await vi.advanceTimersByTimeAsync(8_000);
@@ -1021,7 +972,7 @@ describe('Android local sources', () => {
         recoveryThreshold: 2,
         recoverReadChannel
       });
-      const gateway = createReadGateway({ anonymousFetcher: fetcher, fetcher, nodeSeekUserAgent: () => 'NodeSeek UA' });
+      const gateway = nodeSeekGateway(fetcher);
 
       await expect(gateway.getFeed({ source: 'nodeseek' })).resolves.toMatchObject({
         items: [expect.objectContaining({ title: 'current evidence' })]
@@ -1051,14 +1002,12 @@ describe('Android local sources', () => {
       throw new Error('native recovery unavailable');
     });
     const fetcher = createNodeSeekWebViewFallbackFetcher({
-      defaultFetcher: vi.fn(async () => {
-        throw new TypeError('Network request failed');
-      }),
+      defaultFetcher: failedDirectFetcher(),
       webViewFetcher: vi.fn(async () => html(`<script>${nodeSeekPayload}</script>`)),
       recoveryThreshold: 2,
       recoverReadChannel
     });
-    const gateway = createReadGateway({ anonymousFetcher: fetcher, fetcher, nodeSeekUserAgent: () => 'NodeSeek UA' });
+    const gateway = nodeSeekGateway(fetcher);
 
     await gateway.getFeed({ source: 'nodeseek' });
     expect(recoverReadChannel).not.toHaveBeenCalled();
@@ -1080,14 +1029,12 @@ describe('Android local sources', () => {
       .mockImplementationOnce(() => newerRecovery.promise)
       .mockResolvedValue({ ok: true, generation: 2 });
     const fetcher = createNodeSeekWebViewFallbackFetcher({
-      defaultFetcher: vi.fn(async () => {
-        throw new TypeError('Network request failed');
-      }),
+      defaultFetcher: failedDirectFetcher(),
       webViewFetcher: vi.fn(async () => html(`<script>${nodeSeekPayload}</script>`)),
       recoveryThreshold: 2,
       recoverReadChannel
     });
-    const gateway = createReadGateway({ anonymousFetcher: fetcher, fetcher, nodeSeekUserAgent: () => 'NodeSeek UA' });
+    const gateway = nodeSeekGateway(fetcher);
 
     await gateway.getFeed({ source: 'nodeseek' });
     const olderRead = gateway.getFeed({ source: 'nodeseek' });
@@ -1109,9 +1056,7 @@ describe('Android local sources', () => {
       throw new Error('native recovery unavailable');
     });
     const fetcher = createNodeSeekWebViewFallbackFetcher({
-      defaultFetcher: vi.fn(async () => {
-        throw new TypeError('Network request failed');
-      }),
+      defaultFetcher: failedDirectFetcher(),
       webViewFetcher: vi.fn(async () =>
         html(`
           <ul class="post-list">
@@ -1125,7 +1070,7 @@ describe('Android local sources', () => {
       recoveryThreshold: 1,
       recoverReadChannel
     });
-    const gateway = createReadGateway({ anonymousFetcher: fetcher, fetcher, nodeSeekUserAgent: () => 'NodeSeek UA' });
+    const gateway = nodeSeekGateway(fetcher);
 
     const response = await gateway.getFeed({ source: 'nodeseek' });
 
@@ -1136,18 +1081,12 @@ describe('Android local sources', () => {
   it('does not rotate when a NodeSeek WebView response fails the source parser', async () => {
     const recoverReadChannel = vi.fn(async () => ({ ok: true, generation: 2 }));
     const fallbackFetcher = createNodeSeekWebViewFallbackFetcher({
-      defaultFetcher: vi.fn(async () => {
-        throw new TypeError('Network request failed');
-      }),
+      defaultFetcher: failedDirectFetcher(),
       webViewFetcher: vi.fn(async () => html('<html><body><div class="content">temporary shell</div></body></html>')),
       recoveryThreshold: 1,
       recoverReadChannel
     });
-    const gateway = createReadGateway({
-      anonymousFetcher: fallbackFetcher,
-      fetcher: fallbackFetcher,
-      nodeSeekUserAgent: () => 'NodeSeek UA'
-    });
+    const gateway = nodeSeekGateway(fallbackFetcher);
 
     await expect(gateway.getTopic({ source: 'nodeseek', id: '743017' })).rejects.toThrow('NodeSeek 主题解析失败');
     expect(recoverReadChannel).not.toHaveBeenCalled();
@@ -1156,9 +1095,7 @@ describe('Android local sources', () => {
   it('fails closed when a transport fallback has no source-read attempt scope', async () => {
     const recoverReadChannel = vi.fn(async () => ({ ok: true, generation: 2 }));
     const fallbackFetcher = createNodeSeekWebViewFallbackFetcher({
-      defaultFetcher: vi.fn(async () => {
-        throw new TypeError('Network request failed');
-      }),
+      defaultFetcher: failedDirectFetcher(),
       webViewFetcher: vi.fn(async () => html(`<script>${nodeSeekPayload}</script>`)),
       recoveryThreshold: 1,
       recoverReadChannel
@@ -1196,11 +1133,7 @@ describe('Android local sources', () => {
       recoveryThreshold: 1,
       recoverReadChannel
     });
-    const gateway = createReadGateway({
-      anonymousFetcher: fallbackFetcher,
-      fetcher: fallbackFetcher,
-      nodeSeekUserAgent: () => 'NodeSeek UA'
-    });
+    const gateway = nodeSeekGateway(fallbackFetcher);
     const topicPromise = gateway.getTopic({ source: 'nodeseek', id: '743024' });
 
     await webViewStarted.promise;
@@ -1219,23 +1152,19 @@ describe('Android local sources', () => {
   it.each(['<html><body>temporary shell</body></html>', '{}'])(
     'does not confirm a swallowed auxiliary NodeSeek poll parse failure for %s',
     async (body) => {
-      const payload = Buffer.from(
-        JSON.stringify({
-          postData: {
-            postId: 743026,
-            title: 'topic with optional poll',
-            op: { name: 'alice' },
-            comments: [
-              {
-                commentId: 1,
-                poster: { name: 'alice' },
-                markdown: '提交投票 nsapp://vote?id=2443',
-                time: { createdDate: '2026-08-09T00:00:00.000Z' }
-              }
-            ]
+      const payload = encodeNodeSeekPostData({
+        postId: 743026,
+        title: 'topic with optional poll',
+        op: { name: 'alice' },
+        comments: [
+          {
+            commentId: 1,
+            poster: { name: 'alice' },
+            markdown: '提交投票 nsapp://vote?id=2443',
+            time: { createdDate: '2026-08-09T00:00:00.000Z' }
           }
-        })
-      ).toString('base64');
+        ]
+      });
       const recoverReadChannel = vi.fn(async () => ({ ok: true, generation: 2 }));
       const fallbackFetcher = createNodeSeekWebViewFallbackFetcher({
         defaultFetcher: vi.fn(async (input: string | URL | Request) => {
@@ -1248,11 +1177,7 @@ describe('Android local sources', () => {
         recoveryThreshold: 1,
         recoverReadChannel
       });
-      const gateway = createReadGateway({
-        anonymousFetcher: fallbackFetcher,
-        fetcher: fallbackFetcher,
-        nodeSeekUserAgent: () => 'NodeSeek UA'
-      });
+      const gateway = nodeSeekGateway(fallbackFetcher);
 
       const topic = await gateway.getTopic({ source: 'nodeseek', id: '743026' });
 
@@ -1263,23 +1188,19 @@ describe('Android local sources', () => {
   );
 
   it('keeps a proven primary NodeSeek fallback when its auxiliary poll succeeds direct', async () => {
-    const payload = Buffer.from(
-      JSON.stringify({
-        postData: {
-          postId: 743027,
-          title: 'fallback topic with direct poll',
-          op: { name: 'alice' },
-          comments: [
-            {
-              commentId: 1,
-              poster: { name: 'alice' },
-              markdown: '提交投票 nsapp://vote?id=2443',
-              time: { createdDate: '2026-08-09T00:00:00.000Z' }
-            }
-          ]
+    const payload = encodeNodeSeekPostData({
+      postId: 743027,
+      title: 'fallback topic with direct poll',
+      op: { name: 'alice' },
+      comments: [
+        {
+          commentId: 1,
+          poster: { name: 'alice' },
+          markdown: '提交投票 nsapp://vote?id=2443',
+          time: { createdDate: '2026-08-09T00:00:00.000Z' }
         }
-      })
-    ).toString('base64');
+      ]
+    });
     const recoverReadChannel = vi.fn(async () => ({ ok: true, generation: 2 }));
     const fallbackFetcher = createNodeSeekWebViewFallbackFetcher({
       defaultFetcher: vi.fn(async (input: string | URL | Request) => {
@@ -1298,11 +1219,7 @@ describe('Android local sources', () => {
       recoveryThreshold: 1,
       recoverReadChannel
     });
-    const gateway = createReadGateway({
-      anonymousFetcher: fallbackFetcher,
-      fetcher: fallbackFetcher,
-      nodeSeekUserAgent: () => 'NodeSeek UA'
-    });
+    const gateway = nodeSeekGateway(fallbackFetcher);
 
     const topic = await gateway.getTopic({ source: 'nodeseek', id: '743027' });
 
@@ -1334,21 +1251,13 @@ describe('Android local sources', () => {
   it('excludes writes, Cloudflare and unsuccessful WebView results from recovery counting', async () => {
     const recoverReadChannel = vi.fn(async () => ({ ok: true, generation: 2 }));
     const cloudflare = createNodeSeekWebViewFallbackFetcher({
-      defaultFetcher: vi.fn(
-        async () =>
-          new Response('<div class="cf-turnstile"></div>', {
-            status: 403,
-            headers: { 'cf-mitigated': 'challenge' }
-          })
-      ),
+      defaultFetcher: vi.fn(async () => challengeResponse('<div class="cf-turnstile"></div>')),
       webViewFetcher: vi.fn(async () => html('<html>verified</html>')),
       recoveryThreshold: 1,
       recoverReadChannel
     });
     const failedFallback = createNodeSeekWebViewFallbackFetcher({
-      defaultFetcher: vi.fn(async () => {
-        throw new TypeError('Network request failed');
-      }),
+      defaultFetcher: failedDirectFetcher(),
       webViewFetcher: vi.fn(async () => new Response('unavailable', { status: 503 })),
       recoveryThreshold: 1,
       recoverReadChannel
@@ -1424,12 +1333,8 @@ describe('Android local sources', () => {
   });
 
   it('falls back independently for repeated NodeSeek Cloudflare challenge responses', async () => {
-    const normalFetcher = vi.fn(
-      async () =>
-        new Response('<html><title>Just a moment...</title><div class="cf-turnstile"></div></html>', {
-          status: 403,
-          headers: { 'cf-mitigated': 'challenge' }
-        })
+    const normalFetcher = vi.fn(async () =>
+      challengeResponse('<html><title>Just a moment...</title><div class="cf-turnstile"></div></html>')
     );
     const webViewFetcher = vi.fn(async () =>
       html(`
@@ -1439,10 +1344,7 @@ describe('Android local sources', () => {
       </div>
     `)
     );
-    const fetcher = createNodeSeekWebViewFallbackFetcher({
-      defaultFetcher: normalFetcher,
-      webViewFetcher
-    });
+    const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
     await getTopic({ source: 'nodeseek', id: '743021', fetcher });
     await getTopic({ source: 'nodeseek', id: '743021', fetcher });
@@ -1475,10 +1377,7 @@ describe('Android local sources', () => {
         </ul>
       `);
     });
-    const fetcher = createNodeSeekWebViewFallbackFetcher({
-      defaultFetcher: normalFetcher,
-      webViewFetcher
-    });
+    const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
     const aiSearch = await searchTopics({ source: 'nodeseek', query: 'ai', fetcher, nodeSeekAuthenticated: true });
     const codexSearch = await searchTopics({
@@ -1516,10 +1415,7 @@ describe('Android local sources', () => {
       </ul>
     `)
     );
-    const fetcher = createNodeSeekWebViewFallbackFetcher({
-      defaultFetcher: normalFetcher,
-      webViewFetcher
-    });
+    const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
     const result = await searchTopics({ source: 'nodeseek', query: 'missing', fetcher, nodeSeekAuthenticated: true });
 
@@ -1541,10 +1437,7 @@ describe('Android local sources', () => {
       </ul>
     `)
     );
-    const fetcher = createNodeSeekWebViewFallbackFetcher({
-      defaultFetcher: normalFetcher,
-      webViewFetcher
-    });
+    const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
     const result = await searchTopics({ source: 'nodeseek', query: 'soft', fetcher, nodeSeekAuthenticated: true });
 
@@ -1553,12 +1446,8 @@ describe('Android local sources', () => {
   });
 
   it('uses the NodeSeek WebView fallback for search only after Cloudflare', async () => {
-    const normalFetcher = vi.fn(
-      async () =>
-        new Response('<html><title>Just a moment...</title><div class="cf-turnstile"></div></html>', {
-          status: 403,
-          headers: { 'cf-mitigated': 'challenge' }
-        })
+    const normalFetcher = vi.fn(async () =>
+      challengeResponse('<html><title>Just a moment...</title><div class="cf-turnstile"></div></html>')
     );
     const webViewFetcher = vi.fn(async () =>
       html(`
@@ -1570,10 +1459,7 @@ describe('Android local sources', () => {
       </ul>
     `)
     );
-    const fetcher = createNodeSeekWebViewFallbackFetcher({
-      defaultFetcher: normalFetcher,
-      webViewFetcher
-    });
+    const fetcher = nodeSeekFallback(normalFetcher, webViewFetcher);
 
     const result = await searchTopics({ source: 'nodeseek', query: 'cf', fetcher, nodeSeekAuthenticated: true });
 
@@ -1586,13 +1472,7 @@ describe('Android local sources', () => {
 
   it('retries a linux.do JSON read once through the WebView fallback after Cloudflare', async () => {
     const recordedEvents = captureDiagnosticEvents();
-    const normalFetcher = vi.fn(
-      async () =>
-        new Response('<html><div class="cf-turnstile"></div></html>', {
-          status: 403,
-          headers: { 'cf-mitigated': 'challenge' }
-        })
-    );
+    const normalFetcher = vi.fn(async () => challengeResponse('<html><div class="cf-turnstile"></div></html>'));
     const webViewFetcher = vi.fn(async () =>
       jsonResponse({
         id: 42,
@@ -1607,10 +1487,7 @@ describe('Android local sources', () => {
         }
       })
     );
-    const fetcher = createLinuxDoWebViewFallbackFetcher({
-      defaultFetcher: normalFetcher,
-      webViewFetcher
-    });
+    const fetcher = linuxDoFallback(normalFetcher, webViewFetcher);
 
     const topic = await getTopic({ source: 'linuxdo', id: '42', fetcher });
 
@@ -1824,9 +1701,7 @@ describe('Android local sources', () => {
   it('commits a source-readable linux.do anonymous Account result', async () => {
     const recoverReadChannel = vi.fn(async () => ({ ok: true, generation: 5 }));
     const fallbackFetcher = createLinuxDoWebViewFallbackFetcher({
-      defaultFetcher: vi.fn(async () => {
-        throw new TypeError('Network request failed');
-      }),
+      defaultFetcher: failedDirectFetcher(),
       webViewFetcher: vi.fn(async () => jsonResponse({ current_user: null })),
       recoverReadChannel
     });
@@ -1840,9 +1715,7 @@ describe('Android local sources', () => {
   it('rejects malformed linux.do Account JSON before recovery commit', async () => {
     const recoverReadChannel = vi.fn(async () => ({ ok: true, generation: 5 }));
     const fallbackFetcher = createLinuxDoWebViewFallbackFetcher({
-      defaultFetcher: vi.fn(async () => {
-        throw new TypeError('Network request failed');
-      }),
+      defaultFetcher: failedDirectFetcher(),
       webViewFetcher: vi.fn(async () => html('<html><body>temporary shell</body></html>')),
       recoverReadChannel
     });
@@ -1908,10 +1781,7 @@ describe('Android local sources', () => {
     const responseFetcher = createLinuxDoWebViewFallbackFetcher({
       defaultFetcher: vi.fn(async (input: string) =>
         input.endsWith('/challenge')
-          ? new Response('<div class="cf-turnstile"></div>', {
-              status: 403,
-              headers: { 'cf-mitigated': 'challenge' }
-            })
+          ? challengeResponse('<div class="cf-turnstile"></div>')
           : new Response('ordinary failure', { status: 429 })
       ),
       recoverReadChannel,
@@ -1930,9 +1800,7 @@ describe('Android local sources', () => {
 
   it('settles the canonical Account probe through one hidden read after a direct network error', async () => {
     const allEvents = captureDiagnosticEvents();
-    const normalFetcher = vi.fn(async () => {
-      throw new TypeError('Network request failed');
-    });
+    const normalFetcher = failedDirectFetcher();
     const webViewFetcher = vi.fn(async () =>
       jsonResponse({
         current_user: {
@@ -2004,9 +1872,7 @@ describe('Android local sources', () => {
       throw new Error('rotation failed');
     });
     const fetcher = createLinuxDoWebViewFallbackFetcher({
-      defaultFetcher: vi.fn(async () => {
-        throw new TypeError('Network request failed');
-      }),
+      defaultFetcher: failedDirectFetcher(),
       recoverReadChannel,
       webViewFetcher: vi.fn(async () => fallbackResponse)
     });
@@ -2020,17 +1886,9 @@ describe('Android local sources', () => {
   it('preserves trusted CF evidence returned by the hidden Account probe', async () => {
     const recoverReadChannel = vi.fn(async () => ({ ok: true, generation: 8 }));
     const fetcher = createLinuxDoWebViewFallbackFetcher({
-      defaultFetcher: vi.fn(async () => {
-        throw new TypeError('Network request failed');
-      }),
+      defaultFetcher: failedDirectFetcher(),
       recoverReadChannel,
-      webViewFetcher: vi.fn(
-        async () =>
-          new Response('<div class="cf-turnstile"></div>', {
-            status: 403,
-            headers: { 'cf-mitigated': 'challenge' }
-          })
-      )
+      webViewFetcher: vi.fn(async () => challengeResponse('<div class="cf-turnstile"></div>'))
     });
 
     const error = await getLinuxDoCurrentUserIdentity({ fetcher }).catch((caught) => caught);
@@ -2043,9 +1901,7 @@ describe('Android local sources', () => {
     const hiddenError = new Error('hidden renderer unavailable');
     const recoverReadChannel = vi.fn(async () => ({ ok: true, generation: 9 }));
     const fetcher = createLinuxDoWebViewFallbackFetcher({
-      defaultFetcher: vi.fn(async () => {
-        throw new TypeError('Network request failed');
-      }),
+      defaultFetcher: failedDirectFetcher(),
       recoverReadChannel,
       webViewFetcher: vi.fn(async () => {
         throw hiddenError;
@@ -2085,18 +1941,14 @@ describe('Android local sources', () => {
     const nodeSeekWebViewFetcher = vi.fn(() => nodeSeekFallback.promise);
     const linuxDoWebViewFetcher = vi.fn(() => linuxDoFallback.promise);
     const nodeSeekFetcher = createNodeSeekWebViewFallbackFetcher({
-      defaultFetcher: vi.fn(async () => {
-        throw new TypeError('Network request failed');
-      }),
+      defaultFetcher: failedDirectFetcher(),
       readNetworkRuntimeGeneration,
       recoverReadChannel: (expectedGeneration, trace) =>
         recoverReadNetworkRuntime('nodeseek', expectedGeneration, { module, trace }),
       webViewFetcher: nodeSeekWebViewFetcher
     });
     const linuxDoFetcher = createLinuxDoWebViewFallbackFetcher({
-      defaultFetcher: vi.fn(async () => {
-        throw new TypeError('Network request failed');
-      }),
+      defaultFetcher: failedDirectFetcher(),
       readNetworkRuntimeGeneration,
       recoverReadChannel: (expectedGeneration, trace) =>
         recoverReadNetworkRuntime('linuxdo', expectedGeneration, { module, trace }),
@@ -2201,10 +2053,7 @@ describe('Android local sources', () => {
   });
 
   it('keeps linux.do WebView fallback disabled when the runtime disallows it', async () => {
-    const direct = new Response('challenge', {
-      status: 403,
-      headers: { 'cf-mitigated': 'challenge' }
-    });
+    const direct = challengeResponse('challenge');
     const webViewFetcher = vi.fn(async () => new Response('private'));
     const fetcher = createLinuxDoWebViewFallbackFetcher({
       allowWebViewFallback: () => false,
@@ -2242,7 +2091,7 @@ describe('Android local sources', () => {
     async (status) => {
       const blocked = new Response('<form id="challenge-form" action="/cdn-cgi/challenge"></form>', { status });
       blocked.headers.delete('content-type');
-      const final = new Response('', { status: 403, headers: { 'cf-mitigated': 'challenge' } });
+      const final = challengeResponse('');
       const webViewFetcher = vi.fn<Fetcher>(async () => final);
       const fetcher = createLinuxDoWebViewFallbackFetcher({ defaultFetcher: async () => blocked, webViewFetcher });
       expect(await fetcher('https://linux.do/latest.json')).toBe(final);
@@ -2304,20 +2153,11 @@ describe('Android local sources', () => {
   });
 
   it('keeps a confirmed direct challenge typed when the hidden renderer cannot inspect it', async () => {
-    const normalFetcher = vi.fn(
-      async () =>
-        new Response('challenge', {
-          status: 403,
-          headers: { 'cf-mitigated': 'challenge' }
-        })
-    );
+    const normalFetcher = vi.fn(async () => challengeResponse('challenge'));
     const webViewFetcher = vi.fn(async () => {
       throw new Error('linux.do 页面读取进程已停止');
     });
-    const fetcher = createLinuxDoWebViewFallbackFetcher({
-      defaultFetcher: normalFetcher,
-      webViewFetcher
-    });
+    const fetcher = linuxDoFallback(normalFetcher, webViewFetcher);
 
     const error = await fetcher('https://linux.do/latest.json').catch((caught) => caught);
 
@@ -2355,20 +2195,11 @@ describe('Android local sources', () => {
   });
 
   it('keeps a confirmed direct challenge typed after an explicit renderer failure', async () => {
-    const normalFetcher = vi.fn(
-      async () =>
-        new Response('challenge', {
-          status: 403,
-          headers: { 'cf-mitigated': 'challenge' }
-        })
-    );
+    const normalFetcher = vi.fn(async () => challengeResponse('challenge'));
     const webViewFetcher = vi.fn(async () => {
       throw new LinuxDoHiddenBrowserFailureError('renderer', 'renderer stopped');
     });
-    const fetcher = createLinuxDoWebViewFallbackFetcher({
-      defaultFetcher: normalFetcher,
-      webViewFetcher
-    });
+    const fetcher = linuxDoFallback(normalFetcher, webViewFetcher);
 
     const error = await fetcher('https://linux.do/latest.json').catch((caught) => caught);
 
@@ -2376,20 +2207,11 @@ describe('Android local sources', () => {
   });
 
   it('preserves an explicit hidden-browser size failure', async () => {
-    const normalFetcher = vi.fn(
-      async () =>
-        new Response('challenge', {
-          status: 403,
-          headers: { 'cf-mitigated': 'challenge' }
-        })
-    );
+    const normalFetcher = vi.fn(async () => challengeResponse('challenge'));
     const webViewFetcher = vi.fn(async () => {
       throw new LinuxDoHiddenBrowserFailureError('content-too-large', 'response exceeds bridge limit');
     });
-    const fetcher = createLinuxDoWebViewFallbackFetcher({
-      defaultFetcher: normalFetcher,
-      webViewFetcher
-    });
+    const fetcher = linuxDoFallback(normalFetcher, webViewFetcher);
 
     const error = await fetcher('https://linux.do/latest.json').catch((caught) => caught);
 
@@ -2399,18 +2221,9 @@ describe('Android local sources', () => {
   });
 
   it('preserves a final ordinary 429 returned by the hidden WebView', async () => {
-    const normalFetcher = vi.fn(
-      async () =>
-        new Response('challenge', {
-          status: 403,
-          headers: { 'cf-mitigated': 'challenge' }
-        })
-    );
+    const normalFetcher = vi.fn(async () => challengeResponse('challenge'));
     const webViewFetcher = vi.fn(async () => new Response('rate limited', { status: 429 }));
-    const fetcher = createLinuxDoWebViewFallbackFetcher({
-      defaultFetcher: normalFetcher,
-      webViewFetcher
-    });
+    const fetcher = linuxDoFallback(normalFetcher, webViewFetcher);
 
     const response = await fetcher('https://linux.do/latest.json');
 
@@ -2427,10 +2240,7 @@ describe('Android local sources', () => {
         })
     );
     const webViewFetcher = vi.fn(async () => new Response('unexpected replay', { status: 200 }));
-    const fetcher = createLinuxDoWebViewFallbackFetcher({
-      defaultFetcher: normalFetcher,
-      webViewFetcher
-    });
+    const fetcher = linuxDoFallback(normalFetcher, webViewFetcher);
 
     const response = await fetcher('https://linux.do/posts', {
       method: 'POST',

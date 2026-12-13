@@ -816,7 +816,7 @@ describe('linux.do login WebView probe script', () => {
   });
 });
 
-function runNodeImageApiKeyProbe(html: string, fetchMock: typeof fetch) {
+function runNodeImageProbe(phase: 'session' | 'verified', fetchMock: typeof fetch, html = '') {
   window.history.pushState(null, '', '/');
   document.body.innerHTML = html;
   const postMessage = vi.fn();
@@ -826,24 +826,18 @@ function runNodeImageApiKeyProbe(html: string, fetchMock: typeof fetch) {
   });
   vi.stubGlobal('fetch', fetchMock);
 
-  window.eval(nodeImageAuthPayloadScript(NODEIMAGE_AUTH_NONCE, NODEIMAGE_AUTH_PAYLOAD));
+  window.eval(
+    phase === 'session'
+      ? nodeImageSessionScript(NODEIMAGE_AUTH_NONCE)
+      : nodeImageAuthPayloadScript(NODEIMAGE_AUTH_NONCE, NODEIMAGE_AUTH_PAYLOAD)
+  );
 
   return postMessage;
 }
 
-function runNodeImageSessionProbe(html: string, fetchMock: typeof fetch) {
-  window.history.pushState(null, '', '/');
-  document.body.innerHTML = html;
-  const postMessage = vi.fn();
-  Object.defineProperty(window, 'ReactNativeWebView', {
-    configurable: true,
-    value: { postMessage }
-  });
-  vi.stubGlobal('fetch', fetchMock);
-
-  window.eval(nodeImageSessionScript(NODEIMAGE_AUTH_NONCE));
-
-  return postMessage;
+async function singlePost(post: ReturnType<typeof vi.fn>) {
+  await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(1), { interval: 1 });
+  return post;
 }
 
 describe('NodeImage existing-session probe script', () => {
@@ -867,9 +861,7 @@ describe('NodeImage existing-session probe script', () => {
           }
         )
     ) as unknown as typeof fetch;
-    const postMessage = runNodeImageSessionProbe('', fetchMock);
-
-    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+    const postMessage = await singlePost(runNodeImageProbe('session', fetchMock));
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock).toHaveBeenCalledWith(
@@ -889,32 +881,38 @@ describe('NodeImage existing-session probe script', () => {
     });
   });
 
-  it.each(['session', 'verified'])('passes one canonical key from nested JSON to the %s bridge', async (phase) => {
-    const fetcher: typeof fetch = async (input) =>
-      Response.json(
-        String(input).endsWith('/verify') ? { success: true } : { data: { api_key: ' fixture-only ', nodeseek_id: 42 } }
-      );
-    const post = phase === 'session' ? runNodeImageSessionProbe('', fetcher) : runNodeImageApiKeyProbe('', fetcher);
-    await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(1));
-    const event = JSON.parse(post.mock.calls[0]?.[0] || '{}');
-    expect(event.apiKey === 'fixture-only').toBe(true);
-    expect(event).not.toHaveProperty('data');
-  });
+  it.each(['session', 'verified'] as const)(
+    'passes one canonical key from nested JSON to the %s bridge',
+    async (phase) => {
+      const fetcher: typeof fetch = async (input) =>
+        Response.json(
+          String(input).endsWith('/verify')
+            ? { success: true }
+            : { data: { api_key: ' fixture-only ', nodeseek_id: 42 } }
+        );
+      const post = await singlePost(runNodeImageProbe(phase, fetcher));
+      const event = JSON.parse(post.mock.calls[0]?.[0] || '{}');
+      expect(event.apiKey === 'fixture-only').toBe(true);
+      expect(event).not.toHaveProperty('data');
+    }
+  );
 
-  it.each(['session', 'verified'])('keeps an explicit failed key response out of the %s bridge', async (phase) => {
-    const fetcher: typeof fetch = async (input) =>
-      Response.json(
-        String(input).endsWith('/verify')
-          ? { success: true }
-          : { success: false, error: '未授权', data: { api_key: 'fixture-only' } }
-      );
-    const post = phase === 'session' ? runNodeImageSessionProbe('', fetcher) : runNodeImageApiKeyProbe('', fetcher);
-    await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(1));
-    const event = JSON.parse(post.mock.calls[0]?.[0] || '{}');
-    expect(event).not.toHaveProperty('apiKey');
-    expect(event).not.toHaveProperty('data');
-    expect(event.type === 'nodeimage-session-error' || Boolean(event.error)).toBe(true);
-  });
+  it.each(['session', 'verified'] as const)(
+    'keeps an explicit failed key response out of the %s bridge',
+    async (phase) => {
+      const fetcher: typeof fetch = async (input) =>
+        Response.json(
+          String(input).endsWith('/verify')
+            ? { success: true }
+            : { success: false, error: '未授权', data: { api_key: 'fixture-only' } }
+        );
+      const post = await singlePost(runNodeImageProbe(phase, fetcher));
+      const event = JSON.parse(post.mock.calls[0]?.[0] || '{}');
+      expect(event).not.toHaveProperty('apiKey');
+      expect(event).not.toHaveProperty('data');
+      expect(event.type === 'nodeimage-session-error' || Boolean(event.error)).toBe(true);
+    }
+  );
 
   it('reports only the verified anonymous JSON contract as an expired session', async () => {
     const fetchMock = vi.fn(
@@ -929,9 +927,7 @@ describe('NodeImage existing-session probe script', () => {
           }
         )
     ) as unknown as typeof fetch;
-    const postMessage = runNodeImageSessionProbe('', fetchMock);
-
-    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+    const postMessage = await singlePost(runNodeImageProbe('session', fetchMock));
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(JSON.parse(postMessage.mock.calls[0]?.[0] || '{}')).toEqual({
@@ -944,9 +940,9 @@ describe('NodeImage existing-session probe script', () => {
 
   it('requires independent provider ownership when a key is already rendered', async () => {
     const fetchMock = vi.fn(async () => Response.json({ api_key: 'fixture', id: 42 })) as unknown as typeof fetch;
-    const postMessage = runNodeImageSessionProbe('<input id="apiKeyInput" value="dom-session-secret">', fetchMock);
-
-    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+    const postMessage = await singlePost(
+      runNodeImageProbe('session', fetchMock, '<input id="apiKeyInput" value="dom-session-secret">')
+    );
 
     expect(JSON.parse(postMessage.mock.calls[0]?.[0] || '{}')).toEqual({
       type: 'nodeimage-session-owner-unconfirmed',
@@ -996,9 +992,7 @@ describe('NodeImage existing-session probe script', () => {
     ]
   ] as const)('does not turn %s into a Connect attempt', async (_label, responseFactory, status) => {
     const fetchMock = vi.fn(async () => responseFactory()) as unknown as typeof fetch;
-    const postMessage = runNodeImageSessionProbe('', fetchMock);
-
-    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+    const postMessage = await singlePost(runNodeImageProbe('session', fetchMock));
 
     expect(JSON.parse(postMessage.mock.calls[0]?.[0] || '{}')).toEqual({
       type: 'nodeimage-session-error',
@@ -1013,9 +1007,7 @@ describe('NodeImage existing-session probe script', () => {
       document.body.innerHTML = '<input id="apiKeyInput" value="late-dom-key">';
       throw new Error('network unavailable');
     }) as unknown as typeof fetch;
-    const postMessage = runNodeImageSessionProbe('', fetchMock);
-
-    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+    const postMessage = await singlePost(runNodeImageProbe('session', fetchMock));
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(JSON.parse(postMessage.mock.calls[0]?.[0] || '{}')).toMatchObject({
@@ -1029,7 +1021,7 @@ describe('NodeImage existing-session probe script', () => {
     const response = Promise.withResolvers<Response>();
     const json = vi.fn(async () => ({ api_key: 'late-secret' }));
     const fetchMock = vi.fn(() => response.promise) as unknown as typeof fetch;
-    const postMessage = runNodeImageSessionProbe('', fetchMock);
+    const postMessage = runNodeImageProbe('session', fetchMock);
 
     window.history.pushState(null, '', '/account');
     response.resolve({
@@ -1062,9 +1054,7 @@ describe('NodeImage API key WebView probe script', () => {
           { status: 200 }
         )
     ) as unknown as typeof fetch;
-    const postMessage = runNodeImageApiKeyProbe('', fetchMock);
-
-    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+    const postMessage = await singlePost(runNodeImageProbe('verified', fetchMock));
 
     expect(fetchMock).toHaveBeenCalledWith(
       'https://api.nodeimage.com/api/user/api-key',
@@ -1088,9 +1078,9 @@ describe('NodeImage API key WebView probe script', () => {
           status: String(input).endsWith('/api/auth/verify') ? 200 : 401
         })
     ) as unknown as typeof fetch;
-    const postMessage = runNodeImageApiKeyProbe('<input id="apiKeyInput" value="dom-secret">', fetchMock);
-
-    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+    const postMessage = await singlePost(
+      runNodeImageProbe('verified', fetchMock, '<input id="apiKeyInput" value="dom-secret">')
+    );
 
     const result = JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
     expect(result).toMatchObject({
@@ -1105,8 +1095,7 @@ describe('NodeImage API key WebView probe script', () => {
     'requires business confirmation before reading a key',
     async (body) => {
       const fetchMock = vi.fn(async () => Response.json(body));
-      const post = runNodeImageApiKeyProbe('', fetchMock);
-      await vi.waitFor(() => expect(post).toHaveBeenCalledOnce());
+      const post = await singlePost(runNodeImageProbe('verified', fetchMock));
       expect(fetchMock).toHaveBeenCalledOnce();
       expect(JSON.parse(post.mock.calls[0][0])).toMatchObject({ error: expect.any(String) });
     }
@@ -1117,8 +1106,7 @@ describe('NodeImage API key WebView probe script', () => {
       .fn()
       .mockResolvedValueOnce(Response.json({ success: true }))
       .mockResolvedValueOnce(Response.json({ nodeseek_id: 42, data: { api_key: 'sample' } }));
-    const post = runNodeImageApiKeyProbe('', fetchMock);
-    await vi.waitFor(() => expect(post).toHaveBeenCalledOnce());
+    const post = await singlePost(runNodeImageProbe('verified', fetchMock));
     const message = JSON.parse(post.mock.calls[0][0]);
     expect(message).toMatchObject({ error: expect.any(String) });
     expect(message).not.toHaveProperty('apiKey');
@@ -1145,9 +1133,7 @@ describe('NodeImage API key WebView probe script', () => {
       }
       throw new Error(`Unexpected fetch ${String(input)}`);
     }) as unknown as typeof fetch;
-    const postMessage = runNodeImageApiKeyProbe('', fetchMock);
-
-    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+    const postMessage = await singlePost(runNodeImageProbe('verified', fetchMock));
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(JSON.parse(postMessage.mock.calls[0]?.[0] || '{}')).toEqual({
@@ -1163,9 +1149,7 @@ describe('NodeImage API key WebView probe script', () => {
     const fetchMock = vi.fn(
       async () => new Response(JSON.stringify({ error: 'authorization denied' }), { status: 403 })
     );
-    const postMessage = runNodeImageApiKeyProbe('', fetchMock);
-
-    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+    const postMessage = await singlePost(runNodeImageProbe('verified', fetchMock));
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock).toHaveBeenCalledWith('https://api.nodeimage.com/api/auth/verify', expect.anything());
@@ -1208,7 +1192,7 @@ describe('NodeImage API key WebView probe script', () => {
             { status: 200 }
           )
       ) as unknown as typeof fetch;
-    const postMessage = runNodeImageApiKeyProbe('', fetchMock);
+    const postMessage = runNodeImageProbe('verified', fetchMock);
 
     window.history.pushState(null, '', '/account');
     verifyResponse.resolve(Response.json({ success: true }));
@@ -1243,7 +1227,7 @@ describe('NodeImage API key WebView probe script', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     window.eval(nodeImageAuthPayloadScript(NODEIMAGE_AUTH_NONCE, NODEIMAGE_AUTH_PAYLOAD));
-    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+    await singlePost(postMessage);
 
     expect(JSON.parse(postMessage.mock.calls[0]?.[0] || '{}')).toMatchObject({
       type: 'nodeimage-api-key',
@@ -1271,8 +1255,7 @@ describe('NodeImage API key WebView probe script', () => {
       throw new Error(`Unexpected fetch ${url}`);
     }) as unknown as typeof fetch;
 
-    const postMessage = runNodeImageSessionProbe('', fetchMock);
-    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+    const postMessage = await singlePost(runNodeImageProbe('session', fetchMock));
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(JSON.parse(postMessage.mock.calls[0]?.[0] || '{}')).toEqual({
@@ -1305,8 +1288,7 @@ describe('NodeImage API key WebView probe script', () => {
       throw new Error(`Unexpected fetch ${url}`);
     }) as unknown as typeof fetch;
 
-    const postMessage = runNodeImageApiKeyProbe('', fetchMock);
-    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+    const postMessage = await singlePost(runNodeImageProbe('verified', fetchMock));
 
     expect(sequence).toEqual([
       'https://api.nodeimage.com/api/auth/verify',
@@ -1393,8 +1375,7 @@ describe('NodeImage API key WebView probe script', () => {
       throw new Error(`Unexpected fetch ${url}`);
     }) as unknown as typeof fetch;
 
-    const postVerify = runNodeImageApiKeyProbe('', fetchMock);
-    await vi.waitFor(() => expect(postVerify).toHaveBeenCalledTimes(1));
+    const postVerify = await singlePost(runNodeImageProbe('verified', fetchMock));
     const verifyEvent = JSON.parse(postVerify.mock.calls[0]?.[0] || '{}');
     expect(verifyEvent).toMatchObject({ type: 'nodeimage-api-key', error: expect.any(String) });
     expect(verifyEvent).not.toHaveProperty('apiKey');

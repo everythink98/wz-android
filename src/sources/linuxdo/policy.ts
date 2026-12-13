@@ -1,5 +1,5 @@
 import type { DiscoursePostPolicy } from '@/domain/forum/discoursePolicy';
-import type { Fetcher } from '@/platform/network/request';
+import type { RequestOptions } from '@/platform/network/request';
 import { runLinuxDoAction } from './actionClient';
 
 export async function setLinuxDoPolicyAcceptance({
@@ -9,12 +9,9 @@ export async function setLinuxDoPolicyAcceptance({
   signal,
   timeoutMs,
   userAgent
-}: {
+}: RequestOptions & {
   policy: DiscoursePostPolicy;
   accepted: boolean;
-  fetcher?: Fetcher;
-  signal?: AbortSignal;
-  timeoutMs?: number;
   userAgent?: string;
 }): Promise<{ confirmed: boolean; message?: string }> {
   if (!/^[1-9]\d*$/.test(policy.postId)) throw new Error('公告帖子信息不完整');

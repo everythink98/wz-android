@@ -129,11 +129,6 @@ function boolean(value: unknown) {
   return value === true || value === 1 || value === '1' || value === 'true';
 }
 
-function notificationKind(value: unknown) {
-  const type = Number(value);
-  return typeKinds.get(type) || (knownSystemTypes.has(type) ? 'system' : 'other');
-}
-
 function notificationListRequest(options: NotificationAdapterAccess) {
   return {
     fetcher: options.fetcher,
@@ -172,13 +167,16 @@ async function categoryTypes(categoryId: string, options: NotificationListOption
   return selected;
 }
 
+function isOwnConversationActor(target: ForumNotification['target'], actorId?: string, ownUsername?: string) {
+  return (
+    target.type === 'private-conversation' &&
+    !!ownUsername &&
+    actorId?.toLowerCase() === ownUsername.trim().toLowerCase()
+  );
+}
+
 function withoutOwnConversationActor(item: ForumNotification, ownUsername?: string): ForumNotification {
-  if (
-    item.target.type !== 'private-conversation' ||
-    !ownUsername ||
-    item.actor.id?.toLowerCase() !== ownUsername.trim().toLowerCase()
-  )
-    return item;
+  if (!isOwnConversationActor(item.target, item.actor.id, ownUsername)) return item;
   const { id: _id, ...actor } = item.actor;
   return { ...item, actor };
 }
@@ -188,7 +186,7 @@ function discourseNotificationTitle(value: Record<string, unknown>, data: Record
     text(value, 'title', 'topic_title', 'unicode_title') || text(data, 'topic_title', 'title', 'unicode_title');
   if (plain) return plain;
   const fancy = text(value, 'fancy_title') || text(data, 'fancy_title');
-  return textContentFromHtml(fancy, { includeImageAlt: true, preserveInlineText: true });
+  return fancy && textContentFromHtml(fancy, { includeImageAlt: true, preserveInlineText: true });
 }
 
 const discourseTimestamp = z.iso.datetime({ offset: true });
@@ -203,26 +201,22 @@ function discourseCreatedAtMs(value: unknown) {
   return parsed.success ? maxDefined(Date.parse(parsed.data)) : undefined;
 }
 
-function parseNotification(value: unknown, options: NotificationListOptions): ForumNotification | null {
+function parseNotification(
+  value: unknown,
+  options: NotificationListOptions,
+  selectedTypes?: ReadonlyMap<number, string>
+): ForumNotification | 'filtered' | null {
   if (!isRecord(value)) return null;
   const id = text(value, 'id');
   if (!id) return null;
   const data = isRecord(value.data) ? value.data : {};
-  const actorUsername = text(data, 'username', 'original_username');
-  const actorName =
-    text(value, 'acting_user_name') ||
-    text(data, 'display_name', 'name', 'original_name', 'display_username', 'acting_user_name') ||
-    actorUsername ||
-    '站内消息';
   const topicId = text(value, 'topic_id') || text(data, 'topic_id');
   const postNumber = positiveInteger(value.post_number ?? data.post_number);
   const postId = text(value, 'post_id') || text(data, 'original_post_id', 'post_id');
   const slug = text(value, 'slug') || text(data, 'topic_slug');
   const baseUrl = LINUXDO_BASE_URL;
-  const createdValue = text(value, 'created_at');
-  const createdAtMs = discourseCreatedAtMs(createdValue);
-  const createdAt = createdAtMs === undefined ? null : new Date(createdAtMs).toISOString();
   const type = Number(value.notification_type);
+  const kind = typeKinds.get(type) || (knownSystemTypes.has(type) ? 'system' : 'other');
   const isChatMessageNotification = chatMessageNotificationTypes.has(type);
   const isChatNotification = isChatMessageNotification || type === 31;
   const chatChannelId = isChatNotification ? chatApiId(data.chat_channel_id) : undefined;
@@ -235,22 +229,7 @@ function parseNotification(value: unknown, options: NotificationListOptions): Fo
       : data.is_direct_message_channel === false
         ? 'public'
         : undefined;
-  const title =
-    discourseNotificationTitle(value, data) ||
-    (chatChannelId && text(data, 'chat_channel_title')) ||
-    text(data, 'message', 'badge_name') ||
-    '站内消息';
-  const previewText =
-    textContentFromHtml(text(data, 'excerpt', 'post_excerpt', 'description')) ||
-    (type === 43 ? text(data, 'boost_raw') : '');
-  const preview =
-    !isChatNotification && Number(value.post_type ?? data.post_type) === 4
-      ? previewText
-        ? `工作人员私语 · ${previewText}`
-        : '工作人员私语'
-      : previewText;
-  const avatarTemplate = text(value, 'acting_user_avatar_template') || text(data, 'avatar_template');
-  const kind = notificationKind(value.notification_type);
+  const whisper = !isChatNotification && Number(value.post_type ?? data.post_type) === 4;
   const topicUrl = topicId ? baseUrl + discourseTopicPath(topicId, slug, postNumber) : '';
   let target: ForumNotification['target'];
   if (chatThread) {
@@ -271,29 +250,50 @@ function parseNotification(value: unknown, options: NotificationListOptions): Fo
     target = { type: 'information' };
   }
   const privateEntry = options.categoryId === 'messages' && target.type === 'private-conversation';
-  return withoutOwnConversationActor(
-    {
-      source: 'linuxdo',
-      id: privateEntry ? `private-notification:${id}` : id,
-      kind,
-      actor: {
-        name: actorName,
-        ...(actorUsername ? { id: actorUsername } : {}),
-        ...(avatarTemplate ? { avatarUrl: discourseAvatarUrl(avatarTemplate, baseUrl) } : {})
-      },
-      title,
-      ...(preview ? { preview } : {}),
-      createdAt,
-      ...(!createdAt && createdValue ? { displayTime: createdValue } : {}),
-      unread: value.read !== true,
-      target,
-      ...(isChatMessageNotification ? { chatNotification: true } : {}),
-      ...(chatMessageId ? { chatMessageId } : {}),
-      remoteGroup: privateEntry ? 'private-message-notification' : String(value.notification_type ?? ''),
-      remoteReadId: id
+  const remoteGroup = privateEntry ? 'private-message-notification' : String(value.notification_type ?? '');
+  const unread = value.read !== true;
+  const actorUsername = text(data, 'username', 'original_username');
+  const ownActor = isOwnConversationActor(target, actorUsername, options.username);
+  if ((options.unreadOnly && !unread) || (selectedTypes && !selectedTypes.has(Number(remoteGroup)))) return 'filtered';
+
+  const actorName =
+    text(value, 'acting_user_name') ||
+    text(data, 'display_name', 'name', 'original_name', 'display_username', 'acting_user_name') ||
+    actorUsername ||
+    '站内消息';
+  const createdValue = text(value, 'created_at');
+  const createdAtMs = discourseCreatedAtMs(createdValue);
+  const createdAt = createdAtMs === undefined ? null : new Date(createdAtMs).toISOString();
+  const title =
+    discourseNotificationTitle(value, data) ||
+    (chatChannelId && text(data, 'chat_channel_title')) ||
+    text(data, 'message', 'badge_name') ||
+    '站内消息';
+  const previewText =
+    textContentFromHtml(text(data, 'excerpt', 'post_excerpt', 'description')) ||
+    (type === 43 ? text(data, 'boost_raw') : '');
+  const preview = whisper ? (previewText ? `工作人员私语 · ${previewText}` : '工作人员私语') : previewText;
+  const avatarTemplate = text(value, 'acting_user_avatar_template') || text(data, 'avatar_template');
+  return {
+    source: 'linuxdo',
+    id: privateEntry ? `private-notification:${id}` : id,
+    kind,
+    actor: {
+      name: actorName,
+      ...(actorUsername && !ownActor ? { id: actorUsername } : {}),
+      ...(avatarTemplate ? { avatarUrl: discourseAvatarUrl(avatarTemplate, baseUrl) } : {})
     },
-    options.username
-  );
+    title,
+    ...(preview ? { preview } : {}),
+    createdAt,
+    ...(!createdAt && createdValue ? { displayTime: createdValue } : {}),
+    unread,
+    target,
+    ...(isChatMessageNotification ? { chatNotification: true } : {}),
+    ...(chatMessageId ? { chatMessageId } : {}),
+    remoteGroup,
+    remoteReadId: id
+  };
 }
 
 function parseNotificationRows(
@@ -305,13 +305,9 @@ function parseNotificationRows(
   let filteredCount = 0;
   for (const rows of groups) {
     for (const row of rows) {
-      const item = parseNotification(row, options);
-      if (!item) continue;
-      if ((options.unreadOnly && !item.unread) || (selectedTypes && !selectedTypes.has(Number(item.remoteGroup)))) {
-        filteredCount++;
-      } else {
-        items.push(item);
-      }
+      const item = parseNotification(row, options, selectedTypes);
+      if (item === 'filtered') filteredCount++;
+      else if (item) items.push(item);
     }
   }
   return { items, filteredCount };
@@ -695,27 +691,28 @@ function requireChatChannelId(channelId: string) {
 
 function chatMessageContent(message: Record<string, unknown>) {
   if (message.deleted_at) return { contentText: '消息已删除' };
-  const cooked = sanitizeLinuxDoContentHtml(text(message, 'cooked'), undefined);
+  const html = text(message, 'cooked');
+  const cooked = html && sanitizeLinuxDoContentHtml(html, undefined);
   const body = text(message, 'message', 'excerpt');
   const uploads = Array.isArray(message.uploads) ? message.uploads : [];
   const attachments = uploads
-    .flatMap((upload) => {
-      if (!isRecord(upload)) return [];
+    .map((upload) => {
+      if (!isRecord(upload)) return '';
       const url = absoluteUrl(text(upload, 'url'), LINUXDO_BASE_URL);
-      if (!url || !/^https?:\/\//i.test(url)) return [];
+      if (!url || !/^https?:\/\//i.test(url)) return '';
       const href = escapeHtmlAttribute(url);
-      if (cooked.includes(href)) return [];
+      if (cooked.includes(href)) return '';
       const name = text(upload, 'original_filename') || '附件';
       if (/^(?:png|jpe?g|gif|webp|avif|heic)$/i.test(text(upload, 'extension'))) {
         const width = positiveInteger(upload.width);
         const height = positiveInteger(upload.height);
         const size = width && height ? ` width="${width}" height="${height}"` : '';
-        return [`<p><img src="${href}" alt="${escapeHtmlAttribute(name)}"${size}></p>`];
+        return `<p><img src="${href}" alt="${escapeHtmlAttribute(name)}"${size}></p>`;
       }
-      return [`<p><a href="${href}">${escapeHtmlText(name)}</a></p>`];
+      return `<p><a href="${href}">${escapeHtmlText(name)}</a></p>`;
     })
     .join('');
-  if (hasRenderableHtmlContent(cooked)) return { contentHtml: cooked + attachments };
+  if (cooked && hasRenderableHtmlContent(cooked)) return { contentHtml: cooked + attachments };
   if (attachments) {
     const plainHtml = body ? `<p>${escapeHtmlText(body).replace(/\r?\n/g, '<br>')}</p>` : '';
     return { contentHtml: plainHtml + attachments };
@@ -1002,6 +999,13 @@ const chatDelivery = {
   confirmThread: confirmChatThread
 } satisfies ChatDeliveryReader<NotificationAdapterAccess>;
 
+function runNotificationAction(
+  request: DiscourseActionRequest,
+  { fetcher, signal, timeoutMs, userAgent }: NotificationAdapterAccess
+) {
+  return runLinuxDoAction({ request, fetcher, signal, timeoutMs, userAgent });
+}
+
 async function runMarkRead(id: string | undefined, options: NotificationAdapterAccess, chatChannelId?: string) {
   if (id && !/^\d+$/.test(id)) throw new Error('站内消息标识不正确');
   const request: DiscourseActionRequest = chatChannelId
@@ -1017,13 +1021,7 @@ async function runMarkRead(id: string | undefined, options: NotificationAdapterA
         headers: id ? { 'content-type': 'application/x-www-form-urlencoded' } : ({} as Record<string, string>),
         ...(id ? { body: new URLSearchParams({ id }).toString() } : {})
       };
-  const result = await runLinuxDoAction({
-    request,
-    fetcher: options.fetcher,
-    signal: options.signal,
-    timeoutMs: options.timeoutMs,
-    userAgent: options.userAgent
-  });
+  const result = await runNotificationAction(request, options);
   if (
     isRecord(result) &&
     (result.success === true || result.success === 'OK') &&
@@ -1346,18 +1344,15 @@ export const linuxDoNotificationAdapter = {
     if (item.target.type === 'chat-thread') return { confirmed: false, message: '请前往原站回复讨论串。' };
     if (item.target.type === 'chat-channel') {
       if (!content.trim()) throw new Error('请输入聊天回复');
-      const result = await runLinuxDoAction({
-        request: {
+      const result = await runNotificationAction(
+        {
           path: `/chat/${requireChatChannelId(item.target.channelId)}`,
           method: 'POST',
           headers: { 'content-type': 'application/x-www-form-urlencoded' },
           body: new URLSearchParams({ message: content }).toString()
         },
-        fetcher: options.fetcher,
-        signal: options.signal,
-        timeoutMs: options.timeoutMs,
-        userAgent: options.userAgent
-      });
+        options
+      );
       const receipt = discourseChatReplyReceipt(result);
       if (receipt.kind === 'rejected') throw Object.assign(new Error(receipt.message), { serverRejected: true });
       return receipt.kind === 'confirmed' ? { confirmed: true } : { confirmed: false, message: receipt.message };
@@ -1372,13 +1367,7 @@ export const linuxDoNotificationAdapter = {
       content
     });
     await readLinuxDoReplyTarget(item.target.conversationId, { ...readOptions(options), expectPrivateMessage: true });
-    const result = await runLinuxDoAction({
-      request,
-      fetcher: options.fetcher,
-      signal: options.signal,
-      timeoutMs: options.timeoutMs,
-      userAgent: options.userAgent
-    });
+    const result = await runNotificationAction(request, options);
     const receipt = discourseReplyReceipt(result, item.target.conversationId);
     if (receipt.kind === 'rejected') throw Object.assign(new Error(receipt.message), { serverRejected: true });
     return receipt.kind === 'confirmed' && receipt.postId
@@ -1421,8 +1410,8 @@ export const linuxDoNotificationAdapter = {
       if ((positiveInteger(reading.last_read_post_number) ?? 0) < observedFloor) {
         const body = new URLSearchParams({ topic_id: id, topic_time: String(topicTime) });
         for (const [floor, milliseconds] of entries) body.set(`timings[${floor}]`, String(milliseconds));
-        await runLinuxDoAction({
-          request: {
+        await runNotificationAction(
+          {
             path: '/topics/timings',
             method: 'POST',
             headers: {
@@ -1432,11 +1421,8 @@ export const linuxDoNotificationAdapter = {
             },
             body: body.toString()
           },
-          fetcher: options.fetcher,
-          signal: options.signal,
-          timeoutMs: options.timeoutMs,
-          userAgent: options.userAgent
-        });
+          options
+        );
         reading = await readTarget();
       }
       const lastRead = positiveInteger(reading.last_read_post_number) ?? 0;

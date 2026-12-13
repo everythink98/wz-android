@@ -48,10 +48,9 @@ import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import {
   readerRadii,
   alphaColor,
-  fontFamilyValue,
+  createUiTypography,
   type ReaderStyleSettings,
-  type ReaderTheme,
-  textSizeStyle
+  type ReaderTheme
 } from '@/ui/theme/tokens';
 import { useForumMediaRequestContext } from '@/platform/media/mediaSessionEpoch';
 import { imageSourceFromUrl } from '@/platform/media/imageRequestSource';
@@ -83,7 +82,7 @@ export function useLinuxDoInteractionOverlayOpen() {
 }
 
 function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const fontSize = Math.round(14 * settings.uiFontScale);
+  const ui = createUiTypography(settings);
   return StyleSheet.create({
     bubbles: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'flex-start', gap: 6, flexShrink: 0 },
     boostViewport: { overflow: 'hidden' },
@@ -104,11 +103,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       backgroundColor: theme.surface2
     },
     content: {
-      color: theme.ink,
-      fontSize: Math.round(12 * settings.uiFontScale),
-      lineHeight: Math.round(18 * settings.uiFontScale),
-      includeFontPadding: false,
-      fontFamily: fontFamilyValue(settings.uiFontFamily),
+      ...ui.text(theme.ink, 12, 18),
       flexShrink: 1
     },
     bubbleAvatar: { width: 24, height: 24, alignItems: 'center', justifyContent: 'center' },
@@ -123,17 +118,8 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       justifyContent: 'center'
     },
     picker: { padding: 10, gap: 8 },
-    title: {
-      ...textSizeStyle(Math.round(16 * settings.uiFontScale), Math.round(22 * settings.uiFontScale)),
-      color: theme.ink,
-      fontFamily: fontFamilyValue(settings.uiFontFamily),
-      fontWeight: '600'
-    },
-    muted: {
-      ...textSizeStyle(Math.round(12 * settings.uiFontScale), Math.round(18 * settings.uiFontScale)),
-      color: theme.muted,
-      fontFamily: fontFamilyValue(settings.uiFontFamily)
-    },
+    title: ui.weightedText('600', theme.ink, 16, 22),
+    muted: ui.text(theme.muted, 12, 18),
     choices: { flexDirection: 'row', flexWrap: 'wrap' },
     choice: {
       width: 44,
@@ -144,9 +130,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     },
     selected: { backgroundColor: alphaColor(theme.primary, theme.dark ? 0.25 : 0.12) },
     choiceLabel: {
-      ...textSizeStyle(Math.round(11 * settings.uiFontScale)),
-      color: theme.ink,
-      fontFamily: fontFamilyValue(settings.uiFontFamily),
+      ...ui.text(theme.ink, 11),
       textAlign: 'center'
     },
     row: { flexDirection: 'row', alignItems: 'center', gap: 8 },
@@ -169,11 +153,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     emojiPicker: { flexShrink: 1, gap: 8 },
     catalog: { maxHeight: 208 },
     catalogChoice: { width: '16.666666%', minHeight: 48, borderRadius: readerRadii.control, padding: 4 },
-    error: {
-      color: theme.danger,
-      ...textSizeStyle(fontSize, Math.round(20 * settings.uiFontScale)),
-      fontFamily: fontFamilyValue(settings.uiFontFamily)
-    },
+    error: ui.text(theme.danger, 14, 20),
     footer: {
       flexDirection: 'row',
       flexWrap: 'wrap',

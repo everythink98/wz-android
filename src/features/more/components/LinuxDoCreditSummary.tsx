@@ -23,8 +23,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     },
     title: ui.text(theme.ink, 14, 21),
     value: {
-      ...ui.text(theme.ink, 20),
-      fontWeight: '600',
+      ...ui.weightedText('600', theme.ink, 20),
       fontVariant: ['tabular-nums'],
       maxWidth: '100%'
     },

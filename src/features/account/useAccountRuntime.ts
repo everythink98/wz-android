@@ -446,13 +446,13 @@ export function useAccountRuntime({
   );
   const getLinuxDoRecoveryScope = useCallback(() => {
     const runtime = readSessionRuntimeSnapshot('linuxdo');
-    const snapshot = appQueryClient.getQueryData<AccountSessionSnapshot>(accountQueryKeys.snapshot('linuxdo'));
     const surface = authSurfaceRegistryRef.current.active['linuxdo-login'];
+    if (surface?.phase !== 'open' || surface.identityKey !== runtime.identityKey)
+      return linuxDoRecoveryScopeKey(runtime);
     // Holding private access after a failed write does not retire a retry for the same identity.
+    const snapshot = appQueryClient.getQueryData<AccountSessionSnapshot>(accountQueryKeys.snapshot('linuxdo'));
     return linuxDoRecoveryScopeKey(
-      surface?.phase === 'open' && surface.identityKey === runtime.identityKey && snapshot?.handoffPending
-        ? { ...runtime, identityTrust: snapshot.identityTrust }
-        : runtime
+      snapshot?.handoffPending ? { ...runtime, identityTrust: snapshot.identityTrust } : runtime
     );
   }, [readSessionRuntimeSnapshot]);
   const getWebViewPreparation = useCallback((source: SessionSite) => {

@@ -1,40 +1,44 @@
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/accents-b-i.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/accents.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/arabic.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/arrows.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/braille-d.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/braille.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/calligraphic.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/cherokee.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/cyrillic-ss.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/cyrillic.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/devanagari.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/double-struck.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/fraktur.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/greek-ss.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/greek.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/hebrew.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/latin-b.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/latin-bi.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/latin-i.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/latin.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/marrows.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/math.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/monospace-ex.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/monospace-l.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/monospace.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/mshapes.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/phonetics-ss.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/phonetics.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/PUA.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/sans-serif-b.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/sans-serif-bi.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/sans-serif-ex.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/sans-serif-i.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/sans-serif-r.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/sans-serif.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/script.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/shapes.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/symbols-b-i.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/symbols.js';
-import '@mathjax/mathjax-newcm-font/js/svg/dynamic/variants.js';
+/* eslint-disable @typescript-eslint/no-require-imports -- Metro needs literal paths for offline glyphs. */
+// Use the ESM build explicitly so registration targets the same font class as the renderer.
+export const mathJaxSvgRanges = new Map<string, () => unknown>([
+  ['accents-b-i.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/accents-b-i.js')],
+  ['accents.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/accents.js')],
+  ['arabic.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/arabic.js')],
+  ['arrows.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/arrows.js')],
+  ['braille-d.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/braille-d.js')],
+  ['braille.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/braille.js')],
+  ['calligraphic.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/calligraphic.js')],
+  ['cherokee.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/cherokee.js')],
+  ['cyrillic-ss.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/cyrillic-ss.js')],
+  ['cyrillic.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/cyrillic.js')],
+  ['devanagari.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/devanagari.js')],
+  ['double-struck.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/double-struck.js')],
+  ['fraktur.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/fraktur.js')],
+  ['greek-ss.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/greek-ss.js')],
+  ['greek.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/greek.js')],
+  ['hebrew.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/hebrew.js')],
+  ['latin-b.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/latin-b.js')],
+  ['latin-bi.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/latin-bi.js')],
+  ['latin-i.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/latin-i.js')],
+  ['latin.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/latin.js')],
+  ['marrows.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/marrows.js')],
+  ['math.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/math.js')],
+  ['monospace-ex.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/monospace-ex.js')],
+  ['monospace-l.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/monospace-l.js')],
+  ['monospace.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/monospace.js')],
+  ['mshapes.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/mshapes.js')],
+  ['phonetics-ss.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/phonetics-ss.js')],
+  ['phonetics.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/phonetics.js')],
+  ['PUA.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/PUA.js')],
+  ['sans-serif-b.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/sans-serif-b.js')],
+  ['sans-serif-bi.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/sans-serif-bi.js')],
+  ['sans-serif-ex.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/sans-serif-ex.js')],
+  ['sans-serif-i.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/sans-serif-i.js')],
+  ['sans-serif-r.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/sans-serif-r.js')],
+  ['sans-serif.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/sans-serif.js')],
+  ['script.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/script.js')],
+  ['shapes.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/shapes.js')],
+  ['symbols-b-i.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/symbols-b-i.js')],
+  ['symbols.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/symbols.js')],
+  ['variants.js', () => require('@mathjax/mathjax-newcm-font/mjs/svg/dynamic/variants.js')]
+]);

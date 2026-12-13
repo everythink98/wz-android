@@ -21,6 +21,7 @@ import { MessageSubmissionFixture } from '../composerMessageFixture';
 import { uploadYaohuoReplyImage } from '@/sources/yaohuo/imageUpload';
 import { replyImageMarkupForSource } from '@/sources/imageUpload';
 import { MAX_COMPOSER_MARKDOWN_LENGTH, type ComposerSnapshot } from '@/domain/forum/structuredComposer';
+import { nonEmptyRichSnapshot } from './replySnapshot';
 
 jest.mock('react-native-reanimated', () => ({
   ...jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated'),
@@ -254,14 +255,7 @@ describe('composer submission through the production controller and sheet', () =
     else {
       await ready(view);
       await bridge(view, 'SNAPSHOT', {
-        snapshot: {
-          revision: 1,
-          markdown: COMPOSER_DRAFT,
-          mode: 'rich',
-          isEmpty: false,
-          validationIssues: [],
-          pendingNodeSeekPolls: []
-        }
+        snapshot: nonEmptyRichSnapshot(1, COMPOSER_DRAFT)
       });
     }
     return { view, transport, launcher };
@@ -589,28 +583,14 @@ describe('composer submission through the production controller and sheet', () =
     await waitFor(() => expect(composerProofState(view).visible).toBe(false));
     await bridge(view, 'SNAPSHOT', {
       documentEpoch,
-      snapshot: {
-        revision: 2,
-        markdown: COMPOSER_DRAFT,
-        mode: 'rich',
-        isEmpty: false,
-        validationIssues: [],
-        pendingNodeSeekPolls: []
-      }
+      snapshot: nonEmptyRichSnapshot(2, COMPOSER_DRAFT)
     });
     expect(composerProofState(view).content).toBe('');
     await bridge(view, 'READY', { revision: 0 });
     await fireEvent.press(view.getByText('打开测试回复'));
     await bridge(view, 'SNAPSHOT', {
       documentEpoch,
-      snapshot: {
-        revision: 3,
-        markdown: COMPOSER_DRAFT,
-        mode: 'rich',
-        isEmpty: false,
-        validationIssues: [],
-        pendingNodeSeekPolls: []
-      }
+      snapshot: nonEmptyRichSnapshot(3, COMPOSER_DRAFT)
     });
     expect(composerProofState(view).content).toBe('');
     expect(transport.requests).toHaveLength(1);
@@ -656,14 +636,7 @@ describe('composer submission through the production controller and sheet', () =
     const request = composerHostMessages(view).findLast((message) => message.type === 'REQUEST_SNAPSHOT');
     await bridge(view, 'SNAPSHOT', {
       requestId: request!.payload.requestId,
-      snapshot: {
-        revision: 2,
-        markdown: 'draft before navigation',
-        mode: 'rich',
-        isEmpty: false,
-        validationIssues: [],
-        pendingNodeSeekPolls: []
-      }
+      snapshot: nonEmptyRichSnapshot(2, 'draft before navigation')
     });
     await view.rerender(<TopicSubmissionFixture transport={transport} />);
     expect(sheetOpen(view)).toBe(true);
@@ -678,14 +651,7 @@ describe('composer submission through the production controller and sheet', () =
     expect(composerProofState(view).visible).toBe(true);
     await bridge(view, 'READY', { revision: 0 });
     await bridge(view, 'SNAPSHOT', {
-      snapshot: {
-        revision: 1,
-        markdown: COMPOSER_DRAFT,
-        mode: 'rich',
-        isEmpty: false,
-        validationIssues: [],
-        pendingNodeSeekPolls: []
-      }
+      snapshot: nonEmptyRichSnapshot(1, COMPOSER_DRAFT)
     });
     await submit(view, COMPOSER_DRAFT, '发送回复', 2, [{ code: 'markdown-invalid', message: 'Mock invalid document' }]);
     expect(view.getByText('Mock invalid document')).toBeTruthy();
@@ -709,14 +675,7 @@ describe('composer submission through the production controller and sheet', () =
     await fireEvent.press(view.getByText('打开空白回复'));
     await ready(view);
     await bridge(view, 'SNAPSHOT', {
-      snapshot: {
-        revision: 3,
-        markdown: 'new draft',
-        mode: 'rich',
-        isEmpty: false,
-        validationIssues: [],
-        pendingNodeSeekPolls: []
-      }
+      snapshot: nonEmptyRichSnapshot(3, 'new draft')
     });
     await act(async () => transport.release());
     await waitFor(() => expect(composerProofState(view).busy).toBe(false));
@@ -797,14 +756,7 @@ describe('composer submission through the production controller and sheet', () =
       'SNAPSHOT',
       {
         requestId: request!.payload.requestId,
-        snapshot: {
-          revision: 9,
-          markdown: 'expired body',
-          mode: 'rich',
-          isEmpty: false,
-          validationIssues: [],
-          pendingNodeSeekPolls: []
-        }
+        snapshot: nonEmptyRichSnapshot(9, 'expired body')
       },
       false
     );
@@ -882,14 +834,7 @@ describe('composer submission through the production controller and sheet', () =
           await fireEvent.press(view.getByLabelText('发私信'));
           await ready(view);
           await bridge(view, 'SNAPSHOT', {
-            snapshot: {
-              revision: 1,
-              markdown: 'new conversation',
-              mode: 'rich',
-              isEmpty: false,
-              validationIssues: [],
-              pendingNodeSeekPolls: []
-            }
+            snapshot: nonEmptyRichSnapshot(1, 'new conversation')
           });
         } else {
           await act(async () => {
@@ -926,14 +871,7 @@ describe('composer submission through the production controller and sheet', () =
     await fireEvent.press(view.getByLabelText('发私信'));
     await ready(view);
     await bridge(view, 'SNAPSHOT', {
-      snapshot: {
-        revision: 1,
-        markdown: 'new conversation',
-        mode: 'rich',
-        isEmpty: false,
-        validationIssues: [],
-        pendingNodeSeekPolls: []
-      }
+      snapshot: nonEmptyRichSnapshot(1, 'new conversation')
     });
     await act(async () => transport.release());
     expect(sheetOpen(view)).toBe(true);

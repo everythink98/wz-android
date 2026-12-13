@@ -89,7 +89,7 @@ internal fun copyReaderFont(
     onBytesCopied?.invoke(size)
   }
   if (expectedBytes != null && size != expectedBytes) throw ReaderFontImportError(DOWNLOAD_SIZE_MISMATCH)
-  val hash = digest.digest().joinToString("") { "%02x".format(it) }
+  val hash = digest.digest().toHexString()
   if (expectedHash != null && expectedHash != hash) {
     throw ReaderFontImportError("字体文件校验失败，请重新下载。")
   }

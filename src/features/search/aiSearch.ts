@@ -11,21 +11,12 @@ export type LinuxDoAiSearchState = {
 };
 
 export function mergeLinuxDoAiTopics(standardTopics: Topic[], aiTopics: Topic[], enabled: boolean) {
-  if (!enabled || !aiTopics.length) {
-    return standardTopics;
-  }
-  const seen = new Set(standardTopics.map((topic) => `${topic.source}:${topic.id}`));
-  return [
-    ...standardTopics,
-    ...aiTopics.filter((topic) => {
-      const key = `${topic.source}:${topic.id}`;
-      if (seen.has(key)) {
-        return false;
-      }
-      seen.add(key);
-      return true;
-    })
-  ];
+  if (!enabled || !aiTopics.length) return standardTopics;
+  // Only the short AI list needs an index. Consume each unmatched ID on its first appearance.
+  const pending: Partial<Record<Topic['source'], Set<string>>> = Object.create(null);
+  aiTopics.forEach(({ source, id }) => (pending[source] ??= new Set<string>()).add(String(id)));
+  standardTopics.forEach(({ source, id }) => pending[source]?.delete(String(id)));
+  return [...standardTopics, ...aiTopics.filter(({ source, id }) => pending[source]?.delete(String(id)))];
 }
 
 export function linuxDoAiFailureState(error: unknown): LinuxDoAiSearchState {

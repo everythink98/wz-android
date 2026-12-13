@@ -199,8 +199,7 @@ class ForumSelectionDocumentTest {
     assertEquals("A\n[sticker]\nB", document.copySelection())
   }
 
-  @Test
-  fun `select all includes leading media-only rows without inventing a text owner`() {
+  private fun documentWithLeadingMedia(): ForumSelectionDocument {
     val document = ForumSelectionDocument()
     val leadingMedia = ForumSelectionRowDefinition(
       documentId = "reply:42",
@@ -212,6 +211,12 @@ class ForumSelectionDocumentTest {
       ForumSelectionUpdate.Applied,
       document.replace("r1", listOf(leadingMedia, row("text", "text-native", "body", "")))
     )
+    return document
+  }
+
+  @Test
+  fun `select all includes leading media-only rows without inventing a text owner`() {
+    val document = documentWithLeadingMedia()
 
     assertTrue(document.selectAll("reply:42"))
     assertEquals("[leading sticker]\nbody", document.copySelection())
@@ -224,17 +229,7 @@ class ForumSelectionDocumentTest {
 
   @Test
   fun `identical selection is a no-op and preserves select all copy semantics`() {
-    val document = ForumSelectionDocument()
-    val leadingMedia = ForumSelectionRowDefinition(
-      documentId = "reply:42",
-      rowKey = "leading-media",
-      nativeId = "leading-media-native",
-      selectionToken = """{"version":1,"prefix":[{"kind":"media","text":"[leading sticker]"},{"kind":"separator","text":"\n"}],"owners":[]}"""
-    )
-    assertEquals(
-      ForumSelectionUpdate.Applied,
-      document.replace("r1", listOf(leadingMedia, row("text", "text-native", "body", "")))
-    )
+    val document = documentWithLeadingMedia()
     assertTrue(document.selectAll("reply:42"))
     val selection = requireNotNull(document.selection())
 
@@ -245,17 +240,7 @@ class ForumSelectionDocumentTest {
 
   @Test
   fun `select all upgrades an identical manual range to full document copy semantics`() {
-    val document = ForumSelectionDocument()
-    val leadingMedia = ForumSelectionRowDefinition(
-      documentId = "reply:42",
-      rowKey = "leading-media",
-      nativeId = "leading-media-native",
-      selectionToken = """{"version":1,"prefix":[{"kind":"media","text":"[leading sticker]"},{"kind":"separator","text":"\n"}],"owners":[]}"""
-    )
-    assertEquals(
-      ForumSelectionUpdate.Applied,
-      document.replace("r1", listOf(leadingMedia, row("text", "text-native", "body", "")))
-    )
+    val document = documentWithLeadingMedia()
     assertTrue(
       document.select(
         ForumSelectionAnchor("reply:42", "r1", "text", 0, 0, ForumSelectionAffinity.Upstream),

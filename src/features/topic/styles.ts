@@ -69,29 +69,18 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
       flex: 1
     },
     meta: ui.text(theme.muted, 12, 17),
-    panelTitle: {
-      ...ui.text(theme.ink, 15),
-      fontWeight: '600' as const
-    },
+    panelTitle: ui.weightedText('600', theme.ink, 15),
     sectionHeader: {
       alignItems: 'center',
       flexDirection: 'row',
       justifyContent: 'space-between',
       gap: 10
     },
-    sectionTitle: {
-      ...ui.text(theme.ink, 17),
-      fontWeight: '600'
-    },
+    sectionTitle: ui.weightedText('600', theme.ink, 17),
     topicAccessBadge: {
       alignSelf: 'flex-start',
       overflow: 'hidden',
-      color: theme.danger,
-      fontFamily: ui.fontFamily,
-      fontSize: ui.size(11),
-      fontWeight: '600',
-      includeFontPadding: false,
-      lineHeight: ui.size(16),
+      ...ui.weightedText('600', theme.danger, 11, 16),
       backgroundColor: alphaColor(theme.danger, theme.dark ? 0.16 : 0.08),
       borderColor: alphaColor(theme.danger, 0.34),
       borderRadius: readerRadii.badge,
@@ -135,12 +124,7 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
       paddingTop: 2
     },
     topicTagText: {
-      color: theme.muted,
-      fontFamily: ui.fontFamily,
-      fontSize: ui.size(11),
-      fontWeight: '500',
-      includeFontPadding: false,
-      lineHeight: ui.size(14),
+      ...ui.weightedText('500', theme.muted, 11, 14),
       textAlignVertical: 'center'
     },
     topicContent: {
@@ -190,10 +174,7 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
     replyWriteAction: { marginLeft: 'auto' },
     replyActionText: {
       flexShrink: 1,
-      color: theme.dark ? theme.primary : theme.primaryStrong,
-      fontFamily: ui.fontFamily,
-      fontWeight: '500',
-      ...textSizeStyle(ui.size(14), ui.size(20))
+      ...ui.weightedText('500', theme.dark ? theme.primary : theme.primaryStrong, 14, 20)
     },
     topicContentInner: {
       gap: 0,
@@ -210,10 +191,7 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
       alignItems: 'center',
       paddingBottom: 20
     },
-    countText: {
-      ...ui.text(theme.muted, 12),
-      fontWeight: '500'
-    },
+    countText: ui.weightedText('500', theme.muted, 12),
     replySearchBackground: {
       position: 'absolute',
       top: 2,
@@ -241,11 +219,7 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
       minWidth: 0,
       minHeight: Math.max(46, ui.size(24) + 16),
       marginLeft: -16,
-      color: theme.ink,
-      fontFamily: ui.fontFamily,
-      fontSize: ui.size(16),
-      lineHeight: ui.size(24),
-      includeFontPadding: false,
+      ...ui.text(theme.ink, 16, 24),
       textAlignVertical: 'center',
       paddingHorizontal: 0,
       paddingVertical: 0
@@ -304,23 +278,15 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
       gap: 1
     },
     detailActionLabel: {
-      color: theme.muted,
-      fontFamily: ui.fontFamily,
+      ...ui.text(theme.muted, 12, 16),
       flexShrink: 1,
-      fontSize: ui.size(12),
-      fontWeight: '600',
-      includeFontPadding: false,
-      lineHeight: ui.size(16)
+      fontWeight: '600'
     },
     detailActionCount: {
-      color: theme.muted,
-      fontFamily: ui.fontFamily,
+      ...ui.text(theme.muted, 12, 16),
       flexShrink: 1,
-      fontSize: ui.size(12),
       fontWeight: '700',
-      includeFontPadding: false,
-      fontVariant: ['tabular-nums'],
-      lineHeight: ui.size(16)
+      fontVariant: ['tabular-nums']
     },
     topicPrimaryActionLabel: {
       color: theme.ink,
@@ -346,10 +312,7 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
       color: theme.primary,
       fontWeight: '700'
     },
-    noticeText: {
-      ...ui.text(theme.primary, 12),
-      fontWeight: '600'
-    },
+    noticeText: ui.weightedText('600', theme.primary, 12),
     topicOverflowMenu: {
       position: 'absolute',
       top: (NativeStatusBar.currentHeight ?? 0) + 64,
@@ -425,10 +388,8 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
     editHistoryEntries: { flexShrink: 1, gap: 3 },
     editHistoryAuthor: { color: theme.ink, fontWeight: '500' },
     editHistoryEntry: {
-      color: theme.muted,
-      fontFamily: ui.fontFamily,
-      fontVariant: ['tabular-nums'],
-      ...textSizeStyle(ui.size(13), ui.size(20))
+      ...ui.text(theme.muted, 13, 20),
+      fontVariant: ['tabular-nums']
     },
     pollTitle: {
       color: theme.ink,
@@ -456,8 +417,7 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
       borderColor: alphaColor(theme.ink, theme.dark ? 0.16 : 0.08),
       borderRadius: readerRadii.badge,
       borderWidth: StyleSheet.hairlineWidth,
-      ...ui.text(theme.muted, 12, 16),
-      fontWeight: '600',
+      ...ui.weightedText('600', theme.muted, 12, 16),
       paddingHorizontal: 7,
       paddingVertical: 3
     },
@@ -529,8 +489,7 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
       ...textSizeStyle(Math.round(14 * fontScale), Math.round(20 * fontScale))
     },
     pollOptionCount: {
-      ...ui.text(theme.muted, 12, 17),
-      fontWeight: '600',
+      ...ui.weightedText('600', theme.muted, 12, 17),
       textAlign: 'left',
       fontVariant: ['tabular-nums']
     },
@@ -577,30 +536,15 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
       paddingHorizontal: 9
     },
     nodeSeekStatText: {
-      color: theme.muted,
-      fontFamily: ui.fontFamily,
-      fontSize: ui.size(12),
-      fontWeight: '500',
-      includeFontPadding: false,
-      lineHeight: ui.size(17),
+      ...ui.weightedText('500', theme.muted, 12, 17),
       textAlignVertical: 'center'
     },
     nodeSeekStatLabel: {
-      color: theme.muted,
-      fontFamily: ui.fontFamily,
-      fontSize: ui.size(12),
-      fontWeight: '500',
-      includeFontPadding: false,
-      lineHeight: ui.size(17),
+      ...ui.weightedText('500', theme.muted, 12, 17),
       textAlignVertical: 'center'
     },
     nodeSeekStatValue: {
-      color: theme.ink,
-      fontFamily: ui.fontFamily,
-      fontSize: ui.size(12),
-      fontWeight: '700',
-      includeFontPadding: false,
-      lineHeight: ui.size(17),
+      ...ui.weightedText('700', theme.ink, 12, 17),
       fontVariant: ['tabular-nums'],
       textAlignVertical: 'center'
     },
@@ -625,22 +569,12 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
       height: 18
     },
     linuxDoReactionLabel: {
-      color: theme.muted,
-      fontFamily: ui.fontFamily,
-      fontSize: ui.size(11),
-      fontWeight: '600',
-      includeFontPadding: false,
-      lineHeight: ui.size(16),
+      ...ui.weightedText('600', theme.muted, 11, 16),
       maxWidth: 92,
       textAlignVertical: 'center'
     },
     linuxDoReactionCount: {
-      color: theme.ink,
-      fontFamily: ui.fontFamily,
-      fontSize: ui.size(12),
-      fontWeight: '700',
-      includeFontPadding: false,
-      lineHeight: ui.size(17),
+      ...ui.weightedText('700', theme.ink, 12, 17),
       fontVariant: ['tabular-nums'],
       textAlignVertical: 'center'
     },
@@ -662,12 +596,7 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
       paddingVertical: 0
     },
     topicStatusBadgeText: {
-      color: theme.primary,
-      fontFamily: ui.fontFamily,
-      fontSize: ui.size(12),
-      fontWeight: '600',
-      includeFontPadding: false,
-      lineHeight: ui.size(16),
+      ...ui.weightedText('600', theme.primary, 12, 16),
       textAlignVertical: 'center'
     },
     articleBody: {
@@ -714,14 +643,7 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
       flexDirection: 'row',
       gap: 4
     },
-    topicAcceptedAnswerToggleText: {
-      color: theme.primary,
-      fontFamily: ui.fontFamily,
-      fontSize: ui.size(12),
-      fontWeight: '600',
-      includeFontPadding: false,
-      lineHeight: ui.size(16)
-    },
+    topicAcceptedAnswerToggleText: ui.weightedText('600', theme.primary, 12, 16),
     topicAcceptedAnswerBody: {
       gap: 9,
       paddingHorizontal: 13,
@@ -738,10 +660,7 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
       minWidth: 0,
       gap: 1
     },
-    topicAcceptedAnswerAuthor: {
-      ...ui.text(theme.ink, 13, 18),
-      fontWeight: '600'
-    },
+    topicAcceptedAnswerAuthor: ui.weightedText('600', theme.ink, 13, 18),
     topicAcceptedAnswerTime: ui.text(theme.muted, 11, 15),
     topicAcceptedAnswerPreview: {
       maxHeight: 164,
@@ -757,10 +676,7 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
       paddingHorizontal: 1,
       paddingTop: 8
     },
-    topicAcceptedAnswerReadMoreText: {
-      ...ui.text(theme.primary, 13, 18),
-      fontWeight: '600'
-    },
+    topicAcceptedAnswerReadMoreText: ui.weightedText('600', theme.primary, 13, 18),
     replyComposerBottomSheetBackground: {
       backgroundColor: theme.surface,
       borderTopLeftRadius: readerRadii.sheet,
@@ -803,14 +719,7 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
       paddingHorizontal: 6,
       paddingVertical: 3
     },
-    replyOrderButtonText: {
-      color: theme.primary,
-      fontFamily: ui.fontFamily,
-      fontSize: ui.size(12),
-      fontWeight: '700',
-      includeFontPadding: false,
-      lineHeight: ui.size(16)
-    },
+    replyOrderButtonText: ui.weightedText('700', theme.primary, 12, 16),
     replyListItem: {
       alignSelf: 'center'
     },
@@ -824,11 +733,7 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
     },
     replyEndMarker: {
       alignSelf: 'center',
-      color: theme.muted,
-      fontFamily: ui.fontFamily,
-      fontSize: ui.size(12),
-      includeFontPadding: false,
-      lineHeight: ui.size(16),
+      ...ui.text(theme.muted, 12, 16),
       paddingBottom: 18,
       paddingHorizontal: 12,
       paddingTop: 26,
@@ -869,14 +774,7 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
       paddingLeft: 9,
       paddingVertical: 4
     },
-    replyAcceptedNoticeText: {
-      color: theme.primary,
-      fontFamily: ui.fontFamily,
-      fontSize: ui.size(12),
-      fontWeight: '700',
-      includeFontPadding: false,
-      lineHeight: ui.size(16)
-    },
+    replyAcceptedNoticeText: ui.weightedText('700', theme.primary, 12, 16),
 
     replySystemEvent: {
       paddingVertical: 12
@@ -906,8 +804,7 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
       paddingHorizontal: 0
     },
     replyFloorText: {
-      ...ui.text(theme.muted, 12, 16),
-      fontWeight: '600',
+      ...ui.weightedText('600', theme.muted, 12, 16),
       letterSpacing: 0,
       fontVariant: ['tabular-nums']
     },
@@ -932,12 +829,7 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
       borderColor: alphaColor(theme.primary, theme.dark ? 0.32 : 0.22),
       borderRadius: readerRadii.badge,
       borderWidth: StyleSheet.hairlineWidth,
-      color: theme.primary,
-      fontFamily: ui.fontFamily,
-      fontSize: ui.size(10),
-      fontWeight: '700',
-      includeFontPadding: false,
-      lineHeight: ui.size(14),
+      ...ui.weightedText('700', theme.primary, 10, 14),
       paddingHorizontal: 6,
       textAlignVertical: 'center'
     },
@@ -946,12 +838,7 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
       borderColor: alphaColor(theme.danger, theme.dark ? 0.36 : 0.26),
       borderRadius: readerRadii.badge,
       borderWidth: StyleSheet.hairlineWidth,
-      color: theme.danger,
-      fontFamily: ui.fontFamily,
-      fontSize: ui.size(10),
-      fontWeight: '700',
-      includeFontPadding: false,
-      lineHeight: ui.size(14),
+      ...ui.weightedText('700', theme.danger, 10, 14),
       paddingHorizontal: 6
     },
     replyTime: ui.text(theme.muted, 11, 15),
@@ -972,10 +859,7 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
       paddingHorizontal: 10,
       paddingVertical: 5
     },
-    replyTargetText: {
-      ...ui.text(linkColor, 12, 16),
-      fontWeight: '600'
-    },
+    replyTargetText: ui.weightedText('600', linkColor, 12, 16),
     replyBody: {
       paddingTop: 0
     },
@@ -1178,10 +1062,7 @@ export function createTopicStyles(theme: ReaderTheme, settings: ReaderStyleSetti
     topicAccessNoticeBadge: {
       marginBottom: 4
     },
-    topicAccessNoticeTitle: {
-      ...ui.text(theme.danger, 16, 22),
-      fontWeight: '700' as const
-    },
+    topicAccessNoticeTitle: ui.weightedText('700', theme.danger, 16, 22),
     topicAccessNoticeDetail: ui.text(theme.ink, 13, 20),
     replyNewBadge: {
       alignSelf: 'flex-start' as const,

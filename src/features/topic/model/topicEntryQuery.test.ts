@@ -133,6 +133,43 @@ describe('topic entry prefetch', () => {
     }
   });
 
+  it('checks the new route tree when aborting an abandoned read synchronously opens the next route', () => {
+    const client = createAppQueryClient();
+    const prefetch = createTopicEntryPrefetch(client);
+    const active = new Set<string>();
+    const signals: AbortSignal[] = [];
+    const readGateway = {
+      getReadPlan: () => plan,
+      getTopic: ({ signal }: { signal?: AbortSignal }) => {
+        if (!signal) throw new Error('Expected a cancellable read');
+        signals.push(signal);
+        return new Promise<never>((_, reject) =>
+          signal.addEventListener(
+            'abort',
+            () => {
+              if (signal === signals[0]) active.add('second');
+              reject(signal.reason);
+            },
+            { once: true }
+          )
+        );
+      }
+    };
+    try {
+      prefetch.start({ routeKey: 'first', topic, sessionEpochs, readGateway });
+      prefetch.start({ routeKey: 'second', topic: { ...topic, id: '456' }, sessionEpochs, readGateway });
+      prefetch.discardRemoved(
+        (key) => active.has(key),
+        () => new Set(active)
+      );
+      expect(signals.map((signal) => signal.aborted)).toEqual([true, false]);
+      prefetch.discardRemoved(() => false);
+      expect(signals[1].aborted).toBe(true);
+    } finally {
+      client.clear();
+    }
+  });
+
   it('aborts its transport only after the last staged entry for the same query leaves', async () => {
     const client = createAppQueryClient();
     const prefetch = createTopicEntryPrefetch(client);

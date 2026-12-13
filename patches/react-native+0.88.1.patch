@@ -1388,29 +1388,42 @@ index 66e6f24..35207a0 100644
    @OptIn(UnstableReactNativeAPI::class)
    fun getOrCreateSpannableForText(
 diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/internal/span/CustomLineHeightSpan.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/internal/span/CustomLineHeightSpan.kt
-index 5d30f85..5a06b24 100644
+index 5d30f85..533d3ef 100644
 --- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/internal/span/CustomLineHeightSpan.kt
 +++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/internal/span/CustomLineHeightSpan.kt
-@@ -8,7 +8,11 @@
+@@ -8,7 +8,12 @@
  package com.facebook.react.views.text.internal.span
  
  import android.graphics.Paint.FontMetricsInt
 +import android.text.Spanned
 +import android.text.TextPaint
++import android.text.TextUtils
  import android.text.style.LineHeightSpan
 +import android.text.style.MetricAffectingSpan
 +import android.text.style.ReplacementSpan
  import kotlin.math.ceil
  import kotlin.math.floor
  
-@@ -17,9 +21,57 @@ import kotlin.math.floor
+@@ -17,8 +22,63 @@ import kotlin.math.floor
   * LineHeightSpan.Standard which only effects space between the baselines of adjacent line boxes
   * (does not impact space before the first line or after the last).
   */
 -internal class CustomLineHeightSpan(height: Float) : LineHeightSpan, ReactSpan {
 +internal class CustomLineHeightSpan(height: Float) : LineHeightSpan.WithDensity, ReactSpan {
    val lineHeight: Int = ceil(height.toDouble()).toInt()
- 
++
++  private fun followsInlineView(text: Spanned, start: Int): Boolean {
++    val inline = TextInlineViewPlaceholderSpan::class.java
++    val recent = maxOf(0, start - 128)
++    val newline = if (text[start - 1] == '\n') start - 1 else TextUtils.lastIndexOf(text, '\n', recent, start - 1)
++    val paragraphStart = when {
++      newline >= 0 || recent == 0 -> newline + 1
++      text.nextSpanTransition(-1, start, inline) >= start -> return false
++      else -> TextUtils.lastIndexOf(text, '\n', recent - 1) + 1
++    }
++    return text.getSpans(paragraphStart, start, inline).any { text.getSpanStart(it) < start }
++  }
++
 +  override fun chooseHeight(
 +      text: CharSequence,
 +      start: Int,
@@ -1420,49 +1433,43 @@ index 5d30f85..5a06b24 100644
 +      fm: FontMetricsInt,
 +      paint: TextPaint,
 +  ) {
-+    if (text is Spanned && start < end) {
-+      val paragraphStart = text.lastIndexOf('\n', start - 1) + 1
-+      val followsInlineView = text.getSpans(paragraphStart, start, TextInlineViewPlaceholderSpan::class.java)
-+          .any { text.getSpanStart(it) < start }
-+      val containsReplacement = text.getSpans(start, end, ReplacementSpan::class.java)
-+          .any { text.getSpanStart(it) < end && text.getSpanEnd(it) > start }
-+      if (followsInlineView && !containsReplacement) {
-+        // StaticLayout can carry the attachment's ascent into later lines of the same
-+        // metric run. Recover this line's styled font metrics before applying leading.
-+        val runPaint = TextPaint()
-+        val runMetrics = FontMetricsInt()
-+        var runStart = start
-+        while (runStart < end) {
-+          val runEnd = text.nextSpanTransition(runStart, end, MetricAffectingSpan::class.java)
-+          runPaint.set(paint)
-+          for (span in text.getSpans(runStart, runEnd, MetricAffectingSpan::class.java)) {
-+            if (text.getSpanStart(span) < runEnd && text.getSpanEnd(span) > runStart) {
-+              span.updateMeasureState(runPaint)
-+            }
++    if (text is Spanned && start > 0 && start < end && followsInlineView(text, start) &&
++        text.getSpans(start, end, ReplacementSpan::class.java)
++            .none { text.getSpanStart(it) < end && text.getSpanEnd(it) > start }) {
++      // StaticLayout can carry the attachment's ascent into later lines of the same
++      // metric run. Recover this line's styled font metrics before applying leading.
++      val runPaint = TextPaint()
++      val runMetrics = FontMetricsInt()
++      var runStart = start
++      while (runStart < end) {
++        val runEnd = text.nextSpanTransition(runStart, end, MetricAffectingSpan::class.java)
++        runPaint.set(paint)
++        for (span in text.getSpans(runStart, runEnd, MetricAffectingSpan::class.java)) {
++          if (text.getSpanStart(span) < runEnd && text.getSpanEnd(span) > runStart) {
++            span.updateMeasureState(runPaint)
 +          }
-+          runPaint.getFontMetricsInt(runMetrics)
-+          if (runStart == start) {
-+            fm.top = runMetrics.top
-+            fm.ascent = runMetrics.ascent
-+            fm.descent = runMetrics.descent
-+            fm.bottom = runMetrics.bottom
-+          } else {
-+            fm.top = minOf(fm.top, runMetrics.top)
-+            fm.ascent = minOf(fm.ascent, runMetrics.ascent)
-+            fm.descent = maxOf(fm.descent, runMetrics.descent)
-+            fm.bottom = maxOf(fm.bottom, runMetrics.bottom)
-+          }
-+          runStart = runEnd
 +        }
++        runPaint.getFontMetricsInt(runMetrics)
++        if (runStart == start) {
++          fm.top = runMetrics.top
++          fm.ascent = runMetrics.ascent
++          fm.descent = runMetrics.descent
++          fm.bottom = runMetrics.bottom
++        } else {
++          fm.top = minOf(fm.top, runMetrics.top)
++          fm.ascent = minOf(fm.ascent, runMetrics.ascent)
++          fm.descent = maxOf(fm.descent, runMetrics.descent)
++          fm.bottom = maxOf(fm.bottom, runMetrics.bottom)
++        }
++        runStart = runEnd
 +      }
 +    }
 +    chooseHeight(text, start, end, spanstartv, v, fm)
 +  }
-+
+ 
    override fun chooseHeight(
        text: CharSequence,
-       start: Int,
-@@ -38,7 +90,19 @@ internal class CustomLineHeightSpan(height: Float) : LineHeightSpan, ReactSpan {
+@@ -38,7 +98,19 @@ internal class CustomLineHeightSpan(height: Float) : LineHeightSpan, ReactSpan {
      // if line-fit-edge is not leading and this is not the root inline box, if the half-leading is
      // positive, treat it as zero. The layout bounds exactly encloses this effective A′ and D′.
  

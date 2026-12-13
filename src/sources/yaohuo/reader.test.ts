@@ -18,6 +18,17 @@ import { parseHtml } from '@/domain/forum/html';
 import { FORUM_BOUNDED_INLINE_IMAGE_ATTRIBUTE } from '@/domain/forum/forumContentMedia';
 import type { ReplyOrder, ReplyWindowPosition, Topic } from '@/domain/forum/models';
 
+function readFirstReplyWindow(response: Response, order: ReplyOrder, replyCount: number) {
+  return getYaohuoRepliesDirect({
+    id: '1570569',
+    categoryId: '177',
+    order,
+    position: { kind: 'start' },
+    replyCount,
+    yaohuoFetcher: vi.fn(async () => response)
+  });
+}
+
 function parseReplies(html: string, options?: Parameters<typeof parseYaohuoRepliesDocument>[1]) {
   return parseYaohuoRepliesDocument(parseHtml(html), options);
 }
@@ -1859,14 +1870,7 @@ describe('Android direct yaohuo API', () => {
       value: 'https://www.yaohuo.me/bbs/book_re.aspx?id=1570569&classid=177&tofloor=1'
     });
 
-    const result = await getYaohuoRepliesDirect({
-      id: '1570569',
-      categoryId: '177',
-      order: 'oldest',
-      position: { kind: 'start' },
-      replyCount: 8,
-      yaohuoFetcher: vi.fn(async () => response)
-    });
+    const result = await readFirstReplyWindow(response, 'oldest', 8);
 
     expect(result.items.map((reply) => reply.floor)).toEqual([2, 3, 4, 5, 6, 7, 8]);
     expect(result).toMatchObject({
@@ -1891,14 +1895,7 @@ describe('Android direct yaohuo API', () => {
       value: 'https://www.yaohuo.me/bbs/book_re.aspx?id=1570569&classid=177&tofloor=1'
     });
 
-    const result = await getYaohuoRepliesDirect({
-      id: '1570569',
-      categoryId: '177',
-      order: 'oldest',
-      position: { kind: 'start' },
-      replyCount: 3,
-      yaohuoFetcher: vi.fn(async () => response)
-    });
+    const result = await readFirstReplyWindow(response, 'oldest', 3);
 
     expect(result.items.map(({ floor, contentHtml }) => ({ floor, contentHtml }))).toEqual([
       { floor: 1, contentHtml: 'first' },
@@ -1934,16 +1931,12 @@ describe('Android direct yaohuo API', () => {
       value: 'https://www.yaohuo.me/bbs/book_re.aspx?id=1570569&classid=177&tofloor=1'
     });
 
-    await expect(
-      getYaohuoRepliesDirect({
-        id: '1570569',
-        categoryId: '177',
-        order: 'oldest',
-        position: { kind: 'start' },
-        replyCount: 0,
-        yaohuoFetcher: vi.fn(async () => response)
-      })
-    ).resolves.toMatchObject({ items: [], completeness: 'complete', hasMore: false, nextPage: null });
+    await expect(readFirstReplyWindow(response, 'oldest', 0)).resolves.toMatchObject({
+      items: [],
+      completeness: 'complete',
+      hasMore: false,
+      nextPage: null
+    });
   });
 
   it('rejects an explicit wrong 妖火 topic identity before projecting replies', async () => {
@@ -1955,16 +1948,7 @@ describe('Android direct yaohuo API', () => {
       value: 'https://www.yaohuo.me/bbs/book_re.aspx?id=9999999&classid=177&page=1'
     });
 
-    await expect(
-      getYaohuoRepliesDirect({
-        id: '1570569',
-        categoryId: '177',
-        order: 'newest',
-        position: { kind: 'start' },
-        replyCount: 1,
-        yaohuoFetcher: vi.fn(async () => response)
-      })
-    ).rejects.toThrow('主题身份不一致');
+    await expect(readFirstReplyWindow(response, 'newest', 1)).rejects.toThrow('主题身份不一致');
   });
 
   it('renders the confirmed newest 妖火 page when the reply hint becomes stale', async () => {
@@ -1979,14 +1963,7 @@ describe('Android direct yaohuo API', () => {
       value: 'https://www.yaohuo.me/bbs/book_re.aspx?id=1570569&classid=177&tofloor=7'
     });
 
-    const result = await getYaohuoRepliesDirect({
-      id: '1570569',
-      categoryId: '177',
-      order: 'newest',
-      position: { kind: 'start' },
-      replyCount: 7,
-      yaohuoFetcher: vi.fn(async () => response)
-    });
+    const result = await readFirstReplyWindow(response, 'newest', 7);
 
     expect(result.items.map((reply) => reply.floor)).toEqual([8, 7, 6, 5, 4, 3, 2]);
     expect(result).toMatchObject({
@@ -2010,14 +1987,7 @@ describe('Android direct yaohuo API', () => {
       value: 'https://www.yaohuo.me/bbs/book_re.aspx?id=1570569&classid=177&page=1'
     });
 
-    const result = await getYaohuoRepliesDirect({
-      id: '1570569',
-      categoryId: '177',
-      order: 'newest',
-      position: { kind: 'start' },
-      replyCount: 0,
-      yaohuoFetcher: vi.fn(async () => response)
-    });
+    const result = await readFirstReplyWindow(response, 'newest', 0);
 
     expect(result.items).toEqual([expect.objectContaining({ contentHtml: 'still readable', floor: 8 })]);
     expect(result).toMatchObject({ currentPage: 1, completeness: 'complete', totalCount: 8 });
@@ -2029,14 +1999,7 @@ describe('Android direct yaohuo API', () => {
       value: 'https://www.yaohuo.me/bbs/book_re.aspx?id=1570569&classid=177&tofloor=1'
     });
 
-    const error = await getYaohuoRepliesDirect({
-      id: '1570569',
-      categoryId: '177',
-      order: 'oldest',
-      position: { kind: 'start' },
-      replyCount: 8,
-      yaohuoFetcher: vi.fn(async () => response)
-    }).then(
+    const error = await readFirstReplyWindow(response, 'oldest', 8).then(
       () => null,
       (reason: unknown) => reason
     );

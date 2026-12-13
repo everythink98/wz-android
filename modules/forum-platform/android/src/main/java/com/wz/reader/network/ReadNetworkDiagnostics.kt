@@ -65,11 +65,18 @@ internal data class RequestDiagnosticTag(val appSessionId: String, val traceId: 
   fun fields(): Map<String, Any> = mapOf("appSessionId" to appSessionId, "traceId" to traceId, "requestId" to requestId)
 }
 
+private object DiagnosticIds {
+  val session = Regex("session-[a-z0-9]{1,16}-[a-z0-9]{1,16}")
+  val trace = Regex("trace-[1-9][0-9]{0,9}")
+  val request = Regex("request-[1-9][0-9]{0,9}")
+  val media = Regex("media-[1-9][0-9]{0,9}")
+}
+
 internal fun requestDiagnosticTag(request: Request): RequestDiagnosticTag? {
   request.tag(RequestDiagnosticTag::class.java)?.let { return it }
-  val session = request.header("X-WZ-Diagnostic-Session")?.takeIf { it.matches(Regex("session-[a-z0-9]{1,16}-[a-z0-9]{1,16}")) } ?: return null
-  val trace = request.header("X-WZ-Diagnostic-Trace")?.takeIf { it.matches(Regex("trace-[1-9][0-9]{0,9}")) } ?: return null
-  val requestId = request.header("X-WZ-Diagnostic-Request")?.takeIf { it.matches(Regex("request-[1-9][0-9]{0,9}")) } ?: return null
+  val session = request.header("X-WZ-Diagnostic-Session")?.takeIf(DiagnosticIds.session::matches) ?: return null
+  val trace = request.header("X-WZ-Diagnostic-Trace")?.takeIf(DiagnosticIds.trace::matches) ?: return null
+  val requestId = request.header("X-WZ-Diagnostic-Request")?.takeIf(DiagnosticIds.request::matches) ?: return null
   return RequestDiagnosticTag(session, trace, requestId)
 }
 
@@ -157,9 +164,9 @@ internal data class ImageDiagnosticTag(
 internal fun imageDiagnosticRequest(request: Request, imageLane: Boolean): Request {
   val metadata = request.tag(ImageDiagnosticTag::class.java)
   val tag = ImageDiagnosticTag(
-    (metadata?.traceId ?: request.header("X-WZ-Image-Trace"))?.takeIf { it.matches(Regex("trace-[1-9][0-9]{0,9}")) },
-    (metadata?.mediaRef ?: request.header("X-WZ-Image-Ref"))?.takeIf { it.matches(Regex("media-[1-9][0-9]{0,9}")) },
-    (metadata?.sessionId ?: request.header("X-WZ-Image-Session"))?.takeIf { it.matches(Regex("session-[a-z0-9]{1,16}-[a-z0-9]{1,16}")) },
+    (metadata?.traceId ?: request.header("X-WZ-Image-Trace"))?.takeIf(DiagnosticIds.trace::matches),
+    (metadata?.mediaRef ?: request.header("X-WZ-Image-Ref"))?.takeIf(DiagnosticIds.media::matches),
+    (metadata?.sessionId ?: request.header("X-WZ-Image-Session"))?.takeIf(DiagnosticIds.session::matches),
     when (request.tag(ImageRequestPurpose::class.java)) {
       ImageRequestPurpose.SVG_PROBE -> "svg-probe"
       ImageRequestPurpose.IMAGE_SAVE -> "save-image"

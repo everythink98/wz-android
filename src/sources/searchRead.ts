@@ -14,7 +14,7 @@ import {
   type SourceSearchFilter
 } from '@/domain/forum/searchFilters';
 import type { Category, LinuxDoSearchContinuation, SearchResponse, Source } from '@/domain/forum/models';
-import type { Fetcher } from '@/platform/network/request';
+import type { RequestOptions } from '@/platform/network/request';
 import {
   annotateSourceDiagnosticSummary,
   copySourceDiagnosticSummary,
@@ -59,7 +59,7 @@ export async function searchTopics({
   filter,
   signal,
   timeoutMs
-}: {
+}: RequestOptions & {
   source: Source;
   query: string;
   limit?: number;
@@ -68,14 +68,11 @@ export async function searchTopics({
   cursor?: string;
   yaohuoScope?: string;
   categories?: Category[];
-  fetcher?: Fetcher;
   nodeSeekAuthenticated?: boolean;
   nodeSeekUserAgent?: string;
   discourseAuth?: LinuxDoReadAuth;
   sort?: SearchSort;
   filter?: SourceSearchFilter;
-  signal?: AbortSignal;
-  timeoutMs?: number;
 }): Promise<SearchResponse> {
   const expression = parseSearchExpression(query);
   const { adapterQuery } = expression;

@@ -5,6 +5,21 @@ import org.junit.Test
 
 class ForumReplacementRangeMatcherTest {
   @Test
+  fun `equal and shorter text still fail closed above the replacement state limit`() {
+    var end = 0
+    val ranges = List(12) { bit ->
+      val start = end
+      end += 1 shl bit
+      ForumRemovedTextRange(start, end)
+    }
+    val text = "x".repeat(end)
+    assertEquals(ForumReplacementRangeMatch.Unique(emptyList()), matchForumReplacementRanges(text, ranges, text))
+    val more = ranges + ForumRemovedTextRange(end, end + 1)
+    assertEquals(ForumReplacementRangeMatch.NoMatch, matchForumReplacementRanges(text + "x", more, text + "x"))
+    assertEquals(ForumReplacementRangeMatch.NoMatch, matchForumReplacementRanges(text + "xx", more, text + "x"))
+  }
+
+  @Test
   fun `plain text must match exactly and equal text cannot excuse overlapping spans`() {
     assertEquals(ForumReplacementRangeMatch.Unique(emptyList()), matchForumReplacementRanges("a", emptyList(), "a"))
     assertEquals(ForumReplacementRangeMatch.NoMatch, matchForumReplacementRanges("a", emptyList(), "b"))

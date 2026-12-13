@@ -161,8 +161,60 @@ function seedNodeSeekAccount(id = '42', username = 'alice') {
   });
 }
 
+const loginOrigins = {
+  linuxdo: 'https://linux.do',
+  nodeseek: 'https://www.nodeseek.com',
+  yaohuo: 'https://www.yaohuo.me'
+};
+
+type LoginSite = keyof typeof loginOrigins;
+type LoginFixture = Awaited<ReturnType<typeof renderUnifiedRuntime>>;
+
+function openFixtureLogin(runtime: LoginFixture['runtime'], site: LoginSite) {
+  return act(async () => {
+    await runtime().center.handleAccountCenterCommand({ type: 'open-login', site });
+  });
+}
+
+function sendCaptchaToken(site: LoginSite, nonce: string, token: string) {
+  const popup = site === 'linuxdo';
+  return act(async () => {
+    emitWebViewMessage(popup ? 'popup-stage1-webview-hcaptcha' : 'inline-turnstile-webview', loginOrigins[site], {
+      type: 'stage1-token',
+      site,
+      provider: popup ? 'hcaptcha' : 'turnstile',
+      nonce,
+      token,
+      obtainedAt: Date.now()
+    });
+  });
+}
+
+function waitForCleanSubmit(view: LoginFixture['view']) {
+  return waitFor(() =>
+    expect(view.getByTestId('stage2-clean-submit-webview', { includeHiddenElements: true })).toBeTruthy()
+  );
+}
+
+function sendSubmitReady(site: LoginSite, attemptId: string) {
+  return act(async () => {
+    emitWebViewMessage('stage2-clean-submit-webview', loginOrigins[site], { type: 'stage2-ready', site, attemptId });
+  });
+}
+
+function sendSubmitResult(site: LoginSite, attemptId: string, result: Record<string, unknown>) {
+  return act(async () => {
+    emitWebViewMessage('stage2-clean-submit-webview', loginOrigins[site], {
+      type: 'stage2-result',
+      site,
+      attemptId,
+      ...result
+    });
+  });
+}
+
 async function reportLinuxDoLoginPage(
-  view: Awaited<ReturnType<typeof renderUnifiedRuntime>>['view'],
+  view: LoginFixture['view'],
   path: string,
   status: 'logged-in' | 'logged-out',
   hasSessionInitialization = false,
@@ -203,11 +255,7 @@ type HarnessProps = {
   webViewBlockMessage?: string;
 };
 
-async function renderUnifiedRuntime(
-  site: 'linuxdo' | 'nodeseek' | 'yaohuo',
-  fetcher: Fetcher,
-  initialProps: HarnessProps = {}
-) {
+async function renderUnifiedRuntime(site: LoginSite, fetcher: Fetcher, initialProps: HarnessProps = {}) {
   const notify = jest.fn();
   let runtime!: ReturnType<typeof useAccountRuntime>;
   const enabledSources = initialProps.enabledSources ?? [site];
@@ -313,9 +361,7 @@ describe('linux.do login close and cookie handoff', () => {
       barrier.mockImplementation(async (blocked, reason) => {
         if (!blocked && reason === 'surface-close') mountedAtRelease(mockMountedWebViews.has('login-webview'));
       });
-      await act(async () => {
-        await runtime().center.handleAccountCenterCommand({ type: 'open-login', site: 'yaohuo' });
-      });
+      await openFixtureLogin(runtime, 'yaohuo');
       await waitFor(() => expect(mountedAtRelease).toHaveBeenCalledWith(false));
       expect(mountedAtRelease).not.toHaveBeenCalledWith(true);
     } finally {
@@ -663,16 +709,7 @@ describe('UnifiedLoginModal Section 8.2 #4: inline Turnstile zero auto-submit & 
 
       // Inline Turnstile completes on its own -> MUST NOT mount Stage 2 or send any POST!
       const nonce = extractStage1Nonce('inline-turnstile-webview');
-      await act(async () => {
-        emitWebViewMessage('inline-turnstile-webview', 'https://www.nodeseek.com', {
-          type: 'stage1-token',
-          site: 'nodeseek',
-          provider: 'turnstile',
-          nonce,
-          token: 'turnstile-tok-123',
-          obtainedAt: Date.now()
-        });
-      });
+      await sendCaptchaToken('nodeseek', nonce, 'turnstile-tok-123');
 
       expect(mockStage2MountCount).toBe(0);
       expect(mockStage2InjectedScripts).toHaveLength(0);
@@ -682,19 +719,11 @@ describe('UnifiedLoginModal Section 8.2 #4: inline Turnstile zero auto-submit & 
       // Explicit user click on 登录 -> Stage 1 unmounts FIRST, then Stage 2 mounts & executes once.
       await fireEvent.press(view.getByTestId('custom-login-submit-button'));
       await waitFor(() => expect(view.queryByTestId('inline-turnstile-webview')).toBeNull());
-      await waitFor(() =>
-        expect(view.getByTestId('stage2-clean-submit-webview', { includeHiddenElements: true })).toBeTruthy()
-      );
+      await waitForCleanSubmit(view);
       expect(mockStage2MountCount).toBe(1);
 
       const attemptId = extractStage2AttemptId();
-      await act(async () => {
-        emitWebViewMessage('stage2-clean-submit-webview', 'https://www.nodeseek.com', {
-          type: 'stage2-ready',
-          site: 'nodeseek',
-          attemptId
-        });
-      });
+      await sendSubmitReady('nodeseek', attemptId);
       expect(mockStage2InjectedScripts).toHaveLength(1);
       expect(mockStage2InjectedScripts[0]).toContain('/api/account/signIn');
     } finally {
@@ -785,17 +814,9 @@ describe('UnifiedLoginModal Section 8.2 #4: inline Turnstile zero auto-submit & 
       // Stage 1 unmounted, UI shows exact waiting copy, Stage 2 executes GET -> POST /waplogin.aspx.
       await waitFor(() => expect(view.queryByTestId('popup-stage1-webview-aliyun')).toBeNull());
       expect(view.getByText('已取得验证参数，正在等待站点确认…')).toBeTruthy();
-      await waitFor(() =>
-        expect(view.getByTestId('stage2-clean-submit-webview', { includeHiddenElements: true })).toBeTruthy()
-      );
+      await waitForCleanSubmit(view);
       const attemptId = extractStage2AttemptId();
-      await act(async () => {
-        emitWebViewMessage('stage2-clean-submit-webview', 'https://www.yaohuo.me', {
-          type: 'stage2-ready',
-          site: 'yaohuo',
-          attemptId
-        });
-      });
+      await sendSubmitReady('yaohuo', attemptId);
       expect(mockStage2InjectedScripts).toHaveLength(1);
       expect(mockStage2InjectedScripts[0]).toContain('/waplogin.aspx');
     } finally {
@@ -821,16 +842,7 @@ describe('UnifiedLoginModal Section 8.2 #4: inline Turnstile zero auto-submit & 
 
       // Cloudflare Turnstile ready NEVER auto-submits.
       const cfNonce = extractStage1Nonce('inline-turnstile-webview');
-      await act(async () => {
-        emitWebViewMessage('inline-turnstile-webview', 'https://www.yaohuo.me', {
-          type: 'stage1-token',
-          site: 'yaohuo',
-          provider: 'turnstile',
-          nonce: cfNonce,
-          token: 'yh-cf-tok',
-          obtainedAt: Date.now()
-        });
-      });
+      await sendCaptchaToken('yaohuo', cfNonce, 'yh-cf-tok');
       expect(mockStage2MountCount).toBe(0);
       expect(mockStage2InjectedScripts).toHaveLength(0);
 
@@ -861,17 +873,9 @@ describe('UnifiedLoginModal Section 8.2 #4: inline Turnstile zero auto-submit & 
         });
       });
       await waitFor(() => expect(view.queryByTestId('popup-stage1-webview-engagelab')).toBeNull());
-      await waitFor(() =>
-        expect(view.getByTestId('stage2-clean-submit-webview', { includeHiddenElements: true })).toBeTruthy()
-      );
+      await waitForCleanSubmit(view);
       const attemptId = extractStage2AttemptId();
-      await act(async () => {
-        emitWebViewMessage('stage2-clean-submit-webview', 'https://www.yaohuo.me', {
-          type: 'stage2-ready',
-          site: 'yaohuo',
-          attemptId
-        });
-      });
+      await sendSubmitReady('yaohuo', attemptId);
       expect(mockStage2InjectedScripts).toHaveLength(1);
       expect(mockStage2InjectedScripts[0]).toContain('elLotNumber');
     } finally {
@@ -880,20 +884,12 @@ describe('UnifiedLoginModal Section 8.2 #4: inline Turnstile zero auto-submit & 
   });
 });
 
-async function submitFixtureLogin(
-  site: 'linuxdo' | 'nodeseek' | 'yaohuo',
-  ui: Awaited<ReturnType<typeof renderUnifiedRuntime>>,
-  account = 'alice'
-) {
+async function submitFixtureLogin(site: LoginSite, ui: LoginFixture, account = 'alice') {
   await act(async () => ui.runtime().center.handleAccountCenterCommand({ type: 'open-login', site }));
   return submitFixtureCredentials(site, ui.view, account);
 }
 
-async function submitFixtureCredentials(
-  site: 'linuxdo' | 'nodeseek' | 'yaohuo',
-  view: Awaited<ReturnType<typeof renderUnifiedRuntime>>['view'],
-  account: string
-) {
+async function submitFixtureCredentials(site: LoginSite, view: LoginFixture['view'], account: string) {
   const origin = new URL(LOGIN_FORM_ADAPTERS[site].loginUrl).origin;
   await fireEvent.changeText(await view.findByTestId('custom-login-account-input'), account);
   await fireEvent.changeText(view.getByTestId('custom-login-secret-input'), 'fixture');
@@ -1534,9 +1530,7 @@ describe('Account center logout', () => {
     });
     const { view, runtime } = await renderUnifiedRuntime('linuxdo', fetcher);
     try {
-      await act(async () => {
-        await runtime().center.handleAccountCenterCommand({ type: 'open-login', site: 'linuxdo' });
-      });
+      await openFixtureLogin(runtime, 'linuxdo');
       await waitFor(() => expect(view.getByTestId('custom-login-form-view')).toBeTruthy());
       fetcher.mockClear();
       await fireEvent.press(view.getByTestId('unified-login-close'));
@@ -1622,9 +1616,7 @@ describe('Account center logout', () => {
         expect(clear).not.toHaveBeenCalled();
         const submissions = mockStage2MountCount;
         if (openLogin) {
-          await act(async () => {
-            await runtime().center.handleAccountCenterCommand({ type: 'open-login', site: 'nodeseek' });
-          });
+          await openFixtureLogin(runtime, 'nodeseek');
           await waitFor(() => expect(view.getByTestId('custom-login-form-view')).toBeTruthy());
         }
         fetcher.mockImplementation(
@@ -1777,29 +1769,15 @@ describe('UnifiedLoginModal Section 8.2 #5: account switch & baseline recovery c
       await fireEvent.changeText(view.getByTestId('custom-login-account-input'), '42');
       await fireEvent.changeText(view.getByTestId('custom-login-secret-input'), 'password-fixture');
       const nonce = extractStage1Nonce('inline-turnstile-webview');
-      await act(async () => {
-        emitWebViewMessage('inline-turnstile-webview', 'https://www.yaohuo.me', {
-          type: 'stage1-token',
-          site: 'yaohuo',
-          provider: 'turnstile',
-          nonce,
-          token: 'captcha-fixture',
-          obtainedAt: Date.now()
-        });
-      });
+      await sendCaptchaToken('yaohuo', nonce, 'captcha-fixture');
       await fireEvent.press(view.getByTestId('custom-login-submit-button'));
       const attemptId = extractStage2AttemptId();
       fetcher.mockClear().mockReturnValue(probe.promise);
-      await act(async () => {
-        emitWebViewMessage('stage2-clean-submit-webview', 'https://www.yaohuo.me', {
-          type: 'stage2-result',
-          site: 'yaohuo',
-          attemptId,
-          outcome: 'redirect-legacy',
-          reason: 'yaohuo-risk',
-          writeSent: true,
-          status: 200
-        });
+      await sendSubmitResult('yaohuo', attemptId, {
+        outcome: 'redirect-legacy',
+        reason: 'yaohuo-risk',
+        writeSent: true,
+        status: 200
       });
 
       await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
@@ -1830,9 +1808,7 @@ describe('UnifiedLoginModal Section 8.2 #5: account switch & baseline recovery c
     try {
       expect(runtime().read.accountSessionViewModels.nodeseek.currentUser?.username).toBe('alice');
 
-      await act(async () => {
-        await runtime().center.handleAccountCenterCommand({ type: 'open-login', site: 'nodeseek' });
-      });
+      await openFixtureLogin(runtime, 'nodeseek');
       await waitFor(() => expect(view.getByTestId('inline-turnstile-webview')).toBeTruthy());
 
       // Simulate an intermediate reconcile or snapshot refresh writing B into query cache before Stage 2 finishes,
@@ -1845,30 +1821,11 @@ describe('UnifiedLoginModal Section 8.2 #5: account switch & baseline recovery c
       await fireEvent.changeText(view.getByTestId('custom-login-account-input'), 'bob');
       await fireEvent.changeText(view.getByTestId('custom-login-secret-input'), 'bob-secret');
       const nonce = extractStage1Nonce('inline-turnstile-webview');
-      await act(async () => {
-        emitWebViewMessage('inline-turnstile-webview', 'https://www.nodeseek.com', {
-          type: 'stage1-token',
-          site: 'nodeseek',
-          provider: 'turnstile',
-          nonce,
-          token: 'tok-switch',
-          obtainedAt: Date.now()
-        });
-      });
+      await sendCaptchaToken('nodeseek', nonce, 'tok-switch');
       await fireEvent.press(view.getByTestId('custom-login-submit-button'));
-      await waitFor(() =>
-        expect(view.getByTestId('stage2-clean-submit-webview', { includeHiddenElements: true })).toBeTruthy()
-      );
+      await waitForCleanSubmit(view);
       const attemptId = extractStage2AttemptId();
-      await act(async () => {
-        emitWebViewMessage('stage2-clean-submit-webview', 'https://www.nodeseek.com', {
-          type: 'stage2-result',
-          site: 'nodeseek',
-          attemptId,
-          outcome: 'credential-submit',
-          writeSent: true
-        });
-      });
+      await sendSubmitResult('nodeseek', attemptId, { outcome: 'credential-submit', writeSent: true });
 
       // Modal closes cleanly and confirms switch to bob despite reconcile returning 'same'.
       await waitFor(() => expect(view.queryByTestId('unified-login-header')).toBeNull());
@@ -1887,39 +1844,17 @@ describe('UnifiedLoginModal Section 8.2 #5: account switch & baseline recovery c
 
     const { view, runtime, notify } = await renderUnifiedRuntime('nodeseek', fetcher);
     try {
-      await act(async () => {
-        await runtime().center.handleAccountCenterCommand({ type: 'open-login', site: 'nodeseek' });
-      });
+      await openFixtureLogin(runtime, 'nodeseek');
       await waitFor(() => expect(view.getByTestId('inline-turnstile-webview')).toBeTruthy());
 
       await fireEvent.changeText(view.getByTestId('custom-login-account-input'), 'bob');
       await fireEvent.changeText(view.getByTestId('custom-login-secret-input'), 'bob-secret');
       const nonce = extractStage1Nonce('inline-turnstile-webview');
-      await act(async () => {
-        emitWebViewMessage('inline-turnstile-webview', 'https://www.nodeseek.com', {
-          type: 'stage1-token',
-          site: 'nodeseek',
-          provider: 'turnstile',
-          nonce,
-          token: 'tok-uncertain',
-          obtainedAt: Date.now()
-        });
-      });
+      await sendCaptchaToken('nodeseek', nonce, 'tok-uncertain');
       await fireEvent.press(view.getByTestId('custom-login-submit-button'));
-      await waitFor(() =>
-        expect(view.getByTestId('stage2-clean-submit-webview', { includeHiddenElements: true })).toBeTruthy()
-      );
+      await waitForCleanSubmit(view);
       const attemptId = extractStage2AttemptId();
-      await act(async () => {
-        emitWebViewMessage('stage2-clean-submit-webview', 'https://www.nodeseek.com', {
-          type: 'stage2-result',
-          site: 'nodeseek',
-          attemptId,
-          outcome: 'uncertain',
-          writeSent: true,
-          reason: 'timeout'
-        });
-      });
+      await sendSubmitResult('nodeseek', attemptId, { outcome: 'uncertain', writeSent: true, reason: 'timeout' });
 
       // Must NOT retry write, must NOT close modal, must show actual read @alice.
       await waitFor(() => expect(view.getByTestId('custom-login-notice')).toBeTruthy());
@@ -1985,19 +1920,9 @@ describe('UnifiedLoginModal Section 8.2 #5: account switch & baseline recovery c
       });
       try {
         expect(settled).toHaveBeenCalledTimes(1);
-        await waitFor(() =>
-          expect(view.getByTestId('stage2-clean-submit-webview', { includeHiddenElements: true })).toBeTruthy()
-        );
+        await waitForCleanSubmit(view);
         const attemptId = extractStage2AttemptId();
-        await act(async () => {
-          emitWebViewMessage('stage2-clean-submit-webview', 'https://linux.do', {
-            type: 'stage2-result',
-            site: 'linuxdo',
-            attemptId,
-            outcome: 'otp-redirected',
-            writeSent: true
-          });
-        });
+        await sendSubmitResult('linuxdo', attemptId, { outcome: 'otp-redirected', writeSent: true });
 
         // Unknown baseline + otp-redirected -> ambiguous-baseline-account (stays open showing actual @carol).
         await waitFor(() => expect(view.getByTestId('ambiguous-baseline-banner')).toBeTruthy());
@@ -2079,19 +2004,9 @@ describe('UnifiedLoginModal Section 8.2 #5: account switch & baseline recovery c
     });
 
     try {
-      await waitFor(() =>
-        expect(view.getByTestId('stage2-clean-submit-webview', { includeHiddenElements: true })).toBeTruthy()
-      );
+      await waitForCleanSubmit(view);
       const attemptId = extractStage2AttemptId();
-      await act(async () => {
-        emitWebViewMessage('stage2-clean-submit-webview', 'https://linux.do', {
-          type: 'stage2-result',
-          site: 'linuxdo',
-          attemptId,
-          outcome: 'otp-redirected',
-          writeSent: true
-        });
-      });
+      await sendSubmitResult('linuxdo', attemptId, { outcome: 'otp-redirected', writeSent: true });
 
       // Baseline recovered as confirmed A (alice); otp-redirected has no target identity -> still-previous-account!
       await waitFor(() => expect(view.getByTestId('custom-login-notice')).toBeTruthy());
@@ -2110,9 +2025,7 @@ describe('UnifiedLoginModal Section 8.2 #6: slow-start OTP preparation gate, coe
     const openBrowserUrl = jest.fn(async (_url: string) => ({ type: 'opened' }));
     const { view, runtime } = await renderUnifiedRuntime('linuxdo', async () => Response.json({}), { openBrowserUrl });
     try {
-      await act(async () => {
-        await runtime().center.handleAccountCenterCommand({ type: 'open-login', site: 'linuxdo' });
-      });
+      await openFixtureLogin(runtime, 'linuxdo');
       await waitFor(() => expect(view.getByTestId('login-method-browser-otp')).toBeTruthy());
       await fireEvent.press(view.getByTestId('login-method-browser-otp'));
       await fireEvent.press(view.getByTestId('login-method-browser-otp'));
@@ -2305,31 +2218,15 @@ describe('UnifiedLoginModal Section 8.2 #6: slow-start OTP preparation gate, coe
       });
 
       // Stage 2 mounts ONCE and injects EXACTLY 1 OTP redemption script.
-      await waitFor(() =>
-        expect(view.getByTestId('stage2-clean-submit-webview', { includeHiddenElements: true })).toBeTruthy()
-      );
+      await waitForCleanSubmit(view);
       expect(mockStage2MountCount).toBe(1);
       const attemptId = extractStage2AttemptId();
-      await act(async () => {
-        emitWebViewMessage('stage2-clean-submit-webview', 'https://linux.do', {
-          type: 'stage2-ready',
-          site: 'linuxdo',
-          attemptId
-        });
-      });
+      await sendSubmitReady('linuxdo', attemptId);
       expect(mockStage2InjectedScripts).toHaveLength(1);
       expect(mockStage2InjectedScripts[0]).toContain(`/session/otp/`);
 
       // Stage 2 receives opaqueredirect -> session_init (_rt) -> unmount -> handoff -> reconcile -> confirmed switch!
-      await act(async () => {
-        emitWebViewMessage('stage2-clean-submit-webview', 'https://linux.do', {
-          type: 'stage2-result',
-          site: 'linuxdo',
-          attemptId,
-          outcome: 'otp-redirected',
-          writeSent: true
-        });
-      });
+      await sendSubmitResult('linuxdo', attemptId, { outcome: 'otp-redirected', writeSent: true });
 
       await waitFor(() => expect(view.queryByTestId('unified-login-header')).toBeNull());
       expect(waitForLinuxDoLoginInitialization).toHaveBeenCalledTimes(1);
@@ -2474,9 +2371,7 @@ describe('UnifiedLoginModal Section 8.2 #6: slow-start OTP preparation gate, coe
       });
 
       try {
-        await act(async () => {
-          await runtime().center.handleAccountCenterCommand({ type: 'open-login', site: 'linuxdo' });
-        });
+        await openFixtureLogin(runtime, 'linuxdo');
         await waitFor(() => expect(view.getByTestId('login-method-browser-otp')).toBeTruthy());
 
         jest.useFakeTimers();
@@ -2596,9 +2491,7 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
     const fetcher = jest.fn<Fetcher>(async () => Response.json({ current_user: { id: 7, username: 'alice' } }));
     const { view, runtime } = await renderUnifiedRuntime('linuxdo', fetcher);
     try {
-      await act(async () => {
-        await runtime().center.handleAccountCenterCommand({ type: 'open-login', site: 'linuxdo' });
-      });
+      await openFixtureLogin(runtime, 'linuxdo');
       await waitFor(() => expect(view.getByTestId('login-method-github-oauth')).toBeTruthy());
       await fireEvent.press(view.getByTestId('login-method-github-oauth'));
       await waitFor(() => expect(view.getByTestId('unified-login-github-oauth')).toBeTruthy());
@@ -2640,9 +2533,7 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
     const adapter = LOGIN_FORM_ADAPTERS.nodeseek;
     const fillButton = () => view.getByLabelText('填入已保存登录信息');
     try {
-      await act(async () => {
-        await runtime().center.handleAccountCenterCommand({ type: 'open-login', site: 'nodeseek' });
-      });
+      await openFixtureLogin(runtime, 'nodeseek');
       await fireEvent.press(await view.findByTestId('login-method-legacy-webview'));
       const webView = await view.findByTestId('login-webview');
       expect(fillButton()).toBeDisabled();
@@ -2684,40 +2575,22 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
     const fetcher = jest.fn<Fetcher>(async () => Response.json({}));
     const { view, runtime } = await renderUnifiedRuntime('nodeseek', fetcher);
     try {
-      await act(async () => {
-        await runtime().center.handleAccountCenterCommand({ type: 'open-login', site: 'nodeseek' });
-      });
+      await openFixtureLogin(runtime, 'nodeseek');
       await waitFor(() => expect(view.getByTestId('inline-turnstile-webview')).toBeTruthy());
 
       await fireEvent.changeText(view.getByTestId('custom-login-account-input'), 'ns_alice');
       await fireEvent.changeText(view.getByTestId('custom-login-secret-input'), 'ns-secret');
       const nonce = extractStage1Nonce('inline-turnstile-webview');
-      await act(async () => {
-        emitWebViewMessage('inline-turnstile-webview', 'https://www.nodeseek.com', {
-          type: 'stage1-token',
-          site: 'nodeseek',
-          provider: 'turnstile',
-          nonce,
-          token: 'tok-email',
-          obtainedAt: Date.now()
-        });
-      });
+      await sendCaptchaToken('nodeseek', nonce, 'tok-email');
       await fireEvent.press(view.getByTestId('custom-login-submit-button'));
-      await waitFor(() =>
-        expect(view.getByTestId('stage2-clean-submit-webview', { includeHiddenElements: true })).toBeTruthy()
-      );
+      await waitForCleanSubmit(view);
       const attemptId = extractStage2AttemptId();
-      await act(async () => {
-        emitWebViewMessage('stage2-clean-submit-webview', 'https://www.nodeseek.com', {
-          type: 'stage2-result',
-          site: 'nodeseek',
-          attemptId,
-          outcome: 'redirect-legacy',
-          writeSent: true,
-          reason: 'nodeseek-email-signin',
-          targetUrl: '/emailSignIn.html?token=abc123',
-          message: '请完成邮箱验证以继续登录。'
-        });
+      await sendSubmitResult('nodeseek', attemptId, {
+        outcome: 'redirect-legacy',
+        writeSent: true,
+        reason: 'nodeseek-email-signin',
+        targetUrl: '/emailSignIn.html?token=abc123',
+        message: '请完成邮箱验证以继续登录。'
       });
 
       await waitFor(() => expect(view.getByTestId('unified-login-legacy-webview')).toBeTruthy());
@@ -2810,9 +2683,7 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
       readCurrentNetworkProxyStatus: () => ({ mode: 'proxy', applyKind: 'applied', blockMessage: '' })
     });
     try {
-      await act(async () => {
-        await runtime().center.handleAccountCenterCommand({ type: 'open-login', site: 'linuxdo' });
-      });
+      await openFixtureLogin(runtime, 'linuxdo');
       await waitFor(() => expect(view.getByTestId('login-method-browser-otp')).toBeTruthy());
       expect(view.getByTestId('login-method-browser-otp').props.accessibilityState?.disabled).toBe(true);
 
@@ -2843,62 +2714,29 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
       );
       expect(mockMountedWebViews.get('popup-stage1-webview-hcaptcha')?.props.source).toBe(captchaWebView?.props.source);
       expect(mockStage2MountCount).toBe(0);
-      await act(async () => {
-        emitWebViewMessage('popup-stage1-webview-hcaptcha', 'https://linux.do', {
-          type: 'stage1-token',
-          site: 'linuxdo',
-          provider: 'hcaptcha',
-          nonce: hNonce,
-          token: 'hcap-tok-1',
-          obtainedAt: Date.now()
-        });
-      });
-      await waitFor(() =>
-        expect(view.getByTestId('stage2-clean-submit-webview', { includeHiddenElements: true })).toBeTruthy()
-      );
+      await sendCaptchaToken('linuxdo', hNonce, 'hcap-tok-1');
+      await waitForCleanSubmit(view);
       const attempt1 = extractStage2AttemptId();
-      await act(async () => {
-        emitWebViewMessage('stage2-clean-submit-webview', 'https://linux.do', {
-          type: 'stage2-result',
-          site: 'linuxdo',
-          attemptId: attempt1,
-          outcome: 'require-2fa',
-          writeSent: true,
-          reason: 'invalid_second_factor',
-          totpEnabled: true,
-          backupEnabled: true,
-          securityKeyEnabled: false
-        });
+      await sendSubmitResult('linuxdo', attempt1, {
+        outcome: 'require-2fa',
+        writeSent: true,
+        reason: 'invalid_second_factor',
+        totpEnabled: true,
+        backupEnabled: true,
+        securityKeyEnabled: false
       });
       await waitFor(() => expect(view.getByText('备用恢复码')).toBeTruthy());
       await fireEvent.press(view.getByText('备用恢复码'));
       await fireEvent.changeText(view.getByTestId('two-factor-code-input'), 'BACKUP-1234');
       await fireEvent.press(view.getByTestId('two-factor-submit-button'));
 
-      await waitFor(() =>
-        expect(view.getByTestId('stage2-clean-submit-webview', { includeHiddenElements: true })).toBeTruthy()
-      );
+      await waitForCleanSubmit(view);
       const attempt2 = extractStage2AttemptId();
-      await act(async () => {
-        emitWebViewMessage('stage2-clean-submit-webview', 'https://linux.do', {
-          type: 'stage2-ready',
-          site: 'linuxdo',
-          attemptId: attempt2
-        });
-      });
+      await sendSubmitReady('linuxdo', attempt2);
       expect(mockStage2InjectedScripts.at(-1)).toContain('second_factor_method');
 
       // Uncertain result skips _rt init and goes directly to read-only reconcileAccountStatus!
-      await act(async () => {
-        emitWebViewMessage('stage2-clean-submit-webview', 'https://linux.do', {
-          type: 'stage2-result',
-          site: 'linuxdo',
-          attemptId: attempt2,
-          outcome: 'uncertain',
-          writeSent: true,
-          reason: 'timeout'
-        });
-      });
+      await sendSubmitResult('linuxdo', attempt2, { outcome: 'uncertain', writeSent: true, reason: 'timeout' });
       await waitFor(() => expect(view.getByTestId('custom-login-notice')).toBeTruthy());
       expect(waitForLinuxDoLoginInitialization).not.toHaveBeenCalled();
 
@@ -2907,31 +2745,15 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
       await fireEvent.press(view.getByTestId('custom-login-submit-button'));
       await waitFor(() => expect(view.getByTestId('popup-stage1-webview-hcaptcha')).toBeTruthy());
       const hNonce2 = extractStage1Nonce('popup-stage1-webview-hcaptcha');
-      await act(async () => {
-        emitWebViewMessage('popup-stage1-webview-hcaptcha', 'https://linux.do', {
-          type: 'stage1-token',
-          site: 'linuxdo',
-          provider: 'hcaptcha',
-          nonce: hNonce2,
-          token: 'hcap-tok-2',
-          obtainedAt: Date.now()
-        });
-      });
-      await waitFor(() =>
-        expect(view.getByTestId('stage2-clean-submit-webview', { includeHiddenElements: true })).toBeTruthy()
-      );
+      await sendCaptchaToken('linuxdo', hNonce2, 'hcap-tok-2');
+      await waitForCleanSubmit(view);
       expect(jest.mocked(setLinuxDoCookieResponseBarrier).mock.lastCall?.[0]).toBe(true);
       const attempt3 = extractStage2AttemptId();
-      await act(async () => {
-        emitWebViewMessage('stage2-clean-submit-webview', 'https://linux.do', {
-          type: 'stage2-result',
-          site: 'linuxdo',
-          attemptId: attempt3,
-          outcome: 'discourse-session',
-          writeSent: true,
-          userId: '7',
-          username: 'alice'
-        });
+      await sendSubmitResult('linuxdo', attempt3, {
+        outcome: 'discourse-session',
+        writeSent: true,
+        userId: '7',
+        username: 'alice'
       });
       await waitFor(() => expect(view.queryByTestId('unified-login-header')).toBeNull());
       expect(waitForLinuxDoLoginInitialization).toHaveBeenCalledTimes(1);
@@ -2944,55 +2766,32 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
     const fetcher = jest.fn<Fetcher>(async () => Response.json({}));
     const { view, runtime } = await renderUnifiedRuntime('nodeseek', fetcher);
     try {
-      await act(async () => {
-        await runtime().center.handleAccountCenterCommand({ type: 'open-login', site: 'nodeseek' });
-      });
+      await openFixtureLogin(runtime, 'nodeseek');
       await waitFor(() => expect(view.getByTestId('inline-turnstile-webview')).toBeTruthy());
       await fireEvent.changeText(view.getByTestId('custom-login-account-input'), 'ns_alice');
       await fireEvent.changeText(view.getByTestId('custom-login-secret-input'), 'ns-secret');
       const nonce = extractStage1Nonce('inline-turnstile-webview');
-      await act(async () => {
-        emitWebViewMessage('inline-turnstile-webview', 'https://www.nodeseek.com', {
-          type: 'stage1-token',
-          site: 'nodeseek',
-          provider: 'turnstile',
-          nonce,
-          token: 'tok-cross',
-          obtainedAt: Date.now()
-        });
-      });
+      await sendCaptchaToken('nodeseek', nonce, 'tok-cross');
       await fireEvent.press(view.getByTestId('custom-login-submit-button'));
-      await waitFor(() =>
-        expect(view.getByTestId('stage2-clean-submit-webview', { includeHiddenElements: true })).toBeTruthy()
-      );
+      await waitForCleanSubmit(view);
       const attemptId = extractStage2AttemptId();
       // Cross-origin redirect MUST be rejected at the bridge boundary (never opens evil.example!).
-      await act(async () => {
-        emitWebViewMessage('stage2-clean-submit-webview', 'https://www.nodeseek.com', {
-          type: 'stage2-result',
-          site: 'nodeseek',
-          attemptId,
-          outcome: 'redirect-legacy',
-          writeSent: true,
-          reason: 'nodeseek-email-signin',
-          targetUrl: 'https://evil.example/emailSignIn.html?token=steal',
-          message: '请完成邮箱验证。'
-        });
+      await sendSubmitResult('nodeseek', attemptId, {
+        outcome: 'redirect-legacy',
+        writeSent: true,
+        reason: 'nodeseek-email-signin',
+        targetUrl: 'https://evil.example/emailSignIn.html?token=steal',
+        message: '请完成邮箱验证。'
       });
       expect(view.queryByTestId('unified-login-legacy-webview')).toBeNull();
       expect(mockMountedWebViews.has('login-webview')).toBe(false);
 
       // Opaque 403 / high risk action guides cleanly to same-origin NodeSeek signIn.html legacy WebView.
-      await act(async () => {
-        emitWebViewMessage('stage2-clean-submit-webview', 'https://www.nodeseek.com', {
-          type: 'stage2-result',
-          site: 'nodeseek',
-          attemptId,
-          outcome: 'redirect-legacy',
-          writeSent: true,
-          reason: 'nodeseek-risk-403',
-          message: '遇到站方高风险校验，请改用原站网页登录。'
-        });
+      await sendSubmitResult('nodeseek', attemptId, {
+        outcome: 'redirect-legacy',
+        writeSent: true,
+        reason: 'nodeseek-risk-403',
+        message: '遇到站方高风险校验，请改用原站网页登录。'
       });
       await waitFor(() => expect(view.getByTestId('unified-login-legacy-webview')).toBeTruthy());
       expect((mockMountedWebViews.get('login-webview')?.props.source as { uri?: string })?.uri).toBe(
@@ -3007,9 +2806,7 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
     const fetcher = jest.fn<Fetcher>(async () => Response.json({}));
     const { view, runtime } = await renderUnifiedRuntime('nodeseek', fetcher);
     try {
-      await act(async () => {
-        await runtime().center.handleAccountCenterCommand({ type: 'open-login', site: 'nodeseek' });
-      });
+      await openFixtureLogin(runtime, 'nodeseek');
       await waitFor(() => expect(view.getByTestId('inline-turnstile-webview')).toBeTruthy());
       expect(mockInlineStage1MountCount).toBe(1);
       const nonceBefore = extractStage1Nonce('inline-turnstile-webview');
@@ -3038,16 +2835,7 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
 
       await fireEvent.changeText(view.getByTestId('custom-login-account-input'), 'ns_alice');
       await fireEvent.changeText(view.getByTestId('custom-login-secret-input'), 'ns-secret');
-      await act(async () => {
-        emitWebViewMessage('inline-turnstile-webview', 'https://www.nodeseek.com', {
-          type: 'stage1-token',
-          site: 'nodeseek',
-          provider: 'turnstile',
-          nonce: nonceAfter,
-          token: 'tok-recovered',
-          obtainedAt: Date.now()
-        });
-      });
+      await sendCaptchaToken('nodeseek', nonceAfter, 'tok-recovered');
       await waitFor(() =>
         expect(view.getByTestId('custom-login-submit-button').props.accessibilityState?.disabled).toBe(false)
       );
@@ -3094,9 +2882,7 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
     const fetcher = jest.fn<Fetcher>(async () => Response.json({}));
     const { view, runtime } = await renderUnifiedRuntime('nodeseek', fetcher);
     try {
-      await act(async () => {
-        await runtime().center.handleAccountCenterCommand({ type: 'open-login', site: 'nodeseek' });
-      });
+      await openFixtureLogin(runtime, 'nodeseek');
       await waitFor(() => expect(view.getByTestId('inline-turnstile-webview')).toBeTruthy());
 
       const stage1Record = mockMountedWebViews.get('inline-turnstile-webview');
@@ -3124,30 +2910,17 @@ describe('UnifiedLoginModal routing, NodeSeek emailSignIn & deep-link intercepti
       stage1Inject.mockClear();
       await fireEvent.changeText(view.getByTestId('custom-login-account-input'), 'ns_alice');
       await fireEvent.changeText(view.getByTestId('custom-login-secret-input'), 'ns-secret');
-      await act(async () => {
-        emitWebViewMessage('inline-turnstile-webview', 'https://www.nodeseek.com', {
-          type: 'stage1-token',
-          site: 'nodeseek',
-          provider: 'turnstile',
-          nonce,
-          token: 'tok-stage1-unmount',
-          obtainedAt: Date.now()
-        });
-      });
+      await sendCaptchaToken('nodeseek', nonce, 'tok-stage1-unmount');
       await fireEvent.press(view.getByTestId('custom-login-submit-button'));
       await waitFor(() => expect(view.queryByTestId('inline-turnstile-webview')).toBeNull());
-      await waitFor(() =>
-        expect(view.getByTestId('stage2-clean-submit-webview', { includeHiddenElements: true })).toBeTruthy()
-      );
+      await waitForCleanSubmit(view);
       expect(stage1Inject).not.toHaveBeenCalled();
 
       // Close modal, re-open NodeSeek login, and close modal while Stage 1 Turnstile is mounted: 0 unmount injections.
       await fireEvent.press(view.getByTestId('unified-login-close'));
       await waitFor(() => expect(view.queryByTestId('unified-login-header')).toBeNull());
 
-      await act(async () => {
-        await runtime().center.handleAccountCenterCommand({ type: 'open-login', site: 'nodeseek' });
-      });
+      await openFixtureLogin(runtime, 'nodeseek');
       await waitFor(() => expect(view.getByTestId('inline-turnstile-webview')).toBeTruthy());
       const closeStage1Inject = mockMountedWebViews.get('inline-turnstile-webview')!.injectJavaScript;
       expect(closeStage1Inject).not.toHaveBeenCalled();

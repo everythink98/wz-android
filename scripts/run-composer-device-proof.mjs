@@ -1,3 +1,4 @@
+import { runProofCleanup } from './proof-cleanup.mjs';
 import { resolveNewScratchOutput } from './scratch-output.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -2361,8 +2362,7 @@ export async function runComposerDeviceProof() {
     primaryFailure = { error };
     throw error;
   } finally {
-    const errors = [];
-    for (const cleanup of [
+    runProofCleanup(primaryFailure, 'Composer proof cleanup failed', [
       () => {
         try {
           agent(['close']);
@@ -2372,18 +2372,7 @@ export async function runComposerDeviceProof() {
       },
       () => adb('shell', 'ime', 'set', ime),
       () => setWindowAnimationScale(windowAnimationScale)
-    ]) {
-      try {
-        cleanup();
-      } catch (error) {
-        errors.push(error);
-      }
-    }
-    if (errors.length) {
-      if (primaryFailure) errors.unshift(primaryFailure.error);
-      if (errors.length === 1) throw errors[0];
-      throw new AggregateError(errors, 'Composer proof cleanup failed');
-    }
+    ]);
   }
   if (report.results.some((result) => !result.passed)) process.exitCode = 1;
 }

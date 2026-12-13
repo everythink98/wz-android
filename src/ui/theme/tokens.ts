@@ -78,7 +78,18 @@ export function createUiTypography(settings: Pick<ReaderStyleSettings, 'uiFontFa
     } as const;
   }
 
-  return { fontFamily, size, text };
+  function weightedText<Weight extends NonNullable<TextStyle['fontWeight']>>(
+    fontWeight: Weight,
+    color: string,
+    points: number,
+    lineHeight?: number
+  ) {
+    const style: ReturnType<typeof text> & { fontWeight?: Weight } = text(color, points, lineHeight);
+    style.fontWeight = fontWeight;
+    return style;
+  }
+
+  return { fontFamily, size, text, weightedText };
 }
 
 export const topicListSpacing = {

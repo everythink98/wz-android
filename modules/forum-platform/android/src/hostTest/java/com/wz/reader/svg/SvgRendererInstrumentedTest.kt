@@ -379,29 +379,36 @@ class SvgRendererInstrumentedTest {
       OutOfMemoryError("controlled poster draw allocation failure")
     )
     failures.forEach { failure ->
-      val bitmap = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
+      var bitmap: Bitmap? = null
       try {
         val thrown = runCatching {
-          drawSvgPosterBitmap(bitmap) { throw failure }
+          drawSvgPosterBitmap(PosterDimensions(2, 2)) {
+            bitmap = it
+            throw failure
+          }
         }.exceptionOrNull()
         assertSame("poster drawing replaced the original failure", failure, thrown)
-        assertTrue("poster drawing leaked its allocated bitmap on failure", bitmap.isRecycled)
+        assertTrue("poster drawing leaked its allocated bitmap on failure", bitmap?.isRecycled == true)
       } finally {
-        if (!bitmap.isRecycled) bitmap.recycle()
+        bitmap?.takeUnless { it.isRecycled }?.recycle()
       }
     }
   }
 
   @Test
   fun successfulPosterDrawTransfersTheLiveBitmapToEncoding() {
-    val bitmap = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
+    var bitmap: Bitmap? = null
     try {
-      val captured = drawSvgPosterBitmap(bitmap) { canvas -> canvas.drawColor(Color.BLUE) }
+      val captured = drawSvgPosterBitmap(PosterDimensions(2, 2)) {
+        bitmap = it
+        assertEquals(Color.TRANSPARENT, it.getPixel(1, 1))
+        Canvas(it).drawColor(Color.BLUE)
+      }
       assertSame("poster drawing copied or replaced the allocated bitmap", bitmap, captured)
       assertFalse("poster drawing recycled a bitmap before encoding could own it", captured.isRecycled)
       assertEquals(Color.BLUE, captured.getPixel(0, 0))
     } finally {
-      if (!bitmap.isRecycled) bitmap.recycle()
+      bitmap?.takeUnless { it.isRecycled }?.recycle()
     }
   }
 
@@ -528,9 +535,11 @@ class SvgRendererInstrumentedTest {
         try {
           assertEquals(poster.getInt("width"), bitmap.width)
           assertEquals(poster.getInt("height"), bitmap.height)
-          val pixels = IntArray(bitmap.width * bitmap.height)
-          bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-          assertTrue("Chromium poster must contain visible pixels", pixels.any { Color.alpha(it) != 0 })
+          val row = IntArray(bitmap.width)
+          assertTrue("Chromium poster must contain visible pixels", (0 until bitmap.height).any { y ->
+            bitmap.getPixels(row, 0, row.size, 0, y, row.size, 1)
+            row.any { Color.alpha(it) != 0 }
+          })
         } finally {
           bitmap.recycle()
         }

@@ -308,6 +308,11 @@ function blockedReadError(source: Source, plan: Extract<ForumReadPlan, { state: 
   });
 }
 
+function assertPrivateMessageSession(expected: Topic['privateMessageScope'], auth?: LinuxDoReadAuth) {
+  if (expected && (auth?.identityKey !== expected.identityKey || auth.sessionEpoch !== expected.sessionEpoch))
+    throw new Error('私信所属登录会话已变化，请从消息列表重新打开');
+}
+
 export function createReadGateway<Dependencies extends ReadGatewayDependencies>(dependencies: Dependencies) {
   function nodeSeekVerifiedTarget(source: Source, expected?: NodeSeekVerification) {
     if (!expected) return undefined;
@@ -1177,13 +1182,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         'getTopic',
         'topic',
         async ({ trace, ...credentials }) => {
-          const privateScope = options.topic?.privateMessageScope;
-          if (
-            privateScope &&
-            (credentials.discourseAuth?.identityKey !== privateScope.identityKey ||
-              credentials.discourseAuth.sessionEpoch !== privateScope.sessionEpoch)
-          )
-            throw new Error('私信所属登录会话已变化，请从消息列表重新打开');
+          assertPrivateMessageSession(options.topic?.privateMessageScope, credentials.discourseAuth);
           const result = await getTopic(
             {
               ...options,
@@ -1205,13 +1204,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         'getReplies',
         'replies',
         async ({ trace, ...credentials }) => {
-          const expected = options.privateMessageScope;
-          if (
-            expected &&
-            (credentials.discourseAuth?.identityKey !== expected.identityKey ||
-              credentials.discourseAuth.sessionEpoch !== expected.sessionEpoch)
-          )
-            throw new Error('私信所属登录会话已变化，请从消息列表重新打开');
+          assertPrivateMessageSession(options.privateMessageScope, credentials.discourseAuth);
           const result = await getReplies(
             {
               ...options,

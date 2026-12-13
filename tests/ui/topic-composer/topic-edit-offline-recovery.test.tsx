@@ -31,6 +31,7 @@ import { useTopicComposerController } from '@/features/topic-composer/useTopicCo
 import type { TopicComposerRouteRuntimeValue } from '@/features/topic-composer/TopicComposerRouteRuntime';
 import { TopicComposerScreen } from '@/features/topic-composer/TopicComposerScreen';
 import { act, fireEvent, render as renderWithStyle, waitFor } from '../render';
+import { actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 
 function render(element: Parameters<typeof renderWithStyle>[0]) {
@@ -192,6 +193,24 @@ function createRuntime({
 }
 
 type Controller = ReturnType<typeof useTopicComposerController>;
+
+function createComposerPage(
+  intent: TopicComposerIntent,
+  onController: (controller: Controller) => void,
+  onEdited?: (source: TopicCreationSource, topicId: string) => void
+) {
+  return function renderPage(runtime: TopicComposerRouteRuntimeValue, active = true) {
+    return (
+      <ComposerTestHost
+        runtime={runtime}
+        intent={{ ...intent }}
+        active={active}
+        onEdited={onEdited}
+        onController={onController}
+      />
+    );
+  };
+}
 
 function ComposerTestHost({
   runtime,
@@ -460,15 +479,10 @@ async function renderPendingEditRetry(updatedTitle?: string) {
     }
   });
   let controller!: Controller;
-  const view = await render(
-    <ComposerTestHost
-      runtime={runtime}
-      intent={{ kind: 'edit', source: 'nodeseek', topicId: '123' }}
-      onController={(value) => {
-        controller = value;
-      }}
-    />
-  );
+  const page = createComposerPage({ kind: 'edit', source: 'nodeseek', topicId: '123' }, (value) => {
+    controller = value;
+  });
+  const view = await render(page(runtime));
   async function dispose() {
     releaseRetry.resolve();
     await view.unmount();
@@ -512,15 +526,10 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       const transport = createTopicProofTransport('success');
       const runtime = createRuntime({ accountId, fetcher: transport.fetcher });
       let controller!: Controller;
-      const view = await render(
-        <ComposerTestHost
-          runtime={runtime}
-          intent={{ kind: 'create', initialSource: 'nodeseek' }}
-          onController={(value) => {
-            controller = value;
-          }}
-        />
-      );
+      const page = createComposerPage({ kind: 'create', initialSource: 'nodeseek' }, (value) => {
+        controller = value;
+      });
+      const view = await render(page(runtime));
       const alert = jest
         .spyOn(Alert, 'alert')
         .mockImplementation((_title, _message, buttons) => buttons?.at(-1)?.onPress?.());
@@ -535,19 +544,13 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
           });
           expect(left).toBe(true);
         } else if (action === 'switch') {
-          await act(async () => {
-            await controller.switchSource('linuxdo');
-          });
+          await actAndWait(() => controller.switchSource('linuxdo'));
           expect(controller.source).toBe('linuxdo');
         } else if (action === 'discard') {
-          await act(async () => {
-            await controller.discard();
-          });
+          await actAndWait(() => controller.discard());
           expect(controller.draft?.id).not.toBe(original);
         } else {
-          await act(async () => {
-            await controller.retryDraft();
-          });
+          await actAndWait(() => controller.retryDraft());
           await waitFor(() => expect(controller.saveStatus).toBe('已恢复本机草稿'), { timeout: 3500 });
         }
         if (action !== 'discard')
@@ -563,15 +566,10 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
     const transport = createTopicEditTransport('yaohuo', accountId);
     const runtime = createRuntime({ accountId, fetcher: transport.fetcher });
     let controller!: Controller;
-    const view = await render(
-      <ComposerTestHost
-        runtime={runtime}
-        intent={{ kind: 'create', initialSource: 'yaohuo' }}
-        onController={(value) => {
-          controller = value;
-        }}
-      />
-    );
+    const page = createComposerPage({ kind: 'create', initialSource: 'yaohuo' }, (value) => {
+      controller = value;
+    });
+    const view = await render(page(runtime));
     const storage = Promise.withResolvers<void>();
     let pending: Promise<unknown> | undefined;
     try {
@@ -585,10 +583,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       expect(controller.draft?.body).toBe('保留这段');
     } finally {
       mockDraftWriteGate = undefined;
-      await act(async () => {
-        storage.resolve();
-        await pending;
-      });
+      await actResolveAndWait(storage, () => pending);
       await view.unmount();
     }
     expect((await loadTopicDraft('yaohuo', `yaohuo:${accountId}`))?.body).toBe('保留这段');
@@ -614,15 +609,9 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
     const nextRuntime = createRuntime({ accountId: nextId, fetcher });
     nextRuntime.sessionEpochs = { ...nextRuntime.sessionEpochs, linuxdo: nextRuntime.sessionEpochs.linuxdo + 1 };
     let controller!: Controller;
-    const page = (runtime: TopicComposerRouteRuntimeValue) => (
-      <ComposerTestHost
-        runtime={runtime}
-        intent={{ kind: 'edit', source: 'linuxdo', topicId: '123' }}
-        onController={(current) => {
-          controller = current;
-        }}
-      />
-    );
+    const page = createComposerPage({ kind: 'edit', source: 'linuxdo', topicId: '123' }, (value) => {
+      controller = value;
+    });
     const view = await render(page(firstRuntime));
     try {
       await waitFor(() => expect(controller.editContext?.source).toBe('linuxdo'));
@@ -669,15 +658,10 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       }
     });
     let controller!: Controller;
-    const view = await render(
-      <ComposerTestHost
-        runtime={runtime}
-        intent={{ kind: 'edit', source: 'nodeseek', topicId: '123' }}
-        onController={(value) => {
-          controller = value;
-        }}
-      />
-    );
+    const page = createComposerPage({ kind: 'edit', source: 'nodeseek', topicId: '123' }, (value) => {
+      controller = value;
+    });
+    const view = await render(page(runtime));
     try {
       await waitFor(() => expect(controller.contextError).toContain('网络连接失败'));
       const bridge = await attachWebViewBridge(view.getByTestId('structured-composer-webview'), { deferReady: true });
@@ -726,15 +710,10 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
     };
     const runtime = createRuntime({ accountId, fetcher });
     let controller!: Controller;
-    const view = await render(
-      <ComposerTestHost
-        runtime={runtime}
-        intent={{ kind: 'edit', source: 'nodeseek', topicId: '123' }}
-        onController={(value) => {
-          controller = value;
-        }}
-      />
-    );
+    const page = createComposerPage({ kind: 'edit', source: 'nodeseek', topicId: '123' }, (value) => {
+      controller = value;
+    });
+    const view = await render(page(runtime));
     try {
       await waitFor(() => expect(controller.loading).toBe(false));
       await waitFor(() => expect(controller.contextError).toContain('网络连接失败'));
@@ -844,30 +823,23 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       }
     });
     let controller!: Controller;
-    const page = (active: boolean) => (
-      <ComposerTestHost
-        runtime={runtime}
-        intent={{ kind: 'edit', source: 'nodeseek', topicId: '123' }}
-        active={active}
-        onController={(value) => {
-          controller = value;
-        }}
-      />
-    );
-    const view = await render(page(true));
+    const page = createComposerPage({ kind: 'edit', source: 'nodeseek', topicId: '123' }, (value) => {
+      controller = value;
+    });
+    const view = await render(page(runtime));
     try {
       await waitFor(() => expect(controller.contextError).toContain('网络连接失败'));
       expect(controller.draft).toMatchObject({ id: stored.id, revision: 0, body: '旧草稿正文' });
       expect(controller.attempt).toMatchObject({ id: pending.id, status: 'unknown' });
       expect(view.getByRole('button', { name: '保存修改' })).toBeDisabled();
       const bridge = await attachWebViewBridge(view.getByTestId('structured-composer-webview'));
-      await view.rerender(page(false));
+      await view.rerender(page(runtime, false));
       expect(await topicDraftStore.settleTopicSubmissionAttempt(pending, { status: 'saved', message: '已确认' })).toBe(
         true
       );
       mockDraftWriteCount = 0;
       offline = false;
-      await view.rerender(page(true));
+      await view.rerender(page(runtime));
 
       await waitFor(() => expect(controller.editContext?.original.body).toBe('另一页回执结束后的原站正文'));
       expect(controller.attempt).toBeNull();
@@ -903,15 +875,10 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       }
     });
     let controller!: Controller;
-    const view = await render(
-      <ComposerTestHost
-        runtime={runtime}
-        intent={{ kind: 'edit', source: 'nodeseek', topicId: '123' }}
-        onController={(value) => {
-          controller = value;
-        }}
-      />
-    );
+    const page = createComposerPage({ kind: 'edit', source: 'nodeseek', topicId: '123' }, (value) => {
+      controller = value;
+    });
+    const view = await render(page(runtime));
     try {
       await readerStarted.promise;
       const newerDraft: TopicDraft = {
@@ -968,9 +935,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
         )
       ).toBe(false);
 
-      await act(async () => {
-        await retry.controller.submit();
-      });
+      await actAndWait(() => retry.controller.submit());
       expect(retry.controller.attempt?.status).toBe('conflict');
       expect(transport.writes()).toHaveLength(0);
       expect(await loadTopicDraft('nodeseek', identity, 'edit:123')).toMatchObject({
@@ -1001,9 +966,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
           (message) => message.type === 'INIT' && message.payload?.markdown === '原站更新后的正文'
         )
       ).toBe(false);
-      await act(async () => {
-        await retry.controller.flush();
-      });
+      await actAndWait(() => retry.controller.flush());
       expect(await loadTopicDraft('nodeseek', identity, 'edit:123')).toMatchObject({
         body: 'WebView 重试期间输入的正文'
       });
@@ -1033,15 +996,10 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       }
     });
     let controller!: Controller;
-    const view = await render(
-      <ComposerTestHost
-        runtime={runtime}
-        intent={{ kind: 'edit', source: 'yaohuo', topicId: '123' }}
-        onController={(value) => {
-          controller = value;
-        }}
-      />
-    );
+    const page = createComposerPage({ kind: 'edit', source: 'yaohuo', topicId: '123' }, (value) => {
+      controller = value;
+    });
+    const view = await render(page(runtime));
     try {
       await waitFor(() => expect(controller.loading).toBe(false));
       await waitFor(() => expect(controller.contextError).toContain('网络连接失败'));
@@ -1092,17 +1050,10 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       }
     });
     let controller!: Controller;
-    const screen = (active: boolean) => (
-      <ComposerTestHost
-        runtime={runtime}
-        active={active}
-        intent={{ kind: 'edit', source: 'yaohuo', topicId: '123' }}
-        onController={(value) => {
-          controller = value;
-        }}
-      />
-    );
-    const view = await render(screen(true));
+    const page = createComposerPage({ kind: 'edit', source: 'yaohuo', topicId: '123' }, (value) => {
+      controller = value;
+    });
+    const view = await render(page(runtime));
     try {
       await waitFor(() => expect(controller.contextError).toContain('离线'));
       const bridge = await attachWebViewBridge(await view.findByTestId('structured-composer-webview'), {
@@ -1115,8 +1066,8 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
 
       if (change === 'blur') {
         offline = true;
-        await view.rerender(screen(false));
-        await view.rerender(screen(true));
+        await view.rerender(page(runtime, false));
+        await view.rerender(page(runtime));
         expect(controller.draft?.body).toBe(olderDraft.body);
       } else {
         await bridge.emitUserEdit('本机刚编辑的正文');
@@ -1155,17 +1106,10 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       }
     });
     let controller!: Controller;
-    const screen = (active: boolean) => (
-      <ComposerTestHost
-        runtime={runtime}
-        active={active}
-        intent={{ kind: 'edit', source: 'yaohuo', topicId: '123' }}
-        onController={(value) => {
-          controller = value;
-        }}
-      />
-    );
-    const view = await render(screen(true));
+    const page = createComposerPage({ kind: 'edit', source: 'yaohuo', topicId: '123' }, (value) => {
+      controller = value;
+    });
+    const view = await render(page(runtime));
     try {
       await waitFor(() => expect(controller.draft?.id).toBe(olderDraft.id));
       await attachWebViewBridge(await view.findByTestId('structured-composer-webview'));
@@ -1174,12 +1118,12 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
         void controller.retryDraft();
       });
       await reading.promise;
-      await view.rerender(screen(false));
+      await view.rerender(page(runtime, false));
       await act(async () => {
         resumeRead.resolve();
       });
       await waitFor(() => expect(controller.loading).toBe(false));
-      await view.rerender(screen(true));
+      await view.rerender(page(runtime));
       await waitFor(() => expect(controller.draft?.body).toBe('已更新的原文'));
       expect(transport.writes()).toHaveLength(0);
     } finally {
@@ -1211,9 +1155,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
           (message) => message.type === 'INIT' && message.payload?.markdown === '原站更新后的正文'
         )
       ).toBe(false);
-      await act(async () => {
-        await retry.controller.flush();
-      });
+      await actAndWait(() => retry.controller.flush());
       expect(await loadTopicDraft('nodeseek', identity, 'edit:123')).toMatchObject({
         body: '旧草稿正文',
         attachments: [added]
@@ -1331,15 +1273,10 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
     });
 
     let controller!: Controller;
-    const view = await render(
-      <ComposerTestHost
-        runtime={runtimeA}
-        intent={{ kind: 'edit', source: 'nodeseek', topicId: '123' }}
-        onController={(value) => {
-          controller = value;
-        }}
-      />
-    );
+    const page = createComposerPage({ kind: 'edit', source: 'nodeseek', topicId: '123' }, (value) => {
+      controller = value;
+    });
+    const view = await render(page(runtimeA));
     try {
       await waitFor(() => expect(controller.loading).toBe(false));
       await waitFor(() => expect(controller.contextError).toContain('网络连接失败'));
@@ -1352,15 +1289,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       });
       await retryStarted.promise;
 
-      await view.rerender(
-        <ComposerTestHost
-          runtime={runtimeB}
-          intent={{ kind: 'edit', source: 'nodeseek', topicId: '123' }}
-          onController={(value) => {
-            controller = value;
-          }}
-        />
-      );
+      await view.rerender(page(runtimeB));
       await waitFor(() => expect(controller.draft?.identityKey).toBe(`nodeseek:${accountB}`));
       await waitFor(() => expect(controller.editContext?.identityKey).toBe(`nodeseek:${accountB}`));
       const bridgeB = await attachWebViewBridge(view.getByTestId('structured-composer-webview'));
@@ -1426,15 +1355,10 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       }
     });
     let controller!: Controller;
-    const view = await render(
-      <ComposerTestHost
-        runtime={runtime}
-        intent={{ kind: 'edit', source: 'nodeseek', topicId: '123' }}
-        onController={(value) => {
-          controller = value;
-        }}
-      />
-    );
+    const page = createComposerPage({ kind: 'edit', source: 'nodeseek', topicId: '123' }, (value) => {
+      controller = value;
+    });
+    const view = await render(page(runtime));
     try {
       await waitFor(() => expect(controller.loading).toBe(false));
       await waitFor(() => expect(controller.contextError).toContain('网络连接失败'));
@@ -1494,15 +1418,10 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
 
       // Step 1: First edit page sends 1 request whose response is lost -> durable unknown receipt.
       let firstController!: Controller;
-      const firstView = await render(
-        <ComposerTestHost
-          runtime={runtime}
-          intent={{ kind: 'edit', source: 'nodeseek', topicId: '123' }}
-          onController={(value) => {
-            firstController = value;
-          }}
-        />
-      );
+      const firstPage = createComposerPage({ kind: 'edit', source: 'nodeseek', topicId: '123' }, (value) => {
+        firstController = value;
+      });
+      const firstView = await render(firstPage(runtime));
       let discardedDraftId!: string;
       let pendingAttempt!: TopicSubmissionAttempt;
       try {
@@ -1515,9 +1434,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
         transport.respond(() => {
           throw new Error('connection lost');
         });
-        await act(async () => {
-          await firstController.submit();
-        });
+        await actAndWait(() => firstController.submit());
         expect(transport.writes()).toHaveLength(1);
         const recorded = await readTopicSubmissionAttempt('nodeseek', identity, 'edit:123');
         expect(recorded).toMatchObject({ draftId: discardedDraftId, status: 'unknown' });
@@ -1558,17 +1475,14 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       // Step 3: Open Page A -> sees localDraft + stale unknown lock from discardedDraftId.
       const onEdited = jest.fn();
       let controller!: Controller;
-      const view = await render(
-        <ComposerTestHost
-          runtime={runtime}
-          intent={{ kind: 'edit', source: 'nodeseek', topicId: '123' }}
-          active
-          onEdited={onEdited}
-          onController={(value) => {
-            controller = value;
-          }}
-        />
+      const page = createComposerPage(
+        { kind: 'edit', source: 'nodeseek', topicId: '123' },
+        (value) => {
+          controller = value;
+        },
+        onEdited
       );
+      const view = await render(page(runtime));
       try {
         await waitFor(() => expect(controller.editContext).not.toBeNull());
         const bridge = await attachWebViewBridge(view.getByTestId('structured-composer-webview'));
@@ -1581,24 +1495,12 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
         expect(view.getByRole('button', { name: '保存修改' })).toBeDisabled();
 
         // Attempting to submit while locked sends 0 additional remote writes.
-        await act(async () => {
-          await controller.submit();
-        });
+        await actAndWait(() => controller.submit());
         expect(transport.writes()).toHaveLength(1);
         bridge.clearMessages();
 
         // Step 4: Page A loses focus while another page settles the other draft's pending receipt.
-        await view.rerender(
-          <ComposerTestHost
-            runtime={runtime}
-            intent={{ kind: 'edit', source: 'nodeseek', topicId: '123' }}
-            active={false}
-            onEdited={onEdited}
-            onController={(value) => {
-              controller = value;
-            }}
-          />
-        );
+        await view.rerender(page(runtime, false));
 
         if (settlement === 'acknowledged') {
           expect(
@@ -1619,17 +1521,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
         mockDraftWriteCount = 0;
 
         // Step 5: Refocus Page A -> lifts stale wait lock cleanly, preserves draft & attachments, 0 automatic resends!
-        await view.rerender(
-          <ComposerTestHost
-            runtime={runtime}
-            intent={{ kind: 'edit', source: 'nodeseek', topicId: '123' }}
-            active
-            onEdited={onEdited}
-            onController={(value) => {
-              controller = value;
-            }}
-          />
-        );
+        await view.rerender(page(runtime));
 
         await waitFor(() => expect(controller.attempt).toBeNull());
         expect(view.queryByText('上次保存结果尚未确认，请先到原站核对。')).toBeNull();
@@ -1696,16 +1588,10 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
     ).run('nodeseek', identity, 'edit:123', JSON.stringify(otherAttempt));
 
     let controller!: Controller;
-    const view = await render(
-      <ComposerTestHost
-        runtime={runtime}
-        intent={{ kind: 'edit', source: 'nodeseek', topicId: '123' }}
-        active
-        onController={(value) => {
-          controller = value;
-        }}
-      />
-    );
+    const page = createComposerPage({ kind: 'edit', source: 'nodeseek', topicId: '123' }, (value) => {
+      controller = value;
+    });
+    const view = await render(page(runtime));
     try {
       await waitFor(() => expect(controller.editContext).not.toBeNull());
       expect(controller.attempt).toMatchObject({ id: 'att-foreground-other', status: 'unknown' });
@@ -1713,16 +1599,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       await act(() => {
         focusManager.setFocused(false);
       });
-      await view.rerender(
-        <ComposerTestHost
-          runtime={{ ...runtime, appActive: false }}
-          intent={{ kind: 'edit', source: 'nodeseek', topicId: '123' }}
-          active
-          onController={(value) => {
-            controller = value;
-          }}
-        />
-      );
+      await view.rerender(page({ ...runtime, appActive: false }));
 
       db.prepare('UPDATE topic_submission_attempts SET payload=? WHERE source=? AND identity_key=? AND target=?').run(
         JSON.stringify({ ...otherAttempt, status: 'saved', result: { status: 'saved', message: '已保存' } }),
@@ -1734,16 +1611,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       await act(() => {
         focusManager.setFocused(true);
       });
-      await view.rerender(
-        <ComposerTestHost
-          runtime={{ ...runtime, appActive: true }}
-          intent={{ kind: 'edit', source: 'nodeseek', topicId: '123' }}
-          active
-          onController={(value) => {
-            controller = value;
-          }}
-        />
-      );
+      await view.rerender(page({ ...runtime, appActive: true }));
 
       await waitFor(() => expect(controller.attempt).toBeNull());
       expect(controller.draft).toMatchObject({
@@ -1768,17 +1636,14 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
 
       const onEdited = jest.fn();
       let controller!: Controller;
-      const view = await render(
-        <ComposerTestHost
-          runtime={runtime}
-          intent={{ kind: 'edit', source: 'linuxdo', topicId: '123' }}
-          active
-          onEdited={onEdited}
-          onController={(value) => {
-            controller = value;
-          }}
-        />
+      const page = createComposerPage(
+        { kind: 'edit', source: 'linuxdo', topicId: '123' },
+        (value) => {
+          controller = value;
+        },
+        onEdited
       );
+      const view = await render(page(runtime));
       try {
         await waitFor(() => expect(controller.editContext).not.toBeNull());
         await attachWebViewBridge(view.getByTestId('structured-composer-webview'));
@@ -1789,25 +1654,13 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
         transport.respond(() => {
           throw new Error('connection lost');
         });
-        await act(async () => {
-          await controller.submit();
-        });
+        await actAndWait(() => controller.submit());
         const sentWrites = transport.writes().length;
         expect(sentWrites).toBe(1);
         const currentAttempt = await readTopicSubmissionAttempt('linuxdo', identity, 'edit:123');
         expect(currentAttempt).toMatchObject({ draftId: controller.draft!.id, status: 'unknown' });
 
-        await view.rerender(
-          <ComposerTestHost
-            runtime={runtime}
-            intent={{ kind: 'edit', source: 'linuxdo', topicId: '123' }}
-            active={false}
-            onEdited={onEdited}
-            onController={(value) => {
-              controller = value;
-            }}
-          />
-        );
+        await view.rerender(page(runtime, false));
 
         const db = mockDatabases.get('topic-drafts.db')!;
         const settledReceipt: TopicSubmissionAttempt = {
@@ -1827,17 +1680,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
           'edit:123'
         );
 
-        await view.rerender(
-          <ComposerTestHost
-            runtime={runtime}
-            intent={{ kind: 'edit', source: 'linuxdo', topicId: '123' }}
-            active
-            onEdited={onEdited}
-            onController={(value) => {
-              controller = value;
-            }}
-          />
-        );
+        await view.rerender(page(runtime));
 
         await waitFor(() => expect(controller.attempt?.status).toBe(status));
         expect(controller.attempt?.id).toBe(currentAttempt!.id);
@@ -1876,16 +1719,10 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
     const runtime = createRuntime({ accountId, fetcher });
     const identity = `nodeseek:${accountId}`;
     let controller!: Controller;
-    const view = await render(
-      <ComposerTestHost
-        runtime={runtime}
-        intent={{ kind: 'create', initialSource: 'nodeseek' }}
-        active
-        onController={(value) => {
-          controller = value;
-        }}
-      />
-    );
+    const page = createComposerPage({ kind: 'create', initialSource: 'nodeseek' }, (value) => {
+      controller = value;
+    });
+    const view = await render(page(runtime));
     try {
       await waitFor(() => expect(controller.context?.source).toBe('nodeseek'));
       await attachWebViewBridge(view.getByTestId('structured-composer-webview'));
@@ -1897,24 +1734,13 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
           categoryId: 'tech'
         }));
       });
-      await act(async () => {
-        await controller.submit();
-      });
+      await actAndWait(() => controller.submit());
       expect(posts).toBe(1);
       const originalDraftId = controller.draft!.id;
       const recorded = await readTopicSubmissionAttempt('nodeseek', identity, 'create');
       expect(recorded).toMatchObject({ draftId: originalDraftId, status: 'unknown' });
 
-      await view.rerender(
-        <ComposerTestHost
-          runtime={runtime}
-          intent={{ kind: 'create', initialSource: 'nodeseek' }}
-          active={false}
-          onController={(value) => {
-            controller = value;
-          }}
-        />
-      );
+      await view.rerender(page(runtime, false));
 
       expect(
         await topicDraftStore.settleTopicSubmissionAttempt(recorded!, {
@@ -1932,16 +1758,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       ).toBe(true);
 
       failPost = false;
-      await view.rerender(
-        <ComposerTestHost
-          runtime={runtime}
-          intent={{ kind: 'create', initialSource: 'nodeseek' }}
-          active
-          onController={(value) => {
-            controller = value;
-          }}
-        />
-      );
+      await view.rerender(page(runtime));
 
       await waitFor(() => expect(controller.attempt?.status).toBe('posted'));
       expect(controller.draft?.id).not.toBe(originalDraftId);
@@ -1992,16 +1809,10 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
           return undefined;
         });
         let otherController!: Controller;
-        otherView = await render(
-          <ComposerTestHost
-            runtime={runtime}
-            intent={{ kind: 'edit', source: 'nodeseek', topicId: '123' }}
-            active
-            onController={(value) => {
-              otherController = value;
-            }}
-          />
-        );
+        const otherPage = createComposerPage({ kind: 'edit', source: 'nodeseek', topicId: '123' }, (value) => {
+          otherController = value;
+        });
+        otherView = await render(otherPage(runtime));
         await waitFor(() => expect(otherController.editContext).not.toBeNull());
         await attachWebViewBridge(otherView.getByTestId('structured-composer-webview'));
         otherDraft = otherController.draft!;
@@ -2029,45 +1840,21 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
       }
 
       let controller!: Controller;
-      const view = await render(
-        <ComposerTestHost
-          runtime={runtime}
-          intent={{ kind: 'edit', source: 'nodeseek', topicId: '123' }}
-          active
-          onController={(value) => {
-            controller = value;
-          }}
-        />
-      );
+      const page = createComposerPage({ kind: 'edit', source: 'nodeseek', topicId: '123' }, (value) => {
+        controller = value;
+      });
+      const view = await render(page(runtime));
       try {
         await waitFor(() => expect(controller.editContext).not.toBeNull());
         await attachWebViewBridge(view.getByTestId('structured-composer-webview'));
         expect(controller.attempt?.status).toBe(outcome === 'sending' ? 'sending' : 'unknown');
         expect(view.getByRole('button', { name: '保存修改' })).toBeDisabled();
 
-        await view.rerender(
-          <ComposerTestHost
-            runtime={runtime}
-            intent={{ kind: 'edit', source: 'nodeseek', topicId: '123' }}
-            active={false}
-            onController={(value) => {
-              controller = value;
-            }}
-          />
-        );
+        await view.rerender(page(runtime, false));
 
         if (outcome === 'read-failure') mockSqlReadFailure = 'SELECT payload FROM topic_submission_attempts';
 
-        await view.rerender(
-          <ComposerTestHost
-            runtime={runtime}
-            intent={{ kind: 'edit', source: 'nodeseek', topicId: '123' }}
-            active
-            onController={(value) => {
-              controller = value;
-            }}
-          />
-        );
+        await view.rerender(page(runtime));
 
         await act(async () => {
           await new Promise((resolve) => setTimeout(resolve, 20));
@@ -2078,9 +1865,7 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
         expect(view.getByRole('button', { name: '保存修改' })).toBeDisabled();
 
         const writesBefore = transport.writes().length;
-        await act(async () => {
-          await controller.submit();
-        });
+        await actAndWait(() => controller.submit());
         expect(transport.writes()).toHaveLength(writesBefore);
         expect(controller.draft).toMatchObject({
           id: otherDraft ? otherDraft.id : localDraft.id,

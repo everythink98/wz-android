@@ -3,11 +3,8 @@ import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGat
 import { browserFetchIntentFromInit, withNativeForumReadIntent } from '@/platform/network/browserFetchIntent';
 import { prepareRequestToSend, type Fetcher } from '@/platform/network/request';
 
-vi.mock('expo-secure-store', () => ({
-  getItemAsync: vi.fn(async () => null),
-  setItemAsync: vi.fn(async () => undefined),
-  deleteItemAsync: vi.fn(async () => undefined)
-}));
+const { emptySecureStore } = await vi.hoisted(() => import('../../tests/helpers/storageMocks'));
+vi.mock('expo-secure-store', emptySecureStore);
 vi.mock('@/platform/network/networkProxy', () => ({ recoverReadNetworkRuntime: vi.fn() }));
 
 import { createReadGateway } from './readGateway';

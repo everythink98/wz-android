@@ -53,10 +53,19 @@ type PlannedTopicContent = {
 
 const plannedReplyContentCache = new WeakMap<Reply, Map<string, PlannedTopicContent>>();
 
-export function isTopicAccessNotice(topic: Partial<Pick<TopicOpeningSeed, 'accessRequirement' | 'contentHtml'>>) {
+type NoticeTopic = Partial<Pick<TopicOpeningSeed, 'accessRequirement' | 'contentHtml' | 'preparedContent'>>;
+const accessNotices = new WeakMap<NoticeTopic, { contentHtml?: string; notice: boolean }>();
+
+export function isTopicAccessNotice(topic: NoticeTopic) {
   if (!topic.accessRequirement) return false;
-  const text = textContentFromHtml(topic.contentHtml || '');
-  return !text || Boolean(accessRequirementFromNoticeText(text));
+  const { contentHtml, preparedContent } = topic;
+  const key = preparedContent && preparedContent.contentHtml === contentHtml ? preparedContent : topic;
+  const previous = accessNotices.get(key);
+  if (previous && previous.contentHtml === contentHtml) return previous.notice;
+  const text = textContentFromHtml(contentHtml || '');
+  const notice = !text || Boolean(accessRequirementFromNoticeText(text));
+  accessNotices.set(key, { contentHtml, notice });
+  return notice;
 }
 
 function plannedContentItemsFromCompilation(
@@ -171,12 +180,13 @@ export function buildAcceptedAnswerContentItems({
   source: Source;
 }) {
   const fullItems = plannedReplyContentItems(reply, source, `accepted-answer-${floor}`, 'accepted-answer').contentItems;
-  const [firstItem, ...remainingItems] = fullItems;
-  const previewItems = firstItem ? [firstItem] : [];
+  const previewItems = fullItems.slice(0, 1);
+  const firstItem = previewItems[0];
   const header = firstItem?.type === 'content' ? firstItem.row : undefined;
   if (header?.type === 'terminalReportHeader') {
     const remainingTabIds = new Set(header.tabs.map((tab) => tab.id));
-    for (const item of remainingItems) {
+    for (let index = 1; index < fullItems.length; index++) {
+      const item = fullItems[index];
       if (!('row' in item)) continue;
       const frame = item.row.ancestorFrames.find(
         (frame) => frame.kind === 'terminalTab' && frame.reportSemanticId === header.semanticId
@@ -185,36 +195,9 @@ export function buildAcceptedAnswerContentItems({
       if (!remainingTabIds.size) break;
     }
   }
-  const firstAdditionalPoll = remainingItems.find((item) => item.type === 'poll');
+  const firstAdditionalPoll = fullItems.find((item, index) => index > 0 && item.type === 'poll');
   if (firstAdditionalPoll && !previewItems.includes(firstAdditionalPoll)) previewItems.push(firstAdditionalPoll);
   return { fullItems, previewItems };
-}
-
-function acceptedAnswerForTopic(
-  topic: AcceptedAnswerSeed,
-  sourceReplies: Reply[],
-  loadedQuotedReplies: Record<string, Reply>,
-  showsAccessNotice: boolean
-): AcceptedAnswerPresentation | null {
-  if (showsAccessNotice || !isDiscourseSource(topic.source)) return null;
-  const flaggedReply =
-    sourceReplies.find((reply) => reply.acceptedAnswer) || topic.replies.find((reply) => reply.acceptedAnswer);
-  const acceptedFloor = flaggedReply?.floor ?? topic.acceptedAnswerFloor;
-  const reference = quotedPostReferenceFromReply(topic.source, topic.id, acceptedFloor);
-  if (!reference) return null;
-  const referenceKey = quotedPostReferenceKey(reference);
-  const candidate =
-    (acceptedFloor
-      ? sourceReplies.find((reply) => reply.floor === acceptedFloor) ||
-        topic.replies.find((reply) => reply.floor === acceptedFloor) ||
-        loadedQuotedReplies[referenceKey]
-      : undefined) || flaggedReply;
-  return {
-    floor: reference.postNumber,
-    instanceKey: `accepted-answer:${topic.id}:${referenceKey}`,
-    reference,
-    ...(candidate && !candidate.systemAction && candidate.contentHtml.trim() ? { reply: candidate } : {})
-  };
 }
 
 export function buildAcceptedAnswerPresentation({
@@ -227,8 +210,25 @@ export function buildAcceptedAnswerPresentation({
   showsAccessNotice: boolean;
   sourceReplies: Reply[];
   topic: AcceptedAnswerSeed | null;
-}) {
-  return topic ? acceptedAnswerForTopic(topic, sourceReplies, loadedQuotedReplies, showsAccessNotice) : null;
+}): AcceptedAnswerPresentation | null {
+  if (!topic || showsAccessNotice || !isDiscourseSource(topic.source)) return null;
+  const flaggedReply =
+    sourceReplies.find((reply) => reply.acceptedAnswer) || topic.replies.find((reply) => reply.acceptedAnswer);
+  const acceptedFloor = flaggedReply?.floor ?? topic.acceptedAnswerFloor;
+  const reference = quotedPostReferenceFromReply(topic.source, topic.id, acceptedFloor);
+  if (!reference) return null;
+  const referenceKey = quotedPostReferenceKey(reference);
+  const candidate =
+    sourceReplies.find((reply) => reply.floor === acceptedFloor) ||
+    topic.replies.find((reply) => reply.floor === acceptedFloor) ||
+    loadedQuotedReplies[referenceKey] ||
+    flaggedReply;
+  return {
+    floor: reference.postNumber,
+    instanceKey: `accepted-answer:${topic.id}:${referenceKey}`,
+    reference,
+    ...(candidate && !candidate.systemAction && candidate.contentHtml.trim() ? { reply: candidate } : {})
+  };
 }
 
 export function buildTopicOpeningContent(topic: TopicOpeningSeed | null) {

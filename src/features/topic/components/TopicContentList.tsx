@@ -136,7 +136,8 @@ import {
   createReplyListProjector,
   getReplyKey,
   imagePreviewDescriptorsForReplies,
-  topicListItemSpacing
+  topicListItemSpacing,
+  type TopicReplyListItem
 } from '../model/replyListModel';
 import {
   topicListCompiledRow,
@@ -218,8 +219,9 @@ function reuseEqualEntries<Args extends unknown[], Entry>(project: (...args: Arg
 
 function topicListItemVisible(item: TopicListItem, disclosureStore: Parameters<typeof topicSemanticRowVisible>[2]) {
   const row = topicListCompiledRow(item);
+  if (!row?.ancestorFrames.length) return true;
   const scopeKey = topicListContentScope(item);
-  return !row || !scopeKey || topicSemanticRowVisible(row, scopeKey, disclosureStore);
+  return !scopeKey || topicSemanticRowVisible(row, scopeKey, disclosureStore);
 }
 
 const TopicStardustActionsContext = createContext<TopicActionsController | null>(null);
@@ -324,39 +326,32 @@ function rowPresentationPart(row: CompiledForumContentRow) {
   return row.ancestorFrames[0]?.part || row.part;
 }
 
-function isOpeningItem(item: TopicListItem) {
-  return (
-    item.type === 'topicContent' ||
-    item.type === 'topicQuoteSummary' ||
-    item.type === 'topicQuoteContent' ||
-    item.type === 'topicAcceptedAnswer' ||
-    item.type === 'topicPostlude'
-  );
+function isOpeningItem(item: TopicListItem): item is Exclude<TopicListItem, TopicReplyListItem> {
+  return item.type.startsWith('topic');
 }
 
 function topicSeparatorHeight(leading: TopicListItem, trailing?: TopicListItem) {
   if (!trailing || leading.type === 'topicHeader' || trailing.type === 'topicHeader') return 0;
-  if (topicListContentScope(leading) === topicListContentScope(trailing)) {
-    if (
-      trailing.type === 'topicQuoteContent' &&
-      (leading.type === 'topicQuoteSummary' || leading.type === 'topicQuoteContent')
-    )
-      return 0;
-    const left = topicListCompiledRow(leading);
-    const right = topicListCompiledRow(trailing);
-    if (left && right) {
-      if (continuesSameLogicalContentGroup(left, right)) return 0;
-      if (left.type === 'table' && right.type === 'table') return 12;
-    }
-  }
-  if (
+  if (trailing.type === 'topicQuoteContent' && topicListContentScope(leading) === topicListContentScope(trailing))
+    return 0;
+  const article =
     leading.type === 'topicContent' &&
     trailing.type === 'topicContent' &&
     leading.content.type !== 'poll' &&
-    trailing.content.type !== 'poll'
-  )
-    return 0;
-  return isOpeningItem(leading) || isOpeningItem(trailing) ? 10 : topicListItemSpacing(leading, trailing);
+    trailing.content.type !== 'poll';
+  const spacing = article
+    ? 0
+    : isOpeningItem(leading) || isOpeningItem(trailing)
+      ? 10
+      : topicListItemSpacing(leading, trailing);
+  const left = topicListCompiledRow(leading);
+  const right = topicListCompiledRow(trailing);
+  if (!left || !right) return spacing;
+  // Continuation can only remove space. Two independent tables are the sole exception.
+  const tables = left.type === 'table' && right.type === 'table';
+  if (!spacing && !tables) return 0;
+  if (topicListContentScope(leading) !== topicListContentScope(trailing)) return spacing;
+  return continuesSameLogicalContentGroup(left, right) ? 0 : tables ? 12 : spacing;
 }
 
 function TopicListItemSeparator({
@@ -781,37 +776,28 @@ export const TopicContentList = memo(function TopicContentList({
   );
 
   const topicColumnStyle = useMemo(() => ({ width: contentWidth }), [contentWidth]);
-  const openingAcceptedAnswerFloor = topic?.acceptedAnswerFloor;
-  const openingAccessRequirement = topic?.accessRequirement;
-  const openingContentHtml = topic?.contentHtml;
-  const openingTopicId = topic?.id;
-  const openingPolls = topic?.polls;
-  const openingPreparedContent = topic?.preparedContent;
-  const openingReplies = topic?.replies;
-  const openingSource = topic?.source;
-  const openingContent = useMemo(
-    () =>
-      buildTopicOpeningContent(
-        openingSource
-          ? {
-              accessRequirement: openingAccessRequirement,
-              contentHtml: openingContentHtml || '',
-              id: openingTopicId || '',
-              polls: openingPolls,
-              preparedContent: openingPreparedContent,
-              source: openingSource
-            }
-          : null
-      ),
-    [openingAccessRequirement, openingContentHtml, openingPolls, openingPreparedContent, openingSource, openingTopicId]
-  );
+  const {
+    acceptedAnswerFloor,
+    accessRequirement,
+    contentHtml = '',
+    id = '',
+    polls,
+    preparedContent,
+    replies: openingReplies
+  } = topic || {};
   const {
     contentItems: topicContentItems,
     legacyPollsVisible: legacyTopicPollsVisible,
     polls: topicPolls,
     previewImages: openingPreviewImages,
     showsAccessNotice: topicShowsAccessNotice
-  } = openingContent;
+  } = useMemo(
+    () =>
+      buildTopicOpeningContent(
+        itemSource ? { accessRequirement, contentHtml, id, polls, preparedContent, source: itemSource } : null
+      ),
+    [accessRequirement, contentHtml, id, itemSource, polls, preparedContent]
+  );
   const openingImagePreviewDescriptors = useMemo(
     () =>
       itemSource === 'linuxdo'
@@ -828,25 +814,9 @@ export const TopicContentList = memo(function TopicContentList({
         loadedQuotedReplies,
         showsAccessNotice: topicShowsAccessNotice,
         sourceReplies,
-        topic:
-          openingSource && openingTopicId
-            ? {
-                acceptedAnswerFloor: openingAcceptedAnswerFloor,
-                id: openingTopicId,
-                replies: openingReplies || [],
-                source: openingSource
-              }
-            : null
+        topic: itemSource && id ? { acceptedAnswerFloor, id, replies: openingReplies || [], source: itemSource } : null
       }),
-    [
-      loadedQuotedReplies,
-      sourceReplies,
-      openingAcceptedAnswerFloor,
-      openingReplies,
-      openingSource,
-      openingTopicId,
-      topicShowsAccessNotice
-    ]
+    [acceptedAnswerFloor, id, itemSource, loadedQuotedReplies, openingReplies, sourceReplies, topicShowsAccessNotice]
   );
   const acceptedReferenceKey = acceptedAnswer?.reply ? quotedPostReferenceKey(acceptedAnswer.reference) : undefined;
   const loadedQuotedReplyValues = useMemo(
@@ -874,7 +844,7 @@ export const TopicContentList = memo(function TopicContentList({
   );
   const imagePreviewDescriptors = useMemo(() => {
     if (!replyImages.length && !quotedImages.length) return openingImagePreviewDescriptors;
-    return [...openingImagePreviewDescriptors, ...replyImages, ...quotedImages];
+    return openingImagePreviewDescriptors.concat(replyImages, quotedImages);
   }, [openingImagePreviewDescriptors, quotedImages, replyImages]);
   const catalogReadyElapsedRef = useRef<{ elapsedMs?: number; topicRef: string }>({ topicRef: '' });
   useLayoutEffect(() => {
@@ -924,17 +894,16 @@ export const TopicContentList = memo(function TopicContentList({
   }, [acceptedAnswerReply?.contentHtml]);
   const acceptedAnswerLoading = Boolean(acceptedAnswer && loadingQuotedFloors[acceptedAnswer.instanceKey]);
   const acceptedAnswerViewKey = acceptedAnswer ? `${detailTopicStateKey}:${acceptedAnswer.instanceKey}` : '';
-  const acceptedAnswerSource = topic?.source;
   const acceptedAnswerContent = useMemo(
     () =>
-      acceptedAnswerReply && acceptedAnswerSource
+      acceptedAnswerReply && itemSource
         ? buildAcceptedAnswerContentItems({
             floor: acceptedAnswer?.floor || acceptedAnswerReply.floor || 0,
             reply: acceptedAnswerReply,
-            source: acceptedAnswerSource
+            source: itemSource
           })
         : { fullItems: [] as TopicContentItem[], previewItems: [] as TopicContentItem[] },
-    [acceptedAnswer?.floor, acceptedAnswerReply, acceptedAnswerSource]
+    [acceptedAnswer?.floor, acceptedAnswerReply, itemSource]
   );
   const requestAcceptedAnswer = useCallback(() => {
     if (!acceptedAnswer) return;
@@ -1152,8 +1121,9 @@ export const TopicContentList = memo(function TopicContentList({
   const prepareTerminalTab = useCallback(
     (scope: string, reportId: string, tabId: string, publish?: (doc: TerminalDocument) => void) => {
       const pending: Promise<void>[] = [];
-      const prepare = (row: CompiledForumContentRow | null) => {
+      const prepare = (row: CompiledForumContentRow | null, item?: TopicListItem) => {
         if (row?.type !== 'codeBlock' || row.variant !== 'terminal') return;
+        if (item && topicListContentScope(item) !== scope) return;
         const tab = row.ancestorFrames.find(
           (frame) => frame.kind === 'terminalTab' && frame.reportSemanticId === reportId && frame.tabId === tabId
         );
@@ -1174,7 +1144,7 @@ export const TopicContentList = memo(function TopicContentList({
         for (const item of items) if (item.type === 'content') prepare(item.row);
       } else {
         const items = scope === 'opening' || scope.startsWith('topic-quote:') ? topicOpeningListItems : replyListItems;
-        for (const item of items) if (topicListContentScope(item) === scope) prepare(topicListCompiledRow(item));
+        for (const item of items) prepare(topicListCompiledRow(item), item);
       }
       return pending.length ? Promise.all(pending) : undefined;
     },
@@ -1189,6 +1159,8 @@ export const TopicContentList = memo(function TopicContentList({
     ]
   );
   const disclosureStore = useTopicSplitDisclosureStore(detailTopicStateKey, prepareTerminalTab);
+  const { activeTabByKey, expandedByKey } = disclosureStore;
+  const visibility = useMemo(() => ({ activeTabByKey, expandedByKey }), [activeTabByKey, expandedByKey]);
   const acceptedFloor = acceptedAnswer?.floor;
   const acceptedAnswerListItems = useMemo<TopicListItem[]>(() => {
     if (acceptedFloor === undefined || topicShowsAccessNotice) return [];
@@ -1202,7 +1174,7 @@ export const TopicContentList = memo(function TopicContentList({
         type: 'topicAcceptedAnswer',
         key: `topic-accepted-answer-${acceptedFloor}`,
         content: visibleContent.filter(
-          (content) => !('row' in content) || topicSemanticRowVisible(content.row, 'accepted-answer', disclosureStore)
+          (content) => !('row' in content) || topicSemanticRowVisible(content.row, 'accepted-answer', visibility)
         ),
         preview: !acceptedAnswerFullVisible
       }
@@ -1213,7 +1185,7 @@ export const TopicContentList = memo(function TopicContentList({
     acceptedAnswerExpanded,
     acceptedAnswerFullVisible,
     acceptedFloor,
-    disclosureStore,
+    visibility,
     topicShowsAccessNotice
   ]);
   const topicPostludeVisible = Boolean(
@@ -1246,11 +1218,11 @@ export const TopicContentList = memo(function TopicContentList({
       for (const answer of acceptedAnswerListItems) items.push(answer);
       if (topicPostludeVisible) items.push({ type: 'topicPostlude', key: 'topic-postlude' });
     }
-    return projectTopicListItems(items, (row) => topicListItemVisible(row, disclosureStore));
-  }, [acceptedAnswerListItems, disclosureStore, showOpening, topicOpeningListItems, topicPostludeVisible]);
+    return projectTopicListItems(items, (row) => topicListItemVisible(row, visibility));
+  }, [acceptedAnswerListItems, visibility, showOpening, topicOpeningListItems, topicPostludeVisible]);
   const replyProjection = useMemo(
-    () => projectTopicListItems(replyListItems, (row) => topicListItemVisible(row, disclosureStore)),
-    [disclosureStore, replyListItems]
+    () => projectTopicListItems(replyListItems, (row) => topicListItemVisible(row, visibility)),
+    [visibility, replyListItems]
   );
   const topicListItems = useMemo(
     () =>
@@ -1372,13 +1344,12 @@ export const TopicContentList = memo(function TopicContentList({
     return reply ? getReplyKey(reply) : null;
   }, [activeTargetReply, read.readingEntry?.windowReady, sourceReplies]);
   const targetReplyListIndex = useMemo(() => {
-    const target = resolvedTargetReplyKey;
-    return targetReplyCommandKey && target
-      ? topicListItems.findIndex(
-          (listItem) => (listItem.type === 'reply' || listItem.type === 'replyStart') && listItem.key === target
-        )
-      : -1;
-  }, [resolvedTargetReplyKey, targetReplyCommandKey, topicListItems]);
+    if (!targetReplyCommandKey || !resolvedTargetReplyKey) return -1;
+    const index = replyProjection.items.findIndex(
+      (row) => (row.type === 'reply' || row.type === 'replyStart') && row.key === resolvedTargetReplyKey
+    );
+    return index < 0 ? -1 : openingProjection.items.length + index;
+  }, [openingProjection.items.length, replyProjection.items, resolvedTargetReplyKey, targetReplyCommandKey]);
   const targetIsOpeningPost = activeLocation?.kind === 'opening';
   const savedAnchor = targetIsOpeningPost || activeTargetReply?.readingResume ? read.readingEntry?.anchor : undefined;
   const savedRowIndex = useMemo(
@@ -2506,22 +2477,16 @@ export const TopicContentList = memo(function TopicContentList({
               : undefined
           ]}
         >
-          <TopicSelectionRenderHtmlConfig
-            renderers={genericHtmlRenderers}
-            renderersProps={htmlRenderersProps}
-            selectable={false}
-          >
-            <MemoizedReplyItem
-              row={listItem}
-              actions={replyActions}
-              display={replyDisplay}
-              quotes={replyQuotes}
-              pollSelections={pollSelections}
-              policySubmission={listItem.reply.policy ? policySubmissions[listItem.reply.policy.postId] : undefined}
-              isNew={typeof listItem.reply.floor === 'number' && listItem.reply.floor >= newReplyFloorStart}
-              isTerminal={listItem.key === terminalReplyItemKey}
-            />
-          </TopicSelectionRenderHtmlConfig>
+          <MemoizedReplyItem
+            row={listItem}
+            actions={replyActions}
+            display={replyDisplay}
+            quotes={replyQuotes}
+            pollSelections={pollSelections}
+            policySubmission={listItem.reply.policy ? policySubmissions[listItem.reply.policy.postId] : undefined}
+            isNew={typeof listItem.reply.floor === 'number' && listItem.reply.floor >= newReplyFloorStart}
+            isTerminal={listItem.key === terminalReplyItemKey}
+          />
         </View>,
         listItem.key
       );
@@ -2543,9 +2508,7 @@ export const TopicContentList = memo(function TopicContentList({
       copyAcceptedAnswerToClipboard,
       mediaSessionIdentity,
       expandedQuotes,
-      genericHtmlRenderers,
       highlightedTargetKey,
-      htmlRenderersProps,
       listHeader,
       item.id,
       item.url,

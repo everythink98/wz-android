@@ -5,20 +5,9 @@ import ts from 'typescript';
 import { afterEach, describe, expect, it } from 'vitest';
 
 const rootDir = path.resolve(__dirname, '../..');
-const RESOLUTION_EXTENSIONS = [
-  '.android.ts',
-  '.android.tsx',
-  '.android.cjs',
-  '.android.js',
-  '.native.ts',
-  '.native.tsx',
-  '.native.cjs',
-  '.native.js',
-  '.ts',
-  '.tsx',
-  '.cjs',
-  '.js'
-];
+const RESOLUTION_EXTENSIONS = ['.android', '.native', ''].flatMap((platform) =>
+  ['.ts', '.tsx', '.cjs', '.js'].map((extension) => platform + extension)
+);
 
 const temporaryDirectories: string[] = [];
 
@@ -37,14 +26,12 @@ function resolveStartupModule(projectRoot: string, fromFile: string, specifier: 
   } else {
     return { external: specifier };
   }
-  const candidates = [
-    basePath,
-    ...RESOLUTION_EXTENSIONS.map((extension) => `${basePath}${extension}`),
-    ...RESOLUTION_EXTENSIONS.map((extension) => path.join(basePath, `index${extension}`))
-  ];
-  for (const candidate of candidates) {
-    if (existsSync(candidate) && statSync(candidate).isFile()) {
-      return { file: candidate };
+  const isFile = (file: string) => existsSync(file) && statSync(file).isFile();
+  if (isFile(basePath)) return { file: basePath };
+  for (const prefix of [basePath, path.join(basePath, 'index')]) {
+    for (const extension of RESOLUTION_EXTENSIONS) {
+      const file = prefix + extension;
+      if (isFile(file)) return { file };
     }
   }
   return { missing: specifier };
@@ -91,7 +78,12 @@ function collectEagerTopLevelRequires(node: ts.Node, specifiers: string[]): void
     return;
   }
 
-  if (ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node)) {
+  if (
+    ts.isMethodDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) ||
+    ts.isSetAccessorDeclaration(node) ||
+    ts.isPropertyDeclaration(node)
+  ) {
     if (ts.canHaveDecorators(node)) {
       for (const decorator of ts.getDecorators(node) ?? []) {
         collectEagerTopLevelRequires(decorator, specifiers);
@@ -100,19 +92,7 @@ function collectEagerTopLevelRequires(node: ts.Node, specifiers: string[]): void
     if (ts.isComputedPropertyName(node.name)) {
       collectEagerTopLevelRequires(node.name.expression, specifiers);
     }
-    return;
-  }
-
-  if (ts.isPropertyDeclaration(node)) {
-    if (ts.canHaveDecorators(node)) {
-      for (const decorator of ts.getDecorators(node) ?? []) {
-        collectEagerTopLevelRequires(decorator, specifiers);
-      }
-    }
-    if (ts.isComputedPropertyName(node.name)) {
-      collectEagerTopLevelRequires(node.name.expression, specifiers);
-    }
-    if (hasModifier(node, ts.SyntaxKind.StaticKeyword) && node.initializer) {
+    if (ts.isPropertyDeclaration(node) && hasModifier(node, ts.SyntaxKind.StaticKeyword) && node.initializer) {
       collectEagerTopLevelRequires(node.initializer, specifiers);
     }
     return;
@@ -198,10 +178,9 @@ function topLevelValueImportSpecifiers(filePath: string): string[] {
 function collectStaticStartupViolations(projectRoot: string, entryRelativeFile = 'index.ts'): string[] {
   const visited = new Map<string, string>();
   const externals = new Set<string>();
-  const queue = [path.join(projectRoot, entryRelativeFile)];
+  const queue = new Set([path.join(projectRoot, entryRelativeFile)]);
 
-  while (queue.length > 0) {
-    const filePath = queue.shift()!;
+  for (const filePath of queue) {
     const key = path.resolve(filePath).toLowerCase();
     if (visited.has(key)) continue;
     visited.set(key, path.relative(projectRoot, filePath).replaceAll('\\', '/'));
@@ -211,7 +190,7 @@ function collectStaticStartupViolations(projectRoot: string, entryRelativeFile =
       if ('external' in resolved && resolved.external) {
         externals.add(resolved.external);
       } else if ('file' in resolved && resolved.file) {
-        queue.push(resolved.file);
+        queue.add(resolved.file);
       }
     }
   }
@@ -233,19 +212,24 @@ function collectStaticStartupViolations(projectRoot: string, entryRelativeFile =
   return violations;
 }
 
+function startupFixture(prefix: string) {
+  const fixtureRoot = mkdtempSync(path.join(tmpdir(), prefix));
+  temporaryDirectories.push(fixtureRoot);
+  const write = (relativeFile: string, content: string) => {
+    const target = path.join(fixtureRoot, relativeFile);
+    mkdirSync(path.dirname(target), { recursive: true });
+    writeFileSync(target, content);
+  };
+  return { fixtureRoot, write };
+}
+
 describe('lazy startup static import graph', () => {
   it('never eagerly evaluates MathJax, generated composer HTML, expo-sharing, or non-Feed screens from index.ts', () => {
     expect(collectStaticStartupViolations(rootDir, 'index.ts')).toEqual([]);
   });
 
   it('catches eager startup imports while allowing type-only and function-scoped lazy requires', () => {
-    const fixtureRoot = mkdtempSync(path.join(tmpdir(), 'wz-lazy-startup-'));
-    temporaryDirectories.push(fixtureRoot);
-    const write = (relativeFile: string, content: string) => {
-      const target = path.join(fixtureRoot, relativeFile);
-      mkdirSync(path.dirname(target), { recursive: true });
-      writeFileSync(target, content);
-    };
+    const { fixtureRoot, write } = startupFixture('wz-lazy-startup-');
 
     write(
       'index.ts',
@@ -287,13 +271,7 @@ describe('lazy startup static import graph', () => {
   });
 
   it('catches eager module-top-level require calls while allowing deferred callbacks and lazy route getters', () => {
-    const fixtureRoot = mkdtempSync(path.join(tmpdir(), 'wz-lazy-startup-require-'));
-    temporaryDirectories.push(fixtureRoot);
-    const write = (relativeFile: string, content: string) => {
-      const target = path.join(fixtureRoot, relativeFile);
-      mkdirSync(path.dirname(target), { recursive: true });
-      writeFileSync(target, content);
-    };
+    const { fixtureRoot, write } = startupFixture('wz-lazy-startup-require-');
 
     write('src/features/topic/TopicScreen.tsx', 'export const TopicScreen = () => null;');
     write('src/ui/composer/generated/editorDocument.js', 'module.exports = {};');

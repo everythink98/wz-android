@@ -1,4 +1,4 @@
-import { createContext, type ReactNode, useCallback, useContext, useMemo, useState, useSyncExternalStore } from 'react';
+import { createContext, type ReactNode, useCallback, use, useMemo, useState, useSyncExternalStore } from 'react';
 import type { CompiledForumContentRow, ForumContentAncestorFrame } from '@/domain/forum/topicContentSplit';
 import {
   createTerminalReportPresentation,
@@ -144,11 +144,11 @@ export function TopicSplitDisclosureScope({ children, scopeKey }: { children: Re
 }
 
 export function useTopicSplitDisclosureScopeKey() {
-  return useContext(TopicSplitDisclosureScopeContext);
+  return use(TopicSplitDisclosureScopeContext);
 }
 
 export function useTopicImageGallery(semanticId: string) {
-  const store = useContext(TopicSplitDisclosureStoreContext);
+  const store = use(TopicSplitDisclosureStoreContext);
   const scopeKey = useTopicSplitDisclosureScopeKey();
   if (!store || !scopeKey) throw new Error('TopicSplitDisclosureProvider and scope are required');
   const key = `${scopeKey}\u0000imageGallery\u0000${semanticId}`;
@@ -170,9 +170,10 @@ function topicTerminalReportKey(scopeKey: string, semanticId: string) {
 }
 
 export function useTerminalReportPresentation(semanticId?: string) {
-  const store = useContext(TopicSplitDisclosureStoreContext);
-  const scopeKey = useTopicSplitDisclosureScopeKey();
-  if (!store || !scopeKey || !semanticId || !createTerminalReportPresentation) return;
+  if (!semanticId || !createTerminalReportPresentation) return;
+  const store = use(TopicSplitDisclosureStoreContext);
+  const scopeKey = use(TopicSplitDisclosureScopeContext);
+  if (!store || !scopeKey) return;
   const key = topicTerminalReportKey(scopeKey, semanticId);
   const existing = store.reports.get(key);
   if (existing) return existing;
@@ -214,7 +215,7 @@ export function useTopicSplitDisclosure({
   kind: TopicSplitDisclosureKind;
   semanticId: string;
 }) {
-  const store = useContext(TopicSplitDisclosureStoreContext);
+  const store = use(TopicSplitDisclosureStoreContext);
   const scopeKey = useTopicSplitDisclosureScopeKey();
   if (!store || !scopeKey) throw new Error('TopicSplitDisclosureProvider and scope are required');
   const key = topicSplitDisclosureKey(scopeKey, kind, semanticId);
@@ -226,7 +227,7 @@ export function useTopicSplitDisclosure({
 }
 
 export function useTopicTerminalReport({ defaultTabId, semanticId }: { defaultTabId: string; semanticId: string }) {
-  const store = useContext(TopicSplitDisclosureStoreContext);
+  const store = use(TopicSplitDisclosureStoreContext);
   const scopeKey = useTopicSplitDisclosureScopeKey();
   const presentation = useTerminalReportPresentation(semanticId);
   if (!store || !scopeKey) throw new Error('TopicSplitDisclosureProvider and scope are required');

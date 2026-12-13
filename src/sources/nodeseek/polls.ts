@@ -1,11 +1,4 @@
-import {
-  createForumTextIndex,
-  escapeHtmlText,
-  forumNodeText,
-  isRecord,
-  parseHtml,
-  type ForumTextTape
-} from '@/domain/forum/html';
+import { escapeHtmlText, forumNodeText, isRecord, nodeTagName, parseHtml } from '@/domain/forum/html';
 import type { TopicPoll, TopicPollOption } from '@/domain/forum/models';
 import { FORUM_NODESEEK_POLL_TAG } from '@/domain/forum/contentTags';
 import type { HTMLElement, Node } from 'node-html-parser';
@@ -37,61 +30,38 @@ export function nodeSeekPollPlaceholderHtml(id: string) {
   return `<${FORUM_NODESEEK_POLL_TAG} id="${encodeURIComponent(id)}"></${FORUM_NODESEEK_POLL_TAG}>`;
 }
 
-type PollShellText = { length: number; prefix: string };
 const MAX_POLL_LABEL_LENGTH = 16;
 
-function pollShellText(value: string): PollShellText {
-  const text = value.replace(/\s/g, '');
-  return {
-    length: text.length,
-    prefix: text.slice(0, MAX_POLL_LABEL_LENGTH)
-  };
-}
-
-function pollMarkerShellIndex(root: HTMLElement) {
-  const text = createForumTextIndex(root);
-  const queries = new Map<ForumTextTape, (start: number, end: number) => PollShellText>();
-  const leaves = new WeakMap<Node, PollShellText>();
-  return (node: Node) => {
-    let summary = leaves.get(node);
-    if (!summary) {
-      const segments = node.nodeType === 1 ? text.range(node as HTMLElement) : [];
-      summary = pollShellText(node.nodeType === 1 ? '' : forumNodeText(node));
-      for (const segment of segments) {
-        let query = queries.get(segment.tape);
-        if (!query) {
-          const { text: source, nonWhitespacePrefix: counts } = segment.tape;
-          const character = (rank: number) => {
-            let low = 0;
-            let high = source.length;
-            while (low < high) {
-              const middle = (low + high) >>> 1;
-              if (counts[middle + 1] < rank) low = middle + 1;
-              else high = middle;
-            }
-            return source[low];
-          };
-          query = (start, end) => {
-            const length = counts[end] - counts[start];
-            let prefix = '';
-            for (let offset = 1; offset <= Math.min(MAX_POLL_LABEL_LENGTH, length); offset++)
-              prefix += character(counts[start] + offset);
-            return { length, prefix };
-          };
-          queries.set(segment.tape, query);
+function pollMarkerShellIndex() {
+  const labels = new WeakMap<Node, string>();
+  return (root: Node) => {
+    // Only inspect candidate shells. Share the bounded child labels of overlapping candidates.
+    const nodes = [root];
+    for (const node of nodes) {
+      if (labels.has(node)) continue;
+      if (node.nodeType !== 1) {
+        let label = '';
+        for (const [char] of forumNodeText(node).matchAll(/\S/g)) {
+          label += char;
+          if (label.length > MAX_POLL_LABEL_LENGTH) break;
         }
-        const part = query(segment.start, segment.end);
-        summary = {
-          length: summary.length + part.length,
-          prefix: (summary.prefix + part.prefix).slice(0, MAX_POLL_LABEL_LENGTH)
-        };
+        labels.set(node, label);
+      } else if (nodeTagName(node) === 'br') {
+        labels.set(node, '');
+      } else {
+        for (const child of node.childNodes) nodes.push(child);
       }
-      leaves.set(node, summary);
     }
-    return (
-      summary.length <= MAX_POLL_LABEL_LENGTH &&
-      /^(?:"?>)?(?:提交投票)?(?:[（(](?:可多选|多选|单选)[）)])?$/.test(summary.prefix)
-    );
+    for (const node of nodes.reverse()) {
+      if (labels.has(node)) continue;
+      let label = '';
+      for (const child of node.childNodes) {
+        label += labels.get(child)!;
+        if (label.length > MAX_POLL_LABEL_LENGTH) break;
+      }
+      labels.set(node, label.slice(0, MAX_POLL_LABEL_LENGTH + 1));
+    }
+    return /^(?:"?>)?(?:提交投票)?(?:[（(](?:可多选|多选|单选)[）)])?$/.test(labels.get(root)!);
   };
 }
 
@@ -174,21 +144,21 @@ function pollMarkupSnapshot(root: HTMLElement) {
   }
   return {
     nodes,
+    markerShell: pollMarkerShellIndex(),
     siblings,
     remove,
     flush() {
       for (const parent of parents) parent.childNodes = parent.childNodes.filter((child) => !removed.has(child));
+      return parents.size > 0;
     }
   };
 }
 
 function collapsePollMarkerContainers(
-  root: HTMLElement,
+  { nodes, siblings, markerShell }: ReturnType<typeof pollMarkupSnapshot>,
   ids: ReadonlySet<string>,
   affectedContainers?: ReadonlySet<HTMLElement>
 ) {
-  const { nodes, siblings } = pollMarkupSnapshot(root);
-  const markerShell = pollMarkerShellIndex(root);
   const replacements = new Map<Node, HTMLElement>();
   const parents = new Set<HTMLElement>();
   for (const [element, record] of nodes) {
@@ -215,36 +185,33 @@ function collapsePollMarkerContainers(
     container.parentNode = null;
   }
   for (const parent of parents) parent.childNodes = parent.childNodes.map((child) => replacements.get(child) || child);
+  return parents.size > 0;
 }
 
 export function normalizeNodeSeekPollPlaceholderNodes(root: HTMLElement, pollIds: Iterable<string>) {
   const placeholderIds = new Set(pollIds);
-  if (!placeholderIds.size) {
-    return;
-  }
-  collapsePollMarkerContainers(root, placeholderIds);
+  if (!placeholderIds.size) return;
   let snapshot = pollMarkupSnapshot(root);
-  let markerShell = pollMarkerShellIndex(root);
+  if (collapsePollMarkerContainers(snapshot, placeholderIds)) snapshot = pollMarkupSnapshot(root);
+
   const deferredShells = new Set<Node>();
+  function removeShell(node: Node | null | undefined) {
+    if (!node) return;
+    const record = snapshot.nodes.get(node as HTMLElement);
+    if (record?.tag === FORUM_NODESEEK_POLL_TAG || record?.protected || !snapshot.markerShell(node)) return;
+    if (record?.polls) deferredShells.add(node);
+    else snapshot.remove(node);
+  }
+
   for (const [element, record] of snapshot.nodes) {
     if (element === root || (record.tag !== 'p' && record.tag !== 'div')) continue;
     const link = snapshot.siblings.get(element)!;
     const adjacentPoll = [link.previousElement, link.nextElement].find(
       (sibling) => sibling && snapshot.nodes.get(sibling)?.tag === FORUM_NODESEEK_POLL_TAG
     );
-    if (
-      adjacentPoll &&
-      placeholderIds.has(String(adjacentPoll.getAttribute('id') || '')) &&
-      !record.protectedChildren &&
-      markerShell(element)
-    ) {
-      if (record.polls) deferredShells.add(element);
-      else snapshot.remove(element);
-    }
+    if (adjacentPoll && placeholderIds.has(String(adjacentPoll.getAttribute('id') || ''))) removeShell(element);
   }
-  snapshot.flush();
-  snapshot = pollMarkupSnapshot(root);
-  markerShell = pollMarkerShellIndex(root);
+  if (snapshot.flush()) snapshot = pollMarkupSnapshot(root);
   const seen = new Set<string>();
   const deduplicatedContainers = new Set<HTMLElement>();
   for (const [element, record] of snapshot.nodes) {
@@ -254,15 +221,7 @@ export function normalizeNodeSeekPollPlaceholderNodes(root: HTMLElement, pollIds
       continue;
     }
     const adjacentPrefix = snapshot.siblings.get(element)?.previous;
-    if (
-      adjacentPrefix &&
-      snapshot.nodes.get(adjacentPrefix as HTMLElement)?.tag !== FORUM_NODESEEK_POLL_TAG &&
-      !snapshot.nodes.get(adjacentPrefix as HTMLElement)?.protected &&
-      markerShell(adjacentPrefix)
-    ) {
-      if (snapshot.nodes.get(adjacentPrefix as HTMLElement)?.polls) deferredShells.add(adjacentPrefix);
-      else snapshot.remove(adjacentPrefix);
-    }
+    removeShell(adjacentPrefix);
     const anchor = record.paragraph || element;
     const previousElement = snapshot.siblings.get(anchor)?.previousElement;
     // Deferred shells must expose the same preceding element as immediate removal did.
@@ -270,15 +229,7 @@ export function normalizeNodeSeekPollPlaceholderNodes(root: HTMLElement, pollIds
       previousElement === adjacentPrefix && adjacentPrefix && deferredShells.has(adjacentPrefix)
         ? snapshot.siblings.get(adjacentPrefix)?.previousElement
         : previousElement;
-    if (
-      previous &&
-      snapshot.nodes.get(previous)?.tag !== FORUM_NODESEEK_POLL_TAG &&
-      !snapshot.nodes.get(previous)?.protected &&
-      markerShell(previous)
-    ) {
-      if (snapshot.nodes.get(previous)?.polls) deferredShells.add(previous);
-      else snapshot.remove(previous);
-    }
+    removeShell(previous);
     if (seen.has(id)) {
       const container = record.paragraph || record.div;
       if (container) deduplicatedContainers.add(container);
@@ -287,18 +238,18 @@ export function normalizeNodeSeekPollPlaceholderNodes(root: HTMLElement, pollIds
     }
     seen.add(id);
   }
-  snapshot.flush();
+  const changed = snapshot.flush();
   if (deferredShells.size) {
-    snapshot = pollMarkupSnapshot(root);
-    markerShell = pollMarkerShellIndex(root);
+    if (changed) snapshot = pollMarkupSnapshot(root);
     for (const node of deferredShells) {
       const record = snapshot.nodes.get(node as HTMLElement);
-      if (record && !record.polls && !record.protectedChildren && markerShell(node)) snapshot.remove(node);
+      if (record && !record.polls && !record.protectedChildren && snapshot.markerShell(node)) snapshot.remove(node);
     }
     snapshot.flush();
   }
   // Deduplication can leave a single empty-text poll inside a paragraph; lift it before shell cleanup.
-  if (deduplicatedContainers.size) collapsePollMarkerContainers(root, placeholderIds, deduplicatedContainers);
+  if (deduplicatedContainers.size)
+    collapsePollMarkerContainers(pollMarkupSnapshot(root), placeholderIds, deduplicatedContainers);
 }
 
 export function normalizeNodeSeekVoteMarkers(root: HTMLElement, pollIds: Iterable<string>) {

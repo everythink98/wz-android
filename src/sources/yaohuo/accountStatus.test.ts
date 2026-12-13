@@ -1,10 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
-vi.mock('expo-secure-store', () => ({
-  getItemAsync: vi.fn(async () => null),
-  setItemAsync: vi.fn(async () => undefined),
-  deleteItemAsync: vi.fn(async () => undefined)
-}));
+const { emptySecureStore } = await vi.hoisted(() => import('../../../tests/helpers/storageMocks'));
+vi.mock('expo-secure-store', emptySecureStore);
 vi.mock('react-native', () => ({ NativeModules: {} }));
 
 import { readYaohuoAccountStatus } from './accountStatus';

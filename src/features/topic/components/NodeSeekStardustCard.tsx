@@ -7,13 +7,11 @@ import type { NodeSeekStardustStatus } from '@/domain/forum/nodeSeekStardust';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import {
-  createUiFontSizer,
   readerRadii,
   type ReaderStyleSettings,
   alphaColor,
-  fontFamilyValue,
-  type ReaderTheme,
-  textSizeStyle
+  createUiTypography,
+  type ReaderTheme
 } from '@/ui/theme/tokens';
 import { topicActionDecisionMessage } from '../actions/topicActionDecision';
 import type { TopicActionsController } from '../actions/useTopicActionsController';
@@ -27,7 +25,7 @@ import {
 } from './NodeSeekStardustPaymentsSheet';
 
 function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const fontSize = createUiFontSizer(settings);
+  const ui = createUiTypography(settings);
   return StyleSheet.create({
     card: {
       alignSelf: 'stretch',
@@ -41,28 +39,17 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     },
     header: { alignItems: 'center', flexDirection: 'row', gap: 10, justifyContent: 'space-between' },
     title: {
-      color: theme.ink,
+      ...ui.text(theme.ink, 16, 22),
       flex: 1,
-      fontFamily: fontFamilyValue(settings.uiFontFamily),
-      ...textSizeStyle(fontSize(16), fontSize(22)),
       fontWeight: '700'
     },
     amount: {
-      color: theme.warning,
-      fontFamily: fontFamilyValue(settings.uiFontFamily),
-      ...textSizeStyle(fontSize(16), fontSize(22)),
-      fontWeight: '700',
+      ...ui.weightedText('700', theme.warning, 16, 22),
       fontVariant: ['tabular-nums']
     },
-    text: {
-      color: theme.ink,
-      fontFamily: fontFamilyValue(settings.uiFontFamily),
-      ...textSizeStyle(fontSize(14), fontSize(20))
-    },
+    text: ui.text(theme.ink, 14, 20),
     meta: {
-      color: theme.muted,
-      fontFamily: fontFamilyValue(settings.uiFontFamily),
-      ...textSizeStyle(fontSize(12), fontSize(17)),
+      ...ui.text(theme.muted, 12, 17),
       fontVariant: ['tabular-nums']
     },
     error: { color: theme.danger },

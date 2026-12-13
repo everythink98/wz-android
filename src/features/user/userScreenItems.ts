@@ -15,31 +15,22 @@ export type UserListItem =
   | { type: 'topic'; key: string; topic: Topic }
   | { type: 'reply'; key: string; reply: UserReplyActivity };
 
-function uniqueListKey(baseKey: string, seen: Map<string, number>) {
-  const count = seen.get(baseKey) || 0;
-  seen.set(baseKey, count + 1);
-  return count === 0 ? baseKey : `${baseKey}:${count + 1}`;
-}
-
 export function createUserListItems(
   tab: UserActivityTab,
   topics: Topic[],
   replies: UserReplyActivity[]
 ): UserListItem[] {
   const seen = new Map<string, number>();
+  const key = (base: string) => {
+    const count = (seen.get(base) ?? 0) + 1;
+    seen.set(base, count);
+    return count === 1 ? base : `${base}:${count}`;
+  };
   const items: UserListItem[] = [{ type: 'tabs', key: 'user-activity-tabs' }];
   if (tab === 'replies') {
-    for (const reply of replies) {
-      items.push({
-        type: 'reply',
-        key: uniqueListKey(`${reply.source}:reply:${reply.id}`, seen),
-        reply
-      });
-    }
+    for (const reply of replies) items.push({ type: 'reply', key: key(`${reply.source}:reply:${reply.id}`), reply });
   } else {
-    for (const topic of topics) {
-      items.push({ type: 'topic', key: uniqueListKey(`${topic.source}:${topic.id}`, seen), topic });
-    }
+    for (const topic of topics) items.push({ type: 'topic', key: key(`${topic.source}:${topic.id}`), topic });
   }
   return items;
 }

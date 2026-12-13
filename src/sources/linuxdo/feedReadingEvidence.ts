@@ -316,23 +316,6 @@ export function mergeTopicsWithLinuxDoMetadata(current: Topic[], incoming: Topic
   return merged;
 }
 
-function hasSufficientExplicitUnseenEvidence(raw: Record<string, unknown>, topic: Topic) {
-  if (raw.unseen !== true || topic.source !== 'linuxdo' || topic.isPrivateMessage) return false;
-  if (raw.last_read_post_number !== undefined && raw.last_read_post_number !== null) return false;
-  if (topic.reading?.lastReadPostNumber !== undefined) return false;
-  if (
-    !hasValidHighestPostNumber(raw.highest_post_number) ||
-    !hasValidHighestPostNumber(topic.reading?.highestPostNumber)
-  ) {
-    return false;
-  }
-  if (raw.unread !== undefined && raw.unread !== null && raw.unread !== false) return false;
-  if (raw.unread_posts !== undefined && raw.unread_posts !== null && raw.unread_posts !== 0) return false;
-  if (raw.new_posts !== undefined && raw.new_posts !== null && raw.new_posts !== 0) return false;
-  if (topic.reading?.readPostNumbers?.length) return false;
-  return true;
-}
-
 export function isExplicitlyUnseenLinuxDoTopic(value: unknown, expectedScope?: string): boolean {
   const evidence = readingEvidenceForTopic(value);
   if (!evidence || !evidence.trustworthyUnseen || evidence.requiresBackfillConfirmation || evidence.malformedReading) {
@@ -361,7 +344,7 @@ export function recordLinuxDoFeedReading(topic: Topic, raw: Record<string, unkno
   const malformedReading = hasMalformedLinuxDoReadingField(raw);
   setLinuxDoResponseReadingEvidence(topic, {
     scope,
-    trustworthyUnseen: !malformedReading && hasSufficientExplicitUnseenEvidence(raw, topic),
+    trustworthyUnseen: !malformedReading && raw.unseen === true && hasValidHighestPostNumber(raw.highest_post_number),
     requiresBackfillConfirmation: false,
     malformedReading
   });

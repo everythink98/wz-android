@@ -1,5 +1,5 @@
 import type { TopicPoll } from '@/domain/forum/models';
-import type { HTMLElement } from 'node-html-parser';
+import { HTMLElement, TextNode } from 'node-html-parser';
 import {
   escapeHtmlAttribute,
   escapeHtmlText,
@@ -20,9 +20,7 @@ import { normalizeDiscoursePolicyMarkup } from '@/sources/discourse/policy';
 function redditSourceUrl(value: unknown) {
   try {
     const url = new URL(String(value || ''), LINUXDO_BASE_URL);
-    if (url.hostname.toLowerCase() !== 'embed.reddit.com') {
-      return '';
-    }
+    if (url.hostname.toLowerCase() !== 'embed.reddit.com') return '';
     url.protocol = 'https:';
     url.hostname = 'www.reddit.com';
     url.port = '';
@@ -35,39 +33,39 @@ function redditSourceUrl(value: unknown) {
 }
 
 function linuxDoContentTransform(html: unknown, polls: TopicPoll[] | undefined) {
-  const pollNames = new Set((polls || []).map((poll) => poll.name).filter((name): name is string => Boolean(name)));
+  const pollNames = new Set((polls || []).map((poll) => poll.name));
   const normalizeCallouts = discourseContentNeedsCalloutNormalization(html);
-  // HTML entities can spell class names, so only skip the walk for unambiguous input.
-  const canContainPolicy = typeof html !== 'string' || html.includes('policy') || html.includes('&');
+  // Entities can spell class values, but not attribute names or tags.
+  if (typeof html === 'string' && !/iframe/i.test(html) && (!/class/i.test(html) || !/math|policy|poll|&/.test(html)))
+    return normalizeCallouts ? normalizeDiscourseCallouts : undefined;
   return (root: HTMLElement) => {
-    if (canContainPolicy) normalizeDiscoursePolicyMarkup(root);
+    if (typeof html !== 'string' || html.includes('policy') || (html.includes('&') && root.querySelector('.policy')))
+      normalizeDiscoursePolicyMarkup(root);
     for (const [selector, tagName] of [
       ['div.math', FORUM_MATH_BLOCK_TAG],
       ['span.math', FORUM_MATH_INLINE_TAG]
     ] as const) {
       transformForumElements(root, root.querySelectorAll(selector), (node) => {
         const source = forumNodeText(node).trim();
-        return source ? parseForumContentHtml(`<${tagName}>${escapeHtmlText(source)}</${tagName}>`).childNodes : [];
+        if (!source) return [];
+        const math = new HTMLElement(tagName, {});
+        math.set_content(new TextNode(escapeHtmlText(source)));
+        return [math];
       });
     }
-    transformForumElements(root, root.querySelectorAll('.poll'), (node) => {
-      const name = String(node.getAttribute('data-poll-name') || '').trim();
-      if (name && pollNames.has(name)) {
-        return parseForumContentHtml(discoursePollPlaceholder(name)).childNodes;
-      }
-    });
+    if (pollNames.size)
+      transformForumElements(root, root.querySelectorAll('.poll'), (node) => {
+        const name = node.getAttribute('data-poll-name')?.trim();
+        if (name && pollNames.has(name)) return parseForumContentHtml(discoursePollPlaceholder(name)).childNodes;
+      });
     transformForumElements(root, root.querySelectorAll('iframe'), (node) => {
       const href = redditSourceUrl(node.getAttribute('src'));
-      if (!href) {
-        return;
-      }
+      if (!href) return;
       return parseForumContentHtml(
         `<${FORUM_LINK_CARD_TAG} href="${escapeHtmlAttribute(href)}" site="Reddit" title="Reddit 帖子" description="在 Reddit 中查看原帖"></${FORUM_LINK_CARD_TAG}>`
       ).childNodes;
     });
-    if (normalizeCallouts) {
-      normalizeDiscourseCallouts(root);
-    }
+    if (normalizeCallouts) normalizeDiscourseCallouts(root);
   };
 }
 

@@ -1,9 +1,19 @@
 import { describe, expect, it } from 'vitest';
 import { parseForumContentHtml, parseHtml } from '@/domain/forum/html';
 import { normalizeNodeSeekPollPlaceholderNodes, normalizeNodeSeekVoteMarkers } from './polls';
-import { withHtmlWorkBudget } from '../../../tests/helpers/htmlWorkBudget';
+import { withHtmlDecodedInputBudget, withHtmlWorkBudget } from '../../../tests/helpers/htmlWorkBudget';
 
 describe('NodeSeek poll markup', () => {
+  it('checks only potential poll labels, keeping unrelated long text and code intact', () => {
+    const body = '<pre>' + 'log &amp; text\n'.repeat(4096) + '</pre><p>正文</p>';
+    const poll = '<forum-nodeseek-poll id="7"></forum-nodeseek-poll>';
+    const root = parseForumContentHtml(
+      body + '<p>提<span>交</span>&nbsp;投<br>票</p><div>（可多选）' + poll + '</div>'
+    );
+    withHtmlDecodedInputBudget(128, () => normalizeNodeSeekPollPlaceholderNodes(root, ['7']));
+    expect(root.toString()).toBe(body + poll);
+  });
+
   it('preserves neighboring explanations, linked text and compiled media while filling a reply poll', () => {
     const marker = '<forum-nodeseek-poll id="7"></forum-nodeseek-poll>';
     for (const neighbor of [

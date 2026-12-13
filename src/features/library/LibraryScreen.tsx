@@ -47,6 +47,7 @@ import {
   type LibraryListItem
 } from './libraryScreenItems';
 
+const LibraryRail = memo(PillRail);
 const LIBRARY_TAB_ITEMS = [
   { value: 'favorites', label: '帖子' },
   { value: 'users', label: '关注用户' },
@@ -531,7 +532,7 @@ export const LibraryScreen = memo(function LibraryScreen({
         <View style={styles.stack}>
           <View style={styles.toolbarRow}>
             <View style={styles.toolbarRail}>
-              <PillRail
+              <LibraryRail
                 variant="tabs"
                 items={LIBRARY_TAB_ITEMS}
                 value={viewportTab}
@@ -545,7 +546,7 @@ export const LibraryScreen = memo(function LibraryScreen({
           </View>
           <View testID="library-filters" style={styles.toolbarRow}>
             <View style={styles.toolbarRail}>
-              <PillRail
+              <LibraryRail
                 variant="subtabs"
                 items={sourceItems}
                 value={sourceFilter}

@@ -1,4 +1,4 @@
-import { sameMediaSequence } from './mediaSequence';
+import { projectRegionRows, sameMediaSequence } from './mediaSequence';
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { topicListCompiledRow, topicListContentScope, type TopicListItem } from '../model/topicListModel';
 
@@ -30,15 +30,11 @@ type ViewportItemMetadata = {
 
 function dynamicRegionIdentities(item: TopicListItem) {
   const identities: string[] = [];
-  if (item.type === 'topicQuoteSummary' || item.type === 'topicQuoteContent') {
-    identities.push(`quote:${item.type === 'topicQuoteSummary' ? item.content.instanceKey : item.instanceKey}`);
-  }
-  if (item.type === 'replyQuoteSummary' || item.type === 'replyQuoteContent') {
-    identities.push(`quote:${item.type === 'replyQuoteSummary' ? item.key : item.instanceKey}`);
-  }
-  if (item.type === 'topicAcceptedAnswer') {
-    identities.push(`accepted:${item.key}`);
-  }
+  if (item.type === 'topicQuoteContent' || item.type === 'replyQuoteContent')
+    identities.push(`quote:${item.instanceKey}`);
+  else if (item.type === 'topicQuoteSummary') identities.push(`quote:${item.content.instanceKey}`);
+  else if (item.type === 'replyQuoteSummary') identities.push(`quote:${item.key}`);
+  else if (item.type === 'topicAcceptedAnswer') identities.push(`accepted:${item.key}`);
 
   const row = topicListCompiledRow(item);
   // Ordinary rows never need a region key, which can include a hash of the reply body.
@@ -49,16 +45,14 @@ function dynamicRegionIdentities(item: TopicListItem) {
   if (row.type === 'disclosureHeader') {
     identities.push(`${scope}:disclosure:${row.disclosureKind}:${row.semanticId}`);
   }
-  if (row.type === 'terminalReportHeader') {
-    identities.push(`${scope}:terminal:${row.semanticId}`);
-  }
-  row.ancestorFrames.forEach((frame) => {
+  if (row.type === 'terminalReportHeader') identities.push(`${scope}:terminal:${row.semanticId}`);
+  for (const frame of row.ancestorFrames) {
     if (frame.kind === 'details' || frame.kind === 'callout') {
       identities.push(`${scope}:disclosure:${frame.kind}:${frame.semanticId}`);
     } else if (frame.kind === 'terminalTab') {
       identities.push(`${scope}:terminal:${frame.reportSemanticId}`);
     }
-  });
+  }
   return identities.length > 1 ? [...new Set(identities)] : identities;
 }
 
@@ -131,42 +125,26 @@ function reconcileSnapshot(
   const changedRegions = snapshot.regions.filter(
     (region) => !sameMediaSequence(region.rowKeys, membership.get(region.identity) || [])
   );
-  if (
-    !changedRegions.length &&
-    snapshot.rowKeys.every((key) => indexByKey.has(key)) &&
-    snapshot.visibleRowKeys.every((key) => indexByKey.has(key))
-  )
+  const present = (key: string) => indexByKey.has(key);
+  if (!changedRegions.length && snapshot.rowKeys.every(present) && snapshot.visibleRowKeys.every(present))
     return snapshot;
-  const stableRowKeys = snapshot.rowKeys.filter((key) => indexByKey.has(key));
-  const stableVisibleRowKeys = snapshot.visibleRowKeys.filter((key) => indexByKey.has(key));
+  const stableRowKeys = snapshot.rowKeys.filter(present);
+  const stableVisibleRowKeys = snapshot.visibleRowKeys.filter(present);
   if (!changedRegions.length) {
     return { ...snapshot, rowKeys: stableRowKeys, visibleRowKeys: stableVisibleRowKeys };
   }
 
   const projectedVisibleRowKeys = new Set(stableVisibleRowKeys);
-  changedRegions.forEach((region) => {
-    const currentRegionRowKeys = membership.get(region.identity) || [];
-    snapshot.visibleRowKeys.forEach((visibleKey) => {
-      if (indexByKey.has(visibleKey)) return;
-      const previousOrdinal = region.rowKeys.indexOf(visibleKey);
-      if (previousOrdinal < 0) return;
-      const replacementKey = currentRegionRowKeys[Math.min(previousOrdinal, currentRegionRowKeys.length - 1)];
-      if (replacementKey) projectedVisibleRowKeys.add(replacementKey);
-    });
-  });
+  const missingKeys = snapshot.visibleRowKeys.filter((key) => !indexByKey.has(key));
+  for (const region of changedRegions) {
+    const replacements = projectRegionRows(region.rowKeys, membership.get(region.identity), missingKeys);
+    for (const key of replacements) if (key) projectedVisibleRowKeys.add(key);
+  }
 
-  const candidateIndexes = [...projectedVisibleRowKeys]
-    .map((key) => indexByKey.get(key))
-    .filter((index): index is number => index !== undefined)
-    .sort((left, right) => left - right);
+  const candidateIndexes = Array.from(projectedVisibleRowKeys, (key) => indexByKey.get(key)!).sort((a, b) => a - b);
   const firstVisibleIndex = candidateIndexes[0];
   if (firstVisibleIndex === undefined) {
-    return {
-      ...snapshot,
-      regions: [],
-      rowKeys: stableRowKeys,
-      visibleRowKeys: stableVisibleRowKeys
-    };
+    return { ...snapshot, regions: [], rowKeys: stableRowKeys, visibleRowKeys: stableVisibleRowKeys };
   }
 
   const changedRegionIds = new Set(changedRegions.map((region) => region.identity));
@@ -237,12 +215,9 @@ export function useTopicBodyMediaViewport({
         sessionIdentity
       };
 
-      const visibleRowKeys = visibleIndexes
-        .map((index) => items[index]?.key)
-        .filter((key): key is string => Boolean(key));
-      const rowKeys = directionalWindowIndexes(visibleIndexes, scrollingForward, items.length)
-        .map((index) => items[index]?.key)
-        .filter((key): key is string => Boolean(key));
+      const keysAt = (indexes: readonly number[]) => indexes.map((index) => items[index]?.key).filter(Boolean);
+      const visibleRowKeys = keysAt(visibleIndexes);
+      const rowKeys = keysAt(directionalWindowIndexes(visibleIndexes, scrollingForward, items.length));
       const activeRegionIdentities = [...new Set(visibleIndexes.flatMap((index) => regionsByIndex.get(index) || []))];
       const nextSnapshot = {
         regions: activeRegionIdentities.map((identity) => ({ identity, rowKeys: membership.get(identity) || [] })),

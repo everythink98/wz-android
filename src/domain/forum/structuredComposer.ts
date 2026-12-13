@@ -179,7 +179,9 @@ export function composerMarkdownIsEmpty(markdown: string) {
   return !text.slice(cursor).trim();
 }
 
-export function validatePendingNodeSeekPoll(value: Omit<PendingNodeSeekPoll, 'fingerprint'> | PendingNodeSeekPoll) {
+type PollInput = Omit<PendingNodeSeekPoll, 'fingerprint'> | PendingNodeSeekPoll;
+
+export function validatePendingNodeSeekPoll(value: PollInput) {
   const localId = cleanLocalId(value.localId);
   const title = cleanPollText(value.title);
   const options = value.options.map(cleanPollText).filter(Boolean);
@@ -206,22 +208,16 @@ function fnv1a(value: string, seed: number) {
   return hash.toString(16).padStart(8, '0');
 }
 
-export function fingerprintNodeSeekPoll(value: Omit<PendingNodeSeekPoll, 'fingerprint'> | PendingNodeSeekPoll) {
-  const poll = validatePendingNodeSeekPoll(value);
-  const canonical = JSON.stringify({
-    title: poll.title,
-    multiple: poll.multiple,
-    isPublic: poll.isPublic,
-    options: poll.options
-  });
-  return `${fnv1a(canonical, 0x811c9dc5)}${fnv1a(canonical, 0x9e3779b9)}`;
+export function fingerprintNodeSeekPoll(value: PollInput) {
+  return normalizePendingNodeSeekPoll(value).fingerprint;
 }
 
-export function normalizePendingNodeSeekPoll(
-  value: Omit<PendingNodeSeekPoll, 'fingerprint'> | PendingNodeSeekPoll
-): PendingNodeSeekPoll {
+export function normalizePendingNodeSeekPoll(value: PollInput): PendingNodeSeekPoll {
   const poll = validatePendingNodeSeekPoll(value);
-  return { ...poll, fingerprint: fingerprintNodeSeekPoll(poll) };
+  const { title, multiple, isPublic, options } = poll;
+  const canonical = JSON.stringify({ title, multiple, isPublic, options });
+  const fingerprint = `${fnv1a(canonical, 0x811c9dc5)}${fnv1a(canonical, 0x9e3779b9)}`;
+  return { ...poll, fingerprint };
 }
 
 function positiveSafeInteger(value: unknown) {

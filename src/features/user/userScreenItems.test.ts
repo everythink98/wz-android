@@ -34,11 +34,12 @@ describe('user screen list items', () => {
   });
 
   it('keeps virtualized list keys unique when a source returns duplicate ids', () => {
-    const items = createUserListItems('replies', [], [reply, { ...reply }]);
+    const items = createUserListItems('replies', [], [reply, { ...reply, source: 'v2ex' }, { ...reply }]);
 
     expect(items.map(userListItemKey)).toEqual([
       'user-activity-tabs',
       'nodeseek:reply:comment-201',
+      'v2ex:reply:comment-201',
       'nodeseek:reply:comment-201:2'
     ]);
   });

@@ -1,10 +1,8 @@
+import { jsonTextResponse } from '../../tests/helpers/jsonResponse';
 import { describe, expect, it, vi } from 'vitest';
 
-vi.mock('expo-secure-store', () => ({
-  getItemAsync: vi.fn(async () => null),
-  setItemAsync: vi.fn(async () => undefined),
-  deleteItemAsync: vi.fn(async () => undefined)
-}));
+const { emptySecureStore } = await vi.hoisted(() => import('../../tests/helpers/storageMocks'));
+vi.mock('expo-secure-store', emptySecureStore);
 
 import { getUserDetails, getUserTopics, getUserReplies, type UserReadOptions } from './sourceRead';
 import type { UserDetails } from '@/domain/forum/models';
@@ -746,52 +744,59 @@ describe('source user read', () => {
   it('routes user profile reads to each public source site', async () => {
     const fetcher = vi.fn(async (input: string) => {
       if (input.includes('nodeseek.com/api/account/getInfo/48872?readme=1')) {
-        return new Response(
-          JSON.stringify({
-            success: true,
-            detail: { member_name: '我是ikun', member_id: 48872, readme: 'bio', rank: 6, avatar: '/avatar/48872.png' }
-          })
-        );
+        return jsonTextResponse({
+          success: true,
+          detail: { member_name: '我是ikun', member_id: 48872, readme: 'bio', rank: 6, avatar: '/avatar/48872.png' }
+        });
       }
       if (input.includes('nodeseek.com/api/content/list-discussions?uid=48872&page=1')) {
-        return new Response(
-          JSON.stringify({
-            success: true,
-            discussions: [
-              {
-                post_id: 101,
-                title: 'NodeSeek topic',
-                rank: 0,
-                tag_name: 'daily',
-                tag_cn_text: '日常',
-                text: 'NodeSeek topic excerpt'
-              }
-            ]
-          })
-        );
+        return jsonTextResponse({
+          success: true,
+          discussions: [
+            {
+              post_id: 101,
+              title: 'NodeSeek topic',
+              rank: 0,
+              tag_name: 'daily',
+              tag_cn_text: '日常',
+              text: 'NodeSeek topic excerpt'
+            }
+          ]
+        });
       }
       if (input.includes('nodeseek.com/api/content/list-comments?uid=48872&page=1')) {
-        return new Response(
-          JSON.stringify({
-            success: true,
-            comments: [{ post_id: 101, title: 'NodeSeek topic', floor_id: 2, text: 'NodeSeek reply' }]
-          })
-        );
+        return jsonTextResponse({
+          success: true,
+          comments: [{ post_id: 101, title: 'NodeSeek topic', floor_id: 2, text: 'NodeSeek reply' }]
+        });
       }
       if (input.includes('linux.do/u/alice/summary.json')) {
-        return new Response(
-          JSON.stringify({
-            user_summary: {
-              user: {
-                id: 7,
-                username: 'alice',
-                name: 'Alice',
-                avatar_template: '/user_avatar/linux.do/alice/{size}/1_2.png'
-              },
-              topic_count: 2,
-              post_count: 8
+        return jsonTextResponse({
+          user_summary: {
+            user: {
+              id: 7,
+              username: 'alice',
+              name: 'Alice',
+              avatar_template: '/user_avatar/linux.do/alice/{size}/1_2.png'
             },
-            users: [{ id: 7, username: 'alice', trust_level: 2 }],
+            topic_count: 2,
+            post_count: 8
+          },
+          users: [{ id: 7, username: 'alice', trust_level: 2 }],
+          topics: [
+            {
+              id: 42,
+              title: 'linux topic',
+              slug: 'linux-topic',
+              created_at: '2026-05-20T00:00:00.000Z',
+              posts_count: 1
+            }
+          ]
+        });
+      }
+      if (input.includes('linux.do/topics/created-by/alice.json?page=0&per_page=30')) {
+        return jsonTextResponse({
+          topic_list: {
             topics: [
               {
                 id: 42,
@@ -799,34 +804,17 @@ describe('source user read', () => {
                 slug: 'linux-topic',
                 created_at: '2026-05-20T00:00:00.000Z',
                 posts_count: 1
+              },
+              {
+                id: 41,
+                title: 'linux older topic',
+                slug: 'linux-older-topic',
+                created_at: '2026-05-19T00:00:00.000Z',
+                posts_count: 1
               }
             ]
-          })
-        );
-      }
-      if (input.includes('linux.do/topics/created-by/alice.json?page=0&per_page=30')) {
-        return new Response(
-          JSON.stringify({
-            topic_list: {
-              topics: [
-                {
-                  id: 42,
-                  title: 'linux topic',
-                  slug: 'linux-topic',
-                  created_at: '2026-05-20T00:00:00.000Z',
-                  posts_count: 1
-                },
-                {
-                  id: 41,
-                  title: 'linux older topic',
-                  slug: 'linux-older-topic',
-                  created_at: '2026-05-19T00:00:00.000Z',
-                  posts_count: 1
-                }
-              ]
-            }
-          })
-        );
+          }
+        });
       }
       if (
         input.includes('linux.do/user_actions.json') &&
@@ -834,33 +822,29 @@ describe('source user read', () => {
         input.includes('filter=5') &&
         input.includes('limit=31')
       ) {
-        return new Response(
-          JSON.stringify({
-            user_actions: [
-              {
-                excerpt: 'linux reply excerpt',
-                created_at: '2026-05-20T01:00:00.000Z',
-                slug: 'linux-topic',
-                topic_id: 42,
-                post_number: 3,
-                post_id: 1003,
-                title: 'linux topic',
-                category_id: 1
-              }
-            ]
-          })
-        );
+        return jsonTextResponse({
+          user_actions: [
+            {
+              excerpt: 'linux reply excerpt',
+              created_at: '2026-05-20T01:00:00.000Z',
+              slug: 'linux-topic',
+              topic_id: 42,
+              post_number: 3,
+              post_id: 1003,
+              title: 'linux topic',
+              category_id: 1
+            }
+          ]
+        });
       }
       if (input.includes('v2ex.com/api/members/show.json')) {
-        return new Response(
-          JSON.stringify({
-            id: 9,
-            username: 'neo',
-            avatar_large: '//cdn.v2ex.com/avatar.png',
-            tagline: 'hello',
-            pro: 1
-          })
-        );
+        return jsonTextResponse({
+          id: 9,
+          username: 'neo',
+          avatar_large: '//cdn.v2ex.com/avatar.png',
+          tagline: 'hello',
+          pro: 1
+        });
       }
       if (input.includes('v2ex.com/member/neo/topics')) {
         return new Response(
@@ -1029,25 +1013,25 @@ describe('source user read', () => {
   it('keeps four-site profile success separate from reply failure', async () => {
     const fetcher = vi.fn(async (input: string) => {
       if (input.includes('nodeseek.com/api/account/getInfo/1?readme=1')) {
-        return new Response(JSON.stringify({ success: true, detail: { member_name: 'node', member_id: 1 } }));
+        return jsonTextResponse({ success: true, detail: { member_name: 'node', member_id: 1 } });
       }
       if (input.includes('nodeseek.com/api/content/list-discussions')) {
-        return new Response(JSON.stringify({ success: true, discussions: [] }));
+        return jsonTextResponse({ success: true, discussions: [] });
       }
       if (input.includes('nodeseek.com/api/content/list-comments')) {
         throw new Error('comments unavailable');
       }
       if (input.includes('linux.do/u/linux/summary.json')) {
-        return new Response(JSON.stringify({ user_summary: { user: { username: 'linux' } }, topics: [] }));
+        return jsonTextResponse({ user_summary: { user: { username: 'linux' } }, topics: [] });
       }
       if (input.includes('linux.do/topics/created-by/linux.json?page=0&per_page=30')) {
-        return new Response(JSON.stringify({ topic_list: { topics: [] } }));
+        return jsonTextResponse({ topic_list: { topics: [] } });
       }
       if (input.includes('linux.do/user_actions.json')) {
         throw new Error('actions unavailable');
       }
       if (input.includes('v2ex.com/api/members/show.json')) {
-        return new Response(JSON.stringify({ username: 'v2' }));
+        return jsonTextResponse({ username: 'v2' });
       }
       if (input.includes('v2ex.com/member/v2/topics')) {
         return new Response('<div class="empty-state">empty</div>');
@@ -1085,40 +1069,34 @@ describe('source user read', () => {
   it('loads user replies from each source reply cursor', async () => {
     const fetcher = vi.fn(async (input: string) => {
       if (input.includes('nodeseek.com/api/account/getInfo/48872?readme=1')) {
-        return new Response(
-          JSON.stringify({ success: true, detail: { member_name: '我是ikun', member_id: 48872, nComment: 16 } })
-        );
+        return jsonTextResponse({ success: true, detail: { member_name: '我是ikun', member_id: 48872, nComment: 16 } });
       }
       if (input.includes('nodeseek.com/api/content/list-comments?uid=48872&page=2')) {
-        return new Response(
-          JSON.stringify({
-            success: true,
-            comments: [{ post_id: 102, title: 'NodeSeek next', floor_id: 5, text: 'next reply' }]
-          })
-        );
+        return jsonTextResponse({
+          success: true,
+          comments: [{ post_id: 102, title: 'NodeSeek next', floor_id: 5, text: 'next reply' }]
+        });
       }
       if (input.includes('linux.do/u/alice/summary.json')) {
-        return new Response(JSON.stringify({ user_summary: { user: { username: 'alice' }, post_count: 31 } }));
+        return jsonTextResponse({ user_summary: { user: { username: 'alice' }, post_count: 31 } });
       }
       if (input.includes('linux.do/user_actions.json') && input.includes('offset=30') && input.includes('limit=31')) {
-        return new Response(
-          JSON.stringify({
-            user_actions: [
-              {
-                excerpt: 'linux next',
-                created_at: '2026-05-21T01:00:00.000Z',
-                slug: 'next',
-                topic_id: 43,
-                post_number: 4,
-                post_id: 1004,
-                title: 'linux next'
-              }
-            ]
-          })
-        );
+        return jsonTextResponse({
+          user_actions: [
+            {
+              excerpt: 'linux next',
+              created_at: '2026-05-21T01:00:00.000Z',
+              slug: 'next',
+              topic_id: 43,
+              post_number: 4,
+              post_id: 1004,
+              title: 'linux next'
+            }
+          ]
+        });
       }
       if (input.includes('v2ex.com/api/members/show.json')) {
-        return new Response(JSON.stringify({ username: 'neo' }));
+        return jsonTextResponse({ username: 'neo' });
       }
       if (input.includes('v2ex.com/member/neo/replies?p=2')) {
         return new Response(
@@ -1186,39 +1164,49 @@ describe('source user read', () => {
   it('reads user profile topic times from all four Android sources', async () => {
     const fetcher = vi.fn(async (input: string) => {
       if (input.includes('nodeseek.com/api/account/getInfo/48872?readme=1')) {
-        return new Response(JSON.stringify({ success: true, detail: { member_name: '我是ikun', member_id: 48872 } }));
+        return jsonTextResponse({ success: true, detail: { member_name: '我是ikun', member_id: 48872 } });
       }
       if (input.includes('nodeseek.com/api/content/list-discussions?uid=48872&page=1')) {
-        return new Response(
-          JSON.stringify({
-            success: true,
-            discussions: [
-              {
-                post_id: 101,
-                title: 'NodeSeek topic',
-                rank: 0,
-                created_at: '2026-05-22T16:06:25.000Z'
-              }
-            ]
-          })
-        );
+        return jsonTextResponse({
+          success: true,
+          discussions: [
+            {
+              post_id: 101,
+              title: 'NodeSeek topic',
+              rank: 0,
+              created_at: '2026-05-22T16:06:25.000Z'
+            }
+          ]
+        });
       }
       if (input.includes('nodeseek.com/api/content/list-comments?uid=48872&page=1')) {
-        return new Response(
-          JSON.stringify({ success: true, comments: [{ post_id: 101, floor_id: 2, text: 'NodeSeek reply' }] })
-        );
+        return jsonTextResponse({ success: true, comments: [{ post_id: 101, floor_id: 2, text: 'NodeSeek reply' }] });
       }
       if (input.includes('linux.do/u/alice/summary.json')) {
-        return new Response(
-          JSON.stringify({
-            user_summary: {
-              user: {
-                id: 7,
-                username: 'alice',
-                name: 'Alice',
-                avatar_template: '/user_avatar/linux.do/alice/{size}/1_2.png'
-              }
-            },
+        return jsonTextResponse({
+          user_summary: {
+            user: {
+              id: 7,
+              username: 'alice',
+              name: 'Alice',
+              avatar_template: '/user_avatar/linux.do/alice/{size}/1_2.png'
+            }
+          },
+          topics: [
+            {
+              id: 42,
+              title: 'linux topic',
+              slug: 'linux-topic',
+              created_at: '2026-05-20T00:00:00.000Z',
+              bumped_at: '2026-05-20T01:00:00.000Z',
+              posts_count: 2
+            }
+          ]
+        });
+      }
+      if (input.includes('linux.do/topics/created-by/alice.json?page=0&per_page=30')) {
+        return jsonTextResponse({
+          topic_list: {
             topics: [
               {
                 id: 42,
@@ -1229,34 +1217,19 @@ describe('source user read', () => {
                 posts_count: 2
               }
             ]
-          })
-        );
-      }
-      if (input.includes('linux.do/topics/created-by/alice.json?page=0&per_page=30')) {
-        return new Response(
-          JSON.stringify({
-            topic_list: {
-              topics: [
-                {
-                  id: 42,
-                  title: 'linux topic',
-                  slug: 'linux-topic',
-                  created_at: '2026-05-20T00:00:00.000Z',
-                  bumped_at: '2026-05-20T01:00:00.000Z',
-                  posts_count: 2
-                }
-              ]
-            }
-          })
-        );
+          }
+        });
       }
       if (input.includes('linux.do/user_actions.json') && input.includes('limit=31')) {
-        return new Response(JSON.stringify({ user_actions: [] }));
+        return jsonTextResponse({ user_actions: [] });
       }
       if (input.includes('v2ex.com/api/members/show.json')) {
-        return new Response(
-          JSON.stringify({ id: 9, username: 'neo', avatar_large: '//cdn.v2ex.com/avatar.png', tagline: 'hello' })
-        );
+        return jsonTextResponse({
+          id: 9,
+          username: 'neo',
+          avatar_large: '//cdn.v2ex.com/avatar.png',
+          tagline: 'hello'
+        });
       }
       if (input.includes('v2ex.com/member/neo/topics')) {
         return new Response(`
@@ -1570,9 +1543,11 @@ describe('source user read', () => {
   it('reads V2EX user topics from the public member page and preserves origin creation order over last reply time', async () => {
     const fetcher = vi.fn(async (input: string) => {
       if (input.includes('v2ex.com/api/members/show.json')) {
-        return new Response(
-          JSON.stringify({ id: 683966, username: 'haonanaaaaaa', avatar_large: 'https://cdn.v2ex.com/avatar.png' })
-        );
+        return jsonTextResponse({
+          id: 683966,
+          username: 'haonanaaaaaa',
+          avatar_large: 'https://cdn.v2ex.com/avatar.png'
+        });
       }
       if (input === 'https://www.v2ex.com/member/haonanaaaaaa/topics') {
         return new Response(`
@@ -1601,9 +1576,11 @@ describe('source user read', () => {
   it('falls back to the V2EX member Atom feed when the public member page has no topic links', async () => {
     const fetcher = vi.fn(async (input: string) => {
       if (input.includes('v2ex.com/api/members/show.json')) {
-        return new Response(
-          JSON.stringify({ id: 683966, username: 'haonanaaaaaa', avatar_large: 'https://cdn.v2ex.com/avatar.png' })
-        );
+        return jsonTextResponse({
+          id: 683966,
+          username: 'haonanaaaaaa',
+          avatar_large: 'https://cdn.v2ex.com/avatar.png'
+        });
       }
       if (input === 'https://www.v2ex.com/member/haonanaaaaaa') {
         return new Response('<h1>haonanaaaaaa</h1>');
@@ -1654,25 +1631,44 @@ describe('source user read', () => {
   it('orders all user profile topic lists by created time newest first', async () => {
     const fetcher = vi.fn(async (input: string) => {
       if (input.includes('nodeseek.com/api/account/getInfo/48872?readme=1')) {
-        return new Response(JSON.stringify({ success: true, detail: { member_name: '我是ikun', member_id: 48872 } }));
+        return jsonTextResponse({ success: true, detail: { member_name: '我是ikun', member_id: 48872 } });
       }
       if (input.includes('nodeseek.com/api/content/list-discussions?uid=48872&page=1')) {
-        return new Response(
-          JSON.stringify({
-            success: true,
-            discussions: [
-              { post_id: 101, title: 'NodeSeek older', time: { createdDate: '2026-05-20T00:00:00.000Z' } },
-              { post_id: 102, title: 'NodeSeek newer', time: { createdDate: '2026-05-22T00:00:00.000Z' } }
-            ]
-          })
-        );
+        return jsonTextResponse({
+          success: true,
+          discussions: [
+            { post_id: 101, title: 'NodeSeek older', time: { createdDate: '2026-05-20T00:00:00.000Z' } },
+            { post_id: 102, title: 'NodeSeek newer', time: { createdDate: '2026-05-22T00:00:00.000Z' } }
+          ]
+        });
       }
       if (input.includes('linux.do/u/alice/summary.json')) {
-        return new Response(
-          JSON.stringify({
-            user_summary: {
-              user: { id: 7, username: 'alice', name: 'Alice' }
+        return jsonTextResponse({
+          user_summary: {
+            user: { id: 7, username: 'alice', name: 'Alice' }
+          },
+          topics: [
+            {
+              id: 41,
+              title: 'linux older',
+              slug: 'linux-older',
+              created_at: '2026-05-20T00:00:00.000Z',
+              bumped_at: '2026-05-23T00:00:00.000Z',
+              posts_count: 2
             },
+            {
+              id: 42,
+              title: 'linux newer',
+              slug: 'linux-newer',
+              created_at: '2026-05-22T00:00:00.000Z',
+              posts_count: 1
+            }
+          ]
+        });
+      }
+      if (input.includes('linux.do/topics/created-by/alice.json?page=0&per_page=30')) {
+        return jsonTextResponse({
+          topic_list: {
             topics: [
               {
                 id: 41,
@@ -1690,39 +1686,14 @@ describe('source user read', () => {
                 posts_count: 1
               }
             ]
-          })
-        );
-      }
-      if (input.includes('linux.do/topics/created-by/alice.json?page=0&per_page=30')) {
-        return new Response(
-          JSON.stringify({
-            topic_list: {
-              topics: [
-                {
-                  id: 41,
-                  title: 'linux older',
-                  slug: 'linux-older',
-                  created_at: '2026-05-20T00:00:00.000Z',
-                  bumped_at: '2026-05-23T00:00:00.000Z',
-                  posts_count: 2
-                },
-                {
-                  id: 42,
-                  title: 'linux newer',
-                  slug: 'linux-newer',
-                  created_at: '2026-05-22T00:00:00.000Z',
-                  posts_count: 1
-                }
-              ]
-            }
-          })
-        );
+          }
+        });
       }
       if (input.includes('linux.do/user_actions.json') && input.includes('limit=31')) {
-        return new Response(JSON.stringify({ user_actions: [] }));
+        return jsonTextResponse({ user_actions: [] });
       }
       if (input.includes('v2ex.com/api/members/show.json')) {
-        return new Response(JSON.stringify({ id: 9, username: 'neo' }));
+        return jsonTextResponse({ id: 9, username: 'neo' });
       }
       if (input === 'https://www.v2ex.com/member/neo/topics') {
         return new Response(`
@@ -1760,15 +1731,13 @@ describe('source user read', () => {
   it('keeps untimed NodeSeek profile reads free of vote-only headers', async () => {
     const fetcher = vi.fn(async (input: string, _init?: RequestInit) => {
       if (input.includes('nodeseek.com/api/account/getInfo/48872?readme=1')) {
-        return new Response(JSON.stringify({ success: true, detail: { member_name: '我是ikun', member_id: 48872 } }));
+        return jsonTextResponse({ success: true, detail: { member_name: '我是ikun', member_id: 48872 } });
       }
       if (input.includes('nodeseek.com/api/content/list-discussions?uid=48872&page=1')) {
-        return new Response(
-          JSON.stringify({ success: true, discussions: [{ post_id: 101, title: 'NodeSeek topic', rank: 0 }] })
-        );
+        return jsonTextResponse({ success: true, discussions: [{ post_id: 101, title: 'NodeSeek topic', rank: 0 }] });
       }
       if (input.includes('nodeseek.com/api/content/list-comments?uid=48872&page=1')) {
-        return new Response(JSON.stringify({ success: true, comments: [] }));
+        return jsonTextResponse({ success: true, comments: [] });
       }
       throw new Error(`unexpected ${input}`);
     });
@@ -1825,25 +1794,23 @@ describe('source user read', () => {
   it('reads NodeSeek user profile post times directly from nested discussion time', async () => {
     const fetcher = vi.fn(async (input: string) => {
       if (input.includes('nodeseek.com/api/account/getInfo/48872?readme=1')) {
-        return new Response(JSON.stringify({ success: true, detail: { member_name: '我是ikun', member_id: 48872 } }));
+        return jsonTextResponse({ success: true, detail: { member_name: '我是ikun', member_id: 48872 } });
       }
       if (input.includes('nodeseek.com/api/content/list-discussions?uid=48872&page=1')) {
-        return new Response(
-          JSON.stringify({
-            success: true,
-            discussions: [
-              {
-                post_id: 101,
-                title: 'NodeSeek topic',
-                rank: 0,
-                time: { createdDate: '2026-05-22T16:06:25.000Z' }
-              }
-            ]
-          })
-        );
+        return jsonTextResponse({
+          success: true,
+          discussions: [
+            {
+              post_id: 101,
+              title: 'NodeSeek topic',
+              rank: 0,
+              time: { createdDate: '2026-05-22T16:06:25.000Z' }
+            }
+          ]
+        });
       }
       if (input.includes('nodeseek.com/api/content/list-comments?uid=48872&page=1')) {
-        return new Response(JSON.stringify({ success: true, comments: [] }));
+        return jsonTextResponse({ success: true, comments: [] });
       }
       throw new Error(`unexpected ${input}`);
     });
@@ -1863,18 +1830,16 @@ describe('source user read', () => {
   it('keeps untimed NodeSeek user profile posts in their original list order', async () => {
     const fetcher = vi.fn(async (input: string) => {
       if (input.includes('nodeseek.com/api/account/getInfo/48872?readme=1')) {
-        return new Response(JSON.stringify({ success: true, detail: { member_name: '我是ikun', member_id: 48872 } }));
+        return jsonTextResponse({ success: true, detail: { member_name: '我是ikun', member_id: 48872 } });
       }
       if (input.includes('nodeseek.com/api/content/list-discussions?uid=48872&page=1')) {
-        return new Response(
-          JSON.stringify({
-            success: true,
-            discussions: [
-              { post_id: 101, title: 'NodeSeek first' },
-              { post_id: 102, title: 'NodeSeek second' }
-            ]
-          })
-        );
+        return jsonTextResponse({
+          success: true,
+          discussions: [
+            { post_id: 101, title: 'NodeSeek first' },
+            { post_id: 102, title: 'NodeSeek second' }
+          ]
+        });
       }
       throw new Error(`unexpected ${input}`);
     });
@@ -1888,20 +1853,18 @@ describe('source user read', () => {
   it('sorts timed NodeSeek user profile posts while preserving untimed post order', async () => {
     const fetcher = vi.fn(async (input: string) => {
       if (input.includes('nodeseek.com/api/account/getInfo/48872?readme=1')) {
-        return new Response(JSON.stringify({ success: true, detail: { member_name: '我是ikun', member_id: 48872 } }));
+        return jsonTextResponse({ success: true, detail: { member_name: '我是ikun', member_id: 48872 } });
       }
       if (input.includes('nodeseek.com/api/content/list-discussions?uid=48872&page=1')) {
-        return new Response(
-          JSON.stringify({
-            success: true,
-            discussions: [
-              { post_id: 101, title: 'NodeSeek older', time: { createdDate: '2026-05-20T00:00:00.000Z' } },
-              { post_id: 102, title: 'NodeSeek untimed first' },
-              { post_id: 103, title: 'NodeSeek newer', time: { createdDate: '2026-05-22T00:00:00.000Z' } },
-              { post_id: 104, title: 'NodeSeek untimed second' }
-            ]
-          })
-        );
+        return jsonTextResponse({
+          success: true,
+          discussions: [
+            { post_id: 101, title: 'NodeSeek older', time: { createdDate: '2026-05-20T00:00:00.000Z' } },
+            { post_id: 102, title: 'NodeSeek untimed first' },
+            { post_id: 103, title: 'NodeSeek newer', time: { createdDate: '2026-05-22T00:00:00.000Z' } },
+            { post_id: 104, title: 'NodeSeek untimed second' }
+          ]
+        });
       }
       throw new Error(`unexpected ${input}`);
     });
@@ -1915,18 +1878,30 @@ describe('source user read', () => {
   it('maps linux.do user profile topic categories through site categories', async () => {
     const fetcher = vi.fn(async (input: string) => {
       if (input.includes('linux.do/site.json')) {
-        return new Response(
-          JSON.stringify({
-            categories: [{ id: 4, name: '开发调优' }]
-          })
-        );
+        return jsonTextResponse({
+          categories: [{ id: 4, name: '开发调优' }]
+        });
       }
       if (input.includes('linux.do/u/alice/summary.json')) {
-        return new Response(
-          JSON.stringify({
-            user_summary: {
-              user: { id: 7, username: 'alice', name: 'Alice' }
-            },
+        return jsonTextResponse({
+          user_summary: {
+            user: { id: 7, username: 'alice', name: 'Alice' }
+          },
+          topics: [
+            {
+              id: 42,
+              title: 'linux topic',
+              slug: 'linux-topic',
+              category_id: 4,
+              created_at: '2026-05-20T00:00:00.000Z',
+              posts_count: 1
+            }
+          ]
+        });
+      }
+      if (input.includes('linux.do/topics/created-by/alice.json?page=0&per_page=30')) {
+        return jsonTextResponse({
+          topic_list: {
             topics: [
               {
                 id: 42,
@@ -1937,29 +1912,11 @@ describe('source user read', () => {
                 posts_count: 1
               }
             ]
-          })
-        );
-      }
-      if (input.includes('linux.do/topics/created-by/alice.json?page=0&per_page=30')) {
-        return new Response(
-          JSON.stringify({
-            topic_list: {
-              topics: [
-                {
-                  id: 42,
-                  title: 'linux topic',
-                  slug: 'linux-topic',
-                  category_id: 4,
-                  created_at: '2026-05-20T00:00:00.000Z',
-                  posts_count: 1
-                }
-              ]
-            }
-          })
-        );
+          }
+        });
       }
       if (input.includes('linux.do/user_actions.json') && input.includes('limit=31')) {
-        return new Response(JSON.stringify({ user_actions: [] }));
+        return jsonTextResponse({ user_actions: [] });
       }
       throw new Error(`unexpected ${input}`);
     });

@@ -33,6 +33,23 @@ const destinationCases: [
   ]
 ];
 
+function renderMockNavigation() {
+  const linking = {
+    addEventListener: mockAddEventListener,
+    getInitialURL: mockGetInitialURL
+  } as unknown as Pick<typeof Linking, 'addEventListener' | 'getInitialURL'>;
+  return renderHook(() => useAppDeepLinkNavigation(linking, mockPushTopicRoute));
+}
+
+function captureUrlEvents() {
+  const events: { onUrl?: (event: { url: string }) => void } = {};
+  mockAddEventListener.mockImplementation((_type, listener) => {
+    events.onUrl = listener;
+    return { remove: jest.fn() };
+  });
+  return events;
+}
+
 function internalTopicLink(topicUrl: string) {
   return `exp+wz-android://open-topic?url=${encodeURIComponent(topicUrl)}`;
 }
@@ -201,22 +218,14 @@ describe('app deep-link navigation', () => {
   it.each(destinationCases)(
     'sends the complete %s destination to the Topic route',
     async (_, url, topic, targetReply) => {
-      let onUrl: ((event: { url: string }) => void) | undefined;
       mockGetInitialURL.mockResolvedValue(null);
-      mockAddEventListener.mockImplementation((_type, listener) => {
-        onUrl = listener;
-        return { remove: jest.fn() };
-      });
+      const events = captureUrlEvents();
       mockPushTopicRoute.mockReturnValue(true);
 
-      const linking = {
-        addEventListener: mockAddEventListener,
-        getInitialURL: mockGetInitialURL
-      } as unknown as Pick<typeof Linking, 'addEventListener' | 'getInitialURL'>;
-      const hook = await renderHook(() => useAppDeepLinkNavigation(linking, mockPushTopicRoute));
-      await waitFor(() => expect(onUrl).toBeDefined());
+      const hook = await renderMockNavigation();
+      await waitFor(() => expect(events.onUrl).toBeDefined());
 
-      await act(async () => onUrl?.({ url: internalTopicLink(url) }));
+      await act(async () => events.onUrl?.({ url: internalTopicLink(url) }));
 
       expect(mockPushTopicRoute).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -231,22 +240,14 @@ describe('app deep-link navigation', () => {
   it.each(destinationCases.slice(0, 2))(
     'opens the current %s Custom Tab topic URL directly',
     async (_, url, topic, targetReply) => {
-      let onUrl: ((event: { url: string }) => void) | undefined;
       mockGetInitialURL.mockResolvedValue(null);
-      mockAddEventListener.mockImplementation((_type, listener) => {
-        onUrl = listener;
-        return { remove: jest.fn() };
-      });
+      const events = captureUrlEvents();
       mockPushTopicRoute.mockReturnValue(true);
 
-      const linking = {
-        addEventListener: mockAddEventListener,
-        getInitialURL: mockGetInitialURL
-      } as unknown as Pick<typeof Linking, 'addEventListener' | 'getInitialURL'>;
-      const hook = await renderHook(() => useAppDeepLinkNavigation(linking, mockPushTopicRoute));
-      await waitFor(() => expect(onUrl).toBeDefined());
+      const hook = await renderMockNavigation();
+      await waitFor(() => expect(events.onUrl).toBeDefined());
 
-      await act(async () => onUrl?.({ url }));
+      await act(async () => events.onUrl?.({ url }));
 
       expect(mockPushTopicRoute).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -265,11 +266,7 @@ describe('app deep-link navigation', () => {
     mockAddEventListener.mockReturnValue({ remove });
     mockPushTopicRoute.mockReturnValueOnce(false).mockReturnValue(true);
 
-    const linking = {
-      addEventListener: mockAddEventListener,
-      getInitialURL: mockGetInitialURL
-    } as unknown as Pick<typeof Linking, 'addEventListener' | 'getInitialURL'>;
-    const hook = await renderHook(() => useAppDeepLinkNavigation(linking, mockPushTopicRoute));
+    const hook = await renderMockNavigation();
     await waitFor(() => expect(mockPushTopicRoute).toHaveBeenCalledTimes(1));
 
     await act(async () => hook.result.current());
@@ -288,24 +285,16 @@ describe('app deep-link navigation', () => {
     'keeps a newer warm destination when the initial URL resolves late (ready=%s)',
     async (ready) => {
       let resolveInitial!: (url: string | null) => void;
-      let onUrl: ((event: { url: string }) => void) | undefined;
       mockGetInitialURL.mockReturnValue(
         new Promise((resolve) => {
           resolveInitial = resolve;
         })
       );
-      mockAddEventListener.mockImplementation((_type, listener) => {
-        onUrl = listener;
-        return { remove: jest.fn() };
-      });
+      const events = captureUrlEvents();
       mockPushTopicRoute.mockReturnValue(ready);
-      const linking = {
-        addEventListener: mockAddEventListener,
-        getInitialURL: mockGetInitialURL
-      } as unknown as Pick<typeof Linking, 'addEventListener' | 'getInitialURL'>;
-      const hook = await renderHook(() => useAppDeepLinkNavigation(linking, mockPushTopicRoute));
+      const hook = await renderMockNavigation();
       try {
-        await act(async () => onUrl?.({ url: 'https://linux.do/t/new/222/9' }));
+        await act(async () => events.onUrl?.({ url: 'https://linux.do/t/new/222/9' }));
         await act(async () => resolveInitial('https://linux.do/t/old/111/3'));
         mockPushTopicRoute.mockReturnValue(true);
         await act(async () => hook.result.current());
@@ -328,21 +317,13 @@ describe('app deep-link navigation', () => {
   );
 
   it('discards a queued destination when a newer warm link opens immediately', async () => {
-    let onUrl: ((event: { url: string }) => void) | undefined;
     mockGetInitialURL.mockResolvedValue('https://linux.do/t/old/111/3');
-    mockAddEventListener.mockImplementation((_type, listener) => {
-      onUrl = listener;
-      return { remove: jest.fn() };
-    });
+    const events = captureUrlEvents();
     mockPushTopicRoute.mockReturnValueOnce(false).mockReturnValue(true);
-    const linking = {
-      addEventListener: mockAddEventListener,
-      getInitialURL: mockGetInitialURL
-    } as unknown as Pick<typeof Linking, 'addEventListener' | 'getInitialURL'>;
-    const hook = await renderHook(() => useAppDeepLinkNavigation(linking, mockPushTopicRoute));
+    const hook = await renderMockNavigation();
     try {
       await waitFor(() => expect(mockPushTopicRoute).toHaveBeenCalledTimes(1));
-      await act(async () => onUrl?.({ url: 'https://linux.do/t/new/222/9' }));
+      await act(async () => events.onUrl?.({ url: 'https://linux.do/t/new/222/9' }));
       await act(async () => hook.result.current());
       expect(mockPushTopicRoute).toHaveBeenCalledTimes(2);
       expect(mockPushTopicRoute).toHaveBeenLastCalledWith(
@@ -355,20 +336,12 @@ describe('app deep-link navigation', () => {
 
   it('keeps the initial destination when a newer URL is unsupported', async () => {
     const initial = Promise.withResolvers<string | null>();
-    let onUrl: ((event: { url: string }) => void) | undefined;
     mockGetInitialURL.mockReturnValue(initial.promise);
-    mockAddEventListener.mockImplementation((_type, listener) => {
-      onUrl = listener;
-      return { remove: jest.fn() };
-    });
+    const events = captureUrlEvents();
     mockPushTopicRoute.mockReturnValue(true);
-    const linking = {
-      addEventListener: mockAddEventListener,
-      getInitialURL: mockGetInitialURL
-    } as unknown as Pick<typeof Linking, 'addEventListener' | 'getInitialURL'>;
-    const hook = await renderHook(() => useAppDeepLinkNavigation(linking, mockPushTopicRoute));
+    const hook = await renderMockNavigation();
     try {
-      await act(async () => onUrl?.({ url: 'https://example.com/t/unsupported/222' }));
+      await act(async () => events.onUrl?.({ url: 'https://example.com/t/unsupported/222' }));
       await act(async () => initial.resolve('https://linux.do/t/initial/111/3'));
       expect(mockPushTopicRoute).toHaveBeenCalledTimes(1);
       expect(mockPushTopicRoute).toHaveBeenLastCalledWith(
@@ -387,21 +360,13 @@ describe('app deep-link navigation', () => {
     'https://linux.do/u/alice',
     'https://example.com/t/topic/456'
   ])('rejects a non-topic Custom Tab URL: %s', async (url) => {
-    let onUrl: ((event: { url: string }) => void) | undefined;
     mockGetInitialURL.mockResolvedValue(null);
-    mockAddEventListener.mockImplementation((_type, listener) => {
-      onUrl = listener;
-      return { remove: jest.fn() };
-    });
+    const events = captureUrlEvents();
 
-    const linking = {
-      addEventListener: mockAddEventListener,
-      getInitialURL: mockGetInitialURL
-    } as unknown as Pick<typeof Linking, 'addEventListener' | 'getInitialURL'>;
-    const hook = await renderHook(() => useAppDeepLinkNavigation(linking, mockPushTopicRoute));
-    await waitFor(() => expect(onUrl).toBeDefined());
+    const hook = await renderMockNavigation();
+    await waitFor(() => expect(events.onUrl).toBeDefined());
 
-    await act(async () => onUrl?.({ url }));
+    await act(async () => events.onUrl?.({ url }));
     expect(mockPushTopicRoute).not.toHaveBeenCalled();
     await act(async () => hook.unmount());
   });
@@ -413,11 +378,7 @@ describe('app deep-link navigation', () => {
     mockAddEventListener.mockReturnValue({ remove });
     mockPushTopicRoute.mockReturnValueOnce(false).mockReturnValue(true);
 
-    const linking = {
-      addEventListener: mockAddEventListener,
-      getInitialURL: mockGetInitialURL
-    } as unknown as Pick<typeof Linking, 'addEventListener' | 'getInitialURL'>;
-    const hook = await renderHook(() => useAppDeepLinkNavigation(linking, mockPushTopicRoute));
+    const hook = await renderMockNavigation();
     await waitFor(() => expect(mockPushTopicRoute).toHaveBeenCalledTimes(1));
 
     await act(async () => hook.result.current());

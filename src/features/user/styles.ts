@@ -76,10 +76,7 @@ export function createUserStyles(theme: ReaderTheme, settings: ReaderStyleSettin
       minHeight: 36,
       paddingVertical: 4
     },
-    bioToggleText: {
-      ...ui.text(theme.dark ? theme.primary : theme.primaryStrong, 12),
-      fontWeight: '600'
-    },
+    bioToggleText: ui.weightedText('600', theme.dark ? theme.primary : theme.primaryStrong, 12),
     profileActions: {
       flexDirection: 'row',
       flexWrap: 'wrap',
@@ -134,10 +131,7 @@ export function createUserStyles(theme: ReaderTheme, settings: ReaderStyleSettin
     activityTabSelected: {
       borderBottomColor: theme.primary
     },
-    activityTabText: {
-      ...ui.text(theme.muted, 14),
-      fontWeight: '500'
-    },
+    activityTabText: ui.weightedText('500', theme.muted, 14),
     activityTabTextSelected: {
       color: theme.ink,
       fontWeight: '700'
@@ -208,22 +202,10 @@ export function createUserStyles(theme: ReaderTheme, settings: ReaderStyleSettin
       gap: 4
     },
 
-    profileStatLabel: {
-      color: theme.muted,
-      fontFamily: ui.fontFamily,
-      fontSize: ui.size(12),
-      fontWeight: '400',
-      includeFontPadding: false,
-      lineHeight: ui.size(18)
-    },
+    profileStatLabel: ui.weightedText('400', theme.muted, 12, 18),
     profileStatValue: {
       flexShrink: 1,
-      color: theme.ink,
-      fontFamily: ui.fontFamily,
-      fontSize: ui.size(16),
-      fontWeight: '700',
-      includeFontPadding: false,
-      lineHeight: ui.size(22),
+      ...ui.weightedText('700', theme.ink, 16, 22),
       fontVariant: ['tabular-nums']
     }
   });

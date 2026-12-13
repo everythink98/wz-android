@@ -8,23 +8,21 @@ export function discourseReadingFromJson(raw: unknown): DiscourseTopicReading | 
   if (!isRecord(raw) || !/^\d+$/.test(String(raw.id ?? ''))) return;
   if (raw.archetype === 'private_message') return;
   if (!Object.hasOwn(raw, 'last_read_post_number') && !Object.hasOwn(raw, 'highest_post_number')) return;
-  const posts = isRecord(raw.post_stream) && Array.isArray(raw.post_stream.posts) ? raw.post_stream.posts : [];
   const readPostNumbers: number[] = [];
-  for (const post of posts) {
-    if (!isRecord(post) || post.read !== true || post.post_type === 4) continue;
-    if (nonNegativeInteger(post.post_number) && post.post_number > 0) readPostNumbers.push(post.post_number);
+  if (isRecord(raw.post_stream) && Array.isArray(raw.post_stream.posts)) {
+    for (const post of raw.post_stream.posts) {
+      if (!isRecord(post) || post.read !== true || post.post_type === 4) continue;
+      if (nonNegativeInteger(post.post_number) && post.post_number > 0) readPostNumbers.push(post.post_number);
+    }
   }
-  return {
-    topicId: String(raw.id),
-    ...(raw.last_read_post_number === null || nonNegativeInteger(raw.last_read_post_number)
-      ? { lastReadPostNumber: raw.last_read_post_number }
-      : {}),
-    ...(nonNegativeInteger(raw.highest_post_number) && raw.highest_post_number > 0
-      ? { highestPostNumber: raw.highest_post_number }
-      : {}),
-    ...(nonNegativeInteger(raw.unread_posts) ? { unreadPosts: raw.unread_posts } : {}),
-    readPostNumbers
-  };
+  const reading: DiscourseTopicReading = { topicId: String(raw.id) };
+  if (raw.last_read_post_number === null || nonNegativeInteger(raw.last_read_post_number))
+    reading.lastReadPostNumber = raw.last_read_post_number;
+  if (nonNegativeInteger(raw.highest_post_number) && raw.highest_post_number > 0)
+    reading.highestPostNumber = raw.highest_post_number;
+  if (nonNegativeInteger(raw.unread_posts)) reading.unreadPosts = raw.unread_posts;
+  reading.readPostNumbers = readPostNumbers;
+  return reading;
 }
 
 interface DiscourseReadingEntry {

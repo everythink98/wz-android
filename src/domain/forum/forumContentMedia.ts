@@ -12,7 +12,8 @@ import {
   parseHtml,
   setHtmlElementAttribute,
   transformForumElements,
-  textContentFromHtml
+  textContentFromHtml,
+  usernameFromForumAvatarUrl
 } from './html';
 import { transformHtmlSegments } from './htmlSegments';
 import { HTMLElement, TextNode, type Node } from 'node-html-parser';
@@ -23,7 +24,7 @@ import {
   FORUM_STICKER_TAG
 } from './contentTags';
 import { isNodeSeekHost } from './sourceCatalog';
-import { normalizeMediaReferrerPolicy, type MediaReferrerPolicy } from './mediaReferrer';
+import { normalizeForumImageUrl, normalizeMediaReferrerPolicy, type MediaReferrerPolicy } from './mediaReferrer';
 
 export { FORUM_INLINE_MEDIA_LINE_TAG, FORUM_STICKER_ROW_TAG, FORUM_STICKER_TAG };
 export const INLINE_FORUM_IMAGE_TAG = FORUM_INLINE_IMAGE_TAG;
@@ -429,6 +430,7 @@ export function normalizeForumContentMediaNodes(root: ForumContentMediaRoot) {
 
 export function normalizeForumStickerMediaHtml(html: string) {
   if (!/<img\b/i.test(html) && !FORUM_STICKER_MEDIA_PATTERN.test(html)) return html;
+  if (!/<p\b/i.test(html)) return html;
   try {
     const root = parseHtml(html);
     return upgradeForumStickerParagraphs(root, root.querySelectorAll('p')) ? root.toString() : html;
@@ -591,18 +593,22 @@ function upgradeBlockImageSources(images: readonly IndexedForumImage[], resolveI
   return descriptors;
 }
 
+function descriptorUrl(value: string, resolve?: ForumImageUrlResolver) {
+  return resolve === undefined ? normalizeForumImageUrl(value) : resolve(value).normalized;
+}
+
 export function forumImagePreviewDescriptorFromAttributes(
   attributes: Record<string, string | undefined>,
   lightboxOriginal = '',
-  resolveImageUrl: ForumImageUrlResolver = analyzeForumImageUrl,
-  fallbackSource = fallbackForumBodyImageSource(attributes, resolveImageUrl)
+  resolve?: ForumImageUrlResolver,
+  fallbackSource = fallbackForumBodyImageSource(attributes, resolve)
 ): ForumImagePreviewDescriptor | null {
-  const source = resolveImageUrl(fallbackSource?.uri || forumImageAttributeValue(attributes, 'src')).normalized;
+  const source = descriptorUrl(fallbackSource?.uri || forumImageAttributeValue(attributes, 'src'), resolve);
   const sourceSet = forumImageAttributeValue(attributes, 'srcset');
-  const dataSource = resolveImageUrl(forumImageAttributeValue(attributes, 'data-src')).normalized;
-  const dataOriginal = resolveImageUrl(forumImageAttributeValue(attributes, 'data-original')).normalized;
-  const originalSource = resolveImageUrl(forumImageAttributeValue(attributes, ORIGINAL_IMAGE_SOURCE_ATTR)).normalized;
-  const normalizedLightboxOriginal = resolveImageUrl(lightboxOriginal).normalized;
+  const dataSource = descriptorUrl(forumImageAttributeValue(attributes, 'data-src'), resolve);
+  const dataOriginal = descriptorUrl(forumImageAttributeValue(attributes, 'data-original'), resolve);
+  const originalSource = descriptorUrl(forumImageAttributeValue(attributes, ORIGINAL_IMAGE_SOURCE_ATTR), resolve);
+  const normalizedLightboxOriginal = descriptorUrl(lightboxOriginal, resolve);
   const alt = forumImageAttributeValue(attributes, 'alt');
   const width = forumImageAttributeValue(attributes, 'width');
   const height = forumImageAttributeValue(attributes, 'height');
@@ -701,37 +707,28 @@ export function bestSrcsetImageUrlFromCandidates(candidates: readonly string[], 
 export function parseSrcsetCandidates(srcset: string) {
   const candidates: string[] = [];
   const input = String(srcset || '');
-  const space = /[\t\n\f\r ]/u;
-  let index = 0;
-  while (index < input.length) {
-    while (index < input.length && (input[index] === ',' || space.test(input[index]!))) index++;
-    const start = index;
-    while (index < input.length && !space.test(input[index]!)) index++;
-    const url = input.slice(start, index);
-    if (!url) break;
-    if (url.endsWith(',')) {
-      candidates.push(url.replace(/,+$/u, ''));
+  // A URL ends at ASCII whitespace. Only its trailing commas separate candidates.
+  const urls = /[^,\t\n\f\r ][^\t\n\f\r ]*/g;
+  for (let match = urls.exec(input); match; match = urls.exec(input)) {
+    const url = match[0];
+    let end = url.length;
+    while (url[end - 1] === ',') end--;
+    if (end < url.length) {
+      candidates.push(url.slice(0, end));
       continue;
     }
-    // The srcset URL token ends at ASCII whitespace; commas can be part of its path, query or data payload.
-    const descriptorStart = index;
-    let inParentheses = false;
-    while (index < input.length) {
-      const char = input[index]!;
-      if (char === ',' && !inParentheses) break;
-      if (char === '(') inParentheses = true;
-      if (char === ')') inParentheses = false;
-      index++;
+    const start = urls.lastIndex;
+    let index = start;
+    while (index < input.length && input[index] !== ',') {
+      if (input[index++] !== '(') continue;
+      const close = input.indexOf(')', index);
+      index = close < 0 ? input.length : close + 1;
     }
-    const descriptor = input.slice(descriptorStart, index).trim();
+    const descriptor = input.slice(start, index).trim();
     candidates.push(descriptor ? url + ' ' + descriptor : url);
+    urls.lastIndex = index;
   }
   return candidates;
-}
-
-function normalizeForumImageUrl(value: string) {
-  const clean = String(value || '').trim();
-  return clean.startsWith('//') ? `https:${clean}` : clean;
 }
 
 function quoteTitleTextNode(
@@ -744,22 +741,6 @@ function quoteTitleTextNode(
       return /(^|\s)quote-title__text-content(\s|$)/i.test(className);
     }) || title
   );
-}
-
-function decodePathSegment(value: string) {
-  try {
-    return decodeURIComponent(value);
-  } catch {
-    return value;
-  }
-}
-
-function usernameFromForumAvatarUrl(value: string) {
-  const clean = value.trim();
-  const match =
-    clean.match(/(?:^|\/)user_avatar\/(?:[^/?#]+\/)?([^/?#]+)\/\d+(?:\/|$)/i) ||
-    clean.match(/(?:^|\/)letter_avatar\/([^/?#]+)\/\d+(?:\/|$)/i);
-  return match ? decodePathSegment(match[1]).trim() : '';
 }
 
 function quoteTitleAvatarUsername(
@@ -1112,6 +1093,12 @@ function isForumEmojiLabel(value: string) {
 
 function isForumStickerLabel(value: string) {
   return /^xhj\d{3}$/i.test(value.trim());
+}
+
+export function activeForumImagePreviewUrl(normalized?: string) {
+  if (!normalized) return undefined;
+  const { allowed, inline } = analyzeNormalizedForumImageUrl(normalized);
+  return allowed && !inline ? normalized : undefined;
 }
 
 export function isInlineForumImageUrl(url: string) {

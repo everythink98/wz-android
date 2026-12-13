@@ -18,7 +18,7 @@ import {
 } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
 import { checkYaohuoLoginDirect, fetchYaohuoHtml } from './reader';
-import { parseYaohuoUserProfileDocument } from './userParser';
+import { parseYaohuoProfileFields } from './userParser';
 import { parseYaohuoListDocument } from './feedParser';
 import { YAOHUO_BASE_URL, yaohuoUserProfileActivityUrl } from './protocol';
 
@@ -30,7 +30,7 @@ async function enrichYaohuoAccountName(user: UserIdentity, fetcher: Fetcher, sig
     { signal, validateLogin: false }
   );
   const profileRoot = parseHtml(profilePage.html);
-  const parsedProfile = parseYaohuoUserProfileDocument(profileRoot, { id: user.id, username: user.username });
+  const parsedProfile = parseYaohuoProfileFields(profileRoot, { id: user.id, username: user.username });
   const profile: UserIdentity = {
     ...user,
     username: parsedProfile.username,

@@ -1,3 +1,4 @@
+import { encodeNodeSeekPayload } from '../../helpers/nodeSeekPayload';
 import { vi } from 'vitest';
 import type { SessionSource } from '@/domain/forum/sourceCatalog';
 import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
@@ -44,6 +45,24 @@ type Route = readonly [
   respond: Response | ((url: string, init?: RequestInit) => Response | Promise<Response>)
 ];
 
+export function failingRoute(match: Route[0], message: string): Route {
+  return [
+    match,
+    () => {
+      throw new Error(message);
+    }
+  ];
+}
+
+export function unexpectedRoute(): Route {
+  return [
+    /.*/,
+    (input) => {
+      throw new Error(`unexpected ${input}`);
+    }
+  ];
+}
+
 export function routeFetcher(routes: readonly Route[]) {
   const fetcher: Fetcher = async (input, init) => {
     const url = String(input);
@@ -65,25 +84,23 @@ export function routeFetcher(routes: readonly Route[]) {
   return vi.fn(fetcher);
 }
 
-export const nodeSeekPayload = Buffer.from(
-  JSON.stringify({
-    rotateTopics: [
-      {
-        postId: 101,
-        titleText: 'NodeSeek topic',
-        titleLink: '/post-101-1',
-        op: { name: 'alice', avatar: '/avatar.png' },
-        category: { key: 'tech', name: '技术' },
-        time: { createdDate: '2026-05-20T00:00:00.000Z' },
-        updatedDate: '2026-05-20T01:00:00.000Z',
-        comments: 2,
-        views: '1.2k',
-        content: 'NodeSeek body'
-      }
-    ],
-    allCategory: [
-      { key: 'tech', cn_text: '技术' },
-      { key: 'admin', cn_text: '管理', adminOnly: true }
-    ]
-  })
-).toString('base64');
+export const nodeSeekPayload = encodeNodeSeekPayload({
+  rotateTopics: [
+    {
+      postId: 101,
+      titleText: 'NodeSeek topic',
+      titleLink: '/post-101-1',
+      op: { name: 'alice', avatar: '/avatar.png' },
+      category: { key: 'tech', name: '技术' },
+      time: { createdDate: '2026-05-20T00:00:00.000Z' },
+      updatedDate: '2026-05-20T01:00:00.000Z',
+      comments: 2,
+      views: '1.2k',
+      content: 'NodeSeek body'
+    }
+  ],
+  allCategory: [
+    { key: 'tech', cn_text: '技术' },
+    { key: 'admin', cn_text: '管理', adminOnly: true }
+  ]
+});

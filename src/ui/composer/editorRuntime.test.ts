@@ -12,7 +12,12 @@ import { createRoot } from 'react-dom/client';
 import { NODESEEK_STICKER_CATEGORIES } from '@/domain/forum/nodeSeekStickers';
 import * as yaohuoUbb from '@/domain/forum/yaohuoUbbDocument';
 import { ComposerEditorRuntime } from './editorRuntime';
-import { composerEditorExtensions, sanitizePastedHtml, setGfmColumnAlignment } from './markdownComposerEditors';
+import {
+  analyzeMarkdown,
+  composerEditorExtensions,
+  sanitizePastedHtml,
+  setGfmColumnAlignment
+} from './markdownComposerEditors';
 import { createEditorRuntimeDocument, editorRuntimeDocumentSite } from './editorRuntimeDocument';
 import {
   composerEditorMessageSchema,
@@ -44,6 +49,37 @@ const TEST_THEME = {
 const mountedRuntimes: { host: HTMLDivElement; root: ReturnType<typeof createRoot> }[] = [];
 
 type EditorCommand = Extract<ComposerHostMessage, { type: 'COMMAND' }>['payload'];
+
+function mountTopicEditor(documentEpoch: number) {
+  return mountRuntime({ documentEpoch, intentKind: 'create-topic' });
+}
+
+function publicNodeSeekPoll() {
+  return normalizePendingNodeSeekPoll({
+    localId: 'poll_12345',
+    title: '选择',
+    options: ['A', 'B'],
+    multiple: false,
+    isPublic: true
+  });
+}
+
+function modeMessage(mode: ComposerInitPayload['mode']): ComposerHostMessage {
+  return { type: 'SET_MODE', payload: { mode } };
+}
+
+function readOnlyMessage(readOnly: boolean): ComposerHostMessage {
+  return { type: 'SET_READ_ONLY', payload: { readOnly } };
+}
+
+function snapshotMessage(requestId: string): ComposerHostMessage {
+  return { type: 'REQUEST_SNAPSHOT', payload: { requestId } };
+}
+
+function isHostRequest(action: ComposerHostActionRequest['action']) {
+  return (entry: { type: string; payload?: { action?: string } }) =>
+    entry.type === 'REQUEST_HOST_ACTION' && entry.payload?.action === action;
+}
 
 function initMessage(overrides: Partial<ComposerInitPayload>) {
   return {
@@ -151,7 +187,7 @@ async function mountRuntime({
   const respondTo = (request: { payload: { requestId: string } }, outcome: { result?: unknown; error?: string } = {}) =>
     command({ name: 'host-action-result', requestId: request.payload.requestId, ...outcome });
   const requestSnapshot = async (requestId: string, type?: 'SNAPSHOT') => {
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId } });
+    await send(snapshotMessage(requestId));
     return replyFor(requestId, type);
   };
   const finishPanelHandoff = async (since: number) => {
@@ -282,6 +318,17 @@ describe('Composer editor runtime codec', () => {
     editors.push(editor);
     return editor;
   }
+  it.each([
+    { paragraphs: [' \t', '\u00a0', ' '], expected: '' },
+    { paragraphs: ['A', '', '', 'B'], expected: 'A\n\n\n\n&nbsp;\n\nB' },
+    { paragraphs: ['', '甲 & <文>\n\\*😀', '', '[字]'], expected: '\n\n甲 &amp; &lt;文&gt;\n\\\\\\*😀\n\n\n\n\\[字\\]' }
+  ])('preserves Markdown escaping and paragraph spacing for plain text %#', ({ paragraphs, expected }) => {
+    const editor = createMarkdownEditor('');
+    const content = paragraphs.map((text) => ({ type: 'paragraph', content: text ? [{ type: 'text', text }] : [] }));
+    editor.commands.setContent({ type: 'doc', content });
+    expect(editor.getMarkdown()).toBe(expected);
+  });
+
   it('inserts the calendar date in the time zone written to the Discourse markup', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
@@ -497,7 +544,7 @@ describe('Composer editor runtime codec', () => {
     await respondTo(faceRequest);
     expect(host.querySelector('button[aria-label="淡定"]')).toBeNull();
     expect(toolbarState()?.builder).toBeNull();
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'classic-face' } });
+    await send(snapshotMessage('classic-face'));
     expect(message('SNAPSHOT', 'classic-face')?.payload.snapshot.markdown).toBe('回复');
 
     await toolbarAction('yaohuo-face');
@@ -517,7 +564,7 @@ describe('Composer editor runtime codec', () => {
     await act(async () => packButton.click());
     expect(host.querySelector('.yaohuo-inline-expression img')?.getAttribute('src')).toBe(fallback);
     expect(host.querySelector('.builder-panel')).toBeNull();
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'body-emoji' } });
+    await send(snapshotMessage('body-emoji'));
     expect(message('SNAPSHOT', 'body-emoji')?.payload.snapshot.markdown).toContain('[img]' + fallback + '[/img]');
     await toolbarAction('emoji');
     expect(host.querySelector('button[aria-label="测试表情"]')).not.toBeNull();
@@ -617,6 +664,13 @@ describe('Composer editor runtime codec', () => {
     }
   );
 
+  it('keeps Yaohuo poll lists independent within and across analyses', () => {
+    const first = analyzeMarkdown('', 'yaohuo');
+    first.sourcePolls.push({ localId: 'poll_local', from: 0, to: 1 });
+    expect(first.activePolls).toEqual([]);
+    expect(analyzeMarkdown('', 'yaohuo').sourcePolls).toEqual([]);
+  });
+
   it('skips UBB atom validation for plain text and rechecks existing media when code starts above it', async () => {
     const markdown = '正文\r\n段落\r'.repeat(128);
     const { host, command, requestSnapshot } = await mountRuntime({ site: 'yaohuo', markdown });
@@ -624,16 +678,18 @@ describe('Composer editor runtime codec', () => {
     const parse = vi.spyOn(yaohuoUbb, 'yaohuoUbbAtoms');
     await act(async () => editor.view.dispatch(editor.state.tr.insertText('新增', 1)));
     expect(parse).not.toHaveBeenCalled();
-    parse.mockRestore();
-
     const video = '[movie]https://example.invalid/a.mp4[/movie]';
     await act(async () => editor.commands.setTextSelection(editor.state.doc.content.size - 1));
     await command({ name: 'insert-markdown', markdown: video });
     expect(host.querySelector('.yaohuo-video-card')).toBeTruthy();
+    parse.mockClear();
+    await act(async () => editor.view.dispatch(editor.state.tr.insertText('前言', 1)));
+    expect(parse).not.toHaveBeenCalled();
+    parse.mockRestore();
     await act(async () => editor.view.dispatch(editor.state.tr.insertText('[code]', 1)));
     expect(host.querySelector('.yaohuo-video-card')).toBeNull();
     const message = await requestSnapshot('protected-video');
-    expect(message.payload.snapshot.markdown).toBe('[code]新增' + markdown + video);
+    expect(message.payload.snapshot.markdown).toBe('[code]前言新增' + markdown + video);
   });
 
   it('edits a single Yaohuo source line without looking up every other line ending', async () => {
@@ -782,35 +838,16 @@ describe('Composer editor runtime codec', () => {
     expect(request.payload.data).toEqual({ uploadId: expect.any(String) });
     await activateToolbarUpload(send, request);
     const uploadId = request.payload.data.uploadId;
-    await command({
-      name: 'upload-feedback',
-      documentEpoch: 0,
-      uploadId,
-      label: '已发送 20%',
-      fraction: 0.2,
-      cancelable: true
-    });
+    const feedback = (uploadId: string, label: string, fraction: number) =>
+      command({ name: 'upload-feedback', documentEpoch: 0, uploadId, label, fraction, cancelable: true });
+    await feedback(uploadId, '已发送 20%', 0.2);
     expect(host.querySelector('progress')?.value).toBe(0.2);
     expect(host.querySelector('.composer-image-upload button')?.textContent).toBe('取消上传');
     const cancel = host.querySelector('.composer-image-upload button');
-    await command({
-      name: 'upload-feedback',
-      documentEpoch: 0,
-      uploadId,
-      label: '等待服务器响应…',
-      fraction: 1,
-      cancelable: true
-    });
+    await feedback(uploadId, '等待服务器响应…', 1);
     expect(host.querySelector('.composer-image-upload button')).toBe(cancel);
     expect(host.querySelector('.composer-image-upload [role="status"]')?.textContent).toBe('等待服务器响应…');
-    await command({
-      name: 'upload-feedback',
-      documentEpoch: 0,
-      uploadId: 'previous',
-      label: '已发送 10%',
-      fraction: 0.1,
-      cancelable: true
-    });
+    await feedback('previous', '已发送 10%', 0.1);
     expect(host.querySelector('progress')?.value).toBe(1);
     await respondTo(request, { result: { markdown: movie } });
     expect((await requestSnapshot('ubb-upload'))?.payload.snapshot.markdown).toBe('A' + movie + 'B');
@@ -882,7 +919,7 @@ describe('Composer editor runtime codec', () => {
     await act(async () => button.click());
     expect(input.value).toBe(address);
     await act(async () => form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'yaohuo-floating-link' } });
+    await send(snapshotMessage('yaohuo-floating-link'));
     expect(host.querySelector('.builder-panel')).toBeNull();
     expect(replyFor('yaohuo-floating-link')?.payload.snapshot.markdown).toBe('A' + markup + 'B');
   });
@@ -964,7 +1001,7 @@ describe('Composer editor runtime codec', () => {
     expect(button.disabled).toBe(true);
     await respondTo(cancels[0]);
     await command({ name: 'finish-image-upload', documentEpoch: 0, uploadId });
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'cancel-upload-snapshot' } });
+    await send(snapshotMessage('cancel-upload-snapshot'));
     expect(host.querySelector('.composer-image-upload')).toBeNull();
     expect(replyFor('cancel-upload-snapshot')?.payload.snapshot.markdown).toBe('原草稿');
   });
@@ -1046,7 +1083,7 @@ describe('Composer editor runtime codec', () => {
 
     const request = posted().findLast((event) => event.payload?.action === 'upload-image');
     await respondTo(request, { error: '无法选择图片' });
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'after-upload' } });
+    await send(snapshotMessage('after-upload'));
     expect(alert).not.toHaveBeenCalled();
     expect(posted()).toContainEqual(
       expect.objectContaining({ type: 'ERROR', payload: expect.objectContaining({ message: '无法选择图片' }) })
@@ -1077,14 +1114,26 @@ describe('Composer editor runtime codec', () => {
     expect(visibility.value).toBe('true');
   });
 
+  it.each([
+    { site: 'nodeseek', markdown: '😊' },
+    { site: 'linuxdo', markdown: '\n\n[文件.txt|attachment](upload://abc123.txt)' },
+    { site: 'yaohuo', markdown: '\r\n[img]https://example.invalid/a.png[/img]' }
+  ] as const)('reports $site rich draft content and history after undo and redo', async ({ site, markdown }) => {
+    const { posted, command, requestSnapshot } = await mountRuntime({ site, markdown: ' \t' });
+    const state = () => posted().findLast((event) => event.type === 'STATE_CHANGED')?.payload;
+    const edited = { isEmpty: false, canUndo: true, canRedo: false };
+    expect(state()).toMatchObject({ isEmpty: true, canUndo: false, canRedo: false });
+    await command({ name: 'insert-markdown', markdown });
+    await vi.waitFor(() => expect(state()).toMatchObject(edited));
+    await command({ name: 'undo' });
+    await vi.waitFor(() => expect(state()).toMatchObject({ isEmpty: true, canUndo: false, canRedo: true }));
+    await command({ name: 'redo' });
+    await vi.waitFor(() => expect(state()).toMatchObject(edited));
+    expect((await requestSnapshot('redone')).payload.snapshot.markdown).toContain(markdown);
+  });
+
   it.each(['source', 'rich'] as const)('keeps a pending poll alone empty in %s status and snapshots', async (mode) => {
-    const poll = normalizePendingNodeSeekPoll({
-      localId: 'poll_12345',
-      title: '选择',
-      options: ['A', 'B'],
-      multiple: false,
-      isPublic: true
-    });
+    const poll = publicNodeSeekPoll();
     const { posted, send } = await mountRuntime({
       site: 'nodeseek',
       mode,
@@ -1092,19 +1141,13 @@ describe('Composer editor runtime codec', () => {
       pendingNodeSeekPolls: [poll]
     });
 
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'poll-only' } });
+    await send(snapshotMessage('poll-only'));
     expect(posted().findLast((e) => e.type === 'SNAPSHOT').payload.snapshot.isEmpty).toBe(true);
     expect(posted().findLast((e) => e.type === 'STATE_CHANGED').payload.isEmpty).toBe(true);
   });
 
   it('rejects an image insertion inside a protected source poll and accepts one at its boundary', async () => {
-    const poll = normalizePendingNodeSeekPoll({
-      localId: 'poll_12345',
-      title: '选择',
-      options: ['A', 'B'],
-      multiple: false,
-      isPublic: true
-    });
+    const poll = publicNodeSeekPoll();
     const token = nodeSeekPendingPollToken(poll.localId);
     const { host, posted, command } = await mountRuntime({
       site: 'nodeseek',
@@ -1248,11 +1291,11 @@ describe('Composer editor runtime codec', () => {
   it('creates the source editor on its first switch and preserves it on later switches', async () => {
     const { host, send } = await mountRuntime({ mode: 'rich', markdown: '保留初始正文' });
     expect(host.querySelector('.cm-editor')).toBeNull();
-    await send({ type: 'SET_MODE', payload: { mode: 'source' } });
+    await send(modeMessage('source'));
     const source = host.querySelector('.cm-editor');
     expect(source?.textContent).toContain('保留初始正文');
-    await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
-    await send({ type: 'SET_MODE', payload: { mode: 'source' } });
+    await send(modeMessage('rich'));
+    await send(modeMessage('source'));
     expect(host.querySelector('.cm-editor')).toBe(source);
   });
 
@@ -1260,7 +1303,7 @@ describe('Composer editor runtime codec', () => {
     const url = 'https://example.com/image.png';
     const { host, send } = await mountRuntime({ mode: 'source', markdown: '![正文图片](' + url + ')' });
     expect(host.querySelector('.editor-pane img')).toBeNull();
-    await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
+    await send(modeMessage('rich'));
     expect(host.querySelector('.editor-pane img')?.getAttribute('src')).toBe(url);
   });
 
@@ -1294,7 +1337,7 @@ describe('Composer editor runtime codec', () => {
     expect(members()).toContain('84');
     await send({ type: 'SET_NODESEEK_MEMBER', payload: { documentEpoch: 7, memberId: null } });
     expect(members()).toContain('账号待确认');
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'member-change' } });
+    await send(snapshotMessage('member-change'));
     expect(posted().findLast((entry) => entry.type === 'SNAPSHOT')?.payload.snapshot.markdown).toBe('账号切换时保留');
   });
 
@@ -1327,7 +1370,7 @@ describe('Composer editor runtime codec', () => {
       'AB. 次项'
     ].join('\n');
     const { host, send } = await mountRuntime({ mode: 'source', markdown });
-    await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
+    await send(modeMessage('rich'));
     const editor = editorDocument(host).editor;
     const doc = editor.state.doc;
     expect(doc.child(0).type.name).toBe('orderedList');
@@ -1344,7 +1387,7 @@ describe('Composer editor runtime codec', () => {
       mode: 'source',
       markdown: ['前一段', '第一行\n第二行' + details + '后文', '[^注]: 内容', '结尾'].join('\n\n')
     });
-    await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
+    await send(modeMessage('rich'));
     const editor = editorDocument(host).editor;
     const nodes = editor.getJSON().content!;
     expect(nodes.map((node) => node.type)).toEqual([
@@ -1374,7 +1417,7 @@ describe('Composer editor runtime codec', () => {
     let splitCharacters = 0;
     let searchCharacters = 0;
     try {
-      await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
+      await send(modeMessage('rich'));
       for (const [i, args] of split.mock.calls.entries()) {
         const separator: unknown = args[0];
         const text = String(split.mock.contexts[i]);
@@ -1441,11 +1484,11 @@ describe('Composer editor runtime codec', () => {
       await act(async () => editor.commands.setContent('同修订替换', { contentType: 'markdown', emitUpdate: false }));
       expect(await snapshot('programmatic', 8)).toMatchObject({ revision: 0, markdown: '同修订替换' });
       counts.push(serialize.mock.calls.length);
-      await send({ type: 'SET_MODE', payload: { mode: 'source' } });
+      await send(modeMessage('source'));
       const source = sourceView(host);
       await act(async () => source.dispatch({ changes: { from: source.state.doc.length, insert: '源码新增' } }));
       expect(await snapshot('source', 8)).toMatchObject({ revision: 1, markdown: '同修订替换源码新增' });
-      await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
+      await send(modeMessage('rich'));
       expect(await snapshot('rich', 8)).toMatchObject({ revision: 1, markdown: '同修订替换源码新增' });
       counts.push(serialize.mock.calls.length);
       await send({ type: 'DESTROY' });
@@ -1667,7 +1710,7 @@ describe('Composer editor runtime codec', () => {
         changes: { from: 0, to: source.state.doc.length, insert: 'a'.repeat(MAX_COMPOSER_MARKDOWN_LENGTH + 1) }
       });
     });
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'oversized' } });
+    await send(snapshotMessage('oversized'));
 
     const error = posted().findLast((reply) => reply.payload.requestId === 'oversized');
     expect(error.type).toBe('ERROR');
@@ -1687,7 +1730,7 @@ describe('Composer editor runtime codec', () => {
     await act(async () => {
       source.dispatch({ changes: { from: 0, to: source.state.doc.length, insert: '修正后的正文' } });
     });
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'recovered' } });
+    await send(snapshotMessage('recovered'));
     const recovered = posted().findLast((reply) => reply.payload.requestId === 'recovered');
     expect(composerEditorMessageSchema.safeParse(recovered).success).toBe(true);
     expect(recovered.payload.snapshot.markdown).toBe('修正后的正文');
@@ -1741,6 +1784,9 @@ describe('Composer editor runtime codec', () => {
     expect(composerEditorMessageSchema.safeParse(reply).success).toBe(true);
     expect(reply.payload.snapshot.markdown.trim()).toBe(markdown.trim());
     expect(reply.payload.snapshot.validationIssues).toHaveLength(100);
+    expect(reply.payload.snapshot.validationIssues.at(-1)?.from).toBe(
+      markdown.indexOf(nodeSeekPendingPollToken('missing_99'))
+    );
   });
 
   it.each(['rich', 'source'] as const)('sends each poll sidecar once for repeated %s poll tokens', async (mode) => {
@@ -1790,7 +1836,7 @@ describe('Composer editor runtime codec', () => {
     await act(async () => source.dispatch({ changes: { from: source.state.doc.length, insert: '结算期间' } }));
     expect(source.state.doc.toString()).toBe('已发送后续输入仍可输入');
     expect(host.querySelector('.source-pane')?.classList.contains('active')).toBe(true);
-    await send({ type: 'SET_READ_ONLY', payload: { readOnly: false } });
+    await send(readOnlyMessage(false));
     await act(async () => source.dispatch({ changes: { from: source.state.doc.length, insert: '恢复输入' } }));
     expect(source.state.doc.toString()).toBe('已发送后续输入仍可输入恢复输入');
   });
@@ -1812,8 +1858,8 @@ describe('Composer editor runtime codec', () => {
     try {
       if (reason === 'close') await command({ name: 'blur' });
       else {
-        await send({ type: 'SET_READ_ONLY', payload: { readOnly: true } });
-        await send({ type: 'SET_READ_ONLY', payload: { readOnly: false } });
+        await send(readOnlyMessage(true));
+        await send(readOnlyMessage(false));
       }
       await command({ name: 'focus' });
       await act(async () => frames.splice(0).forEach((callback) => callback(performance.now())));
@@ -1852,7 +1898,7 @@ describe('Composer editor runtime codec', () => {
           });
         } else {
           // Reply and message mode controls live in the native composer header.
-          await send({ type: 'SET_MODE', payload: { mode } });
+          await send(modeMessage(mode));
         }
       };
 
@@ -1957,9 +2003,9 @@ describe('Composer editor runtime codec', () => {
       expect(panelOpen()).toBe(true);
       if (reason === 'blur') await command({ name: 'blur' });
       else if (reason === 'read-only') {
-        await send({ type: 'SET_READ_ONLY', payload: { readOnly: true } });
-        await send({ type: 'SET_READ_ONLY', payload: { readOnly: false } });
-      } else if (reason === 'mode') await send({ type: 'SET_MODE', payload: { mode: 'source' } });
+        await send(readOnlyMessage(true));
+        await send(readOnlyMessage(false));
+      } else if (reason === 'mode') await send(modeMessage('source'));
       else if (reason === 'destroy') await send({ type: 'DESTROY' });
       else if (reason === 'reject') await respondTo(request, { error: 'keyboard unavailable' });
       else await send(initMessage({ documentEpoch: 8, markdown: '新草稿' }));
@@ -1971,10 +2017,7 @@ describe('Composer editor runtime codec', () => {
   );
 
   it('keeps prepare-panel shared by the native toolbar and the HTML format builder', async () => {
-    const { host, requestsFor, command, respondTo } = await mountRuntime({
-      documentEpoch: 7,
-      intentKind: 'create-topic'
-    });
+    const { host, requestsFor, command, respondTo } = await mountTopicEditor(7);
     const requests = () => requestsFor('prepare-panel');
     await command({ name: 'toolbar-action', documentEpoch: 7, action: 'format' });
     expect(requests()).toHaveLength(1);
@@ -1988,10 +2031,7 @@ describe('Composer editor runtime codec', () => {
   });
 
   it('does not reopen a link after its HTML builder is closed during prepare-panel', async () => {
-    const { host, requestsFor, command, respondTo } = await mountRuntime({
-      documentEpoch: 7,
-      intentKind: 'create-topic'
-    });
+    const { host, requestsFor, command, respondTo } = await mountTopicEditor(7);
     const requests = () => requestsFor('prepare-panel');
     await command({ name: 'toolbar-action', documentEpoch: 7, action: 'format' });
     await respondTo(requests()[0]);
@@ -2003,10 +2043,7 @@ describe('Composer editor runtime codec', () => {
   });
 
   it('does not reopen a tool after opening preview during prepare-panel', async () => {
-    const { host, requestsFor, command, respondTo } = await mountRuntime({
-      documentEpoch: 7,
-      intentKind: 'create-topic'
-    });
+    const { host, requestsFor, command, respondTo } = await mountTopicEditor(7);
     const requests = () => requestsFor('prepare-panel');
     await command({ name: 'toolbar-action', documentEpoch: 7, action: 'more' });
     await respondTo(requests()[0]);
@@ -2178,6 +2215,7 @@ describe('Composer editor runtime codec', () => {
   it.each([
     { action: 'italic', before: '', after: '', inserted: '*甲😊\n乙*' },
     { action: 'quote', before: '', after: '\n', inserted: '\n\n> 甲😊\n> 乙\n' },
+    { action: 'task-list', before: '', after: '', inserted: '\n\n- [ ] 甲😊\n- [ ] 乙\n\n' },
     { action: 'ordered-list', before: '\n', after: '\n\n', inserted: '\n1. 甲😊\n2. 乙' },
     { action: 'divider', before: '\n\n', after: '', inserted: '---\n\n' }
   ] as const)('formats $action without copying the surrounding draft', async ({ action, before, after, inserted }) => {
@@ -2290,7 +2328,7 @@ describe('Composer editor runtime codec', () => {
       await action(name);
     expect(host.querySelector('[role="dialog"]')).toBeNull();
     expect(editor.getMarkdown()).toBe('正文');
-    await send({ type: 'SET_READ_ONLY', payload: { readOnly: true } });
+    await send(readOnlyMessage(true));
     for (const name of ['bold', 'emoji', 'upload-image', 'focus-editor'] as const) await action(name);
     expect(editor.getMarkdown()).toBe('正文');
     expect(host.querySelector('[role="dialog"]')).toBeNull();
@@ -2403,7 +2441,7 @@ describe('Composer editor runtime codec', () => {
       );
 
       expect(panel.isConnected).toBe(false);
-      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'saved-form' } });
+      await send(snapshotMessage('saved-form'));
       const messages = posted().map((message) => composerEditorMessageSchema.parse(message));
       const focusIntent = messages.findIndex((entry) => entry.type === 'RETURN_TO_EDITOR');
       const closed = messages.findIndex((entry) => entry.type === 'PANEL_CHANGED' && !entry.payload.open);
@@ -2433,7 +2471,7 @@ describe('Composer editor runtime codec', () => {
     const pane = host.querySelector<HTMLElement>('.source-pane')!;
     const body = pane.querySelector<HTMLElement>('.cm-content')!;
     expect(getComputedStyle(pane).visibility).toBe('hidden');
-    await expectVisibleBodyFocus(body, pane, () => send({ type: 'SET_MODE', payload: { mode: 'rich' } }));
+    await expectVisibleBodyFocus(body, pane, () => send(modeMessage('rich')));
     const source = sourceView(pane);
     expect(source.state.selection.main.from).toBe(markdown.indexOf('[poll'));
     expect(source.state.doc.toString()).toBe(markdown);
@@ -2604,7 +2642,7 @@ describe('Composer editor runtime codec', () => {
         });
         expect(posted().findLast((message) => message.type === 'UPLOAD_COMMAND_RESULT')?.payload.accepted).toBe(false);
       }
-      await send({ type: 'SET_MODE', payload: { mode: 'source' } });
+      await send(modeMessage('source'));
       expect(host.querySelector('.source-pane')?.classList.contains('active')).toBe(true);
       expect(host.querySelector('.cm-content')?.textContent).toBe(markdown);
       expect(await requestSnapshot('strict-initial-document')).toEqual({
@@ -2643,7 +2681,7 @@ describe('Composer editor runtime codec', () => {
         '[不是|attachment标记](https://example.com/other)'
       ].join('\n\n');
       const { host, posted, send } = await mountRuntime({ site, mode, markdown });
-      await send({ type: 'SET_READ_ONLY', payload: { readOnly: true } });
+      await send(readOnlyMessage(true));
       const links = host.querySelectorAll('.composer-document a');
       expect(links[0]?.textContent).toBe(site === 'linuxdo' ? '报告.txt' : '报告.txt|attachment');
       expect(links[0]?.querySelector('strong')?.textContent).toBe('报告');
@@ -2652,12 +2690,12 @@ describe('Composer editor runtime codec', () => {
       expect(links[2]?.textContent).toBe('不是|attachment标记');
       expect(links[1]?.classList.contains('composer-attachment')).toBe(false);
       expect(links[2]?.classList.contains('composer-attachment')).toBe(false);
-      await send({ type: 'SET_READ_ONLY', payload: { readOnly: false } });
-      await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
-      await send({ type: 'SET_MODE', payload: { mode: 'source' } });
+      await send(readOnlyMessage(false));
+      await send(modeMessage('rich'));
+      await send(modeMessage('source'));
       expect(host.querySelector('.cm-content')?.textContent).toContain('|attachment');
-      await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
-      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'attachment-roundtrip' } });
+      await send(modeMessage('rich'));
+      await send(snapshotMessage('attachment-roundtrip'));
       const messages = posted();
       expect(
         messages
@@ -2681,7 +2719,7 @@ describe('Composer editor runtime codec', () => {
     'rejects a native upload while %s is read-only instead of acknowledging an absent placeholder',
     async (mode) => {
       const { host, posted, send, command } = await mountRuntime({ mode, markdown: '保留' });
-      await send({ type: 'SET_READ_ONLY', payload: { readOnly: true } });
+      await send(readOnlyMessage(true));
       await command({ name: 'begin-image-upload', documentEpoch: 0, uploadId: 'preview-upload' });
       expect(host.querySelector('.composer-image-upload')).toBeNull();
       expect(posted().findLast((event) => event.type === 'UPLOAD_COMMAND_RESULT').payload).toEqual({
@@ -2690,7 +2728,7 @@ describe('Composer editor runtime codec', () => {
         uploadId: 'preview-upload',
         accepted: false
       });
-      await send({ type: 'SET_READ_ONLY', payload: { readOnly: false } });
+      await send(readOnlyMessage(false));
       await command({ name: 'begin-image-upload', documentEpoch: 0, uploadId: 'editing-upload' });
       expect(host.querySelector('.composer-image-upload')).not.toBeNull();
       expect(posted().findLast((event) => event.type === 'UPLOAD_COMMAND_RESULT').payload.accepted).toBe(true);
@@ -2918,21 +2956,21 @@ describe('Composer editor runtime codec', () => {
     async (mode) => {
       const { host, replyFor, send, command } = await mountRuntime({ markdown: '**保留草稿**', mode });
       await command({ name: 'insert-markdown', markdown: '新增' });
-      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'before-preview' } });
+      await send(snapshotMessage('before-preview'));
       const snapshot = (id: string) => replyFor(id).payload.snapshot;
       const before = snapshot('before-preview');
-      await send({ type: 'SET_READ_ONLY', payload: { readOnly: true } });
+      await send(readOnlyMessage(true));
       expect(host.querySelector('.editor-pane.active')).not.toBeNull();
       expect(host.querySelector('.tiptap')?.getAttribute('contenteditable')).toBe('false');
       expect(host.querySelector('button[aria-label="投票"]')).toBeNull();
       await command({ name: 'insert-markdown', markdown: '不应插入' });
       await command({ name: 'undo' });
-      await send({ type: 'SET_MODE', payload: { mode: mode === 'rich' ? 'source' : 'rich' } });
-      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'preview' } });
+      await send(modeMessage(mode === 'rich' ? 'source' : 'rich'));
+      await send(snapshotMessage('preview'));
       expect(snapshot('preview')).toEqual(before);
-      await send({ type: 'SET_READ_ONLY', payload: { readOnly: false } });
+      await send(readOnlyMessage(false));
       await command({ name: 'undo' });
-      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'after-preview' } });
+      await send(snapshotMessage('after-preview'));
       expect(snapshot('after-preview').mode).toBe(mode);
       expect(snapshot('after-preview').markdown.trim()).toBe('**保留草稿**');
     }
@@ -2962,8 +3000,8 @@ describe('Composer editor runtime codec', () => {
         runtimeStyle: true
       });
       if (mode === 'source') {
-        await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
-        await send({ type: 'SET_MODE', payload: { mode: 'source' } });
+        await send(modeMessage('rich'));
+        await send(modeMessage('source'));
       }
       const document = editorDocument(host);
       const { editor } = document;
@@ -2971,11 +3009,11 @@ describe('Composer editor runtime codec', () => {
       const selectedImage = () => host.querySelector<HTMLElement>('.composer-image.ProseMirror-selectednode')!;
       expect(getComputedStyle(selectedImage()).outline).toContain('2px');
 
-      await send({ type: 'SET_READ_ONLY', payload: { readOnly: true } });
+      await send(readOnlyMessage(true));
       expect(document.getAttribute('contenteditable')).toBe('false');
       expect(getComputedStyle(selectedImage()).outline).toBe('none');
 
-      await send({ type: 'SET_READ_ONLY', payload: { readOnly: false } });
+      await send(readOnlyMessage(false));
       expect(document.getAttribute('contenteditable')).toBe('true');
       expect(getComputedStyle(selectedImage()).outline).toContain('2px');
     }
@@ -3191,8 +3229,8 @@ describe('Composer editor runtime codec', () => {
     await clickButton(host, '.composer-image-feedback');
     expect(preview().src).toBe('https://cdn.example.com/abc123.png');
     const loadedPreview = preview();
-    await send({ type: 'SET_MODE', payload: { mode: 'source' } });
-    await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
+    await send(modeMessage('source'));
+    await send(modeMessage('rich'));
     expect(preview()).toBe(loadedPreview);
     expect(preview().src).toBe('https://cdn.example.com/abc123.png');
     const snapshot = (await requestSnapshot('upload-preview')).payload.snapshot;
@@ -3251,7 +3289,7 @@ describe('Composer editor runtime codec', () => {
       );
       expect(registered).toBeDefined();
       const input = registered![1] as (event: Event) => void;
-      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'passive-read' } });
+      await send(snapshotMessage('passive-read'));
       input({ isTrusted: false } as Event);
       expect(posted().map((message) => message.type)).not.toContain('USER_INTERACTION');
       input({ isTrusted: true } as Event);
@@ -3307,8 +3345,8 @@ describe('Composer editor runtime codec', () => {
       expect(getComputedStyle(wrapper).outline).toContain('2px');
       expect(editor.getMarkdown()).toBe(original);
       expect(editor.can().undo()).toBe(false);
-      await send({ type: 'SET_MODE', payload: { mode: 'source' } });
-      await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
+      await send(modeMessage('source'));
+      await send(modeMessage('rich'));
       expect(editor.getMarkdown()).toBe(original);
       expect(dom.querySelector('img')).toBe(retry);
     }
@@ -3396,7 +3434,7 @@ describe('Composer editor runtime codec', () => {
       markdown,
       mode: 'source'
     });
-    await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
+    await send(modeMessage('rich'));
     const editor = editorDocument(host).editor;
     expect(() => editor.state.doc.check()).not.toThrow();
     await act(async () => editor.commands.setTextSelection(editor.state.doc.content.size - 1));
@@ -3428,8 +3466,8 @@ describe('Composer editor runtime codec', () => {
     await command({ name: 'undo' });
     expect(editor.getMarkdown()).toBe(withTextGap);
     expect(dom.querySelectorAll('img')).toHaveLength(2);
-    await send({ type: 'SET_MODE', payload: { mode: 'source' } });
-    await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
+    await send(modeMessage('source'));
+    await send(modeMessage('rich'));
     expect(editor.getMarkdown()).toBe(withTextGap);
     expect(editor.getJSON().content?.map((node) => node.type)).toEqual(['image', 'paragraph', 'image', 'paragraph']);
     expect(dom.querySelectorAll('img')).toHaveLength(2);
@@ -3533,7 +3571,7 @@ describe('Composer editor runtime codec', () => {
         markdown: '保留正文'
       });
       await toolbarAction('emoji');
-      await send({ type: 'SET_MODE', payload: { mode: mode === 'rich' ? 'source' : 'rich' } });
+      await send(modeMessage(mode === 'rich' ? 'source' : 'rich'));
       expect(host.querySelector<HTMLElement>('[data-expression-cache]')?.hidden).toBe(true);
       expect(host.querySelector('.ProseMirror')?.textContent).toBe('保留正文');
     }
@@ -3770,7 +3808,7 @@ describe('Composer editor runtime codec', () => {
       for (const close of [
         () => clickButton(panel, 'button[aria-label="关闭"]'),
         () => command({ name: 'blur' }),
-        () => send({ type: 'SET_READ_ONLY', payload: { readOnly: true } })
+        () => send(readOnlyMessage(true))
       ]) {
         const pending = image();
         await act(async () => pending.dispatchEvent(new Event('error')));
@@ -3778,7 +3816,7 @@ describe('Composer editor runtime codec', () => {
         await act(async () => vi.advanceTimersByTime(60000));
         expect(panel.hidden).toBe(true);
         expect(image()).toBe(pending);
-        await send({ type: 'SET_READ_ONLY', payload: { readOnly: false } });
+        await send(readOnlyMessage(false));
         await toolbarAction('emoji');
         const reopened = image();
         expect(reopened).not.toBe(pending);
@@ -3908,8 +3946,7 @@ describe('Composer editor runtime codec', () => {
     async (markdown) => {
       const { posted, send } = await mountRuntime({ markdown, mode: 'source' });
       const parser = vi.spyOn(Object.getPrototypeOf(markdownLanguage().language.parser), 'parse');
-      for (const requestId of ['first-check', 'second-check'])
-        await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId } });
+      for (const requestId of ['first-check', 'second-check']) await send(snapshotMessage(requestId));
       const snapshots = posted().filter((entry) => /^(first|second)-check$/.test(entry.payload?.requestId || ''));
       expect(snapshots).toHaveLength(2);
       expect(snapshots[1].payload.snapshot.validationIssues).toEqual(snapshots[0].payload.snapshot.validationIssues);
@@ -3950,7 +3987,8 @@ describe('Composer editor runtime codec', () => {
       ['toc', '[ToC]'],
       ['toc', '<!-- ToC -->'],
       ['graphviz', '```GrApHvIz\ngraph G {}\n```'],
-      ['private-block', '[Future-Tag]\nkeep\n[/FUTURE-TAG]']
+      ['private-block', '[Future-Tag]\n[/future]\nkeep\n[/FUTURE-TAG]'],
+      ['private-block', '[Legacy-Tag]\nkeep\n[/LEGACY]']
     ];
     const markdown = [
       'İ [link](https://example.com)',
@@ -4051,7 +4089,7 @@ describe('Composer editor runtime codec', () => {
     const prefix = '[DeTaIlS=x]body[/DETAILS]\n'.repeat(500) + '`[POLL`\n\n';
     const { posted, send, command } = await mountRuntime({ mode: 'source' });
     await command({ name: 'insert-markdown', markdown: prefix + '[SpOiLeR' });
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'large-validation' } });
+    await send(snapshotMessage('large-validation'));
     const snapshot = posted().findLast((entry) => entry.type === 'SNAPSHOT');
     expect(snapshot.payload.snapshot.validationIssues).toEqual([
       { code: 'linuxdo-spoiler', message: '[spoiler 缺少 [/spoiler]', from: prefix.length, to: prefix.length + 8 }
@@ -4089,12 +4127,9 @@ describe('Composer editor runtime codec', () => {
     });
 
     await toolbarAction('upload-image');
-    const uploadRequest = posted().findLast(
-      (entry: { type: string; payload?: { action?: string } }) =>
-        entry.type === 'REQUEST_HOST_ACTION' && entry.payload?.action === 'upload-image'
-    );
+    const uploadRequest = posted().findLast(isHostRequest('upload-image'));
     await command({ name: 'insert-markdown', markdown: '用户输入' });
-    await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
+    await send(modeMessage('rich'));
     await activateToolbarUpload(send, uploadRequest);
     await respondTo(uploadRequest, { result: { markdown: '![上传图片](https://example.com/image.png)' } });
     const snapshot = await requestSnapshot('source-upload', 'SNAPSHOT');
@@ -4114,20 +4149,14 @@ describe('Composer editor runtime codec', () => {
     const { host, posted, respondTo, requestSnapshot, toolbarAction } = await mountRuntime({ markdown: '已有正文' });
 
     await toolbarAction('templates');
-    const loadRequest = posted().findLast(
-      (entry: { type: string; payload?: { action?: string } }) =>
-        entry.type === 'REQUEST_HOST_ACTION' && entry.payload?.action === 'load-linuxdo-templates'
-    );
+    const loadRequest = posted().findLast(isHostRequest('load-linuxdo-templates'));
     await respondTo(loadRequest, {
       result: { templates: [{ id: 'template-1', title: '测试模板', content: '模板正文' }] }
     });
     await act(async () =>
       host.querySelector<HTMLButtonElement>('[aria-label="动态模板"] .template-list button')?.click()
     );
-    const usageRequest = posted().findLast(
-      (entry: { type: string; payload?: { action?: string } }) =>
-        entry.type === 'REQUEST_HOST_ACTION' && entry.payload?.action === 'use-linuxdo-template'
-    );
+    const usageRequest = posted().findLast(isHostRequest('use-linuxdo-template'));
     const beforeUsage = await requestSnapshot('template-before-usage', 'SNAPSHOT');
 
     expect(beforeUsage.payload.snapshot.markdown).toContain('模板正文');
@@ -4234,10 +4263,10 @@ describe('Composer editor runtime codec', () => {
     await toolbarAction('stardust');
     await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Stardust 收款卡片"] .primary')?.click());
 
-    await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
+    await send(modeMessage('rich'));
     expect(host.querySelector('[data-composer-node="pending-nodeseek-poll"]')).not.toBeNull();
     expect(host.querySelector('[data-composer-node="nodeseek-stardust"]')).not.toBeNull();
-    await send({ type: 'SET_MODE', payload: { mode: 'source' } });
+    await send(modeMessage('source'));
     const snapshot = await requestSnapshot('source-node-atoms', 'SNAPSHOT');
     expect(snapshot.payload.snapshot.markdown).toMatch(/\| 表格\s+\| 通过\s+\|\n{2,}<!-- wz:nodeseek-poll:/);
     expect(snapshot.payload.snapshot.markdown).toContain('\n\nnsapp://stardust-receive?');
@@ -4250,8 +4279,8 @@ describe('Composer editor runtime codec', () => {
 
     expect(editor.lastElementChild?.tagName).toBe('P');
 
-    await send({ type: 'SET_MODE', payload: { mode: 'source' } });
-    await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
+    await send(modeMessage('source'));
+    await send(modeMessage('rich'));
     await act(async () => new Promise(requestAnimationFrame));
     expect(editor.lastElementChild?.tagName).toBe('P');
 
@@ -4267,20 +4296,20 @@ describe('Composer editor runtime codec', () => {
     const snapshot = (requestId: string) => replyFor(requestId, 'SNAPSHOT').payload.snapshot.markdown as string;
 
     expect(latestState().payload.canUndo).toBe(false);
-    await send({ type: 'SET_MODE', payload: { mode: 'source' } });
-    await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
+    await send(modeMessage('source'));
+    await send(modeMessage('rich'));
     await act(async () => new Promise(requestAnimationFrame));
     expect(latestState().payload.canUndo).toBe(false);
 
     await command({ name: 'undo' });
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'rich-sync-undo' } });
+    await send(snapshotMessage('rich-sync-undo'));
     expect(snapshot('rich-sync-undo')).toMatch(/\|\s*内容\s*\|/);
 
     await command({ name: 'insert-markdown', markdown: '用户输入' });
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'rich-user-input' } });
+    await send(snapshotMessage('rich-user-input'));
     expect(snapshot('rich-user-input')).toContain('用户输入');
     await command({ name: 'undo' });
-    await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'rich-user-undo' } });
+    await send(snapshotMessage('rich-user-undo'));
     expect(snapshot('rich-user-undo')).not.toContain('用户输入');
     expect(snapshot('rich-user-undo')).toMatch(/\|\s*内容\s*\|/);
   });
@@ -4571,7 +4600,7 @@ describe('Composer editor runtime codec', () => {
       'nsapp://stardust-receive?member_id=54874&ref_id=123456&description=Pay+with+Stardust&diff=1&onetime=false'
     );
 
-    await send({ type: 'SET_MODE', payload: { mode: 'source' } });
+    await send(modeMessage('source'));
     const sourceEditor = host.querySelector<HTMLElement>('.source-pane .cm-editor')!;
     const sourceContent = sourceEditor.querySelector<HTMLElement>('.cm-content')!;
     expect(document.activeElement).toBe(sourceContent);
@@ -4597,7 +4626,7 @@ describe('Composer editor runtime codec', () => {
     await toolbarAction('table');
     const sourceTableSnapshot = await requestSnapshot('source-gfm-table', 'SNAPSHOT');
     expect(sourceTableSnapshot.payload.snapshot.markdown).toMatch(/\n\n\| 表头 1 \| 表头 2 \|/);
-    await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
+    await send(modeMessage('rich'));
     expect(host.querySelector('table')).not.toBeNull();
 
     await toolbarAction('emoji');
@@ -4755,9 +4784,9 @@ describe('Composer editor runtime codec', () => {
     const snapshot = replyFor('gfm-table', 'SNAPSHOT');
     expect(snapshot.payload.snapshot.markdown).toContain(':---:');
 
-    await send({ type: 'SET_MODE', payload: { mode: 'source' } });
+    await send(modeMessage('source'));
     expect(document.querySelector('[role="toolbar"][aria-label="表格操作"]')).toBeNull();
-    await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
+    await send(modeMessage('rich'));
     expect(document.querySelector('[role="toolbar"][aria-label="表格操作"]')).not.toBeNull();
 
     await send(initMessage({ site: 'nodeseek', discourseEmoji: [] }));
@@ -4860,7 +4889,7 @@ describe('Composer editor runtime codec', () => {
   it('excludes rich-to-source synchronization from CodeMirror undo', async () => {
     const { send, command, requestSnapshot } = await mountRuntime({ markdown: '保留正文' });
 
-    await send({ type: 'SET_MODE', payload: { mode: 'source' } });
+    await send(modeMessage('source'));
     await command({ name: 'undo' });
     const snapshot = await requestSnapshot('source-undo', 'SNAPSHOT');
     expect(snapshot.payload.snapshot.markdown).toBe('保留正文');
@@ -4875,10 +4904,7 @@ describe('Composer editor runtime codec', () => {
     const { host, posted, send, respondTo, requestSnapshot, toolbarAction } = await mountRuntime();
 
     await toolbarAction('poll');
-    const request = posted().findLast(
-      (entry: { type: string; payload?: { action?: string } }) =>
-        entry.type === 'REQUEST_HOST_ACTION' && entry.payload?.action === 'load-linuxdo-poll-capabilities'
-    );
+    const request = posted().findLast(isHostRequest('load-linuxdo-poll-capabilities'));
     expect(request).toBeDefined();
     await respondTo(request, {
       result: {
@@ -4927,25 +4953,16 @@ describe('Composer editor runtime codec', () => {
     const snapshot = await requestSnapshot('linuxdo-poll', 'SNAPSHOT');
     expect(snapshot.payload.snapshot.markdown).toContain('groups=trust_level_1');
     expect(snapshot.payload.snapshot.markdown).toContain('public=true');
-    await send({ type: 'SET_MODE', payload: { mode: 'source' } });
-    await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
+    await send(modeMessage('source'));
+    await send(modeMessage('rich'));
     expect(host.querySelector('[data-composer-node="forum-private-block"]')?.textContent).toContain('真实标题');
     await toolbarAction('poll');
-    expect(
-      posted().filter(
-        (entry: { type: string; payload?: { action?: string } }) =>
-          entry.type === 'REQUEST_HOST_ACTION' && entry.payload?.action === 'load-linuxdo-poll-capabilities'
-      )
-    ).toHaveLength(2);
+    expect(posted().filter(isHostRequest('load-linuxdo-poll-capabilities'))).toHaveLength(2);
   });
 
   it('retries a failed LinuxDo group load through the current host request', async () => {
     const { host, posted, respondTo, toolbarAction } = await mountRuntime();
-    const groupRequests = () =>
-      posted().filter(
-        (entry: { type: string; payload?: { action?: string } }) =>
-          entry.type === 'REQUEST_HOST_ACTION' && entry.payload?.action === 'load-linuxdo-poll-capabilities'
-      );
+    const groupRequests = () => posted().filter(isHostRequest('load-linuxdo-poll-capabilities'));
     await toolbarAction('poll');
     const [firstRequest] = groupRequests();
     await respondTo(firstRequest, { error: '读取失败' });
@@ -4979,18 +4996,15 @@ describe('Composer editor runtime codec', () => {
     const markdown =
       '[poll type=regular results=staff_only chartType=pie public=true]\n# Existing\n* Alpha\n* Beta\n[/poll]';
     const { host, posted, send, respondTo, toolbarAction } = await mountRuntime({ markdown });
-    const groupRequests = () =>
-      posted().filter(
-        (entry) => entry.type === 'REQUEST_HOST_ACTION' && entry.payload?.action === 'load-linuxdo-poll-capabilities'
-      );
+    const groupRequests = () => posted().filter(isHostRequest('load-linuxdo-poll-capabilities'));
     const answer = async (canCreate: boolean, defaultPublic: boolean) =>
       respondTo(groupRequests().at(-1), {
         result: { groups: [], canUseStaffResults: false, canCreate, defaultPublic }
       });
     await toolbarAction('poll');
     await answer(true, false);
-    await send({ type: 'SET_MODE', payload: { mode: 'source' } });
-    await send({ type: 'SET_MODE', payload: { mode: 'rich' } });
+    await send(modeMessage('source'));
+    await send(modeMessage('rich'));
     const composer = host.querySelector<HTMLElement>('.composer-document') as HTMLElement & { editor: Editor };
     await act(async () => composer.editor.commands.setNodeSelection(0));
     await toolbarAction('poll');
@@ -5142,7 +5156,7 @@ describe('Composer editor runtime codec', () => {
         );
       else await act(async () => editor.view.dispatch(editor.state.tr.insertText('失效文档期间输入', 2)));
       expect.soft(source ? source.state.doc.toString() : editor.getMarkdown()).toBe(inactiveMarkdown);
-      await send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: 'inactive-document' } });
+      await send(snapshotMessage('inactive-document'));
       await act(async () => new Promise((resolve) => window.setTimeout(resolve, 650)));
       const afterFailure = posted(since);
       expect.soft(afterFailure.filter((event) => event.type === 'SNAPSHOT')).toEqual([]);

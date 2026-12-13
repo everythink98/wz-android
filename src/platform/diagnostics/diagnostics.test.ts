@@ -929,6 +929,17 @@ describe('diagnostic traces', () => {
     expect(events.at(-1)).toEqual(expect.objectContaining({ userRef: 'redacted' }));
   });
 
+  it('keeps the first known alias when a full reference cache rolls over and refreshes', () => {
+    const keys = Array.from({ length: 4096 }, (_, index) => `media-window-${index}`);
+    const ids = keys.map((key) => diagnosticRef('media', key));
+    const aliases = ['media-new', keys[0], keys[3], keys[0]];
+    expect(linkDiagnosticRefs('media', aliases)).toBe(ids[0]);
+    expect(diagnosticRef('media', keys[1])).not.toBe(ids[1]);
+    for (const alias of aliases) expect(diagnosticRef('media', alias)).toBe(ids[0]);
+    for (let i = 0; i < 4096; i++) diagnosticRef('media', `media-next-${i}`);
+    expect(diagnosticRef('media', 'media-new')).not.toBe(ids[0]);
+  });
+
   it('links optimized and original media aliases to one process-local reference', () => {
     const displayUrl = 'https://img.example.com/diagnostic-display-640.webp';
     const originalUrl = 'https://img.example.com/diagnostic-original.png';

@@ -7,6 +7,53 @@ import { describe, expect, it } from 'vitest';
 import { createSiteSessionStates } from '@/domain/session/siteSessionState';
 import { accountCenterSummary, createSiteAccountViews } from './accountCenter';
 
+function allSitesLoggedIn() {
+  return projectTestAccountSessions(
+    createSiteSessionStates({
+      nodeseek: {
+        currentUser: testAccountUser('nodeseek'),
+        site: 'nodeseek',
+        status: 'logged-in',
+        cookieSummary: ['session'],
+        isVerifying: false
+      },
+      linuxdo: {
+        currentUser: testAccountUser('linuxdo'),
+        site: 'linuxdo',
+        status: 'logged-in',
+        cookieSummary: ['_t'],
+        isVerifying: false
+      },
+      yaohuo: {
+        currentUser: testAccountUser('yaohuo'),
+        site: 'yaohuo',
+        status: 'logged-in',
+        cookieSummary: ['ASP.NET_SessionId'],
+        isVerifying: false
+      }
+    })
+  );
+}
+
+function nodeSeekProfile() {
+  return projectTestAccountSessions(
+    createSiteSessionStates({
+      nodeseek: {
+        site: 'nodeseek',
+        status: 'logged-in',
+        cookieSummary: ['session'],
+        isVerifying: false,
+        currentUser: {
+          source: 'nodeseek',
+          id: '7',
+          username: 'alice',
+          url: 'https://www.nodeseek.com/space/7'
+        }
+      }
+    })
+  );
+}
+
 describe('account center view', () => {
   it('orders all sites and maps the primary action from session and credential state', () => {
     const credentials = emptyCredentialSummaries();
@@ -54,31 +101,7 @@ describe('account center view', () => {
   });
 
   it('shows only the login count when no accounts require attention', () => {
-    const sessions = projectTestAccountSessions(
-      createSiteSessionStates({
-        nodeseek: {
-          currentUser: testAccountUser('nodeseek'),
-          site: 'nodeseek',
-          status: 'logged-in',
-          cookieSummary: ['session'],
-          isVerifying: false
-        },
-        linuxdo: {
-          currentUser: testAccountUser('linuxdo'),
-          site: 'linuxdo',
-          status: 'logged-in',
-          cookieSummary: ['_t'],
-          isVerifying: false
-        },
-        yaohuo: {
-          currentUser: testAccountUser('yaohuo'),
-          site: 'yaohuo',
-          status: 'logged-in',
-          cookieSummary: ['ASP.NET_SessionId'],
-          isVerifying: false
-        }
-      })
-    );
+    const sessions = allSitesLoggedIn();
 
     expect(accountCenterSummary(createSiteAccountViews(sessions, emptyCredentialSummaries()))).toBe('已登录 3/3');
   });
@@ -118,31 +141,7 @@ describe('account center view', () => {
       hasCredential: false,
       protection: null
     };
-    const sessions = projectTestAccountSessions(
-      createSiteSessionStates({
-        nodeseek: {
-          currentUser: testAccountUser('nodeseek'),
-          site: 'nodeseek',
-          status: 'logged-in',
-          cookieSummary: ['session'],
-          isVerifying: false
-        },
-        linuxdo: {
-          currentUser: testAccountUser('linuxdo'),
-          site: 'linuxdo',
-          status: 'logged-in',
-          cookieSummary: ['_t'],
-          isVerifying: false
-        },
-        yaohuo: {
-          currentUser: testAccountUser('yaohuo'),
-          site: 'yaohuo',
-          status: 'logged-in',
-          cookieSummary: ['ASP.NET_SessionId'],
-          isVerifying: false
-        }
-      })
-    );
+    const sessions = allSitesLoggedIn();
     const views = createSiteAccountViews(sessions, credentials);
 
     expect(views[0].credential.state).toBe('invalidated');
@@ -150,22 +149,7 @@ describe('account center view', () => {
   });
 
   it('opens an identified logged-in account profile', () => {
-    const sessions = projectTestAccountSessions(
-      createSiteSessionStates({
-        nodeseek: {
-          site: 'nodeseek',
-          status: 'logged-in',
-          cookieSummary: ['session'],
-          isVerifying: false,
-          currentUser: {
-            source: 'nodeseek',
-            id: '7',
-            username: 'alice',
-            url: 'https://www.nodeseek.com/space/7'
-          }
-        }
-      })
-    );
+    const sessions = nodeSeekProfile();
 
     expect(createSiteAccountViews(sessions, emptyCredentialSummaries())[0]).toMatchObject({
       identityLabel: 'alice',
@@ -175,22 +159,7 @@ describe('account center view', () => {
   });
 
   it('keeps a last-known profile while counting terminal unknown as awaiting reconciliation', () => {
-    const sessions = projectTestAccountSessions(
-      createSiteSessionStates({
-        nodeseek: {
-          site: 'nodeseek',
-          status: 'logged-in',
-          cookieSummary: ['session'],
-          isVerifying: false,
-          currentUser: {
-            source: 'nodeseek',
-            id: '7',
-            username: 'alice',
-            url: 'https://www.nodeseek.com/space/7'
-          }
-        }
-      })
-    );
+    const sessions = nodeSeekProfile();
     sessions.nodeseek = {
       ...sessions.nodeseek,
       canWrite: false,

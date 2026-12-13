@@ -1,3 +1,5 @@
+import { encodeNodeSeekPostData } from '../../../tests/helpers/nodeSeekPayload';
+import type { Fetcher } from '@/platform/network/request';
 import { jsonResponse } from '../../../tests/helpers/jsonResponse';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -5,6 +7,10 @@ import { nodeSeekNotificationAdapter } from './notifications';
 import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
+
+function notificationAccess(fetcher: Fetcher) {
+  return { fetcher, identityKey: 'nodeseek:7', userId: '7' };
+}
 
 function html(value: string) {
   return new Response(value, {
@@ -61,7 +67,7 @@ describe('NodeSeek notifications', () => {
       new URL(input).pathname.endsWith('/at-me/list')
         ? jsonResponse({ atList: [{ id: 7, post_id: 101, comment_id: 88, floor_id: 0, commenter_name: '甲' }] })
         : jsonResponse({ notifications: [] });
-    const page = await nodeSeekNotificationAdapter.listPage({ fetcher, identityKey: 'nodeseek:7', userId: '7' });
+    const page = await nodeSeekNotificationAdapter.listPage(notificationAccess(fetcher));
     expect(page.items[0]?.target).toMatchObject({ type: 'topic', topicId: '101' });
   });
   it.each([
@@ -73,7 +79,7 @@ describe('NodeSeek notifications', () => {
     'requests account confirmation when the own %s endpoint cannot find its user',
     async (categoryId, field) => {
       const fetcher = vi.fn(async () => new Response(JSON.stringify({ [field]: 'USER NOT FOUND' }), { status: 500 }));
-      const access = { fetcher, identityKey: 'nodeseek:7', userId: '7' };
+      const access = notificationAccess(fetcher);
       await expect(
         categoryId === 'unread'
           ? nodeSeekNotificationAdapter.readUnreadSnapshot(access)
@@ -211,9 +217,10 @@ describe('NodeSeek notifications', () => {
         })
     );
 
-    await expect(
-      nodeSeekNotificationAdapter.listPage({ fetcher, identityKey: 'nodeseek:7', userId: '7' })
-    ).rejects.toMatchObject({ source: 'nodeseek', reason: 'cloudflare' });
+    await expect(nodeSeekNotificationAdapter.listPage(notificationAccess(fetcher))).rejects.toMatchObject({
+      source: 'nodeseek',
+      reason: 'cloudflare'
+    });
   });
 
   it.each([429, 500, 503])('preserves HTTP %s when a notification response is not JSON', async (status) => {
@@ -240,7 +247,7 @@ describe('NodeSeek notifications', () => {
       async () => new Response('Access denied', { status, headers: { 'content-type': 'text/plain' } })
     );
     const error = await nodeSeekNotificationAdapter
-      .readUnreadSnapshot({ fetcher, identityKey: 'nodeseek:7', userId: '7' })
+      .readUnreadSnapshot(notificationAccess(fetcher))
       .catch((value: unknown) => value);
 
     expect(error).toMatchObject({ status, source: 'nodeseek', loginRequired: true });
@@ -252,7 +259,7 @@ describe('NodeSeek notifications', () => {
   it('keeps the server message and HTTP status when notification error JSON is valid', async () => {
     const fetcher = vi.fn(async () => new Response('{"error":"Service unavailable"}', { status: 503 }));
     const error = await nodeSeekNotificationAdapter
-      .readUnreadSnapshot({ fetcher, identityKey: 'nodeseek:7', userId: '7' })
+      .readUnreadSnapshot(notificationAccess(fetcher))
       .catch((value: unknown) => value);
 
     expect(error).toMatchObject({ status: 503, message: 'Service unavailable' });
@@ -264,17 +271,17 @@ describe('NodeSeek notifications', () => {
       async () => new Response('{not-json', { status: 200, headers: { 'content-type': 'application/json' } })
     );
 
-    await expect(
-      nodeSeekNotificationAdapter.listPage({ fetcher, identityKey: 'nodeseek:7', userId: '7' })
-    ).rejects.toThrow('NodeSeek 消息返回内容格式不正确');
+    await expect(nodeSeekNotificationAdapter.listPage(notificationAccess(fetcher))).rejects.toThrow(
+      'NodeSeek 消息返回内容格式不正确'
+    );
   });
 
   it('rejects a structurally invalid notification payload instead of treating it as empty', async () => {
     const fetcher = vi.fn(async () => jsonResponse({ success: true }));
 
-    await expect(
-      nodeSeekNotificationAdapter.listPage({ fetcher, identityKey: 'nodeseek:7', userId: '7' })
-    ).rejects.toThrow('NodeSeek 消息返回内容格式不正确');
+    await expect(nodeSeekNotificationAdapter.listPage(notificationAccess(fetcher))).rejects.toThrow(
+      'NodeSeek 消息返回内容格式不正确'
+    );
   });
 
   it('preserves an explicit unknown NodeSeek notification type as other', async () => {
@@ -293,11 +300,7 @@ describe('NodeSeek notifications', () => {
         : jsonResponse({ notifications: [] })
     );
 
-    const page = await nodeSeekNotificationAdapter.listPage({
-      fetcher,
-      identityKey: 'nodeseek:7',
-      userId: '7'
-    });
+    const page = await nodeSeekNotificationAdapter.listPage(notificationAccess(fetcher));
 
     expect(page.items).toEqual([expect.objectContaining({ id: 'at-me:15', kind: 'other' })]);
   });
@@ -309,11 +312,7 @@ describe('NodeSeek notifications', () => {
         : jsonResponse({ notifications: [] })
     );
 
-    const page = await nodeSeekNotificationAdapter.listPage({
-      fetcher,
-      identityKey: 'nodeseek:7',
-      userId: '7'
-    });
+    const page = await nodeSeekNotificationAdapter.listPage(notificationAccess(fetcher));
 
     expect(page.items).toEqual([expect.objectContaining({ id: 'at-me:14', unread: true })]);
   });
@@ -336,11 +335,7 @@ describe('NodeSeek notifications', () => {
         : jsonResponse({ notifications: [] })
     );
 
-    const page = await nodeSeekNotificationAdapter.listPage({
-      fetcher,
-      identityKey: 'nodeseek:7',
-      userId: '7'
-    });
+    const page = await nodeSeekNotificationAdapter.listPage(notificationAccess(fetcher));
 
     expect(page.items).toEqual([expect.objectContaining({ id: 'message:21', kind: 'private-message', unread: false })]);
   });
@@ -463,7 +458,7 @@ describe('NodeSeek notifications', () => {
           ? jsonResponse({ replyList: [{ id: 12, comment_id: commentId, post_id: 102, viewed: false }] })
           : jsonResponse({ notifications: [] })
       );
-      return nodeSeekNotificationAdapter.listPage({ fetcher, identityKey: 'nodeseek:7', userId: '7' });
+      return nodeSeekNotificationAdapter.listPage(notificationAccess(fetcher));
     };
 
     const first = await load(98);
@@ -517,11 +512,7 @@ describe('NodeSeek notifications', () => {
       return jsonResponse({ notifications: [] });
     });
 
-    const page = await nodeSeekNotificationAdapter.listPage({
-      fetcher,
-      identityKey: 'nodeseek:7',
-      userId: '7'
-    });
+    const page = await nodeSeekNotificationAdapter.listPage(notificationAccess(fetcher));
 
     expect(page.items).toHaveLength(1);
     expect(page.items[0]?.id).not.toContain(counterpartId);
@@ -540,13 +531,29 @@ describe('NodeSeek notifications', () => {
         : jsonResponse({ notifications: [] })
     );
 
-    const page = await nodeSeekNotificationAdapter.listPage({
-      fetcher,
-      identityKey: 'nodeseek:7',
-      userId: '7'
-    });
+    const page = await nodeSeekNotificationAdapter.listPage(notificationAccess(fetcher));
 
     expect(page.items).toEqual([]);
+  });
+
+  it('detects ambiguous conversations before filtering read messages', async () => {
+    const created_at = '2026-08-02T12:00:00Z';
+    const page = await nodeSeekNotificationAdapter.listPage({
+      identityKey: 'nodeseek:7',
+      userId: '7',
+      categoryId: 'messages',
+      unreadOnly: true,
+      fetcher: async () =>
+        jsonResponse({
+          msgArray: [
+            { sender_id: '101', receiver_id: 7, created_at, viewed: false },
+            { sender_id: '202', receiver_id: 7, created_at, viewed: true }
+          ]
+        })
+    });
+    expect(page.items).toEqual([]);
+    expect(page.quality).toBe('partial');
+    expect(sourceDiagnosticSummary(page)).toMatchObject({ validCount: 2, filteredCount: 1 });
   });
 
   it('keeps missing-id notification fallbacks stable when list order changes', async () => {
@@ -572,11 +579,7 @@ describe('NodeSeek notifications', () => {
       const fetcher = vi.fn(async (input: string) =>
         new URL(input).pathname.endsWith('/at-me/list') ? jsonResponse({ atList }) : jsonResponse({ notifications: [] })
       );
-      return nodeSeekNotificationAdapter.listPage({
-        fetcher,
-        identityKey: 'nodeseek:7',
-        userId: '7'
-      });
+      return nodeSeekNotificationAdapter.listPage(notificationAccess(fetcher));
     };
 
     const first = await load(rows);
@@ -606,7 +609,7 @@ describe('NodeSeek notifications', () => {
             })
           : jsonResponse({ notifications: [] })
       );
-      return nodeSeekNotificationAdapter.listPage({ fetcher, identityKey: 'nodeseek:7', userId: '7' });
+      return nodeSeekNotificationAdapter.listPage(notificationAccess(fetcher));
     };
 
     const beforeEdit = await load('原主题', '原回复');
@@ -654,11 +657,7 @@ describe('NodeSeek notifications', () => {
       });
     });
 
-    const page = await nodeSeekNotificationAdapter.listPage({
-      fetcher,
-      identityKey: 'nodeseek:7',
-      userId: '7'
-    });
+    const page = await nodeSeekNotificationAdapter.listPage(notificationAccess(fetcher));
 
     expect(page.items).toEqual([
       expect.objectContaining({
@@ -750,18 +749,14 @@ describe('NodeSeek notifications', () => {
 
   it('loads the exact NodeSeek comment from its origin page', async () => {
     const payload = (comments: unknown[], page: number) =>
-      Buffer.from(
-        JSON.stringify({
-          postData: {
-            postId: 703863,
-            postPage: page,
-            postPageCount: 2,
-            title: '目标主题',
-            op: { name: '楼主' },
-            comments
-          }
-        })
-      ).toString('base64');
+      encodeNodeSeekPostData({
+        postId: 703863,
+        postPage: page,
+        postPageCount: 2,
+        title: '目标主题',
+        op: { name: '楼主' },
+        comments
+      });
     const pageOne = payload(
       [
         { commentId: 1, poster: { name: '楼主' }, markdown: '正文' },
@@ -808,7 +803,7 @@ describe('NodeSeek notifications', () => {
         remoteGroup: 'at-me',
         remoteReadId: '42'
       },
-      { fetcher, identityKey: 'nodeseek:7', userId: '7' }
+      notificationAccess(fetcher)
     );
 
     expect(detail.contentHtml).toContain('目标回复');
@@ -817,19 +812,15 @@ describe('NodeSeek notifications', () => {
 
   it.each([undefined, 1, 22])('uses comment id when the notification floor is %s', async (postNumber) => {
     const payload = (comments: unknown[], page: number) =>
-      Buffer.from(
-        JSON.stringify({
-          postData: {
-            postId: 703863,
-            postPage: page,
-            postPageCount: 2,
-            title: '目标主题',
-            replyCount: 12,
-            op: { name: '楼主' },
-            comments
-          }
-        })
-      ).toString('base64');
+      encodeNodeSeekPostData({
+        postId: 703863,
+        postPage: page,
+        postPageCount: 2,
+        title: '目标主题',
+        replyCount: 12,
+        op: { name: '楼主' },
+        comments
+      });
     const firstPage = payload([{ commentId: 1, poster: { name: '楼主' }, markdown: '主楼正文' }], 1);
     const secondPage = payload(
       [{ commentId: 13, floorIndex: 12, poster: { name: '目标用户' }, markdown: '精确回复' }],
@@ -860,7 +851,7 @@ describe('NodeSeek notifications', () => {
           url: 'https://www.nodeseek.com/post-703863-1'
         }
       },
-      { fetcher, identityKey: 'nodeseek:7', userId: '7' }
+      notificationAccess(fetcher)
     );
 
     expect(detail.contentHtml).toContain('精确回复');
@@ -869,18 +860,14 @@ describe('NodeSeek notifications', () => {
 
   it('uses the notification floor as a page hint without depending on replyCount', async () => {
     const payload = (comments: unknown[], page: number) =>
-      Buffer.from(
-        JSON.stringify({
-          postData: {
-            postId: 703863,
-            postPage: page,
-            postPageCount: 3,
-            title: '目标主题',
-            op: { name: '楼主' },
-            comments
-          }
-        })
-      ).toString('base64');
+      encodeNodeSeekPostData({
+        postId: 703863,
+        postPage: page,
+        postPageCount: 3,
+        title: '目标主题',
+        op: { name: '楼主' },
+        comments
+      });
     const firstPage = payload([{ commentId: 1, poster: { name: '楼主' }, markdown: '主楼正文' }], 1);
     const thirdPage = payload(
       [{ commentId: 31, floorIndex: 21, poster: { name: '目标用户' }, markdown: '第三页精确回复' }],
@@ -911,7 +898,7 @@ describe('NodeSeek notifications', () => {
           url: 'https://www.nodeseek.com/post-703863-1'
         }
       },
-      { fetcher, identityKey: 'nodeseek:7', userId: '7' }
+      notificationAccess(fetcher)
     );
 
     expect(detail.contentHtml).toContain('第三页精确回复');
@@ -929,11 +916,7 @@ describe('NodeSeek notifications', () => {
       if (page === 1) comments.unshift({ commentId: 1, floorIndex: 0, poster: { name: 'op' }, markdown: 'Opening' });
       return html(
         '<script>' +
-          Buffer.from(
-            JSON.stringify({
-              postData: { postId: 52, title: 'Original topic', postPage: page, postPageCount: 14, comments }
-            })
-          ).toString('base64') +
+          encodeNodeSeekPostData({ postId: 52, title: 'Original topic', postPage: page, postPageCount: 14, comments }) +
           '</script>'
       );
     };
@@ -1001,7 +984,7 @@ describe('NodeSeek notifications', () => {
       calls.push({ url, init });
       return jsonResponse({ success: true });
     });
-    const access = { fetcher, identityKey: 'nodeseek:7', userId: '7' };
+    const access = notificationAccess(fetcher);
     const detail = { notification: null as never, title: '' };
 
     await nodeSeekNotificationAdapter.markRead(
@@ -1096,7 +1079,7 @@ describe('NodeSeek notifications', () => {
         target: { type: 'private-conversation' as const, conversationId: '9' },
         ...(origin === 'notification-list' ? { remoteGroup: 'message' } : {})
       };
-      const access = { fetcher, identityKey: 'nodeseek:7', userId: '7' };
+      const access = notificationAccess(fetcher);
 
       const detail = await nodeSeekNotificationAdapter.loadDetail(item, access);
       expect(calls).toHaveLength(1);
@@ -1149,19 +1132,11 @@ describe('NodeSeek notifications', () => {
     };
 
     await expect(
-      nodeSeekNotificationAdapter.replyToConversation(item, '    **你好**  \n', {
-        fetcher,
-        identityKey: 'nodeseek:7',
-        userId: '7'
-      })
+      nodeSeekNotificationAdapter.replyToConversation(item, '    **你好**  \n', notificationAccess(fetcher))
     ).resolves.toEqual({ confirmed: true });
     expect(wireBody).toEqual({ receiverUid: 51153, content: '    **你好**  \n', markdown: true });
     await expect(
-      nodeSeekNotificationAdapter.replyToConversation(item, '  \n', {
-        fetcher,
-        identityKey: 'nodeseek:7',
-        userId: '7'
-      })
+      nodeSeekNotificationAdapter.replyToConversation(item, '  \n', notificationAccess(fetcher))
     ).rejects.toThrow('请输入回复内容');
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(new URL(String(fetcher.mock.calls[0]?.[0])).pathname).toBe('/api/notification/message/send');
@@ -1179,7 +1154,7 @@ describe('NodeSeek notifications', () => {
       unread: false,
       target: { type: 'private-conversation' as const, conversationId: '23042' }
     };
-    const access = { fetcher, identityKey: 'nodeseek:7', userId: '7' };
+    const access = notificationAccess(fetcher);
     await expect(nodeSeekNotificationAdapter.loadDetail(item, access)).resolves.toMatchObject({
       notification: item,
       messages: [],
@@ -1225,15 +1200,11 @@ describe('NodeSeek notifications', () => {
       };
 
       await expect(
-        nodeSeekNotificationAdapter.replyToConversation(item, '内容', {
-          fetcher,
-          identityKey: 'nodeseek:7',
-          userId: '7'
-        })
+        nodeSeekNotificationAdapter.replyToConversation(item, '内容', notificationAccess(fetcher))
       ).rejects.toThrow('NodeSeek 私信会话标识不正确');
-      await expect(
-        nodeSeekNotificationAdapter.loadDetail(item, { fetcher, identityKey: 'nodeseek:7', userId: '7' })
-      ).rejects.toThrow('NodeSeek 私信会话标识不正确');
+      await expect(nodeSeekNotificationAdapter.loadDetail(item, notificationAccess(fetcher))).rejects.toThrow(
+        'NodeSeek 私信会话标识不正确'
+      );
       expect(fetcher).not.toHaveBeenCalled();
     }
   );
@@ -1252,11 +1223,7 @@ describe('NodeSeek notifications', () => {
     };
 
     await expect(
-      nodeSeekNotificationAdapter.replyToConversation(item, '内容', {
-        fetcher,
-        identityKey: 'nodeseek:7',
-        userId: '7'
-      })
+      nodeSeekNotificationAdapter.replyToConversation(item, '内容', notificationAccess(fetcher))
     ).resolves.toEqual({ confirmed: false, message: 'NodeSeek 未确认私信已发送' });
   });
 
@@ -1270,9 +1237,10 @@ describe('NodeSeek notifications', () => {
         )
       );
 
-      await expect(
-        nodeSeekNotificationAdapter.markAllRead({ fetcher, identityKey: 'nodeseek:7', userId: '7' })
-      ).resolves.toEqual({ confirmed: false, message: 'NodeSeek 未确认全部消息已读，请刷新核对原站状态' });
+      await expect(nodeSeekNotificationAdapter.markAllRead(notificationAccess(fetcher))).resolves.toEqual({
+        confirmed: false,
+        message: 'NodeSeek 未确认全部消息已读，请刷新核对原站状态'
+      });
       expect(fetcher.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(
         groups.slice(0, groups.indexOf(unconfirmedGroup) + 1).map((group) => `/api/notification/${group}/markViewed`)
       );
@@ -1289,9 +1257,9 @@ describe('NodeSeek notifications', () => {
         : jsonResponse({ success: true })
     );
 
-    await expect(
-      nodeSeekNotificationAdapter.markAllRead({ fetcher, identityKey: 'nodeseek:7', userId: '7' })
-    ).rejects.toMatchObject({ status });
+    await expect(nodeSeekNotificationAdapter.markAllRead(notificationAccess(fetcher))).rejects.toMatchObject({
+      status
+    });
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
@@ -1303,7 +1271,7 @@ describe('NodeSeek notifications', () => {
         ? jsonResponse({ reply: 2, atMe: 1, message: 3 })
         : jsonResponse({ success: true });
     });
-    const access = { fetcher, identityKey: 'nodeseek:7', userId: '7' };
+    const access = notificationAccess(fetcher);
 
     await expect(nodeSeekNotificationAdapter.readUnreadSnapshot(access)).resolves.toMatchObject({
       total: 6

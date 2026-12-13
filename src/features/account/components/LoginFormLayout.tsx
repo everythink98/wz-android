@@ -59,8 +59,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
     fieldCaption: { flexDirection: 'row', alignItems: 'center', gap: 6 },
     fieldLabel: {
       flexShrink: 1,
-      ...ui.text(theme.muted, 13, 18),
-      fontWeight: '500'
+      ...ui.weightedText('500', theme.muted, 13, 18)
     },
     input: {
       minHeight: 48,

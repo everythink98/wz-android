@@ -19,6 +19,8 @@ import {
   type TopicCreationContext,
   type TopicCreationSource,
   type TopicDraft,
+  type TopicDraftAttachment,
+  type TopicEditContext,
   type TopicTagSearchResult
 } from '@/domain/forum/topicComposer';
 import { createSiteSessionViewModel, type SiteSessionViewModels } from '@/domain/session/siteSessionState';
@@ -198,6 +200,14 @@ async function openTopicMore(view: Awaited<ReturnType<typeof render>>) {
   await waitFor(() => expect(view.getByLabelText('关闭发帖选项')).toBeTruthy());
 }
 
+function keyboardPaddingReader(view: Awaited<ReturnType<typeof render>>) {
+  return () => {
+    const styles = [view.getByTestId('create-topic-keyboard-viewport').props.style].flat(Infinity);
+    const read = styles.map((style) => mockKeyboardStyles.get(style)).find(Boolean)!;
+    return read().paddingBottom;
+  };
+}
+
 function session(source: TopicCreationSource) {
   return createSiteSessionViewModel({
     site: source,
@@ -237,6 +247,33 @@ function contextFor(source: TopicCreationSource): TopicCreationContext {
 }
 function draftFor(source: TopicCreationSource) {
   return { ...emptyTopicDraft(source, `${source}:7`), title: '草稿标题', body: '正文', categoryId: '1' };
+}
+
+function draftForEdit(source: TopicCreationSource, permissions: TopicEditContext['permissions']) {
+  const draft = draftFor(source);
+  draft.edit = { topicId: '123', original: { title: draft.title, body: draft.body, categoryId: draft.categoryId } };
+  const editContext = {
+    ...draft.edit,
+    source: draft.source,
+    identityKey: draft.identityKey,
+    rules: contextFor(source),
+    permissions
+  };
+  return { draft, editContext };
+}
+
+function photoAttachment(uri: string, status: 'uploaded' | 'failed'): TopicDraftAttachment {
+  return {
+    id: 'photo',
+    uri,
+    name: 'photo.png',
+    size: 100,
+    mimeType: 'image/png',
+    kind: 'image',
+    status,
+    description: '',
+    ...(status === 'uploaded' ? { markup: '![photo](upload://photo.png)' } : {})
+  };
 }
 function controllerFor(draft: TopicDraft, overrides: Partial<Controller> = {}): Controller {
   return {
@@ -392,15 +429,8 @@ describe('Create topic screen', () => {
   });
 
   it('shows read-only title metadata without locking the body tools', async () => {
-    const draft = draftFor('linuxdo');
-    draft.edit = { topicId: '123', original: { title: draft.title, body: draft.body, categoryId: draft.categoryId } };
-    const editContext = {
-      ...draft.edit,
-      source: draft.source,
-      identityKey: draft.identityKey,
-      rules: contextFor('linuxdo'),
-      permissions: { title: false, body: true, categoryId: true, tags: true, rank: false, additionalReward: false }
-    };
+    const rights = { title: false, body: true, categoryId: true, tags: true, rank: false, additionalReward: false };
+    const { draft, editContext } = draftForEdit('linuxdo', rights);
     const view = await render(<Harness initialDraft={draft} overrides={{ editing: true, editContext }} />);
     await act(() => mockStructuredProps.onPanelChange?.(true));
     await fireEvent.press(view.getByLabelText('查看标题与标签'));
@@ -410,15 +440,8 @@ describe('Create topic screen', () => {
 
   it('enables saving a permitted body change before the autosave snapshot arrives', async () => {
     mockUseRealEditor = true;
-    const draft = draftFor('linuxdo');
-    draft.edit = { topicId: '123', original: { title: draft.title, body: draft.body, categoryId: draft.categoryId } };
-    const editContext = {
-      ...draft.edit,
-      source: draft.source,
-      identityKey: draft.identityKey,
-      rules: contextFor('linuxdo'),
-      permissions: { title: false, body: true, categoryId: false, tags: false, rank: false, additionalReward: false }
-    };
+    const rights = { title: false, body: true, categoryId: false, tags: false, rank: false, additionalReward: false };
+    const { draft, editContext } = draftForEdit('linuxdo', rights);
     const submit = jest.fn<Controller['submit']>();
     const view = await render(
       <Harness initialDraft={draft} overrides={{ editing: true, editContext, hasChanges: false, submit }} />
@@ -449,15 +472,8 @@ describe('Create topic screen', () => {
   });
 
   it('leaves the remote conflict panel open when the rebase is not saved', async () => {
-    const draft = draftFor('linuxdo');
-    draft.edit = { topicId: '123', original: { title: draft.title, body: draft.body, categoryId: draft.categoryId } };
-    const editContext = {
-      ...draft.edit,
-      source: draft.source,
-      identityKey: draft.identityKey,
-      rules: contextFor('linuxdo'),
-      permissions: { title: true, body: true, categoryId: true, tags: true, rank: false, additionalReward: false }
-    };
+    const rights = { title: true, body: true, categoryId: true, tags: true, rank: false, additionalReward: false };
+    const { draft, editContext } = draftForEdit('linuxdo', rights);
     const attempt = {
       source: draft.source,
       identityKey: draft.identityKey,
@@ -490,15 +506,8 @@ describe('Create topic screen', () => {
   });
 
   it('offers only additional reward for Yaohuo edits and no new post type controls', async () => {
-    const draft = draftFor('yaohuo');
-    draft.edit = { topicId: '123', original: { title: draft.title, body: draft.body, categoryId: draft.categoryId } };
-    const editContext = {
-      ...draft.edit,
-      source: draft.source,
-      identityKey: draft.identityKey,
-      rules: contextFor('yaohuo'),
-      permissions: { title: true, body: true, categoryId: false, tags: false, rank: false, additionalReward: true }
-    };
+    const rights = { title: true, body: true, categoryId: false, tags: false, rank: false, additionalReward: true };
+    const { draft, editContext } = draftForEdit('yaohuo', rights);
     const view = await render(
       <Harness initialDraft={draft} overrides={{ editing: true, editContext, hasChanges: true }} />
     );
@@ -1190,11 +1199,7 @@ describe('Create topic screen', () => {
   );
   it('positions the page viewport from the current IME frame before reactions run', async () => {
     const view = await render(<Harness initialDraft={draftFor('linuxdo')} />);
-    const padding = () => {
-      const styles = [view.getByTestId('create-topic-keyboard-viewport').props.style].flat(Infinity);
-      const read = styles.map((style) => mockKeyboardStyles.get(style)).find(Boolean)!;
-      return read().paddingBottom;
-    };
+    const padding = keyboardPaddingReader(view);
     expect(mockKeyboardStreams.size).toBe(1);
     expect(padding()).toBe(0);
     // Native animation values can change before the reaction mappers run.
@@ -1241,11 +1246,7 @@ describe('Create topic screen', () => {
   });
   it('follows a fresh keyboard cycle after window focus returns even if its window inset events lag', async () => {
     const view = await render(<Harness initialDraft={draftFor('nodeseek')} />);
-    const padding = () => {
-      const styles = [view.getByTestId('create-topic-keyboard-viewport').props.style].flat(Infinity);
-      const read = styles.map((style) => mockKeyboardStyles.get(style)).find(Boolean)!;
-      return read().paddingBottom;
-    };
+    const padding = keyboardPaddingReader(view);
     const windowInsets = (focusEpoch: number, focused: boolean, keyboardBottom: number) =>
       fireEvent(view.getByTestId('topic-keyboard-host'), 'imeInsets', {
         nativeEvent: { bottom: keyboardBottom, keyboardBottom, focusEpoch, focused }
@@ -1289,11 +1290,7 @@ describe('Create topic screen', () => {
       nativeEvent: { data: JSON.stringify({ type: 'READY', payload: { documentEpoch: 0, revision: 0 } }) }
     });
     const messages = () => postedMessages(webView);
-    const padding = () => {
-      const styles = [view.getByTestId('create-topic-keyboard-viewport').props.style].flat(Infinity);
-      const read = styles.map((style) => mockKeyboardStyles.get(style)).find(Boolean)!;
-      return read().paddingBottom;
-    };
+    const padding = keyboardPaddingReader(view);
     expect(mockKeyboardStreams.size).toBe(1);
     await keyboardFrame(336);
     expect(padding()).toBeGreaterThan(300);
@@ -1667,17 +1664,7 @@ describe('Create topic screen', () => {
   it('keeps uploaded images out of the LinuxDo file panel while retaining both records', async () => {
     const draft = draftFor('linuxdo');
     draft.attachments = [
-      {
-        id: 'photo',
-        uri: 'file:///draft/photo.png',
-        name: 'photo.png',
-        size: 100,
-        mimeType: 'image/png',
-        kind: 'image',
-        status: 'uploaded',
-        description: '',
-        markup: '![photo](upload://photo.png)'
-      },
+      photoAttachment('file:///draft/photo.png', 'uploaded'),
       {
         id: 'file',
         uri: 'file:///draft/a.txt',
@@ -1709,17 +1696,7 @@ describe('Create topic screen', () => {
     async (kind) => {
       const draft = draftFor('linuxdo');
       draft.attachments = [
-        {
-          id: 'photo',
-          uri: 'file:///photo.png',
-          name: 'photo.png',
-          size: 100,
-          mimeType: 'image/png',
-          kind: 'image',
-          status: 'uploaded',
-          description: '',
-          markup: '![photo](upload://photo.png)'
-        },
+        photoAttachment('file:///photo.png', 'uploaded'),
         ...(kind === 'image-only'
           ? []
           : [
@@ -1771,18 +1748,7 @@ describe('Create topic screen', () => {
 
   it('does not reopen a media panel when a retry settles under an existing validation error', async () => {
     const draft = draftFor('linuxdo');
-    draft.attachments = [
-      {
-        id: 'photo',
-        uri: 'file:///photo.png',
-        name: 'photo.png',
-        size: 100,
-        mimeType: 'image/png',
-        kind: 'image',
-        status: 'failed',
-        description: ''
-      }
-    ];
+    draft.attachments = [photoAttachment('file:///photo.png', 'failed')];
     const errors = { attachments: '请先完成附件上传，或移除未完成的附件' };
     const view = await render(<Harness initialDraft={draft} overrides={{ errors }} />);
     expect(view.getByText('图片上传记录')).toBeTruthy();

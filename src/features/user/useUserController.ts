@@ -67,19 +67,19 @@ class UserRefreshError extends Error {
 }
 
 function mergeUserTopics(pages: UserActivityPage[]) {
-  const merged = new TopicMerge();
-  for (const page of pages) {
-    if (page.topics) merged.append(page.topics);
-  }
-  return merged.items;
+  return new TopicMerge(
+    [],
+    pages.map((page) => page.topics || [])
+  ).items;
 }
 
 function mergeUserReplies(pages: UserActivityPage[]) {
-  const seen = new Set<string>();
+  const sources: Partial<Record<Source, Set<string>>> = Object.create(null);
   const replies: UserReplyActivity[] = [];
   for (const page of pages) {
     for (const reply of page.replies || []) {
-      const key = `${reply.source}:${reply.id}`;
+      const seen = (sources[reply.source] ??= new Set<string>());
+      const key = String(reply.id);
       if (seen.has(key)) continue;
       seen.add(key);
       replies.push(reply);

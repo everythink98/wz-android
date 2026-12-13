@@ -59,67 +59,39 @@ type YaohuoSearchFilter = {
 
 export type SourceSearchFilter = V2exSearchFilter | DiscourseSearchFilter | NodeSeekSearchFilter | YaohuoSearchFilter;
 
-type SearchFilterForSource<Site extends Source> = Site extends 'linuxdo'
-  ? DiscourseSearchFilter
-  : Site extends 'v2ex'
-    ? V2exSearchFilter
-    : Site extends 'nodeseek'
-      ? NodeSeekSearchFilter
-      : Site extends 'yaohuo'
-        ? YaohuoSearchFilter
-        : never;
-
 export type SearchFilterState = {
-  [Site in Source]: SearchFilterForSource<Site>;
+  [Site in Source]: Extract<SourceSearchFilter, { source: Site }>;
 };
 
-function defaultSearchFilter(source: Source): SourceSearchFilter {
-  if (source === 'linuxdo') {
-    return {
-      source,
-      scope: 'all',
-      category: '',
-      tags: [],
-      tagMatch: 'any',
-      username: '',
-      visited: [],
-      status: '',
-      timeRange: 'all',
-      dateRelation: 'after',
-      date: '',
-      minPosts: null,
-      maxPosts: null,
-      minViews: null,
-      maxViews: null,
-      order: 'latest',
-      expertResponse: false
-    };
-  }
-  if (sourceCatalog[source].searchFilter === 'v2ex') {
-    return {
-      source: 'v2ex',
-      sort: 'time',
-      timeRange: 'all',
-      node: '',
-      username: '',
-      operator: 'or'
-    };
-  }
-  if (sourceCatalog[source].searchFilter === 'nodeseek') {
-    return {
-      source: 'nodeseek',
-      category: '',
-      sort: 'postTime'
-    };
-  }
-  return {
-    source: 'yaohuo',
-    category: '0'
-  };
-}
+const defaultsByKind: {
+  [Site in Source as (typeof sourceCatalog)[Site]['searchFilter']]: SearchFilterState[Site];
+} = {
+  v2ex: { source: 'v2ex', sort: 'time', timeRange: 'all', node: '', username: '', operator: 'or' },
+  discourse: {
+    source: 'linuxdo',
+    scope: 'all',
+    category: '',
+    tags: [],
+    tagMatch: 'any',
+    username: '',
+    visited: [],
+    status: '',
+    timeRange: 'all',
+    dateRelation: 'after',
+    date: '',
+    minPosts: null,
+    maxPosts: null,
+    minViews: null,
+    maxViews: null,
+    order: 'latest',
+    expertResponse: false
+  },
+  nodeseek: { source: 'nodeseek', category: '', sort: 'postTime' },
+  yaohuo: { source: 'yaohuo', category: '0' }
+};
 
 export const DEFAULT_SEARCH_FILTERS = Object.fromEntries(
-  (Object.keys(sourceCatalog) as Source[]).map((source) => [source, defaultSearchFilter(source)])
+  (Object.keys(sourceCatalog) as Source[]).map((source) => [source, defaultsByKind[sourceCatalog[source].searchFilter]])
 ) as SearchFilterState;
 
 export const searchTimeRangeItems: { value: SearchTimeRange; label: string }[] = [

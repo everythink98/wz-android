@@ -22,6 +22,16 @@ import {
   publishReadNetworkRuntimeRotation
 } from '@/platform/network/readNetworkRuntime';
 
+type VisibleImageChange = NonNullable<React.ComponentProps<typeof ImagePreviewModal>['onVisibleImageChange']>;
+type MockZoomState = {
+  childSize: { height: number; width: number };
+  containerSize: { height: number; width: number };
+  maxScale: number;
+  scale: number;
+  translateX: number;
+  translateY: number;
+};
+
 const mockRenderSvgPoster = jest.fn(async (_svgBase64: string, _cacheKey: string) => ({
   documentHeight: 1025,
   documentWidth: 920,
@@ -352,14 +362,7 @@ jest.mock('react-native-zoom-toolkit', () => {
           children: React.ReactElement<{ testID?: string }>;
         },
         ref: React.ForwardedRef<{
-          getState: () => {
-            childSize: { height: number; width: number };
-            containerSize: { height: number; width: number };
-            maxScale: number;
-            scale: number;
-            translateX: number;
-            translateY: number;
-          };
+          getState: () => MockZoomState;
           getVisibleRect: () => typeof mockZoomVisibleRect;
           reset: () => void;
           setTransformState: (
@@ -397,14 +400,7 @@ jest.mock('react-native-zoom-toolkit', () => {
             mockZoomTranslateY = state.translateY;
             (
               props as {
-                onUpdate?: (next: {
-                  childSize: { height: number; width: number };
-                  containerSize: { height: number; width: number };
-                  maxScale: number;
-                  scale: number;
-                  translateX: number;
-                  translateY: number;
-                }) => void;
+                onUpdate?: (next: MockZoomState) => void;
               }
             ).onUpdate?.({
               childSize: { height: 100, width: 100 },
@@ -481,6 +477,17 @@ async function flushNextPreviewAnimation() {
   await act(() => mockDeferredAnimationCallbacks.shift()?.());
 }
 
+function mockAnimatedSvgFetch() {
+  return jest
+    .spyOn(global, 'fetch')
+    .mockResolvedValue(
+      new Response(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="920" height="460"><animate attributeName="opacity" /></svg>',
+        { headers: { 'content-type': 'image/svg+xml' } }
+      )
+    );
+}
+
 function svgReadyMessage(documentView: { props: Record<string, unknown> }) {
   const html = String((documentView.props.source as { html?: string } | undefined)?.html || '');
   const message = /ready\s*=\s*\(\)\s*=>[\s\S]*?post\('([^']+)'\)/.exec(html)?.[1];
@@ -542,8 +549,7 @@ describe('Image preview', () => {
   });
 
   it('reports only the displayed current image and real gesture activity for visible reading', async () => {
-    const onVisibleImageChange =
-      jest.fn<NonNullable<React.ComponentProps<typeof ImagePreviewModal>['onVisibleImageChange']>>();
+    const onVisibleImageChange = jest.fn<VisibleImageChange>();
     const onInteraction = jest.fn<() => void>();
     const first = previewItem('https://example.com/visible-reading-first.png');
     const second = previewItem('https://example.com/visible-reading-second.png');
@@ -2175,14 +2181,7 @@ describe('Image preview', () => {
 
   it('keeps Chromium fixed outside zoom and hides it behind the poster', async () => {
     const imageUrl = 'https://example.com/zoomed-dynamic.svg';
-    const fetchSpy = jest
-      .spyOn(global, 'fetch')
-      .mockResolvedValue(
-        new Response(
-          '<svg xmlns="http://www.w3.org/2000/svg" width="920" height="460"><animate attributeName="opacity" /></svg>',
-          { headers: { 'content-type': 'image/svg+xml' } }
-        )
-      );
+    const fetchSpy = mockAnimatedSvgFetch();
     try {
       const view = await render(<ImagePreviewModal preview={previewProps([previewItem(imageUrl)])} {...callbacks()} />);
       await fireEvent(view.getByTestId('preview-image-0'), 'error');
@@ -2261,14 +2260,7 @@ describe('Image preview', () => {
           resolveRefresh = resolve;
         })
     );
-    const fetchSpy = jest
-      .spyOn(global, 'fetch')
-      .mockResolvedValue(
-        new Response(
-          '<svg xmlns="http://www.w3.org/2000/svg" width="920" height="460"><animate attributeName="opacity" /></svg>',
-          { headers: { 'content-type': 'image/svg+xml' } }
-        )
-      );
+    const fetchSpy = mockAnimatedSvgFetch();
     try {
       const view = await render(modal(0));
       await fireEvent(view.getByTestId('preview-image-0'), 'error');
@@ -3053,8 +3045,7 @@ describe('Image preview', () => {
       const svgUrl = 'https://example.com/' + exitAt + '-ready-poster-exit.svg';
       const otherUrl = 'https://example.com/' + exitAt + '-ready-other.png';
       const items = [previewItem(svgUrl), previewItem(otherUrl)];
-      const onVisibleImageChange =
-        jest.fn<NonNullable<React.ComponentProps<typeof ImagePreviewModal>['onVisibleImageChange']>>();
+      const onVisibleImageChange = jest.fn<VisibleImageChange>();
       const sharedCallbacks = callbacks();
       const modal = (index: number) => (
         <ImagePreviewModal
@@ -3063,14 +3054,7 @@ describe('Image preview', () => {
           onVisibleImageChange={onVisibleImageChange}
         />
       );
-      const fetchSpy = jest
-        .spyOn(global, 'fetch')
-        .mockResolvedValue(
-          new Response(
-            '<svg xmlns="http://www.w3.org/2000/svg" width="920" height="460"><animate attributeName="opacity" /></svg>',
-            { headers: { 'content-type': 'image/svg+xml' } }
-          )
-        );
+      const fetchSpy = mockAnimatedSvgFetch();
       try {
         const view = await render(modal(0));
         await fireEvent(view.getByTestId('preview-image-0'), 'error');
@@ -3122,16 +3106,8 @@ describe('Image preview', () => {
   it('keeps an existing SVG poster mounted until it displays after the renderer exits', async () => {
     const svgUrl = 'https://example.com/post-ready-pending-poster-exit.svg';
     const item = previewItem(svgUrl);
-    const onVisibleImageChange =
-      jest.fn<NonNullable<React.ComponentProps<typeof ImagePreviewModal>['onVisibleImageChange']>>();
-    const fetchSpy = jest
-      .spyOn(global, 'fetch')
-      .mockResolvedValue(
-        new Response(
-          '<svg xmlns="http://www.w3.org/2000/svg" width="920" height="460"><animate attributeName="opacity" /></svg>',
-          { headers: { 'content-type': 'image/svg+xml' } }
-        )
-      );
+    const onVisibleImageChange = jest.fn<VisibleImageChange>();
+    const fetchSpy = mockAnimatedSvgFetch();
     try {
       const view = await render(
         <ImagePreviewModal
@@ -3170,16 +3146,8 @@ describe('Image preview', () => {
   it('keeps a ready SVG visible if its hidden poster cannot be recovered', async () => {
     const svgUrl = 'https://example.com/ready-svg-with-unavailable-poster.svg';
     const item = previewItem(svgUrl);
-    const onVisibleImageChange =
-      jest.fn<NonNullable<React.ComponentProps<typeof ImagePreviewModal>['onVisibleImageChange']>>();
-    const fetchSpy = jest
-      .spyOn(global, 'fetch')
-      .mockResolvedValue(
-        new Response(
-          '<svg xmlns="http://www.w3.org/2000/svg" width="920" height="460"><animate attributeName="opacity" /></svg>',
-          { headers: { 'content-type': 'image/svg+xml' } }
-        )
-      );
+    const onVisibleImageChange = jest.fn<VisibleImageChange>();
+    const fetchSpy = mockAnimatedSvgFetch();
     try {
       const view = await render(
         <ImagePreviewModal
@@ -3213,16 +3181,8 @@ describe('Image preview', () => {
   it('settles a poster timeout or refresh failure after SVG renderer exit and remounts on retry', async () => {
     jest.useFakeTimers();
     const svgUrl = 'https://example.com/post-ready-unavailable-poster-exit.svg';
-    const onVisibleImageChange =
-      jest.fn<NonNullable<React.ComponentProps<typeof ImagePreviewModal>['onVisibleImageChange']>>();
-    const fetchSpy = jest
-      .spyOn(global, 'fetch')
-      .mockResolvedValue(
-        new Response(
-          '<svg xmlns="http://www.w3.org/2000/svg" width="920" height="460"><animate attributeName="opacity" /></svg>',
-          { headers: { 'content-type': 'image/svg+xml' } }
-        )
-      );
+    const onVisibleImageChange = jest.fn<VisibleImageChange>();
+    const fetchSpy = mockAnimatedSvgFetch();
     try {
       const view = await render(
         <ImagePreviewModal

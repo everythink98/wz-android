@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
-import { RequestCanceledError } from '@/platform/network/request';
+import { RequestCanceledError, type Fetcher } from '@/platform/network/request';
 import {
   htmlResponse,
   settingsResponse,
@@ -23,6 +23,35 @@ afterEach(() => {
 
 function jsonResponseWithUrl(value: unknown, url?: string) {
   return withResponseUrl(Response.json(value), url);
+}
+
+function readUploadRules(transport: Fetcher) {
+  return runForumSourceReadAttempt(
+    'linuxdo',
+    transport,
+    (scopedFetcher) =>
+      loadLinuxDoUploadRules({
+        fetcher: scopedFetcher,
+        userAgent: 'fixture',
+        expectedIdentityKey: 'linuxdo:reader',
+        sessionEpoch: 0
+      }),
+    () => true
+  );
+}
+
+function readPollCapabilities(transport: Fetcher) {
+  return runForumSourceReadAttempt(
+    'linuxdo',
+    transport,
+    (scopedFetcher) =>
+      fetchLinuxDoPollCapabilities({
+        fetcher: scopedFetcher,
+        userAgent: 'fixture',
+        expectedIdentityKey: 'linuxdo:reader'
+      }),
+    () => true
+  );
 }
 
 it.each([true, [], null, -1, 0, 'bad', {}, 4096, '4096'])(
@@ -70,18 +99,7 @@ it('loads upload rules from same-origin /latest preloaded settings and accepts f
     return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 1 });
   });
 
-  const rules = await runForumSourceReadAttempt(
-    'linuxdo',
-    fetcher,
-    (scopedFetcher) =>
-      loadLinuxDoUploadRules({
-        fetcher: scopedFetcher,
-        userAgent: 'fixture',
-        expectedIdentityKey: 'linuxdo:reader',
-        sessionEpoch: 0
-      }),
-    () => true
-  );
+  const rules = await readUploadRules(fetcher);
   expect(rules).toEqual({ allowedExtensions: ['jpg', 'png', 'webp'], maxImageBytes: 4 * 1024 * 1024 });
   expect(latestCommit).toHaveBeenCalledTimes(1);
 });
@@ -117,34 +135,11 @@ it.each(['https://evil.example/latest', 'http://linux.do/latest', 'not-a-valid-u
         return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 1 });
       });
 
-    await expect(
-      runForumSourceReadAttempt(
-        'linuxdo',
-        makeFetcher(),
-        (scopedFetcher) =>
-          loadLinuxDoUploadRules({
-            fetcher: scopedFetcher,
-            userAgent: 'fixture',
-            expectedIdentityKey: 'linuxdo:reader',
-            sessionEpoch: 0
-          }),
-        () => true
-      )
-    ).rejects.toThrow('其他站点');
+    await expect(readUploadRules(makeFetcher())).rejects.toThrow('其他站点');
     expect(latestCommit).not.toHaveBeenCalled();
     expect(events.some((event) => event.recoveryDecision === 'accepted')).toBe(false);
 
-    const pollRules = await runForumSourceReadAttempt(
-      'linuxdo',
-      makeFetcher(),
-      (scopedFetcher) =>
-        fetchLinuxDoPollCapabilities({
-          fetcher: scopedFetcher,
-          userAgent: 'fixture',
-          expectedIdentityKey: 'linuxdo:reader'
-        }),
-      () => true
-    );
+    const pollRules = await readPollCapabilities(makeFetcher());
     expect(pollRules.maxOptions).toBe(10);
     expect(latestCommit).not.toHaveBeenCalled();
     expect(events.some((event) => event.recoveryDecision === 'accepted')).toBe(false);
@@ -165,20 +160,7 @@ it('defers /latest fallback acceptance until expectedIdentityKey verification su
     return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 1 });
   });
 
-  await expect(
-    runForumSourceReadAttempt(
-      'linuxdo',
-      fetcher,
-      (scopedFetcher) =>
-        loadLinuxDoUploadRules({
-          fetcher: scopedFetcher,
-          userAgent: 'fixture',
-          expectedIdentityKey: 'linuxdo:reader',
-          sessionEpoch: 0
-        }),
-      () => true
-    )
-  ).rejects.toMatchObject({
+  await expect(readUploadRules(fetcher)).rejects.toMatchObject({
     source: 'linuxdo',
     reason: 'account-recheck-required',
     loginRequired: true
@@ -307,37 +289,14 @@ it('rejects empty response.url on /latest instead of overriding same-origin /sit
       return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 3 });
     });
 
-  await expect(
-    runForumSourceReadAttempt(
-      'linuxdo',
-      makeFetcher(),
-      (scopedFetcher) =>
-        loadLinuxDoUploadRules({
-          fetcher: scopedFetcher,
-          userAgent: 'fixture',
-          expectedIdentityKey: 'linuxdo:reader',
-          sessionEpoch: 0
-        }),
-      () => true
-    )
-  ).rejects.toThrow('其他站点');
+  await expect(readUploadRules(makeFetcher())).rejects.toThrow('其他站点');
   expect(latestCommit).not.toHaveBeenCalled();
   expect(siteCommit).not.toHaveBeenCalled();
   expect(sessionCommit).not.toHaveBeenCalled();
   expect(events.some((event) => event.recoveryDecision === 'accepted')).toBe(false);
   expect(appQueryClient.getQueryData(forumQueryKeys.linuxDoUploadRules('linuxdo:reader', 0))).toBeUndefined();
 
-  const pollRules = await runForumSourceReadAttempt(
-    'linuxdo',
-    makeFetcher(),
-    (scopedFetcher) =>
-      fetchLinuxDoPollCapabilities({
-        fetcher: scopedFetcher,
-        userAgent: 'fixture',
-        expectedIdentityKey: 'linuxdo:reader'
-      }),
-    () => true
-  );
+  const pollRules = await readPollCapabilities(makeFetcher());
   expect(pollRules.maxOptions).toBe(10);
   expect(latestCommit).not.toHaveBeenCalled();
   expect(siteCommit).toHaveBeenCalledTimes(1);
@@ -383,39 +342,14 @@ it.each([
         return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 3 });
       });
 
-    await expect(
-      runForumSourceReadAttempt(
-        'linuxdo',
-        makeFetcher(),
-        (scopedFetcher) =>
-          loadLinuxDoUploadRules({
-            fetcher: scopedFetcher,
-            userAgent: 'fixture',
-            expectedIdentityKey: 'linuxdo:reader',
-            sessionEpoch: 0
-          }),
-        () => true
-      )
-    ).rejects.toThrow('其他站点');
+    await expect(readUploadRules(makeFetcher())).rejects.toThrow('其他站点');
     expect(siteCommit).not.toHaveBeenCalled();
     expect(sessionCommit).not.toHaveBeenCalled();
     expect(latestCommit).not.toHaveBeenCalled();
     expect(events.some((event) => event.recoveryDecision === 'accepted')).toBe(false);
     expect(appQueryClient.getQueryData(forumQueryKeys.linuxDoUploadRules('linuxdo:reader', 0))).toBeUndefined();
 
-    await expect(
-      runForumSourceReadAttempt(
-        'linuxdo',
-        makeFetcher(),
-        (scopedFetcher) =>
-          fetchLinuxDoPollCapabilities({
-            fetcher: scopedFetcher,
-            userAgent: 'fixture',
-            expectedIdentityKey: 'linuxdo:reader'
-          }),
-        () => true
-      )
-    ).rejects.toThrow('其他站点');
+    await expect(readPollCapabilities(makeFetcher())).rejects.toThrow('其他站点');
     expect(siteCommit).not.toHaveBeenCalled();
     expect(sessionCommit).not.toHaveBeenCalled();
     expect(latestCommit).not.toHaveBeenCalled();
@@ -450,20 +384,7 @@ it('defers /site.json, /session/current.json, and /latest fallback acceptance un
     return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 3 });
   });
 
-  await expect(
-    runForumSourceReadAttempt(
-      'linuxdo',
-      fetcher,
-      (scopedFetcher) =>
-        loadLinuxDoUploadRules({
-          fetcher: scopedFetcher,
-          userAgent: 'fixture',
-          expectedIdentityKey: 'linuxdo:reader',
-          sessionEpoch: 0
-        }),
-      () => true
-    )
-  ).rejects.toMatchObject({
+  await expect(readUploadRules(fetcher)).rejects.toMatchObject({
     source: 'linuxdo',
     reason: 'account-recheck-required',
     loginRequired: true
@@ -519,33 +440,8 @@ it.each([
         return withLinuxDoFallback(init, response, { commit: latestCommit, ordinal: 3 });
       });
 
-    await expect(
-      runForumSourceReadAttempt(
-        'linuxdo',
-        makeFetcher(badSessionUrl),
-        (scopedFetcher) =>
-          loadLinuxDoUploadRules({
-            fetcher: scopedFetcher,
-            userAgent: 'fixture',
-            expectedIdentityKey: 'linuxdo:reader',
-            sessionEpoch: 0
-          }),
-        () => true
-      )
-    ).rejects.toThrow('其他页面');
-    await expect(
-      runForumSourceReadAttempt(
-        'linuxdo',
-        makeFetcher(badSessionUrl),
-        (scopedFetcher) =>
-          fetchLinuxDoPollCapabilities({
-            fetcher: scopedFetcher,
-            userAgent: 'fixture',
-            expectedIdentityKey: 'linuxdo:reader'
-          }),
-        () => true
-      )
-    ).rejects.toThrow('其他页面');
+    await expect(readUploadRules(makeFetcher(badSessionUrl))).rejects.toThrow('其他页面');
+    await expect(readPollCapabilities(makeFetcher(badSessionUrl))).rejects.toThrow('其他页面');
     expect(siteCommit).not.toHaveBeenCalled();
     expect(sessionCommit).not.toHaveBeenCalled();
     expect(latestCommit).not.toHaveBeenCalled();
@@ -553,34 +449,13 @@ it.each([
     expect(events.some((event) => event.recoveryDecision === 'rejected' && event.ordinal === 1)).toBe(true);
     expect(appQueryClient.getQueryData(forumQueryKeys.linuxDoUploadRules('linuxdo:reader', 0))).toBeUndefined();
 
-    const uploadRules = await runForumSourceReadAttempt(
-      'linuxdo',
-      makeFetcher('https://linux.do/session/current.json'),
-      (scopedFetcher) =>
-        loadLinuxDoUploadRules({
-          fetcher: scopedFetcher,
-          userAgent: 'fixture',
-          expectedIdentityKey: 'linuxdo:reader',
-          sessionEpoch: 0
-        }),
-      () => true
-    );
+    const uploadRules = await readUploadRules(makeFetcher('https://linux.do/session/current.json'));
     expect(uploadRules).toEqual({ allowedExtensions: ['jpg', 'png'], maxImageBytes: 4 * 1024 * 1024 });
     expect(siteCommit).toHaveBeenCalledTimes(1);
     expect(sessionCommit).toHaveBeenCalledTimes(1);
     expect(latestCommit).toHaveBeenCalledTimes(1);
 
-    const pollRules = await runForumSourceReadAttempt(
-      'linuxdo',
-      makeFetcher('https://linux.do/session/current.json'),
-      (scopedFetcher) =>
-        fetchLinuxDoPollCapabilities({
-          fetcher: scopedFetcher,
-          userAgent: 'fixture',
-          expectedIdentityKey: 'linuxdo:reader'
-        }),
-      () => true
-    );
+    const pollRules = await readPollCapabilities(makeFetcher('https://linux.do/session/current.json'));
     expect(pollRules.canUseStaffResults).toBe(true);
     expect(pollRules.maxOptions).toBe(12);
     expect(siteCommit).toHaveBeenCalledTimes(2);

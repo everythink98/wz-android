@@ -102,64 +102,26 @@ try {
           y = py(0.45);
         const dx = direction * px(0.12),
           dy = Math.round(list.height * 0.2);
+        const origin = [x, y];
+        const horizontalEnd = [x + dx, y];
+        const shortPan = [origin, horizontalEnd];
+        const shifted = (fraction, row = y) => [x + direction * px(fraction), row];
+        const verticalPath = (column, from, to) => [
+          [column, from],
+          [column, to]
+        ];
         if (kind === 'settling-vertical') {
-          drag(
-            0,
-            [
-              [x, y],
-              [x + dx, y]
-            ],
-            180
-          );
-          drag(
-            215,
-            [
-              [px(0.52), y],
-              [px(0.52), y - dy]
-            ],
-            duration
-          );
+          drag(0, shortPan, 180);
+          drag(215, verticalPath(px(0.52), y, y - dy), duration);
         } else if (['horizontal', 'short-horizontal', 'short-slow-horizontal'].includes(kind)) {
-          drag(
-            0,
-            [
-              [x, y],
-              [
-                x + direction * px(kind === 'short-horizontal' ? 0.2 : kind === 'short-slow-horizontal' ? 0.12 : 0.68),
-                y
-              ]
-            ],
-            duration
-          );
+          const distance = kind === 'short-horizontal' ? 0.2 : kind === 'short-slow-horizontal' ? 0.12 : 0.68;
+          drag(0, [origin, shifted(distance)], duration);
         } else if (kind === 'vertical-diagonal') {
-          drag(
-            0,
-            [
-              [x, py(0.8)],
-              [x + direction * px(0.5), py(0.2)]
-            ],
-            duration
-          );
-        } else if (kind === 'vertical-horizontal') {
-          drag(
-            0,
-            [
-              [x, y],
-              [x, y - dy],
-              [x + dx, y - dy]
-            ],
-            duration
-          );
-        } else if (kind === 'horizontal-vertical') {
-          drag(
-            0,
-            [
-              [x, y],
-              [x + dx, y],
-              [x + dx, y - dy]
-            ],
-            duration
-          );
+          drag(0, [[x, py(0.8)], shifted(0.5, py(0.2))], duration);
+        } else if (kind === 'vertical-horizontal' || kind === 'horizontal-vertical') {
+          const corner = kind === 'vertical-horizontal' ? [x, y - dy] : horizontalEnd;
+          const end = [x + dx, y - dy];
+          drag(0, [origin, corner, end], duration);
         } else if (
           [
             'fling-horizontal',
@@ -170,54 +132,15 @@ try {
           ].includes(kind)
         ) {
           const handedOff = kind.startsWith('handoff-');
-          if (handedOff)
-            drag(
-              0,
-              [
-                [x, y],
-                [x + dx, y]
-              ],
-              180
-            );
-          drag(
-            handedOff ? 215 : 0,
-            [
-              [px(0.7), py(0.8)],
-              [px(0.7), py(0.25)]
-            ],
-            120
-          );
-          drag(
-            handedOff ? 370 : 155,
-            [
-              [x, y],
-              [
-                x + direction * px(kind === 'fling-tap' ? 0 : kind === 'fling-horizontal' ? 0.68 : 0.2),
-                y + (kind === 'handoff-diagonal-short-horizontal' ? direction * px(0.08) : 0)
-              ]
-            ],
-            duration
-          );
+          if (handedOff) drag(0, shortPan, 180);
+          drag(handedOff ? 215 : 0, verticalPath(px(0.7), py(0.8), py(0.25)), 120);
+          const distance = kind === 'fling-tap' ? 0 : kind === 'fling-horizontal' ? 0.68 : 0.2;
+          const targetY = y + (kind === 'handoff-diagonal-short-horizontal' ? direction * px(0.08) : 0);
+          drag(handedOff ? 370 : 155, [origin, shifted(distance, targetY)], duration);
         } else if (kind === 'reverse') {
-          drag(
-            0,
-            [
-              [x, y],
-              [x + direction * px(0.4), y],
-              [x, y]
-            ],
-            duration
-          );
+          drag(0, [origin, shifted(0.4), origin], duration);
         } else {
-          drag(
-            0,
-            [
-              [x, y],
-              [x + dx, y]
-            ],
-            duration,
-            3
-          );
+          drag(0, shortPan, duration, 3);
         }
         assert(points.flat().every(Number.isFinite), 'Only numeric touch coordinates are allowed.');
         const delivered = adb(

@@ -16,6 +16,56 @@ import {
 import { topicOpeningPostAsReply } from './quotedPosts';
 import { sanitizeContentHtml } from './contentSanitizer';
 
+it('plans nodes inserted by a site callback even when their parent omits them from serialized HTML', () => {
+  const { contentPlan } = prepareSanitizedForumContent('<br>', {
+    source: 'linuxdo',
+    role: 'opening',
+    baseUrl: 'https://linux.do/',
+    topicId: '42',
+    afterSanitizeRoot(root) {
+      root
+        .querySelector('br')!
+        .set_content(
+          '<aside class="quote" data-topic="42" data-post="3"></aside><img src="https://img.invalid/1.jpg">'
+        );
+    }
+  });
+  expect(contentPlan.rows.some((row) => row.type === 'quote' && row.quote.reference.postNumber === 3)).toBe(true);
+  expect(contentPlan.previewImages).toHaveLength(1);
+});
+
+it('extracts only visible quote previews through invalid wrappers and deep replies', () => {
+  const depth = 240;
+  const quote = '<aside class="quote" data-topic="42" data-post="5">';
+  const html =
+    '<aside class="quote" data-post="bad">' +
+    (quote + '<blockquote>').repeat(depth) +
+    '正文' +
+    '</blockquote></aside>'.repeat(depth) +
+    '</aside><aside class="quote" data-topic="42" data-post="6"></aside>';
+  const { result } = withHtmlWorkBudget(depth * 512, () =>
+    compileForumContent({ html, role: 'opening', source: 'linuxdo' })
+  );
+  expect(
+    result.rows.flatMap((row) => (row.type === 'quote' ? [[row.quote.reference.postNumber, row.quote.preview]] : []))
+  ).toEqual([
+    [5, '正文'],
+    [6, undefined]
+  ]);
+});
+
+it('keeps a childless quote exposed when the depth limit unwraps its parent', () => {
+  const html =
+    '<aside>' +
+    '<div>'.repeat(70) +
+    '<aside class="quote" data-topic="42" data-post="5"><blockquote>正文' +
+    '<aside class="quote" data-topic="42" data-post="6"></aside></blockquote></aside>' +
+    '</div>'.repeat(70) +
+    '</aside>';
+  const plan = compileForumContent({ html, role: 'opening', source: 'linuxdo' });
+  expect(plan.rows.flatMap((row) => (row.type === 'quote' ? [row.quote.reference.postNumber] : []))).toEqual([6]);
+});
+
 it('preserves neighboring prose without a complexity notice for empty code or tables', () => {
   const compiled = compileForumContent({
     html: '<p>before</p><pre><code></code></pre><table><tbody></tbody></table><p>after</p>',

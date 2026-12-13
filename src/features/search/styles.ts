@@ -26,10 +26,7 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
       backgroundColor: 'transparent',
       borderColor: 'transparent'
     },
-    buttonText: {
-      ...ui.text(theme.ink, 13),
-      fontWeight: '600'
-    },
+    buttonText: ui.weightedText('600', theme.ink, 13),
     content: {
       flex: 1,
       backgroundColor: theme.surface
@@ -64,21 +61,8 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
       alignItems: 'baseline',
       columnGap: 10
     },
-    searchFilterTitle: {
-      color: theme.ink,
-      fontFamily: ui.fontFamily,
-      fontSize: Math.round(19 * settings.uiFontScale),
-      lineHeight: Math.round(25 * settings.uiFontScale),
-      fontWeight: '700',
-      includeFontPadding: false
-    },
-    searchFilterSite: {
-      color: theme.muted,
-      fontFamily: ui.fontFamily,
-      fontSize: Math.round(13 * settings.uiFontScale),
-      lineHeight: Math.round(18 * settings.uiFontScale),
-      includeFontPadding: false
-    },
+    searchFilterTitle: ui.weightedText('700', theme.ink, 19, 25),
+    searchFilterSite: ui.text(theme.muted, 13, 18),
     sectionHeader: {
       alignItems: 'center',
       flexDirection: 'row',
@@ -170,27 +154,16 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
       borderRadius: readerRadii.badge,
       backgroundColor: 'transparent'
     },
-    searchFilterEntryText: {
-      ...ui.text(theme.ink, 13, 18),
-      fontWeight: '600'
-    },
+    searchFilterEntryText: ui.weightedText('600', theme.ink, 13, 18),
     searchFilterEntrySummary: {
       flex: 1,
-      ...ui.text(theme.muted, 12, 17),
-      fontWeight: '500'
+      ...ui.weightedText('500', theme.muted, 12, 17)
     },
     searchFilterEntrySummaryActive: {
       color: theme.dark ? theme.primary : theme.primaryStrong,
       fontWeight: '600'
     },
-    searchFilterLabel: {
-      color: theme.ink,
-      fontFamily: ui.fontFamily,
-      fontSize: Math.round(14 * settings.uiFontScale),
-      fontWeight: '600',
-      lineHeight: Math.round(20 * settings.uiFontScale),
-      includeFontPadding: false
-    },
+    searchFilterLabel: ui.weightedText('600', theme.ink, 14, 20),
     searchFilterRow: {
       minHeight: 48,
       alignItems: 'center',
@@ -200,11 +173,7 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
     },
     searchFilterRowInvalid: { borderBottomColor: theme.danger },
     searchFilterFieldError: {
-      color: theme.danger,
-      fontFamily: ui.fontFamily,
-      fontSize: Math.round(12 * settings.uiFontScale),
-      lineHeight: Math.round(17 * settings.uiFontScale),
-      includeFontPadding: false,
+      ...ui.text(theme.danger, 12, 17),
       marginLeft: filterLabelWidth,
       paddingVertical: 6
     },
@@ -227,11 +196,7 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
       flex: 1,
       minWidth: 0,
       minHeight: 48,
-      color: theme.ink,
-      fontFamily: ui.fontFamily,
-      fontSize: Math.round(14 * settings.uiFontScale),
-      lineHeight: Math.round(20 * settings.uiFontScale),
-      includeFontPadding: false,
+      ...ui.text(theme.ink, 14, 20),
       paddingHorizontal: 0,
       paddingVertical: 0
     },
@@ -244,11 +209,7 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
     searchFilterValue: {
       flex: 1,
       minWidth: 0,
-      color: theme.muted,
-      fontFamily: ui.fontFamily,
-      fontSize: Math.round(14 * settings.uiFontScale),
-      lineHeight: Math.round(20 * settings.uiFontScale),
-      includeFontPadding: false,
+      ...ui.text(theme.muted, 14, 20),
       paddingVertical: 9
     },
     searchFilterSegments: {
@@ -282,12 +243,7 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
     },
     searchFilterSegmentText: {
       flex: 1,
-      color: theme.ink,
-      fontFamily: ui.fontFamily,
-      fontSize: Math.round(13 * settings.uiFontScale),
-      fontWeight: '600',
-      includeFontPadding: false,
-      lineHeight: Math.round(18 * settings.uiFontScale)
+      ...ui.weightedText('600', theme.ink, 13, 18)
     },
     searchFilterOptionCopy: { flex: 1, minWidth: 0, rowGap: 3, paddingVertical: 9 },
     searchFilterCheckbox: {
@@ -313,13 +269,7 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
       borderRadius: readerRadii.control,
       borderWidth: StyleSheet.hairlineWidth
     },
-    searchFilterDetail: {
-      color: theme.muted,
-      fontFamily: ui.fontFamily,
-      fontSize: Math.round(12 * settings.uiFontScale),
-      includeFontPadding: false,
-      lineHeight: Math.round(17 * settings.uiFontScale)
-    },
+    searchFilterDetail: ui.text(theme.muted, 12, 17),
     searchGroupHeader: {
       minHeight: 48,
       alignItems: 'center',
@@ -339,23 +289,14 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
       flexWrap: 'wrap',
       gap: 10
     },
-    searchGroupTitleText: {
-      ...ui.text(theme.ink, 16, 18),
-      fontWeight: '700'
-    },
-    searchGroupMetaText: {
-      ...ui.text(theme.muted, 12, 17),
-      fontWeight: '500'
-    },
+    searchGroupTitleText: ui.weightedText('700', theme.ink, 16, 18),
+    searchGroupMetaText: ui.weightedText('500', theme.muted, 12, 17),
     searchGroupAction: {
       alignItems: 'center',
       flexDirection: 'row',
       gap: 2
     },
-    searchGroupActionText: {
-      ...ui.text(theme.primary, 12, 17),
-      fontWeight: '600'
-    },
+    searchGroupActionText: ui.weightedText('600', theme.primary, 12, 17),
     searchGroupChevron: {
       opacity: 0.78
     },
@@ -409,8 +350,7 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
     },
     removableChipText: {
       flex: 1,
-      ...ui.text(theme.ink, 14, 20),
-      fontWeight: '500',
+      ...ui.weightedText('500', theme.ink, 14, 20),
       minWidth: 0
     },
     removableChipShell: {

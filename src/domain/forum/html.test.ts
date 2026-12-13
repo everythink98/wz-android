@@ -352,6 +352,19 @@ describe('forum text indexing', () => {
     }
   });
 
+  it('respects exclusions and trims across leaves when reading a branch before its ancestors', () => {
+    const root = parseForumContentHtml('<section><b>hidden</b></section><p> <i> </i> &#35;<b>3</b><br> </p>');
+    expect(createForumTextIndex(undefined, new Set([root])).hasText(root.querySelector('p')!)).toBe(false);
+    const index = createForumTextIndex(undefined, new Set(root.querySelectorAll('section')));
+    expect(index.hasText(root.querySelector('b')!)).toBe(false);
+    const paragraph = root.querySelector('p')!;
+    const label = index.trimmedRange(paragraph)!;
+    expect(materializeText([label])).toBe('#3');
+    expect(index.trimmedRange(root.querySelector('i')!)).toBeUndefined();
+    expect(materializeText(index.range(root))).toBe(forumNodeText(paragraph));
+    expect(materializeText([label])).toBe('#3');
+  });
+
   it('registers excluded descendants and new branches without changing held snapshots', () => {
     const root = parseForumContentHtml('<section>hidden<br></section><p>visible</p>');
     const excluded = root.querySelector('section')!;

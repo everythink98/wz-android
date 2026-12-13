@@ -1,9 +1,4 @@
-import {
-  escapeHtmlText,
-  parseForumContentHtml,
-  visitDecodedHtmlText,
-  type HtmlTextSegmentKind
-} from '@/domain/forum/html';
+import { escapeHtmlText, parseForumContentHtml, visitDecodedHtmlText } from '@/domain/forum/html';
 import { transformHtmlSegments } from '@/domain/forum/htmlSegments';
 import { escapeSearchTerm, searchTerms } from '@/domain/forum/text';
 
@@ -15,14 +10,6 @@ const MAX_DOM_NODE_GROWTH_PER_HIGHLIGHT = 3;
 interface HighlightPart {
   text: string;
   highlighted: boolean;
-}
-
-interface DecodedTextSpans {
-  decoded: string;
-  starts: number[];
-  ends: number[];
-  kinds: HtmlTextSegmentKind[];
-  delimiterEscapeOverhead: number;
 }
 
 function htmlDomNodeCount(html: string) {
@@ -55,62 +42,36 @@ function escapeHtmlDelimiters(text: string) {
   return text.replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-function countDelimiterEscapeOverhead(text: string) {
-  let extra = 0;
-  for (let index = 0; index < text.length; index += 1) {
-    const code = text.charCodeAt(index);
-    if (code === 60 || code === 62) extra += 3;
-  }
-  return extra;
-}
-
-function decodeHtmlTextWithSpans(source: string): DecodedTextSpans {
+// Only references need a mapping between decoded text and the original HTML.
+function decodeForHighlight(source: string) {
+  const references: { start: number; end: number; html: string }[] = [];
   let decoded = '';
-  const starts: number[] = [];
-  const ends: number[] = [];
-  const kinds: HtmlTextSegmentKind[] = [];
-  let delimiterEscapeOverhead = 0;
+  let overhead = 0;
   visitDecodedHtmlText(source, (part, start, end, kind) => {
+    if (kind !== 'text') {
+      const html = kind === 'decoded-reference' ? source.slice(start, end) : escapeHtmlText(part);
+      references.push({ start: decoded.length, end: decoded.length + part.length, html });
+      overhead += html.length - (end - start);
+    }
     decoded += part;
-    if (kind === 'text') delimiterEscapeOverhead += countDelimiterEscapeOverhead(part);
-    if (kind === 'literal-reference') delimiterEscapeOverhead += 4;
-    for (let offset = 0; offset < part.length; offset += 1) {
-      starts.push(kind === 'text' ? start + offset : start);
-      ends.push(kind === 'text' ? start + offset + 1 : end);
-      kinds.push(kind);
-    }
   });
-  return { decoded, starts, ends, kinds, delimiterEscapeOverhead };
-}
-
-function emitDecodedRange(source: string, spans: DecodedTextSpans, from: number, to: number) {
-  const { decoded, starts, ends, kinds } = spans;
-  let output = '';
-  let index = from;
-  while (index < to) {
-    if (kinds[index] !== 'text') {
-      const spanStart = starts[index];
-      const spanEnd = ends[index];
-      let groupEnd = index + 1;
-      while (groupEnd < to && starts[groupEnd] === spanStart && ends[groupEnd] === spanEnd) {
-        groupEnd += 1;
-      }
-      const splitBefore = index > 0 && starts[index - 1] === spanStart && ends[index - 1] === spanEnd;
-      const splitAfter = groupEnd < decoded.length && starts[groupEnd] === spanStart && ends[groupEnd] === spanEnd;
-      output +=
-        splitBefore || splitAfter || kinds[index] === 'literal-reference'
-          ? escapeHtmlText(decoded.slice(index, groupEnd))
-          : source.slice(spanStart, spanEnd);
-      index = groupEnd;
-      continue;
+  let index = 0;
+  function emit(from: number, to: number) {
+    let html = '';
+    while (references[index]?.start < to) {
+      const ref = references[index];
+      if (from < ref.start) html += escapeHtmlDelimiters(decoded.slice(from, ref.start));
+      html +=
+        from <= ref.start && ref.end <= to
+          ? ref.html
+          : escapeHtmlText(decoded.slice(Math.max(from, ref.start), Math.min(to, ref.end)));
+      if (to < ref.end) return html;
+      from = ref.end;
+      index++;
     }
-    const ch = decoded[index];
-    if (ch === '<') output += '&lt;';
-    else if (ch === '>') output += '&gt;';
-    else output += ch;
-    index += 1;
+    return html + escapeHtmlDelimiters(decoded.slice(from, to));
   }
-  return output;
+  return { decoded, overhead, emit };
 }
 
 export function highlightTextParts(text: string, query: string): HighlightPart[] {
@@ -135,30 +96,29 @@ export function highlightHtml(html: string, query: string) {
   const pattern = new RegExp(terms.map(escapeSearchTerm).join('|'), 'gi');
   // Without entities every visible match is also a literal match in the source.
   if (!html.includes('&') && !pattern.test(html)) return html;
-  let remainingHighlights = Math.floor(
-    (MAX_HIGHLIGHTED_DOM_NODES - htmlDomNodeCount(html)) / MAX_DOM_NODE_GROWTH_PER_HIGHLIGHT
-  );
-  if (remainingHighlights === 0) return html;
+  let remainingHighlights: number | undefined;
   return transformHtmlSegments(
     html,
     (text) => {
       if (!text || remainingHighlights === 0 || remainingChars < HIGHLIGHT_MARKUP_CHARS) return text;
-      const spans = text.includes('&') ? decodeHtmlTextWithSpans(text) : undefined;
+      const spans = text.includes('&') ? decodeForHighlight(text) : undefined;
       const decoded = spans?.decoded ?? text;
-      const emit = (from: number, to: number) =>
-        spans ? emitDecodedRange(text, spans, from, to) : escapeHtmlDelimiters(text.slice(from, to));
-      pattern.lastIndex = 0;
+      const emit = spans?.emit ?? ((from: number, to: number) => escapeHtmlDelimiters(text.slice(from, to)));
       let output = '';
       let lastEnd = 0;
+      pattern.lastIndex = 0;
       for (let match = pattern.exec(decoded); match; match = pattern.exec(decoded)) {
         const start = match.index;
         const end = pattern.lastIndex;
         if (isInsideSurrogatePair(decoded, start) || isInsideSurrogatePair(decoded, end)) continue;
+        remainingHighlights ??= Math.floor(
+          (MAX_HIGHLIGHTED_DOM_NODES - htmlDomNodeCount(html)) / MAX_DOM_NODE_GROWTH_PER_HIGHLIGHT
+        );
         if (remainingHighlights === 0) break;
-        const overhead = lastEnd ? 0 : (spans?.delimiterEscapeOverhead ?? countDelimiterEscapeOverhead(text));
+        const overhead = lastEnd ? 0 : (spans?.overhead ?? 0) + (text.match(/[<>]/g)?.length ?? 0) * 3;
         const cost = HIGHLIGHT_MARKUP_CHARS + overhead;
         if (remainingChars < cost) break;
-        remainingHighlights -= 1;
+        remainingHighlights--;
         remainingChars -= cost;
         output += emit(lastEnd, start) + `<mark>${emit(start, end)}</mark>`;
         lastEnd = end;

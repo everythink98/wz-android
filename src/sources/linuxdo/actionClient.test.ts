@@ -23,11 +23,8 @@ it.each([401, 409, 429])('preserves HTTP %s when the write response is JSON null
   ).rejects.toMatchObject({ status });
 });
 
-vi.mock('expo-secure-store', () => ({
-  getItemAsync: vi.fn(async () => null),
-  setItemAsync: vi.fn(async () => undefined),
-  deleteItemAsync: vi.fn(async () => undefined)
-}));
+const { emptySecureStore } = await vi.hoisted(() => import('../../../tests/helpers/storageMocks'));
+vi.mock('expo-secure-store', emptySecureStore);
 
 import { loadLinuxDoReplyEditSource, runLinuxDoAction } from './actionClient';
 import { buildDiscourseActionRequest } from '@/sources/discourse/actionRequest';

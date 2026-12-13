@@ -1,3 +1,4 @@
+import { encodeNodeSeekPayload, encodeNodeSeekPostData } from '../../../tests/helpers/nodeSeekPayload';
 import { describe, expect, it, vi } from 'vitest';
 import { nextNodeSeekListPage, optionalInteger, parseNodeSeekPageDocument } from './protocol';
 import { parseHtmlTopics } from './feedParser';
@@ -5,6 +6,36 @@ import type { Fetcher } from '@/platform/network/request';
 import { withHtmlDecodedInputBudget, withHtmlWorkBudget } from '../../../tests/helpers/htmlWorkBudget';
 
 describe('NodeSeek reader', () => {
+  it('keeps the first rendered body, author links and distinct next and last pages', async () => {
+    const { getNodeSeekTopic, getNodeSeekReplies } = await import('./reader');
+    const html =
+      '<h1>Topic</h1><link rel="canonical" href="/post-52-1">' +
+      '<div class="content-item"><article class="post-content">Opening</article></div>' +
+      '<div class="comment-item" data-comment-id="2"><span class="floor-link">#1</span>' +
+      '<a class="x&#32;author-name" href="/space/007">Alice</a>' +
+      '<img.avatar></img.avatar><IMG CLASS="avatar" src="/a/../img/me.png?x=1">' +
+      '<span CLASS="role-tag&#9;role-tag">VIP</span><time datetime="2026-01-02T00:00:00Z"></time>' +
+      '<article class="reply-content">first</article><div class="comment-content">second</div></div>' +
+      '<nav class="nsk-pager"><a href="/post-52-8">8</a><a href="/post-60-2">wrong topic</a></nav>' +
+      '<a href="/post-52-3" rel="next">3</a>';
+    const last =
+      '<h1>Topic</h1><link rel="canonical" href="/post-52-8">' +
+      '<div class="content-item" data-comment-id="72"><span class="floor-link">#71</span><article class="post-content">last</article></div>';
+    const fetcher: Fetcher = async (input) => new Response(input.endsWith('/post-52-8') ? last : html);
+    const topic = await getNodeSeekTopic('52', { fetcher });
+    expect(topic.replyNextPage).toBe(3);
+    expect(topic.lastReplyAt).toBeUndefined();
+    expect(topic.replies[0]).toMatchObject({
+      author: 'Alice',
+      authorLevelLabel: 'VIP',
+      authorUrl: 'https://www.nodeseek.com/space/007',
+      authorAvatar: 'https://www.nodeseek.com/img/me.png?x=1',
+      contentHtml: 'first'
+    });
+    const replies = await getNodeSeekReplies('52', { fetcher, order: 'newest', position: { kind: 'start' } });
+    expect(replies).toMatchObject({ currentPage: 8, items: [{ floor: 71 }] });
+  });
+
   it.each([
     { replyCount: 1, pager: false, expected: '2025-02-02T00:00:00.000Z' },
     { replyCount: 1, pager: true, expected: undefined },
@@ -24,9 +55,7 @@ describe('NodeSeek reader', () => {
         },
         { commentId: 2, floorIndex: 1, poster: { name: 'bob' }, markdown: 'Reply', createdDate: '2025-02-02T00:00:00Z' }
       ];
-      const payload = Buffer.from(
-        JSON.stringify({ postData: { postId: 52, postPage: 1, title: 'Topic', replyCount, comments } })
-      ).toString('base64');
+      const payload = encodeNodeSeekPostData({ postId: 52, postPage: 1, title: 'Topic', replyCount, comments });
       const next = pager ? '<div class="nsk-pager"><a href="/post-52-2" rel="next">2</a></div>' : '';
       const result = await getNodeSeekTopic('52', {
         fetcher: async () => new Response('<script>' + payload + '</script>' + next)
@@ -46,9 +75,13 @@ describe('NodeSeek reader', () => {
         { commentId: 1000 + page, floorIndex: 10 * (page - 1) + 1, poster: { name: 'bob' }, markdown: 'Reply ' + page }
       ];
       if (page === 1) comments.unshift({ commentId: 1, floorIndex: 0, poster: { name: 'op' }, markdown: 'Opening' });
-      const payload = Buffer.from(
-        JSON.stringify({ postData: { postId: 52, postPage: page, postPageCount: 19, title: 'Topic', comments } })
-      ).toString('base64');
+      const payload = encodeNodeSeekPostData({
+        postId: 52,
+        postPage: page,
+        postPageCount: 19,
+        title: 'Topic',
+        comments
+      });
       return new Response('<script>' + payload + '</script>');
     };
     const load = (
@@ -131,9 +164,7 @@ describe('NodeSeek reader', () => {
       ...(floor === 1 ? { signature: 'embedded **signature**' } : {}),
       ...(floor === 44 ? { pinned: true } : {})
     });
-    const payload = Buffer.from(
-      JSON.stringify({ postData: { postId: 42, title: 'Mixed', comments: [0, ...floors].map(comment) } })
-    ).toString('base64');
+    const payload = encodeNodeSeekPostData({ postId: 42, title: 'Mixed', comments: [0, ...floors].map(comment) });
     const html =
       `<script>window.payload="${payload}"</script><a class="post-title" href="/post-42-1">Mixed</a>` +
       [0, ...floors]
@@ -163,11 +194,14 @@ describe('NodeSeek reader', () => {
         { commentId: 1, floorIndex: 0, poster: { name: 'alice' }, markdown: '正文' },
         { commentId: 2, floorIndex: floor, poster: { name: 'bob' }, markdown: '回复' }
       ];
-      const payload = Buffer.from(
-        JSON.stringify({
-          postData: { postId: 42, title: 'Topic', op: { name: 'alice' }, postPage: page, postPageCount: page, comments }
-        })
-      ).toString('base64');
+      const payload = encodeNodeSeekPostData({
+        postId: 42,
+        title: 'Topic',
+        op: { name: 'alice' },
+        postPage: page,
+        postPageCount: page,
+        comments
+      });
       const shell =
         page === 1
           ? '<a class="post-title" href="/post-42-1">Topic</a><div class="op-main"><a href="/space/1">alice</a><article class="post-content">正文</article></div>'
@@ -691,22 +725,20 @@ describe('NodeSeek contract fixes (pre-fix regressions)', () => {
   it('gates own topic and reply canEdit on postData.locked unless current user is admin (#23)', async () => {
     const { getNodeSeekTopic, getNodeSeekReplies } = await import('./reader');
     const makeHtml = (isAdmin: number) => {
-      const payload = Buffer.from(
-        JSON.stringify({
-          user: { member_id: 42, member_name: 'alice', isAdmin },
-          postData: {
-            postId: 601,
-            postPage: 1,
-            postPageCount: 1,
-            title: 'Locked Topic',
-            locked: 1,
-            comments: [
-              { commentId: 1001, floorIndex: 0, poster: { uid: 42, name: 'alice', isMe: true }, markdown: 'op' },
-              { commentId: 1002, floorIndex: 1, poster: { uid: 42, name: 'alice', isMe: true }, markdown: 'reply' }
-            ]
-          }
-        })
-      ).toString('base64');
+      const payload = encodeNodeSeekPayload({
+        user: { member_id: 42, member_name: 'alice', isAdmin },
+        postData: {
+          postId: 601,
+          postPage: 1,
+          postPageCount: 1,
+          title: 'Locked Topic',
+          locked: 1,
+          comments: [
+            { commentId: 1001, floorIndex: 0, poster: { uid: 42, name: 'alice', isMe: true }, markdown: 'op' },
+            { commentId: 1002, floorIndex: 1, poster: { uid: 42, name: 'alice', isMe: true }, markdown: 'reply' }
+          ]
+        }
+      });
       return `<script>decode('${payload}')</script>`;
     };
     const nonAdminTopic = await getNodeSeekTopic('601', { fetcher: async () => new Response(makeHtml(0)) });
@@ -814,32 +846,30 @@ describe('NodeSeek contract fixes (pre-fix regressions)', () => {
 
   it('prefers explicit embedded createdAt over a 0-reply row activity timestamp in both feed and search (#21)', async () => {
     const { getNodeSeekFeed, searchNodeSeek } = await import('./reader');
-    const embeddedPayload = Buffer.from(
-      JSON.stringify({
-        posts: [
-          {
-            postId: 2001,
-            titleText: 'Explicit createdAt topic',
-            titleLink: '/post-2001-1',
-            comments: 0,
-            time: { createdDate: '2026-12-06T00:00:00.000Z' }
-          },
-          {
-            postId: 2002,
-            titleText: 'Missing embedded createdAt topic',
-            titleLink: '/post-2002-1',
-            comments: 0
-          },
-          {
-            postId: 2099,
-            titleText: 'Unrelated carousel topic not in search results',
-            titleLink: '/post-2099-1',
-            comments: 0,
-            time: { createdDate: '2026-12-05T00:00:00.000Z' }
-          }
-        ]
-      })
-    ).toString('base64');
+    const embeddedPayload = encodeNodeSeekPayload({
+      posts: [
+        {
+          postId: 2001,
+          titleText: 'Explicit createdAt topic',
+          titleLink: '/post-2001-1',
+          comments: 0,
+          time: { createdDate: '2026-12-06T00:00:00.000Z' }
+        },
+        {
+          postId: 2002,
+          titleText: 'Missing embedded createdAt topic',
+          titleLink: '/post-2002-1',
+          comments: 0
+        },
+        {
+          postId: 2099,
+          titleText: 'Unrelated carousel topic not in search results',
+          titleLink: '/post-2099-1',
+          comments: 0,
+          time: { createdDate: '2026-12-05T00:00:00.000Z' }
+        }
+      ]
+    });
     const html = `
       <script>decode('${embeddedPayload}')</script>
       <ul class="post-list">

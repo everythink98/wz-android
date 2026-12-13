@@ -2,7 +2,7 @@ import type { YaohuoAccountOverview } from '@/domain/forum/accountData';
 import { absoluteUrl, elementText } from '@/domain/forum/html';
 import type { Fetcher } from '@/platform/network/request';
 import { fetchYaohuoDocument, type DirectRequestOptions } from './reader';
-import { parseYaohuoUserProfileDocument } from './userParser';
+import { parseYaohuoProfileFields } from './userParser';
 import { YAOHUO_BASE_URL } from './protocol';
 
 function accountInteger(value: string, signed = false) {
@@ -21,8 +21,7 @@ export async function getYaohuoAccountOverview(
   const id = elementText(account?.querySelector('.chip-id')).match(/^ID\s*[:：]\s*(\d+)$/i)?.[1];
   if (!account || id !== options.userId) throw new Error('妖火账号资料身份不匹配');
   const nickname = elementText(account.querySelector('.user-nickname'));
-  const parsed = parseYaohuoUserProfileDocument(root, { id, username: nickname || id });
-  const { topics: _topics, ...profile } = parsed;
+  const profile = parseYaohuoProfileFields(root, { id, username: nickname || id });
   const stats = account.querySelectorAll('.myfile-stats-grid .stat-item');
   const info = account.querySelectorAll('.info-row');
   const statValue = (label: string) => {

@@ -1,4 +1,4 @@
-import { lastTopicPage } from '../../helpers/topicPage';
+import { lastTopicPage, verificationRequiredPage } from '../../helpers/topicPage';
 import { projectTestAccountSessions, testAccountUser } from '../../helpers/accountSessions';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import type { FlashListProps } from '@shopify/flash-list';
@@ -278,14 +278,15 @@ function contentSourceReaderData(enabledSources: readonly Source[]) {
 function createSearchRouteRuntime({
   linuxDoVerificationVisible = false,
   readGateway,
-  readerData,
+  enabledSources,
   sessionViewModels
 }: {
   linuxDoVerificationVisible?: boolean;
   readGateway: ReadGateway;
-  readerData: ReturnType<typeof contentSourceReaderData>;
+  enabledSources: readonly Source[];
   sessionViewModels: SearchRouteRuntimeValue['account']['sessionViewModels'];
 }): SearchRouteRuntimeValue {
+  const readerData = contentSourceReaderData(enabledSources);
   return {
     enabledSources: readerData.settings.contentSources.filter((entry) => entry.enabled).map((entry) => entry.source),
     account: {
@@ -302,6 +303,28 @@ function createSearchRouteRuntime({
     notify: jest.fn(),
     topicStateIndex: createTopicListItemStateIndex(readerData)
   };
+}
+
+function searchRoute(runtime: SearchRouteRuntimeValue) {
+  return (
+    <SearchRouteRuntimeProvider value={runtime}>
+      <SearchRoute />
+    </SearchRouteRuntimeProvider>
+  );
+}
+
+function linuxDoSessions() {
+  return projectTestAccountSessions(
+    createSiteSessionStates({
+      linuxdo: {
+        site: 'linuxdo',
+        status: 'logged-in',
+        isVerifying: false,
+        cookieSummary: [],
+        currentUser: testAccountUser('linuxdo')
+      }
+    })
+  );
 }
 
 function routeReadPlan(
@@ -354,6 +377,10 @@ const linuxTopic: Topic = {
   url: 'https://linux.do/t/topic/linux-search-1'
 };
 
+function v2exFirstPage(items: Topic[]): SearchGroup {
+  return { source: 'v2ex', label: 'V2EX', items, hasMore: true, nextPage: 2 };
+}
+
 function visibleLoadMore(group: SearchGroup, page: number, index: number) {
   return {
     index,
@@ -373,17 +400,7 @@ const JourneyStack = createNativeStackNavigator<SearchJourneyParams>();
 async function renderSearchJourney(source: 'v2ex' | 'linuxdo') {
   const first = source === 'v2ex' ? firstTopic : linuxTopic;
   const second = { ...secondTopic, source, url: source === 'v2ex' ? secondTopic.url : 'https://linux.do/t/topic/2' };
-  const sessionViewModels = projectTestAccountSessions(
-    createSiteSessionStates({
-      linuxdo: {
-        site: 'linuxdo',
-        status: 'logged-in',
-        isVerifying: false,
-        cookieSummary: [],
-        currentUser: testAccountUser('linuxdo')
-      }
-    })
-  );
+  const sessionViewModels = linuxDoSessions();
   const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ page }) =>
     page === 2 ? lastTopicPage([second]) : { items: [first], errors: {}, hasMore: true, nextPage: 2 }
   );
@@ -395,11 +412,7 @@ async function renderSearchJourney(source: 'v2ex' | 'linuxdo') {
     searchTagOptions: async () => [{ name: '人工智能', topicCount: 12 }],
     searchUserOptions: async () => [{ id: '7', username: 'alice', displayName: '山月' }]
   } as unknown as ReadGateway;
-  const runtime = createSearchRouteRuntime({
-    readGateway,
-    readerData: contentSourceReaderData([source]),
-    sessionViewModels
-  });
+  const runtime = createSearchRouteRuntime({ readGateway, enabledSources: [source], sessionViewModels });
   const navigation = createNavigationContainerRef<SearchJourneyParams>();
   const view = await render(
     <SearchRouteRuntimeProvider value={runtime}>
@@ -563,7 +576,7 @@ describe('Search state', () => {
     const enabledSources = ['v2ex'] as const;
     const sessionViewModels = projectTestAccountSessions(createSiteSessionStates());
     const runtime = createSearchRouteRuntime({
-      readerData: contentSourceReaderData(enabledSources),
+      enabledSources,
       sessionViewModels,
       readGateway: {
         getReadPlan: (source: Source, operation: ForumReadOperation) =>
@@ -586,6 +599,16 @@ describe('Search state', () => {
     const searchLabel = '搜索最近记录 saved query';
     const view = await render(route(false));
     try {
+      await view.findByLabelText(searchLabel);
+      const idleData = lastSearchListData;
+      const idleCommits = mockSearchInputCommit.mock.calls.length;
+      mockSearchFocused = false;
+      await view.rerender(route(false));
+      mockSearchFocused = true;
+      await view.rerender(route(false));
+      expect(lastSearchListData).toBe(idleData);
+      expect(mockSearchInputCommit.mock.calls.length).toBe(idleCommits);
+
       await fireEvent.press(await view.findByLabelText('删除最近搜索 saved query'));
       await waitFor(() => expect(write).toHaveBeenCalledWith(storageKey, '[]'));
       expect(view.queryByLabelText(searchLabel)).toBeNull();
@@ -642,17 +665,7 @@ describe('Search state', () => {
     { pageKind: 'buffered page', verify: true }
   ] as const)('continues the LinuxDo preview for $pageKind (verification: $verify)', async ({ pageKind, verify }) => {
     const enabledSources = ['linuxdo', 'v2ex'] as const;
-    const sessionViewModels = projectTestAccountSessions(
-      createSiteSessionStates({
-        linuxdo: {
-          site: 'linuxdo',
-          status: 'logged-in',
-          isVerifying: false,
-          cookieSummary: [],
-          currentUser: testAccountUser('linuxdo')
-        }
-      })
-    );
+    const sessionViewModels = linuxDoSessions();
     const tail = { ...linuxTopic, id: '104', title: '下一原站页的主题' };
     const continuation =
       pageKind === 'numeric page'
@@ -665,20 +678,13 @@ describe('Search state', () => {
       if (source === 'v2ex') return { items: [], errors: {}, hasMore: false };
       if (page === 2 && needsVerification) {
         needsVerification = false;
-        return {
-          items: [],
-          errors: {
-            linuxdo: { kind: 'verification-required', message: 'linux.do 需要验证', verificationRequired: true }
-          },
-          hasMore: false,
-          nextPage: null
-        };
+        return verificationRequiredPage('linuxdo', 'linux.do 需要验证');
       }
       if (page === 2) return lastTopicPage([linuxTopic, tail]);
       return { items: [linuxTopic, linuxTopic], errors: {}, hasMore: true, nextPage: 2, continuation };
     });
     const runtime = createSearchRouteRuntime({
-      readerData: contentSourceReaderData(enabledSources),
+      enabledSources,
       sessionViewModels,
       readGateway: {
         searchTopics,
@@ -686,11 +692,7 @@ describe('Search state', () => {
           routeReadPlan(source, operation, enabledSources, sessionViewModels)
       } as unknown as ReadGateway
     });
-    const view = await render(
-      <SearchRouteRuntimeProvider value={runtime}>
-        <SearchRoute />
-      </SearchRouteRuntimeProvider>
-    );
+    const view = await render(searchRoute(runtime));
     await fireEvent.changeText(view.getByLabelText('搜索关键词'), 'android');
     await fireEvent.press(view.getByLabelText('提交搜索'));
     await fireEvent.press(await view.findByLabelText('查看 linux.do 全部搜索结果'));
@@ -759,16 +761,8 @@ describe('Search state', () => {
       searchTagOptions: jest.fn(async () => []),
       searchUserOptions: jest.fn(async () => [])
     } as unknown as ReadGateway;
-    const runtime = createSearchRouteRuntime({
-      readGateway,
-      readerData: contentSourceReaderData(enabledSources),
-      sessionViewModels
-    });
-    const route = () => (
-      <SearchRouteRuntimeProvider value={runtime}>
-        <SearchRoute />
-      </SearchRouteRuntimeProvider>
-    );
+    const runtime = createSearchRouteRuntime({ readGateway, enabledSources, sessionViewModels });
+    const route = () => searchRoute(runtime);
     const view = await render(route());
     const indicators = () =>
       view.root?.queryAll((instance) => instance.props.accessibilityRole === 'progressbar') ?? [];
@@ -811,17 +805,7 @@ describe('Search state', () => {
   ])('shows the settled linux.do results for $query ($standard)', async ({ query, standard, related }) => {
     appQueryClient.clear();
     const enabledSources = ['linuxdo'] as const;
-    const sessionViewModels = projectTestAccountSessions(
-      createSiteSessionStates({
-        linuxdo: {
-          site: 'linuxdo',
-          status: 'logged-in',
-          isVerifying: false,
-          cookieSummary: [],
-          currentUser: testAccountUser('linuxdo')
-        }
-      })
-    );
+    const sessionViewModels = linuxDoSessions();
     const relatedTitle = '相关主题';
     const empty = { posts: [], grouped_search_result: { post_ids: [], error: null } };
     const response = (titles: string[], hasMore = false) => {
@@ -875,16 +859,8 @@ describe('Search state', () => {
         sessionEpoch: 0
       })
     });
-    const runtime = createSearchRouteRuntime({
-      readGateway,
-      readerData: contentSourceReaderData(enabledSources),
-      sessionViewModels
-    });
-    const view = await render(
-      <SearchRouteRuntimeProvider value={runtime}>
-        <SearchRoute />
-      </SearchRouteRuntimeProvider>
-    );
+    const runtime = createSearchRouteRuntime({ readGateway, enabledSources, sessionViewModels });
+    const view = await render(searchRoute(runtime));
     await fireEvent.press(view.getByTestId('search-source-linuxdo'));
     await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
     await fireEvent.press(view.getByText('相关'));
@@ -947,16 +923,8 @@ describe('Search state', () => {
       searchTagOptions: jest.fn(async () => []),
       searchUserOptions: jest.fn(async () => [])
     } as unknown as ReadGateway;
-    const runtime = createSearchRouteRuntime({
-      readGateway,
-      readerData: contentSourceReaderData(enabledSources),
-      sessionViewModels
-    });
-    const route = () => (
-      <SearchRouteRuntimeProvider value={runtime}>
-        <SearchRoute />
-      </SearchRouteRuntimeProvider>
-    );
+    const runtime = createSearchRouteRuntime({ readGateway, enabledSources, sessionViewModels });
+    const route = () => searchRoute(runtime);
     const view = await render(route());
     await act(async () => undefined);
     const renderItem = mockSearchFlashListRenderItem;
@@ -996,16 +964,8 @@ describe('Search state', () => {
       searchTagOptions: jest.fn(async () => []),
       searchUserOptions: jest.fn(async () => [])
     } as unknown as ReadGateway;
-    const runtime = createSearchRouteRuntime({
-      readGateway,
-      readerData: contentSourceReaderData(enabledSources),
-      sessionViewModels
-    });
-    const view = await render(
-      <SearchRouteRuntimeProvider value={runtime}>
-        <SearchRoute />
-      </SearchRouteRuntimeProvider>
-    );
+    const runtime = createSearchRouteRuntime({ readGateway, enabledSources, sessionViewModels });
+    const view = await render(searchRoute(runtime));
     const notifications: (() => void)[] = [];
     try {
       await fireEvent.press(view.getByTestId('search-source-nodeseek'));
@@ -1103,19 +1063,11 @@ describe('Search state', () => {
         searchTagOptions: jest.fn(async () => []),
         searchUserOptions: jest.fn(async () => [])
       } as unknown as ReadGateway;
-      const runtime = createSearchRouteRuntime({
-        readGateway,
-        readerData: contentSourceReaderData(enabledSources),
-        sessionViewModels
-      });
+      const runtime = createSearchRouteRuntime({ readGateway, enabledSources, sessionViewModels });
       runtime.account.sessionEpochs = { ...runtime.account.sessionEpochs, nodeseek: epoch };
       return runtime;
     };
-    const tree = (runtime: SearchRouteRuntimeValue) => (
-      <SearchRouteRuntimeProvider value={runtime}>
-        <SearchRoute />
-      </SearchRouteRuntimeProvider>
-    );
+    const tree = (runtime: SearchRouteRuntimeValue) => searchRoute(runtime);
     const accountA = routeRuntime('123', 0, searchTopicsA);
     const accountB = routeRuntime('456', 1, searchTopicsB);
     const view = await render(tree(accountA));
@@ -1201,16 +1153,8 @@ describe('Search state', () => {
         searchTagOptions: jest.fn(async () => []),
         searchUserOptions: jest.fn(async () => [])
       } as unknown as ReadGateway;
-      const runtime = createSearchRouteRuntime({
-        readGateway,
-        readerData: contentSourceReaderData(enabledSources),
-        sessionViewModels
-      });
-      const route = () => (
-        <SearchRouteRuntimeProvider value={runtime}>
-          <SearchRoute />
-        </SearchRouteRuntimeProvider>
-      );
+      const runtime = createSearchRouteRuntime({ readGateway, enabledSources, sessionViewModels });
+      const route = () => searchRoute(runtime);
       const view = await render(route());
       try {
         await fireEvent.press(view.getByTestId('search-source-nodeseek'));
@@ -1275,13 +1219,7 @@ describe('Search state', () => {
         .mockReturnValueOnce(oldRequest.promise)
         .mockReturnValueOnce(currentRequest.promise)
         .mockResolvedValue('stale');
-      const group: SearchGroup = {
-        source: 'v2ex',
-        label: 'V2EX',
-        items: [firstTopic],
-        hasMore: true,
-        nextPage: 2
-      };
+      const group: SearchGroup = v2exFirstPage([firstTopic]);
       const props = createSearchScreenProps({ onLoadMoreSearchSource, searchSource: 'v2ex', searchGroups: [group] });
       const view = await render(<SearchScreen {...props} />);
       const sentinel = visibleLoadMore(group, 2, 1);
@@ -1422,16 +1360,8 @@ describe('Search state', () => {
       searchTopics,
       searchUserOptions: jest.fn(async () => [])
     } as unknown as ReadGateway;
-    const runtime = createSearchRouteRuntime({
-      readGateway,
-      readerData: contentSourceReaderData(enabledSources),
-      sessionViewModels
-    });
-    const view = await render(
-      <SearchRouteRuntimeProvider value={runtime}>
-        <SearchRoute />
-      </SearchRouteRuntimeProvider>
-    );
+    const runtime = createSearchRouteRuntime({ readGateway, enabledSources, sessionViewModels });
+    const view = await render(searchRoute(runtime));
 
     await fireEvent.changeText(view.getByLabelText('搜索关键词'), 'codex');
     await fireEvent.press(view.getByLabelText('提交搜索'));
@@ -1512,14 +1442,10 @@ describe('Search state', () => {
     const runtime = createSearchRouteRuntime({
       linuxDoVerificationVisible: true,
       readGateway,
-      readerData: contentSourceReaderData(enabledSources),
+      enabledSources,
       sessionViewModels
     });
-    const view = await render(
-      <SearchRouteRuntimeProvider value={runtime}>
-        <SearchRoute />
-      </SearchRouteRuntimeProvider>
-    );
+    const view = await render(searchRoute(runtime));
 
     await fireEvent.press(view.getByTestId('search-source-linuxdo'));
     await waitFor(() =>
@@ -1762,16 +1688,8 @@ describe('Search state', () => {
         routeReadPlan(source, operation, enabledSources, sessionViewModels),
       searchTopics
     } as unknown as ReadGateway;
-    const runtime = createSearchRouteRuntime({
-      readGateway,
-      readerData: contentSourceReaderData(enabledSources),
-      sessionViewModels
-    });
-    const view = await render(
-      <SearchRouteRuntimeProvider value={runtime}>
-        <SearchRoute />
-      </SearchRouteRuntimeProvider>
-    );
+    const runtime = createSearchRouteRuntime({ readGateway, enabledSources, sessionViewModels });
+    const view = await render(searchRoute(runtime));
     await fireEvent.changeText(view.getByLabelText('搜索关键词'), 'cached refresh');
     await fireEvent.press(view.getByLabelText('提交搜索'));
     const result = await view.findByText(firstTopic.title);
@@ -1932,13 +1850,7 @@ describe('Search state', () => {
       url: 'https://www.v2ex.com/t/3'
     };
     const searchGroups: SearchGroup[] = [
-      {
-        source: 'v2ex',
-        label: 'V2EX',
-        items: [firstTopic, secondTopic, thirdTopic],
-        hasMore: true,
-        nextPage: 2
-      },
+      v2exFirstPage([firstTopic, secondTopic, thirdTopic]),
       {
         source: 'linuxdo',
         label: 'linux.do',
@@ -2118,15 +2030,7 @@ describe('Search state', () => {
   it('draws one divider between two search results and none beside the group controls', async () => {
     const view = await renderSearchScreen({
       searchSource: 'v2ex',
-      searchGroups: [
-        {
-          source: 'v2ex',
-          label: 'V2EX',
-          items: [firstTopic, { ...secondTopic, source: 'v2ex' }],
-          hasMore: true,
-          nextPage: 2
-        }
-      ]
+      searchGroups: [v2exFirstPage([firstTopic, { ...secondTopic, source: 'v2ex' }])]
     });
 
     expect(view.getByText(firstTopic.title)).toBeTruthy();
@@ -2139,7 +2043,7 @@ describe('Search state', () => {
     const view = await renderSearchScreen({
       onSearchSourceChange,
       searchGroups: [
-        { source: 'v2ex', label: 'V2EX', items: [], hasMore: true, nextPage: 2 },
+        v2exFirstPage([]),
         { source: 'nodeseek', label: 'NodeSeek', items: [], hasMore: false, nextPage: null }
       ]
     });
@@ -2271,15 +2175,7 @@ describe('Search state', () => {
   it('loads after user scroll and preserves pagination when reselecting the current source', async () => {
     const onLoadMoreSearchSource = jest.fn<(source: Source, page: number) => void>();
     const onSearch = jest.fn<(queryOverride?: string) => void>();
-    const searchGroups: SearchGroup[] = [
-      {
-        source: 'v2ex',
-        label: 'V2EX',
-        items: [firstTopic],
-        hasMore: true,
-        nextPage: 2
-      }
-    ];
+    const searchGroups: SearchGroup[] = [v2exFirstPage([firstTopic])];
     const props = createSearchScreenProps({
       onLoadMoreSearchSource,
       onSearch,
@@ -2330,15 +2226,7 @@ describe('Search state', () => {
   it('clears completed pagination feedback before applying a new filter', async () => {
     const onLoadMoreSearchSource = jest.fn<(source: Source, page: number) => void>();
     const onSearchFilterApply = jest.fn<(source: Source, filter: SourceSearchFilter) => void>();
-    const searchGroups: SearchGroup[] = [
-      {
-        source: 'v2ex',
-        label: 'V2EX',
-        items: [firstTopic],
-        hasMore: true,
-        nextPage: 2
-      }
-    ];
+    const searchGroups: SearchGroup[] = [v2exFirstPage([firstTopic])];
     const props = createSearchScreenProps({
       onLoadMoreSearchSource,
       onSearchFilterApply,
@@ -2387,13 +2275,7 @@ describe('Search state', () => {
     ['source', { searchSource: 'all' as const, readScope: 'all:codex' }]
   ])('clears an armed sentinel when %s changes', async (_label, changedProps) => {
     const onLoadMoreSearchSource = jest.fn<(source: Source, page: number) => void>();
-    const group: SearchGroup = {
-      source: 'v2ex',
-      label: 'V2EX',
-      items: [firstTopic],
-      hasMore: true,
-      nextPage: 2
-    };
+    const group: SearchGroup = v2exFirstPage([firstTopic]);
     const props = createSearchScreenProps({ onLoadMoreSearchSource, searchGroups: [group], searchSource: 'v2ex' });
     const view = await render(<SearchScreen {...props} />);
     const list = view.getByTestId('search-complete');
@@ -2407,7 +2289,7 @@ describe('Search state', () => {
 
   it('requires the current search list to report its sentinel after a new gesture', async () => {
     const onLoadMoreSearchSource = jest.fn<(source: Source, page: number) => void>();
-    const group: SearchGroup = { source: 'v2ex', label: 'V2EX', items: [firstTopic], hasMore: true, nextPage: 2 };
+    const group: SearchGroup = v2exFirstPage([firstTopic]);
     const props = createSearchScreenProps({ onLoadMoreSearchSource, searchGroups: [group], searchSource: 'v2ex' });
     const view = await render(<SearchScreen {...props} />);
     const previousVisibility = view.getByTestId('search-complete').props.onViewableItemsChanged;
@@ -2425,13 +2307,7 @@ describe('Search state', () => {
 
   it('does not arm automatic pagination while a search request is busy', async () => {
     const onLoadMoreSearchSource = jest.fn<(source: Source, page: number) => void>();
-    const group: SearchGroup = {
-      source: 'v2ex',
-      label: 'V2EX',
-      items: [firstTopic],
-      hasMore: true,
-      nextPage: 2
-    };
+    const group: SearchGroup = v2exFirstPage([firstTopic]);
     const view = await renderSearchScreen({
       busy: true,
       onLoadMoreSearchSource,
@@ -2448,13 +2324,7 @@ describe('Search state', () => {
 
   it('ignores a stale sentinel after the source reaches its last page', async () => {
     const onLoadMoreSearchSource = jest.fn<(source: Source, page: number) => void>();
-    const group: SearchGroup = {
-      source: 'v2ex',
-      label: 'V2EX',
-      items: [firstTopic],
-      hasMore: true,
-      nextPage: 2
-    };
+    const group: SearchGroup = v2exFirstPage([firstTopic]);
     const finishedGroup = { ...group, hasMore: false, nextPage: null };
     const finishedView = await renderSearchScreen({
       onLoadMoreSearchSource,
@@ -2571,13 +2441,7 @@ describe('Search state', () => {
     expect(await view.findByTestId('search-complete')).toBeTruthy();
     expect(view.getByText('继续下滑加载更多 V2EX')).toBeTruthy();
 
-    const v2exGroup: SearchGroup = {
-      source: 'v2ex',
-      label: 'V2EX',
-      items: [firstTopic],
-      hasMore: true,
-      nextPage: 2
-    };
+    const v2exGroup: SearchGroup = v2exFirstPage([firstTopic]);
     await fireEvent(view.getByTestId('search-complete'), 'scrollBeginDrag');
     const v2exSentinel = visibleLoadMore(v2exGroup, 2, 2);
     await fireEvent(view.getByTestId('search-complete'), 'viewableItemsChanged', {

@@ -47,17 +47,20 @@ export interface AccessRequirement {
   detail?: string;
 }
 
-export interface Topic {
-  source: Source;
-  id: string;
-  /** A bare link or access notice supplies an identity without confirmed topic metadata. */
-  isSummaryPlaceholder?: true;
-  title: string;
+interface PostAuthor {
   author: string;
   authorId?: string;
   authorAvatar?: string;
   authorLevelLabel?: string;
   authorUrl?: string;
+}
+
+export interface Topic extends PostAuthor {
+  source: Source;
+  id: string;
+  /** A bare link or access notice supplies an identity without confirmed topic metadata. */
+  isSummaryPlaceholder?: true;
+  title: string;
   categoryId?: string;
   category?: string;
   url: string;
@@ -184,43 +187,44 @@ export type ReplyWindowPosition =
   | { kind: 'cursor'; page: number; offset: number | null }
   | { kind: 'target'; target: ReplyLocationTarget };
 
-export interface Reply {
-  postType?: 1 | 2 | 3 | 4;
+interface ForumPost {
   policy?: DiscoursePostPolicy;
-  author: string;
-  authorId?: string;
-  authorAvatar?: string;
-  authorLevelLabel?: string;
-  authorUrl?: string;
   contentHtml: string;
   preparedContent?: PreparedForumContent;
-  createdAt: string;
-  floor?: number;
-  serverRead?: boolean;
-  quotedPosts?: QuotedPostMetadata[];
   commentId?: number;
-  /** Source conflict remains readable; a floor conflict does not invalidate a unique comment ID. */
-  replyLocationConflict?: 'identity' | 'floor';
+  polls?: TopicPoll[];
+  canEdit?: boolean;
   upvoteCount?: number;
   likeCount?: number;
   dislikeCount?: number;
   upvoted?: boolean;
   liked?: boolean;
+  disliked?: boolean;
   canLike?: boolean;
-  canEdit?: boolean;
+  bookmarkId?: number;
+  bookmarked?: boolean;
+  reactionSummary?: ReactionSummary[];
+  currentUserReaction?: CurrentUserReaction | null;
+}
+
+export interface Reply extends PostAuthor, ForumPost {
+  postType?: 1 | 2 | 3 | 4;
+  createdAt: string;
+  floor?: number;
+  serverRead?: boolean;
+  quotedPosts?: QuotedPostMetadata[];
+  /** Source conflict remains readable; a floor conflict does not invalidate a unique comment ID. */
+  replyLocationConflict?: 'identity' | 'floor';
   canDelete?: boolean;
   deletePath?: string;
   yaohuoDeleteViewerId?: string;
   yaohuoDeleteQuote?: { userId: string; money: number; experience: number; currency: string; attachments: number };
-  disliked?: boolean;
   isOp?: boolean;
   hot?: boolean;
   pinned?: boolean;
   signatureHtml?: string;
   preparedSignature?: PreparedForumContent;
   contentMarkdown?: string;
-  bookmarkId?: number;
-  bookmarked?: boolean;
   replyTarget?: ReplyTarget;
   thanksCount?: number;
   acceptedAnswer?: boolean;
@@ -229,10 +233,7 @@ export interface Reply {
   folded?: boolean;
   systemAction?: boolean;
   actionCode?: string;
-  reactionSummary?: ReactionSummary[];
-  currentUserReaction?: CurrentUserReaction | null;
   siteExtension?: SiteExtension;
-  polls?: TopicPoll[];
 }
 
 export interface UserReplyActivity {
@@ -305,37 +306,20 @@ export interface TopicPoll {
   options: TopicPollOption[];
 }
 
-export interface TopicDetail extends Topic {
+export interface TopicDetail extends Topic, ForumPost {
   editHistory?: { author: string; authorId: string; time: string }[];
   postType?: Reply['postType'];
-  policy?: DiscoursePostPolicy;
-  canEdit?: boolean;
-  contentHtml: string;
-  preparedContent?: PreparedForumContent;
   mediaReferrer?: MediaReferrerContext;
   replies: Reply[];
   /** Vote links in this NodeSeek page whose data belongs to the first replies query. */
   nodeSeekReplyPollIds?: string[];
   replyCompleteness?: ReplyCompleteness;
   currentUser?: UserProfile;
-  polls?: TopicPoll[];
   replyHasMore?: boolean;
   replyNextPage?: number | null;
   replyNextOffset?: number | null;
-  commentId?: number;
-  upvoteCount?: number;
-  likeCount?: number;
-  dislikeCount?: number;
-  upvoted?: boolean;
-  liked?: boolean;
-  canLike?: boolean;
-  disliked?: boolean;
-  bookmarkId?: number;
-  bookmarked?: boolean;
   collectionCount?: number;
   collected?: boolean;
-  reactionSummary?: ReactionSummary[];
-  currentUserReaction?: CurrentUserReaction | null;
 }
 
 interface UserReferenceBase {

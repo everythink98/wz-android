@@ -5,6 +5,7 @@ import {
   withRequestBeforeSend,
   withUploadTransport,
   type Fetcher,
+  type RequestOptions,
   type UploadProgressEvent
 } from '@/platform/network/request';
 import {
@@ -72,12 +73,9 @@ export function yaohuoImageUrlFromUploadResponse(data: unknown) {
   return url;
 }
 
-type UploadOptions = {
+type UploadOptions = RequestOptions & {
   file: NormalizedReplyImageAsset;
-  fetcher?: Fetcher;
-  signal?: AbortSignal;
   onProgress?: (event: UploadProgressEvent) => void;
-  timeoutMs?: number;
 };
 
 function checkUploadCapability(endpoint: string, fetcher: Fetcher, signal?: AbortSignal) {

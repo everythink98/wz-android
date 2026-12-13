@@ -68,3 +68,23 @@ export function isDiscourseCalloutType(value: unknown): value is DiscourseCallou
   const key = typeof value === 'string' ? value : '';
   return Boolean(key && DISCOURSE_CALLOUT_REGISTRY[key]?.type === key);
 }
+
+export function stripDiscourseCalloutMarkersFromExcerpt(value: unknown) {
+  const text = String(value || '');
+  let start = text.indexOf('[!');
+  let offset = 0;
+  let result = '';
+  while (start >= 0) {
+    const end = text.indexOf(']', start + 2);
+    // An unclosed suffix cannot contain a later complete marker. Keep it verbatim.
+    if (end < 0) break;
+    if (end !== start + 2) {
+      result += text.slice(offset, start);
+      offset = end + 1;
+      if (text[offset] === '+' || text[offset] === '-') offset++;
+      while (text[offset] === ' ' || text[offset] === '\t') offset++;
+    }
+    start = text.indexOf('[!', end + 1);
+  }
+  return offset ? result + text.slice(offset) : text;
+}

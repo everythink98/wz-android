@@ -26,7 +26,8 @@ export function pollSelectionBaseline(poll: TopicPoll) {
 }
 
 export function selectedPollOptions(poll: TopicPoll, selection?: TopicPollSelections[string]) {
-  if (!poll.closed && !poll.voted && selection?.baseline === pollSelectionBaseline(poll)) return selection.choices;
+  if (selection && !poll.closed && !poll.voted && selection.baseline === pollSelectionBaseline(poll))
+    return selection.choices;
   return poll.options.filter((option) => option.selected).map((option) => option.id);
 }
 

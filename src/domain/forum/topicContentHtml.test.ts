@@ -6,7 +6,7 @@ import {
   normalizeForumUserMentionNodes,
   normalizeRenderableHtml
 } from './topicContentHtml';
-import { parseHtml } from './html';
+import { parseForumContentHtml, parseHtml } from './html';
 import { HTMLElement } from 'node-html-parser';
 import { withHtmlDecodedInputBudget } from '../../../tests/helpers/htmlWorkBudget';
 
@@ -20,8 +20,8 @@ describe('Android topic content HTML', () => {
     expect(root.textContent).toBe(expected);
     expect(root.querySelector('.forum-user-mention')).not.toBeNull();
   });
-  it.each(['/member?t=alice', '/post-2-1#3'])(
-    'rejects nested %s links with ordinary labels before decoding each subtree',
+  it.each(['/member?t=alice', '/post-2-1#3', 'https://example.com'])(
+    'rejects nested %s links without decoding the same text for each ancestor',
     (href) => {
       const depth = 512;
       const html = `<a href="${href}">x`.repeat(depth) + 'last' + '</a>'.repeat(depth);
@@ -33,7 +33,10 @@ describe('Android topic content HTML', () => {
         return getter.call(this);
       });
       try {
-        markNodeSeekReplyReferenceNodes(root, 'https://www.nodeseek.com');
+        withHtmlDecodedInputBudget(depth + 'last'.length, () => {
+          normalizeForumUserMentionNodes(root);
+          markNodeSeekReplyReferenceNodes(root, 'https://www.nodeseek.com');
+        });
       } finally {
         text.mockRestore();
       }
@@ -41,26 +44,7 @@ describe('Android topic content HTML', () => {
       expect(decoded).toBeLessThan(depth * 16);
     }
   );
-  it('rejects unrelated nested links before decoding their subtrees', () => {
-    const depth = 512;
-    const html = '<a href="https://example.com">x'.repeat(depth) + 'last' + '</a>'.repeat(depth);
-    const root = parseHtml(html);
-    const getter = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'text')?.get!;
-    let decoded = 0;
-    const text = vi.spyOn(HTMLElement.prototype, 'text', 'get').mockImplementation(function (this: HTMLElement) {
-      decoded += this.rawText.length;
-      return getter.call(this);
-    });
-    try {
-      normalizeForumUserMentionNodes(root);
-      markNodeSeekReplyReferenceNodes(root, 'https://www.nodeseek.com');
-    } finally {
-      text.mockRestore();
-    }
-    expect(root.toString()).toBe(html);
-    expect(decoded).toBeLessThan(depth * 16);
-  });
-  it('skips text indexing for external links and indexes inline NodeSeek links only once', () => {
+  it('decodes only the label of an inline NodeSeek reference and skips unrelated links', () => {
     const body = '<p>正文 &amp; text</p>'.repeat(256);
     const external = parseHtml(body + '<p><a href="https://example.com/post-2-1#3">#3</a></p>');
     const ordinary = parseHtml(body + '<p><a href="/post-2-1">#3</a> <a href="/member">@alice</a></p>');
@@ -74,7 +58,7 @@ describe('Android topic content HTML', () => {
     const { result, units } = mark(internal);
     expect(result).toBe(true);
     expect(internal.querySelector('.forum-floor-link')?.text).toBe('#3');
-    expect(units).toBeLessThanOrEqual(body.length);
+    expect(units).toBeLessThanOrEqual('#3'.length);
   });
 
   it('rechecks inline references in the rewritten tail of a leading reference', () => {
@@ -117,6 +101,17 @@ describe('Android topic content HTML', () => {
     expect(root.querySelector('p')?.textContent).toBe('before inline @alice #2 after end');
     expect(root.querySelectorAll('[data-forum-reply-floor]').map((link) => link.textContent)).toEqual(['#2']);
     expect(root.querySelector('pre')?.textContent).toBe('@fake #8');
+  });
+  it.each(['123', undefined])('clears nested V2EX attributes even when links are disabled (%s)', (id) => {
+    const root = parseForumContentHtml(
+      '<blockquote><span DATA-FORUM-REPLY-AUTHOR="fake">@fake #8</span></blockquote>' +
+        '<p><a href="/member/null">@null</a> &#35;4</p>'
+    );
+    markV2exReplyReferenceNodes(root, id);
+    expect(root.querySelector('blockquote')?.innerHTML).toBe('<span>@fake #8</span>');
+    expect(root.querySelector('[data-forum-reply-floor]')?.getAttribute('data-forum-reply-author')).toBe(
+      id ? 'null' : undefined
+    );
   });
   it('rebuilds a large explicit-reference parent once and preserves text order', () => {
     const text = Array.from({ length: 2_000 }, (_, index) => `@alice # ${index + 1} `).join('');

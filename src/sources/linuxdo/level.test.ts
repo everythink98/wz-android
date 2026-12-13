@@ -1,3 +1,4 @@
+import { jsonResponse } from '../../../tests/helpers/jsonResponse';
 import { createHash } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -7,21 +8,8 @@ import { linuxDoConnectHtml } from '../../../tests/fixtures/linuxDoConnectEviden
 import { createLinuxDoWebViewFallbackFetcher } from './browserFallback';
 import { getLinuxDoLevelProfile } from './level';
 
-vi.mock('@react-native-async-storage/async-storage', () => {
-  const store = new Map<string, string>();
-  return {
-    default: {
-      getItem: vi.fn(async (key: string) => store.get(key) ?? null),
-      setItem: vi.fn(async (key: string, value: string) => {
-        store.set(key, value);
-      }),
-      removeItem: vi.fn(async (key: string) => {
-        store.delete(key);
-      }),
-      __store: store
-    }
-  };
-});
+const { memoryAsyncStorage } = await vi.hoisted(() => import('../../../tests/helpers/storageMocks'));
+vi.mock('@react-native-async-storage/async-storage', memoryAsyncStorage);
 
 const connectSession = vi.hoisted(() => ({
   fingerprint: vi.fn<() => Promise<string | null>>(),
@@ -597,9 +585,7 @@ describe('linux.do level profile', () => {
     const controller = new AbortController();
     const fetcher = vi.fn(async () => {
       controller.abort();
-      return new Response(JSON.stringify({ username: 'old-user', trust_level: 1 }), {
-        headers: { 'content-type': 'application/json' }
-      });
+      return jsonResponse({ username: 'old-user', trust_level: 1 });
     });
 
     await expect(
@@ -749,23 +735,18 @@ describe('linux.do level profile', () => {
     );
     const fetcher = vi.fn(async (input: string) => {
       expect(input).toBe('https://linux.do/my/summary.json');
-      return new Response(
-        JSON.stringify({
-          user_summary: {
-            user: { username: 'alice', trust_level: 1 },
-            days_visited: 15,
-            likes_given: 1,
-            likes_received: 1,
-            post_count: 3,
-            topics_entered: 20,
-            posts_read_count: 100,
-            time_read: 3600
-          }
-        }),
-        {
-          headers: { 'content-type': 'application/json' }
+      return jsonResponse({
+        user_summary: {
+          user: { username: 'alice', trust_level: 1 },
+          days_visited: 15,
+          likes_given: 1,
+          likes_received: 1,
+          post_count: 3,
+          topics_entered: 20,
+          posts_read_count: 100,
+          time_read: 3600
         }
-      );
+      });
     });
 
     const profile = await getLinuxDoLevelProfile({
@@ -822,33 +803,23 @@ describe('linux.do level profile', () => {
         });
       }
       if (input === 'https://linux.do/session/current.json') {
-        return new Response(
-          JSON.stringify({
-            current_user: { username: 'alice' }
-          }),
-          {
-            headers: { 'content-type': 'application/json' }
-          }
-        );
+        return jsonResponse({
+          current_user: { username: 'alice' }
+        });
       }
       if (input === 'https://linux.do/u/alice/summary.json') {
-        return new Response(
-          JSON.stringify({
-            user_summary: {
-              user: { username: 'alice', trust_level: 1 },
-              days_visited: 15,
-              likes_given: 1,
-              likes_received: 1,
-              post_count: 3,
-              topics_entered: 20,
-              posts_read_count: 100,
-              time_read: 3600
-            }
-          }),
-          {
-            headers: { 'content-type': 'application/json' }
+        return jsonResponse({
+          user_summary: {
+            user: { username: 'alice', trust_level: 1 },
+            days_visited: 15,
+            likes_given: 1,
+            likes_received: 1,
+            post_count: 3,
+            topics_entered: 20,
+            posts_read_count: 100,
+            time_read: 3600
           }
-        );
+        });
       }
       throw new Error(`unexpected ${input}`);
     });
@@ -912,33 +883,23 @@ describe('linux.do level profile', () => {
     const fetcher = vi.fn(async (input: string) => {
       requests.push(input);
       if (input === 'https://linux.do/my/summary.json') {
-        return new Response(
-          JSON.stringify({
-            user_summary: {
-              user: { username: 'alice' },
-              days_visited: 1,
-              likes_given: 0,
-              likes_received: 0,
-              post_count: 0,
-              topics_entered: 1,
-              posts_read_count: 1,
-              time_read: 60
-            }
-          }),
-          {
-            headers: { 'content-type': 'application/json' }
+        return jsonResponse({
+          user_summary: {
+            user: { username: 'alice' },
+            days_visited: 1,
+            likes_given: 0,
+            likes_received: 0,
+            post_count: 0,
+            topics_entered: 1,
+            posts_read_count: 1,
+            time_read: 60
           }
-        );
+        });
       }
       if (input === 'https://linux.do/session/current.json') {
-        return new Response(
-          JSON.stringify({
-            current_user: { username: 'alice', trust_level: 1 }
-          }),
-          {
-            headers: { 'content-type': 'application/json' }
-          }
-        );
+        return jsonResponse({
+          current_user: { username: 'alice', trust_level: 1 }
+        });
       }
       throw new Error(`unexpected ${input}`);
     });
@@ -967,33 +928,23 @@ describe('linux.do level profile', () => {
   it('uses the current session username when my summary omits it', async () => {
     const fetcher = vi.fn(async (input: string) => {
       if (input === 'https://linux.do/my/summary.json') {
-        return new Response(
-          JSON.stringify({
-            user_summary: {
-              trust_level: 1,
-              days_visited: 3,
-              likes_given: 0,
-              likes_received: 0,
-              post_count: 0,
-              topics_entered: 6,
-              posts_read_count: 40,
-              time_read: 800
-            }
-          }),
-          {
-            headers: { 'content-type': 'application/json' }
+        return jsonResponse({
+          user_summary: {
+            trust_level: 1,
+            days_visited: 3,
+            likes_given: 0,
+            likes_received: 0,
+            post_count: 0,
+            topics_entered: 6,
+            posts_read_count: 40,
+            time_read: 800
           }
-        );
+        });
       }
       if (input === 'https://linux.do/session/current.json') {
-        return new Response(
-          JSON.stringify({
-            current_user: { username: 'alice', trust_level: 1 }
-          }),
-          {
-            headers: { 'content-type': 'application/json' }
-          }
-        );
+        return jsonResponse({
+          current_user: { username: 'alice', trust_level: 1 }
+        });
       }
       throw new Error(`unexpected ${input}`);
     });
@@ -1017,29 +968,19 @@ describe('linux.do level profile', () => {
         });
       }
       if (input === 'https://linux.do/session/current.json') {
-        return new Response(
-          JSON.stringify({
-            current_user: { username: 'alice', trust_level: 1 }
-          }),
-          {
-            headers: { 'content-type': 'application/json' }
-          }
-        );
+        return jsonResponse({
+          current_user: { username: 'alice', trust_level: 1 }
+        });
       }
       if (input === 'https://linux.do/u/alice/summary.json') {
-        return new Response(
-          JSON.stringify({
-            user_summary: {
-              username: 'alice',
-              topics_entered: 5,
-              posts_read_count: 30,
-              time_read: 600
-            }
-          }),
-          {
-            headers: { 'content-type': 'application/json' }
+        return jsonResponse({
+          user_summary: {
+            username: 'alice',
+            topics_entered: 5,
+            posts_read_count: 30,
+            time_read: 600
           }
-        );
+        });
       }
       throw new Error(`unexpected ${input}`);
     });

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createSiteSessionViewModel, createSiteSessionStates } from '@/domain/session/siteSessionState';
 import type { TopicDetail } from '@/domain/forum/models';
+import { prepareForumContentHtml } from '@/domain/forum/topicContentSplit';
 import { decideTopicAction, topicActionDecisionMessage } from './topicActionDecision';
 
 const topic = { source: 'linuxdo', id: '42', canCreatePost: true } as TopicDetail;
@@ -16,6 +17,24 @@ const loggedIn = createSiteSessionViewModel({
 });
 
 describe('topic action decision', () => {
+  it.each([false, true])('rechecks access when revising the same topic (prepared %s)', (prepared) => {
+    const accessRequirement = { type: 'permission' as const, label: '需权限' };
+    const current: TopicDetail = { ...topic, accessRequirement, contentHtml: '<p>正文可读</p>' };
+    if (prepared)
+      current.preparedContent = prepareForumContentHtml(current.contentHtml, { role: 'opening', source: topic.source });
+    const reply = (account = loggedIn) => decideTopicAction({ topic: current, action: 'reply', account }).reason;
+    expect(reply()).toBe('allowed');
+    expect(reply({ ...loggedIn, canWrite: false })).toBe('login-required');
+    current.contentHtml = '<p>权限不足</p>';
+    expect(reply()).toBe('object-forbidden');
+    delete current.accessRequirement;
+    expect(reply()).toBe('allowed');
+    current.accessRequirement = accessRequirement;
+    expect(reply()).toBe('object-forbidden');
+    current.contentHtml = '<p>权限充足</p>';
+    expect(reply()).toBe('allowed');
+  });
+
   it('allows reading confirmation on a closed linux.do topic through the same account and object guards', () => {
     expect(decideTopicAction({ account: loggedIn, action: 'policy', topic: { ...topic, closed: true } }).allowed).toBe(
       true

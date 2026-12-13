@@ -4,7 +4,7 @@ import {
   withDefaultBrowserFetchIntent,
   type BrowserFetchIntent
 } from '@/platform/network/browserFetchIntent';
-import { fetchWithTimeout, RequestCanceledError, type Fetcher } from '@/platform/network/request';
+import { fetchWithTimeout, RequestCanceledError, type RequestOptions } from '@/platform/network/request';
 import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
@@ -34,9 +34,8 @@ import {
   arrayField,
   assertNodeSeekTopicIdentity,
   throwIfNodeSeekChallenge,
-  lastNodeSeekPostPage,
+  nodeSeekPostPages,
   nextNodeSeekListPage,
-  nextNodeSeekPostPage,
   nodeSeekEmbeddedPostPageCount,
   nodeSeekEmbeddedUserId,
   nodeSeekPositiveId,
@@ -105,13 +104,10 @@ import { orientReplyWindow } from '@/sources/replyWindows';
 const BASE_URL = NODESEEK_BASE_URL;
 const NODESEEK_READ_TIMEOUT_MS = 30000;
 
-export interface NodeSeekOptions {
+export interface NodeSeekOptions extends RequestOptions {
   authenticated?: boolean;
-  fetcher?: Fetcher;
   nodeSeekUserAgent?: string;
   cursor?: string | null;
-  signal?: AbortSignal;
-  timeoutMs?: number;
   browserFetchIntent?: BrowserFetchIntent;
   verification?: { userId: string; commentId?: number };
 }
@@ -416,23 +412,24 @@ async function fetchTopicHtml(id: string, page: number, options: NodeSeekOptions
   return { ...result, pageDocument };
 }
 
-async function fetchTopicPageData(id: string, page: number, options: NodeSeekOptions) {
-  const { pageDocument, response, responseUrl, text: html } = await fetchTopicHtml(id, page, options);
-  const embedded = pageDocument.embedded;
+function readTopicPage(pageDocument: NodeSeekPageDocument, id: string, page: number, replyLimit: number) {
+  const { embedded } = pageDocument;
   const postData = embedded && isRecord(embedded.postData) ? embedded.postData : null;
-  const rendered = parseRenderedNodeSeekTopicHtml(pageDocument, id, Number.MAX_SAFE_INTEGER, page);
-  if (!postData && !rendered) {
+  const isAdmin = isRecord(embedded?.user) && optionalBoolean(embedded.user.isAdmin) === true;
+  const pages = nodeSeekPostPages(pageDocument, id, page);
+  const rendered = parseRenderedNodeSeekTopicHtml(pageDocument, id, replyLimit, page, pages.lastPage);
+  return { postData, isAdmin, pages, rendered };
+}
+
+async function fetchTopicPageData(id: string, page: number, options: NodeSeekOptions) {
+  const { pageDocument, response, responseUrl } = await fetchTopicHtml(id, page, options);
+  const data = readTopicPage(pageDocument, id, page, Number.MAX_SAFE_INTEGER);
+  if (!data.postData && !data.rendered) {
     rejectForumReadResponse(response);
     throw new Error('NodeSeek 主题解析失败');
   }
   acceptForumReadResponse(response);
-  return {
-    html,
-    pageDocument,
-    postData,
-    rendered,
-    resolvedPage: resolvedNodeSeekPostPage(pageDocument, id, responseUrl)
-  };
+  return { ...data, resolvedPage: resolvedNodeSeekPostPage(pageDocument, id, responseUrl) };
 }
 
 function prepareNodeSeekOpeningContent(
@@ -470,10 +467,7 @@ export async function getNodeSeekTopic(
   const requestOptions = withDefaultBrowserFetchIntent(options, 'topic', 'foreground');
   const { pageDocument, response, responseUrl } = await fetchTopicHtml(id, 1, requestOptions, trace);
   const documentUrl = responseUrl || nodeSeekTopicUrl(id);
-  const embedded = pageDocument.embedded;
-  const postData = embedded && isRecord(embedded.postData) ? embedded.postData : null;
-  const isAdmin = isRecord(embedded?.user) && optionalBoolean(embedded.user.isAdmin) === true;
-  const rendered = parseRenderedNodeSeekTopicHtml(pageDocument, id, options.replyLimit || 30);
+  const { postData, isAdmin, pages, rendered } = readTopicPage(pageDocument, id, 1, options.replyLimit || 30);
   const embeddedTopic = postData
     ? normalizePostData(
         postData,
@@ -481,7 +475,7 @@ export async function getNodeSeekTopic(
         nodeSeekTopicUrl(id),
         options.replyLimit || 30,
         rendered ?? undefined,
-        Boolean(nextNodeSeekPostPage(pageDocument, id)),
+        Boolean(pages.nextPage),
         isAdmin
       )
     : undefined;
@@ -533,7 +527,7 @@ export async function getNodeSeekTopic(
     pollOwners.opening,
     trace
   );
-  const paged = withNodeSeekReplyPagination(preparedTopic, pageDocument, id, 1);
+  const paged = withNodeSeekReplyPagination(preparedTopic, pages.nextPage, postData);
   const comments = postData ? arrayField(postData.comments) : [];
   const replyCandidates = Math.max(rendered?.replies.length ?? 0, comments.length - 1);
   const renderedReplies = rendered?.replies.length ? rendered.replies : undefined;
@@ -911,18 +905,13 @@ async function getNodeSeekRepliesChronological(
   }
   const page = options.page || 1;
   const limit = options.limit || 30;
-  const { pageDocument, postData, rendered, resolvedPage } = await fetchTopicPageData(id, page, requestOptions);
-  const isAdmin = isRecord(pageDocument.embedded?.user) && optionalBoolean(pageDocument.embedded.user.isAdmin) === true;
+  const { postData, isAdmin, pages, rendered, resolvedPage } = await fetchTopicPageData(id, page, requestOptions);
   const lockedForEdit = Boolean(postData && optionalBoolean(postData.locked) === true && !isAdmin);
   const hasOffset = typeof options.offset === 'number' && options.offset >= 0;
   const offset = hasOffset ? (options.offset as number) : 0;
   const floorOffset = hasOffset ? offset : (page - 1) * NODESEEK_FLOORS_PER_PAGE;
-  const originLastPage = Math.max(
-    page,
-    lastNodeSeekPostPage(pageDocument, id, page),
-    postData ? nodeSeekEmbeddedPostPageCount(postData) || page : page
-  );
-  const originNextPage = nextNodeSeekPostPage(pageDocument, id, page) || (page < originLastPage ? page + 1 : null);
+  const originLastPage = Math.max(pages.lastPage, postData ? nodeSeekEmbeddedPostPageCount(postData) || page : page);
+  const originNextPage = pages.nextPage || (page < originLastPage ? page + 1 : null);
   const renderedRows = rendered && (rendered.replies.length || !postData) ? rendered.replies : undefined;
   if (!renderedRows && !postData) throw new Error('NodeSeek 主题解析失败');
   const comments = postData ? arrayField(postData.comments) : [];

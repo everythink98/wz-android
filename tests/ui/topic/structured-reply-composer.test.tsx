@@ -21,6 +21,8 @@ import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
 import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { act, fireEvent, render, waitFor } from '../render';
+import { actResolveAndWait } from '../../helpers/actAndWait';
+import { nonEmptyRichSnapshot } from './replySnapshot';
 
 function composerProps(presentation: ComponentProps<typeof StructuredReplyComposer>['presentation'] = 'sheet') {
   return { actionBusy: false, pendingNodeSeekPolls: [], presentation, visible: true, onSnapshot: jest.fn() };
@@ -28,6 +30,42 @@ function composerProps(presentation: ComponentProps<typeof StructuredReplyCompos
 
 function message(type: string, payload: unknown) {
   return { nativeEvent: { data: JSON.stringify({ type, payload }) } };
+}
+
+type EditorWebView = Parameters<typeof fireEvent>[0];
+
+function sendEditorMessage(webView: EditorWebView, type: string, payload: unknown) {
+  return fireEvent(webView, 'message', message(type, payload));
+}
+
+function sendUploadRequest(
+  webView: EditorWebView,
+  requestId: string,
+  action: 'upload-image' | 'upload-video',
+  uploadId: string
+) {
+  return sendEditorMessage(webView, 'REQUEST_HOST_ACTION', {
+    requestId,
+    action,
+    data: { uploadId, documentEpoch: 0 }
+  });
+}
+
+function sendUploadResult(
+  webView: EditorWebView,
+  command: 'begin-image-upload' | 'finish-image-upload',
+  uploadId: string,
+  documentEpoch: number,
+  accepted = true
+) {
+  return sendEditorMessage(webView, 'UPLOAD_COMMAND_RESULT', { command, uploadId, documentEpoch, accepted });
+}
+
+function sendNonEmptyState(
+  webView: EditorWebView,
+  { revision, mode, canUndo }: { revision: number; mode: 'rich' | 'source'; canUndo: boolean }
+) {
+  return sendEditorMessage(webView, 'STATE_CHANGED', { revision, mode, isEmpty: false, canUndo, canRedo: false });
 }
 
 afterEach(() => setDiagnosticWriter(null));
@@ -47,16 +85,12 @@ describe('StructuredReplyComposer', () => {
       />
     );
     const web = view.getByTestId('structured-composer-webview');
-    await fireEvent(web, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
-    await fireEvent(
-      web,
-      'message',
-      message('REQUEST_HOST_ACTION', {
-        action: 'load-linuxdo-templates',
-        requestId: 'long-error',
-        documentEpoch: 0
-      })
-    );
+    await sendEditorMessage(web, 'READY', { documentEpoch: 0, revision: 0 });
+    await sendEditorMessage(web, 'REQUEST_HOST_ACTION', {
+      action: 'load-linuxdo-templates',
+      requestId: 'long-error',
+      documentEpoch: 0
+    });
     await waitFor(() =>
       expect(composerHostMessages(view)).toContainEqual({
         type: 'COMMAND',
@@ -77,7 +111,7 @@ describe('StructuredReplyComposer', () => {
     const view = await render(tree(''));
     const web = view.getByTestId('structured-composer-webview');
     expect(web.props.source.html.includes('<div id="root" data-site="yaohuo">')).toBe(true);
-    await fireEvent(web, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+    await sendEditorMessage(web, 'READY', { documentEpoch: 0, revision: 0 });
     await view.rerender(tree('淡定.gif'));
     await view.rerender(tree(''));
     expect(view.getByTestId('structured-composer-webview')).toBe(web);
@@ -103,7 +137,7 @@ describe('StructuredReplyComposer', () => {
     );
     const view = await render(tree('', firstReplacement));
     const web = view.getByTestId('structured-composer-webview');
-    await fireEvent(web, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+    await sendEditorMessage(web, 'READY', { documentEpoch: 0, revision: 0 });
     expect(composerHostMessages(view).filter((entry) => entry.type === 'SET_YAOHUO_FACE')).toEqual([]);
 
     await view.rerender(tree('', secondReplacement));
@@ -113,8 +147,8 @@ describe('StructuredReplyComposer', () => {
     await view.rerender(tree('淡定.gif', secondReplacement));
     expect(composerHostMessages(view).filter((entry) => entry.type === 'SET_YAOHUO_FACE')).toEqual([]);
 
-    await fireEvent(web, 'message', message('READY', { documentEpoch: 1, revision: 0 }));
-    await fireEvent(web, 'message', message('READY', { documentEpoch: 1, revision: 0 }));
+    await sendEditorMessage(web, 'READY', { documentEpoch: 1, revision: 0 });
+    await sendEditorMessage(web, 'READY', { documentEpoch: 1, revision: 0 });
     expect(firstReplacement.onReady).toHaveBeenCalledTimes(1);
     expect(secondReplacement.onReady).toHaveBeenCalledTimes(1);
     expect(composerHostMessages(view).filter((entry) => entry.type === 'SET_YAOHUO_FACE')).toEqual([
@@ -162,26 +196,14 @@ describe('StructuredReplyComposer', () => {
     const web = view.getByTestId('structured-composer-webview');
     try {
       expect(view.getByText(UNKNOWN_UPLOAD_MESSAGE).props.numberOfLines).toBeUndefined();
-      await fireEvent(web, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
-      await fireEvent(
-        web,
-        'message',
-        message('REQUEST_HOST_ACTION', {
-          requestId: 'progress',
-          action: 'upload-image',
-          data: { uploadId: 'anchor', documentEpoch: 0 }
-        })
-      );
-      await fireEvent(
-        web,
-        'message',
-        message('UPLOAD_COMMAND_RESULT', {
-          command: 'begin-image-upload',
-          documentEpoch: 0,
-          uploadId: 'anchor',
-          accepted: true
-        })
-      );
+      await sendEditorMessage(web, 'READY', { documentEpoch: 0, revision: 0 });
+      await sendUploadRequest(web, 'progress', 'upload-image', 'anchor');
+      await sendEditorMessage(web, 'UPLOAD_COMMAND_RESULT', {
+        command: 'begin-image-upload',
+        documentEpoch: 0,
+        uploadId: 'anchor',
+        accepted: true
+      });
       const inline = intent.kind === 'reply';
       expect(
         composerHostMessages(view).filter((m) => m.type === 'COMMAND' && m.payload.name === 'upload-feedback')
@@ -214,20 +236,16 @@ describe('StructuredReplyComposer', () => {
     const view = await render(tree());
     const web = view.getByTestId('structured-composer-webview');
     try {
-      await fireEvent(web, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+      await sendEditorMessage(web, 'READY', { documentEpoch: 0, revision: 0 });
       for (const [action, data] of [
         ['load-yaohuo-emoji', 'cute'],
         ['load-yaohuo-mentions', 'alice']
       ]) {
-        await fireEvent(
-          web,
-          'message',
-          message('REQUEST_HOST_ACTION', { requestId: action, documentEpoch: 0, action, data })
-        );
+        await sendEditorMessage(web, 'REQUEST_HOST_ACTION', { requestId: action, documentEpoch: 0, action, data });
       }
       expect(load.mock.calls[0]?.[1]?.aborted).toBe(true);
       expect(load.mock.calls[1]?.[1]?.aborted).toBe(false);
-      await fireEvent(web, 'message', message('PANEL_CHANGED', { documentEpoch: 0, open: false }));
+      await sendEditorMessage(web, 'PANEL_CHANGED', { documentEpoch: 0, open: false });
       expect(load.mock.calls[1]?.[1]?.aborted).toBe(true);
       await act(() => pending.resolve([]));
       const replies = composerHostMessages(view).flatMap((message) =>
@@ -235,16 +253,12 @@ describe('StructuredReplyComposer', () => {
       );
       expect(replies.map(({ error }) => error)).toEqual(['面板已关闭', '面板已关闭']);
       await view.rerender(tree(true));
-      await fireEvent(
-        web,
-        'message',
-        message('REQUEST_HOST_ACTION', {
-          requestId: 'recent',
-          documentEpoch: 0,
-          action: 'load-yaohuo-emoji',
-          data: 'recent'
-        })
-      );
+      await sendEditorMessage(web, 'REQUEST_HOST_ACTION', {
+        requestId: 'recent',
+        documentEpoch: 0,
+        action: 'load-yaohuo-emoji',
+        data: 'recent'
+      });
       await waitFor(() =>
         expect(composerHostMessages(view)).toContainEqual({
           type: 'COMMAND',
@@ -293,23 +307,15 @@ describe('StructuredReplyComposer', () => {
         const init = () => composerHostMessages(view).filter((entry) => entry.type === 'INIT');
         const first = init().at(-1)!;
         expect(first.payload.mode).toBe('source');
-        await fireEvent(
-          webView,
-          'message',
-          message('READY', { documentEpoch: first.payload.documentEpoch, revision: 0 })
-        );
+        await sendEditorMessage(webView, 'READY', { documentEpoch: first.payload.documentEpoch, revision: 0 });
         await view.rerender(tree('linuxdo'));
         expect(init().filter((entry) => entry.payload.site === 'linuxdo')).toHaveLength(0);
-        await fireEvent(
-          webView,
-          'message',
-          message('REQUEST_HOST_ACTION', {
-            documentEpoch: first.payload.documentEpoch,
-            action: 'use-linuxdo-template',
-            requestId: 'waiting',
-            data: { id: 'old' }
-          })
-        );
+        await sendEditorMessage(webView, 'REQUEST_HOST_ACTION', {
+          documentEpoch: first.payload.documentEpoch,
+          action: 'use-linuxdo-template',
+          requestId: 'waiting',
+          data: { id: 'old' }
+        });
         expect(used).not.toHaveBeenCalled();
         await act(() => {
           if (outcome === 'loaded') resolvePreference('rich');
@@ -339,19 +345,15 @@ describe('StructuredReplyComposer', () => {
       );
       const webView = view.getByTestId('structured-composer-webview');
       await fireEvent(webView, 'loadEnd');
-      await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
-      await fireEvent(
-        webView,
-        'message',
-        message('STATE_CHANGED', {
-          documentEpoch: 0,
-          revision: 1,
-          mode: 'source',
-          isEmpty: false,
-          canUndo: true,
-          canRedo: false
-        })
-      );
+      await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
+      await sendEditorMessage(webView, 'STATE_CHANGED', {
+        documentEpoch: 0,
+        revision: 1,
+        mode: 'source',
+        isEmpty: false,
+        canUndo: true,
+        canRedo: false
+      });
       expect(write).toHaveBeenCalledWith('wz:composer:mode:linuxdo', 'source');
       expect(view.getByRole('tab', { name: '源码', selected: true })).toBeTruthy();
     } finally {
@@ -372,7 +374,7 @@ describe('StructuredReplyComposer', () => {
     );
     const webView = view.getByTestId('structured-composer-webview');
     await fireEvent(webView, 'loadEnd');
-    await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+    await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
     jest.useFakeTimers();
     const clock = jest.spyOn(Date, 'now').mockReturnValue(1000);
     const random = jest.spyOn(Math, 'random').mockReturnValue(0.5);
@@ -383,22 +385,11 @@ describe('StructuredReplyComposer', () => {
         .map((entry) => entry.payload.requestId);
       expect(ids).toHaveLength(2);
       for (const index of [1, 0]) {
-        await fireEvent(
-          webView,
-          'message',
-          message('SNAPSHOT', {
-            documentEpoch: 0,
-            requestId: ids[index],
-            snapshot: {
-              revision: 1,
-              markdown: '快照',
-              mode: 'rich',
-              isEmpty: false,
-              validationIssues: [],
-              pendingNodeSeekPolls: []
-            }
-          })
-        );
+        await sendEditorMessage(webView, 'SNAPSHOT', {
+          documentEpoch: 0,
+          requestId: ids[index],
+          snapshot: nonEmptyRichSnapshot(1, '快照')
+        });
       }
       await act(() => jest.advanceTimersByTime(2000));
       expect((await results).map((result) => result.status)).toEqual(['fulfilled', 'fulfilled']);
@@ -424,26 +415,22 @@ describe('StructuredReplyComposer', () => {
     const view = await render(tree('1'));
     const webView = view.getByTestId('structured-composer-webview');
     await fireEvent(webView, 'loadEnd');
-    await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+    await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
     await view.rerender(tree('2'));
     const epoch = composerHostMessages(view).findLast((entry) => entry.type === 'INIT')!.payload.documentEpoch;
     expect(epoch).toBeGreaterThan(0);
-    await fireEvent(webView, 'message', message('READY', { documentEpoch: epoch, revision: 0 }));
+    await sendEditorMessage(webView, 'READY', { documentEpoch: epoch, revision: 0 });
     const action = { action: 'use-linuxdo-template', data: { id: 'template' }, requestId: 'from-first' };
     const error = { code: 'template-usage-failed', message: '旧文档模板失败', revision: 0 };
     // The first document also accepts the original wire format with no explicit epoch.
-    await fireEvent(webView, 'message', message('REQUEST_HOST_ACTION', action));
-    await fireEvent(webView, 'message', message('ERROR', error));
-    await fireEvent(webView, 'message', message('REQUEST_HOST_ACTION', { ...action, documentEpoch: 0 }));
-    await fireEvent(webView, 'message', message('ERROR', { ...error, documentEpoch: 0 }));
+    await sendEditorMessage(webView, 'REQUEST_HOST_ACTION', action);
+    await sendEditorMessage(webView, 'ERROR', error);
+    await sendEditorMessage(webView, 'REQUEST_HOST_ACTION', { ...action, documentEpoch: 0 });
+    await sendEditorMessage(webView, 'ERROR', { ...error, documentEpoch: 0 });
     expect(used).not.toHaveBeenCalled();
     expect(view.queryByText(error.message)).toBeNull();
-    await fireEvent(
-      webView,
-      'message',
-      message('REQUEST_HOST_ACTION', { ...action, requestId: 'current', documentEpoch: epoch })
-    );
-    await fireEvent(webView, 'message', message('ERROR', { ...error, documentEpoch: epoch }));
+    await sendEditorMessage(webView, 'REQUEST_HOST_ACTION', { ...action, requestId: 'current', documentEpoch: epoch });
+    await sendEditorMessage(webView, 'ERROR', { ...error, documentEpoch: epoch });
     expect(used).toHaveBeenCalledTimes(1);
     expect(used).toHaveBeenCalledWith('template');
     expect(view.getByText(error.message)).toBeTruthy();
@@ -468,13 +455,13 @@ describe('StructuredReplyComposer', () => {
     const web = view.getByTestId('structured-composer-webview');
     expect(editRecoveryRef.current).toBeNull();
     await fireEvent(web, 'loadEnd');
-    await fireEvent(web, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+    await sendEditorMessage(web, 'READY', { documentEpoch: 0, revision: 0 });
     const pending = editRecoveryRef.current!();
     const { requestId, documentEpoch } = composerHostMessages(view).findLast(
       (entry) => entry.type === 'REQUEST_EDIT_RECOVERY'
     )!.payload;
     const reply = (id: string, epoch: number, index: number, last: boolean, text: string) =>
-      fireEvent(web, 'message', message('EDIT_RECOVERY', { requestId: id, documentEpoch: epoch, index, last, text }));
+      sendEditorMessage(web, 'EDIT_RECOVERY', { requestId: id, documentEpoch: epoch, index, last, text });
     await reply(requestId, documentEpoch + 1, 0, true, '其他文档');
     await reply('different', documentEpoch, 0, true, '其他请求');
     await reply(requestId, documentEpoch, 0, false, '最新');
@@ -515,7 +502,7 @@ describe('StructuredReplyComposer', () => {
     const view = await render(tree('42'));
     const webView = view.getByTestId('structured-composer-webview');
     await fireEvent(webView, 'loadEnd');
-    await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+    await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
     await view.rerender(tree('84'));
     await view.rerender(tree());
 
@@ -542,7 +529,7 @@ describe('StructuredReplyComposer', () => {
       const view = await render(<StructuredReplyComposer {...props} ref={ref} />);
       const webView = view.getByTestId('structured-composer-webview');
       await fireEvent(webView, 'loadEnd');
-      await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+      await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
       await view.rerender(
         <StructuredReplyComposer
           {...props}
@@ -555,31 +542,20 @@ describe('StructuredReplyComposer', () => {
       expect(epoch).toBeGreaterThan(0);
       expect(view.queryByText('编辑器初始化中')).toBeNull();
       await expect(ref.current!.requestSnapshot()).rejects.toThrow('尚未就绪');
-      await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+      await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
       await expect(ref.current!.requestSnapshot()).rejects.toThrow('尚未就绪');
       await act(() => jest.advanceTimersByTime(1501));
       expect(view.getByText('编辑器启动超时，可重载后继续')).toBeTruthy();
       expect(view.queryByText('编辑器初始化中')).toBeNull();
-      await fireEvent(webView, 'message', message('READY', { documentEpoch: epoch, revision: 0 }));
+      await sendEditorMessage(webView, 'READY', { documentEpoch: epoch, revision: 0 });
       expect(view.queryByText('编辑器启动超时，可重载后继续')).toBeNull();
       const snapshot = ref.current!.requestSnapshot();
       const request = composerHostMessages(view).findLast((entry) => entry.type === 'REQUEST_SNAPSHOT')!;
-      await fireEvent(
-        webView,
-        'message',
-        message('SNAPSHOT', {
-          documentEpoch: epoch,
-          requestId: request.payload.requestId,
-          snapshot: {
-            revision: 0,
-            markdown: '新正文',
-            mode: 'rich',
-            isEmpty: false,
-            validationIssues: [],
-            pendingNodeSeekPolls: []
-          }
-        })
-      );
+      await sendEditorMessage(webView, 'SNAPSHOT', {
+        documentEpoch: epoch,
+        requestId: request.payload.requestId,
+        snapshot: nonEmptyRichSnapshot(0, '新正文')
+      });
       await expect(snapshot).resolves.toMatchObject({ markdown: '新正文' });
     } finally {
       jest.useRealTimers();
@@ -627,7 +603,7 @@ describe('StructuredReplyComposer', () => {
         expect(view.getByTestId('structured-composer-webview')).toBe(webView);
         await act(() => jest.advanceTimersByTime(501));
         expect(view.getByText('编辑器启动超时，可重载后继续')).toBeTruthy();
-        await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+        await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
         expect(view.queryByText('编辑器启动超时，可重载后继续')).toBeNull();
         expect(webView.props.source.html).toContain('保留本机草稿');
         await view.unmount();
@@ -649,7 +625,7 @@ describe('StructuredReplyComposer', () => {
       />
     );
     const webView = view.getByTestId('structured-composer-webview');
-    await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+    await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
     let settled = false;
     const requested = ref.current!.requestSnapshot().catch((error: Error) => {
       settled = true;
@@ -658,30 +634,22 @@ describe('StructuredReplyComposer', () => {
     const sent = webView.props.postMessageMock.mock.calls
       .map(([raw]: [string]) => JSON.parse(raw))
       .findLast((event: { type: string }) => event.type === 'REQUEST_SNAPSHOT');
-    await fireEvent(
-      webView,
-      'message',
-      message('ERROR', {
-        documentEpoch: 0,
-        requestId: 'expired-request',
-        revision: 9,
-        code: 'too-long',
-        message: '迟到错误'
-      })
-    );
+    await sendEditorMessage(webView, 'ERROR', {
+      documentEpoch: 0,
+      requestId: 'expired-request',
+      revision: 9,
+      code: 'too-long',
+      message: '迟到错误'
+    });
     expect(settled).toBe(false);
     expect(view.queryByText('迟到错误')).toBeNull();
-    await fireEvent(
-      webView,
-      'message',
-      message('ERROR', {
-        documentEpoch: 0,
-        requestId: sent.payload.requestId,
-        revision: 1,
-        code: 'too-long',
-        message: '正文超过允许长度'
-      })
-    );
+    await sendEditorMessage(webView, 'ERROR', {
+      documentEpoch: 0,
+      requestId: sent.payload.requestId,
+      revision: 1,
+      code: 'too-long',
+      message: '正文超过允许长度'
+    });
     expect(settled).toBe(true);
     expect(await requested).toBe('正文超过允许长度');
   });
@@ -700,7 +668,7 @@ describe('StructuredReplyComposer', () => {
       };
       const view = await render(<StructuredReplyComposer {...props} />);
       const webView = view.getByTestId('structured-composer-webview');
-      await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+      await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
       const results = () =>
         webView.props.postMessageMock.mock.calls
           .map(([raw]: [string]) => JSON.parse(raw))
@@ -708,11 +676,11 @@ describe('StructuredReplyComposer', () => {
             (event: { payload?: { name?: string; requestId?: string } }) =>
               event.payload?.name === 'host-action-result' && event.payload.requestId === 'panel-1'
           );
-      await fireEvent(
-        webView,
-        'message',
-        message('REQUEST_HOST_ACTION', { requestId: 'panel-1', action: 'prepare-panel', documentEpoch: 0 })
-      );
+      await sendEditorMessage(webView, 'REQUEST_HOST_ACTION', {
+        requestId: 'panel-1',
+        action: 'prepare-panel',
+        documentEpoch: 0
+      });
       if (outcome !== 'missing-handoff') {
         expect(awaitKeyboardSettled).toHaveBeenCalledTimes(1);
         expect(results()).toHaveLength(0);
@@ -747,13 +715,9 @@ describe('StructuredReplyComposer', () => {
       />
     );
     const webView = view.getByTestId('structured-composer-webview');
-    await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+    await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
     const request = async (requestId: string, fields: object) => {
-      await fireEvent(
-        webView,
-        'message',
-        message('REQUEST_HOST_ACTION', { requestId, action: 'prepare-panel', ...fields })
-      );
+      await sendEditorMessage(webView, 'REQUEST_HOST_ACTION', { requestId, action: 'prepare-panel', ...fields });
       for (const event of composerHostMessages(view)) {
         if (
           event.type === 'COMMAND' &&
@@ -788,29 +752,18 @@ describe('StructuredReplyComposer', () => {
     };
     const view = await render(<StructuredReplyComposer {...props} onSubmit={oldSubmit} />);
     const webView = view.getByTestId('structured-composer-webview');
-    await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+    await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
     await fireEvent.press(view.getByLabelText('发送回复'));
     const request = composerHostMessages(view).findLast((entry) => entry.type === 'REQUEST_SNAPSHOT');
     if (!request) throw new Error('Expected a submission snapshot request');
     await view.rerender(
       <StructuredReplyComposer {...props} intent={{ ...props.intent, replyTo: { floor: 2 } }} onSubmit={newSubmit} />
     );
-    await fireEvent(
-      webView,
-      'message',
-      message('SNAPSHOT', {
-        requestId: request.payload.requestId,
-        documentEpoch: 0,
-        snapshot: {
-          revision: 1,
-          markdown: '待发送正文',
-          mode: 'rich',
-          isEmpty: false,
-          validationIssues: [],
-          pendingNodeSeekPolls: []
-        }
-      })
-    );
+    await sendEditorMessage(webView, 'SNAPSHOT', {
+      requestId: request.payload.requestId,
+      documentEpoch: 0,
+      snapshot: nonEmptyRichSnapshot(1, '待发送正文')
+    });
     expect(oldSubmit).not.toHaveBeenCalled();
     expect(newSubmit).not.toHaveBeenCalled();
     await view.unmount();
@@ -829,32 +782,28 @@ describe('StructuredReplyComposer', () => {
 
     async function enableToolbar(view: Awaited<ReturnType<typeof render>>) {
       const webView = view.getByTestId('structured-composer-webview');
-      await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
-      await fireEvent(
-        webView,
-        'message',
-        message('TOOLBAR_STATE', {
-          documentEpoch: 0,
-          state: {
-            mode: 'rich',
-            builder: null,
-            heading: 0,
-            bold: false,
-            italic: false,
-            underline: false,
-            strike: false,
-            code: false,
-            codeBlock: false,
-            blockquote: false,
-            bulletList: false,
-            orderedList: false,
-            taskList: false,
-            table: false,
-            link: false,
-            imageBusy: false
-          }
-        })
-      );
+      await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
+      await sendEditorMessage(webView, 'TOOLBAR_STATE', {
+        documentEpoch: 0,
+        state: {
+          mode: 'rich',
+          builder: null,
+          heading: 0,
+          bold: false,
+          italic: false,
+          underline: false,
+          strike: false,
+          code: false,
+          codeBlock: false,
+          blockquote: false,
+          bulletList: false,
+          orderedList: false,
+          taskList: false,
+          table: false,
+          link: false,
+          imageBusy: false
+        }
+      });
       return webView;
     }
 
@@ -908,15 +857,11 @@ describe('StructuredReplyComposer', () => {
             attachment(press);
             image(press);
           });
-          await fireEvent(
-            webView,
-            'message',
-            message('REQUEST_HOST_ACTION', {
-              requestId: 'queued-media',
-              action,
-              data: { documentEpoch: 0, uploadId: 'queued-upload' }
-            })
-          );
+          await sendEditorMessage(webView, 'REQUEST_HOST_ACTION', {
+            requestId: 'queued-media',
+            action,
+            data: { documentEpoch: 0, uploadId: 'queued-upload' }
+          });
           expect(onPickAttachment).not.toHaveBeenCalled();
           const posted = postedMessages(webView);
           expect(posted).not.toContainEqual({
@@ -940,11 +885,11 @@ describe('StructuredReplyComposer', () => {
             validationIssues: [],
             pendingNodeSeekPolls: []
           };
-          await fireEvent(
-            webView,
-            'message',
-            message('SNAPSHOT', { documentEpoch: 0, requestId: request.payload.requestId, snapshot })
-          );
+          await sendEditorMessage(webView, 'SNAPSHOT', {
+            documentEpoch: 0,
+            requestId: request.payload.requestId,
+            snapshot
+          });
           expect(onSubmit).toHaveBeenCalledTimes(1);
           expect(onSubmit).toHaveBeenCalledWith(snapshot, expect.any(Function));
         } finally {
@@ -982,8 +927,8 @@ describe('StructuredReplyComposer', () => {
       builder: null,
       mode: 'rich'
     };
-    await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
-    await fireEvent(webView, 'message', message('TOOLBAR_STATE', { documentEpoch: 0, state }));
+    await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
+    await sendEditorMessage(webView, 'TOOLBAR_STATE', { documentEpoch: 0, state });
     expect(view.getByTestId('composer-toolbar')).toBeOnTheScreen();
     const focusCalls = webView.props.requestFocusMock.mock.calls.length;
     await fireEvent.press(view.getByLabelText('粗体'));
@@ -995,11 +940,7 @@ describe('StructuredReplyComposer', () => {
     );
     expect(webView.props.requestFocusMock).toHaveBeenCalledTimes(focusCalls);
     expect(view.getByTestId('structured-composer-webview').props.source).toBe(source);
-    await fireEvent(
-      webView,
-      'message',
-      message('TOOLBAR_STATE', { documentEpoch: 99, state: { ...state, imageBusy: true } })
-    );
+    await sendEditorMessage(webView, 'TOOLBAR_STATE', { documentEpoch: 99, state: { ...state, imageBusy: true } });
     expect(view.getByLabelText('图片')).not.toBeDisabled();
     await view.rerender(<StructuredReplyComposer {...props} actionBusy />);
     expect(view.getByLabelText('粗体')).toBeDisabled();
@@ -1026,7 +967,7 @@ describe('StructuredReplyComposer', () => {
     try {
       const webView = view.getByTestId('structured-composer-webview');
       await fireEvent(webView, 'loadEnd');
-      await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+      await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
       const request = message('REQUEST_HOST_ACTION', {
         requestId: 'upload-1',
         action: 'upload-image',
@@ -1056,10 +997,9 @@ describe('StructuredReplyComposer', () => {
     };
     const view = await render(<StructuredReplyComposer {...props} />);
     const webView = view.getByTestId('structured-composer-webview');
-    const returnToBody = async (documentEpoch = 0) =>
-      fireEvent(webView, 'message', message('RETURN_TO_EDITOR', { documentEpoch }));
+    const returnToBody = async (documentEpoch = 0) => sendEditorMessage(webView, 'RETURN_TO_EDITOR', { documentEpoch });
     await returnToBody();
-    await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+    await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
     await returnToBody(99);
     await view.rerender(<StructuredReplyComposer {...props} visible={false} />);
     await returnToBody();
@@ -1088,7 +1028,7 @@ describe('StructuredReplyComposer', () => {
     const postMessage = webView.props.postMessageMock;
     const requestFocus = webView.props.requestFocusMock;
     expect(requestFocus).not.toHaveBeenCalled();
-    await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+    await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
     expect(requestFocus).toHaveBeenCalledTimes(1);
 
     // Preview and submitting change readOnly without requesting focus again.
@@ -1136,27 +1076,16 @@ describe('StructuredReplyComposer', () => {
     const answer = async () => {
       const request = requests().at(-1);
       if (!request || request.type !== 'REQUEST_SNAPSHOT') throw new Error('No current snapshot request');
-      await fireEvent(
-        webView,
-        'message',
-        message('SNAPSHOT', {
-          documentEpoch: 0,
-          requestId: request.payload.requestId,
-          snapshot: {
-            revision: 1,
-            markdown: '正文',
-            mode: 'rich',
-            isEmpty: false,
-            validationIssues: [],
-            pendingNodeSeekPolls: []
-          }
-        })
-      );
+      await sendEditorMessage(webView, 'SNAPSHOT', {
+        documentEpoch: 0,
+        requestId: request.payload.requestId,
+        snapshot: nonEmptyRichSnapshot(1, '正文')
+      });
     };
     let retained: Promise<boolean> | undefined;
     try {
       await fireEvent(webView, 'loadEnd');
-      await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+      await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
       await fireEvent.press(view.getByLabelText('发送回复'));
       await answer();
       await waitFor(() => expect(view.getByLabelText('发送回复').props.accessibilityState.disabled).toBe(false));
@@ -1177,10 +1106,7 @@ describe('StructuredReplyComposer', () => {
       expect(requests()).toHaveLength(before);
       expect(view.getByLabelText('发送回复').props.accessibilityState.disabled).toBe(true);
     } finally {
-      await act(async () => {
-        current.resolve();
-        await retained;
-      });
+      await actResolveAndWait(current, () => retained);
       await view.unmount();
     }
   });
@@ -1204,26 +1130,15 @@ describe('StructuredReplyComposer', () => {
     const messages = () => postedMessages(webView);
     const answer = async (documentEpoch: number, markdown: string) => {
       const request = messages().findLast((entry: { type: string }) => entry.type === 'REQUEST_SNAPSHOT');
-      await fireEvent(
-        webView,
-        'message',
-        message('SNAPSHOT', {
-          documentEpoch,
-          requestId: request.payload.requestId,
-          snapshot: {
-            revision: 1,
-            markdown,
-            mode: 'rich',
-            isEmpty: false,
-            validationIssues: [],
-            pendingNodeSeekPolls: []
-          }
-        })
-      );
+      await sendEditorMessage(webView, 'SNAPSHOT', {
+        documentEpoch,
+        requestId: request.payload.requestId,
+        snapshot: nonEmptyRichSnapshot(1, markdown)
+      });
     };
     try {
       await fireEvent(webView, 'loadEnd');
-      await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+      await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
       await fireEvent.press(view.getByLabelText('发送回复'));
       await answer(0, '原正文');
       expect(onSubmit).toHaveBeenCalledTimes(1);
@@ -1233,7 +1148,7 @@ describe('StructuredReplyComposer', () => {
       );
       const documentEpoch = messages().findLast((entry: { type: string }) => entry.type === 'INIT').payload
         .documentEpoch;
-      await fireEvent(webView, 'message', message('READY', { documentEpoch, revision: 0 }));
+      await sendEditorMessage(webView, 'READY', { documentEpoch, revision: 0 });
       await fireEvent.press(view.getByLabelText('发送回复'));
       await act(async () => previous.reject(new Error('旧提交失败')));
       expect(view.queryByText('旧提交失败')).toBeNull();
@@ -1270,22 +1185,22 @@ describe('StructuredReplyComposer', () => {
       const webView = view.getByTestId('structured-composer-webview');
       const source = webView.props.source;
       const postMessage = webView.props.postMessageMock;
-      await fireEvent(webView, 'message', message('PANEL_CHANGED', { documentEpoch: 0, open: true, layout: 'form' }));
+      await sendEditorMessage(webView, 'PANEL_CHANGED', { documentEpoch: 0, open: true, layout: 'form' });
       expect(onPresentationChange).toHaveBeenLastCalledWith('fullscreen');
       expect(view.queryByTestId('structured-composer-header')).toBeNull();
       expect(view.queryByTestId('structured-composer-footer')).toBeNull();
       await view.rerender(<StructuredReplyComposer {...props} presentation="fullscreen" />);
-      await fireEvent(webView, 'message', message('PANEL_CHANGED', { documentEpoch: 0, open: false }));
+      await sendEditorMessage(webView, 'PANEL_CHANGED', { documentEpoch: 0, open: false });
       expect(onPresentationChange).toHaveBeenLastCalledWith(initialPresentation);
       await view.rerender(<StructuredReplyComposer {...props} presentation={initialPresentation} />);
-      await fireEvent(webView, 'message', message('PANEL_CHANGED', { documentEpoch: 0, open: true, layout: 'form' }));
+      await sendEditorMessage(webView, 'PANEL_CHANGED', { documentEpoch: 0, open: true, layout: 'form' });
       await view.rerender(<StructuredReplyComposer {...props} presentation="fullscreen" />);
       // The native sheet handles Android Back by leaving fullscreen first.
       await view.rerender(<StructuredReplyComposer {...props} presentation="sheet" />);
       expect(webView.props.postMessageMock).toHaveBeenLastCalledWith(
         JSON.stringify({ type: 'COMMAND', payload: { name: 'blur' } })
       );
-      await fireEvent(webView, 'message', message('PANEL_CHANGED', { documentEpoch: 0, open: false }));
+      await sendEditorMessage(webView, 'PANEL_CHANGED', { documentEpoch: 0, open: false });
       expect(onPresentationChange).toHaveBeenLastCalledWith('sheet');
       expect(view.getByTestId('structured-composer-header')).toBeTruthy();
       expect(view.getByTestId('structured-composer-footer')).toBeTruthy();
@@ -1313,16 +1228,12 @@ describe('StructuredReplyComposer', () => {
       );
       const webView = view.getByTestId('structured-composer-webview');
       const source = webView.props.source;
-      await fireEvent(
-        webView,
-        'message',
-        message('PANEL_CHANGED', { documentEpoch: 0, open: true, layout: 'expression' })
-      );
+      await sendEditorMessage(webView, 'PANEL_CHANGED', { documentEpoch: 0, open: true, layout: 'expression' });
       expect(view.getByTestId('structured-composer-header')).toBeTruthy();
       expect(view.queryByTestId('structured-composer-footer')).toBeNull();
       expect(view.queryByLabelText('表情')).toBeNull();
       expect(onPresentationChange).not.toHaveBeenCalled();
-      await fireEvent(webView, 'message', message('PANEL_CHANGED', { documentEpoch: 0, open: false }));
+      await sendEditorMessage(webView, 'PANEL_CHANGED', { documentEpoch: 0, open: false });
       expect(view.getByTestId('structured-composer-footer')).toBeTruthy();
       expect(view.getByLabelText('表情')).toBeTruthy();
       expect(webView.props.source).toBe(source);
@@ -1349,7 +1260,7 @@ describe('StructuredReplyComposer', () => {
       expect.objectContaining({ payload: expect.objectContaining({ documentEpoch: 0, markdown: content }) })
     );
     expect(serialized).not.toContain('<');
-    await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+    await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
     await fireEvent(webView, 'loadEnd');
     expect(inits()).toHaveLength(0);
     await view.rerender(<StructuredReplyComposer {...props} content="后续修改" />);
@@ -1368,14 +1279,14 @@ describe('StructuredReplyComposer', () => {
     };
     const view = await render(<StructuredReplyComposer {...props} ref={ref} content="打开时的正文" />);
     const first = view.getByTestId('structured-composer-webview');
-    await fireEvent(first, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+    await sendEditorMessage(first, 'READY', { documentEpoch: 0, revision: 0 });
     await view.rerender(<StructuredReplyComposer {...props} ref={ref} content="最新的正文" />);
-    await fireEvent(first, 'message', message('READY', { documentEpoch: 1, revision: 0 }));
+    await sendEditorMessage(first, 'READY', { documentEpoch: 1, revision: 0 });
     await fireEvent(first, 'renderProcessGone');
     await fireEvent.press(view.getByText('重载编辑器'));
     const reloaded = view.getByTestId('structured-composer-webview');
     expect(reloaded.props.source.html).not.toContain('id="composer-initial-document"');
-    await fireEvent(reloaded, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+    await sendEditorMessage(reloaded, 'READY', { documentEpoch: 0, revision: 0 });
     await expect(ref.current!.requestSnapshot()).rejects.toThrow('尚未就绪');
     await fireEvent(reloaded, 'loadEnd');
     const init = reloaded.props.postMessageMock.mock.calls
@@ -1396,37 +1307,22 @@ describe('StructuredReplyComposer', () => {
     const view = await render(<StructuredReplyComposer ref={ref} {...props} />);
     const webView = view.getByTestId('structured-composer-webview');
     await fireEvent(webView, 'loadEnd');
-    await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+    await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
     const messages = () => postedMessages(webView);
     const acknowledge = async (markdown = props.content) => {
       const command = messages().at(-1).payload;
-      await fireEvent(
-        webView,
-        'message',
-        message('UPLOAD_COMMAND_RESULT', {
-          uploadId: command.uploadId,
-          documentEpoch: command.documentEpoch,
-          command: command.name,
-          accepted: true
-        })
-      );
+      await sendEditorMessage(webView, 'UPLOAD_COMMAND_RESULT', {
+        uploadId: command.uploadId,
+        documentEpoch: command.documentEpoch,
+        command: command.name,
+        accepted: true
+      });
       const request = messages().findLast((entry: { type: string }) => entry.type === 'REQUEST_SNAPSHOT');
-      await fireEvent(
-        webView,
-        'message',
-        message('SNAPSHOT', {
-          documentEpoch: 0,
-          requestId: request.payload.requestId,
-          snapshot: {
-            revision: 1,
-            markdown,
-            mode: 'rich',
-            isEmpty: false,
-            validationIssues: [],
-            pendingNodeSeekPolls: []
-          }
-        })
-      );
+      await sendEditorMessage(webView, 'SNAPSHOT', {
+        documentEpoch: 0,
+        requestId: request.payload.requestId,
+        snapshot: nonEmptyRichSnapshot(1, markdown)
+      });
     };
     let pending!: Promise<string>;
     let settled = false;
@@ -1461,16 +1357,12 @@ describe('StructuredReplyComposer', () => {
     });
     const rejected = expect(pending).rejects.toThrow('编辑器未接受上传位置');
     const refusedCommand = messages().at(-1).payload;
-    await fireEvent(
-      webView,
-      'message',
-      message('UPLOAD_COMMAND_RESULT', {
-        uploadId: refusedCommand.uploadId,
-        documentEpoch: 0,
-        command: 'begin-image-upload',
-        accepted: false
-      })
-    );
+    await sendEditorMessage(webView, 'UPLOAD_COMMAND_RESULT', {
+      uploadId: refusedCommand.uploadId,
+      documentEpoch: 0,
+      command: 'begin-image-upload',
+      accepted: false
+    });
     await rejected;
     expect(messages().at(-1).payload).toEqual({
       name: 'finish-image-upload',
@@ -1512,26 +1404,9 @@ describe('StructuredReplyComposer', () => {
       const view = await render(tree(false));
       const webView = view.getByTestId('structured-composer-webview');
       await fireEvent(webView, 'loadEnd');
-      await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
-      await fireEvent(
-        webView,
-        'message',
-        message('REQUEST_HOST_ACTION', {
-          requestId: 'file-chooser',
-          action: 'upload-image',
-          data: { uploadId: 'live-anchor', documentEpoch: 0 }
-        })
-      );
-      await fireEvent(
-        webView,
-        'message',
-        message('UPLOAD_COMMAND_RESULT', {
-          command: 'begin-image-upload',
-          uploadId: 'live-anchor',
-          documentEpoch: 0,
-          accepted: true
-        })
-      );
+      await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
+      await sendUploadRequest(webView, 'file-chooser', 'upload-image', 'live-anchor');
+      await sendUploadResult(webView, 'begin-image-upload', 'live-anchor', 0);
       await waitFor(() => expect(onUploadImage).toHaveBeenCalledTimes(1));
       await view.rerender(tree(true));
       const feedback = postedMessages(webView).findLast(
@@ -1541,25 +1416,17 @@ describe('StructuredReplyComposer', () => {
       expect(view.queryByLabelText('上传进度')).toBeNull();
       expect(view.queryByLabelText('取消上传')).toBeNull();
       expect(view.getByLabelText('发送回复').props.accessibilityState.busy).toBe(false);
-      await fireEvent(
-        webView,
-        'message',
-        message('REQUEST_HOST_ACTION', {
-          requestId: 'stale-cancel',
-          action: 'cancel-upload',
-          data: { uploadId: 'old-anchor' }
-        })
-      );
+      await sendEditorMessage(webView, 'REQUEST_HOST_ACTION', {
+        requestId: 'stale-cancel',
+        action: 'cancel-upload',
+        data: { uploadId: 'old-anchor' }
+      });
       expect(onCancelUpload).not.toHaveBeenCalled();
-      await fireEvent(
-        webView,
-        'message',
-        message('REQUEST_HOST_ACTION', {
-          requestId: 'cancel',
-          action: 'cancel-upload',
-          data: { uploadId: 'live-anchor' }
-        })
-      );
+      await sendEditorMessage(webView, 'REQUEST_HOST_ACTION', {
+        requestId: 'cancel',
+        action: 'cancel-upload',
+        data: { uploadId: 'live-anchor' }
+      });
       expect(onCancelUpload).toHaveBeenCalledTimes(1);
       await view.rerender(tree(false));
       await act(() => upload.resolve(undefined));
@@ -1579,19 +1446,15 @@ describe('StructuredReplyComposer', () => {
         />
       );
       const webView = view.getByTestId('structured-composer-webview');
-      await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+      await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
       const messages = () => postedMessages(webView);
       const acknowledge = (command: { uploadId: string; name: string }, accepted = true) =>
-        fireEvent(
-          webView,
-          'message',
-          message('UPLOAD_COMMAND_RESULT', {
-            uploadId: command.uploadId,
-            documentEpoch: 0,
-            command: command.name,
-            accepted
-          })
-        );
+        sendEditorMessage(webView, 'UPLOAD_COMMAND_RESULT', {
+          uploadId: command.uploadId,
+          documentEpoch: 0,
+          command: command.name,
+          accepted
+        });
       const begin = async (beforeAcknowledge?: () => Promise<void>) => {
         let pending!: Promise<string>;
         await act(() => {
@@ -1600,22 +1463,11 @@ describe('StructuredReplyComposer', () => {
         await beforeAcknowledge?.();
         await acknowledge(messages().at(-1).payload);
         const request = messages().findLast((entry: { type: string }) => entry.type === 'REQUEST_SNAPSHOT');
-        await fireEvent(
-          webView,
-          'message',
-          message('SNAPSHOT', {
-            documentEpoch: 0,
-            requestId: request.payload.requestId,
-            snapshot: {
-              revision: 1,
-              markdown: '正文',
-              mode: 'rich',
-              isEmpty: false,
-              validationIssues: [],
-              pendingNodeSeekPolls: []
-            }
-          })
-        );
+        await sendEditorMessage(webView, 'SNAPSHOT', {
+          documentEpoch: 0,
+          requestId: request.payload.requestId,
+          snapshot: nonEmptyRichSnapshot(1, '正文')
+        });
         return pending;
       };
       const id = await begin();
@@ -1669,7 +1521,7 @@ describe('StructuredReplyComposer', () => {
       );
       const webView = view.getByTestId('structured-composer-webview');
       await fireEvent(webView, 'loadEnd');
-      await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+      await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
       const onAppState = jest
         .mocked(AppState.addEventListener)
         .mock.calls.slice(previousSubscriptions)
@@ -1686,20 +1538,13 @@ describe('StructuredReplyComposer', () => {
       await act(() => {
         pending = ref.current!.requestSnapshot();
       });
-      const snapshot = {
-        revision: 1,
-        markdown: '最新正文',
-        mode: 'rich',
-        isEmpty: false,
-        validationIssues: [],
-        pendingNodeSeekPolls: []
-      };
+      const snapshot = nonEmptyRichSnapshot(1, '最新正文');
       for (const request of requests()) {
-        await fireEvent(
-          webView,
-          'message',
-          message('SNAPSHOT', { documentEpoch: 0, requestId: request.payload.requestId, snapshot })
-        );
+        await sendEditorMessage(webView, 'SNAPSHOT', {
+          documentEpoch: 0,
+          requestId: request.payload.requestId,
+          snapshot
+        });
       }
       await expect(pending).resolves.toEqual(snapshot);
     }
@@ -1714,9 +1559,9 @@ describe('StructuredReplyComposer', () => {
     const view = await render(<StructuredReplyComposer {...props} content="模板甲" />);
     const webView = view.getByTestId('structured-composer-webview');
     await fireEvent(webView, 'loadEnd');
-    await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+    await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
     await view.rerender(<StructuredReplyComposer {...props} content="模板乙" />);
-    await fireEvent(webView, 'message', message('READY', { documentEpoch: 1, revision: 0 }));
+    await sendEditorMessage(webView, 'READY', { documentEpoch: 1, revision: 0 });
     await view.rerender(<StructuredReplyComposer {...props} content="模板乙新增要求" />);
     const messages = postedMessages(webView);
     expect(
@@ -1758,16 +1603,12 @@ describe('StructuredReplyComposer', () => {
         payload: expect.objectContaining({ intentKind: 'create-topic', mode: 'source' })
       })
     );
-    await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
-    await fireEvent(webView, 'message', message('PANEL_CHANGED', { documentEpoch: 0, open: true }));
+    await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
+    await sendEditorMessage(webView, 'PANEL_CHANGED', { documentEpoch: 0, open: true });
     expect(props.onPanelChange).toHaveBeenLastCalledWith(true);
-    await fireEvent(webView, 'message', message('PANEL_CHANGED', { documentEpoch: 99, open: false }));
+    await sendEditorMessage(webView, 'PANEL_CHANGED', { documentEpoch: 99, open: false });
     expect(props.onPanelChange).toHaveBeenCalledTimes(1);
-    await fireEvent(
-      webView,
-      'message',
-      message('REQUEST_HOST_ACTION', { requestId: 'preview', action: 'preview-topic' })
-    );
+    await sendEditorMessage(webView, 'REQUEST_HOST_ACTION', { requestId: 'preview', action: 'preview-topic' });
     expect(props.onTogglePreview).toHaveBeenCalledTimes(1);
     let inserted: Promise<void>;
     await act(() => {
@@ -1778,22 +1619,18 @@ describe('StructuredReplyComposer', () => {
       type: 'COMMAND',
       payload: { name: 'insert-markdown', markdown: '[附件](https://example.com/a.pdf)' }
     });
-    await fireEvent(
-      webView,
-      'message',
-      message('SNAPSHOT', {
-        documentEpoch: 0,
-        requestId: request.payload.requestId,
-        snapshot: {
-          revision: 1,
-          markdown: '正文[附件](https://example.com/a.pdf)',
-          mode: 'source',
-          isEmpty: false,
-          validationIssues: [],
-          pendingNodeSeekPolls: []
-        }
-      })
-    );
+    await sendEditorMessage(webView, 'SNAPSHOT', {
+      documentEpoch: 0,
+      requestId: request.payload.requestId,
+      snapshot: {
+        revision: 1,
+        markdown: '正文[附件](https://example.com/a.pdf)',
+        mode: 'source',
+        isEmpty: false,
+        validationIssues: [],
+        pendingNodeSeekPolls: []
+      }
+    });
     await inserted!;
     expect(messages().filter((entry: { type: string }) => entry.type === 'INIT')).toHaveLength(0);
     await view.rerender(<StructuredReplyComposer ref={ref} {...props} readOnly />);
@@ -1824,17 +1661,13 @@ describe('StructuredReplyComposer', () => {
       );
       const webView = view.getByTestId('structured-composer-webview');
       now += 60_000;
-      await fireEvent(webView, 'message', message('READY', { revision: 0 }));
-      await fireEvent(
-        webView,
-        'message',
-        message('STATE_CHANGED', { revision: 1, mode: 'rich', isEmpty: false, canUndo: true, canRedo: false })
-      );
+      await sendEditorMessage(webView, 'READY', { revision: 0 });
+      await sendNonEmptyState(webView, { revision: 1, mode: 'rich', canUndo: true });
       expect(userPresent()).toBe(false);
-      await fireEvent(webView, 'message', message('USER_INTERACTION', {}));
+      await sendEditorMessage(webView, 'USER_INTERACTION', {});
       expect(userPresent()).toBe(true);
       now += 60_000;
-      await fireEvent(webView, 'message', message('USER_INTERACTION', { text: 'must-not-cross' }));
+      await sendEditorMessage(webView, 'USER_INTERACTION', { text: 'must-not-cross' });
       expect(userPresent()).toBe(false);
     } finally {
       clock.mockRestore();
@@ -1862,7 +1695,7 @@ describe('StructuredReplyComposer', () => {
     );
     const webView = view.getByTestId('structured-composer-webview');
     await fireEvent(webView, 'loadEnd');
-    await fireEvent(webView, 'message', message('READY', { revision: 0 }));
+    await sendEditorMessage(webView, 'READY', { revision: 0 });
     await act(async () => {
       await ref.current!.requestSnapshot().catch(() => undefined);
     });
@@ -1928,8 +1761,8 @@ describe('StructuredReplyComposer', () => {
     );
     const webView = view.getByTestId('structured-composer-webview');
     await fireEvent(webView, 'loadEnd');
-    await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
-    await fireEvent(webView, 'message', message('PANEL_CHANGED', { documentEpoch: 0, open: true, layout: 'form' }));
+    await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
+    await sendEditorMessage(webView, 'PANEL_CHANGED', { documentEpoch: 0, open: true, layout: 'form' });
     expect(view.queryByTestId('structured-composer-header')).toBeNull();
 
     const pending = ref.current!.requestSnapshot().catch((error: Error) => error.message);
@@ -1951,22 +1784,18 @@ describe('StructuredReplyComposer', () => {
     const view = await render(tree('old-topic'));
     const first = view.getByTestId('structured-composer-webview');
     await fireEvent(first, 'loadEnd');
-    await fireEvent(first, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
-    await fireEvent(
-      first,
-      'message',
-      message('SNAPSHOT', {
-        documentEpoch: 0,
-        snapshot: {
-          revision: 1,
-          markdown: '只属于旧帖的编辑内容',
-          mode: 'source',
-          isEmpty: false,
-          validationIssues: [],
-          pendingNodeSeekPolls: []
-        }
-      })
-    );
+    await sendEditorMessage(first, 'READY', { documentEpoch: 0, revision: 0 });
+    await sendEditorMessage(first, 'SNAPSHOT', {
+      documentEpoch: 0,
+      snapshot: {
+        revision: 1,
+        markdown: '只属于旧帖的编辑内容',
+        mode: 'source',
+        isEmpty: false,
+        validationIssues: [],
+        pendingNodeSeekPolls: []
+      }
+    });
     await fireEvent(first, 'renderProcessGone', { nativeEvent: { didCrash: true } });
     await view.rerender(tree('new-topic'));
     await fireEvent.press(view.getByRole('button', { name: '重载编辑器' }));
@@ -1987,7 +1816,7 @@ describe('StructuredReplyComposer', () => {
     );
     const first = view.getByTestId('structured-composer-webview');
     await fireEvent(first, 'loadEnd');
-    await fireEvent(first, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+    await sendEditorMessage(first, 'READY', { documentEpoch: 0, revision: 0 });
     const poll = {
       localId: 'polltest01',
       fingerprint: 'ab0123456789cdef',
@@ -1997,21 +1826,17 @@ describe('StructuredReplyComposer', () => {
       isPublic: true
     };
     const markdown = '<!-- wz:nodeseek-poll:polltest01 -->';
-    await fireEvent(
-      first,
-      'message',
-      message('SNAPSHOT', {
-        documentEpoch: 0,
-        snapshot: {
-          markdown,
-          revision: 1,
-          mode: 'source',
-          isEmpty: false,
-          validationIssues: [],
-          pendingNodeSeekPolls: [poll]
-        }
-      })
-    );
+    await sendEditorMessage(first, 'SNAPSHOT', {
+      documentEpoch: 0,
+      snapshot: {
+        markdown,
+        revision: 1,
+        mode: 'source',
+        isEmpty: false,
+        validationIssues: [],
+        pendingNodeSeekPolls: [poll]
+      }
+    });
     await fireEvent(first, 'renderProcessGone', { nativeEvent: { didCrash: true } });
     await fireEvent.press(view.getByRole('button', { name: '重载编辑器' }));
     const next = view.getByTestId('structured-composer-webview');
@@ -2040,11 +1865,12 @@ describe('StructuredReplyComposer', () => {
     const webView = view.getByTestId('structured-composer-webview');
     await fireEvent(webView, 'loadEnd');
     const { documentEpoch } = composerHostMessages(view).findLast((entry) => entry.type === 'INIT')!.payload;
-    await fireEvent(
-      webView,
-      'message',
-      message('ERROR', { documentEpoch, code: 'markdown-parse-failed', message: 'private draft', revision: 0 })
-    );
+    await sendEditorMessage(webView, 'ERROR', {
+      documentEpoch,
+      code: 'markdown-parse-failed',
+      message: 'private draft',
+      revision: 0
+    });
     await fireEvent(webView, 'renderProcessGone', { nativeEvent: { didCrash: true } });
     expect(recordedEvents).toEqual(
       expect.arrayContaining([
@@ -2081,17 +1907,9 @@ describe('StructuredReplyComposer', () => {
         const webView = view.getByTestId('structured-composer-webview');
         const sent = () => postedMessages(webView);
         await fireEvent(webView, 'loadEnd');
-        await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+        await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
         webView.props.postMessageMock.mockClear();
-        await fireEvent(
-          webView,
-          'message',
-          message('REQUEST_HOST_ACTION', {
-            requestId: 'image',
-            action: 'upload-image',
-            data: { uploadId: 'image-anchor', documentEpoch: 0 }
-          })
-        );
+        await sendUploadRequest(webView, 'image', 'upload-image', 'image-anchor');
         expect(onUploadImage).not.toHaveBeenCalled();
         expect(sent()).not.toContainEqual({ type: 'COMMAND', payload: { name: 'blur' } });
         await act(() => DeviceEventEmitter.emit('keyboardDidHide', {}));
@@ -2104,16 +1922,7 @@ describe('StructuredReplyComposer', () => {
           payload: { name: 'begin-image-upload', uploadId: 'image-anchor', documentEpoch: 0 }
         });
         const ack = (uploadId: string, documentEpoch: number) =>
-          fireEvent(
-            webView,
-            'message',
-            message('UPLOAD_COMMAND_RESULT', {
-              command: 'begin-image-upload',
-              uploadId,
-              documentEpoch,
-              accepted: true
-            })
-          );
+          sendUploadResult(webView, 'begin-image-upload', uploadId, documentEpoch);
         await ack('other-upload', 0);
         await ack('image-anchor', 99);
         expect(onUploadImage).not.toHaveBeenCalled();
@@ -2130,16 +1939,7 @@ describe('StructuredReplyComposer', () => {
               markdown: '![图片](https://example.com/a.png)'
             }
           });
-          await fireEvent(
-            webView,
-            'message',
-            message('UPLOAD_COMMAND_RESULT', {
-              command: 'finish-image-upload',
-              uploadId: 'image-anchor',
-              documentEpoch: 0,
-              accepted: true
-            })
-          );
+          await sendUploadResult(webView, 'finish-image-upload', 'image-anchor', 0);
           expect(editor.current?.hasPendingImageInsert?.()).toBe(false);
         }
         expect(sent()).not.toContainEqual({ type: 'COMMAND', payload: { name: 'blur' } });
@@ -2166,29 +1966,11 @@ describe('StructuredReplyComposer', () => {
         />
       );
       const webView = view.getByTestId('structured-composer-webview');
-      await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+      await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
       const sent = () => postedMessages(webView);
-      const request = (id: string) =>
-        fireEvent(
-          webView,
-          'message',
-          message('REQUEST_HOST_ACTION', {
-            requestId: id,
-            action: 'upload-image',
-            data: { uploadId: `${id}-anchor`, documentEpoch: 0 }
-          })
-        );
+      const request = (id: string) => sendUploadRequest(webView, id, 'upload-image', `${id}-anchor`);
       const ack = (id: string, accepted = true) =>
-        fireEvent(
-          webView,
-          'message',
-          message('UPLOAD_COMMAND_RESULT', {
-            command: 'begin-image-upload',
-            uploadId: `${id}-anchor`,
-            documentEpoch: 0,
-            accepted
-          })
-        );
+        sendUploadResult(webView, 'begin-image-upload', `${id}-anchor`, 0, accepted);
       jest.useFakeTimers();
       try {
         await request('failed');
@@ -2238,15 +2020,7 @@ describe('StructuredReplyComposer', () => {
         />
       );
       const webView = view.getByTestId('structured-composer-webview');
-      await fireEvent(
-        webView,
-        'message',
-        message('REQUEST_HOST_ACTION', {
-          requestId: 'image',
-          action: 'upload-image',
-          data: { uploadId: 'image-anchor', documentEpoch: 0 }
-        })
-      );
+      await sendUploadRequest(webView, 'image', 'upload-image', 'image-anchor');
       expect(onUploadImage).not.toHaveBeenCalled();
       expect(postedMessages(webView)).toContainEqual({
         type: 'COMMAND',
@@ -2277,16 +2051,8 @@ describe('StructuredReplyComposer', () => {
     const view = await render(<StructuredReplyComposer {...props} />);
     const webView = view.getByTestId('structured-composer-webview');
     await fireEvent(webView, 'loadEnd');
-    await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
-    await fireEvent(
-      webView,
-      'message',
-      message('REQUEST_HOST_ACTION', {
-        requestId: 'image',
-        action: 'upload-image',
-        data: { uploadId: 'image-anchor', documentEpoch: 0 }
-      })
-    );
+    await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
+    await sendUploadRequest(webView, 'image', 'upload-image', 'image-anchor');
     if (phase === 'activation') {
       await act(() => settled.resolve());
       expect(onUploadImage).not.toHaveBeenCalled();
@@ -2346,29 +2112,10 @@ describe('StructuredReplyComposer', () => {
     };
     const view = await render(<StructuredReplyComposer {...props} />);
     const webView = view.getByTestId('structured-composer-webview');
-    await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+    await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
     const sent = () => postedMessages(webView);
-    const request = (id: string) =>
-      fireEvent(
-        webView,
-        'message',
-        message('REQUEST_HOST_ACTION', {
-          requestId: id,
-          action: 'upload-image',
-          data: { uploadId: `${id}-anchor`, documentEpoch: 0 }
-        })
-      );
-    const ack = (id: string) =>
-      fireEvent(
-        webView,
-        'message',
-        message('UPLOAD_COMMAND_RESULT', {
-          command: 'begin-image-upload',
-          uploadId: `${id}-anchor`,
-          documentEpoch: 0,
-          accepted: true
-        })
-      );
+    const request = (id: string) => sendUploadRequest(webView, id, 'upload-image', `${id}-anchor`);
+    const ack = (id: string) => sendUploadResult(webView, 'begin-image-upload', `${id}-anchor`, 0);
     const state = AppState.currentState;
     try {
       await request('old');
@@ -2455,29 +2202,12 @@ describe('StructuredReplyComposer', () => {
     };
     const view = await render(<StructuredReplyComposer {...props} />);
     const webView = view.getByTestId('structured-composer-webview');
-    await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+    await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
     const sent = () => postedMessages(webView);
     const state = AppState.currentState;
     try {
-      await fireEvent(
-        webView,
-        'message',
-        message('REQUEST_HOST_ACTION', {
-          requestId: 'opened',
-          action: 'upload-image',
-          data: { uploadId: 'opened-anchor', documentEpoch: 0 }
-        })
-      );
-      await fireEvent(
-        webView,
-        'message',
-        message('UPLOAD_COMMAND_RESULT', {
-          command: 'begin-image-upload',
-          uploadId: 'opened-anchor',
-          documentEpoch: 0,
-          accepted: true
-        })
-      );
+      await sendUploadRequest(webView, 'opened', 'upload-image', 'opened-anchor');
+      await sendUploadResult(webView, 'begin-image-upload', 'opened-anchor', 0);
       expect(onUploadImage).toHaveBeenCalledTimes(1);
       const onAppState = jest
         .mocked(AppState.addEventListener)
@@ -2521,16 +2251,7 @@ describe('StructuredReplyComposer', () => {
             markdown: '![图片](https://example.com/picked.png)'
           }
         });
-        await fireEvent(
-          webView,
-          'message',
-          message('UPLOAD_COMMAND_RESULT', {
-            command: 'finish-image-upload',
-            uploadId: 'opened-anchor',
-            documentEpoch: 0,
-            accepted: true
-          })
-        );
+        await sendUploadResult(webView, 'finish-image-upload', 'opened-anchor', 0);
       }
       expect(sent()).toContainEqual({
         type: 'COMMAND',
@@ -2572,26 +2293,9 @@ describe('StructuredReplyComposer', () => {
     try {
       const webView = view.getByTestId('structured-composer-webview');
       const uploadId = 'covered-editor';
-      await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
-      await fireEvent(
-        webView,
-        'message',
-        message('REQUEST_HOST_ACTION', {
-          requestId: uploadId,
-          action,
-          data: { uploadId, documentEpoch: 0 }
-        })
-      );
-      await fireEvent(
-        webView,
-        'message',
-        message('UPLOAD_COMMAND_RESULT', {
-          command: 'begin-image-upload',
-          uploadId,
-          documentEpoch: 0,
-          accepted: true
-        })
-      );
+      await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
+      await sendUploadRequest(webView, uploadId, action, uploadId);
+      await sendUploadResult(webView, 'begin-image-upload', uploadId, 0);
       expect(onUpload).toHaveBeenCalledTimes(1);
       await view.rerender(
         <StructuredReplyComposer {...props} visible={visible} dismissPanels keepImageUploadWhileObscured />
@@ -2605,16 +2309,7 @@ describe('StructuredReplyComposer', () => {
         type: 'COMMAND',
         payload: { name: 'finish-image-upload', uploadId, documentEpoch: 0, markdown: markup }
       });
-      await fireEvent(
-        webView,
-        'message',
-        message('UPLOAD_COMMAND_RESULT', {
-          command: 'finish-image-upload',
-          uploadId,
-          documentEpoch: 0,
-          accepted: true
-        })
-      );
+      await sendUploadResult(webView, 'finish-image-upload', uploadId, 0);
       expect(postedMessages(webView)).toContainEqual({
         type: 'COMMAND',
         payload: { name: 'host-action-result', requestId: uploadId }
@@ -2655,29 +2350,12 @@ describe('StructuredReplyComposer', () => {
       };
       const view = await render(<StructuredReplyComposer {...props} />);
       const webView = view.getByTestId('structured-composer-webview');
-      await fireEvent(webView, 'message', message('READY', { documentEpoch: 0, revision: 0 }));
+      await sendEditorMessage(webView, 'READY', { documentEpoch: 0, revision: 0 });
       const sent = () => postedMessages(webView);
       const state = AppState.currentState;
       try {
-        await fireEvent(
-          webView,
-          'message',
-          message('REQUEST_HOST_ACTION', {
-            requestId: 'video-1',
-            action: 'upload-video',
-            data: { uploadId: 'video-anchor', documentEpoch: 0 }
-          })
-        );
-        await fireEvent(
-          webView,
-          'message',
-          message('UPLOAD_COMMAND_RESULT', {
-            command: 'begin-image-upload',
-            uploadId: 'video-anchor',
-            documentEpoch: 0,
-            accepted: true
-          })
-        );
+        await sendUploadRequest(webView, 'video-1', 'upload-video', 'video-anchor');
+        await sendUploadResult(webView, 'begin-image-upload', 'video-anchor', 0);
         expect(onUploadVideo).toHaveBeenCalledTimes(1);
         const onAppState = jest
           .mocked(AppState.addEventListener)
@@ -2725,16 +2403,7 @@ describe('StructuredReplyComposer', () => {
             payload: { name: 'finish-image-upload', uploadId: 'video-anchor', documentEpoch: 0, markdown: markup }
           }
         ]);
-        await fireEvent(
-          webView,
-          'message',
-          message('UPLOAD_COMMAND_RESULT', {
-            command: 'finish-image-upload',
-            uploadId: 'video-anchor',
-            documentEpoch: 0,
-            accepted: true
-          })
-        );
+        await sendUploadResult(webView, 'finish-image-upload', 'video-anchor', 0);
         expect(sent()).toContainEqual({
           type: 'COMMAND',
           payload: { name: 'host-action-result', requestId: 'video-1' }
@@ -2774,27 +2443,19 @@ describe('StructuredReplyComposer', () => {
     const webView = view.getByTestId('structured-composer-webview');
     await fireEvent(webView, 'loadEnd');
     const { documentEpoch } = composerHostMessages(view).findLast((entry) => entry.type === 'INIT')!.payload;
-    await fireEvent(
-      webView,
-      'message',
-      message('REQUEST_HOST_ACTION', {
-        documentEpoch,
-        requestId: 'poll-capabilities',
-        action: 'load-linuxdo-poll-capabilities'
-      })
-    );
+    await sendEditorMessage(webView, 'REQUEST_HOST_ACTION', {
+      documentEpoch,
+      requestId: 'poll-capabilities',
+      action: 'load-linuxdo-poll-capabilities'
+    });
 
     await waitFor(() => expect(onLoadLinuxDoPollCapabilities).toHaveBeenCalledTimes(1));
-    await fireEvent(
-      webView,
-      'message',
-      message('REQUEST_HOST_ACTION', {
-        documentEpoch,
-        requestId: 'image-url',
-        action: 'resolve-linuxdo-upload',
-        data: { shortUrl: 'upload://abc.png' }
-      })
-    );
+    await sendEditorMessage(webView, 'REQUEST_HOST_ACTION', {
+      documentEpoch,
+      requestId: 'image-url',
+      action: 'resolve-linuxdo-upload',
+      data: { shortUrl: 'upload://abc.png' }
+    });
     await waitFor(() => expect(onResolveLinuxDoUpload).toHaveBeenCalledWith('upload://abc.png'));
     await waitFor(() =>
       expect(postedMessages(webView)).toContainEqual({
@@ -2869,7 +2530,7 @@ describe('StructuredReplyComposer', () => {
     expect(webView.props.automaticallyAdjustContentInsets).toBe(false);
     const postMessage = webView.props.postMessageMock;
     await fireEvent(webView, 'loadEnd');
-    await fireEvent(webView, 'message', message('READY', { revision: 0 }));
+    await sendEditorMessage(webView, 'READY', { revision: 0 });
     postMessage.mockClear();
 
     await view.rerender(
@@ -2935,7 +2596,7 @@ describe('StructuredReplyComposer', () => {
     expect(view.getByTestId('structured-composer-webview').props.postMessageMock).toBe(postMessage);
     expect(messages().filter((entry: { type: string }) => entry.type === 'INIT')).toHaveLength(1);
 
-    await fireEvent(webView, 'message', message('READY', { revision: 0 }));
+    await sendEditorMessage(webView, 'READY', { revision: 0 });
     await waitFor(() =>
       expect(messages().filter((entry: { type: string }) => entry.type === 'SET_THEME')).toHaveLength(1)
     );
@@ -2948,11 +2609,7 @@ describe('StructuredReplyComposer', () => {
       })
     );
 
-    await fireEvent(
-      webView,
-      'message',
-      message('STATE_CHANGED', { revision: 7, mode: 'rich', isEmpty: false, canUndo: true, canRedo: false })
-    );
+    await sendNonEmptyState(webView, { revision: 7, mode: 'rich', canUndo: true });
     await view.rerender(<Host appearance="light" />);
     await waitFor(() =>
       expect(messages().filter((entry: { type: string }) => entry.type === 'SET_THEME')).toHaveLength(2)
@@ -2962,21 +2619,10 @@ describe('StructuredReplyComposer', () => {
 
     await fireEvent.press(view.getByLabelText('发送回复'));
     const request = messages().findLast((entry: { type: string }) => entry.type === 'REQUEST_SNAPSHOT');
-    await fireEvent(
-      webView,
-      'message',
-      message('SNAPSHOT', {
-        requestId: request.payload.requestId,
-        snapshot: {
-          revision: 6,
-          markdown: 'stale draft',
-          mode: 'rich',
-          isEmpty: false,
-          validationIssues: [],
-          pendingNodeSeekPolls: []
-        }
-      })
-    );
+    await sendEditorMessage(webView, 'SNAPSHOT', {
+      requestId: request.payload.requestId,
+      snapshot: nonEmptyRichSnapshot(6, 'stale draft')
+    });
 
     await waitFor(() => expect(view.getByText('编辑器返回了过期正文，请重试')).toBeTruthy());
     expect(onSubmit).not.toHaveBeenCalled();
@@ -3043,23 +2689,15 @@ describe('StructuredReplyComposer', () => {
     const webView = view.getByTestId('structured-composer-webview');
 
     await fireEvent(webView, 'loadEnd');
-    await fireEvent(webView, 'message', message('READY', { revision: 0 }));
+    await sendEditorMessage(webView, 'READY', { revision: 0 });
     await fireEvent(webView, 'message', { nativeEvent: { data: 'not-json' } });
     expect(view.queryByText('编辑器返回了无效消息')).toBeNull();
 
-    await fireEvent(webView, 'message', message('UNKNOWN', {}));
+    await sendEditorMessage(webView, 'UNKNOWN', {});
     expect(view.queryByText('编辑器返回了无效消息')).toBeNull();
 
-    await fireEvent(
-      webView,
-      'message',
-      message('ERROR', { code: 'bridge-invalid', message: '编辑器收到无效消息', revision: 0 })
-    );
-    await fireEvent(
-      webView,
-      'message',
-      message('STATE_CHANGED', { revision: 1, mode: 'rich', isEmpty: false, canUndo: false, canRedo: false })
-    );
+    await sendEditorMessage(webView, 'ERROR', { code: 'bridge-invalid', message: '编辑器收到无效消息', revision: 0 });
+    await sendNonEmptyState(webView, { revision: 1, mode: 'rich', canUndo: false });
     expect(view.queryByText('编辑器收到无效消息')).toBeNull();
     expect(view.getByLabelText('保存编辑').props.accessibilityState.disabled).toBe(false);
 
@@ -3112,11 +2750,11 @@ describe('StructuredReplyComposer', () => {
     expect(JSON.stringify(diagnosticEvents)).not.toContain('简单文本');
     expect(JSON.stringify(diagnosticEvents)).not.toContain('not-json');
 
-    await fireEvent(
-      webView,
-      'message',
-      message('ERROR', { code: 'markdown-parse-failed', message: 'Markdown 解析失败', revision: 1 })
-    );
+    await sendEditorMessage(webView, 'ERROR', {
+      code: 'markdown-parse-failed',
+      message: 'Markdown 解析失败',
+      revision: 1
+    });
     expect(view.getByText('Markdown 解析失败')).toBeTruthy();
 
     webView.props.postMessageMock.mockClear();
@@ -3151,7 +2789,7 @@ describe('StructuredReplyComposer', () => {
 
     await fireEvent(webView, 'loadEnd');
     await waitFor(() => expect(messages().some((entry: { type: string }) => entry.type === 'INIT')).toBe(true));
-    await fireEvent(webView, 'message', message('READY', { revision: 0 }));
+    await sendEditorMessage(webView, 'READY', { revision: 0 });
     postMessage.mockClear();
 
     await view.rerender(<StructuredReplyComposer {...props} content="已发送正文" visible={false} />);
@@ -3173,7 +2811,7 @@ describe('StructuredReplyComposer', () => {
     });
 
     const documentEpoch = messages().findLast((entry: { type: string }) => entry.type === 'INIT').payload.documentEpoch;
-    await fireEvent(webView, 'message', message('READY', { documentEpoch, revision: 0 }));
+    await sendEditorMessage(webView, 'READY', { documentEpoch, revision: 0 });
     postMessage.mockClear();
     await view.rerender(<StructuredReplyComposer {...props} content="" />);
     expect(view.getByTestId('structured-composer-webview').props.postMessageMock).toBe(postMessage);
@@ -3212,14 +2850,14 @@ describe('StructuredReplyComposer', () => {
     );
 
     const webView = view.getByTestId('structured-composer-webview');
-    await fireEvent(webView, 'message', message('READY', { revision: 0 }));
+    await sendEditorMessage(webView, 'READY', { revision: 0 });
     await fireEvent(webView, 'loadEnd');
     await waitFor(() =>
       expect(webView.props.postMessageMock.mock.calls.some(([raw]: [string]) => JSON.parse(raw).type === 'INIT')).toBe(
         true
       )
     );
-    await fireEvent(webView, 'message', message('READY', { revision: 0 }));
+    await sendEditorMessage(webView, 'READY', { revision: 0 });
     await waitFor(() => expect(view.getByText('0 字符')).toBeTruthy());
     await view.rerender(
       <StructuredReplyComposer
@@ -3241,25 +2879,10 @@ describe('StructuredReplyComposer', () => {
       />
     );
     await waitFor(() => expect(view.getByText('14 字符')).toBeTruthy());
-    await fireEvent(
-      webView,
-      'message',
-      message('STATE_CHANGED', { revision: 1, mode: 'rich', isEmpty: false, canUndo: false, canRedo: false })
-    );
-    await fireEvent(
-      webView,
-      'message',
-      message('SNAPSHOT', {
-        snapshot: {
-          revision: 1,
-          markdown: 'table markdown',
-          mode: 'rich',
-          isEmpty: false,
-          validationIssues: [],
-          pendingNodeSeekPolls: []
-        }
-      })
-    );
+    await sendNonEmptyState(webView, { revision: 1, mode: 'rich', canUndo: false });
+    await sendEditorMessage(webView, 'SNAPSHOT', {
+      snapshot: nonEmptyRichSnapshot(1, 'table markdown')
+    });
 
     await waitFor(() => expect(view.getByText('14 字符')).toBeTruthy());
   });
@@ -3301,30 +2924,18 @@ describe('StructuredReplyComposer', () => {
     await waitFor(() =>
       expect(postMessage.mock.calls.map(([raw]: [string]) => JSON.parse(raw).type)).toContain('INIT')
     );
-    await fireEvent(webView, 'message', message('READY', { revision: 0 }));
+    await sendEditorMessage(webView, 'READY', { revision: 0 });
     await waitFor(() => expect(requestFocus).toHaveBeenCalledTimes(1));
     expect(postMessage.mock.calls.map(([raw]: [string]) => JSON.parse(raw))).toContainEqual({
       type: 'COMMAND',
       payload: { name: 'focus' }
     });
-    await fireEvent(
-      webView,
-      'message',
-      message('STATE_CHANGED', { revision: 2, mode: 'rich', isEmpty: false, canUndo: true, canRedo: false })
-    );
+    await sendNonEmptyState(webView, { revision: 2, mode: 'rich', canUndo: true });
     const setItemSpy = jest.spyOn(AsyncStorage, 'setItem');
-    await fireEvent(
-      webView,
-      'message',
-      message('STATE_CHANGED', { revision: 2, mode: 'source', isEmpty: false, canUndo: true, canRedo: false })
-    );
+    await sendNonEmptyState(webView, { revision: 2, mode: 'source', canUndo: true });
     await fireEvent.press(view.getByLabelText('源码'));
     expect(requestFocus).toHaveBeenCalledTimes(2);
-    await fireEvent(
-      webView,
-      'message',
-      message('STATE_CHANGED', { revision: 2, mode: 'source', isEmpty: false, canUndo: true, canRedo: false })
-    );
+    await sendNonEmptyState(webView, { revision: 2, mode: 'source', canUndo: true });
     expect(setItemSpy).toHaveBeenCalledTimes(1);
     expect(setItemSpy).toHaveBeenCalledWith('wz:composer:mode:nodeseek', 'source');
     setItemSpy.mockRestore();
@@ -3345,21 +2956,10 @@ describe('StructuredReplyComposer', () => {
     const staleRequest = postMessage.mock.calls
       .map(([raw]: [string]) => JSON.parse(raw))
       .findLast((entry: { type: string }) => entry.type === 'REQUEST_SNAPSHOT');
-    await fireEvent(
-      webView,
-      'message',
-      message('SNAPSHOT', {
-        requestId: staleRequest.payload.requestId,
-        snapshot: {
-          revision: 1,
-          markdown: 'stale',
-          mode: 'rich',
-          isEmpty: false,
-          validationIssues: [],
-          pendingNodeSeekPolls: []
-        }
-      })
-    );
+    await sendEditorMessage(webView, 'SNAPSHOT', {
+      requestId: staleRequest.payload.requestId,
+      snapshot: nonEmptyRichSnapshot(1, 'stale')
+    });
     await waitFor(() => expect(view.getByText('编辑器返回了过期正文，请重试')).toBeTruthy());
     expect(onSubmit).not.toHaveBeenCalled();
 
@@ -3367,21 +2967,10 @@ describe('StructuredReplyComposer', () => {
     const currentRequest = postMessage.mock.calls
       .map(([raw]: [string]) => JSON.parse(raw))
       .findLast((entry: { type: string }) => entry.type === 'REQUEST_SNAPSHOT');
-    await fireEvent(
-      webView,
-      'message',
-      message('SNAPSHOT', {
-        requestId: currentRequest.payload.requestId,
-        snapshot: {
-          revision: 2,
-          markdown: 'current',
-          mode: 'rich',
-          isEmpty: false,
-          validationIssues: [],
-          pendingNodeSeekPolls: []
-        }
-      })
-    );
+    await sendEditorMessage(webView, 'SNAPSHOT', {
+      requestId: currentRequest.payload.requestId,
+      snapshot: nonEmptyRichSnapshot(2, 'current')
+    });
     await waitFor(() =>
       expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ markdown: 'current' }), expect.any(Function))
     );

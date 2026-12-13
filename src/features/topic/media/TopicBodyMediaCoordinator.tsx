@@ -114,6 +114,8 @@ class TopicBodyMediaCoordinator {
   private onDiagnosticFinish: TopicBodyMediaAggregateReporter | undefined;
   private paused: boolean;
   private retryCount = 0;
+  // A disposable cursor into entries, never the source of a permit or a retry decision.
+  private waiting?: IterableIterator<TopicBodyMediaEntry>;
   private recomputeScheduled = false;
   private runtimeGeneration: number;
   private runningByIdentity = new Map<string, TopicBodyMediaEntry>();
@@ -195,6 +197,7 @@ class TopicBodyMediaCoordinator {
   }
 
   updateGate({ active, paused, visibleRowKeys, viewportRowKeys }: CoordinatorGate) {
+    this.waiting = undefined;
     this.active = active;
     this.paused = paused;
     this.visibleRows = new Set(visibleRowKeys);
@@ -283,7 +286,7 @@ class TopicBodyMediaCoordinator {
       this.displayCount += 1;
       entry.state = { phase: 'displayed' };
     }
-    this.recompute();
+    this.recompute(outcome === 'displayed' ? entry : undefined);
   }
 
   progress(key: string, attemptId: string, value: number) {
@@ -333,6 +336,7 @@ class TopicBodyMediaCoordinator {
     this.cancelCount += this.runningByIdentity.size;
     this.finishDiagnosticAggregate();
     this.disposed = true;
+    this.waiting = undefined;
     this.recomputeScheduled = false;
     this.replaceTimer(null);
     this.entries.clear();
@@ -437,6 +441,7 @@ class TopicBodyMediaCoordinator {
   }
 
   private scheduleRecompute() {
+    this.waiting = undefined;
     if (this.disposed || this.recomputeScheduled) return;
     this.recomputeScheduled = true;
     void Promise.resolve().then(() => {
@@ -445,20 +450,10 @@ class TopicBodyMediaCoordinator {
     });
   }
 
-  private selectRequests() {
+  private selectRequests(displayed?: TopicBodyMediaEntry) {
     const rowOrder = this.viewportRowOrder;
     const visibleRows = this.visibleRows;
-    const candidates: TopicBodyMediaEntry[] = [];
-    let eligibleCount = 0;
-    for (const entry of this.entries.values()) {
-      if (entry.state.phase === 'failed' || entry.state.phase === 'displayed') continue;
-      if (!rowOrder.has(entry.rowKey) || (entry.kind === 'audio' && !visibleRows.has(entry.rowKey))) continue;
-      eligibleCount += 1;
-      if (this.active && (!this.paused || entry.state.phase === 'running')) candidates.push(entry);
-    }
-    // Every permit is in the warm window. The remaining warm entries only contribute to diagnostics.
-    this.warmHighWater = Math.max(this.warmHighWater, Math.min(eligibleCount, MAX_WARM_BLOCK_MEDIA));
-    candidates.sort((left, right) => {
+    const compare = (left: TopicBodyMediaEntry, right: TopicBodyMediaEntry) => {
       const priority = left.priorityOrder - right.priorityOrder;
       if (priority) return priority;
       const leftRunning = left.state.phase === 'running';
@@ -472,7 +467,35 @@ class TopicBodyMediaCoordinator {
         Number(rightVisibleRunning) - Number(leftVisibleRunning) ||
         (rowOrder.get(left.rowKey) ?? 0) - (rowOrder.get(right.rowKey) ?? 0)
       );
-    });
+    };
+
+    // An ordered queue needs no sort. Only a uniform run in one visible row can reuse the cursor.
+    let ordered = true;
+    let uniformRun = Boolean(displayed && visibleRows.has(displayed.rowKey));
+    let prior: TopicBodyMediaEntry | undefined;
+    const candidates: TopicBodyMediaEntry[] = [];
+    let eligibleCount = 0;
+    for (const entry of this.entries.values()) {
+      if (entry.state.phase === 'failed' || entry.state.phase === 'displayed') continue;
+      if (!rowOrder.has(entry.rowKey) || (entry.kind === 'audio' && !visibleRows.has(entry.rowKey))) continue;
+      eligibleCount += 1;
+      if (!this.active || (this.paused && entry.state.phase !== 'running')) continue;
+      if (ordered && prior) {
+        ordered = compare(prior, entry) <= 0;
+        uniformRun &&=
+          entry.rowKey === prior.rowKey &&
+          entry.priorityOrder === prior.priorityOrder &&
+          entry.kind === prior.kind &&
+          entry.sequence > prior.sequence;
+      }
+      candidates.push(entry);
+      prior = entry;
+    }
+    // Every permit is in the warm window. The remaining warm entries only contribute to diagnostics.
+    this.warmHighWater = Math.max(this.warmHighWater, Math.min(eligibleCount, MAX_WARM_BLOCK_MEDIA));
+    if (!ordered) candidates.sort(compare);
+    const canRefill =
+      uniformRun && ordered && candidates.length >= MAX_WARM_BLOCK_MEDIA && displayed?.rowKey === candidates[0].rowKey;
     const scheduled = new Map<string, TopicBodyMediaEntry>();
     let hasOriginal = false;
     for (const entry of candidates) {
@@ -481,13 +504,28 @@ class TopicBodyMediaCoordinator {
       if (entry.kind === 'original') hasOriginal = true;
       if (scheduled.size >= MAX_IN_FLIGHT_BODY_MEDIA) break;
     }
-    return scheduled;
+    return { scheduled, canRefill };
   }
 
-  private recompute() {
+  private fillVacancy(displayed: TopicBodyMediaEntry, waiting: IterableIterator<TopicBodyMediaEntry>) {
+    for (let step = waiting.next(); !step.done; step = waiting.next()) {
+      const next = step.value;
+      if (next.rowKey !== displayed.rowKey || next.state.phase !== 'waiting') continue;
+      // With several permits, an earlier duplicate may need to move ahead of a running request.
+      if (this.runningByIdentity.size > 1 && this.runningByIdentity.has(next.requestIdentity)) return;
+      const scheduled = new Map(this.runningByIdentity);
+      scheduled.delete(displayed.requestIdentity);
+      scheduled.set(next.requestIdentity, next);
+      return { scheduled, waiting, next, canRefill: false };
+    }
+  }
+
+  private recompute(displayed?: TopicBodyMediaEntry) {
     if (this.disposed) return;
     this.recomputeScheduled = false;
-    const scheduled = this.selectRequests();
+    const refill = displayed && this.waiting && this.fillVacancy(displayed, this.waiting);
+    this.waiting = undefined;
+    const { scheduled, canRefill } = refill ?? this.selectRequests(displayed);
     for (const entry of this.runningByIdentity.values()) {
       if (entry.state.phase === 'running' && scheduled.get(entry.requestIdentity) !== entry) {
         this.cancelCount += 1;
@@ -518,8 +556,17 @@ class TopicBodyMediaCoordinator {
     this.scheduleTimer();
     this.runningHighWater = Math.max(this.runningHighWater, scheduled.size);
     if (this.timer?.handle) this.timerHighWater = 1;
+    if (refill) {
+      this.publishSnapshot(refill.next);
+      if (this.scheduleUnchanged(scheduled)) {
+        this.waiting = refill.waiting;
+        return;
+      }
+    }
+    // A synchronous listener can change the registration map. Finish the original pass in that case.
     const displayedRows = new Set<string>();
-    for (const entry of this.entries.values()) {
+    if (refill) displayedRows.add(refill.next.rowKey);
+    for (const entry of refill?.waiting ?? this.entries.values()) {
       if (entry.state.phase === 'displayed') displayedRows.add(entry.rowKey);
       this.publishSnapshot(entry);
     }
@@ -530,6 +577,12 @@ class TopicBodyMediaCoordinator {
       this.displayedRows = displayedRows;
       this.displayedRowsListener?.(displayedRows);
     }
+    const reusable = canRefill && displayedRows.size === 1;
+    this.waiting = reusable && this.scheduleUnchanged(scheduled) ? this.entries.values() : undefined;
+  }
+
+  private scheduleUnchanged(scheduled: ReadonlyMap<string, TopicBodyMediaEntry>) {
+    return this.runningByIdentity === scheduled && !this.disposed && !this.recomputeScheduled;
   }
 
   private scheduleTimer() {

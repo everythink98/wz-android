@@ -21,12 +21,19 @@ internal fun matchForumReplacementRanges(
   val ranges = replacementRanges.distinct().sortedBy { it.start }
   if (ranges.size > MAX_REPLACEMENT_RANGES) return ForumReplacementRangeMatch.NoMatch
   var previousEnd = 0
+  var replaceableLength = 0
   ranges.forEach { range ->
     if (range.start < previousEnd || range.start < 0 || range.end <= range.start || range.end > layoutText.length) {
       return ForumReplacementRangeMatch.NoMatch
     }
+    replaceableLength += range.end - range.start
     previousEnd = range.end
   }
+  // At most replaceableLength + 1 offsets coexist. Preserve the original fail-closed limit when it can be hit.
+  val removalLimit = if (replaceableLength < MAX_REPLACEMENT_STATES) {
+    layoutText.length - expectedLogicalText.length
+  } else replaceableLength
+  if (removalLimit == 0 && layoutText == expectedLogicalText) return ForumReplacementRangeMatch.Unique(emptyList())
 
   // All paths at the same logical offset have the same possible continuations.
   // After two paths meet they can never yield a unique match.
@@ -42,7 +49,9 @@ internal fun matchForumReplacementRanges(
       if (expectedLogicalText.regionMatches(spanOffset, layoutText, range.start, spanLength)) {
         next.addPath(spanOffset + spanLength, path)
       }
-      next.addPath(spanOffset, if (path === MatchPath.Ambiguous) path else MatchPath.Removed(range, path))
+      if (range.end - spanOffset <= removalLimit) {
+        next.addPath(spanOffset, if (path === MatchPath.Ambiguous) path else MatchPath.Removed(range, path))
+      }
     }
     if (next.isEmpty() || next.size > MAX_REPLACEMENT_STATES) return ForumReplacementRangeMatch.NoMatch
     states = next

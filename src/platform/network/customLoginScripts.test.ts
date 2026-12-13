@@ -80,7 +80,8 @@ function createBrowserSandbox(origin: string, extraWindow: Record<string, unknow
     fetch: fetchMock,
     localStorage: localStorageMock
   };
-  return { windowEvents, browserWindow, context, postMessage, fetchMock, storageMap, localStorageMock };
+  const waitForPost = () => vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1), { interval: 1 });
+  return { windowEvents, browserWindow, context, postMessage, waitForPost, fetchMock, storageMap, localStorageMock };
 }
 
 afterEach(() => {
@@ -109,7 +110,7 @@ describe('Original-site logout requests', () => {
       });
       sandbox.fetchMock.mockResolvedValueOnce(Response.json({ csrf: 'fixture' })).mockResolvedValueOnce(response);
       runInNewContext(buildSiteLogoutScript('linuxdo', 'receipt', 'fixture'), sandbox.context);
-      await vi.waitFor(() => expect(sandbox.postMessage).toHaveBeenCalledTimes(1));
+      await sandbox.waitForPost();
       const result = parseStage2BridgeMessage(sandbox.postMessage.mock.calls[0][0], 'linuxdo', 'receipt');
       expect(result).toMatchObject({
         outcome: 'logout-submit',
@@ -126,7 +127,7 @@ describe('Original-site logout requests', () => {
       buildLinuxDoCredentialSubmitScript('http-denial', 'fixture', 'fixture', 'fixture'),
       sandbox.context
     );
-    await vi.waitFor(() => expect(sandbox.postMessage).toHaveBeenCalledTimes(1));
+    await sandbox.waitForPost();
     expect(JSON.parse(sandbox.postMessage.mock.calls[0][0])).toMatchObject({ writeSent: false });
     expect(JSON.parse(sandbox.postMessage.mock.calls[0][0]).reason).not.toBe('cf-challenge');
     expect(sandbox.fetchMock).toHaveBeenCalledTimes(1);
@@ -149,7 +150,7 @@ describe('Original-site logout requests', () => {
       });
       sandbox.fetchMock.mockResolvedValue(response);
       runInNewContext(buildSiteLogoutScript('nodeseek', 'logout-1', 'fixture'), sandbox.context);
-      await vi.waitFor(() => expect(sandbox.postMessage).toHaveBeenCalledTimes(1));
+      await sandbox.waitForPost();
       expect(sandbox.fetchMock).toHaveBeenCalledExactlyOnceWith(
         '/api/account/signOut',
         expect.objectContaining({
@@ -173,7 +174,7 @@ describe('Original-site logout requests', () => {
       .mockResolvedValueOnce(Response.json({ csrf: 'csrf-fixture' }))
       .mockResolvedValueOnce(new Response(''));
     runInNewContext(buildSiteLogoutScript('linuxdo', 'logout-2', 'fixture-user'), sandbox.context);
-    await vi.waitFor(() => expect(sandbox.postMessage).toHaveBeenCalledTimes(1));
+    await sandbox.waitForPost();
     expect(sandbox.fetchMock.mock.calls.map(([path]) => path)).toEqual(['/session/csrf', '/session/fixture-user']);
     const request = sandbox.fetchMock.mock.calls[1][1];
     expect(request).toMatchObject({
@@ -208,7 +209,7 @@ describe('Original-site logout requests', () => {
         )
         .mockResolvedValueOnce(response);
       runInNewContext(buildSiteLogoutScript('yaohuo', 'logout-3', 'fixture'), sandbox.context);
-      await vi.waitFor(() => expect(sandbox.postMessage).toHaveBeenCalledTimes(1));
+      await sandbox.waitForPost();
       if (!hasToken) {
         expect(sandbox.fetchMock).toHaveBeenCalledTimes(1);
         expect(parseStage2BridgeMessage(sandbox.postMessage.mock.calls[0][0])).toMatchObject({
@@ -637,7 +638,7 @@ describe('Stage 2 clean submission scripts execution', () => {
     runInNewContext(script, sandbox.context);
     // Re-running with same attemptId must be ignored (zero duplicate POST)
     runInNewContext(script, sandbox.context);
-    await vi.waitFor(() => expect(sandbox.postMessage).toHaveBeenCalledTimes(1));
+    await sandbox.waitForPost();
 
     expect(sandbox.fetchMock.mock.calls.map((c) => c[0])).toEqual([
       '/session/csrf',
@@ -663,7 +664,7 @@ describe('Stage 2 clean submission scripts execution', () => {
       .mockResolvedValueOnce(new Response(JSON.stringify({ user: { id: 88, username: 'alice' } }), { status: 200 }));
 
     runInNewContext(buildLinuxDoTwoFactorSubmitScript('att_ld_2fa', 'alice', 's3cr3t', '123456', 1), sandbox.context);
-    await vi.waitFor(() => expect(sandbox.postMessage).toHaveBeenCalledTimes(1));
+    await sandbox.waitForPost();
 
     expect(sandbox.fetchMock.mock.calls.map((c) => c[0])).toEqual(['/session/csrf', '/session.json']);
     const body = String((sandbox.fetchMock.mock.calls[1][1] as { body: string }).body);
@@ -680,7 +681,7 @@ describe('Stage 2 clean submission scripts execution', () => {
 
     const otpHex = '0123456789abcdef0123456789abcdef';
     runInNewContext(buildLinuxDoOtpRedeemScript('att_otp_1', otpHex), sandbox.context);
-    await vi.waitFor(() => expect(sandbox.postMessage).toHaveBeenCalledTimes(1));
+    await sandbox.waitForPost();
 
     expect(sandbox.fetchMock).toHaveBeenCalledTimes(2);
     expect(sandbox.fetchMock.mock.calls[1][0]).toBe(`/session/otp/${otpHex}`);
@@ -703,7 +704,7 @@ describe('Stage 2 clean submission scripts execution', () => {
       .mockResolvedValueOnce(new Response(JSON.stringify({ csrf: 'csrf-otp-2' }), { status: 200 }))
       .mockResolvedValueOnce(new Response('<div class="alert alert-error">无效的一次性密码</div>', { status: 200 }));
     runInNewContext(buildLinuxDoOtpRedeemScript('att_otp_2', otpHex), expiredSandbox.context);
-    await vi.waitFor(() => expect(expiredSandbox.postMessage).toHaveBeenCalledTimes(1));
+    await expiredSandbox.waitForPost();
     expect(parseStage2BridgeMessage(expiredSandbox.postMessage.mock.calls[0][0], 'linuxdo', 'att_otp_2')).toMatchObject(
       {
         outcome: 'rejected',
@@ -724,7 +725,7 @@ describe('Stage 2 clean submission scripts execution', () => {
     );
 
     runInNewContext(buildNodeSeekCredentialSubmitScript('att_ns_1', 'alice', 's3cr3t', 'cf-ns-tok'), sandbox.context);
-    await vi.waitFor(() => expect(sandbox.postMessage).toHaveBeenCalledTimes(1));
+    await sandbox.waitForPost();
 
     expect(sandbox.fetchMock).toHaveBeenCalledTimes(1);
     const [signInUrl, signInRequest] = sandbox.fetchMock.mock.calls[0];
@@ -757,7 +758,7 @@ describe('Stage 2 clean submission scripts execution', () => {
       new Response(JSON.stringify({ success: true, redirect: '/emailSignIn.html?ticket=t1' }), { status: 200 })
     );
     runInNewContext(buildNodeSeekTwoFactorSubmitScript('att_ns_2', 'otp-sess-99', '654321'), twoFaSandbox.context);
-    await vi.waitFor(() => expect(twoFaSandbox.postMessage).toHaveBeenCalledTimes(1));
+    await twoFaSandbox.waitForPost();
     expect(twoFaSandbox.fetchMock).toHaveBeenCalledTimes(1);
     const [otpUrl, otpRequest] = twoFaSandbox.fetchMock.mock.calls[0];
     expect(otpUrl).toBe('/api/account/signIn');
@@ -787,7 +788,7 @@ describe('Stage 2 clean submission scripts execution', () => {
       buildNodeSeekCredentialSubmitScript('att_ns_3', 'alice', 's3cr3t', 'cf-ns-tok'),
       riskSandbox.context
     );
-    await vi.waitFor(() => expect(riskSandbox.postMessage).toHaveBeenCalledTimes(1));
+    await riskSandbox.waitForPost();
     expect(parseStage2BridgeMessage(riskSandbox.postMessage.mock.calls[0][0], 'nodeseek', 'att_ns_3')).toMatchObject({
       outcome: 'redirect-legacy',
       writeSent: true,
@@ -832,7 +833,7 @@ describe('Stage 2 clean submission scripts execution', () => {
       }),
       sandbox.context
     );
-    await vi.waitFor(() => expect(sandbox.postMessage).toHaveBeenCalledTimes(1));
+    await sandbox.waitForPost();
 
     expect(sandbox.fetchMock.mock.calls.map((c) => c[0])).toEqual(['/waplogin.aspx?siteid=1000', '/waplogin.aspx']);
     const postedParams = new URLSearchParams(String((sandbox.fetchMock.mock.calls[1][1] as { body: string }).body));
@@ -884,7 +885,7 @@ describe('Stage 2 clean submission scripts execution', () => {
       }),
       sandbox.context
     );
-    await vi.waitFor(() => expect(sandbox.postMessage).toHaveBeenCalledTimes(1));
+    await sandbox.waitForPost();
     expect(parseStage2BridgeMessage(sandbox.postMessage.mock.calls[0][0], 'yaohuo', 'fixture-submit')).toMatchObject({
       ...outcome,
       writeSent: true,
@@ -904,7 +905,7 @@ describe('Stage 2 clean submission scripts execution', () => {
       }),
       sandbox.context
     );
-    await vi.waitFor(() => expect(sandbox.postMessage).toHaveBeenCalledTimes(1));
+    await sandbox.waitForPost();
     expect(sandbox.fetchMock.mock.calls.map(([, init]) => init?.method)).toEqual(['GET']);
     expect(parseStage2BridgeMessage(sandbox.postMessage.mock.calls[0][0], 'yaohuo', 'att_yh_blocked')).toMatchObject({
       outcome: 'rejected',
@@ -946,7 +947,7 @@ describe('Stage 2 clean submission scripts execution', () => {
       }),
       elSandbox.context
     );
-    await vi.waitFor(() => expect(elSandbox.postMessage).toHaveBeenCalledTimes(1));
+    await elSandbox.waitForPost();
     const elParams = new URLSearchParams(String((elSandbox.fetchMock.mock.calls[1][1] as { body: string }).body));
     expect(elParams.get('captchaProvider')).toBe('engagelab');
     expect(elParams.get('elLotNumber')).toBe('lot1');
@@ -977,7 +978,7 @@ describe('Stage 2 clean submission scripts execution', () => {
       }),
       cfSandbox.context
     );
-    await vi.waitFor(() => expect(cfSandbox.postMessage).toHaveBeenCalledTimes(1));
+    await cfSandbox.waitForPost();
     const cfParams = new URLSearchParams(String((cfSandbox.fetchMock.mock.calls[1][1] as { body: string }).body));
     expect(cfParams.get('captchaProvider')).toBe('cloudflare');
     expect(cfParams.get('cf-turnstile-response')).toBe('yh-cf-token');
@@ -1001,7 +1002,7 @@ describe('Stage 2 clean submission scripts execution', () => {
       buildLinuxDoCredentialSubmitScript('att_ld_422', 'alice', 's3cr3t', 'hc-tok'),
       non404Sandbox.context
     );
-    await vi.waitFor(() => expect(non404Sandbox.postMessage).toHaveBeenCalledTimes(1));
+    await non404Sandbox.waitForPost();
     expect(non404Sandbox.fetchMock.mock.calls.map((c) => c[0])).toEqual([
       '/session/csrf',
       '/captcha/hcaptcha/create.json'
@@ -1021,7 +1022,7 @@ describe('Stage 2 clean submission scripts execution', () => {
       .mockResolvedValueOnce(new Response(JSON.stringify({ success: 'OK' }), { status: 200 }))
       .mockRejectedValueOnce(new Error('network reset'));
     runInNewContext(buildLinuxDoCredentialSubmitScript('att_ld_net', 'alice', 's3cr3t', 'hc-tok'), errSandbox.context);
-    await vi.waitFor(() => expect(errSandbox.postMessage).toHaveBeenCalledTimes(1));
+    await errSandbox.waitForPost();
     expect(errSandbox.fetchMock.mock.calls.filter((c) => c[0] === '/session.json')).toHaveLength(1);
     expect(parseStage2BridgeMessage(errSandbox.postMessage.mock.calls[0][0], 'linuxdo', 'att_ld_net')).toMatchObject({
       outcome: 'uncertain',
@@ -1051,7 +1052,7 @@ describe('Stage 2 clean submission scripts execution', () => {
       buildLinuxDoCredentialSubmitScript('att_ld_req2fa', 'alice', 's3cr3t', 'hc-tok'),
       tfaSandbox.context
     );
-    await vi.waitFor(() => expect(tfaSandbox.postMessage).toHaveBeenCalledTimes(1));
+    await tfaSandbox.waitForPost();
     expect(parseStage2BridgeMessage(tfaSandbox.postMessage.mock.calls[0][0], 'linuxdo', 'att_ld_req2fa')).toMatchObject(
       {
         outcome: 'require-2fa',
@@ -1141,7 +1142,7 @@ describe('Stage 2 clean submission scripts execution', () => {
       }),
       yhSandbox.context
     );
-    await vi.waitFor(() => expect(yhSandbox.postMessage).toHaveBeenCalledTimes(1));
+    await yhSandbox.waitForPost();
     expect(parseStage2BridgeMessage(yhSandbox.postMessage.mock.calls[0][0], 'yaohuo', 'att_yh_empty_tip')).toEqual({
       type: 'stage2-result',
       site: 'yaohuo',

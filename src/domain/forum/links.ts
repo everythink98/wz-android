@@ -1,6 +1,7 @@
 import type { ReplyLocationTarget, Source, Topic, TopicLocationTarget, UserReference } from './models';
 import { topicLocationForReply } from './topicLocation';
 import { sourceCatalog } from './sourceCatalog';
+import { YAOHUO_CATEGORIES } from './yaohuoCategories';
 import {
   discourseTopicIdIndex,
   forumTopicIdentity,
@@ -10,20 +11,7 @@ import {
   yaohuoLinkParameter
 } from './topicLinkIdentity.cjs';
 
-const YAOHUO_CATEGORY_NAMES: Record<string, string> = {
-  '177': '妖火茶馆',
-  '213': '悬赏问答',
-  '201': '资源共享',
-  '197': '综合技术',
-  '204': '活动线报',
-  '203': '免流讨论',
-  '240': '贴图视频',
-  '299': '拼团互助',
-  '221': '站内活动',
-  '198': '投诉建议',
-  '199': '站务处理',
-  '288': '网站公告'
-};
+const YAOHUO_CATEGORY_NAMES = Object.fromEntries(YAOHUO_CATEGORIES.map(({ id, name }) => [id, name]));
 const YAOHUO_BASE_URL = sourceCatalog.yaohuo.baseUrl;
 
 export function yaohuoOriginalFloorUrl(topic: Pick<Topic, 'id' | 'categoryId'>, floor?: number) {
@@ -66,7 +54,10 @@ type ForumUserLinkCandidate = {
 };
 
 export function parseForumTopicLink(href: string, baseUrl?: string): Topic | null {
-  const url = forumLinkUrl(href, baseUrl);
+  return forumTopicFromUrl(forumLinkUrl(href, baseUrl));
+}
+
+function forumTopicFromUrl(url: URL | null): Topic | null {
   const identity = url && forumTopicIdentity(url);
   if (!url || !identity) return null;
   const { source, id } = identity;
@@ -93,8 +84,8 @@ export function parseForumTopicDestination(
   href: string,
   baseUrl?: string
 ): { topic: Topic; location?: TopicLocationTarget } | null {
-  const topic = parseForumTopicLink(href, baseUrl);
   const url = forumLinkUrl(href, baseUrl);
+  const topic = forumTopicFromUrl(url);
   if (!topic || !url) return null;
   let targetReply: ReplyLocationTarget | undefined;
   if (topic.source === 'nodeseek') {
@@ -124,6 +115,23 @@ export function parseInternalTopicOpenLink(value: string) {
     : null;
 }
 
+function profileFromPath(source: 'linuxdo' | 'v2ex', rawUsername?: string): UserReference | null {
+  if (!rawUsername) return null;
+  try {
+    const username = decodeURIComponent(rawUsername);
+    const prefix = source === 'linuxdo' ? 'u' : 'member';
+    return {
+      source,
+      id: username,
+      username,
+      displayName: username,
+      url: `${sourceCatalog[source].baseUrl}/${prefix}/${encodeURIComponent(username)}`
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function parseForumUserLink(
   href: string,
   baseUrl?: string,
@@ -133,26 +141,7 @@ export function parseForumUserLink(
   if (!url || (url.protocol !== 'http:' && url.protocol !== 'https:')) {
     return null;
   }
-  if (isForumHost(url.hostname, 'linux.do')) {
-    const rawUsername = discourseProfileUsername(url.pathname);
-    if (!rawUsername) {
-      return null;
-    }
-    try {
-      const username = decodeURIComponent(rawUsername);
-      return username
-        ? {
-            source: 'linuxdo',
-            id: username,
-            username,
-            displayName: username,
-            url: `${sourceCatalog.linuxdo.baseUrl}/u/${encodeURIComponent(username)}`
-          }
-        : null;
-    } catch {
-      return null;
-    }
-  }
+  if (isForumHost(url.hostname, 'linux.do')) return profileFromPath('linuxdo', discourseProfileUsername(url.pathname));
   if (isNodeSeekHost(url.hostname)) {
     const id = url.pathname.match(/^\/space\/(\d+)\/?$/i)?.[1];
     if (id) {
@@ -221,21 +210,5 @@ export function parseForumUserLink(
     return null;
   }
   const rawUsername = url.pathname.match(/^\/member\/([^/]+)(?:\/(?:topics|replies))?\/?$/i)?.[1];
-  if (!rawUsername) {
-    return null;
-  }
-  try {
-    const username = decodeURIComponent(rawUsername);
-    return username
-      ? {
-          source: 'v2ex',
-          id: username,
-          username,
-          displayName: username,
-          url: `${sourceCatalog.v2ex.baseUrl}/member/${encodeURIComponent(username)}`
-        }
-      : null;
-  } catch {
-    return null;
-  }
+  return profileFromPath('v2ex', rawUsername);
 }

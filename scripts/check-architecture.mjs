@@ -171,17 +171,21 @@ const FORBIDDEN_ACCOUNT_ESCAPE_MEMBER =
   /^(?:forumFetch.*|read.*Snapshot|session|sessionRuntime|sessionSnapshot|set[A-Z].*|update.*Session)$|Ref$/;
 const FORBIDDEN_ACCOUNT_CENTER_WRITE_MEMBER = new Set(['ensure', 'ensureNodeImageApiKey']);
 
+function violation(code, message) {
+  return { code, message };
+}
+
 function accountSnapshotOwnershipIssues(sourceFile, fromFile) {
   const sourceText = sourceFile.text;
   const issues = [];
   if (sourceText.includes('setSiteSessionStates')) {
-    issues.push({ code: 'account-snapshot-owner', message: `${fromFile} 不得恢复 workflow session 镜像` });
+    issues.push(violation('account-snapshot-owner', `${fromFile} 不得恢复 workflow session 镜像`));
   }
   if (
     fromFile !== 'features/account/useAccountStatusController.ts' &&
     /setQueryData(?:<[^>]+>)?\s*\(\s*accountQueryKeys\.snapshot\s*\(/s.test(sourceText)
   ) {
-    issues.push({ code: 'account-snapshot-owner', message: `${fromFile} 不得绕过 Account snapshot commit seam` });
+    issues.push(violation('account-snapshot-owner', `${fromFile} 不得绕过 Account snapshot commit seam`));
   }
   if (fromFile === 'platform/query/serverState.ts') {
     const declaration = sourceFile.statements
@@ -190,10 +194,9 @@ function accountSnapshotOwnershipIssues(sourceFile, fromFile) {
       .find((candidate) => ts.isIdentifier(candidate.name) && candidate.name.text === 'accountQueryKeys');
     const keyText = declaration?.initializer?.getText(sourceFile) || '';
     if (!keyText.includes("['account', source, 'snapshot']") || keyText.includes('sessionEpoch')) {
-      issues.push({
-        code: 'account-query-key',
-        message: `${fromFile} 的 Account snapshot key 必须稳定且不得包含 sessionEpoch`
-      });
+      issues.push(
+        violation('account-query-key', `${fromFile} 的 Account snapshot key 必须稳定且不得包含 sessionEpoch`)
+      );
     }
   }
   return issues;
@@ -216,7 +219,7 @@ function listCodeFiles(directory) {
   });
 }
 
-function importedModuleSpecifiers(sourceFile) {
+function collectModuleImports(sourceFile, inspectNode) {
   const specifiers = new Set();
   const addStringLiteral = (node) => {
     if (node && ts.isStringLiteralLike(node)) specifiers.add(node.text);
@@ -236,10 +239,11 @@ function importedModuleSpecifiers(sourceFile) {
     } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
       addStringLiteral(node.argument.literal);
     }
+    inspectNode?.(node);
     ts.forEachChild(node, visit);
   };
   visit(sourceFile);
-  return [...specifiers];
+  return specifiers;
 }
 
 function isGlobalReference(node, checker) {
@@ -260,22 +264,6 @@ function isGlobalReference(node, checker) {
   return !symbol?.declarations?.length;
 }
 
-function domainIoIssues(sourceFile, relativeFile, checker) {
-  if (!relativeFile.startsWith('domain/')) return [];
-  const globals = new Set();
-  const visit = (node) => {
-    if (ts.isIdentifier(node) && FORBIDDEN_DOMAIN_IO_GLOBALS.has(node.text) && isGlobalReference(node, checker)) {
-      globals.add(node.text);
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
-  return [...globals].map((name) => ({
-    code: 'domain-io',
-    message: `${relativeFile} 的 domain model 不得依赖网络 I/O 全局：${name}`
-  }));
-}
-
 function isProductionSourceFile(relativeFile) {
   return !/\.test\.[^/]+$/.test(relativeFile);
 }
@@ -288,70 +276,89 @@ function externalBoundaryIssues(fromFile, specifier) {
   if (isInternalSpecifier(specifier) || !isProductionSourceFile(fromFile)) return [];
   const issues = [];
   if (fromFile.startsWith('domain/') && FORBIDDEN_DOMAIN_EXTERNAL_IMPORT.test(specifier)) {
-    issues.push({
-      code: 'domain-external-boundary',
-      message: `${fromFile} 的 domain 层不得依赖 UI/平台外部包：${specifier}`
-    });
+    issues.push(violation('domain-external-boundary', `${fromFile} 的 domain 层不得依赖 UI/平台外部包：${specifier}`));
   }
   if (fromFile.startsWith('sources/') && FORBIDDEN_SOURCES_EXTERNAL_IMPORT.test(specifier)) {
-    issues.push({
-      code: 'sources-no-ui-runtime',
-      message: `${fromFile} 的 sources 层不得依赖 React/UI 运行时：${specifier}`
-    });
+    issues.push(violation('sources-no-ui-runtime', `${fromFile} 的 sources 层不得依赖 React/UI 运行时：${specifier}`));
   }
   if (
     matchesPackage(specifier, 'react-native-webview') &&
     !fromFile.startsWith('features/account/') &&
     !WEBVIEW_HOST_ALLOWED_FILES.has(fromFile)
   ) {
-    issues.push({
-      code: 'webview-host-owner',
-      message: `${fromFile} 不得直接创建未授权的 WebView 宿主`
-    });
+    issues.push(violation('webview-host-owner', `${fromFile} 不得直接创建未授权的 WebView 宿主`));
   }
   if (matchesPackage(specifier, 'expo-blur') && fromFile !== 'ui/navigation/NavigationGlass.tsx') {
-    issues.push({
-      code: 'glass-owner',
-      message: `${fromFile} 不得绕过 NavigationGlass 直接依赖 expo-blur`
-    });
+    issues.push(violation('glass-owner', `${fromFile} 不得绕过 NavigationGlass 直接依赖 expo-blur`));
   }
   if (
     matchesPackage(specifier, 'expo-sqlite') &&
     !fromFile.startsWith('platform/storage/') &&
     !fromFile.startsWith('platform/persistence/')
   ) {
-    issues.push({
-      code: 'storage-owner-boundary',
-      message: `${fromFile} 不得绕过 platform 存储 owner 直接依赖 expo-sqlite`
-    });
+    issues.push(violation('storage-owner-boundary', `${fromFile} 不得绕过 platform 存储 owner 直接依赖 expo-sqlite`));
   }
   if (matchesPackage(specifier, 'expo-secure-store') && !SECURE_STORE_ALLOWED_FILES.has(fromFile)) {
-    issues.push({
-      code: 'storage-owner-boundary',
-      message: `${fromFile} 不得绕过凭据/代理存储 owner 直接依赖 expo-secure-store`
-    });
+    issues.push(
+      violation('storage-owner-boundary', `${fromFile} 不得绕过凭据/代理存储 owner 直接依赖 expo-secure-store`)
+    );
   }
   if (
     matchesPackage(specifier, '@react-native-async-storage/async-storage') &&
     !ASYNC_STORAGE_ALLOWED_FILES.has(fromFile)
   ) {
-    issues.push({
-      code: 'storage-owner-boundary',
-      message: `${fromFile} 不得绕过持久化存储 owner 直接依赖 AsyncStorage`
-    });
+    issues.push(violation('storage-owner-boundary', `${fromFile} 不得绕过持久化存储 owner 直接依赖 AsyncStorage`));
   }
   return issues;
 }
 
-function productionOwnerAstIssues(sourceFile, fromFile) {
+function isUrlReceiver(expression) {
+  return (
+    (ts.isIdentifier(expression) && URL_PASSWORD_RECEIVER_NAMES.has(expression.text)) ||
+    (ts.isNewExpression(expression) && ts.isIdentifier(expression.expression) && expression.expression.text === 'URL')
+  );
+}
+
+function isPasswordDestructuringElement(node) {
+  if (!ts.isBindingElement(node) || !ts.isObjectBindingPattern(node.parent)) return false;
+  const propertyKey = node.propertyName
+    ? ts.isIdentifier(node.propertyName) || ts.isStringLiteralLike(node.propertyName)
+      ? node.propertyName.text
+      : null
+    : ts.isIdentifier(node.name)
+      ? node.name.text
+      : null;
+  if (propertyKey !== 'password') return false;
+  const container = node.parent.parent;
+  if (ts.isVariableDeclaration(container) && container.initializer && isUrlReceiver(container.initializer)) {
+    return false;
+  }
+  return true;
+}
+
+function readsPassword(node) {
+  return (
+    (ts.isPropertyAccessExpression(node) && node.name.text === 'password') ||
+    (ts.isElementAccessExpression(node) &&
+      node.argumentExpression &&
+      ts.isStringLiteralLike(node.argumentExpression) &&
+      node.argumentExpression.text === 'password')
+  );
+}
+
+function collectPasswordAlias(node, names) {
+  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+    const init = node.initializer;
+    if (readsPassword(init) && !isUrlReceiver(init.expression)) names.add(node.name.text);
+  } else if (isPasswordDestructuringElement(node) && ts.isIdentifier(node.name)) names.add(node.name.text);
+}
+
+function productionOwnerAstIssues(sourceFile, fromFile, passwordAliasNames) {
   const issues = [];
   const sourceText = sourceFile.text;
   for (const term of RETIRED_USER_FACING_TERMS) {
     if (sourceText.includes(term)) {
-      issues.push({
-        code: 'retired-user-facing-terms',
-        message: `${fromFile} 禁止旧用户可见术语：${term}`
-      });
+      issues.push(violation('retired-user-facing-terms', `${fromFile} 禁止旧用户可见术语：${term}`));
     }
   }
   if (!isProductionSourceFile(fromFile)) return issues;
@@ -361,10 +368,7 @@ function productionOwnerAstIssues(sourceFile, fromFile) {
   const reportQueryClient = () => {
     if (reportedQueryClient) return;
     reportedQueryClient = true;
-    issues.push({
-      code: 'single-query-client',
-      message: `${fromFile} 不得创建第二个 QueryClient 实例`
-    });
+    issues.push(violation('single-query-client', `${fromFile} 不得创建第二个 QueryClient 实例`));
   };
 
   for (const statement of sourceFile.statements) {
@@ -375,32 +379,29 @@ function productionOwnerAstIssues(sourceFile, fromFile) {
 
     if (fromFile.startsWith('features/') && matchesPackage(specifier, 'react-native-paper')) {
       if (specifier !== 'react-native-paper') {
-        issues.push({
-          code: 'paper-primitive-owner',
-          message: `${fromFile} 不得通过子路径导入绕过共用控件限制：${specifier}`
-        });
+        issues.push(violation('paper-primitive-owner', `${fromFile} 不得通过子路径导入绕过共用控件限制：${specifier}`));
       } else {
         if (clause?.name) {
-          issues.push({
-            code: 'paper-primitive-owner',
-            message: `${fromFile} 不得通过默认导入绕过共用控件限制：react-native-paper`
-          });
+          issues.push(
+            violation('paper-primitive-owner', `${fromFile} 不得通过默认导入绕过共用控件限制：react-native-paper`)
+          );
         }
         const bindings = clause?.namedBindings;
         if (bindings && ts.isNamespaceImport(bindings)) {
-          issues.push({
-            code: 'paper-primitive-owner',
-            message: `${fromFile} 不得通过命名空间导入绕过共用控件限制：react-native-paper`
-          });
+          issues.push(
+            violation('paper-primitive-owner', `${fromFile} 不得通过命名空间导入绕过共用控件限制：react-native-paper`)
+          );
         } else if (bindings && ts.isNamedImports(bindings)) {
           for (const element of bindings.elements) {
             if (element.isTypeOnly) continue;
             const importedName = element.propertyName?.text || element.name.text;
             if (FORBIDDEN_PAPER_PRIMITIVES.has(importedName)) {
-              issues.push({
-                code: 'paper-primitive-owner',
-                message: `${fromFile} 不得直接导入 react-native-paper ${importedName}，请复用 @/ui/controls`
-              });
+              issues.push(
+                violation(
+                  'paper-primitive-owner',
+                  `${fromFile} 不得直接导入 react-native-paper ${importedName}，请复用 @/ui/controls`
+                )
+              );
             }
           }
         }
@@ -436,9 +437,6 @@ function productionOwnerAstIssues(sourceFile, fromFile) {
   const allowPasswordOwner = PASSWORD_ACCESS_ALLOWED_FILES.has(fromFile);
   const isTextChunk = (node) =>
     ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node);
-  const isUrlReceiver = (expression) =>
-    (ts.isIdentifier(expression) && URL_PASSWORD_RECEIVER_NAMES.has(expression.text)) ||
-    (ts.isNewExpression(expression) && ts.isIdentifier(expression.expression) && expression.expression.text === 'URL');
   const isJsonStringifyCall = (node) =>
     ts.isCallExpression(node) &&
     ((ts.isPropertyAccessExpression(node.expression) &&
@@ -451,24 +449,6 @@ function productionOwnerAstIssues(sourceFile, fromFile) {
         node.expression.argumentExpression &&
         ts.isStringLiteralLike(node.expression.argumentExpression) &&
         node.expression.argumentExpression.text === 'stringify'));
-  const passwordAliasNames = new Set();
-  const collectPasswordAliases = (node) => {
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
-      const init = node.initializer;
-      const readsPasswordProp =
-        ts.isPropertyAccessExpression(init) && init.name.text === 'password' && !isUrlReceiver(init.expression);
-      const readsPasswordElem =
-        ts.isElementAccessExpression(init) &&
-        init.argumentExpression &&
-        ts.isStringLiteralLike(init.argumentExpression) &&
-        init.argumentExpression.text === 'password' &&
-        !isUrlReceiver(init.expression);
-      if (readsPasswordProp || readsPasswordElem) passwordAliasNames.add(node.name.text);
-    } else if (isPasswordDestructuringElement(node) && ts.isIdentifier(node.name)) {
-      passwordAliasNames.add(node.name.text);
-    }
-    ts.forEachChild(node, collectPasswordAliases);
-  };
   const isPasswordValueIdentifier = (node) => {
     if (!ts.isIdentifier(node) || (node.text !== 'password' && !passwordAliasNames.has(node.text))) return false;
     const parent = node.parent;
@@ -480,56 +460,38 @@ function productionOwnerAstIssues(sourceFile, fromFile) {
     if (ts.isBindingElement(parent) && parent.propertyName === node) return false;
     return true;
   };
-  const isPasswordDestructuringElement = (node) => {
-    if (!ts.isBindingElement(node) || !ts.isObjectBindingPattern(node.parent)) return false;
-    const propertyKey = node.propertyName
-      ? ts.isIdentifier(node.propertyName) || ts.isStringLiteralLike(node.propertyName)
-        ? node.propertyName.text
-        : null
-      : ts.isIdentifier(node.name)
-        ? node.name.text
-        : null;
-    if (propertyKey !== 'password') return false;
-    const container = node.parent.parent;
-    if (ts.isVariableDeclaration(container) && container.initializer && isUrlReceiver(container.initializer)) {
-      return false;
-    }
-    return true;
-  };
-  collectPasswordAliases(sourceFile);
 
   const visit = (node, inJsxKey = false, inJsonStringify = false) => {
     const nextInJsxKey = inJsxKey || (ts.isJsxAttribute(node) && node.name.getText(sourceFile) === 'key');
     const nextInJsonStringify = inJsonStringify || isJsonStringifyCall(node);
-    const isPasswordProp = ts.isPropertyAccessExpression(node) && node.name.text === 'password';
-    const isPasswordElem =
-      ts.isElementAccessExpression(node) &&
-      node.argumentExpression &&
-      ts.isStringLiteralLike(node.argumentExpression) &&
-      node.argumentExpression.text === 'password';
+    const isPasswordRead = readsPassword(node);
     const isPasswordBind = isPasswordDestructuringElement(node);
 
     if (
       !reportedPasswordOwner &&
       !allowPasswordOwner &&
-      (((isPasswordProp || isPasswordElem) && !isUrlReceiver(node.expression)) || isPasswordBind)
+      ((isPasswordRead && !isUrlReceiver(node.expression)) || isPasswordBind)
     ) {
       reportedPasswordOwner = true;
-      issues.push({
-        code: 'proxy-credential-boundary',
-        message: `${fromFile} 不得在凭据/代理 owner 外读取 .password，派生代理作用域键请使用 @/domain/network/proxyScope`
-      });
+      issues.push(
+        violation(
+          'proxy-credential-boundary',
+          `${fromFile} 不得在凭据/代理 owner 外读取 .password，派生代理作用域键请使用 @/domain/network/proxyScope`
+        )
+      );
     }
     if (
       !reportedPasswordKeyOrJson &&
       (nextInJsxKey || nextInJsonStringify) &&
-      (isPasswordProp || isPasswordElem || isPasswordBind || isPasswordValueIdentifier(node))
+      (isPasswordRead || isPasswordBind || isPasswordValueIdentifier(node))
     ) {
       reportedPasswordKeyOrJson = true;
-      issues.push({
-        code: 'proxy-credential-boundary',
-        message: `${fromFile} 不得将 .password 写入 JSX key 或 JSON.stringify，请使用 @/domain/network/proxyScope`
-      });
+      issues.push(
+        violation(
+          'proxy-credential-boundary',
+          `${fromFile} 不得将 .password 写入 JSX key 或 JSON.stringify，请使用 @/domain/network/proxyScope`
+        )
+      );
     }
     if (
       fromFile.startsWith('features/') &&
@@ -542,10 +504,9 @@ function productionOwnerAstIssues(sourceFile, fromFile) {
         (ts.isIdentifier(node.expression) && node.expression.text === 'require'))
     ) {
       reportedPaperDynamic = true;
-      issues.push({
-        code: 'paper-primitive-owner',
-        message: `${fromFile} 不得通过动态导入绕过共用控件限制：${node.arguments[0].text}`
-      });
+      issues.push(
+        violation('paper-primitive-owner', `${fromFile} 不得通过动态导入绕过共用控件限制：${node.arguments[0].text}`)
+      );
     }
     if (
       !reportedQueryClient &&
@@ -563,10 +524,9 @@ function productionOwnerAstIssues(sourceFile, fromFile) {
       node.text === 'clearManagedLoginCookies'
     ) {
       reportedCookieClear = true;
-      issues.push({
-        code: 'cookie-clear-owner',
-        message: `${fromFile} 不得绕过 Account 清除事务调用 clearManagedLoginCookies`
-      });
+      issues.push(
+        violation('cookie-clear-owner', `${fromFile} 不得绕过 Account 清除事务调用 clearManagedLoginCookies`)
+      );
     }
     if (
       !reportedNavContainer &&
@@ -575,10 +535,9 @@ function productionOwnerAstIssues(sourceFile, fromFile) {
       node.text === 'NavigationContainer'
     ) {
       reportedNavContainer = true;
-      issues.push({
-        code: 'single-navigation-container',
-        message: `${fromFile} 不得在 AppNavigator 外使用 NavigationContainer`
-      });
+      issues.push(
+        violation('single-navigation-container', `${fromFile} 不得在 AppNavigator 外使用 NavigationContainer`)
+      );
     }
     if (
       !reportedSecretEnv &&
@@ -586,19 +545,15 @@ function productionOwnerAstIssues(sourceFile, fromFile) {
         (isTextChunk(node) && SECRET_ENV_PATTERN.test(node.text)))
     ) {
       reportedSecretEnv = true;
-      issues.push({
-        code: 'no-secret-env-in-src',
-        message: `${fromFile} 不得引用发布签名密钥环境变量或 .env.release.local`
-      });
+      issues.push(violation('no-secret-env-in-src', `${fromFile} 不得引用发布签名密钥环境变量或 .env.release.local`));
     }
     if (checkHexes && isTextChunk(node)) {
       const match = THEME_PALETTE_HEX_PATTERN.exec(node.text);
       if (match && !reportedHexes.has(match[0].toLowerCase())) {
         reportedHexes.add(match[0].toLowerCase());
-        issues.push({
-          code: 'no-theme-hex-literals',
-          message: `${fromFile} 不得硬编码主题色板字面量 ${match[0]}，请使用 theme token`
-        });
+        issues.push(
+          violation('no-theme-hex-literals', `${fromFile} 不得硬编码主题色板字面量 ${match[0]}，请使用 theme token`)
+        );
       }
     }
     if (checkUntypedModel && !reportedUntypedModel) {
@@ -616,10 +571,12 @@ function productionOwnerAstIssues(sourceFile, fromFile) {
         (node.type?.kind === ts.SyntaxKind.UnknownKeyword || node.type?.kind === ts.SyntaxKind.AnyKeyword);
       if (isUntypedRecord || isUntypedIndexSignature) {
         reportedUntypedModel = true;
-        issues.push({
-          code: 'no-untyped-domain-models',
-          message: `${fromFile} 不得使用无类型 Record<string, unknown|any> 或索引签名绕过领域模型边界`
-        });
+        issues.push(
+          violation(
+            'no-untyped-domain-models',
+            `${fromFile} 不得使用无类型 Record<string, unknown|any> 或索引签名绕过领域模型边界`
+          )
+        );
       }
     }
     ts.forEachChild(node, (child) => visit(child, nextInJsxKey, nextInJsonStringify));
@@ -628,7 +585,7 @@ function productionOwnerAstIssues(sourceFile, fromFile) {
   return issues;
 }
 
-function globalWebViewStateIssues(sourceFile, relativeFile) {
+function createWebViewStateCheck(sourceFile, relativeFile, issues) {
   const webViewNames = new Set();
   const webViewNamespaces = new Set();
   for (const statement of sourceFile.statements) {
@@ -650,7 +607,6 @@ function globalWebViewStateIssues(sourceFile, relativeFile) {
       ts.isIdentifier(tagName.expression) &&
       webViewNamespaces.has(tagName.expression.text) &&
       tagName.name.text === 'WebView');
-  const issues = [];
   const processGlobalCleanupMethods = new Set(['deleteAllData', 'removeAllCookies', 'removeSessionCookies']);
   const calledMethodName = (expression) => {
     if (ts.isPropertyAccessExpression(expression)) return expression.name.text;
@@ -663,14 +619,16 @@ function globalWebViewStateIssues(sourceFile, relativeFile) {
     }
     return ts.isIdentifier(expression) ? expression.text : null;
   };
-  const visit = (node) => {
+  return (node) => {
     if ((ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) && isWebViewTag(node.tagName)) {
       for (const attribute of node.attributes.properties) {
         if (ts.isJsxSpreadAttribute(attribute)) {
-          issues.push({
-            code: 'global-webview-state-owner',
-            message: `${relativeFile} 不得向功能 WebView 透传可能包含全局清理能力的 props`
-          });
+          issues.push(
+            violation(
+              'global-webview-state-owner',
+              `${relativeFile} 不得向功能 WebView 透传可能包含全局清理能力的 props`
+            )
+          );
           continue;
         }
         if (!ts.isJsxAttribute(attribute) || attribute.name.getText(sourceFile) !== 'incognito') continue;
@@ -679,10 +637,12 @@ function globalWebViewStateIssues(sourceFile, relativeFile) {
           ts.isJsxExpression(attribute.initializer) &&
           attribute.initializer.expression?.kind === ts.SyntaxKind.FalseKeyword;
         if (!explicitlyFalse) {
-          issues.push({
-            code: 'global-webview-state-owner',
-            message: `${relativeFile} 不得让功能 WebView 通过 incognito 清理进程级 Cookie 与缓存`
-          });
+          issues.push(
+            violation(
+              'global-webview-state-owner',
+              `${relativeFile} 不得让功能 WebView 通过 incognito 清理进程级 Cookie 与缓存`
+            )
+          );
         }
       }
     }
@@ -691,16 +651,12 @@ function globalWebViewStateIssues(sourceFile, relativeFile) {
       const clearsSharedState = methodName && processGlobalCleanupMethods.has(methodName);
       const clearsSharedCache = methodName === 'clearCache' && node.arguments[0]?.kind !== ts.SyntaxKind.FalseKeyword;
       if (clearsSharedState || clearsSharedCache) {
-        issues.push({
-          code: 'global-webview-state-owner',
-          message: `${relativeFile} 不得调用进程级 WebView 清理能力：${methodName}`
-        });
+        issues.push(
+          violation('global-webview-state-owner', `${relativeFile} 不得调用进程级 WebView 清理能力：${methodName}`)
+        );
       }
     }
-    ts.forEachChild(node, visit);
   };
-  visit(sourceFile);
-  return issues;
 }
 
 function globalWebViewPluginIssues(projectRoot) {
@@ -731,10 +687,9 @@ function globalWebViewPluginIssues(projectRoot) {
         : contents;
       const pluginFile = path.relative(projectRoot, pluginPath).replaceAll('\\', '/');
       return forbidden.flatMap((pattern) =>
-        [...sourceText.matchAll(pattern)].map(() => ({
-          code: 'global-webview-state-owner',
-          message: `${pluginFile} 不得调用进程级 WebView 清理能力`
-        }))
+        [...sourceText.matchAll(pattern)].map(() =>
+          violation('global-webview-state-owner', `${pluginFile} 不得调用进程级 WebView 清理能力`)
+        )
       );
     });
 }
@@ -781,20 +736,16 @@ function appRuntimeImportIssues(sourceFile, fromFile) {
     const specifier = statement.moduleSpecifier.text;
     if (!isInternalSpecifier(specifier)) continue;
     if (/(?:^|\/)components(?:\/|$)/.test(specifier) || /Screen$/.test(moduleName(specifier))) {
-      issues.push({
-        code: 'app-runtime-presentation-import',
-        message: `${fromFile} 不得依赖 Screen/component：${specifier}`
-      });
+      issues.push(violation('app-runtime-presentation-import', `${fromFile} 不得依赖 Screen/component：${specifier}`));
     }
     const namedImports = statement.importClause?.namedBindings;
     const typeOnlyImport =
       statement.importClause?.isTypeOnly ||
       (namedImports && ts.isNamedImports(namedImports) && namedImports.elements.every((element) => element.isTypeOnly));
     if (/^@\/features\/[^/]+\/[^/]*Route$/.test(specifier) && !typeOnlyImport) {
-      issues.push({
-        code: 'app-runtime-route-value-import',
-        message: `${fromFile} 对 route entry 只允许 type import：${specifier}`
-      });
+      issues.push(
+        violation('app-runtime-route-value-import', `${fromFile} 对 route entry 只允许 type import：${specifier}`)
+      );
     }
   }
   return issues;
@@ -814,10 +765,9 @@ function routeRuntimeProjectionIssues(sourceFile, fromFile) {
         (argument) => ts.isTypeQueryNode(argument) && lastEntityName(argument.exprName).endsWith('Screen')
       )
     ) {
-      issues.push({
-        code: 'route-runtime-screen-projection',
-        message: `${fromFile} 的 ${ownerName} 不得投影 Screen ComponentProps`
-      });
+      issues.push(
+        violation('route-runtime-screen-projection', `${fromFile} 的 ${ownerName} 不得投影 Screen ComponentProps`)
+      );
     }
     ts.forEachChild(node, (child) => visitRuntimeType(child, ownerName));
   };
@@ -832,43 +782,21 @@ function routeRuntimeProjectionIssues(sourceFile, fromFile) {
   return issues;
 }
 
-function rawAccountSessionIssues(sourceFile, fromFile) {
-  const issues = [];
-  const report = () => {
-    if (issues.length === 0) {
-      issues.push({ code: 'raw-account-session', message: `${fromFile} 不得读取 accountRuntime.session` });
-    }
-  };
-  const visit = (node) => {
-    if (
-      ts.isPropertyAccessExpression(node) &&
-      ts.isIdentifier(node.expression) &&
-      node.expression.text === 'accountRuntime' &&
-      node.name.text === 'session'
-    ) {
-      report();
-    } else if (
-      ts.isElementAccessExpression(node) &&
-      ts.isIdentifier(node.expression) &&
-      node.expression.text === 'accountRuntime' &&
-      ts.isStringLiteralLike(node.argumentExpression) &&
-      node.argumentExpression.text === 'session'
-    ) {
-      report();
-    } else if (
-      ts.isVariableDeclaration(node) &&
-      node.initializer &&
-      ts.isIdentifier(node.initializer) &&
-      node.initializer.text === 'accountRuntime' &&
-      ts.isObjectBindingPattern(node.name) &&
-      node.name.elements.some((element) => (element.propertyName || element.name).getText(sourceFile) === 'session')
-    ) {
-      report();
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
-  return issues;
+function readsRawAccountSession(node, sourceFile) {
+  if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+    if (!ts.isIdentifier(node.expression) || node.expression.text !== 'accountRuntime') return false;
+    return ts.isPropertyAccessExpression(node)
+      ? node.name.text === 'session'
+      : ts.isStringLiteralLike(node.argumentExpression) && node.argumentExpression.text === 'session';
+  }
+  return (
+    ts.isVariableDeclaration(node) &&
+    node.initializer &&
+    ts.isIdentifier(node.initializer) &&
+    node.initializer.text === 'accountRuntime' &&
+    ts.isObjectBindingPattern(node.name) &&
+    node.name.elements.some((element) => (element.propertyName || element.name).getText(sourceFile) === 'session')
+  );
 }
 
 function rawAccountCapabilityProjectionIssues(sourceFile, fromFile) {
@@ -885,7 +813,7 @@ function rawAccountCapabilityProjectionIssues(sourceFile, fromFile) {
     !ts.isReturnStatement(runtimeReturn) ||
     !ts.isObjectLiteralExpression(runtimeReturn.expression)
   ) {
-    return [{ code: 'account-runtime-groups', message: `${fromFile} 必须直接返回 AccountRuntime 四能力组` }];
+    return [violation('account-runtime-groups', `${fromFile} 必须直接返回 AccountRuntime 四能力组`)];
   }
   const runtimeProperties = runtimeReturn.expression.properties;
   const runtimePropertyNames = runtimeProperties
@@ -897,7 +825,7 @@ function rawAccountCapabilityProjectionIssues(sourceFile, fromFile) {
     runtimePropertyNames.some((name) => !ACCOUNT_RUNTIME_GROUP_CAPABILITIES.has(name)) ||
     [...ACCOUNT_RUNTIME_GROUP_CAPABILITIES.keys()].some((name) => !runtimePropertyNames.includes(name))
   ) {
-    issues.push({ code: 'account-runtime-groups', message: `${fromFile} 顶层只允许 read/write/center/hosts` });
+    issues.push(violation('account-runtime-groups', `${fromFile} 顶层只允许 read/write/center/hosts`));
   }
   for (const [group, allowed] of ACCOUNT_RUNTIME_GROUP_CAPABILITIES) {
     const property = runtimeProperties.find(
@@ -1001,10 +929,9 @@ function behaviorTestSourceReadIssues(projectRoot, files, program) {
   const checker = program.getTypeChecker();
   return files
     .filter((file) => readsOutsideFixtures(program.getSourceFile(file), projectRoot, checker))
-    .map((file) => ({
-      code: 'behavior-test-source-read',
-      message: `${relativePath(projectRoot, file)} 不得读取生产源码字符串证明行为`
-    }));
+    .map((file) =>
+      violation('behavior-test-source-read', `${relativePath(projectRoot, file)} 不得读取生产源码字符串证明行为`)
+    );
 }
 
 function isInternalSpecifier(specifier) {
@@ -1019,28 +946,19 @@ function moduleName(modulePath) {
 function compositionIssue(fromFile, specifier) {
   if (!isInternalSpecifier(specifier)) return null;
   if (fromFile === 'app/AppComposition.tsx' && !APP_COMPOSITION_ALLOWED_INTERNAL_IMPORTS.has(specifier)) {
-    return {
-      code: 'app-composition-import',
-      message: `${fromFile} 只能依赖深 runtime、全局 owner host 与 AppRoutes：${specifier}`
-    };
+    return violation(
+      'app-composition-import',
+      `${fromFile} 只能依赖深 runtime、全局 owner host 与 AppRoutes：${specifier}`
+    );
   }
   if (fromFile === 'app/AppRoutes.tsx' && !APP_ROUTES_ALLOWED_INTERNAL_IMPORTS.has(specifier)) {
-    return {
-      code: 'app-routes-import',
-      message: `${fromFile} 只能映射 feature route entry：${specifier}`
-    };
+    return violation('app-routes-import', `${fromFile} 只能映射 feature route entry：${specifier}`);
   }
   if (fromFile === 'app/AppNavigator.tsx' && specifier.startsWith('@/features/')) {
-    return {
-      code: 'app-navigator-feature',
-      message: `${fromFile} 不得依赖 feature：${specifier}`
-    };
+    return violation('app-navigator-feature', `${fromFile} 不得依赖 feature：${specifier}`);
   }
   if (fromFile === 'app/useAppTheme.ts' && specifier.startsWith('@/features/')) {
-    return {
-      code: 'app-theme-feature-import',
-      message: `${fromFile} 不得依赖 feature：${specifier}`
-    };
+    return violation('app-theme-feature-import', `${fromFile} 不得依赖 feature：${specifier}`);
   }
   return null;
 }
@@ -1055,14 +973,13 @@ function resolveInternalModule(fromFile, specifier, srcDir, filesByPath) {
     return null;
   }
 
-  const candidates = [
-    basePath,
-    ...METRO_RESOLUTION_EXTENSIONS.map((extension) => `${basePath}${extension}`),
-    ...METRO_RESOLUTION_EXTENSIONS.map((extension) => path.join(basePath, `index${extension}`))
-  ];
-  for (const candidate of candidates) {
-    const target = filesByPath.get(normalizedPath(candidate));
-    if (target) return target;
+  const direct = filesByPath.get(normalizedPath(basePath));
+  if (direct) return direct;
+  for (const prefix of [basePath, path.join(basePath, 'index')]) {
+    for (const extension of METRO_RESOLUTION_EXTENSIONS) {
+      const target = filesByPath.get(normalizedPath(prefix + extension));
+      if (target) return target;
+    }
   }
   return null;
 }
@@ -1080,16 +997,10 @@ function ownershipUnit(relativeFile) {
 function importStyleIssue(fromFile, toFile, specifier) {
   const sameUnit = ownershipUnit(fromFile) === ownershipUnit(toFile);
   if (sameUnit && specifier.startsWith('@/')) {
-    return {
-      code: 'import-style',
-      message: `${fromFile} 在同一模块内应使用相对路径导入 ${toFile}`
-    };
+    return violation('import-style', `${fromFile} 在同一模块内应使用相对路径导入 ${toFile}`);
   }
   if (!sameUnit && specifier.startsWith('.')) {
-    return {
-      code: 'import-style',
-      message: `${fromFile} 跨模块应使用 @/ 导入 ${toFile}`
-    };
+    return violation('import-style', `${fromFile} 跨模块应使用 @/ 导入 ${toFile}`);
   }
   return null;
 }
@@ -1100,16 +1011,10 @@ function dependencyIssue(fromFile, toFile) {
   const fromRoot = fromParts[0];
   const toRoot = toParts[0];
   if (!ALLOWED_DEPENDENCIES[fromRoot]?.has(toRoot)) {
-    return {
-      code: 'dependency-direction',
-      message: `${fromFile} 不得依赖 ${toFile}`
-    };
+    return violation('dependency-direction', `${fromFile} 不得依赖 ${toFile}`);
   }
   if (fromRoot === 'features' && toRoot === 'features' && fromParts[1] !== toParts[1]) {
-    return {
-      code: 'cross-feature',
-      message: `${fromFile} 不得跨 feature 依赖 ${toFile}`
-    };
+    return violation('cross-feature', `${fromFile} 不得跨 feature 依赖 ${toFile}`);
   }
   if (
     isProductionSourceFile(fromFile) &&
@@ -1117,19 +1022,16 @@ function dependencyIssue(fromFile, toFile) {
     toRoot === 'sources' &&
     toParts.length > 2
   ) {
-    return {
-      code: fromRoot === 'app' ? 'app-no-source-internals' : 'features-no-source-internals',
-      message: `${fromFile} 不得直接依赖 source adapter 内部模块 ${toFile}，请通过 @/domain/ 或 @/sources/<gateway> 共享契约`
-    };
+    return violation(
+      fromRoot === 'app' ? 'app-no-source-internals' : 'features-no-source-internals',
+      `${fromFile} 不得直接依赖 source adapter 内部模块 ${toFile}，请通过 @/domain/ 或 @/sources/<gateway> 共享契约`
+    );
   }
   if (fromRoot === 'sources' && toRoot === 'sources') {
     const fromProvider = fromParts.length > 2 ? fromParts[1] : null;
     const toProvider = toParts.length > 2 ? toParts[1] : null;
     if (toProvider && PROVIDER_MODULES.has(toProvider) && fromProvider !== toProvider && fromProvider !== null) {
-      return {
-        code: 'cross-provider',
-        message: `${fromFile} 不得横向依赖 provider ${toFile}`
-      };
+      return violation('cross-provider', `${fromFile} 不得横向依赖 provider ${toFile}`);
     }
   }
   return null;
@@ -1183,17 +1085,14 @@ export function analyzeArchitecture(srcDir) {
   if (existsSync(bootstrap)) {
     const source = ts.createSourceFile(bootstrap, readFileSync(bootstrap, 'utf8'), ts.ScriptTarget.Latest, true);
     for (const hook of importedRawStateHooks(source)) {
-      issues.push({ code: 'app-root-state-hook', message: `App.tsx 不得持有 React 业务状态 hook：${hook}` });
+      issues.push(violation('app-root-state-hook', `App.tsx 不得持有 React 业务状态 hook：${hook}`));
     }
-    for (const specifier of importedModuleSpecifiers(source)) {
+    for (const specifier of collectModuleImports(source)) {
       if (
         isInternalSpecifier(specifier) &&
         !['@/app/AppComposition', '@/platform/query/serverState'].includes(specifier)
       ) {
-        issues.push({
-          code: 'app-root-import',
-          message: `App.tsx 只能直接装配 AppComposition 与 Query 客户端：${specifier}`
-        });
+        issues.push(violation('app-root-import', `App.tsx 只能直接装配 AppComposition 与 Query 客户端：${specifier}`));
       }
     }
   }
@@ -1202,14 +1101,14 @@ export function analyzeArchitecture(srcDir) {
 
   for (const requiredRoot of ROOT_MODULES) {
     if (!rootDirectories.has(requiredRoot)) {
-      issues.push({ code: 'missing-root', message: `缺少 src/${requiredRoot}/` });
+      issues.push(violation('missing-root', `缺少 src/${requiredRoot}/`));
     }
   }
   for (const entry of entries) {
     if (entry.isFile()) {
-      issues.push({ code: 'root-file', message: `src/ 根目录不得包含源码文件：${entry.name}` });
+      issues.push(violation('root-file', `src/ 根目录不得包含源码文件：${entry.name}`));
     } else if (entry.isDirectory() && !ROOT_MODULE_SET.has(entry.name)) {
-      issues.push({ code: 'unexpected-root', message: `src/ 仅允许六类 ownership 目录：${entry.name}/` });
+      issues.push(violation('unexpected-root', `src/ 仅允许六类 ownership 目录：${entry.name}/`));
     }
   }
 
@@ -1240,22 +1139,44 @@ export function analyzeArchitecture(srcDir) {
       ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
     const fromFile = relativePath(resolvedSrcDir, file);
     if (/\/index\.(?:tsx?|cjs)$/.test(`/${fromFile}`)) {
-      issues.push({ code: 'barrel', message: `禁止 barrel 文件：${fromFile}` });
+      issues.push(violation('barrel', `禁止 barrel 文件：${fromFile}`));
     }
     if (fromFile === 'app/useAppRuntime.ts' || fromFile === 'app/useAppRuntime.tsx') {
       for (const hook of importedRawStateHooks(sourceFile)) {
-        issues.push({ code: 'app-runtime-state-hook', message: `${fromFile} 不得持有 React 业务状态 hook：${hook}` });
+        issues.push(violation('app-runtime-state-hook', `${fromFile} 不得持有 React 业务状态 hook：${hook}`));
       }
     }
     issues.push(...appRuntimeImportIssues(sourceFile, fromFile));
     issues.push(...routeRuntimeProjectionIssues(sourceFile, fromFile));
-    issues.push(...rawAccountSessionIssues(sourceFile, fromFile));
+    const webViewIssues = [];
+    const checkWebView = createWebViewStateCheck(sourceFile, fromFile, webViewIssues);
+    const domainGlobals = fromFile.startsWith('domain/') ? new Set() : undefined;
+    const passwordAliases = new Set();
+    const production = isProductionSourceFile(fromFile);
+    let rawAccountSession = false;
+    const specifiers = collectModuleImports(sourceFile, (node) => {
+      rawAccountSession ||= readsRawAccountSession(node, sourceFile);
+      checkWebView(node);
+      if (production) collectPasswordAlias(node, passwordAliases);
+      if (
+        domainGlobals &&
+        ts.isIdentifier(node) &&
+        FORBIDDEN_DOMAIN_IO_GLOBALS.has(node.text) &&
+        isGlobalReference(node, checker)
+      )
+        domainGlobals.add(node.text);
+    });
+    if (rawAccountSession) {
+      issues.push(violation('raw-account-session', `${fromFile} 不得读取 accountRuntime.session`));
+    }
     issues.push(...rawAccountCapabilityProjectionIssues(sourceFile, fromFile));
     issues.push(...accountSnapshotOwnershipIssues(sourceFile, fromFile));
-    issues.push(...domainIoIssues(sourceFile, fromFile, checker));
-    issues.push(...productionOwnerAstIssues(sourceFile, fromFile));
-    issues.push(...globalWebViewStateIssues(sourceFile, fromFile));
-    for (const specifier of importedModuleSpecifiers(sourceFile)) {
+    for (const name of domainGlobals ?? []) {
+      issues.push(violation('domain-io', `${fromFile} 的 domain model 不得依赖网络 I/O 全局：${name}`));
+    }
+    issues.push(...productionOwnerAstIssues(sourceFile, fromFile, passwordAliases));
+    issues.push(...webViewIssues);
+    for (const specifier of specifiers) {
       issues.push(...externalBoundaryIssues(fromFile, specifier));
       const appIssue = compositionIssue(fromFile, specifier);
       if (appIssue) issues.push(appIssue);
@@ -1263,7 +1184,7 @@ export function analyzeArchitecture(srcDir) {
       if (!target) continue;
       const toFile = relativePath(resolvedSrcDir, target);
       if (fromFile === 'app/AppNavigator.tsx' && toFile.startsWith('features/')) {
-        issues.push({ code: 'app-navigator-feature', message: `${fromFile} 不得依赖 feature：${toFile}` });
+        issues.push(violation('app-navigator-feature', `${fromFile} 不得依赖 feature：${toFile}`));
       }
       graph.get(fromFile).add(toFile);
       const styleIssue = importStyleIssue(fromFile, toFile, specifier);
@@ -1277,7 +1198,7 @@ export function analyzeArchitecture(srcDir) {
   issues.push(...globalWebViewPluginIssues(path.dirname(resolvedSrcDir)));
 
   for (const cycle of findDependencyCycles(graph)) {
-    issues.push({ code: 'cycle', message: `检测到依赖环：${cycle.join(' -> ')}` });
+    issues.push(violation('cycle', `检测到依赖环：${cycle.join(' -> ')}`));
   }
 
   return { files: files.map((file) => relativePath(resolvedSrcDir, file)), graph, issues };
@@ -1315,26 +1236,16 @@ export function findReverseImpact(graph, rawTargets) {
   }
   const targetSet = new Set(normalizedTargets);
   const direct = new Set();
-  const transitive = new Set();
-  const queue = [];
   for (const target of targetSet) {
     for (const caller of reverse.get(target) || []) {
-      if (!targetSet.has(caller)) {
-        direct.add(caller);
-        if (!transitive.has(caller)) {
-          transitive.add(caller);
-          queue.push(caller);
-        }
-      }
+      if (!targetSet.has(caller)) direct.add(caller);
     }
   }
-  while (queue.length > 0) {
-    const current = queue.shift();
+  // Set iterators also visit newly discovered callers once, including across cycles.
+  const transitive = new Set(direct);
+  for (const current of transitive) {
     for (const caller of reverse.get(current) || []) {
-      if (!targetSet.has(caller) && !transitive.has(caller)) {
-        transitive.add(caller);
-        queue.push(caller);
-      }
+      if (!targetSet.has(caller)) transitive.add(caller);
     }
   }
   return {

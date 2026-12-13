@@ -9,7 +9,7 @@ import type { Source } from '@/domain/forum/models';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import { installTopicRouteDispatch } from '@/ui/navigation/appRouteActions';
 import type { Screen } from '@/ui/navigation/types';
-import { hasAppRoute, navigationRef } from './appNavigation';
+import { appRouteKeys, hasAppRoute, navigationRef } from './appNavigation';
 
 export function useAppTopicNavigationRuntime({
   appActive,
@@ -57,7 +57,7 @@ export function useAppTopicNavigationRuntime({
   useLayoutEffect(() => () => entryPrefetch.discardRemoved(() => false), [entryPrefetch]);
   const onScreenChange = useLatestCallback((screen: Screen, routeKey: string) => {
     publishNavigationScreen(screen, routeKey);
-    entryPrefetch.discardRemoved(hasAppRoute);
+    entryPrefetch.discardRemoved(hasAppRoute, appRouteKeys);
   });
   return { entryPrefetch, topicStateIndex, onScreenChange };
 }

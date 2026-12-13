@@ -2,7 +2,8 @@ import type { HTMLElement } from 'node-html-parser';
 import type { QuotedPostMetadata, QuotedPostReference, Reply, Source, Topic, TopicDetail } from './models';
 import { isDiscourseSource, sourceCatalog, type DiscourseSource } from './sourceCatalog';
 import { parseForumTopicLink, parseForumUserLink } from './links';
-import { absoluteUrl, createForumTextIndex, textContentFromHtml } from './html';
+import { stripDiscourseCalloutMarkersFromExcerpt } from './callouts';
+import { absoluteUrl, forumNodeText, textContentFromHtml, usernameFromForumAvatarUrl } from './html';
 
 export interface ToggleTopicBodyQuoteOptions {
   instanceKey: string;
@@ -32,24 +33,16 @@ export function topicForQuotedPost(quote: QuotedPostMetadata, baseUrl?: string):
     : null;
 }
 
-function boundedQuotedPostPreview(value: string | undefined) {
-  const normalized = String(value || '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  const characters: string[] = [];
-  let truncated = false;
+function boundedQuotedPostPreview(value: string) {
+  const normalized = value.replace(/\s+/g, ' ').trim();
+  if (normalized.length <= MAX_QUOTED_POST_PREVIEW_CHARACTERS) return normalized;
+  let count = 0;
+  let end = 0;
   for (const character of normalized) {
-    if (characters.length >= MAX_QUOTED_POST_PREVIEW_CHARACTERS) {
-      truncated = true;
-      break;
-    }
-    characters.push(character);
+    if (++count > MAX_QUOTED_POST_PREVIEW_CHARACTERS) return normalized.slice(0, end).trimEnd() + '…';
+    if (count < MAX_QUOTED_POST_PREVIEW_CHARACTERS) end += character.length;
   }
-  if (!truncated) return normalized;
-  return `${characters
-    .slice(0, MAX_QUOTED_POST_PREVIEW_CHARACTERS - 1)
-    .join('')
-    .trimEnd()}…`;
+  return normalized;
 }
 
 function discourseQuoteNodeAttribute(node: HTMLElement | null | undefined, name: string) {
@@ -62,10 +55,7 @@ function discourseQuoteNodeText(node: HTMLElement | null | undefined) {
 
 function quotedAuthorLabelFromTitle(title: HTMLElement | null, topicLink: HTMLElement | null | undefined) {
   if (!title) return '';
-  const value = createForumTextIndex(title, topicLink ? new Set([topicLink]) : undefined)
-    .range(title)
-    .map(({ tape, start, end }) => tape.text.slice(start, end))
-    .join('')
+  const value = forumNodeText(title, topicLink ? new Set([topicLink]) : undefined)
     .replace(/\s+/g, ' ')
     .trim();
   return (
@@ -73,18 +63,6 @@ function quotedAuthorLabelFromTitle(title: HTMLElement | null, topicLink: HTMLEl
     value.match(/([^:：\s]{1,64})\s*[:：]\s*$/)?.[1]?.trim() ||
     ''
   );
-}
-
-function quotedAuthorLabelFromAvatarUrl(value: string) {
-  const match =
-    value.match(/(?:^|\/)user_avatar\/(?:[^/?#]+\/)?([^/?#]+)\/\d+(?:\/|$)/i) ||
-    value.match(/(?:^|\/)letter_avatar\/([^/?#]+)\/\d+(?:\/|$)/i);
-  if (!match) return '';
-  try {
-    return decodeURIComponent(match[1]).trim();
-  } catch {
-    return match[1].trim();
-  }
 }
 
 export function discourseQuotedPostMetadataFromNode(
@@ -119,9 +97,9 @@ export function discourseQuotedPostMetadataFromNode(
     discourseQuoteNodeAttribute(node, 'data-display-name') ||
     quotedAuthorLabelFromTitle(title, topicLink) ||
     username ||
-    quotedAuthorLabelFromAvatarUrl(rawAvatar);
+    usernameFromForumAvatarUrl(rawAvatar);
   const preview = boundedQuotedPostPreview(
-    discourseQuoteNodeText(node.querySelector('blockquote')).replace(/\[![^\]]+\][+-]?[ \t]*/gim, '')
+    stripDiscourseCalloutMarkersFromExcerpt(discourseQuoteNodeText(node.querySelector('blockquote')))
   );
   const topicTitle = discourseQuoteNodeText(topicLink);
   const topicUrl = discourseQuoteNodeAttribute(topicLink, 'href');

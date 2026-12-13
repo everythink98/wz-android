@@ -38,6 +38,16 @@ describe('plain forum text', () => {
     ).toBe('AB\nC\nD\n[sticker]\nfirst\n\n  second &lt;x&gt;');
   });
 
+  it('keeps wide columns and literal preformatted lines but folds whitespace around ordinary breaks', () => {
+    const gap = ' '.repeat(16_384);
+    const columns = `host${gap}status`;
+    const html =
+      `<P>${columns} \t<BR />\f \n\n\v next</P>` +
+      `<PRE class="log">${columns}\n\n  &amp; done</PRE>\t<IMG title="result">&lt;end&gt;`;
+    expect(stripHtml(html)).toBe(`${columns}\nnext\n${columns}\n\n  & done\nresult <end>`);
+    expect(stripHtml(html, { imageLabels: false })).toBe(`${columns}\nnext\n${columns}\n\n  & done\n<end>`);
+  });
+
   it('retains spaceless comparisons, quotes, and subsequent real tags in copied body text', () => {
     expect(stripHtml("x<y, 'inline <b>keep</b>' <i>end</i>")).toBe("x<y, 'inline keep' end");
     expect(stripHtml("x<y 'inline <b>keep</b>' <i>end</i>")).toBe("x<y 'inline keep' end");

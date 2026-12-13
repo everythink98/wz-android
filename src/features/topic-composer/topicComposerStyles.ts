@@ -1,5 +1,6 @@
 import { StyleSheet } from 'react-native';
 import {
+  createUiTypography,
   readerRadii,
   type ReaderStyleSettings,
   fontFamilyValue,
@@ -9,7 +10,7 @@ import {
 
 export function createTopicComposerStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
   const font = fontFamilyValue(settings.fontFamily);
-  const uiFontFamily = fontFamilyValue(settings.uiFontFamily);
+  const ui = createUiTypography(settings);
   return StyleSheet.create({
     root: { flex: 1, backgroundColor: theme.surface },
     header: {
@@ -41,31 +42,18 @@ export function createTopicComposerStyles(theme: ReaderTheme, settings: ReaderSt
     },
     siteName: { flexDirection: 'row', alignItems: 'center', gap: 5, flexShrink: 0 },
     heading: {
-      color: theme.ink,
-      fontFamily: uiFontFamily,
-      fontSize: Math.round(16 * settings.uiFontScale),
-      lineHeight: Math.round(22 * settings.uiFontScale),
-      includeFontPadding: false,
-      fontWeight: '600',
+      ...ui.weightedText('600', theme.ink, 16, 22),
       flexShrink: 1
     },
     text: {
-      color: theme.ink,
-      fontFamily: uiFontFamily,
-      fontSize: Math.round(14 * settings.uiFontScale),
-      lineHeight: Math.round(20 * settings.uiFontScale),
-      includeFontPadding: false,
+      ...ui.text(theme.ink, 14, 20),
       flexShrink: 1
     },
     muted: {
-      color: theme.muted,
-      fontFamily: uiFontFamily,
-      fontSize: Math.round(12 * settings.uiFontScale),
-      lineHeight: Math.round(18 * settings.uiFontScale),
-      includeFontPadding: false,
+      ...ui.text(theme.muted, 12, 18),
       flexShrink: 1
     },
-    error: { color: theme.danger, fontFamily: uiFontFamily, ...textSizeStyle(Math.round(13 * settings.uiFontScale)) },
+    error: ui.text(theme.danger, 13),
     meta: { paddingHorizontal: 16, paddingTop: 8, paddingBottom: 4, gap: 4 },
     yaohuoMeta: { paddingTop: 12, paddingBottom: 8, gap: 8 },
     metaViewport: { maxHeight: '42%', flexGrow: 0, flexShrink: 1 },
@@ -99,12 +87,7 @@ export function createTopicComposerStyles(theme: ReaderTheme, settings: ReaderSt
     },
     settingsLabel: { flexShrink: 1, fontWeight: '500', fontSize: Math.round(13 * settings.uiFontScale) },
     attachmentLabelRow: { flexDirection: 'row', flexShrink: 1, alignItems: 'center', gap: 6 },
-    attachmentCount: {
-      color: theme.primary,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(Math.round(12 * settings.uiFontScale)),
-      fontWeight: '600'
-    },
+    attachmentCount: ui.weightedText('600', theme.primary, 12),
     row: { flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
     spread: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' },
     title: {
@@ -128,12 +111,7 @@ export function createTopicComposerStyles(theme: ReaderTheme, settings: ReaderSt
     input: {
       minHeight: 48
     },
-    label: {
-      color: theme.ink,
-      fontFamily: uiFontFamily,
-      ...textSizeStyle(Math.round(13 * settings.uiFontScale)),
-      fontWeight: '500'
-    },
+    label: ui.weightedText('500', theme.ink, 13),
     field: { gap: 6, marginBottom: 12 },
     editor: { flex: 1, minHeight: 120 },
     metadataSummary: {

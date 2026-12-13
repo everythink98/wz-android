@@ -1440,6 +1440,29 @@ describe('Discourse notifications', () => {
     expect(secondPage.items.map((item) => item.id)).toEqual(['3']);
   });
 
+  it('distinguishes invalid rows from unread and category filters in the same page', async () => {
+    const page = await linuxDoNotificationAdapter.listPage({
+      categoryId: 'replies',
+      identityKey: 'linuxdo:7',
+      userId: '7',
+      unreadOnly: true,
+      fetcher: async (input: string) =>
+        new URL(input).pathname === '/site.json'
+          ? jsonResponse({ notification_types: { replied: 2, liked: 5 } })
+          : jsonResponse({
+              notifications: [
+                { notification_type: 5, read: true },
+                { id: 1, notification_type: 2, read: true },
+                { id: 2, notification_type: 5, read: false },
+                { id: 3, notification_type: '2', read: false, topic_id: 7, post_number: 8 }
+              ]
+            })
+    });
+    expect(page.quality).toBe('partial');
+    expect(page.items).toMatchObject([{ id: '3', target: { topicId: '7', postNumber: 8 } }]);
+    expect(sourceDiagnosticSummary(page)).toMatchObject({ candidateCount: 4, validCount: 3, filteredCount: 2 });
+  });
+
   it('derives Other from the notification types advertised by the server', async () => {
     const fetcher = vi.fn(async (input: string) => {
       const path = new URL(input).pathname;

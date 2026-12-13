@@ -523,33 +523,16 @@ export function evaluateLoginOutcome(
     ...(previousUsername ? { previousUsername } : {})
   };
 
-  if (reconciled.status === 'unknown') {
-    return {
-      kind: 'unconfirmed',
-      confirmed: false,
-      reason: reconciled.error,
-      ...previousMeta
-    };
+  function unconfirmed(reason: string): LoginOutcomeEvaluation {
+    return { kind: 'unconfirmed', confirmed: false, reason, ...previousMeta };
   }
-  if (reconciled.status === 'stale') {
-    return {
-      kind: 'unconfirmed',
-      confirmed: false,
-      reason: 'stale',
-      ...previousMeta
-    };
-  }
+
+  if (reconciled.status === 'unknown') return unconfirmed(reconciled.error);
+  if (reconciled.status === 'stale') return unconfirmed('stale');
 
   // Explicitly ignore reconciled.status === 'same' | 'changed' and evaluate directly against session.currentUser.
   const session = reconciled.session;
-  if (baseline && session.site !== baseline.site) {
-    return {
-      kind: 'unconfirmed',
-      confirmed: false,
-      reason: 'site-mismatch',
-      ...previousMeta
-    };
-  }
+  if (baseline && session.site !== baseline.site) return unconfirmed('site-mismatch');
 
   const actualUser = session.status === 'logged-in' ? validUserForSite(session.site, session.currentUser) : undefined;
   if (session.status !== 'logged-in' || !actualUser) {
@@ -581,34 +564,15 @@ export function evaluateLoginOutcome(
     };
   }
 
-  if (baseline && baseline.status === 'logged-in' && baseline.identityTrust === 'confirmed' && previousUserId) {
-    if (actualUser.id !== previousUserId) {
-      return {
-        kind: 'confirmed-switch',
-        confirmed: true,
-        actualUser,
-        ...previousMeta
-      };
-    }
-    if (matchesTargetIdentityReceipt(receipt, actualUser)) {
-      return {
-        kind: 'confirmed-reauth',
-        confirmed: true,
-        actualUser,
-        ...previousMeta
-      };
-    }
-    return {
-      kind: 'still-previous-account',
-      confirmed: false,
-      actualUser,
-      ...previousMeta
-    };
+  const confirmedPreviousId =
+    baseline?.status === 'logged-in' && baseline.identityTrust === 'confirmed' ? previousUserId : undefined;
+  if (confirmedPreviousId && actualUser.id !== confirmedPreviousId) {
+    return { kind: 'confirmed-switch', confirmed: true, actualUser, ...previousMeta };
   }
 
   if (matchesTargetIdentityReceipt(receipt, actualUser)) {
     return {
-      kind: 'confirmed-login',
+      kind: confirmedPreviousId ? 'confirmed-reauth' : 'confirmed-login',
       confirmed: true,
       actualUser,
       ...previousMeta
@@ -616,7 +580,7 @@ export function evaluateLoginOutcome(
   }
 
   return {
-    kind: 'ambiguous-baseline-account',
+    kind: confirmedPreviousId ? 'still-previous-account' : 'ambiguous-baseline-account',
     confirmed: false,
     actualUser,
     ...previousMeta

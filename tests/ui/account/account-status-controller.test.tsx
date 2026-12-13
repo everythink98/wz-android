@@ -1,6 +1,7 @@
 import { projectTestAccountSessions } from '../../helpers/accountSessions';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, render, renderHook as renderNativeHook, waitFor } from '@testing-library/react-native';
+import { actAndWait } from '../../helpers/actAndWait';
 import { createRef, memo, useEffect, useLayoutEffect, useMemo } from 'react';
 import { createRoot } from 'test-renderer';
 
@@ -744,9 +745,7 @@ describe('account status queries', () => {
         manual = hook.result.current.reconcileAccountStatus('nodeseek', { surfaceGeneration: 2 });
       });
       expect(mockGetCurrentUser).toHaveBeenCalledTimes(2);
-      await act(async () => {
-        await jest.advanceTimersByTimeAsync(5_000);
-      });
+      await actAndWait(() => jest.advanceTimersByTimeAsync(5_000));
 
       expect(manualSignal?.aborted).toBe(false);
       expect(hook.result.current.statusBusy).toBe(true);
@@ -1042,9 +1041,7 @@ describe('account status queries', () => {
       readNodeSeekCookieHeader
     });
 
-    await act(async () => {
-      await hook.result.current.reconcileAccountStatus('nodeseek');
-    });
+    await actAndWait(() => hook.result.current.reconcileAccountStatus('nodeseek'));
     await waitFor(() =>
       expect(hook.result.current.accountSessionViewModels.nodeseek).toMatchObject({
         currentUser: nodeSeekUser,
@@ -1103,9 +1100,7 @@ describe('account status queries', () => {
 
     directResult.resolve('stale source result');
     aggregateResult.resolve('current aggregate result');
-    await act(async () => {
-      await Promise.all([directRequest, aggregateRequest]);
-    });
+    await actAndWait(() => Promise.all([directRequest, aggregateRequest]));
   });
 
   it('does not cancel a safe aggregate read when the startup identity probes begin', async () => {
@@ -1138,9 +1133,7 @@ describe('account status queries', () => {
 
     aggregateResult.resolve('safe aggregate');
     cookieResult.resolve(undefined);
-    await act(async () => {
-      await Promise.all([aggregateRequest, reconciliation]);
-    });
+    await actAndWait(() => Promise.all([aggregateRequest, reconciliation]));
 
     expect(aggregateAbort).not.toHaveBeenCalled();
   });
@@ -1223,9 +1216,7 @@ describe('account status queries', () => {
         });
         await Promise.resolve();
       });
-      await act(async () => {
-        await jest.advanceTimersByTimeAsync(5_000);
-      });
+      await actAndWait(() => jest.advanceTimersByTimeAsync(5_000));
 
       expect(settled).toBe(false);
       expect(hook.result.current.accountSessionViewModels.nodeseek.isVerifying).toBe(true);
@@ -1256,9 +1247,7 @@ describe('account status queries', () => {
     const { hook } = await renderStatusController({
       readNodeSeekCookieHeader: jest.fn(async () => 'session=safe')
     });
-    await act(async () => {
-      await hook.result.current.reconcileAccountStatus('nodeseek');
-    });
+    await actAndWait(() => hook.result.current.reconcileAccountStatus('nodeseek'));
     await waitFor(() => expect(hook.result.current.accountSessionViewModels.nodeseek.identityTrust).toBe('confirmed'));
 
     const privateResult = Promise.withResolvers<string>();
@@ -1432,9 +1421,7 @@ describe('account status queries', () => {
     );
 
     mockGetCurrentUser.mockImplementation(async ({ source }) => (source === 'nodeseek' ? nextNodeSeekUser : linuxUser));
-    await act(async () => {
-      await hook.result.current.reconcileAccountStatus('nodeseek');
-    });
+    await actAndWait(() => hook.result.current.reconcileAccountStatus('nodeseek'));
 
     expect(onAccountStatusChanged).toHaveBeenCalledWith('nodeseek');
     expect(committedSnapshots.at(-1)).toMatchObject({ currentUser: nextNodeSeekUser, identityTrust: 'confirmed' });
@@ -1558,9 +1545,7 @@ describe('account status queries', () => {
       readNodeSeekCookieHeader: jest.fn(async () => 'session=safe')
     });
 
-    await act(async () => {
-      await hook.result.current.reconcileAccountStatus('nodeseek');
-    });
+    await actAndWait(() => hook.result.current.reconcileAccountStatus('nodeseek'));
     await waitFor(() =>
       expect(hook.result.current.accountSessionViewModels.nodeseek.lastError).toBe('offline before clear')
     );
@@ -1577,9 +1562,7 @@ describe('account status queries', () => {
     const { hook } = await renderStatusController({
       readNodeSeekCookieHeader: jest.fn(async () => 'session=safe')
     });
-    await act(async () => {
-      await hook.result.current.reconcileAccountStatus('nodeseek');
-    });
+    await actAndWait(() => hook.result.current.reconcileAccountStatus('nodeseek'));
     await waitFor(() => expect(hook.result.current.accountSessionViewModels.nodeseek.identityTrust).toBe('confirmed'));
 
     await act(async () => {
@@ -1636,9 +1619,7 @@ describe('account status queries', () => {
     });
     expect(hook.result.current.accountSessionViewModels.nodeseek.identityTrust).toBe('unknown');
 
-    await act(async () => {
-      await hook.result.current.reconcileAccountStatus('nodeseek');
-    });
+    await actAndWait(() => hook.result.current.reconcileAccountStatus('nodeseek'));
 
     await waitFor(() =>
       expect(hook.result.current.accountSessionViewModels.nodeseek).toMatchObject({

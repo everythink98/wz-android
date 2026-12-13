@@ -12,13 +12,7 @@ import type { AccountCenterCommand } from '@/domain/session/accountCenter';
 import type { UserDetails } from '@/domain/forum/models';
 import { Avatar } from '@/ui/avatar/Avatar';
 import type { SessionSite, SiteSessionViewModels } from '@/domain/session/siteSessionState';
-import {
-  createUiFontSizer,
-  type ReaderStyleSettings,
-  fontFamilyValue,
-  type ReaderTheme,
-  textSizeStyle
-} from '@/ui/theme/tokens';
+import { type ReaderStyleSettings, createUiTypography, type ReaderTheme, textSizeStyle } from '@/ui/theme/tokens';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { IconButton } from '@/ui/controls/ButtonControls';
 import { ExpandableContent } from '@/ui/controls/ExpandableControls';
@@ -32,14 +26,12 @@ type CommandHandler = (command: AccountCenterCommand) => void | Promise<void>;
 
 function createAccountCenterStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
   const actionColor = theme.dark ? theme.primary : theme.primaryStrong;
-  const fontSize = createUiFontSizer(settings);
+  const ui = createUiTypography(settings);
   return StyleSheet.create({
     header: { alignItems: 'center', flexDirection: 'row', gap: 8, minHeight: 52 },
     title: {
+      ...ui.text(theme.ink, 22),
       flex: 1,
-      color: theme.ink,
-      fontFamily: fontFamilyValue(settings.uiFontFamily),
-      ...textSizeStyle(fontSize(22)),
       fontWeight: '600'
     },
     selectorRow: {
@@ -75,12 +67,7 @@ function createAccountCenterStyles(theme: ReaderTheme, settings: ReaderStyleSett
       position: 'absolute',
       width: 24
     },
-    siteTabText: {
-      color: theme.muted,
-      fontFamily: fontFamilyValue(settings.uiFontFamily),
-      ...textSizeStyle(fontSize(13)),
-      fontWeight: '500'
-    },
+    siteTabText: ui.weightedText('500', theme.muted, 13),
     siteTabTextSelected: {
       color: actionColor,
       fontWeight: '600'
@@ -114,14 +101,14 @@ function createAccountCenterStyles(theme: ReaderTheme, settings: ReaderStyleSett
     },
     siteTitle: {
       flexShrink: 1,
-      ...textSizeStyle(fontSize(17)),
+      ...textSizeStyle(ui.size(17)),
       fontWeight: '600',
       textAlign: 'left'
     },
-    userTitle: textSizeStyle(fontSize(20)),
+    userTitle: textSizeStyle(ui.size(20)),
     identityMeta: {
-      fontSize: fontSize(12),
-      lineHeight: fontSize(17),
+      fontSize: ui.size(12),
+      lineHeight: ui.size(17),
       textAlign: 'left'
     },
     section: {

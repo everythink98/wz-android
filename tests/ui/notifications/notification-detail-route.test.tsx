@@ -1,3 +1,4 @@
+import { jsonTextResponse } from '../../helpers/jsonResponse';
 import './mockMessageReplySheet';
 import {
   mockListNavigationProps,
@@ -55,6 +56,9 @@ import { createNotificationGateway } from '@/sources/notificationGateway';
 import { notificationAdapters } from '@/sources/notificationAdapters';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { act, fireEvent, render, waitFor, within } from '../render';
+import { actResolveAndWait } from '../../helpers/actAndWait';
+
+type NotificationGateway = NotificationRouteRuntimeValue['gateway'];
 
 describe('notification detail route', () => {
   it.each([true, false])('only marks empty chat history read for a remote notification (%s)', async (single) => {
@@ -77,7 +81,7 @@ describe('notification detail route', () => {
     }));
     const markRead = jest.fn(async () => ({ confirmed: true }));
     const runtime = {
-      ...routeRuntime({ loadDetail, markRead } as unknown as NotificationRouteRuntimeValue['gateway']),
+      ...routeRuntime({ loadDetail, markRead } as unknown as NotificationGateway),
       activeSources: ['linuxdo' as const],
       identityKeys: { linuxdo: 'linuxdo:7' }
     };
@@ -115,15 +119,13 @@ describe('notification detail route', () => {
         messageHistory: { olderCursor: '15' },
         reply: { format: 'plain-text' as const }
       }));
-      const loadEarlierMessages = jest.fn<NotificationRouteRuntimeValue['gateway']['loadEarlierMessages']>(
-        async () => ({
-          messages: [{ id: '12', author: 'Bob', contentText: '更早的聊天消息', createdAt: null, mine: false }],
-          olderCursor: null
-        })
-      );
+      const loadEarlierMessages = jest.fn<NotificationGateway['loadEarlierMessages']>(async () => ({
+        messages: [{ id: '12', author: 'Bob', contentText: '更早的聊天消息', createdAt: null, mine: false }],
+        olderCursor: null
+      }));
       const markRead = jest.fn(async () => ({ confirmed: true }));
       const replyToConversation = jest
-        .fn<NotificationRouteRuntimeValue['gateway']['replyToConversation']>()
+        .fn<NotificationGateway['replyToConversation']>()
         .mockRejectedValueOnce(Object.assign(new Error('回复校验未通过'), { serverRejected: true }))
         .mockImplementationOnce(async () => {
           sent = true;
@@ -135,7 +137,7 @@ describe('notification detail route', () => {
           loadEarlierMessages,
           markRead,
           replyToConversation
-        } as unknown as NotificationRouteRuntimeValue['gateway']),
+        } as unknown as NotificationGateway),
         activeSources: ['linuxdo' as const],
         identityKeys: { linuxdo: 'linuxdo:7' }
       };
@@ -201,7 +203,7 @@ describe('notification detail route', () => {
     const loadDetail = jest.fn(() => notificationAdapters.linuxdo.loadDetail(item, access));
     const markRead = jest.fn(async () => ({ confirmed: false }));
     const runtime: NotificationRouteRuntimeValue = {
-      ...routeRuntime({ loadDetail, markRead } as unknown as NotificationRouteRuntimeValue['gateway']),
+      ...routeRuntime({ loadDetail, markRead } as unknown as NotificationGateway),
       activeSources: ['linuxdo'],
       identityKeys: { linuxdo: access.identityKey },
       identitySignature: access.identityKey
@@ -221,6 +223,7 @@ describe('notification detail route', () => {
   });
 
   it('records stationary visible floors once and continues after a partial private read', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
     appQueryClient.clear();
     focusManager.setFocused(true);
     const item: ForumNotification = {
@@ -271,7 +274,7 @@ describe('notification detail route', () => {
       for (const floor of [2, 3]) {
         await act(async () => {
           mockDetailNavigationProps.onPrivateVisiblePosts!([floor]);
-          await new Promise((resolve) => setTimeout(resolve, 1050));
+          await jest.advanceTimersByTimeAsync(1050);
         });
       }
       expect(markRead.mock.calls.map((args) => Object.keys(args[3]!.timings))).toEqual([['2'], ['3']]);
@@ -298,7 +301,7 @@ describe('notification detail route', () => {
         listAllPage: jest.fn(async () => ({ items: [item], errors: {}, nextCursors: {}, hasMore: false })),
         loadDetail: jest.fn(async () => ({ notification: item, title: 'Loaded detail', contentText: 'body', topic })),
         markRead: jest.fn(async () => ({ confirmed: true }))
-      } as unknown as NotificationRouteRuntimeValue['gateway'];
+      } as unknown as NotificationGateway;
       const navigation = createNavigationContainerRef<FocusTestStackParamList>();
       const view = await render(
         <NotificationRouteRuntimeProvider value={routeRuntime(gateway)}>
@@ -509,20 +512,18 @@ describe('notification detail route', () => {
         await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(initialReads + 1));
         await act(async () => {
           response.resolve(
-            new Response(
-              JSON.stringify({
-                id: 201,
-                title: '私信',
-                slug: 'private-topic',
-                archetype: 'private_message',
-                posts_count: 1,
-                created_at: '2026-10-01T00:00:00Z',
-                post_stream: {
-                  stream: [1],
-                  posts: [{ id: 1, post_number: 1, username: 'bob', cooked: '<p>验证后正文</p>' }]
-                }
-              })
-            )
+            jsonTextResponse({
+              id: 201,
+              title: '私信',
+              slug: 'private-topic',
+              archetype: 'private_message',
+              posts_count: 1,
+              created_at: '2026-10-01T00:00:00Z',
+              post_stream: {
+                stream: [1],
+                posts: [{ id: 1, post_number: 1, username: 'bob', cooked: '<p>验证后正文</p>' }]
+              }
+            })
           );
           expect(await Promise.all(retries)).toEqual(['completed', 'completed']);
         });
@@ -720,23 +721,19 @@ describe('notification detail route', () => {
       })).filter((post) => !missingIds.has(String(post.id)));
       if (url.pathname === '/t/201/posts.json') {
         const ids = url.searchParams.getAll('post_ids[]');
-        return new Response(
-          JSON.stringify({ post_stream: { posts: posts.filter((post) => ids.includes(String(post.id))) } })
-        );
+        return jsonTextResponse({ post_stream: { posts: posts.filter((post) => ids.includes(String(post.id))) } });
       }
       if (url.pathname !== '/t/201.json') throw new Error(`Unexpected history request ${url.pathname}`);
-      return new Response(
-        JSON.stringify({
-          id: 201,
-          title: '长私信',
-          slug: 'private-topic',
-          archetype: 'private_message',
-          details: { can_create_post: true },
-          posts_count: size,
-          created_at: '2026-10-01T00:00:00Z',
-          post_stream: { stream: posts.map((post) => post.id), posts: posts.slice(0, 20) }
-        })
-      );
+      return jsonTextResponse({
+        id: 201,
+        title: '长私信',
+        slug: 'private-topic',
+        archetype: 'private_message',
+        details: { can_create_post: true },
+        posts_count: size,
+        created_at: '2026-10-01T00:00:00Z',
+        post_stream: { stream: posts.map((post) => post.id), posts: posts.slice(0, 20) }
+      });
     };
     const gateway = createNotificationGateway({
       adapters: {
@@ -1152,7 +1149,7 @@ describe('notification detail route', () => {
     const fetcher = jest.fn(async (url: string, init?: RequestInit) => {
       const path = new URL(url).pathname;
       prepareRequestToSend(init);
-      if (path === '/session/csrf') return new Response(JSON.stringify({ csrf: 'policy-test-csrf' }));
+      if (path === '/session/csrf') return jsonTextResponse({ csrf: 'policy-test-csrf' });
       if (path === '/policy/accept' || path === '/policy/unaccept') {
         expect(init?.method).toBe('PUT');
         writes.push({ path, body: String(init?.body), signal: init?.signal });
@@ -1161,7 +1158,7 @@ describe('notification detail route', () => {
           accepted = path === '/policy/accept';
           revoked = !accepted;
         }
-        return new Response(JSON.stringify(response));
+        return jsonTextResponse(response);
       }
       throw new Error(`Unexpected policy request: ${path}`);
     });
@@ -1479,10 +1476,7 @@ describe('notification detail route', () => {
       expect(appQueryClient.getQueryData<TopicDetail>(topicKey)?.policy?.accepted).toBe(true);
       expect(appQueryClient.getQueryData<NotificationDetail>(owner.queryKey)?.policy?.accepted).toBe(true);
     } finally {
-      await act(async () => {
-        releaseRead.resolve();
-        await slowRead;
-      });
+      await actResolveAndWait(releaseRead, () => slowRead);
     }
     expect(await owner.view.findByText('先前请求返回的公告正文')).toBeTruthy();
     expect(appQueryClient.getQueryData<TopicDetail>(topicKey)?.policy?.accepted).toBe(true);
@@ -1652,7 +1646,7 @@ describe('notification detail route', () => {
           failNextRead = false;
           return new Response(JSON.stringify({ success: false, message: '会话暂不可用' }), { status: 503 });
         }
-        const response = new Response(JSON.stringify({ msgArray: rows }));
+        const response = jsonTextResponse({ msgArray: rows });
         const delayed = nextReadBody;
         nextReadBody = undefined;
         if (delayed) {
@@ -1671,16 +1665,14 @@ describe('notification detail route', () => {
         await settlement;
         body.messages.forEach((id) => serverConfirmedIds.add(id));
         rows = rows.map((row) => (body.messages.includes(row.id) ? { ...row, viewed: true } : row));
-        return new Response(JSON.stringify({ success: true }));
+        return jsonTextResponse({ success: true });
       }
       if (path === '/api/notification/unread-count') {
-        return new Response(
-          JSON.stringify({
-            atMe: 0,
-            reply: 0,
-            message: rows.filter((row) => !row.viewed && !serverConfirmedIds.has(row.id)).length
-          })
-        );
+        return jsonTextResponse({
+          atMe: 0,
+          reply: 0,
+          message: rows.filter((row) => !row.viewed && !serverConfirmedIds.has(row.id)).length
+        });
       }
       throw new Error(`Unexpected private-message request: ${path}`);
     });
@@ -2130,7 +2122,7 @@ describe('notification detail route', () => {
             hasMore: false
           };
         })
-      } as unknown as NotificationRouteRuntimeValue['gateway'];
+      } as unknown as NotificationGateway;
       const runtime = routeRuntime(gateway);
       const tree = (value = runtime) => (
         <NotificationRouteRuntimeProvider value={value}>
@@ -2181,12 +2173,12 @@ describe('notification detail route', () => {
     }
   );
 
-  async function renderReadLifecycle(markRead: NotificationRouteRuntimeValue['gateway']['markRead']) {
+  async function renderReadLifecycle(markRead: NotificationGateway['markRead']) {
     jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
     appQueryClient.clear();
     const detail = { notification, title: 'Read lifecycle', contentText: 'detail' };
     const loadDetail = jest.fn(async () => ({ ...detail }));
-    const gateway = { loadDetail, markRead } as unknown as NotificationRouteRuntimeValue['gateway'];
+    const gateway = { loadDetail, markRead } as unknown as NotificationGateway;
     const runtime = routeRuntime(gateway);
     const navigation = createNavigationContainerRef<FocusTestStackParamList>();
     const tree = (value: NotificationRouteRuntimeValue) => (
@@ -2220,7 +2212,7 @@ describe('notification detail route', () => {
     'cancels read access during %s and permits a fresh attempt after restoration',
     async (change) => {
       const markRead = jest
-        .fn<NotificationRouteRuntimeValue['gateway']['markRead']>()
+        .fn<NotificationGateway['markRead']>()
         .mockImplementationOnce(
           (_item, _detail, _identity, signal) =>
             new Promise((_resolve, reject) => {
@@ -2249,7 +2241,7 @@ describe('notification detail route', () => {
 
   it('retries a canceled read on returning to the same detail instance and keeps confirmation', async () => {
     const markRead = jest
-      .fn<NotificationRouteRuntimeValue['gateway']['markRead']>()
+      .fn<NotificationGateway['markRead']>()
       .mockImplementationOnce(
         (_item, _detail, _identity, signal) =>
           new Promise((_resolve, reject) => {
@@ -2285,7 +2277,7 @@ describe('notification detail route', () => {
   it.each(['failure', 'unconfirmed'] as const)(
     'allows explicit retry after %s without retrying on detail refresh',
     async (failure) => {
-      const markRead = jest.fn<NotificationRouteRuntimeValue['gateway']['markRead']>();
+      const markRead = jest.fn<NotificationGateway['markRead']>();
       if (failure === 'failure') markRead.mockRejectedValueOnce(new Error('offline'));
       else markRead.mockResolvedValueOnce({ confirmed: false, message: 'unknown' });
       const pending = Promise.withResolvers<Awaited<ReturnType<typeof markRead>>>();
@@ -2333,7 +2325,7 @@ describe('notification detail route', () => {
     const old = Promise.withResolvers<{ confirmed: boolean; message?: string }>();
     const current = Promise.withResolvers<{ confirmed: boolean }>();
     const markRead = jest
-      .fn<NotificationRouteRuntimeValue['gateway']['markRead']>()
+      .fn<NotificationGateway['markRead']>()
       .mockReturnValueOnce(old.promise)
       .mockReturnValueOnce(current.promise);
     const { navigation, view, runtime } = await renderReadLifecycle(markRead);
@@ -2366,9 +2358,7 @@ describe('notification detail route', () => {
     });
     const linuxDoSnapshot = Promise.withResolvers<Response>();
     const linuxDoUnread = (count: number) =>
-      new Response(
-        JSON.stringify({ current_user: { username: 'reader', grouped_unread_notifications: { 2: count } } })
-      );
+      jsonTextResponse({ current_user: { username: 'reader', grouped_unread_notifications: { 2: count } } });
     const linuxDoSignals: (AbortSignal | null | undefined)[] = [];
     let unread = 2;
     let markCalls = 0;
@@ -2380,15 +2370,15 @@ describe('notification detail route', () => {
         return linuxDoUnread(9);
       }
       if (parsed.pathname.endsWith('/unread-count')) {
-        return new Response(JSON.stringify({ atMe: 0, reply: unread, message: 0 }));
+        return jsonTextResponse({ atMe: 0, reply: unread, message: 0 });
       }
       if (parsed.pathname.endsWith('/markViewed')) {
         expect(init?.method).toBe('POST');
         markCalls++;
         unread = 1;
-        return new Response(JSON.stringify({ success: true }));
+        return jsonTextResponse({ success: true });
       }
-      return new Response(JSON.stringify({ data: [] }));
+      return jsonTextResponse({ data: [] });
     });
     const sessions = projectTestAccountSessions(
       createSiteSessionStates({
@@ -2489,7 +2479,7 @@ describe('notification detail route', () => {
       markAllRead: jest.fn(),
       markRead: jest.fn(),
       readUnreadSnapshot: jest.fn()
-    } as unknown as NotificationRouteRuntimeValue['gateway'];
+    } as unknown as NotificationGateway;
     const runtime = {
       ...routeRuntime(gateway),
       activeSources: ['nodeseek'],
@@ -2539,7 +2529,7 @@ describe('notification detail route', () => {
       markAllRead: jest.fn(),
       markRead,
       readUnreadSnapshot: jest.fn()
-    } as unknown as NotificationRouteRuntimeValue['gateway'];
+    } as unknown as NotificationGateway;
     const runtime = routeRuntime(gateway);
     const navigation = detailNavigation();
 
@@ -2571,7 +2561,7 @@ describe('notification detail route', () => {
         throw new Error('帖子内容未找到');
       }),
       markRead: jest.fn()
-    } as unknown as NotificationRouteRuntimeValue['gateway'];
+    } as unknown as NotificationGateway;
     const navigation = detailNavigation();
     const view = await render(
       notificationDetailTree(routeRuntime(gateway), {
@@ -2614,7 +2604,7 @@ describe('notification detail route', () => {
         notificationAdapters.linuxdo.loadDetail(item, { identityKey: 'linuxdo:alice', userId: 'alice' })
       ),
       markRead: jest.fn(async () => ({ confirmed: true }))
-    } as unknown as NotificationRouteRuntimeValue['gateway'];
+    } as unknown as NotificationGateway;
     const runtime = {
       ...routeRuntime(gateway),
       activeSources: ['linuxdo'] as const,
@@ -2714,7 +2704,7 @@ describe('notification detail route', () => {
           topic
         })),
         markRead: jest.fn(async () => ({ confirmed: true }))
-      } as unknown as NotificationRouteRuntimeValue['gateway'];
+      } as unknown as NotificationGateway;
       const runtime = {
         ...routeRuntime(gateway),
         activeSources: ['linuxdo'] as const,
@@ -2769,7 +2759,7 @@ describe('notification detail route', () => {
         newerCursor: null
       })),
       markRead: jest.fn(async () => ({ confirmed: true }))
-    } as unknown as NotificationRouteRuntimeValue['gateway'];
+    } as unknown as NotificationGateway;
     const runtime = {
       ...routeRuntime(gateway),
       activeSources: ['yaohuo'],
@@ -2844,7 +2834,7 @@ describe('notification detail route', () => {
         })
       ),
       markRead: jest.fn(async () => ({ confirmed: true }))
-    } as unknown as NotificationRouteRuntimeValue['gateway'];
+    } as unknown as NotificationGateway;
     const runtime = {
       ...routeRuntime(gateway),
       activeSources: ['yaohuo'] as const,
@@ -2888,7 +2878,7 @@ describe('notification detail route', () => {
         contentHtml: '<a href="https://example.com/help">查看帮助</a> <a href="mailto:support@example.com">邮件支持</a>'
       })),
       markRead: jest.fn()
-    } as unknown as NotificationRouteRuntimeValue['gateway'];
+    } as unknown as NotificationGateway;
     const runtime = routeRuntime(gateway);
     const navigation = detailNavigation();
     const rejection = Promise.reject(new Error('browser unavailable'));
@@ -2946,7 +2936,7 @@ describe('notification detail route', () => {
         reply: { format: 'markdown' as const }
       })),
       markRead: jest.fn()
-    } as unknown as NotificationRouteRuntimeValue['gateway'];
+    } as unknown as NotificationGateway;
     const runtime = routeRuntime(gateway);
     const navigation = createNavigationContainerRef<FocusTestStackParamList>();
     const subscription = Linking.addEventListener('url', () => {});
@@ -3030,16 +3020,14 @@ describe('notification detail route', () => {
       item.id,
       identityKey
     );
-    const loadDetail = jest.fn<NotificationRouteRuntimeValue['gateway']['loadDetail']>(
-      async (_item, _identity, _signal, _trace, scan) => {
-        if (scan !== pending) throw pending;
-        return { notification: item, title: 'Topic', contentText: '找到指定评论' };
-      }
-    );
+    const loadDetail = jest.fn<NotificationGateway['loadDetail']>(async (_item, _identity, _signal, _trace, scan) => {
+      if (scan !== pending) throw pending;
+      return { notification: item, title: 'Topic', contentText: '找到指定评论' };
+    });
     const runtime = routeRuntime({
       loadDetail,
       markRead: jest.fn()
-    } as unknown as NotificationRouteRuntimeValue['gateway']);
+    } as unknown as NotificationGateway);
     const navigation = detailNavigation();
     const view = await render(
       notificationDetailTree(runtime, { notification: item, identityKey, key: 'stable-comment', navigation }),
@@ -3085,14 +3073,14 @@ describe('notification detail route', () => {
       item.id,
       identityKey
     );
-    const loadDetail = jest.fn<NotificationRouteRuntimeValue['gateway']['loadDetail']>(async (current) => {
+    const loadDetail = jest.fn<NotificationGateway['loadDetail']>(async (current) => {
       if (current.id === item.id) throw pending;
       return { notification: current, title: '通知', contentText: '另一个通知' };
     });
     const runtime = routeRuntime({
       loadDetail,
       markRead: jest.fn()
-    } as unknown as NotificationRouteRuntimeValue['gateway']);
+    } as unknown as NotificationGateway);
     const navigation = detailNavigation();
     const tree = (current: ForumNotification) =>
       notificationDetailTree(runtime, { notification: current, identityKey, key: 'changing-detail', navigation });

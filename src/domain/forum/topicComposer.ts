@@ -148,9 +148,8 @@ export function emptyTopicDraft(source: TopicCreationSource, identityKey: string
 }
 
 function validAmount(value: string, min: number, max = Number.MAX_SAFE_INTEGER) {
-  return (
-    /^\d+$/.test(value.trim()) && Number.isSafeInteger(Number(value)) && Number(value) >= min && Number(value) <= max
-  );
+  const amount = Number(value);
+  return /^\d+$/.test(value.trim()) && Number.isSafeInteger(amount) && amount >= min && amount <= max;
 }
 
 const YAOHUO_MAX_SENDMONEY = 99_999_999;
@@ -196,15 +195,14 @@ export function validateTopicDraft(
   const title = draft.title.trim();
   const body = draft.body.trim();
   const minimumBody = category?.minimumBodyLength ?? context.bodyMin;
+  const maximumBody = Math.min(context.bodyMax ?? MAX_COMPOSER_MARKDOWN_LENGTH, MAX_COMPOSER_MARKDOWN_LENGTH);
   if (!title) errors.title = '请输入标题';
   else if (context.titleMin && title.length < context.titleMin)
     errors.title = `标题至少需要 ${context.titleMin} 个字符`;
   else if (context.titleMax && title.length > context.titleMax) errors.title = `标题最多 ${context.titleMax} 个字符`;
   if (!body) errors.body = '请输入正文';
   else if (minimumBody && body.length < minimumBody) errors.body = `正文至少需要 ${minimumBody} 个字符`;
-  else if (body.length > Math.min(context.bodyMax ?? MAX_COMPOSER_MARKDOWN_LENGTH, MAX_COMPOSER_MARKDOWN_LENGTH)) {
-    errors.body = `正文超过 ${Math.min(context.bodyMax ?? MAX_COMPOSER_MARKDOWN_LENGTH, MAX_COMPOSER_MARKDOWN_LENGTH)} 个字符`;
-  }
+  else if (body.length > maximumBody) errors.body = `正文超过 ${maximumBody} 个字符`;
   if (!category || category.canCreate === false) errors.categoryId = '请选择可发帖的版块';
   if (draft.attachments.some((file) => file.kind !== 'yaohuo-file' && file.status !== 'uploaded')) {
     errors.attachments = '请先完成附件上传，或移除未完成的附件';
@@ -273,20 +271,15 @@ export function validateTopicDraft(
       if (
         draft.resources.length < 1 ||
         draft.resources.length > 9 ||
-        draft.resources.some((resource) => {
-          let validUrl = false;
+        draft.resources.some(({ title, url, size, extension }) => {
+          const length = title.trim().length;
+          if (!length || length > 35) return true;
           try {
-            validUrl = /^https?:$/.test(new URL(resource.url.trim()).protocol);
+            if (!/^https?:$/.test(new URL(url.trim()).protocol)) return true;
           } catch {
-            /* Invalid URL. */
+            return true;
           }
-          return (
-            !resource.title.trim() ||
-            resource.title.trim().length > 35 ||
-            !validUrl ||
-            resource.size.length > 7 ||
-            resource.extension.length > 5
-          );
+          return size.length > 7 || extension.length > 5;
         })
       )
         errors.resources = '资源需要 1–9 项；名称必填且最多 35 字，链接必须为 http/https，大小最多 7 字、后缀最多 5 字';
@@ -404,19 +397,24 @@ function sameEditValue(left: unknown, right: unknown) {
 export function applyTopicEditReceipt(draft: TopicDraft, attempt: TopicSubmissionAttempt): TopicDraft {
   if (!draft.edit || attempt.draftId !== draft.id || draft.edit.confirmedAttemptId === attempt.id) return draft;
   const saved = attempt.status === 'saved';
-  const original = { ...draft.edit.original, ...attempt.confirmed };
+  const original = draft.edit.original;
   const current = editableTopicFields(draft);
-  const confirmed = Object.entries(attempt.confirmed || {}).filter(([key, value]) => {
-    const field = key as keyof TopicEditableFields;
-    return (
+  const fields = Object.entries(attempt.confirmed ?? {}) as [keyof TopicEditableFields, unknown][];
+  const confirmed = fields.filter(
+    ([field, value]) =>
       !sameEditValue(current[field], value) &&
       (draft.revision === attempt.revision ||
         (attempt.normalizedFrom &&
           Object.hasOwn(attempt.normalizedFrom, field) &&
           sameEditValue(current[field], attempt.normalizedFrom[field])))
+  );
+  // Only fields in the receipt can change the stored baseline. Keep its JSON equality for nested tags.
+  if (!saved && !confirmed.length) {
+    const unchanged = fields.every(
+      ([field, value]) => original[field] === value || JSON.stringify(original[field]) === JSON.stringify(value)
     );
-  });
-  if (!saved && !confirmed.length && JSON.stringify(original) === JSON.stringify(draft.edit.original)) return draft;
+    if (unchanged) return draft;
+  }
   return {
     ...draft,
     ...Object.fromEntries(confirmed),
@@ -425,7 +423,7 @@ export function applyTopicEditReceipt(draft: TopicDraft, attempt: TopicSubmissio
       : {}),
     edit: {
       ...draft.edit,
-      original,
+      original: { ...original, ...attempt.confirmed },
       ...(saved || attempt.status === 'partial' ? { confirmedAttemptId: attempt.id } : {})
     },
     revision: draft.revision + 1,
@@ -434,7 +432,8 @@ export function applyTopicEditReceipt(draft: TopicDraft, attempt: TopicSubmissio
 }
 
 export function hasTopicEditChanges(draft: TopicDraft) {
-  return Object.keys(topicEditChanges(draft)).length > 0 || Boolean(draft.edit && draft.additionalReward);
+  const edit = draft.edit;
+  return !!edit && (!!draft.additionalReward || topicEditConflict(editableTopicFields(draft), edit.original));
 }
 
 export function draftFromTopicEdit(context: TopicEditContext, stored: TopicDraft | null = null): TopicDraft {
@@ -463,8 +462,9 @@ export function hasLinuxDoTopicMetadataConflict(draft: TopicDraft, context: Topi
     draft.identityKey !== context.identityKey
   )
     return false;
-  const changes = topicEditChanges(draft);
-  const changedFields = linuxDoMetadataFields.filter((field) => changes[field] !== undefined);
+  const changedFields = linuxDoMetadataFields.filter(
+    (field) => draft[field] !== undefined && !sameTopicField(draft[field], edit.original[field])
+  );
   return (
     changedFields.length > 0 &&
     changedFields.every((field) => context.permissions[field]) &&

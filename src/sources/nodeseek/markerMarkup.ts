@@ -1,6 +1,11 @@
 import type { HTMLElement, Node } from 'node-html-parser';
 import { parseHtml } from '@/domain/forum/html';
 
+// Both marker URLs need a question mark, possibly encoded as an HTML entity.
+export function mayContainNodeSeekMarkers(html: unknown) {
+  return typeof html !== 'string' || /[?&]/.test(html);
+}
+
 /** Visit markers in document order. Links are atomic and code is literal. */
 export function replaceNodeSeekMarkers(
   root: HTMLElement,

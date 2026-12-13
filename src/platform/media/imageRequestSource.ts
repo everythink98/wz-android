@@ -1,6 +1,10 @@
 import { getDefaultAndroidWebViewUserAgent } from '@/platform/android/androidWebViewUserAgent';
 import { sourceCatalog } from '@/domain/forum/sourceCatalog';
-import { normalizeMediaReferrerPolicy, type MediaReferrerPolicy } from '@/domain/forum/mediaReferrer';
+import {
+  normalizeForumImageUrl,
+  normalizeMediaReferrerPolicy,
+  type MediaReferrerPolicy
+} from '@/domain/forum/mediaReferrer';
 import {
   FORUM_MEDIA_IDENTITY_HEADER,
   FORUM_MEDIA_SOURCE_HEADER,
@@ -92,16 +96,13 @@ export function isHttpOrHttpsUrl(url: unknown): boolean {
   return typeof url === 'string' && httpUrl(url) !== null;
 }
 
-export function normalizeImagePreviewUrl(url: string): string {
-  const clean = String(url || '').trim();
-  return clean.startsWith('//') ? `https:${clean}` : clean;
+export const normalizeImagePreviewUrl = normalizeForumImageUrl;
+
+export function imageRequestHeadersForUrl(url: unknown, options: ImageRequestOptions) {
+  return typeof url === 'string' ? headersForNormalizedImageUrl(normalizeImagePreviewUrl(url), options) : undefined;
 }
 
-export function imageRequestHeadersForUrl(
-  url: unknown,
-  options: ImageRequestOptions
-): Record<string, string> | undefined {
-  const clean = normalizeImagePreviewUrl(typeof url === 'string' ? url : '');
+function headersForNormalizedImageUrl(clean: string, options: ImageRequestOptions): Record<string, string> | undefined {
   try {
     const parsed = httpUrl(clean);
     if (!parsed) return undefined;
@@ -133,7 +134,7 @@ export function imageSourceFromUrl(url: string, options: ImageSourceOptions) {
     source && typeof source === 'object' && !Array.isArray(source)
       ? { ...(source as Record<string, unknown>), uri: clean }
       : { uri: clean };
-  const headers = imageRequestHeadersForUrl(clean, options);
+  const headers = headersForNormalizedImageUrl(clean, options);
   const mediaSessionIdentity = options?.mediaContext?.sessionIdentity || '';
   if (mediaSessionIdentity && /^https?:\/\//i.test(clean)) {
     const referrerIdentity = options.mediaContext.referrer ? `:referrer:${headers?.Referer || 'none'}` : '';

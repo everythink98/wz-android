@@ -1,4 +1,3 @@
-import { parser } from '@lezer/markdown';
 import { sourceCatalog } from '@/domain/forum/sourceCatalog';
 import { formatDateTime } from '@/domain/forum/presentation';
 import type { ForumNotification } from '@/domain/notifications/models';
@@ -36,6 +35,8 @@ export function notificationAccessibilityLabel(item: ForumNotification, title = 
 
 function summaryText(item: ForumNotification, text: string) {
   if (item.source !== 'nodeseek' || item.kind !== 'private-message' || !text.includes('](')) return text;
+  // eslint-disable-next-line @typescript-eslint/no-require-imports -- Share the lazy native draft parser only for linked messages.
+  const { parser } = require('@lezer/markdown') as typeof import('@lezer/markdown');
   let output = '';
   let cursor = 0;
   parser.parse(text).iterate({

@@ -26,11 +26,11 @@ export const ACCESS_REQUIREMENT_NOTICE_PATTERN_SOURCE = [
 
 const ACCESS_REQUIREMENT_EMBEDDED_PERMISSION_PATTERN_SOURCE = String.raw`本帖已经被用户设为私有，您没有阅读权限|权限不足|权限不够|没有权限|暂无权限|无权限|无权(?:查看|访问|阅读)|无访问权限|当前用户组不可(?:查看|访问|阅读)|游客不可见|permission denied|access denied|insufficient privileges|not allowed|not permitted|forbidden|this\s+topic\s+is\s+(?:private|restricted)\.?|you are not permitted|not authorized|you do not have permission|you don't have permission`;
 
-const accessRequirementLevelPattern = new RegExp(ACCESS_REQUIREMENT_LEVEL_PATTERN_SOURCE, 'i');
-
-const accessRequirementLoginPattern = new RegExp(ACCESS_REQUIREMENT_LOGIN_PATTERN_SOURCE, 'i');
-
-const accessRequirementPermissionPattern = new RegExp(ACCESS_REQUIREMENT_PERMISSION_PATTERN_SOURCE, 'i');
+const requirementPatterns = [
+  [new RegExp(ACCESS_REQUIREMENT_LEVEL_PATTERN_SOURCE, 'i'), 'level', '需等级'],
+  [new RegExp(ACCESS_REQUIREMENT_LOGIN_PATTERN_SOURCE, 'i'), 'login', '需登录'],
+  [new RegExp(ACCESS_REQUIREMENT_PERMISSION_PATTERN_SOURCE, 'i'), 'permission', '需权限']
+] as const;
 
 const accessRequirementNoticeStartPattern = new RegExp(`^(?:${ACCESS_REQUIREMENT_NOTICE_PATTERN_SOURCE})`, 'i');
 
@@ -53,23 +53,10 @@ export function accessRequirementFromPlainText(value: unknown) {
 }
 
 function parseAccessRequirementText(text: string) {
-  const levelMatch = text.match(accessRequirementLevelPattern);
-  if (levelMatch) {
-    return { type: 'level' as const, label: '需等级', detail: accessRequirementDetail(text, levelMatch) };
+  for (const [pattern, type, label] of requirementPatterns) {
+    const match = pattern.exec(text);
+    if (match) return { type, label, detail: accessRequirementDetail(text, match) };
   }
-  const loginMatch = text.match(accessRequirementLoginPattern);
-  if (loginMatch) {
-    return { type: 'login' as const, label: '需登录', detail: accessRequirementDetail(text, loginMatch) };
-  }
-  const permissionMatch = text.match(accessRequirementPermissionPattern);
-  if (permissionMatch) {
-    return {
-      type: 'permission' as const,
-      label: '需权限',
-      detail: accessRequirementDetail(text, permissionMatch)
-    };
-  }
-  return undefined;
 }
 
 export function accessRequirementFromNoticeText(
@@ -152,6 +139,40 @@ function preferredAccessRequirement(current: AccessRequirement | undefined, cand
   return current;
 }
 
+const requirementFields = [
+  'accessRequirement',
+  'access_requirement',
+  'accessRequirementText',
+  'access_requirement_text',
+  'accessReason',
+  'access_reason',
+  'restrictedReason',
+  'restricted_reason',
+  'restriction',
+  'requiredAccess',
+  'required_access',
+  'message',
+  'error'
+];
+
+// Keep the site's two field spellings adjacent. On a tie the order determines the displayed detail.
+const levelFields = [
+  'requiredTrustLevel',
+  'minimumTrustLevel',
+  'minTrustLevel',
+  'requiredLevel',
+  'minimumLevel',
+  'minLevel',
+  'levelRequired',
+  'readLevel',
+  'requiredReadLevel',
+  'minimumReadLevel',
+  'minReadLevel',
+  'viewLevel',
+  'requiredViewLevel',
+  'accessLevel'
+].flatMap((field) => [field, field.replace(/[A-Z]/g, '_$&').toLowerCase()]);
+
 export function accessRequirementFromObject(value: unknown) {
   if (!isRecord(value)) {
     return undefined;
@@ -170,66 +191,19 @@ export function accessRequirementFromObject(value: unknown) {
       detected = preferredAccessRequirement(detected, { type: 'permission' as const, label: '需权限' });
     }
   }
-  for (const key of [
-    'accessRequirement',
-    'access_requirement',
-    'accessRequirementText',
-    'access_requirement_text',
-    'accessReason',
-    'access_reason',
-    'restrictedReason',
-    'restricted_reason',
-    'restriction',
-    'requiredAccess',
-    'required_access',
-    'message',
-    'error'
-  ]) {
-    if (typeof value[key] === 'string') {
-      const accessRequirement = accessRequirementFromToken(value[key]) || accessRequirementFromText(value[key]);
-      if (accessRequirement) {
-        detected = preferredAccessRequirement(detected, accessRequirement);
-      }
+  for (const key of requirementFields) {
+    const field = value[key];
+    if (typeof field === 'string') {
+      detected = preferredAccessRequirement(
+        detected,
+        accessRequirementFromToken(field) || accessRequirementFromText(field)
+      );
     }
   }
-  for (const key of [
-    'requiredTrustLevel',
-    'required_trust_level',
-    'minimumTrustLevel',
-    'minimum_trust_level',
-    'minTrustLevel',
-    'min_trust_level',
-    'requiredLevel',
-    'required_level',
-    'minimumLevel',
-    'minimum_level',
-    'minLevel',
-    'min_level',
-    'levelRequired',
-    'level_required',
-    'readLevel',
-    'read_level',
-    'requiredReadLevel',
-    'required_read_level',
-    'minimumReadLevel',
-    'minimum_read_level',
-    'minReadLevel',
-    'min_read_level',
-    'viewLevel',
-    'view_level',
-    'requiredViewLevel',
-    'required_view_level',
-    'accessLevel',
-    'access_level'
-  ]) {
-    if (typeof value[key] === 'number' && value[key] > 0) {
-      detected = preferredAccessRequirement(detected, accessRequirementFromLevel(value[key]));
-    }
-    if (typeof value[key] === 'string') {
-      const accessRequirement = accessRequirementFromLevel(value[key]);
-      if (accessRequirement) {
-        detected = preferredAccessRequirement(detected, accessRequirement);
-      }
+  for (const key of levelFields) {
+    const field = value[key];
+    if (typeof field === 'string' || (typeof field === 'number' && field > 0)) {
+      detected = preferredAccessRequirement(detected, accessRequirementFromLevel(field));
     }
   }
   return detected;

@@ -615,6 +615,15 @@ it('records the current floor when filtering replaces content at the same visibl
   }
 });
 
+function showAllReadingRows() {
+  return act(async () => {
+    mockReadingList.onViewableItemsChanged({
+      viewableItems: mockReadingList.data.map((item, index) => ({ item, index, isViewable: true }))
+    });
+    mockReadingList.onLoad();
+  });
+}
+
 function ProductionContentList({
   active = true,
   actions,
@@ -949,12 +958,7 @@ describe('topic rich-text selection', () => {
         </QueryTestWrapper>
       );
       const view = await render(surface(true));
-      await act(async () => {
-        mockReadingList.onViewableItemsChanged({
-          viewableItems: mockReadingList.data.map((item, index) => ({ item, index, isViewable: true }))
-        });
-        mockReadingList.onLoad();
-      });
+      await showAllReadingRows();
       expect(view.getByTestId('linuxdo-packet-cover')).toHaveProp('cacheMode', 'LOAD_NO_CACHE');
       if (target === 'packet') {
         const first = view.getByTestId('linuxdo-packet-cover');
@@ -1014,12 +1018,7 @@ describe('topic rich-text selection', () => {
         />
       </QueryTestWrapper>
     );
-    await act(async () => {
-      mockReadingList.onViewableItemsChanged({
-        viewableItems: mockReadingList.data.map((item, index) => ({ item, index, isViewable: true }))
-      });
-      mockReadingList.onLoad();
-    });
+    await showAllReadingRows();
     const image = mockReadingImages.get(cover);
     expect(image).toBeDefined();
     await act(async () => {
@@ -1058,12 +1057,7 @@ describe('topic rich-text selection', () => {
         </QueryTestWrapper>
       );
       try {
-        await act(async () => {
-          mockReadingList.onViewableItemsChanged({
-            viewableItems: mockReadingList.data.map((item, index) => ({ item, index, isViewable: true }))
-          });
-          mockReadingList.onLoad();
-        });
+        await showAllReadingRows();
         const anchor = view.getByTestId('a');
         const image = within(anchor).getByLabelText('linked image');
         const { target, touch } = createImageTouch();
@@ -1253,12 +1247,7 @@ describe('topic rich-text selection', () => {
         </QueryTestWrapper>
       );
       try {
-        await act(async () => {
-          mockReadingList.onViewableItemsChanged({
-            viewableItems: mockReadingList.data.map((item, index) => ({ item, index, isViewable: true }))
-          });
-          mockReadingList.onLoad();
-        });
+        await showAllReadingRows();
         const image = view.getByLabelText('touch gallery image');
         const { touch } = createImageTouch();
         expect(image.props.onResponderGrant).toEqual(expect.any(Function));
@@ -1402,12 +1391,7 @@ describe('topic rich-text selection', () => {
         </QueryTestWrapper>
       );
       const view = await render(tree());
-      await act(async () => {
-        mockReadingList.onViewableItemsChanged({
-          viewableItems: mockReadingList.data.map((item, index) => ({ item, index, isViewable: true }))
-        });
-        mockReadingList.onLoad();
-      });
+      await showAllReadingRows();
       const gallery = within(view.getByTestId('topic-image-gallery'));
       expect(gallery.getByText('1 / 10')).toBeTruthy();
       expect(gallery.getAllByTestId('topic-image-frame', { includeHiddenElements: true })).toHaveLength(3);
@@ -1470,12 +1454,7 @@ describe('topic rich-text selection', () => {
         <ProductionContentList topic={topic} quotedReplies={{}} onOpenImagePreview={onOpenImagePreview} />
       </QueryTestWrapper>
     );
-    await act(async () => {
-      mockReadingList.onViewableItemsChanged({
-        viewableItems: mockReadingList.data.map((item, index) => ({ item, index, isViewable: true }))
-      });
-      mockReadingList.onLoad();
-    });
+    await showAllReadingRows();
     const rendered = JSON.stringify(screen.toJSON(), (key, value) => (key === 'ref' ? undefined : value));
     const markers = [
       'first terminal output',

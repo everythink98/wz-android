@@ -35,16 +35,14 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       gap: 4
     },
     heading: {
-      ...ui.text(theme.ink, 23, 30),
-      fontWeight: '700'
+      ...ui.weightedText('700', theme.ink, 23, 30)
     },
     description: ui.text(theme.muted, 14, 20),
     methodBlock: {
       gap: 8
     },
     fieldLabel: {
-      ...ui.text(theme.ink, 13),
-      fontWeight: '500'
+      ...ui.weightedText('500', theme.ink, 13)
     },
     codeSection: { gap: 8 },
     countdownText: {
@@ -60,8 +58,7 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       gap: 6
     },
     fallbackHeading: {
-      ...ui.text(theme.muted, 12),
-      fontWeight: '500'
+      ...ui.weightedText('500', theme.muted, 12)
     }
   });
 }

@@ -176,45 +176,33 @@ export function projectTopicListItems(items: readonly TopicListItem[], isVisible
   const visibleItems: TopicListItem[] = [];
   const selectionItems: TopicSelectionItem[] = [];
   const selectionRowKeys = new Set<string>();
+  const selectOpeningRow = (rowKey: string, selectionToken: string) => {
+    selectionItems.push({ documentId: 'opening', rowKey, selectionToken });
+    selectionRowKeys.add(rowKey);
+  };
   let networkMediaCount = 0;
   let plannedRowCount = 0;
   for (const item of items) {
     if (!isVisible(item)) continue;
     visibleItems.push(item);
-    const selectionRow =
-      item.type === 'topicQuoteSummary'
-        ? item.previewVisible && item.content.quote.preview
-          ? item.content.row
-          : undefined
-        : (item.type === 'topicContent' || item.type === 'topicQuoteContent') && item.content.type === 'content'
-          ? item.content.row
-          : undefined;
-    if (selectionRow) {
-      selectionItems.push({ documentId: 'opening', rowKey: item.key, selectionToken: selectionRow.selectionToken });
-      selectionRowKeys.add(item.key);
-    }
     if (item.type === 'reply') {
       networkMediaCount += item.networkMediaCount || 0;
       plannedRowCount += item.plannedRowCount || 0;
-      continue;
-    }
-    if (isReplyContentRow(item)) {
+    } else if (isReplyContentRow(item)) {
       networkMediaCount += item.content.networkMediaCount;
       plannedRowCount += 1;
-      continue;
-    }
-    if (item.type === 'topicAcceptedAnswer') {
+    } else if (item.type === 'topicAcceptedAnswer') {
+      plannedRowCount += item.content.length;
       for (const content of item.content) {
         if (content.type !== 'accessNotice') networkMediaCount += content.row.networkMediaCount;
-        plannedRowCount += 1;
       }
-      continue;
-    }
-    if (item.type === 'topicContent' || item.type === 'topicQuoteContent') {
-      if (item.content.type === 'content') {
-        networkMediaCount += item.content.row.networkMediaCount;
-        plannedRowCount += 1;
-      }
+    } else if (item.type === 'topicQuoteSummary') {
+      if (item.previewVisible && item.content.quote.preview)
+        selectOpeningRow(item.key, item.content.row.selectionToken);
+    } else if ((item.type === 'topicContent' || item.type === 'topicQuoteContent') && item.content.type === 'content') {
+      selectOpeningRow(item.key, item.content.row.selectionToken);
+      networkMediaCount += item.content.row.networkMediaCount;
+      plannedRowCount += 1;
     }
   }
   return {

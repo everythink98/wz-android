@@ -3,6 +3,7 @@ import {
   applyReaderChange,
   createEmptyReaderState,
   projectReaderCommand,
+  projectReaderQueue,
   readerCollections,
   readerCommandChange,
   type ReaderChange,
@@ -71,7 +72,7 @@ export function createReaderCommandQueue() {
     committedContentSources = { preferences, disableCounts };
   };
   const project = () => {
-    projection = pending.reduce((data, operation) => projectReaderCommand(data, operation.command), committed);
+    projection = projectReaderQueue(committed, pending);
   };
   const dataRef = {
     get current() {

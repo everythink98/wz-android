@@ -1,0 +1,11 @@
+diff --git a/node_modules/react-native-render-html/src/context/ListStyleSpecsProvider.tsx b/node_modules/react-native-render-html/src/context/ListStyleSpecsProvider.tsx
+--- a/node_modules/react-native-render-html/src/context/ListStyleSpecsProvider.tsx
++++ b/node_modules/react-native-render-html/src/context/ListStyleSpecsProvider.tsx
+@@ -1,6 +1,6 @@
+ /* eslint-disable react-native/no-inline-styles */
+ import { MarkerBoxProps } from '@jsamr/react-native-li';
+-import { mapObjIndexed } from 'ramda';
++import mapObjIndexed from 'ramda/src/mapObjIndexed';
+ import React, {
+   createContext,
+   PropsWithChildren,

@@ -635,8 +635,10 @@ export function useTopicController({
           if (newer) return newer;
           throw new RequestCanceledError();
         }
-        if (updatesOpening && current.nodeSeekReplyPollIds?.some((id) => !detail.nodeSeekReplyPollIds?.includes(id)))
-          throw new RequestCanceledError();
+        if (updatesOpening && current.nodeSeekReplyPollIds !== detail.nodeSeekReplyPollIds) {
+          const openingIds = new Set(detail.nodeSeekReplyPollIds);
+          if (current.nodeSeekReplyPollIds?.some((id) => !openingIds.has(id))) throw new RequestCanceledError();
+        }
         const latest = cachedPage();
         const currentRows =
           latest && latest !== before && latest.currentPage === page.currentPage
@@ -1952,10 +1954,12 @@ export function useTopicController({
         ...(pageHint ? { pageHint } : {}),
         ...(expectedAuthorUsername ? { expectedAuthorUsername } : {})
       };
-      if (
-        findReplyLocation(topicReplies, normalizedTarget) &&
-        (!target.readingResume || !queryClient.getQueryState(repliesQueryKey)?.isInvalidated)
-      ) {
+      const loadedReply = findReplyLocation(topicReplies, normalizedTarget);
+      // Cancellation can restore another window. Recheck freshness even when the pages are unchanged.
+      const hasTarget = (pages: typeof replyData) =>
+        (pages === replyData ? loadedReply : findReplyLocation(mergedReplyPages(pages), normalizedTarget)) &&
+        (!target.readingResume || !queryClient.getQueryState(repliesQueryKey)?.isInvalidated);
+      if (hasTarget(replyData)) {
         replyWindows.invalidate();
         return 'completed';
       }
@@ -1987,14 +1991,7 @@ export function useTopicController({
         if (!ownsWindow()) {
           return 'stale' as const;
         }
-        const cachedReplies = mergedReplyPages(
-          queryClient.getQueryData<InfiniteData<ReplyPage, ReplyPageParam>>(repliesQueryKey)
-        );
-        if (
-          findReplyLocation(cachedReplies, normalizedTarget) &&
-          (!target.readingResume || !queryClient.getQueryState(repliesQueryKey)?.isInvalidated)
-        )
-          return 'completed' as const;
+        if (hasTarget(queryClient.getQueryData(repliesQueryKey))) return 'completed' as const;
         const currentDetail = queryClient.getQueryData<TopicDetail>(topicQueryKey) || topicDetail;
         const trace = beginDiagnosticTrace('reply', 'load-more', {
           source: selectedTopic.source,
@@ -2147,6 +2144,7 @@ export function useTopicController({
       prefetchedResumeFloor,
       reading,
       repliesQueryKey,
+      replyData,
       replyOrder,
       scopedRepliesQueryKey,
       canReadReplyWindow,
@@ -2290,31 +2288,18 @@ export function useTopicController({
     [notify, selectedTopic, toggleTopicBodyQuote]
   );
 
-  const currentTopic = topicDetail || selectedTopic;
-  const currentTopicKey = topicKey(currentTopic);
+  const currentTopicKey = topicDetail ? topicKey(topicDetail) : selectedTopicKey;
   const topicError =
     !topicDetail && detailQuery.error ? sourceErrorFromUnknown(selectedTopic.source, detailQuery.error) : null;
   const topicFavorite = Boolean(readerData.favorites[currentTopicKey]);
+  const currentBaseline = unreadBaseline?.key === currentTopicKey ? unreadBaseline : undefined;
   const unreadReplyCount =
     !ordinaryLinuxDoTopic && typeof topicDetail?.replyCount === 'number'
-      ? Math.max(
-          0,
-          topicDetail.replyCount -
-            (unreadBaseline?.key === topicKey(topicDetail)
-              ? (unreadBaseline.replyCount ?? topicDetail.replyCount)
-              : topicDetail.replyCount)
-        )
+      ? Math.max(0, topicDetail.replyCount - (currentBaseline?.replyCount ?? topicDetail.replyCount))
       : 0;
-
-  const newReplyFloorStart = ordinaryLinuxDoTopic
-    ? readingEntry.baseline === undefined
-      ? undefined
-      : readingEntry.baseline + 1
-    : unreadBaseline?.key === currentTopicKey && unreadBaseline.replyWatermark !== undefined
-      ? unreadBaseline.replyWatermark + 1
-      : undefined;
+  const lastReadFloor = ordinaryLinuxDoTopic ? readingEntry.baseline : currentBaseline?.replyWatermark;
   return {
-    ...(newReplyFloorStart !== undefined ? { newReplyFloorStart } : {}),
+    ...(lastReadFloor !== undefined ? { newReplyFloorStart: lastReadFloor + 1 } : {}),
     readingEntry,
     readingRuntime: ordinaryLinuxDoTopic ? readGateway.reading : undefined,
     hasNewReplies:

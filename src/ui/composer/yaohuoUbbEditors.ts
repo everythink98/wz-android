@@ -11,6 +11,7 @@ import {
   isYaohuoExpressionImage,
   joinYaohuoLines,
   splitYaohuoLines,
+  yaohuoLineBreaks,
   yaohuoUbbAtoms,
   type YaohuoLineBreak,
   type YaohuoUbbAtom
@@ -48,11 +49,7 @@ function ubbText(node: Node) {
 }
 
 function inlineUbb(content: Fragment) {
-  let raw = '';
-  content.forEach((node) => {
-    raw += ubbText(node);
-  });
-  return raw;
+  return content.content.reduce((raw, node) => raw + ubbText(node), '');
 }
 
 export function serializeYaohuoRich(content: Fragment) {
@@ -69,19 +66,21 @@ export function serializeYaohuoRich(content: Fragment) {
 const richLineEndings = new PluginKey<null>('yaohuoLineEndings');
 type LineEnd = { pos: number; eol: YaohuoLineBreak };
 
-function editsSingleLine(previous: Node, change: RichTransaction) {
+function singleLineEdit(previous: Node, change: RichTransaction) {
   const [step] = change.steps;
-  if (change.steps.length !== 1 || !(step instanceof ReplaceStep) || change.getMeta(richLineEndings)?.length)
-    return false;
+  if (change.steps.length !== 1 || !(step instanceof ReplaceStep) || change.getMeta(richLineEndings)?.length) return;
   const start = previous.resolve(step.from);
-  return start.parent.inlineContent && step.to <= start.end() && !step.slice.openStart && !step.slice.openEnd;
+  if (start.parent.inlineContent && step.to <= start.end() && !step.slice.openStart && !step.slice.openEnd)
+    return { before: start.parent.content, inserted: step.slice.content };
+}
+
+function isPlainText(node: Node) {
+  return node.isText && !/[\r\n[]/.test(node.text!);
 }
 
 function restoreRichLineEndings(previous: Node, changes: readonly RichTransaction[], correction: RichTransaction) {
   const doc = correction.doc;
   if (doc.childCount === 1 && doc.firstChild?.attrs.eol === '') return;
-  // An edit spanning two paragraphs can replace a line ending without changing the line count.
-  if (changes.length === 1 && editsSingleLine(previous, changes[0]!)) return;
   const mapping = new Mapping();
   for (const change of changes) mapping.appendMapping(change.mapping);
   const endings = new Map<number, YaohuoLineBreak>();
@@ -113,7 +112,7 @@ function invalidRichAtoms(doc: Node) {
   // An earlier [code] or [md] can turn a later preview into literal markup.
   const raw = serializeYaohuoRich(doc.content);
   const verified = new Map(yaohuoUbbAtoms(raw).map((atom) => [atom.from, atom.raw]));
-  const { breaks } = splitYaohuoLines(raw);
+  const breaks = yaohuoLineBreaks(raw);
   let rawOffset = 0;
   const invalid: { pos: number; raw: string }[] = [];
   doc.forEach((line, offset, index) => {
@@ -311,8 +310,11 @@ export const yaohuoRichExtensions = (lookup: EmojiLookup) => [
               transactions.some((tr) => tr.getMeta(richLineEndings) === 'replace' || isHistoryTransaction(tr))
             )
               return null;
+            const edit = transactions.length === 1 && singleLineEdit(oldState.doc, transactions[0]!);
+            // Only a line containing "[" before or after the edit can change a [code] or [md] boundary.
+            if (edit && edit.before.content.every(isPlainText) && edit.inserted.content.every(isPlainText)) return null;
             const tr = state.tr;
-            restoreRichLineEndings(oldState.doc, transactions, tr);
+            if (!edit) restoreRichLineEndings(oldState.doc, transactions, tr);
             for (const { pos, raw } of invalidRichAtoms(tr.doc).reverse())
               tr.replaceWith(pos, pos + 1, state.schema.text(raw));
             return tr.docChanged ? tr : null;
@@ -385,17 +387,19 @@ export function yaohuoSourceRange(state: EditorState, from: number, to: number) 
 }
 
 export function yaohuoSourceChange(state: EditorState, from: number, to: number, raw: string) {
-  const { breaks } = splitYaohuoLines(raw);
   const insert = state.toText(raw);
-  return {
-    changes: { from, to, insert },
-    effects: restoreSourceEndings.of(breaks.map((eol, index) => ({ pos: from + insert.line(index + 1).to, eol })))
-  };
+  const lines = insert.toJSON();
+  let pos = from - 1;
+  const endings = yaohuoLineBreaks(raw).map((eol, index) => {
+    pos += lines[index]!.length + 1;
+    return { pos, eol };
+  });
+  return { changes: { from, to, insert }, effects: restoreSourceEndings.of(endings) };
 }
 
 export function yaohuoSourceExtensions(raw: string) {
   return [
-    yaohuoLineBreaksField.init(() => splitYaohuoLines(raw).breaks),
+    yaohuoLineBreaksField.init(() => yaohuoLineBreaks(raw)),
     invertedEffects.of((tr) => {
       if (!tr.docChanged) return [];
       const breaks = tr.startState.field(yaohuoLineBreaksField);

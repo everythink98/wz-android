@@ -444,6 +444,9 @@ describe('yaohuo reply parsing', () => {
     const normalize = vi.spyOn(actionRequest, 'normalizeYaohuoReplyDeletePath');
     try {
       expect(parseReplies(row(body), options).items[0]).not.toHaveProperty('canDelete');
+      const quoted = `<blockquote>${admin}</blockquote>${admin.replace('admin-actions', 'admin-actions retext')}`;
+      expect(parseReplies(row(quoted), options).items[0]).not.toHaveProperty('canDelete');
+      expect(parseReplies(`<div class="retext">${row(admin)}</div>`, options).items).toEqual([]);
       expect(normalize).not.toHaveBeenCalled();
       expect(parseReplies(row(body + admin), options).items[0]).toMatchObject({
         canDelete: true,
@@ -568,6 +571,21 @@ describe('yaohuo reply parsing', () => {
     } finally {
       clock.mockRestore();
     }
+  });
+
+  it('bounds work for nested legacy rows and keeps only rows with one topic link', () => {
+    const depth = 256;
+    const root = parseHtml(
+      '<div class="line1">'.repeat(depth) +
+        '<div class="line1">火友 #2 正文 <a href="/bbs-7.html">查看</a></div>' +
+        '<div class="line2">火友 #1 另一条 <a href="/bbs-8.html">查看</a></div>' +
+        '</div>'.repeat(depth)
+    );
+    const { result } = withHtmlWorkBudget(depth * 64, () =>
+      parseYaohuoUserRepliesDocument(root, { id: '42', username: '火友' })
+    );
+    expect(result.map((reply) => reply.id)).toEqual(['7:2', '8:1']);
+    expect(sourceDiagnosticSummary(result)).toMatchObject({ candidateCount: 2, validCount: 2 });
   });
 
   it('ignores outer containers that wrap multiple user reply rows', () => {

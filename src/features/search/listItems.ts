@@ -1,3 +1,4 @@
+import { createListOccurrenceCounter } from '@/domain/forum/feed';
 import { nextPagePosition } from '@/domain/forum/pagination';
 import type { LinuxDoSearchContinuation, SearchTopic, Source, SourceErrorKind } from '@/domain/forum/models';
 import { topicKey } from '@/domain/reader/readerData';
@@ -46,44 +47,24 @@ export type SearchListItem =
   | { type: 'groupPageStatus'; group: SearchGroup; page: number }
   | { type: 'topic'; topic: SearchTopic; groupSource?: Source; key: string };
 
-function shouldRenderAuthNotice(group: SearchGroup) {
-  return Boolean(group.authNotice && group.authNotice.tone !== 'neutral');
-}
-
-function errorLooksLikeVerification(group: SearchGroup) {
-  return group.errorKind === 'verification-required';
-}
-
-function errorLooksLikeLogin(group: SearchGroup) {
-  return group.errorKind === 'login-required' || group.errorKind === 'login-expired';
-}
-
 export function searchGroupRetryPage(group: SearchGroup) {
   return group.retainedResults ? group.retainedResults.retryPage : (group.nextPage ?? null);
 }
 
-function searchGroupMeta(group: SearchGroup) {
-  const hasCachedResults = group.items.length > 0 && (!group.error || group.retainedResults);
-  if (group.loading) {
-    return hasCachedResults ? `${group.items.length} 条 · 刷新中` : '搜索中';
+function searchGroupMeta(group: SearchGroup, paginationError: boolean) {
+  const { items, error, errorKind } = group;
+  const cached = items.length > 0 && (!error || group.retainedResults);
+  if (group.loading) return cached ? `${items.length} 条 · 刷新中` : '搜索中';
+  if (group.settled === false) return '等待账号状态';
+  if (!error) return `已载入 ${items.length} 条`;
+  if (errorKind === 'invalid-query') return '请修改搜索词';
+  if (paginationError) return `${items.length} 条 · 加载失败`;
+  if (errorKind === 'verification-required') return '需验证';
+  if (group.authNotice?.message === error) {
+    if (errorKind === 'login-expired') return '登录失效';
+    if (errorKind === 'login-required') return '需登录';
   }
-  if (group.settled === false) {
-    return '等待账号状态';
-  }
-  if (group.error) {
-    if (group.errorKind === 'invalid-query') return '请修改搜索词';
-    if (searchGroupRetryPage(group)) {
-      return `${group.items.length} 条 · 加载失败`;
-    }
-    if (errorLooksLikeVerification(group)) {
-      return '需验证';
-    }
-    if (group.authNotice?.message === group.error && errorLooksLikeLogin(group)) {
-      return group.errorKind === 'login-expired' ? '登录失效' : '需登录';
-    }
-    return hasCachedResults ? `${group.items.length} 条 · 刷新失败` : '请求失败';
-  }
-  return `已载入 ${group.items.length} 条`;
+  return cached ? `${items.length} 条 · 刷新失败` : '请求失败';
 }
 
 export function searchGroupEmptyText(group: SearchGroup) {
@@ -105,19 +86,13 @@ export function buildSearchListItems({
   for (const group of groups) {
     const paginationError = Boolean(group.error && searchGroupRetryPage(group));
     const hasTopics = group.items.length > 0 && (!group.error || paginationError || group.retainedResults);
-    const showAuthNotice = shouldRenderAuthNotice(group);
+    const showAuthNotice = group.authNotice && group.authNotice.tone !== 'neutral';
     const showError = paginationError || !showAuthNotice || group.authNotice?.message !== group.error;
     const canOpenExternal = group.externalSearchUrl && !group.error && !group.loading && group.settled !== false;
     if (mode === 'overview' && !canOpenExternal) {
-      items.push({
-        type: 'groupHeader',
-        group,
-        meta: searchGroupMeta(group)
-      });
+      items.push({ type: 'groupHeader', group, meta: searchGroupMeta(group, paginationError) });
     }
-    if (showAuthNotice) {
-      items.push({ type: 'groupAuthNotice', group });
-    }
+    if (showAuthNotice) items.push({ type: 'groupAuthNotice', group });
     if (group.error && !paginationError && !hasTopics) {
       if (showError) items.push({ type: 'groupError', group });
       continue;
@@ -126,49 +101,35 @@ export function buildSearchListItems({
       items.push({ type: 'groupLoading', group });
       continue;
     }
-    if (group.settled === false) {
-      continue;
-    }
+    if (group.settled === false) continue;
     if (group.externalSearchUrl) {
       items.push({ type: 'externalSearch', group, url: group.externalSearchUrl });
       continue;
     }
+    const nextPage =
+      mode === 'source' && hasTopics && group.hasMore && !group.error && !group.loading && group.nextPage;
     const continueBeforeRelated =
-      mode === 'source' &&
-      group.source === 'linuxdo' &&
-      group.hasMore &&
-      group.nextPage &&
-      !group.error &&
-      !group.loading &&
-      hasTopics &&
-      group.items.every((topic) => topic.isAiGenerated);
+      nextPage && group.source === 'linuxdo' && group.items.every((topic) => topic.isAiGenerated);
     if (continueBeforeRelated) items.push({ type: 'groupEmpty', group });
-    const visibleTopics = mode === 'overview' ? group.items.slice(0, 2) : group.items;
-    const occurrences = new Map<string, number>();
-    for (const topic of visibleTopics) {
-      const topicIdentity = topicKey(topic);
-      const occurrence = occurrences.get(topicIdentity) ?? 0;
-      occurrences.set(topicIdentity, occurrence + 1);
+    const count = mode === 'overview' ? Math.min(2, group.items.length) : group.items.length;
+    const occurrence = createListOccurrenceCounter();
+    for (let index = 0; index < count; index++) {
+      const topic = group.items[index];
       items.push({
         type: 'topic',
         topic,
         groupSource: group.source,
-        key: `topic:${group.source}:${topicIdentity}:${occurrence}`
+        key: `topic:${group.source}:${topicKey(topic)}:${occurrence(topic)}`
       });
     }
     if (group.loading) {
       if (mode === 'source') items.push({ type: 'groupLoading', group });
-      continue;
-    }
-    if (!hasTopics && !group.error) {
-      items.push({ type: 'groupEmpty', group });
-    }
-    if (group.error) {
+    } else if (group.error) {
       if (showError) items.push({ type: 'groupError', group });
-      continue;
-    }
-    if (mode === 'source' && hasTopics && group.hasMore && group.nextPage && !continueBeforeRelated) {
-      items.push({ type: 'groupLoadMore', group, page: group.nextPage });
+    } else if (!hasTopics) {
+      items.push({ type: 'groupEmpty', group });
+    } else if (nextPage && !continueBeforeRelated) {
+      items.push({ type: 'groupLoadMore', group, page: nextPage });
     }
   }
   return items;

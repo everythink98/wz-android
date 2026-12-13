@@ -8,7 +8,8 @@ export function maskMarkdownCode(
   if (!/[`~\t]| {4}/.test(markdown) && !(maskLinks && /\][(\[:]/.test(markdown))) return markdown;
   // eslint-disable-next-line @typescript-eslint/no-require-imports -- The native composer needs the grammar only for syntax-bearing drafts.
   const parser = grammar ?? (require('@lezer/markdown') as typeof import('@lezer/markdown')).parser;
-  const ranges: { from: number; to: number }[] = [];
+  let cursor = 0;
+  let masked = '';
   parser.parse(markdown).iterate({
     enter(node) {
       const link =
@@ -17,17 +18,10 @@ export function maskMarkdownCode(
           ((node.name === 'Link' || node.name === 'Image') &&
             (node.node.getChild('LinkLabel') || node.node.getChildren('LinkMark').length > 2)));
       if (!codeNodes.has(node.name) && !link) return;
-      ranges.push({ from: node.from, to: node.to });
+      masked += markdown.slice(cursor, node.from) + ' '.repeat(node.to - node.from);
+      cursor = node.to;
       return false;
     }
   });
-  if (!ranges.length) return markdown;
-  let cursor = 0;
-  let masked = '';
-  for (const { from, to } of ranges) {
-    masked += markdown.slice(cursor, from);
-    masked += ' '.repeat(to - from);
-    cursor = to;
-  }
   return masked + markdown.slice(cursor);
 }

@@ -83,6 +83,10 @@ function adapter(result: 'ok' | 'fail'): NotificationAdapter {
   };
 }
 
+function withNodeSeekAdapter(nodeseek: NotificationAdapter) {
+  return { nodeseek, linuxdo: adapter('ok'), yaohuo: adapter('ok') };
+}
+
 describe('notification gateway', () => {
   const historyItem: ForumNotification = {
     source: 'linuxdo',
@@ -489,7 +493,7 @@ describe('notification gateway', () => {
       quality: 'complete' as const
     }));
     const gateway = createNotificationGateway({
-      adapters: { nodeseek: sourceAdapter, linuxdo: adapter('ok'), yaohuo: adapter('ok') },
+      adapters: withNodeSeekAdapter(sourceAdapter),
       readAccess: async () => ({ identityKey: 'nodeseek:user', userId: 'user' })
     });
     await expect(gateway.listPage('nodeseek', { cursor: '2' })).resolves.toMatchObject({
@@ -527,11 +531,7 @@ describe('notification gateway', () => {
       .mockResolvedValueOnce(new Response('<html>forbidden</html>', { status: 403 }));
     const onSessionExpired = vi.fn();
     const gateway = createNotificationGateway({
-      adapters: {
-        nodeseek: sourceAdapter,
-        linuxdo: adapter('ok'),
-        yaohuo: adapter('ok')
-      },
+      adapters: withNodeSeekAdapter(sourceAdapter),
       onSessionExpired,
       readAccess: async () => ({ fetcher: transport, identityKey: 'nodeseek:42', userId: '42' }),
       requestSessionEpoch: () => 9
@@ -721,7 +721,7 @@ describe('notification gateway', () => {
         return { quality: 'complete', items: [], cursor: null, hasMore: false };
       });
       const gateway = createNotificationGateway({
-        adapters: { nodeseek: sourceAdapter, linuxdo: adapter('ok'), yaohuo: adapter('ok') },
+        adapters: withNodeSeekAdapter(sourceAdapter),
         onSessionExpired,
         readAccess,
         requestSessionEpoch: () => epoch
@@ -815,11 +815,7 @@ describe('notification gateway', () => {
       userId: 'user'
     }));
     const gateway = createNotificationGateway({
-      adapters: {
-        nodeseek: sourceAdapter,
-        linuxdo: adapter('ok'),
-        yaohuo: adapter('ok')
-      },
+      adapters: withNodeSeekAdapter(sourceAdapter),
       readAccess,
       sourceAllowed: () => false
     });
@@ -874,11 +870,7 @@ describe('notification gateway', () => {
     const sourceAdapter = adapter('ok');
     const readAccess = vi.fn(async () => access);
     const gateway = createNotificationGateway({
-      adapters: {
-        nodeseek: sourceAdapter,
-        linuxdo: adapter('ok'),
-        yaohuo: adapter('ok')
-      },
+      adapters: withNodeSeekAdapter(sourceAdapter),
       readAccess,
       sourceAllowed: () => allowed
     });
@@ -918,11 +910,7 @@ describe('notification gateway', () => {
       return { confirmed: true };
     });
     const gateway = createNotificationGateway({
-      adapters: {
-        nodeseek: sourceAdapter,
-        linuxdo: adapter('ok'),
-        yaohuo: adapter('ok')
-      },
+      adapters: withNodeSeekAdapter(sourceAdapter),
       readAccess: async () => ({ fetcher: transport, identityKey: 'nodeseek:user', userId: 'user' }),
       sourceAllowed: () => allowed
     });
@@ -967,11 +955,7 @@ describe('notification gateway', () => {
         return { confirmed: true };
       });
       const gateway = createNotificationGateway({
-        adapters: {
-          nodeseek: sourceAdapter,
-          linuxdo: adapter('ok'),
-          yaohuo: adapter('ok')
-        },
+        adapters: withNodeSeekAdapter(sourceAdapter),
         privateAccessAllowed,
         readAccess: async () => ({ fetcher: transport, identityKey: 'nodeseek:user', userId: 'user' })
       });
@@ -1008,11 +992,7 @@ describe('notification gateway', () => {
     const sourceAdapter = adapter('ok');
     sourceAdapter.markAllRead = vi.fn(async () => ({ confirmed: true }));
     const gateway = createNotificationGateway({
-      adapters: {
-        nodeseek: sourceAdapter,
-        linuxdo: adapter('ok'),
-        yaohuo: adapter('ok')
-      },
+      adapters: withNodeSeekAdapter(sourceAdapter),
       privateAccessAllowed: () => true,
       privateWriteAllowed: () => false,
       readAccess: async () => ({ identityKey: 'nodeseek:user', userId: 'user' })
@@ -1030,11 +1010,7 @@ describe('notification gateway', () => {
     const sourceAdapter = adapter('ok');
     const readAccess = vi.fn(async () => ({ identityKey: 'nodeseek:user', userId: 'user' }));
     const gateway = createNotificationGateway({
-      adapters: {
-        nodeseek: sourceAdapter,
-        linuxdo: adapter('ok'),
-        yaohuo: adapter('ok')
-      },
+      adapters: withNodeSeekAdapter(sourceAdapter),
       readAccess,
       sourceAllowed: () => true
     });
@@ -1047,11 +1023,7 @@ describe('notification gateway', () => {
   it('forwards adapter-owned categories into category-scoped list reads', async () => {
     const sourceAdapter = adapter('ok');
     const gateway = createNotificationGateway({
-      adapters: {
-        nodeseek: sourceAdapter,
-        linuxdo: adapter('ok'),
-        yaohuo: adapter('ok')
-      },
+      adapters: withNodeSeekAdapter(sourceAdapter),
       readAccess: async () => ({ identityKey: 'nodeseek:user', userId: 'user' })
     });
 
@@ -1082,11 +1054,7 @@ describe('notification gateway', () => {
   it('rejects anonymous or mismatched access before any source request', async () => {
     const sourceAdapter = adapter('ok');
     const gateway = createNotificationGateway({
-      adapters: {
-        nodeseek: sourceAdapter,
-        linuxdo: adapter('ok'),
-        yaohuo: adapter('ok')
-      },
+      adapters: withNodeSeekAdapter(sourceAdapter),
       readAccess: async () => ({ identityKey: 'nodeseek:old-user', userId: 'new-user' })
     });
 
@@ -1097,11 +1065,7 @@ describe('notification gateway', () => {
   it('rejects a list retry after the confirmed account changes', async () => {
     const sourceAdapter = adapter('ok');
     const gateway = createNotificationGateway({
-      adapters: {
-        nodeseek: sourceAdapter,
-        linuxdo: adapter('ok'),
-        yaohuo: adapter('ok')
-      },
+      adapters: withNodeSeekAdapter(sourceAdapter),
       readAccess: async () => ({ identityKey: 'nodeseek:new-user', userId: 'new-user' })
     });
 
@@ -1114,11 +1078,7 @@ describe('notification gateway', () => {
   it('rejects a read write when the confirmed account no longer matches the opened notification', async () => {
     const sourceAdapter = adapter('ok');
     const gateway = createNotificationGateway({
-      adapters: {
-        nodeseek: sourceAdapter,
-        linuxdo: adapter('ok'),
-        yaohuo: adapter('ok')
-      },
+      adapters: withNodeSeekAdapter(sourceAdapter),
       readAccess: async () => ({ identityKey: 'nodeseek:new-user', userId: 'new-user' })
     });
     const item = {
@@ -1141,11 +1101,7 @@ describe('notification gateway', () => {
   it('rejects detail loading when the confirmed account no longer matches the route', async () => {
     const sourceAdapter = adapter('ok');
     const gateway = createNotificationGateway({
-      adapters: {
-        nodeseek: sourceAdapter,
-        linuxdo: adapter('ok'),
-        yaohuo: adapter('ok')
-      },
+      adapters: withNodeSeekAdapter(sourceAdapter),
       readAccess: async () => ({ identityKey: 'nodeseek:new-user', userId: 'new-user' })
     });
     const item = {
@@ -1167,11 +1123,7 @@ describe('notification gateway', () => {
     const sourceAdapter = adapter('ok');
     sourceAdapter.markAllRead = vi.fn(async () => ({ confirmed: true }));
     const gateway = createNotificationGateway({
-      adapters: {
-        nodeseek: sourceAdapter,
-        linuxdo: adapter('ok'),
-        yaohuo: adapter('ok')
-      },
+      adapters: withNodeSeekAdapter(sourceAdapter),
       readAccess: async () => ({ identityKey: 'nodeseek:new-user', userId: 'new-user' })
     });
 
@@ -1186,11 +1138,7 @@ describe('notification gateway', () => {
       resolveAccess = resolve;
     });
     const gateway = createNotificationGateway({
-      adapters: {
-        nodeseek: sourceAdapter,
-        linuxdo: adapter('ok'),
-        yaohuo: adapter('ok')
-      },
+      adapters: withNodeSeekAdapter(sourceAdapter),
       readAccess: async () => access
     });
     const item = {
@@ -1217,11 +1165,7 @@ describe('notification gateway', () => {
     const sourceAdapter = adapter('ok');
     sourceAdapter.replyToConversation = vi.fn(async () => ({ confirmed: false, message: '未确认' }));
     const gateway = createNotificationGateway({
-      adapters: {
-        nodeseek: sourceAdapter,
-        linuxdo: adapter('ok'),
-        yaohuo: adapter('ok')
-      },
+      adapters: withNodeSeekAdapter(sourceAdapter),
       readAccess: async () => ({ identityKey: 'nodeseek:user', userId: 'user' })
     });
     const item = {
@@ -1557,11 +1501,7 @@ describe('notification gateway', () => {
       hasMore: true
     }));
     const gateway = createNotificationGateway({
-      adapters: {
-        nodeseek: sourceAdapter,
-        linuxdo: adapter('ok'),
-        yaohuo: adapter('ok')
-      },
+      adapters: withNodeSeekAdapter(sourceAdapter),
       readAccess: async () => ({ identityKey: 'nodeseek:user', userId: 'user' })
     });
 
@@ -1597,11 +1537,7 @@ describe('notification gateway', () => {
       hasMore: false
     }));
     const gateway = createNotificationGateway({
-      adapters: {
-        nodeseek: sourceAdapter,
-        linuxdo: adapter('ok'),
-        yaohuo: adapter('ok')
-      },
+      adapters: withNodeSeekAdapter(sourceAdapter),
       readAccess: async () => ({ identityKey: 'nodeseek:user', userId: 'user' })
     });
     const events = captureDiagnosticEvents();
@@ -1639,7 +1575,7 @@ describe('notification gateway', () => {
       )
     );
     const gateway = createNotificationGateway({
-      adapters: { nodeseek: sourceAdapter, linuxdo: adapter('ok'), yaohuo: adapter('ok') },
+      adapters: withNodeSeekAdapter(sourceAdapter),
       readAccess: async () => ({ identityKey: 'nodeseek:user', userId: 'user' })
     });
     const events = captureDiagnosticEvents();

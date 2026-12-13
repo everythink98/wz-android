@@ -28,44 +28,25 @@ export function currentYaohuoClock(): YaohuoClock {
 
 export function parseYaohuoDate(value: unknown, now = currentYaohuoClock()) {
   const text = String(value || '').trim();
-  const full = yaohuoFullDateText(text);
-  const partial = yaohuoPartialDateText(text);
-  const relative = parseYaohuoRelativeDate(text, now);
-  const fullParts = full.match(/(\d{4})[-/](\d{1,2})[-/](\d{1,2})\s+(\d{1,2}):(\d{1,2})/)?.slice(1);
-  const partialParts = partial.match(/(\d{1,2})[-/](\d{1,2})\s+(\d{1,2}):(\d{1,2})/)?.slice(1);
-  const parts = fullParts || (partialParts ? [String(now.year), ...partialParts] : null);
-  if (relative) {
-    return relative;
-  }
-  if (!parts) {
-    return '';
-  }
-  let [year, month, day, hour, minute] = parts.map(Number);
-  if (!full && (month > now.month || (month === now.month && day > now.day))) {
-    year -= 1;
-  }
-  const date = beijingDateToIso(year, month, day, hour, minute);
-  return date || '';
+  const full = text.match(fullDatePattern);
+  if (full) return beijingDateToIso(+full[1], +full[2], +full[3], +full[4], +full[5]);
+  const partial = text.match(partialDatePattern);
+  if (!partial) return parseYaohuoRelativeDate(text, now);
+  const [, month, day, hour, minute] = partial.map(Number);
+  const year = month > now.month || (month === now.month && day > now.day) ? now.year - 1 : now.year;
+  return beijingDateToIso(year, month, day, hour, minute);
 }
 
-const fullDatePattern = /\d{4}[-/]\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{1,2}/;
-const partialDatePattern = /\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{1,2}/;
+const fullDatePattern = /(\d{4})[-/](\d{1,2})[-/](\d{1,2})\s+(\d{1,2}):(\d{1,2})/;
+const partialDatePattern = /(\d{1,2})[-/](\d{1,2})\s+(\d{1,2}):(\d{1,2})/;
 const relativeDatePattern =
   /(?:刚刚|刚才|\d{1,4}\s*(?:分钟|小时|天)前|(?:今天|昨天|前天)\s*(?:(?:午夜|凌晨|上午|中午|下午|晚上)\s*)?\d{1,2}:\d{1,2}|(?:今天|昨天|前天)\s*(?:午夜|凌晨|上午|中午|下午|晚上))/;
 const trailingDatePattern = new RegExp(
   `(?:${fullDatePattern.source}|${partialDatePattern.source}|${relativeDatePattern.source})$`
 );
 
-function yaohuoFullDateText(text: string) {
-  return text.match(fullDatePattern)?.[0] || '';
-}
-
-function yaohuoPartialDateText(text: string) {
-  return text.match(partialDatePattern)?.[0] || '';
-}
-
 export function yaohuoDisplayTimeText(text: string) {
-  return yaohuoFullDateText(text) || yaohuoPartialDateText(text) || text.match(relativeDatePattern)?.[0] || '';
+  return (text.match(fullDatePattern) || text.match(partialDatePattern) || text.match(relativeDatePattern))?.[0] || '';
 }
 
 export function yaohuoTrailingTimeText(text: string) {
@@ -78,33 +59,27 @@ function beijingDateToIso(year: number, month: number, day: number, hour: number
 }
 
 function parseYaohuoRelativeDate(text: string, now: YaohuoClock) {
+  if (/^(刚刚|刚才)$/.test(text)) return new Date(now.nowMs).toISOString();
   const numericRelative = text.match(/^(\d{1,4})\s*(分钟|小时|天)前$/);
-  if (/^(刚刚|刚才)$/.test(text)) {
-    return new Date(now.nowMs).toISOString();
-  }
   if (numericRelative) {
-    const value = Number(numericRelative[1]);
-    const unit = numericRelative[2];
-    const unitMs = unit === '分钟' ? 60_000 : unit === '小时' ? 60 * 60_000 : 24 * 60 * 60_000;
-    return new Date(now.nowMs - value * unitMs).toISOString();
+    const [, value, unit] = numericRelative;
+    const unitMs = unit === '分钟' ? 60_000 : unit === '小时' ? 3_600_000 : 86_400_000;
+    return new Date(now.nowMs - Number(value) * unitMs).toISOString();
   }
-  const dayAndTime = text.match(/^(今天|昨天|前天)\s*(?:(午夜|凌晨|上午|中午|下午|晚上)\s*)?(\d{1,2}):(\d{1,2})$/);
-  const periodTime = text.match(/^(?:(今天|昨天|前天)\s*)?(午夜|凌晨|上午|中午|下午|晚上)(?:\s*(\d{1,2}):(\d{1,2}))?$/);
-  const match = dayAndTime || periodTime;
-  if (!match) {
-    return '';
-  }
-  const dayWord = match[1] || '今天';
-  const period = match[2] || '';
-  const rawHour = match[3] === undefined ? undefined : Number(match[3]);
-  if (rawHour === undefined && period !== '午夜' && period !== '中午') return '';
-  const minute = match[4] === undefined ? 0 : Number(match[4]);
+  const match =
+    text.match(/^(今天|昨天|前天)\s*(?:(午夜|凌晨|上午|中午|下午|晚上)\s*)?(\d{1,2}):(\d{1,2})$/) ||
+    text.match(/^(?:(今天|昨天|前天)\s*)?(午夜|凌晨|上午|中午|下午|晚上)(?:\s*(\d{1,2}):(\d{1,2}))?$/);
+  if (!match) return '';
+  const [, dayWord, period, hourText, minuteText] = match;
+  if (!hourText && period !== '午夜' && period !== '中午') return '';
+  let hour = Number(hourText ?? (period === '中午' ? 12 : 0));
+  const minute = Number(minuteText ?? 0);
+  if (hour > 23 || minute > 59) return '';
+  if ((period === '下午' || period === '晚上') && hour < 12) hour += 12;
+  if (period === '中午' && hour < 11) hour += 12;
+  if ((period === '午夜' || period === '凌晨' || period === '上午') && hour === 12) hour = 0;
   const dayOffset = dayWord === '前天' ? 2 : dayWord === '昨天' ? 1 : 0;
   const beijingDay = new Date(Date.UTC(now.year, now.month - 1, now.day - dayOffset, 0, 0));
-  const hour = normalizeYaohuoRelativeHour(period, rawHour);
-  if (!Number.isInteger(hour) || !Number.isInteger(minute) || minute < 0 || minute > 59) {
-    return '';
-  }
   return beijingDateToIso(
     beijingDay.getUTCFullYear(),
     beijingDay.getUTCMonth() + 1,
@@ -112,26 +87,6 @@ function parseYaohuoRelativeDate(text: string, now: YaohuoClock) {
     hour,
     minute
   );
-}
-
-function normalizeYaohuoRelativeHour(period: string, rawHour?: number) {
-  let hour = rawHour;
-  if (hour === undefined) {
-    hour = period === '中午' ? 12 : 0;
-  }
-  if (hour < 0 || hour > 23) {
-    return NaN;
-  }
-  if ((period === '下午' || period === '晚上') && hour < 12) {
-    return hour + 12;
-  }
-  if (period === '中午' && hour < 11) {
-    return hour + 12;
-  }
-  if ((period === '午夜' || period === '凌晨' || period === '上午') && hour === 12) {
-    return 0;
-  }
-  return hour;
 }
 
 export function profileStats(root: ReturnType<typeof parseHtml>, text: string) {
@@ -152,14 +107,8 @@ function profileStatNumber(value: unknown) {
 }
 
 function profileStructuredStatValue(root: ReturnType<typeof parseHtml>, className: string) {
-  for (const element of root.querySelectorAll('.uinfo-stat')) {
-    const classes = String(element.getAttribute('class') || '').split(/\s+/);
-    if (!classes.includes(className)) {
-      continue;
-    }
-    return profileStatNumber(elementText(element.querySelector('.value')));
-  }
-  return undefined;
+  const stat = root.querySelector('.uinfo-stat.' + className);
+  return profileStatNumber(elementText(stat?.querySelector('.value')));
 }
 
 function profileStatValue(text: string, labels: string) {
@@ -205,7 +154,8 @@ export function yaohuoFallbackProfileName(value: unknown) {
 
 export function topicTitle(root: ReturnType<typeof parseHtml>, content: string) {
   return (
-    content.match(/\[标题\]\s*(.*?)\s*\(阅/i)?.[1]?.trim() ||
+    // Keep the title on one line and consume padding only once, even without a view count.
+    content.match(/\[标题\]\s*(?!\s)(.*?)(?:[\r\n\u2028\u2029]\s*)?\(阅/)?.[1]?.trim() ||
     elementText(root.querySelector('title'))
       .replace(/\s*[-_|]\s*妖火(?:网|论坛)?\s*$/i, '')
       .trim()

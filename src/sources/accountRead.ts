@@ -30,33 +30,18 @@ export function readAccountStatus(
   const read = () => {
     switch (source) {
       case 'linuxdo':
+      case 'nodeseek': {
+        const linuxDo = source === 'linuxdo';
+        const readStatus = linuxDo ? readLinuxDoAccountStatus : readNodeSeekAccountStatus;
+        const userAgent = linuxDo ? linuxDoUserAgent : nodeSeekUserAgent;
         return runForumSourceReadAttempt(
-          'linuxdo',
+          source,
           fetcher,
           (scopedFetcher) =>
-            readLinuxDoAccountStatus({
-              fetcher: scopedFetcher,
-              readManagedCookieHeader,
-              signal,
-              foreground,
-              userAgent: linuxDoUserAgent
-            }),
+            readStatus({ fetcher: scopedFetcher, readManagedCookieHeader, signal, foreground, userAgent }),
           () => !signal.aborted
         );
-      case 'nodeseek':
-        return runForumSourceReadAttempt(
-          'nodeseek',
-          fetcher,
-          (scopedFetcher) =>
-            readNodeSeekAccountStatus({
-              fetcher: scopedFetcher,
-              readManagedCookieHeader,
-              signal,
-              foreground,
-              userAgent: nodeSeekUserAgent
-            }),
-          () => !signal.aborted
-        );
+      }
       case 'yaohuo':
         return readYaohuoAccountStatus({ fetcher, readManagedCookieHeader, signal, identityOnly: yaohuoIdentityOnly });
     }

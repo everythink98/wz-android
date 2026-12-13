@@ -29,98 +29,52 @@ export function inlineForumImageDisplaySize(
   const width = parseImageDimension(attributeValue(attributes, 'width'));
   const height = parseImageDimension(attributeValue(attributes, 'height'));
   const isSticker = isForumStickerImageAttributes(attributes);
-  const isSemanticInlineImage = isInlineForumImageAttributes(attributes);
-  const isBoundedInlineImage = isBoundedInlineForumImage(attributes);
-  const isStickerRow = /^true$/i.test(attributeValue(attributes, STICKER_ROW_ATTR));
+  const isBounded = !isSticker && isBoundedInlineForumImage(attributes);
+  const scalesWithText = isSticker || (!isBounded && isInlineForumImageAttributes(attributes));
+  const isStickerRow = scalesWithText && /^true$/i.test(attributeValue(attributes, STICKER_ROW_ATTR));
   const naturalWidth = safeImageDimension(naturalDimensions?.width || 0);
   const naturalHeight = safeImageDimension(naturalDimensions?.height || 0);
   const hasNaturalDimensions = naturalWidth > 0 && naturalHeight > 0;
-  if (!isSticker && (!isSemanticInlineImage || isBoundedInlineImage)) {
-    let displayWidth =
-      width ||
-      (height && hasNaturalDimensions ? (height * naturalWidth) / naturalHeight : 0) ||
-      naturalWidth ||
-      height ||
-      (isBoundedInlineImage ? BOUNDED_INLINE_IMAGE_MAX_SIZE : 20);
-    let displayHeight =
-      height ||
-      (width && hasNaturalDimensions ? (width * naturalHeight) / naturalWidth : 0) ||
-      naturalHeight ||
-      width ||
-      (isBoundedInlineImage ? BOUNDED_INLINE_IMAGE_MAX_SIZE : 20);
-    const contentMaxWidth = Number.isFinite(contentWidth) && contentWidth > 4 ? contentWidth - 4 : displayWidth;
-    const maxWidth = isBoundedInlineImage ? Math.min(BOUNDED_INLINE_IMAGE_MAX_SIZE, contentMaxWidth) : contentMaxWidth;
-    if (displayWidth > maxWidth) {
-      const ratio = maxWidth / displayWidth;
-      displayWidth *= ratio;
-      displayHeight *= ratio;
-    }
-    const maxDimension = Math.max(displayWidth, displayHeight);
-    if (isBoundedInlineImage && maxDimension > BOUNDED_INLINE_IMAGE_MAX_SIZE) {
-      const ratio = BOUNDED_INLINE_IMAGE_MAX_SIZE / maxDimension;
-      displayWidth *= ratio;
-      displayHeight *= ratio;
-    }
-    return { width: Math.max(1, Math.round(displayWidth)), height: Math.max(1, Math.round(displayHeight)) };
-  }
   const usesNaturalDimensions = !width && !height && hasNaturalDimensions;
-  const knownDimensions =
-    hasNaturalDimensions && (!width || !height)
-      ? { width: naturalWidth, height: naturalHeight }
-      : knownForumStickerSourceDimensions(attributes);
-  const fallbackSize = isSticker ? (isStickerRow ? STICKER_ROW_DEFAULT_SIZE : INLINE_STICKER_DEFAULT_SIZE) : 20;
-  let displayWidth =
-    width ||
-    (height && knownDimensions ? (height * knownDimensions.width) / knownDimensions.height : 0) ||
-    knownDimensions?.width ||
-    height ||
-    fallbackSize;
-  let displayHeight =
-    height ||
-    (width && knownDimensions ? (width * knownDimensions.height) / knownDimensions.width : 0) ||
-    knownDimensions?.height ||
-    width ||
-    fallbackSize;
-  const maxSize = isSticker
-    ? isStickerRow
-      ? STICKER_ROW_MAX_SIZE
-      : usesNaturalDimensions
-        ? STICKER_DISPLAY_MAX_SIZE
-        : INLINE_STICKER_MAX_SIZE
-    : isSemanticInlineImage
-      ? INLINE_EMOJI_MAX_SIZE
-      : INLINE_STICKER_MAX_SIZE;
-  const minSize = 12;
-  const maxDimension = Math.max(displayWidth, displayHeight);
-  if (maxDimension > maxSize) {
-    const ratio = maxSize / maxDimension;
+  const intrinsic =
+    scalesWithText && (!width || !height) && !hasNaturalDimensions
+      ? knownForumStickerSourceDimensions(attributes)
+      : { width: naturalWidth, height: naturalHeight };
+  const stickerSize = isStickerRow ? STICKER_ROW_DEFAULT_SIZE : INLINE_STICKER_DEFAULT_SIZE;
+  const fallbackSize = isSticker ? stickerSize : isBounded ? BOUNDED_INLINE_IMAGE_MAX_SIZE : 20;
+  let displayWidth = width || intrinsic?.width || height || fallbackSize;
+  let displayHeight = height || intrinsic?.height || width || fallbackSize;
+  if (intrinsic?.width && intrinsic.height) {
+    if (height && !width) displayWidth = (height * intrinsic.width) / intrinsic.height || displayWidth;
+    if (width && !height) displayHeight = (width * intrinsic.height) / intrinsic.width || displayHeight;
+  }
+
+  function resize(ratio: number) {
     displayWidth *= ratio;
     displayHeight *= ratio;
   }
-  const minDimension = Math.max(displayWidth, displayHeight);
-  if (minDimension < minSize) {
-    const ratio = minSize / Math.max(minDimension, 1);
-    displayWidth *= ratio;
-    displayHeight *= ratio;
+  function capLongestSide(limit: number) {
+    const longest = Math.max(displayWidth, displayHeight);
+    if (longest > limit) resize(limit / longest);
   }
-  const safeScale = safeImageScale(scale);
-  displayWidth *= safeScale;
-  displayHeight *= safeScale;
-  const scaledMaxDimension = Math.max(displayWidth, displayHeight);
-  if (usesNaturalDimensions && scaledMaxDimension > STICKER_DISPLAY_MAX_SIZE) {
-    const ratio = STICKER_DISPLAY_MAX_SIZE / scaledMaxDimension;
-    displayWidth *= ratio;
-    displayHeight *= ratio;
-  }
-  if (isStickerRow && Number.isFinite(contentWidth) && contentWidth > 0) {
-    const rowMaxSize = Math.max(64, contentWidth * STICKER_ROW_CONTENT_WIDTH_RATIO);
-    const rowMaxDimension = Math.min(STICKER_DISPLAY_MAX_SIZE, rowMaxSize);
-    const rowDimension = Math.max(displayWidth, displayHeight);
-    if (rowDimension > rowMaxDimension) {
-      const ratio = rowMaxDimension / rowDimension;
-      displayWidth *= ratio;
-      displayHeight *= ratio;
+
+  if (scalesWithText) {
+    if (!isSticker) capLongestSide(INLINE_EMOJI_MAX_SIZE);
+    else if (isStickerRow) capLongestSide(STICKER_ROW_MAX_SIZE);
+    else capLongestSide(usesNaturalDimensions ? STICKER_DISPLAY_MAX_SIZE : INLINE_STICKER_MAX_SIZE);
+    const longest = Math.max(displayWidth, displayHeight);
+    if (longest < 12) resize(12 / Math.max(longest, 1));
+    resize(safeImageScale(scale));
+    if (usesNaturalDimensions) capLongestSide(STICKER_DISPLAY_MAX_SIZE);
+    if (isStickerRow && Number.isFinite(contentWidth) && contentWidth > 0) {
+      const rowMaxSize = Math.max(64, contentWidth * STICKER_ROW_CONTENT_WIDTH_RATIO);
+      capLongestSide(Math.min(STICKER_DISPLAY_MAX_SIZE, rowMaxSize));
     }
+  } else {
+    const contentMaxWidth = Number.isFinite(contentWidth) && contentWidth > 4 ? contentWidth - 4 : displayWidth;
+    const maxWidth = isBounded ? Math.min(BOUNDED_INLINE_IMAGE_MAX_SIZE, contentMaxWidth) : contentMaxWidth;
+    if (displayWidth > maxWidth) resize(maxWidth / displayWidth);
+    if (isBounded) capLongestSide(BOUNDED_INLINE_IMAGE_MAX_SIZE);
   }
   return { width: Math.max(1, Math.round(displayWidth)), height: Math.max(1, Math.round(displayHeight)) };
 }

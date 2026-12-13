@@ -38,10 +38,7 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
     },
     unreadControl: { minHeight: 44, alignItems: 'center', flexDirection: 'row', gap: 7 },
 
-    controlLabel: {
-      ...ui.text(theme.ink, 13, 20),
-      fontWeight: '500'
-    },
+    controlLabel: ui.weightedText('500', theme.ink, 13, 20),
     controlMeta: ui.text(theme.muted, 11, 16),
     sourceNotice: {
       gap: 6,
@@ -52,8 +49,7 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
     },
     noticeGroup: { marginHorizontal: 16, marginTop: 12, marginBottom: 8 },
     noticeTitle: {
-      ...ui.text(theme.ink, 16),
-      fontWeight: '600',
+      ...ui.weightedText('600', theme.ink, 16),
       marginBottom: 4
     },
     noticeRow: {
@@ -66,10 +62,7 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
       borderBottomWidth: StyleSheet.hairlineWidth
     },
     noticeCopy: { flex: 1, minWidth: 0, gap: 3 },
-    noticeSite: {
-      ...ui.text(theme.ink, 14, 20),
-      fontWeight: '500'
-    },
+    noticeSite: ui.weightedText('500', theme.ink, 14, 20),
     sourceErrorText: { flex: 1 },
     noticeText: ui.text(theme.muted, 12, 18),
     errorText: ui.text(theme.danger, 12, 18),
@@ -99,10 +92,7 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
     },
     actorName: { fontWeight: '500' },
     actionText: { color: theme.muted, fontWeight: '400' },
-    unreadLabel: {
-      ...ui.text(theme.primary, 11, 16),
-      fontWeight: '600'
-    },
+    unreadLabel: ui.weightedText('600', theme.primary, 11, 16),
     title: { color: theme.ink, fontFamily, ...textSizeStyle(scaled(15), scaled(22)), fontWeight: '500' },
     titleUnread: { fontWeight: '600' },
     preview: { color: theme.muted, fontFamily, ...textSizeStyle(scaled(13), scaled(20)) },
@@ -110,8 +100,7 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
     centeredState: { alignItems: 'center', gap: 10, paddingHorizontal: 28, paddingVertical: 40 },
     stateActions: { alignItems: 'center', justifyContent: 'center', flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
     stateTitle: {
-      ...ui.text(theme.ink, 15),
-      fontWeight: '600',
+      ...ui.weightedText('600', theme.ink, 15),
       textAlign: 'center'
     },
     stateText: {
@@ -144,10 +133,7 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
       paddingVertical: 6
     },
     settingBody: { flex: 1, minWidth: 0, gap: 2 },
-    settingLabel: {
-      ...ui.text(theme.ink, 15, 21),
-      fontWeight: '600'
-    },
+    settingLabel: ui.weightedText('600', theme.ink, 15, 21),
     settingMeta: ui.text(theme.muted, 12, 18),
     permissionBox: {
       gap: 8,
@@ -193,10 +179,7 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
     },
     detailActorRow: { minHeight: 48, alignItems: 'center', flexDirection: 'row', gap: 10 },
     detailActorBody: { flex: 1, minWidth: 0, gap: 1 },
-    detailActorName: {
-      ...ui.text(theme.ink, 13, 19),
-      fontWeight: '600'
-    },
+    detailActorName: ui.weightedText('600', theme.ink, 13, 19),
     detailTitle: { color: theme.ink, fontFamily, ...textSizeStyle(scaled(18), scaled(26)), fontWeight: '700' },
     detailMeta: ui.text(theme.muted, 12, 18),
     detailBody: {
@@ -226,8 +209,7 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
     noticeReplyAction: { backgroundColor: theme.primarySoft },
     noticeActionLabel: {
       flexShrink: 1,
-      ...ui.text(theme.ink, 12, 18),
-      fontWeight: '600'
+      ...ui.weightedText('600', theme.ink, 12, 18)
     },
     noticeReplyActionLabel: { color: theme.dark ? theme.primary : theme.primaryStrong },
     conversationNotice: {
@@ -279,8 +261,7 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
     messageMetaUnknown: { justifyContent: 'center' },
     messageAuthor: {
       flexShrink: 1,
-      ...ui.text(theme.muted, 11, 16),
-      fontWeight: '500'
+      ...ui.weightedText('500', theme.muted, 11, 16)
     },
     messageMetaText: ui.text(theme.muted, 11, 16),
     messageBody: {
@@ -319,8 +300,7 @@ export function createNotificationStyles(theme: ReaderTheme, settings: ReaderSty
     replyLauncherBadge: {
       backgroundColor: theme.primarySoft,
       borderRadius: readerRadii.badge,
-      ...ui.text(theme.primary, 11, 16),
-      fontWeight: '600',
+      ...ui.weightedText('600', theme.primary, 11, 16),
       overflow: 'hidden',
       paddingHorizontal: 6,
       paddingVertical: 2

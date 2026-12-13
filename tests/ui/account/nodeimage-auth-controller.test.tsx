@@ -260,6 +260,13 @@ function finishPausedWrite(store: ReturnType<typeof useRealNodeImageCredentials>
   });
 }
 
+function advanceAuthTimers(ms: number) {
+  return act(async () => {
+    jest.advanceTimersByTime(ms);
+    await Promise.resolve();
+  });
+}
+
 describe('NodeImage auth controller', () => {
   beforeEach(() => {
     jest.clearAllMocks();
@@ -541,10 +548,7 @@ describe('NodeImage auth controller', () => {
       stopLoading
     };
 
-    await act(async () => {
-      jest.advanceTimersByTime(30_000);
-      await Promise.resolve();
-    });
+    await advanceAuthTimers(30_000);
 
     expect(stopLoading).toHaveBeenCalledTimes(1);
     expect(hook.result.current.panel.document).toBeNull();
@@ -559,10 +563,7 @@ describe('NodeImage auth controller', () => {
     await sendBridgeMessage(hook, nodeImagePage, 'nodeimage-session-expired', { status: 401 });
     expect(hook.result.current.panel.document?.key).toBe('7:nodeseek-cauth');
 
-    await act(async () => {
-      jest.advanceTimersByTime(60_000);
-      await Promise.resolve();
-    });
+    await advanceAuthTimers(60_000);
 
     expect(hook.result.current.panel.document).toBeNull();
     expect(hook.result.current.panel.error).toContain('本次未发起连接');
@@ -578,10 +579,7 @@ describe('NodeImage auth controller', () => {
     await sendBridgeMessage(hook, nodeSeekConnectPage, 'nodeimage-connect-ready');
     expect(postMessage).toHaveBeenCalledTimes(1);
 
-    await act(async () => {
-      jest.advanceTimersByTime(60_000);
-      await Promise.resolve();
-    });
+    await advanceAuthTimers(60_000);
 
     expect(hook.result.current.panel.document).toBeNull();
     expect(hook.result.current.panel.error).toContain('结果未知');
@@ -599,10 +597,7 @@ describe('NodeImage auth controller', () => {
     await sendBridgeMessage(hook, nodeSeekConnectPage, 'nodeimage-auth-data', connectAuthData);
     expect(hook.result.current.panel.document?.key).toBe('7:nodeimage-verify');
 
-    await act(async () => {
-      jest.advanceTimersByTime(30_000);
-      await Promise.resolve();
-    });
+    await advanceAuthTimers(30_000);
 
     expect(hook.result.current.panel.document).toBeNull();
     expect(hook.result.current.panel.error).toContain('API Key 结果未知');
@@ -622,10 +617,7 @@ describe('NodeImage auth controller', () => {
     expect(harness.hook.result.current.panel.document).toBeNull();
     expect(harness.hook.result.current.panel.error).toBe('');
 
-    await act(async () => {
-      jest.advanceTimersByTime(30_001);
-      await Promise.resolve();
-    });
+    await advanceAuthTimers(30_001);
     expect(harness.hook.result.current.panel.document).toBeNull();
     expect(harness.hook.result.current.panel.error).toBe('');
 
@@ -636,17 +628,11 @@ describe('NodeImage auth controller', () => {
     expect(harness.hook.result.current.panel.document?.key).toBe('7:nodeimage-session');
     expect(harness.hook.result.current.panel.error).toBe('');
 
-    await act(async () => {
-      jest.advanceTimersByTime(29_999);
-      await Promise.resolve();
-    });
+    await advanceAuthTimers(29_999);
     expect(harness.hook.result.current.panel.document?.key).toBe('7:nodeimage-session');
     expect(harness.hook.result.current.panel.error).toBe('');
 
-    await act(async () => {
-      jest.advanceTimersByTime(1);
-      await Promise.resolve();
-    });
+    await advanceAuthTimers(1);
     expect(harness.hook.result.current.panel.document).toBeNull();
     expect(harness.hook.result.current.panel.error).toContain('本次未发起 NodeSeek Connect');
   });
@@ -660,10 +646,7 @@ describe('NodeImage auth controller', () => {
     const beforeBlockPanel = hook.result.current.panel;
     const nonce = beforeBlockPanel.document?.injectedJavaScript.match(/const nonce = "([0-9a-f]{32})";/)?.[1] || '';
 
-    await act(async () => {
-      jest.advanceTimersByTime(20_000);
-      await Promise.resolve();
-    });
+    await advanceAuthTimers(20_000);
     await act(async () => {
       harness.setWebViewBlocked(true);
       await Promise.resolve();
@@ -749,10 +732,7 @@ describe('NodeImage auth controller', () => {
     expect(hook.result.current.panel.document).toBeNull();
     expect(hook.result.current.panel.error).toBe('');
 
-    await act(async () => {
-      jest.advanceTimersByTime(60_001);
-      await Promise.resolve();
-    });
+    await advanceAuthTimers(60_001);
     expect(hook.result.current.panel.error).toBe('');
 
     await act(async () => {
@@ -762,10 +742,7 @@ describe('NodeImage auth controller', () => {
     expect(hook.result.current.panel.document?.key).toBe('7:nodeseek-cauth');
     const beforeBlockPanel = hook.result.current.panel;
 
-    await act(async () => {
-      jest.advanceTimersByTime(40_000);
-      await Promise.resolve();
-    });
+    await advanceAuthTimers(40_000);
     await act(async () => {
       harness.setWebViewBlocked(true);
       await Promise.resolve();
@@ -813,10 +790,7 @@ describe('NodeImage auth controller', () => {
     expect(postMessage).not.toHaveBeenCalled();
     expect(hook.result.current.panel.error).toBe('');
 
-    await act(async () => {
-      jest.advanceTimersByTime(1);
-      await Promise.resolve();
-    });
+    await advanceAuthTimers(1);
     expect(hook.result.current.panel.document).toBeNull();
     expect(hook.result.current.panel.error).toContain('本次未发起连接');
     expect(postMessage).not.toHaveBeenCalled();
@@ -848,10 +822,7 @@ describe('NodeImage auth controller', () => {
       expect(hook.result.current.panel.error).toContain('可能已占用一次连接额度');
       const errorBeforeAdvance = hook.result.current.panel.error;
 
-      await act(async () => {
-        jest.advanceTimersByTime(60_001);
-        await Promise.resolve();
-      });
+      await advanceAuthTimers(60_001);
       expect(hook.result.current.panel.error).toBe(errorBeforeAdvance);
 
       await act(async () => {
@@ -924,10 +895,7 @@ describe('NodeImage auth controller', () => {
     expect(hook.result.current.panel.document).toBeNull();
     expect(hook.result.current.panel.error).toBe('');
 
-    await act(async () => {
-      jest.advanceTimersByTime(30_001);
-      await Promise.resolve();
-    });
+    await advanceAuthTimers(30_001);
     expect(hook.result.current.panel.document).toBeNull();
     expect(hook.result.current.panel.error).toBe('');
 
@@ -937,17 +905,11 @@ describe('NodeImage auth controller', () => {
     });
     expect(hook.result.current.panel.document?.key).toBe('7:nodeimage-verify');
 
-    await act(async () => {
-      jest.advanceTimersByTime(29_999);
-      await Promise.resolve();
-    });
+    await advanceAuthTimers(29_999);
     expect(hook.result.current.panel.document?.key).toBe('7:nodeimage-verify');
     expect(hook.result.current.panel.error).toBe('');
 
-    await act(async () => {
-      jest.advanceTimersByTime(1);
-      await Promise.resolve();
-    });
+    await advanceAuthTimers(1);
     expect(hook.result.current.panel.document).toBeNull();
     expect(hook.result.current.panel.error).toContain('API Key 结果未知');
     expect(postMessage).toHaveBeenCalledTimes(1);
@@ -979,10 +941,7 @@ describe('NodeImage auth controller', () => {
       expect(hook.result.current.panel.error).toContain('API Key 结果未知');
       const errorBeforeAdvance = hook.result.current.panel.error;
 
-      await act(async () => {
-        jest.advanceTimersByTime(30_001);
-        await Promise.resolve();
-      });
+      await advanceAuthTimers(30_001);
       expect(hook.result.current.panel.error).toBe(errorBeforeAdvance);
 
       await act(async () => {
