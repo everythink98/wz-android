@@ -1,6 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, jest } from '@jest/globals';
 import type { ComponentType } from 'react';
-import path from 'node:path';
 import { Linking } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { SQLiteDatabase } from 'expo-sqlite';
@@ -19,13 +18,6 @@ const mockVerify = jest.fn<(...args: unknown[]) => Promise<void>>(async () => {}
 const mockOpenInstaller = jest.fn<(...args: unknown[]) => Promise<void>>(async () => {});
 const mockResumeFactory = jest.fn<(...args: unknown[]) => unknown>();
 let mockSizeFailure: Error | undefined;
-const files = [
-  'dev/app-update-proof/index.tsx',
-  'dev/composer-proof/index.tsx',
-  'dev/diagnostics-proof/index.tsx',
-  'dev/media-pressure-proof/index.tsx',
-  'dev/reader-storage-proof/index.tsx'
-];
 const originalFetch = globalThis.fetch;
 jest.mock('../../../dev/reader-storage-proof/bindings', () => ({ assertProofStorageBindings: jest.fn() }));
 
@@ -126,8 +118,12 @@ jest.mock('@/platform/diagnostics/diagnostics', () => ({
 }));
 
 beforeAll(() => {
-  // Complete, unchanged developer entry modules register their actual root components.
-  for (const file of files) require(path.resolve(file));
+  // Resolve from the test, like the mocks above. A mapped drive can give cwd a different root.
+  require('../../../dev/app-update-proof/index');
+  require('../../../dev/composer-proof/index');
+  require('../../../dev/diagnostics-proof/index');
+  require('../../../dev/media-pressure-proof/index');
+  require('../../../dev/reader-storage-proof/index');
 });
 beforeEach(() => {
   mockFiles.clear();
