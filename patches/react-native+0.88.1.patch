@@ -1581,6 +1581,20 @@ index 49a75f0..69efeaf 100644
    }
  
    @SuppressLint("WrongConstant")
+diff --git a/node_modules/react-native/ReactAndroid/src/main/jni/CMakeLists.txt b/node_modules/react-native/ReactAndroid/src/main/jni/CMakeLists.txt
+index 4c5be34..78eb4f4 100644
+--- a/node_modules/react-native/ReactAndroid/src/main/jni/CMakeLists.txt
++++ b/node_modules/react-native/ReactAndroid/src/main/jni/CMakeLists.txt
+@@ -44,3 +44,8 @@
+ function(add_react_common_subdir relative_path)
+-  add_subdirectory(${REACT_COMMON_DIR}/${relative_path} ReactCommon/${relative_path})
++  set(binary_dir "ReactCommon/${relative_path}")
++  if(CMAKE_HOST_WIN32)
++    # Keep long renderer object names within the Windows toolchain's path limit.
++    string(REPLACE "ReactCommon/react/renderer/" "rr/" binary_dir "${binary_dir}")
++  endif()
++  add_subdirectory("${REACT_COMMON_DIR}/${relative_path}" "${binary_dir}")
+ endfunction()
 diff --git a/node_modules/react-native/ReactAndroid/src/test/java/com/facebook/react/modules/fresco/ReactOkHttpNetworkFetcherTest.kt b/node_modules/react-native/ReactAndroid/src/test/java/com/facebook/react/modules/fresco/ReactOkHttpNetworkFetcherTest.kt
 new file mode 100644
 index 0000000..ac7fa0f
