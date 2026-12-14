@@ -15,6 +15,9 @@ describe('user query helpers', () => {
         message: '登录失效'
       })
     ).toBe('yaohuo-login');
+    expect(userSourceRecoveryTarget('yaohuo', { kind: 'verification-required', message: '网站验证' })).toBe(
+      'yaohuo-verification'
+    );
     expect(
       userSourceRecoveryTarget('yaohuo', {
         kind: 'ordinary',

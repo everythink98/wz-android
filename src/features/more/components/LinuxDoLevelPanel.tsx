@@ -54,7 +54,7 @@ export function LinuxDoLevelPanel({
   siteSession: SiteSessionViewModel;
   styles: MoreScreenStyles;
   theme: ReaderTheme;
-  onOpenLogin: () => void;
+  onOpenLogin?: () => void;
   onRefresh: () => void;
 }) {
   const [tab, setTab] = useState<LinuxDoLevelTab>('progress');
@@ -64,9 +64,11 @@ export function LinuxDoLevelPanel({
     return (
       <View style={styles.stack}>
         <Text style={styles.meta}>{loginMessage}</Text>
-        <View style={styles.actions}>
-          <SettingsAction tone="primary" label={loginButtonLabel} onPress={onOpenLogin} />
-        </View>
+        {onOpenLogin && !siteSession.loggingOut && !siteSession.isVerifying && siteSession.status !== 'verifying' && (
+          <View style={styles.actions}>
+            <SettingsAction tone="primary" label={loginButtonLabel} onPress={onOpenLogin} />
+          </View>
+        )}
       </View>
     );
   }

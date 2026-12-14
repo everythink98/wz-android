@@ -45,6 +45,7 @@ export function useAccountController({
   setChecking,
   screen,
   showLinuxDoVerification,
+  showConnectVerification,
   readGateway,
   showLoginPanel,
   webViewRef
@@ -66,6 +67,7 @@ export function useAccountController({
   ) => Promise<AccountReconcileResult>;
   setChecking: Dispatch<SetStateAction<boolean>>;
   screen: Screen;
+  showConnectVerification?: (recovery: ReadRecovery) => boolean;
   showLinuxDoVerification: (message?: string, recovery?: ReadRecovery) => void | boolean | Promise<void | boolean>;
   readGateway: Pick<ReadGateway, 'getLinuxDoLevelProfile' | 'getReadPlan'>;
   showLoginPanel: boolean;
@@ -129,11 +131,12 @@ export function useAccountController({
   }, [cancelLinuxDoLevelRequest, levelBlockReason, linuxDoLevelPlan.cacheScope, screen, sessionEpochs.linuxdo]);
 
   useEffect(() => {
-    if (levelAllowed) return;
+    if (levelAllowed || (linuxDoLevelRequest?.kind === 'verification' && levelBlockReason === 'identity-pending'))
+      return;
     const queryKey = forumQueryKeys.levelProfilePrefix('linuxdo');
     void queryClient.cancelQueries({ queryKey });
     queryClient.removeQueries({ queryKey });
-  }, [levelAllowed, queryClient]);
+  }, [levelAllowed, levelBlockReason, linuxDoLevelRequest, queryClient]);
 
   useEffect(() => {
     const command = linuxDoLevelRequestRef.current;
@@ -152,7 +155,8 @@ export function useAccountController({
       cancelLinuxDoLevelRequest();
       return;
     }
-    if (!linuxDoLevelQuery.error) {
+    const connectChallenge = !linuxDoLevelQuery.error && linuxDoLevelQuery.data?.connectVerificationRequired === true;
+    if (!linuxDoLevelQuery.error && !connectChallenge) {
       const completed = Boolean(linuxDoLevelQuery.data && !linuxDoLevelQuery.data.connectError);
       finishLinuxDoLevelRequest();
       if (completed) {
@@ -162,7 +166,10 @@ export function useAccountController({
       return;
     }
     command.resolve(false);
-    if (!isLinuxDoCloudflareError(linuxDoLevelQuery.error) || isAccountCenterFocused?.() === false) {
+    if (
+      (!connectChallenge && !isLinuxDoCloudflareError(linuxDoLevelQuery.error)) ||
+      isAccountCenterFocused?.() === false
+    ) {
       finishLinuxDoLevelRequest();
       return;
     }
@@ -199,6 +206,7 @@ export function useAccountController({
           const profile = await queryClient.fetchQuery({ ...levelQueryOptions, staleTime: 0 });
           if (!scopeIsReady()) return 'stale';
           finishLinuxDoLevelRequest();
+          if (profile.connectVerificationRequired) return 'verification-required';
           if (profile.connectError) return 'failed';
           notify('linux.do 等级已更新。');
           return 'completed';
@@ -222,7 +230,9 @@ export function useAccountController({
     setLinuxDoLevelRequest(request);
     let showing: ReturnType<typeof showLinuxDoVerification>;
     try {
-      showing = showLinuxDoVerification('linux.do 等级读取需要完成 Cloudflare 验证', recovery);
+      showing = connectChallenge
+        ? (showConnectVerification?.(recovery) ?? false)
+        : showLinuxDoVerification('linux.do 等级读取需要完成 Cloudflare 验证', recovery);
     } catch {
       cancelLinuxDoLevelRequest();
       return;
@@ -253,6 +263,7 @@ export function useAccountController({
     notify,
     queryClient,
     readGateway,
+    showConnectVerification,
     showLinuxDoVerification
   ]);
 
@@ -408,7 +419,13 @@ export function useAccountController({
     sessionEpochs.linuxdo
   ]);
 
-  const cachedProfile = levelAllowed ? linuxDoLevelQuery.data : undefined;
+  const cachedProfile = levelAllowed
+    ? linuxDoLevelQuery.data
+    : linuxDoLevelRequest?.kind === 'verification' &&
+        linuxDoLevelRequest.epoch === sessionEpochs.linuxdo &&
+        levelBlockReason === 'identity-pending'
+      ? queryClient.getQueryData<NonNullable<typeof linuxDoLevelQuery.data>>(linuxDoLevelRequest.recovery.queryKey)
+      : undefined;
   const queryError = levelAllowed ? linuxDoLevelQuery.error : null;
   const levelError = queryError
     ? isLinuxDoCloudflareError(queryError)

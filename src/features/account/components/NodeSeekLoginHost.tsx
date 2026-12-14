@@ -27,6 +27,7 @@ export function NodeSeekLoginHost({
   session,
   styles,
   visible,
+  userAgent,
   webViewBlockMessage,
   webViewRef,
   onCheck,
@@ -50,6 +51,7 @@ export function NodeSeekLoginHost({
   session: SiteSessionViewModel;
   styles: AccountHostStyles;
   visible: boolean;
+  userAgent?: string;
   webViewBlockMessage: string;
   webViewRef: RefObject<WebView | null>;
   onCheck: () => void;
@@ -158,6 +160,7 @@ export function NodeSeekLoginHost({
       {visible && !webViewBlockMessage && !page.needsRemount ? (
         <View style={styles.flex} pointerEvents={checking ? 'none' : 'auto'}>
           <WebView
+            userAgent={userAgent || undefined}
             style={styles.webView}
             key={`nodeseek-login-${page.key}`}
             ref={webViewRef}

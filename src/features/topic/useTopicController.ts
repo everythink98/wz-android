@@ -214,7 +214,7 @@ export function useTopicController({
   onReplyLocationResolved?: (location: TopicLocationTarget) => void;
   readerData: ReaderView;
   showLinuxDoVerification: (message?: string, recovery?: ReadRecovery) => void | boolean | Promise<void | boolean>;
-  showYaohuoLogin: (message?: string) => void;
+  showYaohuoLogin: (message?: string, recovery?: ReadRecovery) => void;
   readGateway: ReadGateway;
   location?: TopicLocationTarget;
   locationRequestId?: number;
@@ -1010,7 +1010,7 @@ export function useTopicController({
   const handleReadError = useCallback(
     (source: Source, error: unknown, queryKey: ReadRecovery['queryKey'], intent: TopicReadIntent): SourceErrorInfo => {
       const sourceError = sourceErrorFromUnknown(source, error);
-      if (source === 'linuxdo' && sourceError.kind === 'verification-required') {
+      if ((source === 'linuxdo' || source === 'yaohuo') && sourceError.kind === 'verification-required') {
         const { routeRequest, cancel } = intent;
         const isCurrent = () =>
           interactionActiveRef.current &&
@@ -1022,7 +1022,8 @@ export function useTopicController({
             return;
           }
           try {
-            const accepted = showLinuxDoVerification(sourceError.message, {
+            const verify = source === 'yaohuo' ? showYaohuoLogin : showLinuxDoVerification;
+            const accepted = verify(sourceError.message, {
               queryKey,
               isCurrent,
               cancel,
@@ -1059,6 +1060,7 @@ export function useTopicController({
       replyWindows,
       requestNodeSeekReadVerification,
       showLinuxDoVerification,
+      showYaohuoLogin,
       showYaohuoLoginForRead
     ]
   );

@@ -2,6 +2,7 @@ import { useMemo, type ReactNode } from 'react';
 import { useReaderRuntime } from './useReaderRuntime';
 import { useAppUpdateRuntime } from '@/platform/update/useAppUpdateRuntime';
 import { useAccountRuntime } from '@/features/account/useAccountRuntime';
+import { createAccountSurfaceOpener } from '@/features/account/openAccountSurface';
 import { useNetworkProxyRuntime } from '@/platform/network/useNetworkProxyRuntime';
 import type { FeedRouteRuntimeValue } from '@/features/feed/FeedRoute';
 import type { LibraryRouteRuntimeValue } from '@/features/library/LibraryRouteRuntime';
@@ -220,6 +221,8 @@ export function useAppRuntime() {
     showLinuxDoVerification,
     showYaohuoLogin
   } = accountRuntime.hosts;
+  const accountCommand = useLatestCallback(accountRuntime.center.handleAccountCenterCommand);
+  const openAccountSurface = useLatestCallback(createAccountSurfaceOpener(accountRuntime));
   const {
     entryPrefetch,
     topicStateIndex,
@@ -265,10 +268,7 @@ export function useAppRuntime() {
       notify,
       reconcileAccountStatus,
       openAccountSurface: async (source, message, request) => {
-        if (source === 'linuxdo') await showLinuxDoVerification(message, request);
-        else if (source === 'nodeseek')
-          requestNodeSeekVerification(message, request && 'queryKey' in request ? request : undefined);
-        else showYaohuoLogin(message);
+        await openAccountSurface(source, message, request);
       }
     }),
     [
@@ -280,9 +280,7 @@ export function useAppRuntime() {
       notify,
       readGateway.getEmojiUrls,
       reconcileAccountStatus,
-      requestNodeSeekVerification,
-      showLinuxDoVerification,
-      showYaohuoLogin
+      openAccountSurface
     ]
   );
   const { onNavigationReady: handleNotificationNavigationReady } = notificationsRuntime;
@@ -294,9 +292,19 @@ export function useAppRuntime() {
     [handleNavigationReady, handleNotificationNavigationReady]
   );
 
+  const {
+    linuxdo: linuxDoSurface,
+    nodeseek: showNodeSeekPanel,
+    yaohuo: showYaohuoPanel
+  } = accountRuntime.hosts.surfaces;
   const forumCatalog: ForumCatalogRuntimeOptions = {
     active:
-      settingsTrusted && sessionsReady && (sharedScreen === 'feed' || sharedScreen === 'search') && !showLinuxDoPanel,
+      settingsTrusted &&
+      sessionsReady &&
+      (sharedScreen === 'feed' || sharedScreen === 'search') &&
+      !linuxDoSurface &&
+      !showNodeSeekPanel &&
+      !showYaohuoPanel,
     deferSecondary: sharedScreen === 'feed' && !feedContentReady,
     enabledFeedSources: enabledSources,
     onSettled: readerDataLoaded && sessionsReady ? onCatalogSettled : undefined,
@@ -322,11 +330,19 @@ export function useAppRuntime() {
     () => ({
       readGateway,
       sessionEpochs: forumSessionEpochs,
+      openLogin: openAccountSurface,
       requestNodeSeekVerification,
       showLinuxDoVerification,
       showYaohuoLogin
     }),
-    [readGateway, forumSessionEpochs, requestNodeSeekVerification, showLinuxDoVerification, showYaohuoLogin]
+    [
+      readGateway,
+      forumSessionEpochs,
+      openAccountSurface,
+      requestNodeSeekVerification,
+      showLinuxDoVerification,
+      showYaohuoLogin
+    ]
   );
   const readerContext = useMemo(
     () => ({ commit: commitReaderData, data: readerView, dataRef: readerDataRef }),
@@ -407,11 +423,8 @@ export function useAppRuntime() {
       getTopic: readGateway.getTopic,
       onSessionExpired,
       requestAccountRecheck,
-      openAccount: (source, message, recovery) => {
-        if (source === 'linuxdo') return showLinuxDoVerification(message, recovery);
-        else if (source === 'nodeseek') requestNodeSeekVerification(message || '请登录 NodeSeek');
-        else showYaohuoLogin(message);
-      },
+      checkAccount: (site) => void accountCommand({ type: 'check-site', site }),
+      openAccount: openAccountSurface,
       notify
     }),
     [
@@ -433,9 +446,8 @@ export function useAppRuntime() {
       readGateway.getTopic,
       onSessionExpired,
       requestAccountRecheck,
-      showLinuxDoVerification,
-      requestNodeSeekVerification,
-      showYaohuoLogin,
+      accountCommand,
+      openAccountSurface,
       notify
     ]
   );
@@ -467,15 +479,15 @@ export function useAppRuntime() {
     ]
   );
 
-  const showNodeSeekPanel = accountRuntime.hosts.surfaces.nodeseek;
   const feedRouteRuntime = useMemo<Omit<FeedRouteRuntimeValue, 'catalogCategories'>>(
     () => ({
       enabledSources,
       enabledSourcesKey,
       account: {
         ...readingAccount,
-        linuxDoVerificationVisible: showLinuxDoPanel,
-        nodeSeekVerificationVisible: showNodeSeekPanel
+        linuxDoVerificationVisible: linuxDoSurface,
+        nodeSeekVerificationVisible: showNodeSeekPanel,
+        yaohuoVerificationVisible: showYaohuoPanel
       },
       notify,
       reader: {
@@ -493,8 +505,9 @@ export function useAppRuntime() {
       notify,
       readerView,
       readerDataLoaded,
-      showLinuxDoPanel,
+      linuxDoSurface,
       showNodeSeekPanel,
+      showYaohuoPanel,
       topicStateIndex
     ]
   );
@@ -547,7 +560,6 @@ export function useAppRuntime() {
     ]
   );
 
-  const moreAccountCommand = useLatestCallback(accountRuntime.center.handleAccountCenterCommand);
   const refreshMoreLinuxDoLevel = useLatestCallback(accountRuntime.center.account.refreshLinuxDoLevel);
   const closeMoreAccountPanels = useLatestCallback(accountRuntime.hosts.closePanels);
   const moreAccountRuntime = useMemo<MoreRouteRuntimeValue['account']>(
@@ -583,7 +595,7 @@ export function useAppRuntime() {
             openNodeSeekCreditsRoute({ identityKey: `nodeseek:${user.id}`, userId: user.id, currency });
           }
         },
-        command: moreAccountCommand,
+        command: accountCommand,
         credentials: {
           summaries: accountRuntime.center.credentials.credentialSummaries,
           pendingFillSite: accountRuntime.center.credentials.pendingCredentialFillSite
@@ -616,7 +628,7 @@ export function useAppRuntime() {
       forumSessionEpochs,
       accountRuntime.read.accountSessionViewModels,
       accountRuntime.read.statusBusy,
-      moreAccountCommand,
+      accountCommand,
       accountRuntime.center.linuxDoCredit.open,
       accountRuntime.center.linuxDoCredit.connectSilently,
       accountRuntime.center.linuxDoCredit.busy,

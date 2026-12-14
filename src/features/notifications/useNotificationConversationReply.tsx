@@ -130,6 +130,7 @@ export function useNotificationConversationReply({
   } = useNotificationReplyOperation(routeFocused ? replyScope : null);
   const ownsEditor = useCallback(() => visit.isCurrent() && editorVisit.isCurrent(), [editorVisit, visit]);
   const changeReplyContent = useVisitCallback(editorVisit, (content: string) => {
+    if (replyContentRef.current === content) return;
     reply.cancelChangedDraft(content);
     replyDraftRevisionRef.current += 1;
     replyContentRef.current = content;
@@ -237,7 +238,7 @@ export function useNotificationConversationReply({
   const submitReply = useCallback(
     (snapshot?: ComposerSnapshot, settleSubmission?: ComposerSubmissionSettlement) => {
       const submittedSnapshot = snapshot && Array.isArray(snapshot.validationIssues) ? snapshot : undefined;
-      const submittedContent = submittedSnapshot?.markdown ?? replyContent;
+      const submittedContent = submittedSnapshot?.markdown ?? replyContentRef.current;
       const submittedDraftRevision = replyDraftRevisionRef.current;
       if (
         !ownsEditor() ||
@@ -374,7 +375,6 @@ export function useNotificationConversationReply({
       linuxDoPrivateTopic,
       queryClient,
       refreshSnapshots,
-      replyContent,
       reply,
       replySessionEpoch,
       replyTargetKey,

@@ -29,7 +29,7 @@ import {
   validateTopicEdit,
   type TopicComposerIntent
 } from '@/domain/forum/topicComposer';
-import { firstNodeSeekStardustIssue, type ComposerSnapshot } from '@/domain/forum/structuredComposer';
+import { firstNodeSeekStardustIssue, sameDraftItems, type ComposerSnapshot } from '@/domain/forum/structuredComposer';
 import { ComposerNotReadyError } from '@/ui/composer/composerDocumentLifecycle';
 import { siteSessionIdentityKey } from '@/domain/session/siteSessionState';
 import type { WritableSessionTicket } from '@/domain/session/writableSessionGate';
@@ -74,7 +74,7 @@ import { TopicDraftConflictError, useTopicDraftPersistence } from './useTopicDra
 import { useTopicComposerOperation } from './useTopicComposerOperation';
 import { useTopicDraftHydration } from './useTopicDraftHydration';
 import { useTopicDraftContext } from './useTopicDraftContext';
-import { isAcceptedCreation, isUnresolvedSubmission, sameDraftItems, savedThisRevision } from './topicDraftState';
+import { isAcceptedCreation, isUnresolvedSubmission, savedThisRevision } from './topicDraftState';
 
 const SOURCES: TopicCreationSource[] = ['nodeseek', 'linuxdo', 'yaohuo'];
 const NO_ERRORS: Record<string, string> = {};
@@ -263,15 +263,25 @@ export function useTopicComposerController({
   }, [attempt, draft, pageFocused, enabled, identityKey, onEdited]);
 
   const readEditContext = useCallback(
-    async (site: TopicCreationSource, ownerKey: string, topicId: string, signal?: AbortSignal) => {
+    async (
+      site: TopicCreationSource,
+      ownerKey: string,
+      topicId: string,
+      signal?: AbortSignal,
+      verifiedEpoch?: number
+    ) => {
       const owner = runtimeRef.current;
-      const ticket = await owner.ensureWritableSession(site);
+      // The verification page can authorize one foreground read while writes remain blocked.
+      const ticket = verifiedEpoch === undefined ? await owner.ensureWritableSession(site) : undefined;
+      const canRead = () => {
+        const current = runtimeRef.current;
+        if (signal?.aborted || siteSessionIdentityKey(current.sessions[site]) !== ownerKey) return false;
+        if (ticket) return current.isWritableSessionTicketCurrent(ticket);
+        const plan = current.getReadPlan(site, 'topic-edit-context');
+        return current.sessionEpochs[site] === verifiedEpoch && plan.state === 'ready' && plan.lane === 'authenticated';
+      };
       await owner.ensureNetworkProxyReady();
-      if (
-        !owner.isWritableSessionTicketCurrent(ticket) ||
-        siteSessionIdentityKey(runtimeRef.current.sessions[site]) !== ownerKey
-      )
-        throw new Error('站点或账号已变化，请重新进入');
+      if (!canRead()) throw new Error('站点或账号已变化，请重新进入');
       const value = await owner.getTopicEditContext({
         source: site,
         identityKey: ownerKey,
@@ -279,12 +289,7 @@ export function useTopicComposerController({
         signal,
         userAgent: owner.getUserAgent(site)
       });
-      if (
-        signal?.aborted ||
-        !runtimeRef.current.isWritableSessionTicketCurrent(ticket) ||
-        siteSessionIdentityKey(runtimeRef.current.sessions[site]) !== ownerKey
-      )
-        throw new Error('编辑读取已失效');
+      if (!canRead()) throw new Error('编辑读取已失效');
       return value;
     },
     [runtimeRef]
@@ -630,16 +635,16 @@ export function useTopicComposerController({
     flush: () => flush('travel'),
     persist,
     readEditContext,
-    captureEditVerification: ({ identityKey, target, sessionEpoch }) => {
+    captureEditVerification: ({ source, identityKey, target, sessionEpoch }) => {
       return {
         isCurrent: () =>
           ownsFocus() &&
           focusManager.isFocused() &&
-          runtimeRef.current.enabledSources.includes('linuxdo') &&
+          runtimeRef.current.enabledSources.includes(source) &&
           targetRef.current === target &&
-          runtimeRef.current.sessionEpochs.linuxdo === sessionEpoch &&
-          siteSessionIdentityKey(runtimeRef.current.sessions.linuxdo) === identityKey,
-        open: (message, recovery) => runtimeRef.current.openAccount('linuxdo', message, recovery)
+          runtimeRef.current.sessionEpochs[source] === sessionEpoch &&
+          siteSessionIdentityKey(runtimeRef.current.sessions[source]) === identityKey,
+        open: (message, recovery) => runtimeRef.current.openAccount(source, message, recovery)
       };
     },
     reportVerificationError: (cause) => setError(errorMessage(cause)),
@@ -1530,7 +1535,8 @@ export function useTopicComposerController({
     cancelAttachmentUpload,
     error,
     contextError: contextFailure.kind === 'none' ? '' : contextFailure.message,
-    contextNeedsVerification: contextFailure.kind === 'verification',
+    contextAccountAction:
+      contextFailure.kind === 'login' || contextFailure.kind === 'verification' ? contextFailure.kind : undefined,
     errors,
     saveStatus,
     attempt,

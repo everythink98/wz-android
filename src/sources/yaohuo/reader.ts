@@ -14,7 +14,7 @@ import type {
   Topic,
   TopicDetail
 } from '@/domain/forum/models';
-import { checkYaohuoLoginHtml, ensureYaohuoHtmlLoggedIn } from './sessionParser';
+import { checkYaohuoLoginHtml, ensureYaohuoHtmlLoggedIn, checkYaohuoChallenge } from './sessionParser';
 import { parseYaohuoListDocument, parseYaohuoSearchDocument } from './feedParser';
 import {
   parseYaohuoRepliesDocument,
@@ -85,6 +85,7 @@ async function requestYaohuoHtml(url: string, fetcher: Fetcher | undefined, opti
   );
   const html = await response.text();
   const responseUrl = requireYaohuoRequestUrl(response.url || safeUrl, safeUrl);
+  checkYaohuoChallenge(response, html);
   if (!response.ok) {
     const error = new Error(`HTTP ${response.status}`);
     Object.assign(error, {

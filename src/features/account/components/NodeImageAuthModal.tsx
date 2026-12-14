@@ -13,6 +13,7 @@ type MainFrame = {
 };
 
 export function NodeImageAuthModal({
+  userAgent,
   panel,
   onNavigation,
   styles,
@@ -22,6 +23,7 @@ export function NodeImageAuthModal({
   onNavigation: (request: LoginNavigationRequest) => boolean;
   styles: AccountHostStyles;
   webViewBlockMessage: string;
+  userAgent?: string;
 }) {
   const document = panel.visible && !webViewBlockMessage ? panel.document : null;
   const documentKey = document?.key;
@@ -45,6 +47,7 @@ export function NodeImageAuthModal({
       {document ? (
         <>
           <WebView
+            userAgent={userAgent || undefined}
             style={styles.webView}
             key={document.key}
             ref={panel.webViewRef}

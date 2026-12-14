@@ -1,14 +1,6 @@
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useReducer,
-  useRef,
-  useState,
-  useSyncExternalStore
-} from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { useScopedVisit } from '@/ui/hooks/useScopedVisit';
 import { createComposerDismissal } from '@/ui/sheets/composerDismissal';
 import { createReplySearchCache, filterRepliesByQuery } from './model/replySearch';
 import type { ReplyEditTarget, ReplyFilter, ReplyTarget } from './model/types';
@@ -16,7 +8,7 @@ import { filterRepliesWithImages } from './model/topicDerivedData';
 import type { Reply, ReplyOrder, Source, Topic, TopicDetail } from '@/domain/forum/models';
 import { nodeSeekAuthorId, userFromReply, userFromTopic } from '@/domain/forum/userNavigation';
 import type { ComposerSnapshot, PendingNodeSeekPoll } from '@/domain/forum/structuredComposer';
-import { replyEditRecoveryText } from '@/domain/forum/structuredComposer';
+import { replyEditRecoveryText, sameDraftItems } from '@/domain/forum/structuredComposer';
 import type { YaohuoReplyFile } from '@/sources/composerGateway';
 
 export type ReplyComposerIntent =
@@ -39,7 +31,12 @@ type ReplyComposerState = {
   reply: ReplyDraft;
   mode:
     | { kind: 'reply'; intent: Exclude<ReplyComposerIntent, { kind: 'edit' }>; notifyAuthor?: boolean }
-    | { kind: 'edit'; intent: Extract<ReplyComposerIntent, { kind: 'edit' }>; draft: ReplyDraft }
+    | {
+        kind: 'edit';
+        intent: Extract<ReplyComposerIntent, { kind: 'edit' }>;
+        draft: ReplyDraft;
+        phase: 'editing' | 'exporting';
+      }
     | { kind: 'recovery'; content: string };
 };
 
@@ -50,6 +47,7 @@ type ReplyComposerTransition =
   | { type: 'reply-to-floor'; target: ReplyTarget; notifyAuthor?: boolean }
   | { type: 'notify-topic-author'; scope: string; intent: ReplyComposerIntent; notifyAuthor: boolean }
   | { type: 'edit'; target: ReplyEditTarget }
+  | { type: 'export-edit' | 'export-failed'; target: ReplyEditTarget }
   | { type: 'detach-edit'; target?: ReplyEditTarget; content?: string }
   | { type: 'complete-submission' }
   | { type: 'update'; owner: ReplyDraftOwner; update: (draft: ReplyDraft) => ReplyDraft };
@@ -88,7 +86,8 @@ export function transitionReplyComposer(
         state.scope !== transition.scope ||
         mode.kind !== 'reply' ||
         mode.intent !== transition.intent ||
-        mode.notifyAuthor === undefined
+        mode.notifyAuthor === undefined ||
+        mode.notifyAuthor === transition.notifyAuthor
       )
         return state;
       return { ...state, mode: { ...mode, notifyAuthor: transition.notifyAuthor } };
@@ -98,9 +97,16 @@ export function transitionReplyComposer(
         mode: {
           kind: 'edit',
           intent: { kind: 'edit', target: transition.target },
+          phase: 'editing',
           draft: { ...EMPTY_REPLY_DRAFT, content: transition.target.contentMarkdown }
         }
       };
+    case 'export-edit':
+    case 'export-failed': {
+      const phase = transition.type === 'export-edit' ? 'exporting' : 'editing';
+      if (mode.kind !== 'edit' || mode.intent.target !== transition.target || mode.phase === phase) return state;
+      return { ...state, mode: { ...mode, phase } };
+    }
     case 'detach-edit':
       if (transition.target && (mode.kind !== 'edit' || mode.intent.target !== transition.target)) return state;
       if (mode.kind === 'recovery') return state;
@@ -117,7 +123,7 @@ export function transitionReplyComposer(
     case 'update': {
       if (state.scope !== transition.owner.scope || mode.kind === 'recovery') return state;
       if (mode.kind === 'edit') {
-        if (mode.intent.target !== transition.owner.edit) return state;
+        if (mode.phase === 'exporting' || mode.intent.target !== transition.owner.edit) return state;
         const draft = transition.update(mode.draft);
         return draft === mode.draft ? state : { ...state, mode: { ...mode, draft } };
       }
@@ -187,7 +193,19 @@ export function useTopicSessionController({
   const ownsDraft =
     !privateOwner ||
     accountScope === JSON.stringify([privateOwner.identityKey.slice('linuxdo:'.length), privateOwner.sessionEpoch]);
-  const [composerState, dispatchReplyComposer] = useReducer(transitionReplyComposer, draftScope, initialReplyComposer);
+  const draftVisit = useScopedVisit(ownsDraft ? scope : null);
+  const [composerState, setComposerState] = useState(() => initialReplyComposer(draftScope));
+  // The submit snapshot and an autosave can arrive before React commits either one.
+  // Apply each transition once so the send guard sees the latest draft synchronously.
+  const composer = useRef({ state: composerState, revision: 0 });
+  const dispatchReplyComposer = useCallback((transition: ReplyComposerTransition) => {
+    const current = composer.current;
+    const next = transitionReplyComposer(current.state, transition);
+    if (next === current.state) return;
+    current.state = next;
+    current.revision += 1;
+    setComposerState(next);
+  }, []);
   const [dismissal] = useState(createComposerDismissal);
   const replyComposerClosing = useSyncExternalStore(dismissal.subscribe, dismissal.isClosing);
   const { mode, reply } =
@@ -196,19 +214,19 @@ export function useTopicSessionController({
   const replyIntent = mode.kind === 'recovery' ? CLOSED_REPLY_COMPOSER.intent : mode.intent;
   const committedIntent = useCommittedRef(replyIntent);
   const edit = mode.kind === 'edit' ? mode.intent.target : null;
+  const expiredPrivateEdit = Boolean(privateOwner && edit && edit.ticket.sessionEpoch !== privateOwner.sessionEpoch);
   const owner = useMemo<ReplyDraftOwner>(() => ({ scope, edit }), [scope, edit]);
   const committedOwner = useCommittedRef(owner);
   const currentNotify = useCommittedRef(notify);
   const editRecoveryRef = useRef<(() => Promise<string>) | null>(null);
-  const queuedEdit = useRef<ReplyEditTarget | null>(edit);
-  const replyDraftRevisionRef = useRef(0);
   useLayoutEffect(() => {
-    if (composerState.scope === draftScope && ownsDraft) return;
+    if (composerState.scope === draftScope && ownsDraft && !expiredPrivateEdit) return;
     dismissal.reset();
-    replyDraftRevisionRef.current += 1;
-    queuedEdit.current = null;
     if (composerState.scope !== draftScope) dispatchReplyComposer({ type: 'reset', scope: draftScope });
-  }, [composerState.scope, dismissal, draftScope, ownsDraft, scope]);
+    // A private reply draft belongs to the account, but an edit belongs to one verified session.
+    else if (composer.current.state.mode.kind === 'edit') dispatchReplyComposer({ type: 'detach-edit' });
+    else composer.current.revision += 1;
+  }, [composerState.scope, dismissal, dispatchReplyComposer, draftScope, expiredPrivateEdit, ownsDraft, scope]);
   const [commentQuery, setCommentQuery] = useState('');
   const [debouncedCommentQuery, setDebouncedCommentQuery] = useState('');
   const [expandedQuotes, setExpandedQuotes] = useState<Record<string, boolean>>({});
@@ -221,10 +239,9 @@ export function useTopicSessionController({
 
   const toggleReplyComposer = useCallback(
     (open: boolean) => {
-      if (!ownsDraft || committedOwner.current.scope !== scope) return;
+      if (!draftVisit.isCurrent()) return;
       const apply = () => {
-        replyDraftRevisionRef.current += 1;
-        queuedEdit.current = null;
+        if (!draftVisit.isCurrent()) return;
         dispatchReplyComposer(
           open ? { type: 'open', notifyAuthor: topic.source === 'yaohuo' ? false : undefined } : { type: 'close' }
         );
@@ -232,19 +249,19 @@ export function useTopicSessionController({
       if (open) dismissal.open(committedOwner.current.edit === null, apply);
       else apply();
     },
-    [committedOwner, dismissal, ownsDraft, scope, topic.source]
+    [committedOwner, dismissal, dispatchReplyComposer, draftVisit, topic.source]
   );
 
   const replyToFloor = useCallback(
     (reply: Reply) => {
+      if (!draftVisit.isCurrent()) return;
       const floor = reply.floor;
       if (!floor || (topic?.source === 'yaohuo' && !/^[1-9]\d*$/.test(reply.authorId || ''))) {
         notify('当前楼层信息不完整，刷新主题后再试。');
         return;
       }
       dismissal.open(committedOwner.current.edit === null, () => {
-        replyDraftRevisionRef.current += 1;
-        queuedEdit.current = null;
+        if (!draftVisit.isCurrent()) return;
         dispatchReplyComposer({
           type: 'reply-to-floor',
           target: { floor, author: reply.author, authorId: reply.authorId },
@@ -252,11 +269,12 @@ export function useTopicSessionController({
         });
       });
     },
-    [committedOwner, dismissal, notify, topic?.source]
+    [committedOwner, dismissal, dispatchReplyComposer, draftVisit, notify, topic?.source]
   );
 
   const editReply = useCallback(
     (target: ReplyEditTarget) => {
+      if (!draftVisit.isCurrent()) return;
       const current = committedOwner.current.edit;
       const sameEdit =
         current?.commentId === target.commentId &&
@@ -265,65 +283,64 @@ export function useTopicSessionController({
         current.ticket.sessionEpoch === target.ticket.sessionEpoch;
       const resume = sameEdit && dismissal.snapshot().kind === 'saving';
       dismissal.open(sameEdit, () => {
-        if (resume) return;
-        replyDraftRevisionRef.current += 1;
-        queuedEdit.current = target;
+        if (resume || !draftVisit.isCurrent()) return;
         dispatchReplyComposer({ type: 'edit', target });
       });
     },
-    [committedOwner, dismissal]
+    [committedOwner, dismissal, dispatchReplyComposer, draftVisit]
   );
 
   const detachReplyEdit = useCallback(
-    (target = queuedEdit.current ?? undefined) => {
-      const currentOwner = committedOwner.current;
-      if (target ? queuedEdit.current !== target : currentOwner.edit) return;
-      queuedEdit.current = null;
-      replyDraftRevisionRef.current += 1;
-      const read = target && currentOwner.edit === target && editRecoveryRef.current;
-      if (!read) {
+    (expected?: ReplyEditTarget) => {
+      if (!draftVisit.isCurrent()) return;
+      const mode = composer.current.state.mode;
+      const target = mode.kind === 'edit' ? mode.intent.target : undefined;
+      if ((expected && expected !== target) || (mode.kind === 'edit' && mode.phase === 'exporting')) return;
+      const read = target && committedOwner.current.edit === target && editRecoveryRef.current;
+      if (!target || !read) {
         dispatchReplyComposer({ type: 'detach-edit', target });
         return;
       }
+      dispatchReplyComposer({ type: 'export-edit', target });
+      const exporting = composer.current.state.mode;
+      const ownsExport = () => draftVisit.isCurrent() && composer.current.state.mode === exporting;
       const finish = (content?: string) => {
-        if (committedOwner.current === currentOwner && queuedEdit.current === null)
-          dispatchReplyComposer({ type: 'detach-edit', target, content });
+        if (ownsExport()) dispatchReplyComposer({ type: 'detach-edit', target, content });
       };
       void read().then(finish, () => {
-        if (committedOwner.current !== currentOwner || queuedEdit.current !== null) return;
+        if (!ownsExport()) return;
         if (!editRecoveryRef.current) {
           finish();
           return;
         }
         // Keep a live editor on screen if its export timed out. Closing it would discard unconfirmed keystrokes.
-        queuedEdit.current = target ?? null;
+        dispatchReplyComposer({ type: 'export-failed', target });
         currentNotify.current('编辑权限已变化，暂未取得最新草稿。请复制正文后再关闭编辑器。');
       });
     },
-    [committedOwner, currentNotify]
+    [committedOwner, currentNotify, dispatchReplyComposer, draftVisit]
   );
 
   const completeReplySubmission = useCallback(
     (expectedRevision?: number) => {
-      if (!ownsDraft || committedOwner.current.scope !== scope) return false;
-      if (expectedRevision !== undefined && expectedRevision !== replyDraftRevisionRef.current) return false;
-      replyDraftRevisionRef.current += 1;
-      queuedEdit.current = null;
+      if (!draftVisit.isCurrent()) return false;
+      if (expectedRevision !== undefined && expectedRevision !== composer.current.revision) return false;
       dispatchReplyComposer({ type: 'complete-submission' });
       return true;
     },
-    [committedOwner, ownsDraft, scope]
+    [dispatchReplyComposer, draftVisit]
   );
 
   const updateDraft = useCallback(
     (update: (draft: ReplyDraft) => ReplyDraft, fromSnapshot = false) => {
-      if (!ownsDraft || committedOwner.current !== owner || (fromSnapshot && queuedEdit.current !== owner.edit))
-        return false;
-      replyDraftRevisionRef.current += 1;
-      dispatchReplyComposer({ type: 'update', owner: { scope: draftScope, edit: queuedEdit.current }, update });
+      if (!draftVisit.isCurrent() || committedOwner.current !== owner) return false;
+      const mode = composer.current.state.mode;
+      const edit = mode.kind === 'edit' ? mode.intent.target : null;
+      if (fromSnapshot && edit !== owner.edit) return false;
+      dispatchReplyComposer({ type: 'update', owner: { scope: draftScope, edit }, update });
       return true;
     },
-    [committedOwner, draftScope, owner, ownsDraft]
+    [committedOwner, dispatchReplyComposer, draftScope, draftVisit, owner]
   );
   const changeReplyContent = useCallback(
     (content: string) => {
@@ -333,7 +350,15 @@ export function useTopicSessionController({
   );
   const changeReplySnapshot = useCallback(
     (snapshot: ComposerSnapshot) => {
-      updateDraft((draft) => ({ ...draft, content: snapshot.markdown, polls: snapshot.pendingNodeSeekPolls }), true);
+      updateDraft((draft) => {
+        if (
+          !snapshot.validationIssues.length &&
+          draft.content === snapshot.markdown &&
+          sameDraftItems(draft.polls, snapshot.pendingNodeSeekPolls)
+        )
+          return draft;
+        return { ...draft, content: snapshot.markdown, polls: snapshot.pendingNodeSeekPolls };
+      }, true);
     },
     [updateDraft]
   );
@@ -348,7 +373,10 @@ export function useTopicSessionController({
       topic.source === 'yaohuo' &&
       replyIntent.kind === 'new' &&
       committedIntent.current === replyIntent &&
-      updateDraft((draft) => ({ ...draft, files: update(draft.files) }), true),
+      updateDraft((draft) => {
+        const files = update(draft.files);
+        return sameDraftItems(draft.files, files) ? draft : { ...draft, files };
+      }, true),
     [committedIntent, replyIntent, topic.source, updateDraft]
   );
   const changeReplyFiles = useCallback(
@@ -361,7 +389,7 @@ export function useTopicSessionController({
   );
   const changeReplyNotifyAuthor = useCallback(
     (notifyAuthor: boolean) => {
-      if (!ownsDraft) return;
+      if (!draftVisit.isCurrent()) return;
       dispatchReplyComposer({
         type: 'notify-topic-author',
         scope: draftScope,
@@ -369,7 +397,7 @@ export function useTopicSessionController({
         notifyAuthor
       });
     },
-    [draftScope, ownsDraft, replyIntent]
+    [dispatchReplyComposer, draftScope, draftVisit, replyIntent]
   );
 
   const changeQuoteExpanded = useCallback((key: string, expanded: boolean) => {
@@ -386,7 +414,7 @@ export function useTopicSessionController({
       changeNotifyAuthor: changeReplyNotifyAuthor,
       completeSubmission: completeReplySubmission,
       dismissal,
-      getDraftRevision: () => replyDraftRevisionRef.current,
+      getDraftRevision: () => composer.current.revision,
       detachEdit: detachReplyEdit,
       editRecoveryRef,
       editReply,

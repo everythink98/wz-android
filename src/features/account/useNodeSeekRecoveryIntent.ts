@@ -31,21 +31,24 @@ export function useNodeSeekRecoveryIntent() {
   useLayoutEffect(
     () => () => {
       const intent = current.current;
-      if (intent.phase === 'resuming') intent.controller.abort();
       current.current = { phase: 'consumed' };
+      if (intent.phase === 'resuming') intent.controller.abort();
+      if (intent.phase !== 'consumed') intent.recovery?.cancel?.();
     },
     []
   );
   const request = useCallback(
-    (recovery: ReadRecovery) => {
+    (recovery: ReadRecovery, allowed: boolean) => {
       const intent = current.current;
       const previous = intent.phase === 'consumed' ? null : intent.recovery;
-      if (previous && (previous === recovery || previous.isCurrent?.() !== false)) return false;
+      if (previous === recovery) return 'duplicate';
+      if (!allowed || recovery.isCurrent?.() === false || (previous && previous.isCurrent?.() !== false))
+        return 'rejected';
       publish(
         'check' in intent ? { phase: 'replaced', check: intent.check, recovery } : { phase: 'pending', recovery }
       );
       previous?.cancel?.();
-      return true;
+      return 'accepted';
     },
     [publish]
   );

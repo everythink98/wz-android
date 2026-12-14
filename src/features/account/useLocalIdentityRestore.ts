@@ -12,37 +12,70 @@ import {
   enqueueCredentialWriteForGeneration,
   replaceCredentialWrite
 } from '@/platform/storage/credentialWriteGate';
+import { sourceCatalog } from '@/domain/forum/sourceCatalog';
 import type { SessionSite } from '@/domain/session/siteSessionState';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 
 type UserAgentSite = 'nodeseek' | 'linuxdo';
-type ReadRun = { owner: AbortSignal };
-type MigrationRun = {
-  phase: 'running';
-  request: object;
-  owner: AbortSignal;
-  sources: readonly SessionSite[];
-};
-type Migration = MigrationRun | { phase: 'requested' | 'ready' | 'failed'; request: object };
-type Restoration =
-  | { phase: 'requested-agents' | 'agents-failed'; attempt: number }
-  | { phase: 'reading-agents'; attempt: number; run: ReadRun }
-  | {
-      phase: 'restoring-sources';
-      attempt: number;
-      restored: readonly SessionSite[];
-      migration: Migration;
-    };
-type IdentityState = {
-  userAgents: Readonly<Record<UserAgentSite, string>>;
-  restoration: Restoration;
-  feedback: 'none' | 'restore-failed';
-};
-
+type RestorePhase =
+  'reading' | 'read-failed' | 'retry-read' | 'migrating' | 'migration-failed' | 'retry-migration' | 'ready';
+const failed = (phase: RestorePhase) => phase === 'read-failed' || phase === 'migration-failed';
+const recovering = (phase: RestorePhase) => failed(phase) || phase === 'retry-read' || phase === 'retry-migration';
 const RESTORE_ERROR = '本地登录身份读取失败，请重试';
 const RESTORE_TIMEOUT_MS = 5_000;
 const storageKey = (site: UserAgentSite) =>
   site === 'nodeseek' ? NODESEEK_USER_AGENT_STORAGE_KEY : LINUXDO_USER_AGENT_STORAGE_KEY;
+
+function useSiteIdentityRestore(
+  source: SessionSite,
+  enabled: boolean,
+  loadAgent: (site: UserAgentSite, signal: AbortSignal) => Promise<void>,
+  migrate: (site: SessionSite, signal: AbortSignal) => Promise<void>
+) {
+  const [phase, setPhase] = useState<RestorePhase>(source === 'yaohuo' ? 'migrating' : 'reading');
+  const retry = useCallback(
+    () =>
+      setPhase((previous) =>
+        previous === 'read-failed' ? 'retry-read' : previous === 'migration-failed' ? 'retry-migration' : previous
+      ),
+    []
+  );
+  // Local agent reads can overlap settings hydration. Only enabled sites may
+  // touch their legacy cookies. Each operation owns its timeout and cancellation.
+  useEffect(() => {
+    if (source === 'yaohuo' || (phase !== 'reading' && phase !== 'retry-read')) return;
+    const owner = new AbortController();
+    void withAbortableTimeout((signal) => loadAgent(source, signal), {
+      signal: owner.signal,
+      timeoutMs: RESTORE_TIMEOUT_MS
+    }).then(
+      () => {
+        if (!owner.signal.aborted) setPhase(phase === 'reading' ? 'migrating' : 'retry-migration');
+      },
+      () => {
+        if (!owner.signal.aborted) setPhase('read-failed');
+      }
+    );
+    return () => owner.abort();
+  }, [loadAgent, phase, source]);
+  useEffect(() => {
+    if (!enabled || (phase !== 'migrating' && phase !== 'retry-migration')) return;
+    const owner = new AbortController();
+    void withAbortableTimeout((signal) => migrate(source, signal), {
+      signal: owner.signal,
+      timeoutMs: RESTORE_TIMEOUT_MS
+    }).then(
+      () => {
+        if (!owner.signal.aborted) setPhase('ready');
+      },
+      () => {
+        if (!owner.signal.aborted) setPhase('migration-failed');
+      }
+    );
+    return () => owner.abort();
+  }, [enabled, migrate, phase, source]);
+  return { phase, retry };
+}
 
 export function useLocalIdentityRestore({
   ready,
@@ -53,33 +86,19 @@ export function useLocalIdentityRestore({
   enabledSources: readonly SessionSite[];
   notify: (message: string) => void;
 }) {
-  const [state, setState] = useState<IdentityState>(() => ({
-    userAgents: { nodeseek: '', linuxdo: '' },
-    restoration: { phase: 'requested-agents', attempt: 0 },
-    feedback: 'none'
-  }));
-  const stateRef = useRef(state);
-  const enabledSourcesRef = useCommittedRef(enabledSources);
-  const readyRef = useCommittedRef(ready);
+  const [userAgents, setUserAgents] = useState({ nodeseek: '', linuxdo: '' });
+  const agentsRef = useRef(userAgents);
   const notifyRef = useCommittedRef(notify);
+  const enabledRef = useCommittedRef(ready ? enabledSources : []);
   const [gates] = useState(() => ({ nodeseek: createCredentialWriteGate(), linuxdo: createCredentialWriteGate() }));
   const writes = useRef<Partial<Record<UserAgentSite, Promise<unknown>>>>({});
-  const publish = useCallback((update: (current: IdentityState) => IdentityState) => {
-    const next = update(stateRef.current);
-    if (next === stateRef.current) return;
-    stateRef.current = next;
-    setState(next);
+
+  const setUserAgent = useCallback((site: UserAgentSite, value: string) => {
+    if (agentsRef.current[site] === value) return;
+    agentsRef.current = { ...agentsRef.current, [site]: value };
+    setUserAgents(agentsRef.current);
   }, []);
-  const setUserAgent = useCallback(
-    (site: UserAgentSite, value: string) =>
-      publish((current) =>
-        current.userAgents[site] === value
-          ? current
-          : { ...current, userAgents: { ...current.userAgents, [site]: value } }
-      ),
-    [publish]
-  );
-  const getUserAgent = useCallback((site: UserAgentSite) => stateRef.current.userAgents[site], []);
+  const getUserAgent = useCallback((site: UserAgentSite) => agentsRef.current[site], []);
   const commitUserAgent = useCallback(
     (site: UserAgentSite, value: string) => {
       setUserAgent(site, value);
@@ -89,125 +108,19 @@ export function useLocalIdentityRestore({
     },
     [gates, setUserAgent]
   );
-  const restoration = state.restoration;
-  const { attempt } = restoration;
-  const agentsReady = restoration.phase === 'restoring-sources';
-  const restoredSources = agentsReady ? restoration.restored : undefined;
-  const migrationRequest = agentsReady ? restoration.migration.request : undefined;
-  const isSourceIdentityReady = useCallback(
-    (source: SessionSite) => ready && agentsReady && restoredSources?.includes(source) === true,
-    [agentsReady, ready, restoredSources]
+
+  const loadAgent = useCallback(
+    async (site: UserAgentSite, signal: AbortSignal) => {
+      const saved = await SecureStore.getItemAsync(storageKey(site));
+      if (!signal.aborted && gates[site].generation === 0) setUserAgent(site, sanitizeWebViewUserAgent(saved ?? ''));
+    },
+    [gates, setUserAgent]
   );
-  const retry = useCallback(() => {
-    publish((current) => {
-      const previous = current.restoration;
-      if (previous.phase === 'agents-failed')
-        return { ...current, restoration: { phase: 'requested-agents', attempt: previous.attempt + 1 } };
-      if (previous.phase === 'restoring-sources' && previous.migration.phase === 'failed')
-        return {
-          ...current,
-          restoration: { ...previous, migration: { phase: 'requested', request: {} } }
-        };
-      return current;
-    });
-  }, [publish]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    const run: ReadRun = { owner: controller.signal };
-    publish((current) => ({
-      ...current,
-      restoration: { phase: 'reading-agents', attempt, run },
-      feedback: 'none'
-    }));
-    const isCurrent = () => {
-      const current = stateRef.current.restoration;
-      return !run.owner.aborted && current.phase === 'reading-agents' && current.run === run;
-    };
-    const generations = { nodeseek: gates.nodeseek.generation, linuxdo: gates.linuxdo.generation };
-    void withAbortableTimeout(
-      () =>
-        Promise.all([
-          SecureStore.getItemAsync(NODESEEK_USER_AGENT_STORAGE_KEY),
-          SecureStore.getItemAsync(LINUXDO_USER_AGENT_STORAGE_KEY)
-        ]),
-      { signal: run.owner, timeoutMs: RESTORE_TIMEOUT_MS }
-    )
-      .then(([nodeSeekUserAgent, linuxDoUserAgent]) => {
-        if (!isCurrent()) return;
-        if (generations.nodeseek === 0 && gates.nodeseek.generation === 0)
-          setUserAgent('nodeseek', sanitizeWebViewUserAgent(nodeSeekUserAgent ?? ''));
-        if (generations.linuxdo === 0 && gates.linuxdo.generation === 0)
-          setUserAgent('linuxdo', sanitizeWebViewUserAgent(linuxDoUserAgent ?? ''));
-        publish((current) => ({
-          ...current,
-          restoration: {
-            phase: 'restoring-sources',
-            attempt,
-            restored: [],
-            migration: { phase: 'requested', request: {} }
-          }
-        }));
-      })
-      .catch(() => {
-        if (!isCurrent()) return;
-        publish((current) => ({
-          ...current,
-          restoration: { phase: 'agents-failed', attempt },
-          feedback: 'restore-failed'
-        }));
-        notifyRef.current(RESTORE_ERROR);
-      });
-    return () => controller.abort();
-  }, [attempt, gates, notifyRef, publish, setUserAgent]);
-
-  useEffect(() => {
-    if (!ready || !agentsReady || !migrationRequest) return;
-    const current = stateRef.current.restoration;
-    if (current.phase !== 'restoring-sources' || current.migration.request !== migrationRequest) return;
-    const pendingSources = enabledSources.filter((source) => !restoredSources?.includes(source));
-    if (!pendingSources.length) {
-      publish((value) => {
-        const previous = value.restoration;
-        return previous.phase === 'restoring-sources' &&
-          (previous.migration.phase !== 'ready' || value.feedback !== 'none')
-          ? {
-              ...value,
-              restoration: { ...previous, migration: { phase: 'ready', request: migrationRequest } },
-              feedback: 'none'
-            }
-          : value;
-      });
-      return;
-    }
-    const controller = new AbortController();
-    const run: MigrationRun = {
-      phase: 'running',
-      request: migrationRequest,
-      owner: controller.signal,
-      sources: pendingSources
-    };
-    publish((value) => {
-      const previous = value.restoration;
-      return previous.phase === 'restoring-sources'
-        ? { ...value, restoration: { ...previous, migration: run } }
-        : value;
-    });
-    const ownsRun = () => {
-      const previous = stateRef.current.restoration;
-      return (
-        !run.owner.aborted &&
-        readyRef.current &&
-        previous.phase === 'restoring-sources' &&
-        previous.migration === run &&
-        enabledSourcesRef.current.length === enabledSources.length &&
-        enabledSources.every((source) => enabledSourcesRef.current.includes(source))
-      );
-    };
-    const migrate = (signal: AbortSignal) => {
-      const isCurrent = () => !signal.aborted && ownsRun();
-      return migrateLegacyCookieSnapshots({
-        enabledSources: run.sources,
+  const migrate = useCallback(
+    async (source: SessionSite, signal: AbortSignal) => {
+      const isCurrent = () => !signal.aborted && enabledRef.current.includes(source);
+      const result = await migrateLegacyCookieSnapshots({
+        enabledSources: [source],
         isCurrent,
         restoreUserAgent: async (site, legacyUserAgent) => {
           const gate = gates[site];
@@ -235,64 +148,69 @@ export function useLocalIdentityRestore({
           }
         }
       });
-    };
-    void withAbortableTimeout(migrate, { signal: run.owner, timeoutMs: RESTORE_TIMEOUT_MS })
-      .then((migration) => {
-        if (!ownsRun()) return;
-        if (Object.values(migration).some((result) => result === 'retained'))
-          throw new Error('Local identity restore is incomplete');
-        publish((value) => {
-          const previous = value.restoration;
-          return previous.phase === 'restoring-sources'
-            ? {
-                ...value,
-                restoration: {
-                  ...previous,
-                  restored: [...new Set([...previous.restored, ...run.sources])],
-                  migration: { phase: 'ready', request: run.request }
-                },
-                feedback: 'none'
-              }
-            : value;
-        });
-      })
-      .catch(() => {
-        if (!ownsRun()) return;
-        publish((value) => {
-          const previous = value.restoration;
-          return previous.phase === 'restoring-sources'
-            ? {
-                ...value,
-                restoration: { ...previous, migration: { phase: 'failed', request: run.request } },
-                feedback: 'restore-failed'
-              }
-            : value;
-        });
-        notifyRef.current(RESTORE_ERROR);
-      });
-    return () => controller.abort();
-  }, [
-    agentsReady,
-    enabledSources,
-    enabledSourcesRef,
-    gates,
-    getUserAgent,
-    migrationRequest,
-    notifyRef,
-    publish,
-    ready,
-    readyRef,
-    restoredSources,
-    setUserAgent
-  ]);
-
+      if (result[source] === 'retained' || result[source] === 'cancelled')
+        throw new Error('Local identity restore is incomplete');
+    },
+    [enabledRef, gates, getUserAgent, setUserAgent]
+  );
+  const { phase: nodeseek, retry: retryNode } = useSiteIdentityRestore(
+    'nodeseek',
+    ready && enabledSources.includes('nodeseek'),
+    loadAgent,
+    migrate
+  );
+  const { phase: linuxdo, retry: retryLinux } = useSiteIdentityRestore(
+    'linuxdo',
+    ready && enabledSources.includes('linuxdo'),
+    loadAgent,
+    migrate
+  );
+  const { phase: yaohuo, retry: retryYaohuo } = useSiteIdentityRestore(
+    'yaohuo',
+    ready && enabledSources.includes('yaohuo'),
+    loadAgent,
+    migrate
+  );
+  const isSourceIdentityReady = useCallback(
+    (source: SessionSite) => ready && { nodeseek, linuxdo, yaohuo }[source] === 'ready',
+    [ready, nodeseek, linuxdo, yaohuo]
+  );
+  const isSourceIdentityFailed = useCallback(
+    (source: SessionSite) => recovering({ nodeseek, linuxdo, yaohuo }[source]),
+    [nodeseek, linuxdo, yaohuo]
+  );
+  const isSourceIdentityRetrying = (source: SessionSite) => {
+    const phase = { nodeseek, linuxdo, yaohuo }[source];
+    return phase === 'retry-read' || phase === 'retry-migration';
+  };
+  const retry = useCallback(
+    (source?: SessionSite) => {
+      if (!source || source === 'nodeseek') retryNode();
+      if (!source || source === 'linuxdo') retryLinux();
+      if (!source || source === 'yaohuo') retryYaohuo();
+    },
+    [retryLinux, retryNode, retryYaohuo]
+  );
+  const phases = enabledSources.map((source) => ({ nodeseek, linuxdo, yaohuo })[source]);
+  const blocked = ready && phases.length > 0 && phases.every(recovering);
+  const announcedFailures = useRef<readonly SessionSite[]>([]);
+  useEffect(() => {
+    const failures = ready ? enabledSources.filter((site) => failed({ nodeseek, linuxdo, yaohuo }[site])) : [];
+    const added = failures.filter((site) => !announcedFailures.current.includes(site));
+    announcedFailures.current = failures;
+    if (!added.length) return;
+    const labels = added.map((site) => sourceCatalog[site].label).join('、');
+    notifyRef.current(blocked ? RESTORE_ERROR : labels + ' ' + RESTORE_ERROR);
+  }, [ready, blocked, enabledSources, nodeseek, linuxdo, yaohuo, notifyRef]);
   return {
-    userAgents: state.userAgents,
+    userAgents,
     getUserAgent,
     commitUserAgent,
     isSourceIdentityReady,
-    ready: ready && agentsReady && enabledSources.every(isSourceIdentityReady),
-    error: state.feedback === 'restore-failed' ? RESTORE_ERROR : '',
+    isSourceIdentityFailed,
+    isSourceIdentityRetrying,
+    ready: ready && !blocked && phases.every((phase) => phase === 'ready' || recovering(phase)),
+    error: blocked ? RESTORE_ERROR : '',
     retry
   };
 }

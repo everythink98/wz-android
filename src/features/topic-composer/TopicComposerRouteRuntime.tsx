@@ -26,6 +26,7 @@ export type TopicComposerRouteRuntimeValue = {
   getLinuxDoTopicCreationContext: ReadGateway['getLinuxDoTopicCreationContext'];
   getTopicEditContext: ReadGateway['getTopicEditContext'];
   getTopic: ReadGateway['getTopic'];
+  checkAccount: (source: TopicCreationSource) => void;
   openAccount: (
     source: TopicCreationSource,
     message?: string,

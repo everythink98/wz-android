@@ -298,6 +298,7 @@ export function useVerificationController({
   fetcher,
   getLinuxDoSurfaceGeneration = () => undefined,
   canOpenLinuxDoPanel = () => true,
+  canRecheckPreviousAccount,
   awaitLinuxDoCookieHandoff = async () => undefined,
   awaitLinuxDoWebViewUnmount = async () => undefined,
   handoffLinuxDoCookies = awaitLinuxDoCookieHandoff,
@@ -331,6 +332,7 @@ export function useVerificationController({
   fetcher?: Fetcher;
   getLinuxDoSurfaceGeneration?: () => number | undefined;
   canOpenLinuxDoPanel?: () => boolean;
+  canRecheckPreviousAccount?: () => boolean;
   awaitLinuxDoCookieHandoff?: () => Promise<void>;
   awaitLinuxDoWebViewUnmount?: () => Promise<void>;
   handoffLinuxDoCookies?: (parentTraceId?: string) => Promise<void>;
@@ -351,6 +353,7 @@ export function useVerificationController({
   onLoginWebViewFailure: (site: 'linuxdo', attempt: number, reason: LoginWebViewFailureReason) => void;
   onLinuxDoSurfaceClosed?: (options: {
     handoff?: { keepTicket: boolean };
+    recheckPrevious?: true;
     reason: AuthSurfaceCloseReason;
     parentTraceId?: string;
   }) => void;
@@ -890,8 +893,14 @@ export function useVerificationController({
   );
 
   const setLinuxDoWebViewErrorForSession = useCallback(
-    (value: string, webViewKey?: number, credentialAttempt = 0) => {
+    (value: string, webViewKey?: number, credentialAttempt = 0, recoverableHttpStatus?: 429) => {
       if (webViewKey !== undefined && webViewKey !== linuxDoWebViewSessionRef.current) {
+        return;
+      }
+      if (recoverableHttpStatus === 429) {
+        // A rate-limit response is not proof of a challenge or a terminal
+        // document failure. Await the normal document and identity checks.
+        setLinuxDoWebViewError(value);
         return;
       }
       if (value) cancelLinuxDoEgressProbe('webview-error', false);
@@ -1024,12 +1033,17 @@ export function useVerificationController({
       // The page permits cookie handoff; Account still confirms identity after unmount.
       const initializedDocument =
         page?.pageStatus === 'logged-in' && page.hasSessionInitialization === true && page.hasChallengeMarker === false;
-      if (
-        reason !== 'authoritative-recovery' &&
-        reason !== 'source-disabled' &&
+      const needsInitialization =
         (!standaloneVerification.current || linuxDoDocumentRef.current.mainSiteEntered) &&
         !linuxDoInitializationConfirmedRef.current &&
-        !initializedDocument
+        !initializedDocument;
+      const recheckPrevious =
+        needsInitialization && standaloneVerification.current && userDismissed && canRecheckPreviousAccount?.();
+      if (
+        needsInitialization &&
+        !recheckPrevious &&
+        reason !== 'authoritative-recovery' &&
+        reason !== 'source-disabled'
       )
         reason = 'initialization-incomplete';
       cancelLinuxDoEgressProbe('close');
@@ -1147,7 +1161,12 @@ export function useVerificationController({
         setMountLinuxDoWebView(false);
         setLoadingLinuxDoPageForSession(false, nextSession);
         setLinuxDoWebViewErrorForSession('', nextSession);
-        if (wasVisible) onLinuxDoSurfaceClosed({ reason, ...(handoff && { handoff }) });
+        if (wasVisible)
+          onLinuxDoSurfaceClosed({
+            reason,
+            ...(handoff && { handoff }),
+            ...(recheckPrevious && { recheckPrevious: true })
+          });
         if (wasVisible && !session?.routeKey) {
           linuxDoCloseRef.current.timer = setTimeout(() => {
             linuxDoCloseRef.current.timer = null;
@@ -1161,6 +1180,7 @@ export function useVerificationController({
     [
       cancelLinuxDoEgressProbe,
       cancelRecoveryTarget,
+      canRecheckPreviousAccount,
       publishRecovery,
       finishLinuxDoVerificationTrace,
       invalidateLinuxDoCheck,
@@ -1262,7 +1282,14 @@ export function useVerificationController({
     async (message = 'linux.do 需要完成 Cloudflare 验证', request?: LinuxDoVerificationRequest, routeKey?: string) => {
       const website = request && !('resume' in request) ? request : undefined;
       const recovery = request && 'resume' in request ? request : undefined;
-      if (!canOpenLinuxDoPanel() || (website && !website.isCurrent())) return false;
+      if (website && !website.isCurrent()) return false;
+      if (!canOpenLinuxDoPanel()) {
+        if (website || (recovery && 'explicit' in recovery && recovery.explicit && isActiveRecoveryQuery(recovery)))
+          notify('暂时无法打开网站验证，请稍后重试。');
+        if (recovery?.cancel && !recoverySessionRef.current?.targets.some((target) => target.recovery === recovery))
+          cancelRecoveryTarget({ recovery });
+        return false;
+      }
       const previous = recoverySessionRef.current;
       if (
         !recovery &&

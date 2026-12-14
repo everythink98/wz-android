@@ -121,6 +121,7 @@ function finishBrowserFetchSuccess(
 }
 
 export function useSessionController({
+  refreshAnonymousUserAgent,
   commitLinuxDoWebViewUserAgent,
   commitNodeSeekWebViewUserAgent,
   defaultFetcher,
@@ -131,6 +132,7 @@ export function useSessionController({
   notify,
   onSiteSessionEvent
 }: {
+  refreshAnonymousUserAgent?: (source: SessionSite, isCurrent: () => boolean) => Promise<void>;
   commitLinuxDoWebViewUserAgent: (userAgent: string) => void;
   commitNodeSeekWebViewUserAgent: (userAgent: string) => void;
   defaultFetcher: Fetcher;
@@ -485,7 +487,10 @@ export function useSessionController({
           return false;
         }
         const legacyKeys = legacyCookieSnapshotKeys(source);
-        const cleanup = await Promise.allSettled(legacyKeys.map((key) => SecureStore.deleteItemAsync(key)));
+        const [cleanup] = await Promise.all([
+          Promise.allSettled(legacyKeys.map((key) => SecureStore.deleteItemAsync(key))),
+          refreshAnonymousUserAgent?.(source, isCurrent)
+        ]);
         if (!isCurrent()) {
           finishDiagnosticTrace(trace, 'stale', { source, reason: 'stale' });
           return false;
@@ -514,7 +519,7 @@ export function useSessionController({
         throw error;
       }
     },
-    [credentialGates, dispatchSiteSessionEvent, forumSessionEpochsRef, notify]
+    [credentialGates, dispatchSiteSessionEvent, forumSessionEpochsRef, notify, refreshAnonymousUserAgent]
   );
 
   return {

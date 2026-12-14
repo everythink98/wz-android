@@ -19,11 +19,12 @@ export type FeedRouteRuntimeValue = {
   account: {
     linuxDoVerificationVisible: boolean;
     nodeSeekVerificationVisible: boolean;
+    yaohuoVerificationVisible: boolean;
     readGateway: ReadGateway;
     requestNodeSeekVerification: (message: string, recovery?: ReadRecovery) => void;
     sessionEpochs: ForumSessionEpochs;
     showLinuxDoVerification: (message?: string, recovery?: ReadRecovery) => void | boolean | Promise<void | boolean>;
-    showYaohuoLogin: (message?: string) => void;
+    showYaohuoLogin: (message?: string, recovery?: ReadRecovery) => void;
   };
   catalogCategories: Category[];
   notify: (message: string) => void;
@@ -60,6 +61,7 @@ export function FeedRoute() {
     sessionEpochs: runtime.account.sessionEpochs,
     linuxDoVerificationActive: runtime.account.linuxDoVerificationVisible,
     nodeSeekVerificationActive: runtime.account.nodeSeekVerificationVisible,
+    yaohuoVerificationActive: runtime.account.yaohuoVerificationVisible,
     notify: runtime.notify,
     readerData: runtime.reader.data,
     readerDataLoaded: runtime.reader.loaded,

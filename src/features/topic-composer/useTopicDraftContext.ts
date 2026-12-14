@@ -10,7 +10,7 @@ import { retryEmojiCatalog } from '@/sources/emojiCatalog';
 import { errorMessage } from '@/platform/network/errors';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 
-type Failure = { kind: 'none' } | { kind: 'error' | 'verification'; message: string };
+type Failure = { kind: 'none' } | { kind: 'error' | 'login' | 'verification'; message: string };
 type ReadRun = { key: string; request: object; controller: AbortController };
 type Rules =
   | { phase: 'idle'; preloaded: TopicCreationContext | null }
@@ -143,9 +143,12 @@ export function useTopicDraftContext(input: {
           key,
           request,
           failure: {
-            kind: ['verification-required', 'login-required', 'login-expired'].includes(kind)
-              ? 'verification'
-              : 'error',
+            kind:
+              kind === 'verification-required'
+                ? 'verification'
+                : kind === 'login-required' || kind === 'login-expired'
+                  ? 'login'
+                  : 'error',
             message: errorMessage(cause)
           }
         }

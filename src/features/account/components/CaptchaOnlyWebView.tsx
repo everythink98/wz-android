@@ -35,6 +35,7 @@ export type CaptchaOnlyError = {
 };
 
 export type CaptchaOnlyWebViewProps = {
+  userAgent?: string;
   site: CustomLoginSite;
   provider: Stage1CaptchaProvider;
   nonce: string;
@@ -76,6 +77,7 @@ function createStyles(theme: ReaderTheme) {
 }
 
 export function CaptchaOnlyWebView({
+  userAgent,
   site,
   provider,
   nonce,
@@ -191,6 +193,7 @@ export function CaptchaOnlyWebView({
   return (
     <View collapsable={false} style={containerStyle} testID={testID ? `${testID}-container` : undefined}>
       <WebView
+        userAgent={userAgent || undefined}
         key={generation}
         ref={webViewRef}
         testID={testID ?? `stage1-captcha-webview-${provider}`}

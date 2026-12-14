@@ -372,6 +372,32 @@ describe('account workflows with canonical identity reconciliation', () => {
     expect(notify).not.toHaveBeenCalled();
   });
 
+  it('uses a separate Connect challenge for a partial profile and only resumes the current level read once', async () => {
+    const profile = { username: 'alice' } as LinuxDoLevelProfile;
+    const getLevelProfile = jest
+      .fn<ReadGateway['getLinuxDoLevelProfile']>()
+      .mockResolvedValueOnce({ ...profile, connectError: '需要验证', connectVerificationRequired: true })
+      .mockResolvedValueOnce(profile);
+    const showConnectVerification = jest.fn<(recovery: ReadRecovery) => boolean>(() => true);
+    const main = jest.fn<() => void>();
+    const { hook } = await renderAccountController({
+      showConnectVerification,
+      showLinuxDoVerification: main,
+      readGateway: { getLinuxDoLevelProfile: getLevelProfile }
+    });
+    await act(async () => {
+      void hook.result.current.refreshLinuxDoLevel();
+    });
+    await waitFor(() => expect(showConnectVerification).toHaveBeenCalledTimes(1));
+    expect(main).not.toHaveBeenCalled();
+    const recovery = showConnectVerification.mock.calls[0]![0];
+    await act(async () => {
+      await expect(recovery.resume()).resolves.toBe('completed');
+      await expect(recovery.resume()).resolves.toBe('stale');
+    });
+    expect(getLevelProfile).toHaveBeenCalledTimes(2);
+  });
+
   it('retains Level recovery across explicit repeated checks', async () => {
     const profile = { username: 'alice' } as LinuxDoLevelProfile;
     const getLevelProfile = jest

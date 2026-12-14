@@ -2,7 +2,6 @@ import { useCallback } from 'react';
 import { useIsFocused } from '@react-navigation/native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import type { Topic } from '@/domain/forum/models';
-import type { ReadRecovery } from '@/platform/query/readRecovery';
 
 import { userKey } from '@/domain/reader/readerData';
 
@@ -29,12 +28,6 @@ export function UserRoute({ navigation, route }: UserRouteProps) {
 
 function EnabledUserRoute({ navigation, route, runtime }: UserRouteProps & { runtime: UserRouteRuntimeValue }) {
   const active = useIsFocused();
-  const requestNodeSeekVerification = runtime.account.requestNodeSeekVerification;
-  const showNodeSeekVerification = useCallback(
-    (message?: string, recovery?: ReadRecovery) =>
-      requestNodeSeekVerification(message || 'NodeSeek 需要完成 Cloudflare 验证', recovery),
-    [requestNodeSeekVerification]
-  );
   const controller = useUserController({
     active,
     sessionEpochs: runtime.account.sessionEpochs,
@@ -42,7 +35,8 @@ function EnabledUserRoute({ navigation, route, runtime }: UserRouteProps & { run
     onRetryIdentityStatus: runtime.account.reconcileAccountStatus,
     readerData: runtime.reader.data,
     showLinuxDoVerification: runtime.account.showLinuxDoVerification,
-    showNodeSeekVerification,
+    openLogin: runtime.account.openLogin,
+    showNodeSeekVerification: runtime.account.requestNodeSeekVerification,
     showYaohuoLogin: runtime.account.showYaohuoLogin,
     readGateway: runtime.account.readGateway,
     user: route.params.user
@@ -86,7 +80,7 @@ function EnabledUserRoute({ navigation, route, runtime }: UserRouteProps & { run
     if (!navigation.isFocused() || !canMessage || !profile) return;
     const { identityKey, available } = runtime.nodeSeekMessaging;
     if (!available || !identityKey) {
-      runtime.account.requestNodeSeekVerification('登录 NodeSeek 后可发送私信');
+      runtime.account.openLogin('nodeseek', '登录 NodeSeek 后可发送私信');
       return;
     }
     const uid = String(Number(recipientId));

@@ -344,6 +344,7 @@ async function renderActions({
   active = true,
   isRouteFocused,
   sessionEpochs = initialForumSessionEpochs,
+  openLogin = jest.fn(),
   showLinuxDoVerification = jest.fn(),
   ensureNodeImageApiKey = jest.fn(async () => null),
   ensureWritableSession,
@@ -364,6 +365,7 @@ async function renderActions({
   active?: boolean;
   isRouteFocused?: () => boolean;
   sessionEpochs?: ForumSessionEpochs;
+  openLogin?: (site: ActionSource, message?: string) => void;
   showLinuxDoVerification?: (message?: string) => void;
   ensureNodeImageApiKey?: () => Promise<string | null>;
   ensureWritableSession?: (source: ActionSource) => Promise<WritableSessionTicket>;
@@ -403,6 +405,7 @@ async function renderActions({
         isRouteFocused,
         sessionEpochs: props.sessionEpochs,
         linuxDoUserAgent: () => 'safe-agent',
+        openLogin,
         showLinuxDoVerification,
         ensureNodeImageApiKey,
         ensureWritableSession:
@@ -4576,10 +4579,12 @@ describe('topic action query mutations', () => {
     );
     const onSessionExpired = jest.fn();
     const showLinuxDoLogin = jest.fn();
+    const verify = jest.fn();
     const linuxDetail = detailFor('linuxdo', { canCreatePost: true, polls: [] });
     seedTopicCache(linuxDetail);
     const hook = await renderActions({
-      showLinuxDoVerification: showLinuxDoLogin,
+      openLogin: showLinuxDoLogin,
+      showLinuxDoVerification: verify,
       onSessionExpired,
       topicDetail: linuxDetail
     });
@@ -4588,7 +4593,9 @@ describe('topic action query mutations', () => {
     await actAndWait(() => expect(hook.result.current.actions.submitReply()).resolves.toBeUndefined());
 
     expect(onSessionExpired).not.toHaveBeenCalled();
-    expect(showLinuxDoLogin).toHaveBeenCalledWith('linux.do 登录已失效');
+    expect(showLinuxDoLogin).toHaveBeenCalledWith('linuxdo', 'linux.do 登录已失效');
+    expect(verify).not.toHaveBeenCalled();
+    expect(mockRunLinuxDoAction).toHaveBeenCalledTimes(1);
   });
 
   it('opens website verification for a blocked linux.do reply without expiring the identity', async () => {
@@ -4599,12 +4606,14 @@ describe('topic action query mutations', () => {
       })
     );
     const onSessionExpired = jest.fn();
-    const showLinuxDoLogin = jest.fn();
+    const openLogin = jest.fn();
+    const verify = jest.fn();
     const notify = jest.fn();
     const linuxDetail = detailFor('linuxdo', { canCreatePost: true, polls: [] });
     seedTopicCache(linuxDetail);
     const hook = await renderActions({
-      showLinuxDoVerification: showLinuxDoLogin,
+      openLogin,
+      showLinuxDoVerification: verify,
       notify,
       onSessionExpired,
       topicDetail: linuxDetail
@@ -4615,8 +4624,9 @@ describe('topic action query mutations', () => {
 
     expect(mockRunLinuxDoAction).toHaveBeenCalledTimes(1);
     expect(onSessionExpired).not.toHaveBeenCalled();
-    expect(showLinuxDoLogin).toHaveBeenCalledTimes(1);
-    expect(showLinuxDoLogin).toHaveBeenCalledWith(
+    expect(openLogin).not.toHaveBeenCalled();
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect(verify).toHaveBeenCalledWith(
       'linux.do 需要完成 Cloudflare 验证',
       expect.objectContaining({ kind: 'website', isCurrent: expect.any(Function) })
     );
@@ -6988,37 +6998,41 @@ describe('topic action query mutations', () => {
     expect(onSessionExpired).toHaveBeenCalledTimes(1);
   });
 
-  it('preserves the Yaohuo login hint and uncertain lock on a held 302 login redirect for a file reply', async () => {
-    const notify = jest.fn();
-    jest.spyOn(replyAttachmentFiles, 'assertReplyAttachmentFiles').mockImplementation(() => {});
-    mockRunYaohuoAction.mockImplementation(runYaohuoActionActual);
-    const htmlWithUrl = (body: string, url: string, status = 200, headers: Record<string, string> = {}) => {
-      const response = new Response(body, {
-        status,
-        headers: { 'content-type': 'text/html', ...headers }
-      });
-      Object.defineProperty(response, 'url', { value: url, configurable: true });
-      return response;
-    };
-    const fetcher = jest.fn<typeof fetch>(async (input, init) => {
-      const url = String(input);
-      if (init?.method === 'POST') {
-        prepareRequestToSend(init);
-        return htmlWithUrl('', url, 302, { location: '/waplogin.aspx?siteid=1000' });
-      }
-      if (url.endsWith('/bbs-42.html')) {
-        return htmlWithUrl(
-          `<form action="/bbs/book_re.aspx" method="post">
+  it.each([302, 503])(
+    'keeps the Yaohuo reply draft and uncertain lock on a file reply HTTP %s login or challenge page',
+    async (status) => {
+      const notify = jest.fn();
+      jest.spyOn(replyAttachmentFiles, 'assertReplyAttachmentFiles').mockImplementation(() => {});
+      mockRunYaohuoAction.mockImplementation(runYaohuoActionActual);
+      const htmlWithUrl = (body: string, url: string, status = 200, headers: Record<string, string> = {}) => {
+        const response = new Response(body, {
+          status,
+          headers: { 'content-type': 'text/html', ...headers }
+        });
+        Object.defineProperty(response, 'url', { value: url, configurable: true });
+        return response;
+      };
+      const fetcher = jest.fn<typeof fetch>(async (input, init) => {
+        const url = String(input);
+        if (init?.method === 'POST') {
+          prepareRequestToSend(init);
+          return status === 302
+            ? htmlWithUrl('', url, 302, { location: '/waplogin.aspx?siteid=1000' })
+            : htmlWithUrl('', url, status, { 'cf-mitigated': 'challenge' });
+        }
+        if (url.endsWith('/bbs-42.html')) {
+          return htmlWithUrl(
+            `<form action="/bbs/book_re.aspx" method="post">
             <input name="id" value="42" type="hidden" />
             <input name="classid" value="177" type="hidden" />
             <textarea name="content"></textarea>
           </form>
           <a href="/bbs/book_re_addfile.aspx?action=class&amp;siteid=1000&amp;id=42">文件回复</a>`,
-          url
-        );
-      }
-      return htmlWithUrl(
-        `<form id="uploadForm" name="f" action="/bbs/book_re_addfile.aspx" method="post" enctype="multipart/form-data">
+            url
+          );
+        }
+        return htmlWithUrl(
+          `<form id="uploadForm" name="f" action="/bbs/book_re_addfile.aspx" method="post" enctype="multipart/form-data">
           <input type="hidden" name="action" value="gomod">
           <input type="hidden" name="classid" value="177">
           <input type="hidden" name="siteid" value="1000">
@@ -7031,27 +7045,28 @@ describe('topic action query mutations', () => {
           <input id="multiFileSelect" type="file" accept=".txt" multiple>
           <input type="hidden" name="num" value="1">
         </form>`,
-        url
-      );
-    });
-    const alert = mockAlertCancel();
-    const yaohuoDetail = detailFor('yaohuo', { categoryId: '177', polls: [] });
-    const hook = await renderActions({ fetcher, notify, topicDetail: yaohuoDetail });
-    await act(() => {
-      const editor = hook.result.current.topicSession.commands.composer;
-      editor.changeContent('带附件回复内容');
-      editor.changeFiles([{ uri: 'file:///selected.txt', name: 'selected.txt', size: 4, mimeType: 'text/plain' }]);
-    });
+          url
+        );
+      });
+      const alert = mockAlertCancel();
+      const yaohuoDetail = detailFor('yaohuo', { categoryId: '177', polls: [] });
+      const hook = await renderActions({ fetcher, notify, topicDetail: yaohuoDetail });
+      await act(() => {
+        const editor = hook.result.current.topicSession.commands.composer;
+        editor.changeContent('带附件回复内容');
+        editor.changeFiles([{ uri: 'file:///selected.txt', name: 'selected.txt', size: 4, mimeType: 'text/plain' }]);
+      });
 
-    await act(() => hook.result.current.actions.submitReply());
-    expect(notify).toHaveBeenCalledWith(expect.stringContaining('登录或访问验证页'));
-    expect(notify).toHaveBeenCalledWith(expect.stringContaining('回复可能已发送'));
-    expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+      await act(() => hook.result.current.actions.submitReply());
+      expect(notify).toHaveBeenCalledWith(expect.stringContaining('登录或访问验证页'));
+      expect(notify).toHaveBeenCalledWith(expect.stringContaining('回复可能已发送'));
+      expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
 
-    await act(() => hook.result.current.actions.submitReply());
-    expect(alert).toHaveBeenCalledTimes(1);
-    expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
-  });
+      await act(() => hook.result.current.actions.submitReply());
+      expect(alert).toHaveBeenCalledTimes(1);
+      expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+    }
+  );
 
   it('preserves a prior uncertain Linux.do reply upload lock after a later HTTP 422 explicit rejection', async () => {
     mockRunLinuxDoAction.mockImplementation(runLinuxDoActionActual);

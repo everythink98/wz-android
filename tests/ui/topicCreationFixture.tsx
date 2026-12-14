@@ -251,6 +251,7 @@ export function TopicCreationFixture({
       }),
       getLinuxDoTopicCreationContext: ({ signal }) =>
         loadLinuxDoTopicCreationContext({ fetcher: transport.fetcher, userAgent: 'isolated-topic-proof', signal }),
+      checkAccount: jest.fn(),
       openAccount: () => {
         throw new Error('Original account UI is unavailable in isolated proof');
       },

@@ -1,3 +1,6 @@
+import { Modal } from 'react-native';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { AccountVerificationPage, type AccountVerificationPageProps } from './components/AccountVerificationPage';
 import { memo, useCallback, type RefObject } from 'react';
 import type { WebView } from 'react-native-webview';
 import type { LoginNavigationRequest } from '@/domain/session/loginNavigation';
@@ -36,6 +39,8 @@ type AccountHostsView = {
   linuxDoWebViewKey: number;
   linuxDoWebViewRef: RefObject<WebView | null>;
   linuxDoWebViewUserAgent: string;
+  commitLinuxDoWebViewUserAgent?: (value: string) => void;
+  commitNodeSeekWebViewUserAgent?: (value: string) => void;
   loadingLinuxDoPage: boolean;
   loadingLoginPage: boolean;
   mountLinuxDoWebView: boolean;
@@ -54,11 +59,12 @@ export type AccountHostsProps = {
   blockedMessage: string;
   credentials: ReturnType<typeof useAccountCredentialController>;
   customLogin?: CustomLoginController;
-  logout?: {
+  verificationPage?: AccountVerificationPageProps;
+  logouts?: {
     request: CleanAuthSubmitRequest;
     onResult: (result: Stage2ResultMessage) => void;
-    canSubmit: () => boolean;
-  };
+    canSubmit: () => boolean | 'already-sent';
+  }[];
   loginNavigation: Record<
     'linuxdo' | 'nodeimage' | 'nodeseek' | 'yaohuo',
     (request: LoginNavigationRequest) => boolean
@@ -79,7 +85,8 @@ export function AccountHosts({
   blockedMessage,
   credentials,
   customLogin,
-  logout,
+  verificationPage,
+  logouts,
   loginNavigation,
   linuxDoCredit,
   nodeImage,
@@ -88,7 +95,7 @@ export function AccountHosts({
   verification,
   view
 }: AccountHostsProps) {
-  const { styles } = useReaderThemeStyles(createAccountHostStyles);
+  const { styles, theme } = useReaderThemeStyles(createAccountHostStyles);
   const accountSessionViewModels = status.accountSessionViewModels;
   const linuxDoBlock = blockedMessage || authSurfaceBlockMessages.linuxdo || '';
   const nodeSeekBlock = blockedMessage || authSurfaceBlockMessages.nodeseek || '';
@@ -121,6 +128,12 @@ export function AccountHosts({
 
   const browserMessages = useHiddenBrowserFetchController(session);
 
+  const verificationBrowser = (target?: string) =>
+    target === 'yaohuo'
+      ? { activeDocumentRef: view.yaohuoDocumentRef }
+      : target === 'nodeseek'
+        ? { userAgent: view.nodeSeekWebViewUserAgent, commitUserAgent: view.commitNodeSeekWebViewUserAgent }
+        : { userAgent: view.linuxDoWebViewUserAgent, commitUserAgent: view.commitLinuxDoWebViewUserAgent };
   const customLoginLinuxDoActive = Boolean(customLogin?.visible && customLogin.site === 'linuxdo');
   const customLoginNodeSeekActive = Boolean(customLogin?.visible && customLogin.site === 'nodeseek');
   const customLoginSessionSummary = customLogin?.site ? accountSessionViewModels[customLogin.site].summaryLabel : '';
@@ -130,19 +143,41 @@ export function AccountHosts({
       {customLogin ? (
         <UnifiedLoginModal
           controller={customLogin}
+          verificationBrowser={verificationBrowser(customLogin.site ?? undefined)}
           activeDocumentRef={customLogin.site === 'yaohuo' ? view.yaohuoDocumentRef : undefined}
           credentials={credentials}
           sessionSummary={customLoginSessionSummary}
         />
       ) : null}
-      {logout ? (
+      {verificationPage && (
+        <Modal
+          backdropColor={theme.surface}
+          visible
+          hardwareAccelerated
+          animationType="slide"
+          statusBarTranslucent
+          navigationBarTranslucent
+          onRequestClose={verificationPage.onClose}
+        >
+          <SafeAreaProvider style={styles.webView}>
+            <AccountVerificationPage
+              {...verificationPage}
+              {...verificationBrowser(verificationPage.target)}
+              blockMessage={blockedMessage}
+            />
+          </SafeAreaProvider>
+        </Modal>
+      )}
+      {logouts?.map((logout) => (
         <CleanAuthSubmitWebView
+          key={logout.request.attemptId}
+          userAgent={verificationBrowser(logout.request.site).userAgent}
           request={logout.request}
           onResult={logout.onResult}
           canSubmit={logout.canSubmit}
           testID="site-logout-webview"
         />
-      ) : null}
+      ))}
       <MemoizedLinuxDoCreditAuthModal
         key={linuxDoCredit.panel.generation}
         panel={linuxDoCredit.panel}
@@ -164,6 +199,7 @@ export function AccountHosts({
         onNodeSeekAccountHomeLoaded={session.markNodeSeekAccountHomeLoaded}
       />
       <MemoizedLinuxDoVerifyModal
+        userAgent={view.linuxDoWebViewUserAgent}
         onForumDocument={verification.observeLinuxDoForumDocument}
         onDocumentNavigation={verification.beginLinuxDoDocumentNavigation}
         onVerificationPageEvent={verification.recordLinuxDoVerificationPageEvent}
@@ -199,12 +235,14 @@ export function AccountHosts({
         onShowLinuxDoPanelChange={verification.changeLinuxDoPanel}
       />
       <MemoizedNodeImageAuthModal
+        userAgent={view.nodeSeekWebViewUserAgent}
         panel={nodeImage.panel}
         styles={styles}
         webViewBlockMessage={nodeSeekBlock}
         onNavigation={loginNavigation.nodeimage}
       />
       <NodeSeekLoginHost
+        userAgent={view.nodeSeekWebViewUserAgent}
         recoveryPending={view.hasPendingNodeSeekRecovery}
         checking={view.checking}
         credentialAttempt={

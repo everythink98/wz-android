@@ -46,7 +46,7 @@ export function useAccountCredentialController({
   changeNodeSeekLoginPanel: (visible: boolean) => void;
   canPrepareCredentialFill?: (site: CredentialSite) => boolean;
   notify: (message: string) => void;
-  openCustomLogin: (site: SessionSite, fill: boolean) => boolean;
+  openCustomLogin: (site: SessionSite, fill: boolean, message?: string) => boolean;
   refreshAccountStatus: (onSiteChecked?: (site: SessionSite) => void | Promise<unknown>) => Promise<unknown>;
   webViewBlockMessage: string;
 }) {
@@ -464,8 +464,7 @@ export function useAccountCredentialController({
           }
           return;
         }
-        clearCredentialLoginIntent(command.site);
-        openCustomLoginRef.current(command.site, false);
+        openCustomLoginRef.current(command.site, false, command.message);
         return;
       }
 
@@ -571,15 +570,7 @@ export function useAccountCredentialController({
         summaryRevisionRef.current[command.site] += 1;
       }
     },
-    [
-      canPrepareCredentialFillRef,
-      clearCredentialLoginIntent,
-      notifyRef,
-      openAccountLogin,
-      openCustomLoginRef,
-      pendingWrites,
-      refreshAccountStatus
-    ]
+    [canPrepareCredentialFillRef, notifyRef, openAccountLogin, openCustomLoginRef, pendingWrites, refreshAccountStatus]
   );
 
   return {

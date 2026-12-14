@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   beginAuthSurface,
+  canBeginSiteVerification,
+  trackAuthReconciliation,
   closeOtherAuthSurfaces,
   createAuthSurfaceRegistry,
   finishAuthSurface,
@@ -13,6 +15,29 @@ import {
 } from './authSurfaceCoordinator';
 
 describe('auth surface coordinator', () => {
+  it('blocks a second linux.do document only while a same-site check is running', async () => {
+    const registry = createAuthSurfaceRegistry();
+    beginAuthSurface(
+      registry,
+      {
+        source: 'linuxdo',
+        surface: 'linuxdo-credit',
+        identityKey: 'linuxdo:7',
+        sessionEpoch: 2
+      },
+      false
+    );
+    finishAuthSurface(registry, 'linuxdo-credit', 'cancel', true);
+    const check = Promise.withResolvers<void>();
+    const active = trackAuthReconciliation(registry, 'linuxdo', check.promise);
+    expect(canBeginSiteVerification(registry, 'linuxdo')).toBe(false);
+    expect(canBeginSiteVerification(registry, 'yaohuo')).toBe(true);
+    check.reject(new Error('verification required'));
+    await expect(active).rejects.toThrow('verification required');
+    expect(hasAuthSurfaceBarrierForSource(registry, 'linuxdo')).toBe(true);
+    expect(canBeginSiteVerification(registry, 'linuxdo')).toBe(true);
+  });
+
   it('holds an invisible Credit authorization barrier without exposing a visible login surface', () => {
     const registry = createAuthSurfaceRegistry();
     const ticket = beginAuthSurface(
@@ -179,7 +204,8 @@ describe('auth surface coordinator', () => {
 
     closeOtherAuthSurfaces('yaohuo-login', close);
 
-    expect(close).toHaveBeenCalledTimes(5);
+    expect(close).toHaveBeenCalledTimes(6);
+    expect(close).toHaveBeenCalledWith('site-verification', 'switch-surface');
     expect(close).toHaveBeenCalledWith('linuxdo-packet', 'switch-surface');
     expect(close).toHaveBeenCalledWith('linuxdo-login', 'switch-surface');
     expect(close).toHaveBeenCalledWith('linuxdo-credit', 'switch-surface');

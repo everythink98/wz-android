@@ -280,6 +280,7 @@ export function TopicSubmissionFixture({
     active,
     sessionEpochs,
     linuxDoUserAgent: () => 'composer-proof',
+    openLogin: (_site, message) => setNotice(message || ''),
     showLinuxDoVerification: (message) => setNotice(message || ''),
     ensureNodeImageApiKey: async () => 'synthetic-api-key',
     ensureWritableSession: () =>

@@ -42,6 +42,7 @@ function runtime(identityKey: string | undefined = 'nodeseek:123', available = t
     account: {
       readGateway: {} as UserRouteRuntimeValue['account']['readGateway'],
       reconcileAccountStatus: jest.fn(async () => undefined),
+      openLogin: jest.fn(),
       requestNodeSeekVerification: jest.fn(),
       sessionEpochs: initialForumSessionEpochs,
       showLinuxDoVerification: jest.fn(() => undefined),
@@ -249,10 +250,11 @@ describe('NodeSeek profile private conversation', () => {
     const open = screenProps().onPrivateMessage!;
     focused = false;
     open();
-    expect(value.account.requestNodeSeekVerification).not.toHaveBeenCalled();
+    expect(value.account.openLogin).not.toHaveBeenCalled();
     focused = true;
     open();
-    expect(value.account.requestNodeSeekVerification).toHaveBeenCalledTimes(1);
+    expect(value.account.openLogin).toHaveBeenCalledWith('nodeseek', '登录 NodeSeek 后可发送私信');
+    expect(value.account.requestNodeSeekVerification).not.toHaveBeenCalled();
     await view.unmount();
   });
 
@@ -290,7 +292,8 @@ describe('NodeSeek profile private conversation', () => {
     const loggedOut = runtime('', false);
     await view.rerender(tree(loggedOut));
     screenProps().onPrivateMessage!();
-    expect(loggedOut.account.requestNodeSeekVerification).toHaveBeenCalledTimes(1);
+    expect(loggedOut.account.openLogin).toHaveBeenCalledTimes(1);
+    expect(loggedOut.account.requestNodeSeekVerification).not.toHaveBeenCalled();
     expect(push).toHaveBeenCalledTimes(2);
   });
 

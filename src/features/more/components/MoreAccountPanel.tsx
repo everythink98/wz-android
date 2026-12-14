@@ -16,6 +16,7 @@ import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import type { CredentialSummaries } from '@/platform/storage/credentialVault';
 import { createMoreScreenStyles } from '../styles';
+import { primaryActionFor } from '../accountCenter';
 import { AccountCenterPanel } from './AccountCenterPanel';
 import { AccountOverviewPanel } from './AccountOverviewPanel';
 import { useAccountOverview, type AccountOverviewGateway } from '../useAccountOverview';
@@ -209,9 +210,13 @@ export function MoreAccountPanel({
       />
     );
   } else if (site === 'linuxdo' && linuxDoEnabled) {
+    const { primaryCommand, primaryLabel } = primaryActionFor('linuxdo', linuxDoSession);
+    const needsAccountCheck =
+      !primaryCommand || primaryCommand.type === 'check-site' || primaryCommand.type === 'open-linuxdo-verification';
     let levelValue: string;
     if (linuxDoLevelExpanded && linuxDoLevelProfile) levelValue = '';
-    else if (!linuxDoSession.canWrite) levelValue = '登录后查看';
+    else if (linuxDoSession.loggingOut) levelValue = '退出中';
+    else if (!linuxDoSession.canWrite) levelValue = needsAccountCheck ? primaryLabel : '登录后查看';
     else if (linuxDoLevelProfile) levelValue = formatDiscourseLevelHeading(linuxDoLevelProfile);
     else levelValue = linuxDoLevelBusy ? '读取中' : linuxDoLevelError || '点击读取';
 
@@ -237,12 +242,18 @@ export function MoreAccountPanel({
               busy={linuxDoLevelBusy}
               error={linuxDoLevelError}
               siteSession={linuxDoSession}
+              loginMessage={
+                linuxDoSession.loggingOut
+                  ? '正在退出登录…'
+                  : needsAccountCheck
+                    ? linuxDoSession.summaryLabel
+                    : undefined
+              }
+              loginButtonLabel={needsAccountCheck ? primaryLabel : undefined}
               profile={linuxDoLevelProfile}
               styles={screenStyles}
               theme={theme}
-              onOpenLogin={() => {
-                void runtime.center.command({ type: 'open-login', site: 'linuxdo' });
-              }}
+              onOpenLogin={primaryCommand ? () => void runtime.center.command(primaryCommand) : undefined}
               onRefresh={() => void refreshLinuxDoLevel()}
             />
           ) : null}

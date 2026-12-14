@@ -8,6 +8,7 @@ import { cleanup, within } from '@testing-library/react-native';
 import { act, fireEvent, render, waitFor } from '../render';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { appQueryClient } from '@/platform/query/serverState';
+import { prepareRequestToSend } from '@/platform/network/request';
 import { focusManager } from '@tanstack/react-query';
 import {
   COMPOSER_DRAFT,
@@ -290,6 +291,67 @@ describe('composer submission through the production controller and sheet', () =
       await waitFor(() => expect(composerProofState(view)).toEqual({ visible: false, content: '', busy: false }));
     }
   );
+  const justTyped = COMPOSER_DRAFT + ' 最新输入';
+  async function submitAcrossAutosave(
+    source: SessionSite,
+    entry: 'reply' | 'floor' | 'edit',
+    autosave: ComposerSnapshot
+  ) {
+    const { view, transport } = await open(source, 'success', false, entry);
+    const fetcher = transport.fetcher;
+    const resume = Promise.withResolvers<void>();
+    // Pause the topic/form check, or the final dispatch for sites that write directly.
+    const firstRequest = jest.spyOn(transport, 'fetcher').mockImplementationOnce(async (url, init) => {
+      await resume.promise;
+      return fetcher(url, prepareRequestToSend(init));
+    });
+    await view.rerender(<TopicSubmissionFixture source={source} entry={entry} transport={transport} />);
+    try {
+      await submit(view, justTyped, entry === 'edit' ? '保存编辑' : '发送回复');
+      await waitFor(() => expect(firstRequest).toHaveBeenCalled());
+      expect(transport.requests).toHaveLength(0);
+      await bridge(view, 'SNAPSHOT', { snapshot: autosave });
+    } finally {
+      await act(async () => resume.resolve());
+    }
+    await waitFor(() => expect(composerProofState(view).busy).toBe(false));
+    return { view, transport };
+  }
+  it.each(
+    (['linuxdo', 'nodeseek', 'yaohuo'] as const).flatMap((source) =>
+      (['reply', 'floor', 'edit'] as const)
+        .filter((entry) => source !== 'yaohuo' || entry !== 'edit')
+        .map((entry) => ({ source, entry }))
+    )
+  )('sends a $source $entry once when the same draft autosaves during preparation', async ({ source, entry }) => {
+    const { view, transport } = await submitAcrossAutosave(source, entry, nonEmptyRichSnapshot(1, justTyped));
+    expect(transport.requests).toHaveLength(1);
+    expect(transport.confirmations).toBe(1);
+    expect(composerProofState(view).visible).toBe(false);
+    if (source === 'linuxdo' && entry === 'floor') {
+      const body = new URLSearchParams(transport.requests[0]!.body);
+      expect(body.get('reply_to_post_number')).toBe('2');
+      expect(body.get('raw')).toBe(justTyped);
+    }
+  });
+  it.each(['linuxdo', 'nodeseek', 'yaohuo'] as const)(
+    'cancels a %s floor reply if the autosave contains new text before dispatch',
+    async (source) => {
+      const draft = nonEmptyRichSnapshot(2, justTyped + ' 继续输入');
+      const { view, transport } = await submitAcrossAutosave(source, 'floor', draft);
+      expect(transport.requests).toHaveLength(0);
+      expect(composerProofState(view)).toEqual({ visible: true, content: draft.markdown, busy: false });
+    }
+  );
+  it('blocks dispatch if a later autosave reports a validation issue for the same text', async () => {
+    const { view, transport } = await submitAcrossAutosave('nodeseek', 'floor', {
+      ...nonEmptyRichSnapshot(2, justTyped),
+      validationIssues: [{ code: 'markdown-invalid', message: 'Mock invalid document' }]
+    });
+    expect(transport.requests).toHaveLength(0);
+    expect(view.getByText('Mock invalid document')).toBeTruthy();
+    expect(composerProofState(view).content).toBe(justTyped);
+  });
   it.each(['linuxdo', 'nodeseek'] as const)(
     'closes a confirmed %s floor reply when the editor revision advanced without changing the draft',
     async (source) => {

@@ -511,13 +511,14 @@ export async function getLinuxDoLevelProfile({
     } catch (error) {
       assertCurrent();
       if (error instanceof Error && error.message === REQUEST_CANCELED_MESSAGE) throw error;
+      if (error instanceof LinuxDoCloudflareError)
+        return {
+          ...withoutConnectProgress(profile, 'Connect 需要完成访问验证，请重试等级。'),
+          connectVerificationRequired: true
+        };
       return withoutConnectProgress(
         profile,
-        error instanceof ConnectLevelError
-          ? error.message
-          : error instanceof LinuxDoCloudflareError
-            ? 'Connect 需要完成访问验证，请重试等级。'
-            : '暂时无法读取 Connect 等级要求，请重试等级。'
+        error instanceof ConnectLevelError ? error.message : '暂时无法读取 Connect 等级要求，请重试等级。'
       );
     }
   }

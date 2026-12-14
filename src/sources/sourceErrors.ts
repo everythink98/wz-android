@@ -78,6 +78,12 @@ export function sourceErrorFromUnknown(source: FeedSource, error: unknown): Sour
   };
 }
 
+// The catalog and the single-site Feed observe the same query. Only the original
+// recovery action may retry a challenged directory after its WebView closes.
+export function siteReadVerificationRequired(source: FeedSource, error: unknown) {
+  return (source === 'nodeseek' || source === 'yaohuo') && classifiedKind(error) === 'verification-required';
+}
+
 export function sourceReadRecoveryOutcome(
   source: FeedSource,
   error: unknown
@@ -98,21 +104,13 @@ function sourceErrorRequiresVerification(error?: SourceErrorInfo) {
 
 export function yaohuoErrorRequiresLoginPanel(error?: SourceErrorInfo) {
   const kind = error?.kind;
-  return kind === 'login-required' || kind === 'login-expired' || kind === 'verification-required';
+  return kind === 'login-required' || kind === 'login-expired';
 }
 
 export function formatSourceErrorMessages(errors: SourceErrors, sourceLabel: (source: FeedSource) => string) {
   return Object.entries(errors)
     .map(([sourceName, error]) => `${sourceLabel(sourceName as FeedSource)}：${sourceErrorMessage(error)}`)
     .join('；');
-}
-
-function nodeSeekVerificationErrorMessage(errors: SourceErrors, fallback = 'NodeSeek 需要完成 Cloudflare 验证') {
-  return sourceErrorRequiresVerification(errors.nodeseek) ? sourceErrorMessage(errors.nodeseek) || fallback : '';
-}
-
-export function nodeSeekVerificationNavigationMessage(source: FeedSource, errors: SourceErrors) {
-  return source === 'all' ? '' : nodeSeekVerificationErrorMessage(errors);
 }
 
 export function linuxDoVerificationNavigationMessage(

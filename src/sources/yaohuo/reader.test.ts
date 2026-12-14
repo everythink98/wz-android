@@ -9,7 +9,7 @@ import {
   searchYaohuoDirect
 } from './reader';
 import { parseYaohuoListDocument, parseYaohuoListHtml } from './feedParser';
-import { parseYaohuoCurrentUserHtml } from './sessionParser';
+import { parseYaohuoCurrentUserHtml, readYaohuoJsonResponse } from './sessionParser';
 import { parseYaohuoDate } from './normalization';
 import { parseYaohuoFavoriteRecordId, parseYaohuoRepliesDocument, parseYaohuoTopicHtml } from './topicParser';
 import { yaohuoUserReplyNextPageUrlFromRoot, yaohuoUserTopicNextPageUrlFromRoot } from './protocol';
@@ -2420,6 +2420,22 @@ describe('Android direct yaohuo API', () => {
     );
 
     expect(result.items[0]).toMatchObject({ author: 'bob', floor: undefined });
+  });
+
+  it('distinguishes Yaohuo Cloudflare blocks from ordinary Turnstile login pages', async () => {
+    const url = 'https://www.yaohuo.me/waplogin.aspx?siteid=1000';
+    const challenge = () =>
+      new Response('<title>Just a moment...</title>', { status: 403, headers: { 'content-type': 'text/html' } });
+    await expect(getYaohuoFeedDirect({ yaohuoFetcher: async () => challenge() })).rejects.toMatchObject({
+      reason: 'cloudflare'
+    });
+    await expect(readYaohuoJsonResponse(challenge(), url, 'invalid')).rejects.toMatchObject({ reason: 'cloudflare' });
+    const page = new Response(
+      '<form name="login" method="post"><input id="logname" name="logname"><input id="password" name="logpass"><div class="cf-turnstile"></div></form>',
+      { headers: { 'content-type': 'text/html' } }
+    );
+    Object.defineProperty(page, 'url', { value: url });
+    await expect(getYaohuoFeedDirect({ yaohuoFetcher: async () => page })).rejects.toMatchObject({ reason: 'expired' });
   });
 
   it('surfaces yaohuo verification responses without clearing cookies', async () => {

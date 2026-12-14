@@ -439,7 +439,6 @@ export function AccountCenterPanel({
   onSelectedSiteChange?: (site: SessionSite) => void;
 }) {
   const [expandedSite, setExpandedSite] = useState<SessionSite>('nodeseek');
-  const [logoutPendingSite, setLogoutPendingSite] = useState<SessionSite | null>(null);
   const [settingsState, setSettingsState] = useState<
     { phase: 'unvisited' } | { owner: string; phase: 'expanded' | 'collapsed' }
   >({ phase: 'unvisited' });
@@ -549,10 +548,13 @@ export function AccountCenterPanel({
   const primaryDisabled = !primary || waitingForForm;
   const loggedIn = selectedView.isLoggedIn;
   const siteSession = sessions[selectedView.site];
-  const loggingOut = logoutPendingSite !== null;
-  const loggingOutHere = logoutPendingSite === selectedView.site;
+  const loggingOut = !!siteSession.loggingOut;
+  const accountBusy =
+    loggingOut || siteSession.isVerifying || siteSession.status === 'authorizing' || siteSession.status === 'verifying';
+  const canOpenLogin = !accountBusy && !siteSession.restoreFailed;
+  const canLogout = canOpenLogin && siteSession.identityTrust === 'confirmed';
   const showCheck = loggedIn || siteSession.logoutPending;
-  const showLogout = (loggedIn && !siteSession.logoutPending) || loggingOutHere;
+  const showLogout = (loggedIn && !siteSession.logoutPending) || loggingOut;
   const displayName = selectedView.user ? profile?.displayName || selectedView.identityLabel : selectedView.label;
   const selectedContent = siteContent[selectedView.site];
   const levelLabel = profile?.levelLabel || selectedView.user?.levelLabel;
@@ -648,7 +650,7 @@ export function AccountCenterPanel({
                 label="填入已保存账号"
                 accessibilityHint="打开本站登录页并填入账号和密码"
                 icon={KeyRound}
-                disabled={waitingForForm || loggingOut}
+                disabled={waitingForForm || !canOpenLogin}
                 onPress={() => {
                   setSettingsState({ phase: 'unvisited' });
                   void onCommand({ type: 'open-login-with-fill', site: selectedView.site });
@@ -666,7 +668,7 @@ export function AccountCenterPanel({
                     accessibilityLabel={siteSession.logoutPending ? '核对退出结果' : '核对当前账号'}
                     accessibilityHint={`核对${selectedView.label}的登录状态`}
                     loading={siteSession.isVerifying}
-                    disabled={loggingOut}
+                    disabled={accountBusy}
                     onPress={() => void onCommand({ type: 'check-site', site: selectedView.site })}
                   />
                 ) : null}
@@ -674,7 +676,7 @@ export function AccountCenterPanel({
                   <SettingsAction
                     grow
                     label="重新登录"
-                    disabled={loggingOut}
+                    disabled={!canOpenLogin}
                     onPress={() => {
                       setSettingsState({ phase: 'unvisited' });
                       void onCommand({ type: 'open-login', site: selectedView.site });
@@ -686,9 +688,9 @@ export function AccountCenterPanel({
                     grow
                     testID="account-site-logout"
                     tone="danger"
-                    label={loggingOutHere ? '退出中' : '退出登录'}
-                    loading={loggingOutHere}
-                    disabled={loggingOut}
+                    label={loggingOut ? '退出中' : '退出登录'}
+                    loading={loggingOut}
+                    disabled={!canLogout}
                     onPress={() => {
                       const { site, label } = selectedView;
                       Alert.alert(`退出 ${label}？`, '原站退出后会清除本机该站的登录 Cookie。', [
@@ -697,11 +699,9 @@ export function AccountCenterPanel({
                           text: '退出登录',
                           style: 'destructive',
                           onPress: () => {
-                            setLogoutPendingSite(site);
                             void Promise.resolve()
                               .then(() => onCommand({ type: 'logout-site', site }))
-                              .catch((error: unknown) => Alert.alert('退出登录失败', messageFromError(error)))
-                              .finally(() => setLogoutPendingSite(null));
+                              .catch((error: unknown) => Alert.alert('退出登录失败', messageFromError(error)));
                           }
                         }
                       ]);

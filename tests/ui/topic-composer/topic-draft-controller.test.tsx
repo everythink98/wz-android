@@ -180,6 +180,7 @@ function runtimeFor(
         userAgent: 'fixture',
         signal
       }),
+    checkAccount: jest.fn(),
     openAccount: () => {},
     notify: () => {}
   };
@@ -1103,7 +1104,7 @@ describe('topic draft lifecycle', () => {
     });
     expect(hook.result.current.context).toBeNull();
     expect(hook.result.current.contextError).toBe('');
-    expect(hook.result.current.contextNeedsVerification).toBe(false);
+    expect(hook.result.current.contextAccountAction).toBeUndefined();
     expect(fetcher).toHaveBeenCalledTimes(1);
     await act(() => {
       focusManager.setFocused(true);
@@ -1713,7 +1714,7 @@ describe('topic draft lifecycle', () => {
     await waitFor(() => expect(hook.result.current.contextLoading).toBe(false));
     expect(hook.result.current.context).toEqual(loaded);
     expect(hook.result.current.contextError).toBe('');
-    expect(hook.result.current.contextNeedsVerification).toBe(false);
+    expect(hook.result.current.contextAccountAction).toBeUndefined();
     expect(notify).not.toHaveBeenCalled();
     expect(transport.writes).toEqual([]);
   });
@@ -1753,7 +1754,7 @@ describe('topic draft lifecycle', () => {
     expect(native).not.toHaveBeenCalled();
   });
 
-  it.each([true, false])('offers explicit account verification only for an authentication error (%s)', async (auth) => {
+  it.each([true, false])('offers login only for an authentication error (%s)', async (auth) => {
     const failure = Object.assign(new Error('规则读取受阻'), auth ? { loginRequired: true } : { status: 403 });
     const openAccount = jest.fn<TopicComposerRouteRuntimeValue['openAccount']>();
     const transport = createTopicProofTransport('success');
@@ -1777,12 +1778,12 @@ describe('topic draft lifecycle', () => {
       })
     );
     await waitFor(() => expect(hook.result.current.contextError).toBe('规则读取受阻'));
-    expect(hook.result.current.contextNeedsVerification).toBe(auth);
+    expect(hook.result.current.contextAccountAction).toBe(auth ? 'login' : undefined);
     expect(openAccount).not.toHaveBeenCalled();
     blocked = false;
     await act(() => hook.result.current.reloadContext());
     expect(hook.result.current.contextError).toBe('');
-    expect(hook.result.current.contextNeedsVerification).toBe(false);
+    expect(hook.result.current.contextAccountAction).toBeUndefined();
     await waitFor(() => expect(hook.result.current.context?.source).toBe('linuxdo'));
     expect(openAccount).not.toHaveBeenCalled();
     expect(transport.writes).toEqual([]);

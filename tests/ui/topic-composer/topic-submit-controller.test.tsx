@@ -1,5 +1,6 @@
 import { jsonTextResponse } from '../../helpers/jsonResponse';
 import { linuxDoWebViewMessage } from '../../helpers/linuxDoWebViewMessage';
+import { reportLinuxDoWebLogin } from '../reportLinuxDoWebLogin';
 import { sqliteParameters as mockSqliteParameters } from '../../helpers/sqliteParameters';
 import { createTopicEditTransport } from '../../helpers/topicEditingTransport';
 import { createTopicProofTransport } from '../../helpers/topicCreationTransport';
@@ -34,12 +35,10 @@ import {
 } from '@/domain/forum/topicComposer';
 import { authenticatedReadPlan, projectTestAccountSessions, testAccountUser } from '../../helpers/accountSessions';
 import { useAccountRuntime } from '@/features/account/useAccountRuntime';
+import { createAccountSurfaceOpener } from '@/features/account/openAccountSurface';
 import * as SecureStore from 'expo-secure-store';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import {
-  markAccountSessionMigrationCompleted,
-  saveAccountSessionSnapshot
-} from '@/platform/storage/accountSessionStore';
+import { savePendingAccountMigrations, saveAccountSessionSnapshot } from '@/platform/storage/accountSessionStore';
 import { accountQueryKeys, appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { browserFetchIntentFromInit } from '@/platform/network/browserFetchIntent';
 import type { Fetcher } from '@/platform/network/request';
@@ -69,12 +68,17 @@ jest.mock('react-native-safe-area-context', () => ({
   ...jest.requireActual<typeof import('react-native-safe-area-context')>('react-native-safe-area-context'),
   useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 })
 }));
+const mockWebViewInjectJavaScript = jest.fn<(script: string) => void>();
 jest.mock('react-native-webview', () => {
   const React = require('react');
   const { View } = require('react-native');
   return {
     WebView: React.forwardRef(function MockWebView(props: Record<string, unknown>, ref: unknown) {
-      React.useImperativeHandle(ref, () => ({ stopLoading: jest.fn(), injectJavaScript: jest.fn() }), []);
+      React.useImperativeHandle(
+        ref,
+        () => ({ stopLoading: jest.fn(), injectJavaScript: mockWebViewInjectJavaScript }),
+        []
+      );
       return React.createElement(View, { ...props, testID: 'login-webview' });
     })
   };
@@ -256,6 +260,7 @@ async function setup(
     getEmojiUrls: async () => ({}),
     getLinuxDoTopicCreationContext: ({ signal }) =>
       loadLinuxDoTopicCreationContext({ fetcher, userAgent: 'fixture', signal }),
+    checkAccount: jest.fn(),
     openAccount: jest.fn<TopicComposerRouteRuntimeValue['openAccount']>(),
     notify: jest.fn()
   };
@@ -546,7 +551,7 @@ async function setupAccountChain(source: TopicCreationSource, failureStatus: num
   await saveAccountSessionSnapshot(
     appQueryClient.getQueryData<ReturnType<typeof createAccountSessionSnapshot>>(accountQueryKeys.snapshot(source))!
   );
-  await markAccountSessionMigrationCompleted();
+  await savePendingAccountMigrations([]);
   jest
     .spyOn(SecureStore, 'getItemAsync')
     .mockImplementation(async (key) => (key.endsWith('-user-agent') ? 'Saved fixture browser UA' : null));
@@ -633,12 +638,8 @@ async function setupAccountChain(source: TopicCreationSource, failureStatus: num
       getLinuxDoTopicCreationContext: account.read.readGateway.getLinuxDoTopicCreationContext,
       getTopicEditContext: account.read.readGateway.getTopicEditContext,
       getTopic: account.read.readGateway.getTopic,
-      openAccount: (site, message, recovery) =>
-        site === 'linuxdo'
-          ? account.hosts.showLinuxDoVerification(message, recovery)
-          : site === 'nodeseek'
-            ? account.hosts.requestNodeSeekVerification(message || '请登录 NodeSeek')
-            : account.hosts.showYaohuoLogin(message),
+      checkAccount: (site) => void account.center.handleAccountCenterCommand({ type: 'check-site', site }),
+      openAccount: createAccountSurfaceOpener(account),
       notify: () => {}
     };
     return (
@@ -688,26 +689,13 @@ describe('写入账号恢复接线', () => {
       });
       expect(test.writes()).toBe(1);
       await actAndWait(() => test.chain().runtime.openAccount(source));
-      if (source === 'yaohuo') {
-        await waitFor(() => expect(test.view.getByTestId('custom-login-form-view')).toBeTruthy());
-        await fireEvent.press(await test.view.findByTestId('login-method-legacy-webview'));
-        await waitFor(() => expect(test.view.getByTestId('unified-login-legacy-webview')).toBeTruthy());
-      } else {
-        await waitFor(() => expect(test.view.getByTestId('login-webview')).toBeTruthy());
-      }
+      expect(await test.view.findByTestId('custom-login-account-input')).toBeTruthy();
+      expect(test.view.queryByText('检测登录')).toBeNull();
+      await fireEvent.press(await test.view.findByTestId('login-method-legacy-webview'));
+      await test.view.findByTestId('unified-login-legacy-webview');
       expect(test.chain().account.hosts.surfaces[source]).toBe(true);
       if (source === 'linuxdo')
-        await fireEvent(
-          test.view.getByTestId('login-webview'),
-          'message',
-          linuxDoWebViewMessage('https://linux.do', {
-            documentKey: 'https://linux.do/latest:1234',
-            userAgent: 'Saved fixture browser UA',
-            status: 'logged-in',
-            hasChallengeMarker: false,
-            hasSessionInitialization: true
-          })
-        );
+        await reportLinuxDoWebLogin(test.view.getByTestId('login-webview'), mockWebViewInjectJavaScript.mock.calls);
       await fireEvent.press(test.view.getByText('检测登录'));
       await waitFor(() => expect(test.chain().account.read.accountSessionViewModels[source].isLoggedIn).toBe(true));
       await waitFor(() => expect(test.chain().account.hosts.surfaces[source]).toBe(false));
@@ -755,7 +743,8 @@ describe('写入账号恢复接线', () => {
         result: { status: 'rejected', message: expect.stringContaining('登录') }
       });
       await actAndWait(() => test.chain().runtime.openAccount('linuxdo'));
-      await waitFor(() => expect(test.view.getByTestId('login-webview')).toBeTruthy());
+      expect(await test.view.findByTestId('custom-login-account-input')).toBeTruthy();
+      expect(test.view.queryByText('检测登录')).toBeNull();
       await fireEvent.press(test.view.getByLabelText('关闭'));
       await waitFor(() => expect(test.chain().account.hosts.surfaces.linuxdo).toBe(false));
       expect(test.writes()).toBe(1);
@@ -778,7 +767,7 @@ describe('写入账号恢复接线', () => {
         accountQueryKeys.snapshot('linuxdo')
       )!
     );
-    await markAccountSessionMigrationCompleted();
+    await savePendingAccountMigrations([]);
     jest
       .spyOn(SecureStore, 'getItemAsync')
       .mockImplementation(async (key) => (key.endsWith('-user-agent') ? 'Saved fixture browser UA' : null));
@@ -857,12 +846,8 @@ describe('写入账号恢复接线', () => {
         getLinuxDoTopicCreationContext: account.read.readGateway.getLinuxDoTopicCreationContext,
         getTopicEditContext: account.read.readGateway.getTopicEditContext,
         getTopic: account.read.readGateway.getTopic,
-        openAccount: (site, message, recovery) =>
-          site === 'linuxdo'
-            ? account.hosts.showLinuxDoVerification(message, recovery)
-            : site === 'nodeseek'
-              ? account.hosts.requestNodeSeekVerification(message || '请登录 NodeSeek')
-              : account.hosts.showYaohuoLogin(message),
+        checkAccount: (site) => void account.center.handleAccountCenterCommand({ type: 'check-site', site }),
+        openAccount: createAccountSurfaceOpener(account),
         notify: () => {}
       };
       return (

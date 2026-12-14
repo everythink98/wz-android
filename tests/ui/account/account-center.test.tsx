@@ -530,6 +530,10 @@ describe('Account center user authentication', () => {
     const view = await render(panel(signedIn.linuxdo));
     const settings = () => within(view.getByTestId('account-site-settings'));
     await fireEvent.press(view.getByLabelText('站点设置'));
+    await view.rerender(panel({ ...signedIn.linuxdo, identityTrust: 'unknown', canWrite: false }));
+    expect(settings().getByTestId('account-site-logout')).toBeDisabled();
+    expect(settings().getByRole('button', { name: '重新登录' })).toBeEnabled();
+    expect(settings().getByRole('button', { name: '填入已保存账号' })).toBeEnabled();
     await fireEvent.press(settings().getByRole('button', { name: '核对当前账号' }));
     await fireEvent.press(settings().getByRole('button', { name: '重新登录' }));
     await fireEvent.press(view.getByLabelText('站点设置'));

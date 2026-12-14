@@ -21,26 +21,30 @@ export type SiteAccountView = {
   identityTrust: IdentityTrust;
   primaryCommand: Extract<
     AccountCenterCommand,
-    { type: 'open-user' | 'open-login' | 'check-site' | 'open-linuxdo-verification' }
+    { type: 'open-user' | 'open-login' | 'check-site' | 'verify-site' | 'open-linuxdo-verification' }
   > | null;
   primaryLabel: string;
   needsAttention: boolean;
   user?: UserIdentity;
 };
 
-function primaryActionFor(
+export function primaryActionFor(
   site: SessionSite,
   view: SiteSessionViewModels[SessionSite]
 ): Pick<SiteAccountView, 'primaryCommand' | 'primaryLabel'> {
+  if (view.loggingOut) return { primaryCommand: null, primaryLabel: '退出中' };
+  if (view.status === 'authorizing') return { primaryCommand: null, primaryLabel: '授权中' };
+  if (view.status === 'verifying' || view.isVerifying) return { primaryCommand: null, primaryLabel: '核对中' };
+  if (view.restoreFailed) return { primaryCommand: { type: 'check-site', site }, primaryLabel: '重试读取' };
   if (view.logoutPending) return { primaryCommand: { type: 'check-site', site }, primaryLabel: '核对退出结果' };
-  if (view.status === 'verifying') {
-    return { primaryCommand: null, primaryLabel: '验证中' };
-  }
   if (view.status === 'verification-required') {
     return {
-      primaryCommand: site === 'linuxdo' ? { type: 'open-linuxdo-verification' } : { type: 'open-login', site },
+      primaryCommand: site === 'linuxdo' ? { type: 'open-linuxdo-verification' } : { type: 'verify-site', site },
       primaryLabel: '去验证'
     };
+  }
+  if (view.identityTrust === 'unknown' && (view.currentUser || view.lastError)) {
+    return { primaryCommand: { type: 'check-site', site }, primaryLabel: '核对账号' };
   }
   if (view.isLoggedIn) {
     return view.currentUser

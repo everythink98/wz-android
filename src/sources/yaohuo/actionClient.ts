@@ -6,7 +6,12 @@ import { parseUrl } from '@/domain/forum/safeUrls';
 import { parseYaohuoFavoriteRecordId, yaohuoTopicCategoryId, yaohuoTopicHeader } from './topicParser';
 import { getYaohuoFavoriteState } from './reader';
 import { yaohuoCount } from './normalization';
-import { ensureYaohuoHtmlLoggedIn, yaohuoLoginRequiredError, yaohuoLoginRequirementReason } from './sessionParser';
+import {
+  checkYaohuoChallenge,
+  ensureYaohuoHtmlLoggedIn,
+  yaohuoLoginRequiredError,
+  yaohuoLoginRequirementReason
+} from './sessionParser';
 import {
   YAOHUO_BASE_URL,
   YAOHUO_BBS_REFERER,
@@ -342,6 +347,7 @@ async function fetchYaohuoActionHtml({
     timeoutMs
   });
   const html = await response.text();
+  checkYaohuoChallenge(response, html);
   const responseUrl = response.url || '';
   const contentType = response.headers.get('content-type') || '';
 

@@ -60,6 +60,7 @@ function renderUserController({
   getUserProfile,
   notify = jest.fn<(message: string) => void>(),
   onRetryIdentityStatus = jest.fn(),
+  openLogin = jest.fn(),
   resolveNodeSeekUser = jest.fn<ReadGateway['resolveNodeSeekUser']>(),
   showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>(),
   showNodeSeekVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>(),
@@ -73,6 +74,7 @@ function renderUserController({
   getUser?: () => UserReference;
   getUserProfile: UserFixtureRead;
   notify?: (message: string) => void;
+  openLogin?: (site: SessionSource, message?: string) => void;
   onRetryIdentityStatus?: (source: Source) => Promise<unknown> | unknown;
   resolveNodeSeekUser?: ReadGateway['resolveNodeSeekUser'];
   showLinuxDoVerification?: (message?: string, recovery?: ReadRecovery) => void;
@@ -116,6 +118,7 @@ function renderUserController({
       sessionEpochs: getSessionEpochs(),
       notify,
       onRetryIdentityStatus,
+      openLogin,
       readerData: createEmptyReaderData(),
       showLinuxDoVerification,
       showNodeSeekVerification,
@@ -267,6 +270,23 @@ describe('user query controller', () => {
     await actAndWait(() => hook.result.current.retryUserProfile());
     expect(onRetryIdentityStatus).toHaveBeenCalledTimes(2);
     expect(getUserProfile).toHaveBeenCalledTimes(1);
+  });
+
+  it('recovers the original Yaohuo User query after verification', async () => {
+    const requested = yaohuoUser();
+    const showYaohuoLogin = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
+    const getUserProfile = jest
+      .fn<UserFixtureRead>()
+      .mockRejectedValueOnce(Object.assign(new Error('验证'), { reason: 'cloudflare' }))
+      .mockResolvedValue({ ...user, ...requested, id: '7', replies: [] });
+    await renderUserController({ getUser: () => requested, showYaohuoLogin, getUserProfile });
+    await waitFor(() => expect(showYaohuoLogin).toHaveBeenCalledTimes(1));
+    const recovery = showYaohuoLogin.mock.calls[0][1]!;
+    expect(recovery).toBeDefined();
+    await act(async () => {
+      expect(await recovery.resume()).toBe('completed');
+    });
+    expect(getUserProfile).toHaveBeenCalledTimes(2);
   });
 
   it('opens Yaohuo login for a typed anonymous User block', async () => {
@@ -985,6 +1005,7 @@ describe('user query controller', () => {
   });
 
   it('keeps a known logged-out resolution error out of Cloudflare recovery', async () => {
+    const openLogin = jest.fn();
     const resolveNodeSeekUser = jest.fn<ReadGateway['resolveNodeSeekUser']>(async () => {
       throw Object.assign(new Error('请先登录 NodeSeek 后再打开用户主页'), {
         source: 'nodeseek',
@@ -997,12 +1018,14 @@ describe('user query controller', () => {
       getUserProfile: jest.fn<UserFixtureRead>(),
       getIdentityTrust: () => 'none',
       resolveNodeSeekUser,
+      openLogin,
       showNodeSeekVerification
     });
     await waitFor(() => expect(hook.result.current.userError?.kind).toBe('login-required'));
     expect(showNodeSeekVerification).not.toHaveBeenCalled();
     await actAndWait(() => hook.result.current.retryUserProfile());
-    expect(showNodeSeekVerification).toHaveBeenCalledWith(expect.stringContaining('登录'));
+    expect(openLogin).toHaveBeenCalledWith('nodeseek', expect.stringContaining('登录'));
+    expect(showNodeSeekVerification).not.toHaveBeenCalled();
   });
 
   it('settles blocked resolution, then re-resolves after trust and epoch changes', async () => {

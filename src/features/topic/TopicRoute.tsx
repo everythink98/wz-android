@@ -339,6 +339,7 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
     isRouteFocused: navigation.isFocused,
     sessionEpochs: runtime.account.sessionEpochs,
     linuxDoUserAgent: runtime.account.getLinuxDoUserAgent,
+    openLogin: runtime.account.openLogin,
     showLinuxDoVerification: runtime.account.showLinuxDoVerification,
     ensureWritableSession: runtime.account.ensureWritableSession,
     fetcher: runtime.fetcher,
@@ -416,6 +417,7 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
             scope={packetScope}
             username={packetUsername}
             viewer={packetViewer}
+            getUserAgent={runtime.account.getLinuxDoUserAgent}
             beginAuthorization={runtime.account.beginLinuxDoPacketAuthorization}
             blockMessage={runtime.networkProxyWebViewBlockMessage}
           >

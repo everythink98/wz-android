@@ -5,6 +5,7 @@ import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnost
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import { initialForumSessionEpochs, type ForumSessionEpochs } from '@/platform/query/sessionEpochs';
+import { siteReadVerificationRequired } from '@/sources/sourceErrors';
 import type { ReadGateway } from '@/sources/readGateway';
 
 export type ForumCatalogRuntimeOptions = {
@@ -34,7 +35,11 @@ export function useForumCatalogRuntime({
         queryKey: forumQueryKeys.categories(source, sessionEpochs, undefined, plan.cacheScope),
         // linux.do needs site metadata to render complete TopicCards. Other remote
         // catalogs can wait for posts; a single-source Feed still requests its own.
-        enabled: active && plan.state === 'ready' && (!deferSecondary || source === 'linuxdo' || plan.lane === 'local'),
+        enabled: (query: { state: { error: unknown } }) =>
+          active &&
+          plan.state === 'ready' &&
+          (!deferSecondary || source === 'linuxdo' || plan.lane === 'local') &&
+          !siteReadVerificationRequired(source, query.state.error),
         ...(source === 'yaohuo' && plan.state === 'ready' && plan.lane === 'authenticated'
           ? { refetchOnReconnect: true }
           : {}),

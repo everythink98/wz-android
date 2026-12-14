@@ -171,6 +171,8 @@ function loginBackEvent(state: CustomLoginState | null) {
       return 'github-oauth-back-to-form';
     case 'browser_otp_wait':
       return 'browser-otp-cancel-wait';
+    case 'access_challenge':
+      return state.continuation.kind === 'check' ? null : 'legacy-webview-back-to-form';
     case 'legacy_webview':
       return state.entryMode === 'cf-recovery' ? null : 'legacy-webview-back-to-form';
     default:
@@ -274,7 +276,7 @@ type UseCustomLoginControllerOptions = {
     checkIdentity?: boolean,
     visible?: boolean
   ) => AuthSurfaceTicket;
-  canOpenAuthSurface: () => boolean;
+  canOpenAuthSurface: (site: SessionSite) => boolean;
   canPrepareCredentialFill?: (site: CredentialSite) => boolean;
   clearCredentialLoginIntent: (site: CredentialSite, reason?: 'canceled' | 'storage_error') => void;
   clearLoginState: (site: SessionSite, isAttemptCurrent: () => boolean) => Promise<boolean>;
@@ -367,7 +369,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
   const browserOtpLaunchRef = useRef<CustomLoginState | null>(null);
   const previousAppActiveRef = useRef(appActive);
   const [mountedDocuments] = useState(() => new Set<LoginWebViewDocument>());
-  const lastLinuxDoDocumentOwner = useRef<string | undefined>(undefined);
+  const lastSessionDocumentOwner = useRef<string | undefined>(undefined);
   const lifetimeRef = useRef<AbortController>(null);
   initializeRef(lifetimeRef, () => new AbortController());
 
@@ -376,12 +378,8 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
   const mountWebViewDocument = useCallback(
     (document: LoginWebViewDocument) => {
       mountedDocuments.add(document);
-      if (
-        document.site === 'linuxdo' &&
-        document.slot !== 'stage1' &&
-        stateRef.current?.sessionId === document.sessionId
-      )
-        lastLinuxDoDocumentOwner.current = document.sessionId;
+      if (document.slot !== 'stage1' && stateRef.current?.sessionId === document.sessionId)
+        lastSessionDocumentOwner.current = document.sessionId;
       const publish = () => {
         let hasStage1 = false;
         let hasLinuxDo = false;
@@ -506,21 +504,16 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
   );
 
   const openCustomLogin = useCallback(
-    (site: CustomLoginSite, fill = false, options?: { notice?: CustomLoginNotice | null }) => {
-      if (lifetimeRef.current.signal.aborted || !canOpenAuthSurface()) return false;
+    (site: CustomLoginSite, fill = false, options?: { notice?: CustomLoginNotice | null; restart?: boolean }) => {
+      if (lifetimeRef.current.signal.aborted || !canOpenAuthSurface(site)) return false;
       if (!enabledSourcesRef.current.includes(site)) return false;
-      if (!fill) optionsRef.current.clearCredentialLoginIntent(site);
-
-      // Preserve an open failed handoff-preparation surface until the user explicitly closes it.
       const prior = stateRef.current;
-      if (
-        prior &&
-        prior.site === site &&
-        prior.phase === 'preparing' &&
-        (prior.preparationError || optionsRef.current.getWebViewPreparation(site)?.error)
-      ) {
-        return false;
+      if (prior?.site === site && isLoginOpen(prior) && !options?.restart) {
+        // A late route prompt must not replace credentials, verification or an in-flight submit.
+        if (prior.phase !== 'preparing' || prior.entryMode !== 'fill' || fill) return true;
+        if (prior.preparationError || optionsRef.current.getWebViewPreparation(site)?.error) return false;
       }
+      if (!fill) optionsRef.current.clearCredentialLoginIntent(site);
 
       // Cancel any prior in-flight browser OTP attempt cleanly before starting a new session.
       if (prior && prior.phase === 'browser_otp_wait') {
@@ -641,7 +634,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       if (current.phase === 'browser_otp_wait') {
         void cancelLinuxDoBrowserOtpAuth(current.attemptId);
       }
-      const sessionDocumentOpened = lastLinuxDoDocumentOwner.current === sessionId;
+      const sessionDocumentOpened = lastSessionDocumentOwner.current === sessionId;
       const sessionInitializationPending = isSessionInitializationPending(current);
       clearInMemoryOtp();
       triggerBestEffortRevokeIfPresent(sessionId);
@@ -660,7 +653,11 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
             : reason;
         dispatch({ type: 'cancel', sessionId, reason: effectiveReason });
         optionsRef.current.finishAuthSurfaceTicket(`${site}-login`, effectiveReason, {
-          untouchedLogin: site === 'linuxdo' && !sessionDocumentOpened
+          untouchedLogin:
+            !sessionDocumentOpened &&
+            (current.phase === 'custom_form' ||
+              current.phase === 'preparing' ||
+              current.phase === 'captcha_popup_stage1')
         });
       }
     },
@@ -671,7 +668,8 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
     (event: DiscourseAuthRedirectInput) =>
       authRedirects.run('linuxdo', async () => {
         const lifetime = lifetimeRef.current.signal;
-        if (lifetime.aborted || !canOpenAuthSurface() || !enabledSourcesRef.current.includes('linuxdo')) return;
+        if (lifetime.aborted || !canOpenAuthSurface('linuxdo') || !enabledSourcesRef.current.includes('linuxdo'))
+          return;
         const current = stateRef.current;
         const waiting = current?.site === 'linuxdo' && current.phase === 'browser_otp_wait' ? current : null;
         if (isLoginOpen(current) && !waiting) return;
@@ -694,7 +692,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
         if (
           lifetime.aborted ||
           !stillOwnsClaim ||
-          !canOpenAuthSurface() ||
+          !canOpenAuthSurface('linuxdo') ||
           !enabledSourcesRef.current.includes('linuxdo')
         ) {
           pendingRevokes.set(claimed.attemptId, {
@@ -1376,7 +1374,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
     if (!type) return;
     if (type === 'captcha-popup-dismissed') return onStage1Close();
     if (type === 'browser-otp-cancel-wait') return onCancelBrowserOtpWait();
-    if (type === 'two-factor-back-to-form') setTwoFactorCode('');
+    if (type === 'two-factor-back-to-form' || current.phase === 'access_challenge') setTwoFactorCode('');
     else setLegacyWebViewOverride(null);
     dispatch({ type, sessionId: current.sessionId, notice: null });
   }, [dispatch, onCancelBrowserOtpWait, onStage1Close]);
@@ -1573,6 +1571,18 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       }
 
       if (result.outcome === 'redirect-legacy' && !verifyYaohuoBeforeFallback) {
+        if (result.reason === 'cf-challenge') {
+          Keyboard.dismiss();
+          if (result.writeSent || !result.captchaUnused) setTwoFactorCode('');
+          dispatch({
+            type: 'stage2-access-challenge',
+            sessionId: current.sessionId,
+            attemptId: current.attemptId,
+            writeSent: result.writeSent,
+            captchaUnused: result.captchaUnused
+          });
+          return;
+        }
         let safeTargetUrl: string | undefined;
         if (result.reason === 'nodeseek-email-signin' && result.targetUrl && current.site === 'nodeseek') {
           safeTargetUrl = validateSameOriginRedirectUrl('nodeseek', result.targetUrl, '/emailSignIn.html') ?? undefined;
@@ -1913,6 +1923,12 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       )
         return false;
       if (current.submissionDispatched) return 'already-sent' as const;
+      if (
+        current.phase === 'clean_submit_stage2' &&
+        current.captchaPayload &&
+        isStage1CaptchaPayloadExpired(current.captchaPayload)
+      )
+        return false;
       const network = optionsRef.current.readCurrentNetworkProxyStatus();
       if (network.blockMessage || (current.phase === 'browser_otp_redeem' && browserOtpNetworkIssue(network)))
         return false;
@@ -1931,7 +1947,8 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       !stage2Interrupted ||
       !current ||
       (current.phase !== 'clean_submit_stage2' && current.phase !== 'browser_otp_redeem') ||
-      !current.submissionDispatched
+      current.sessionId !== state?.sessionId ||
+      current.attemptId !== state.attemptId
     )
       return;
     onStage2Result({
@@ -1939,11 +1956,13 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       site: current.site,
       attemptId: current.attemptId,
       outcome: 'uncertain',
-      writeSent: true,
+      writeSent: !!current.submissionDispatched,
       reason: 'network-error',
-      message: '登录提交已中断，正在核对账号状态。'
+      message: current.submissionDispatched
+        ? '登录提交已中断，正在核对账号状态。'
+        : '登录请求尚未发送，请检查网络后重试。'
     });
-  }, [stage2Interrupted, onStage2Result]);
+  }, [stage2Interrupted, state, onStage2Result]);
 
   // Strict Stage 1 unmount -> Stage 2 mount guarantee:
   // stage2Request is null while stage1Mounted === true or while WebView is blocked.
@@ -2105,6 +2124,19 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
     handleDiscourseAuthRedirect,
     closeCustomLogin,
     isCurrentView: () => isSameLoginView(stateRef.current, state),
+    onAccessChallengeContinue: () => {
+      if (state?.phase !== 'access_challenge' || !isSameLoginView(stateRef.current, state)) return;
+      const next = state.continuation;
+      const ids = { sessionId: state.sessionId, attemptId: state.attemptId };
+      if (next.kind === 'restart') return goBack();
+      if (next.kind === 'check') return dispatch({ type: 'check-after-challenge', ...ids });
+      const expired =
+        next.kind === 'submit'
+          ? isStage1CaptchaPayloadExpired(next.payload)
+          : !next.challenge.hCaptchaTempExpiresAt || Date.now() >= next.challenge.hCaptchaTempExpiresAt;
+      if (expired) setTwoFactorCode('');
+      dispatch({ type: 'continue-after-challenge', ...ids, nextAttemptId: nextAttemptId(), expired });
+    },
     goBack,
     onAccountChange: setAccountValue,
     onSecretChange: setSecretValue,
@@ -2147,7 +2179,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
         if (action === 'restart-login') {
           triggerBestEffortRevokeIfPresent(current.sessionId);
           if (current.site === 'linuxdo') {
-            openCustomLogin('linuxdo');
+            openCustomLogin('linuxdo', false, { restart: true });
             return;
           }
         }

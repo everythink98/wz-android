@@ -1,7 +1,13 @@
 import type { SessionSite } from './siteSessionState';
 
 export type AuthSurface =
-  'linuxdo-login' | 'linuxdo-credit' | 'linuxdo-packet' | 'nodeimage-auth' | 'nodeseek-login' | 'yaohuo-login';
+  | 'site-verification'
+  | 'linuxdo-login'
+  | 'linuxdo-credit'
+  | 'linuxdo-packet'
+  | 'nodeimage-auth'
+  | 'nodeseek-login'
+  | 'yaohuo-login';
 
 export type AuthSurfaceCloseReason =
   | 'authoritative-recovery'
@@ -34,6 +40,7 @@ type ClosedAuthSurfaceTicket = AuthSurfaceTicket & {
 type AuthSurfaceRegistry = {
   generation: number;
   active: Partial<Record<AuthSurface, AuthSurfaceLifecycle>>;
+  reconciliations: Map<Promise<unknown>, SessionSite>;
   visible: AuthSurface | null;
   nextVisibleInstance: number;
   visibleInstance?: number;
@@ -43,6 +50,7 @@ type AuthSurfaceRegistry = {
 const linuxDoCompanions = ['linuxdo-credit', 'linuxdo-packet'] as const;
 
 const AUTH_SURFACES: readonly AuthSurface[] = [
+  'site-verification',
   'linuxdo-login',
   ...linuxDoCompanions,
   'nodeimage-auth',
@@ -51,7 +59,20 @@ const AUTH_SURFACES: readonly AuthSurface[] = [
 ];
 
 export function createAuthSurfaceRegistry(): AuthSurfaceRegistry {
-  return { generation: 0, active: {}, visible: null, nextVisibleInstance: 0 };
+  return { generation: 0, active: {}, reconciliations: new Map(), visible: null, nextVisibleInstance: 0 };
+}
+
+// Failed reconciliations keep their ticket for a later check. Only unfinished work
+// must exclude a verification document, including the final handoff save.
+export function trackAuthReconciliation<T>(registry: AuthSurfaceRegistry, source: SessionSite, work: Promise<T>) {
+  registry.reconciliations.set(work, source);
+  return work.finally(() => {
+    registry.reconciliations.delete(work);
+  });
+}
+
+export function canBeginSiteVerification(registry: AuthSurfaceRegistry, source: SessionSite) {
+  return !hasOpenAuthDocument(registry, source) && !Array.from(registry.reconciliations.values()).includes(source);
 }
 
 export function prepareLinuxDoSurfaceOpen(registry: AuthSurfaceRegistry) {
@@ -176,9 +197,12 @@ export function hasOpenAuthSurfaceTicket(
   );
 }
 
-export function hasOpenAuthDocument(registry: AuthSurfaceRegistry, source: SessionSite) {
+export function hasOpenAuthDocument(registry: AuthSurfaceRegistry, source: SessionSite, except?: AuthSurfaceTicket) {
   // A dedicated linux.do reading verification can display its login document without an account ticket.
-  return (source === 'linuxdo' && registry.visible === 'linuxdo-login') || hasOpenAuthSurfaceTicket(registry, source);
+  return (
+    (source === 'linuxdo' && registry.visible === 'linuxdo-login' && except?.surface !== 'linuxdo-login') ||
+    hasOpenAuthSurfaceTicket(registry, source, except)
+  );
 }
 
 export function claimAuthSurfaceReconciliation(

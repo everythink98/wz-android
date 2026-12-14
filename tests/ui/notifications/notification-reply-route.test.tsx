@@ -840,6 +840,50 @@ describe('notification reply route', () => {
     }
   });
 
+  it('sends the latest Yaohuo text when the last input and Send arrive in one render', async () => {
+    const transport = createComposerTransport();
+    const view = await render(<MessageSubmissionFixture source="yaohuo" transport={transport} />, {
+      wrapper: QueryTestWrapper
+    });
+    try {
+      await fireEvent.press(await view.findByLabelText('回复私信'));
+      await fireEvent.changeText(view.getByLabelText('私信回复内容'), COMPOSER_DRAFT);
+      const input = view.getByLabelText('私信回复内容').props.onChangeText;
+      const send = view.getByLabelText('测试发送私信').props.onPress;
+      await act(() => {
+        input(COMPOSER_DRAFT + ' 最后一个字');
+        send();
+      });
+      await waitFor(() => expect(transport.confirmations).toBe(1));
+      expect(transport.requests[0]?.body).toBe(COMPOSER_DRAFT + ' 最后一个字');
+    } finally {
+      await view.unmount();
+      transport.dispose();
+    }
+  });
+
+  it.each([false, true])('settles a Yaohuo message after a late input event (text changed: %s)', async (changed) => {
+    const transport = createComposerTransport('success', true);
+    const view = await render(<MessageSubmissionFixture source="yaohuo" transport={transport} />, {
+      wrapper: QueryTestWrapper
+    });
+    try {
+      await fireEvent.press(await view.findByLabelText('回复私信'));
+      await fireEvent.changeText(view.getByLabelText('私信回复内容'), COMPOSER_DRAFT);
+      await fireEvent.press(view.getByLabelText('测试发送私信'));
+      await waitFor(() => expect(transport.requests).toHaveLength(1));
+      const latest = changed ? COMPOSER_DRAFT + ' 新内容' : COMPOSER_DRAFT;
+      await fireEvent.changeText(view.getByLabelText('私信回复内容'), latest);
+      await act(async () => transport.release());
+      await waitFor(() => expect(view.getByTestId('composer-proof-notice').props.children).toBe('回复已发送'));
+      if (changed) expect(view.getByLabelText('私信回复内容').props.value).toBe(latest);
+      else expect(view.queryByLabelText('私信回复内容')).toBeNull();
+    } finally {
+      await view.unmount();
+      transport.dispose();
+    }
+  });
+
   it('lets the private-message fixture pick and mock-upload an image without sending or losing the draft on cancellation', async () => {
     appQueryClient.clear();
     mockGetDocumentAsync.mockReset();

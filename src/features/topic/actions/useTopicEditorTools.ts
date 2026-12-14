@@ -24,7 +24,7 @@ export function useTopicEditorTools({
   ensureWritableSession,
   onSessionExpired,
   linuxDoUserAgent,
-  showLinuxDoVerification,
+  openLogin,
   assertWritableTicket,
   authenticatedFetcher,
   ownsActionVisit,
@@ -116,7 +116,7 @@ export function useTopicEditorTools({
         return result;
       } catch (error) {
         reportAccountError(error, ticket, trace, ownsActionVisit);
-        if (!image && isLoginRequiredError(error) && ownsActionVisit()) showLinuxDoVerification(errorMessage(error));
+        if (!image && isLoginRequiredError(error) && ownsActionVisit()) openLogin('linuxdo', errorMessage(error));
         finishDiagnosticTrace(trace, 'failure', {
           ...(image ? {} : { source: 'linuxdo' }),
           reason: normalizeDiagnosticReason(error)
@@ -132,7 +132,7 @@ export function useTopicEditorTools({
       ensureWritableSession,
       linuxDoUserAgent,
       reportAccountError,
-      showLinuxDoVerification
+      openLogin
     ]
   );
 

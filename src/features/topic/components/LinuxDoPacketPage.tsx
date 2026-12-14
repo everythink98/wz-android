@@ -98,12 +98,14 @@ export function LinuxDoPacketPage({
   url,
   username,
   blockMessage,
+  getUserAgent,
   beginAuthorization,
   onClose
 }: {
   url: string;
   username: string;
   blockMessage: string;
+  getUserAgent?: () => string;
   beginAuthorization?: () => LinuxDoPacketAuthorization | null;
   onClose: () => void;
 }) {
@@ -236,6 +238,7 @@ export function LinuxDoPacketPage({
       ) : null}
       {!blockMessage && (checking || state === 'opening' || state === 'open' || state === 'connecting') ? (
         <WebView<unknown>
+          userAgent={getUserAgent?.() || undefined}
           style={{ backgroundColor: 'transparent' }}
           containerStyle={{ backgroundColor: 'transparent', opacity: loading ? 0 : 1 }}
           importantForAccessibility={loading ? 'no-hide-descendants' : 'auto'}

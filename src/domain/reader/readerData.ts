@@ -110,7 +110,7 @@ function userProfileUrl(source: Source, id: string, username = '') {
   return `${sourceCatalog.yaohuo.baseUrl}/bbs/userinfo.aspx?touserid=${encodeURIComponent(cleanId)}`;
 }
 
-function canonicalTopicUrl(source: Source, id: string) {
+export function canonicalTopicUrl(source: Source, id: string) {
   const encodedId = encodeURIComponent(String(id || '').trim());
   if (!encodedId) {
     return '';

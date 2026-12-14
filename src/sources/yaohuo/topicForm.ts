@@ -5,7 +5,7 @@ import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { fetchWithTimeout, type Fetcher } from '@/platform/network/request';
 import { YAOHUO_ACTION_HEADERS } from './actionClient';
 import { requireYaohuoRequestUrl } from './protocol';
-import { yaohuoLoginRequirementReason } from './sessionParser';
+import { checkYaohuoChallenge, ensureYaohuoHtmlLoggedIn } from './sessionParser';
 
 export type TopicFormOptions = { fetcher: Fetcher; userAgent: string; signal?: AbortSignal };
 export type TopicFormPage = { root: HTMLElement; url: string };
@@ -31,10 +31,8 @@ export async function readTopicFormPage(
     creating ? { fetcher, signal } : options
   );
   const html = await response.text();
-  if (yaohuoLoginRequirementReason(html, response.url)) {
-    const message = creating ? '请重新检测妖火登录后发帖' : '请重新确认妖火登录状态';
-    throw Object.assign(new Error(message), { source: 'yaohuo', loginRequired: true });
-  }
+  checkYaohuoChallenge(response, html);
+  ensureYaohuoHtmlLoggedIn(html, response.url);
   if (!response.ok) throw new Error(`妖火${creating ? '发帖' : '编辑'}表单读取失败：HTTP ${response.status}`);
   if (response.url) requireYaohuoRequestUrl(response.url);
   return { root: parseHtml(html), url };

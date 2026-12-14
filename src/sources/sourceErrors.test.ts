@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   linuxDoVerificationNavigationMessage,
-  nodeSeekVerificationNavigationMessage,
+  siteReadVerificationRequired,
   sourceErrorFromUnknown,
   yaohuoErrorRequiresLoginPanel
 } from './sourceErrors';
@@ -13,18 +13,11 @@ describe('source error navigation helpers', () => {
     expect(projected).toEqual({ kind: 'ordinary', message: '请求受限' });
     expect(sourceErrorFromUnknown('linuxdo', projected)).toEqual(projected);
   });
-  it('does not auto-open verification for aggregated feed errors', () => {
-    const errors = {
-      nodeseek: {
-        kind: 'verification-required' as const,
-        message: 'NodeSeek 需要验证',
-        reason: 'cloudflare',
-        verificationRequired: true
-      }
-    };
-
-    expect(nodeSeekVerificationNavigationMessage('all', errors)).toBe('');
-    expect(nodeSeekVerificationNavigationMessage('nodeseek', errors)).toBe('NodeSeek 需要验证');
+  it.each(['nodeseek', 'yaohuo'] as const)('offers %s verification only for challenged single-site reads', (source) => {
+    const error = sourceErrorFromUnknown(source, { reason: 'cloudflare' });
+    expect(siteReadVerificationRequired('all', error)).toBe(false);
+    expect(siteReadVerificationRequired(source, error)).toBe(true);
+    expect(siteReadVerificationRequired(source, { status: 403 })).toBe(false);
   });
 
   it('auto-opens linux.do verification for aggregate and single-source feeds', () => {
@@ -77,7 +70,7 @@ describe('source error navigation helpers', () => {
     expect(sourceErrorFromUnknown('v2ex', new Error('network')).kind).toBe('ordinary');
   });
 
-  it('opens the Yaohuo login panel for verification without treating it as expired', () => {
+  it('keeps Yaohuo verification separate from password login', () => {
     const verification = sourceErrorFromUnknown(
       'yaohuo',
       Object.assign(new Error('妖火需要完成访问验证'), {
@@ -87,7 +80,7 @@ describe('source error navigation helpers', () => {
     );
 
     expect(verification.kind).toBe('verification-required');
-    expect(yaohuoErrorRequiresLoginPanel(verification)).toBe(true);
+    expect(yaohuoErrorRequiresLoginPanel(verification)).toBe(false);
     expect(yaohuoErrorRequiresLoginPanel({ kind: 'ordinary', message: '网络失败' })).toBe(false);
   });
 });

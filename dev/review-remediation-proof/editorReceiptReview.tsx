@@ -71,6 +71,7 @@ export async function verifyEditorReceiptReview(host: {
     ensureNodeImageApiKey: unexpected,
     onSessionExpired: unexpected,
     requestAccountRecheck: unexpected,
+    checkAccount: unexpected,
     openAccount: unexpected,
     notify: () => {}
   };

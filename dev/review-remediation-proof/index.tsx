@@ -1952,6 +1952,7 @@ function userOptions(source: Source, readGateway: ReturnType<typeof createReadGa
     notify: () => undefined,
     readerData: createEmptyReaderData(),
     readGateway,
+    openLogin: () => undefined,
     showLinuxDoVerification: () => undefined,
     showNodeSeekVerification: () => undefined,
     showYaohuoLogin: () => undefined,

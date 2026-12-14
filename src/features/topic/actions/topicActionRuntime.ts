@@ -52,7 +52,8 @@ export type TopicActionsRuntime = {
   isRouteFocused?: () => boolean;
   sessionEpochs: ForumSessionEpochs;
   linuxDoUserAgent: () => string;
-  showLinuxDoVerification: (message?: string, request?: LinuxDoVerificationRequest) => void;
+  openLogin: (site: SessionSite, message?: string) => void;
+  showLinuxDoVerification: (message: string, request: LinuxDoVerificationRequest) => void;
   ensureNodeImageApiKey: () => Promise<string | null>;
   ensureWritableSession: (source: SessionSite) => Promise<WritableSessionTicket>;
   fetcher: Fetcher;

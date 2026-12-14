@@ -63,6 +63,13 @@ export type ComposerSnapshot = {
   pendingNodeSeekPolls: PendingNodeSeekPoll[];
 };
 
+// Verified files keep their object identity. WebView snapshots may contain new copies of the same polls.
+export function sameDraftItems<T>(left: readonly T[], right: readonly T[]) {
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  return left.every((item, index) => item === right[index]) || JSON.stringify(left) === JSON.stringify(right);
+}
+
 /** Keep a copyable record of local polls whose Markdown contains only an editor placeholder. */
 export function replyEditRecoveryText(markdown: string, polls: PendingNodeSeekPoll[]) {
   if (!polls.length) return markdown;

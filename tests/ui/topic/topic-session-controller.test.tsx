@@ -21,6 +21,8 @@ import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { createEmptyReaderState, projectReaderCommand } from '@/domain/reader/readerRecordState';
 import { createReadGateway, type ReadGateway } from '@/sources/readGateway';
 import { applyPollVoteToReplies, applyPollVoteToTopic } from '@/domain/forum/topicActionState';
+import { nodeSeekPendingPollToken, normalizePendingNodeSeekPoll } from '@/domain/forum/structuredComposer';
+import { nonEmptyRichSnapshot } from './replySnapshot';
 import { resolveForumReadPlan } from '@/domain/forum/readPlan';
 import { parseForumTopicLink } from '@/domain/forum/links';
 import * as quotedPosts from '@/domain/forum/quotedPosts';
@@ -340,23 +342,66 @@ describe('topic route sessions', () => {
     expect(hook.result.current.state.replyFiles).toEqual(files);
   });
 
-  it('returns a private-topic draft to its original account after session verification', async () => {
+  it.each(['floor', 'edit'] as const)(
+    'ignores a late %s command from another account on the same topic',
+    async (kind) => {
+      const hook = await renderNativeHook(
+        ({ accountScope }: { accountScope: string }) =>
+          useTopicSessionController({ accountScope, notify: jest.fn(), topic: firstTopic }),
+        { initialProps: { accountScope: 'alice:1' } }
+      );
+      const original = hook.result.current.commands.composer;
+      const open = () =>
+        kind === 'floor'
+          ? original.replyToFloor(firstReply)
+          : original.editReply({
+              commentId: 10,
+              topicId: firstTopic.id,
+              contentMarkdown: 'old account text',
+              ticket: { source: 'nodeseek', identityKey: 'nodeseek:alice', sessionEpoch: 1 }
+            });
+      for (const accountScope of ['bob:2', 'alice:1']) {
+        await hook.rerender({ accountScope });
+        const current = hook.result.current.commands.composer;
+        await act(() => {
+          current.toggle(true);
+          current.changeContent('new draft');
+        });
+        const revision = current.getDraftRevision();
+        await act(open);
+        expect(hook.result.current.state.replyComposerIntent.kind).toBe('new');
+        expect(hook.result.current.state.replyContent).toBe('new draft');
+        expect(current.getDraftRevision()).toBe(revision);
+      }
+    }
+  );
+
+  const privateEdit = {
+    commentId: 10,
+    topicId: firstTopic.id,
+    contentMarkdown: 'published',
+    ticket: { source: 'linuxdo' as const, identityKey: 'linuxdo:alice', sessionEpoch: 7 }
+  };
+  function renderPrivateTopicSession() {
     const topic: Topic = {
       ...firstTopic,
       source: 'linuxdo',
       isPrivateMessage: true,
       privateMessageScope: { identityKey: 'linuxdo:alice', sessionEpoch: 7 }
     };
-    const original = JSON.stringify(['alice', 7]);
-    const hook = await renderNativeHook(
+    return renderNativeHook(
       ({ accountScope, ownerEpoch }: { accountScope: string; ownerEpoch: number }) =>
         useTopicSessionController({
           accountScope,
           notify: jest.fn(),
           topic: { ...topic, privateMessageScope: { identityKey: 'linuxdo:alice', sessionEpoch: ownerEpoch } }
         }),
-      { initialProps: { accountScope: original, ownerEpoch: 7 } }
+      { initialProps: { accountScope: JSON.stringify(['alice', 7]), ownerEpoch: 7 } }
     );
+  }
+
+  it('returns a private-topic draft to its original account after session verification', async () => {
+    const hook = await renderPrivateTopicSession();
     const oldEditor = hook.result.current.commands.composer;
     await act(async () => {
       oldEditor.toggle(true);
@@ -368,6 +413,87 @@ describe('topic route sessions', () => {
     await act(async () => oldEditor.changeContent('late update'));
     await hook.rerender({ accountScope: JSON.stringify(['alice', 9]), ownerEpoch: 9 });
     expect(hook.result.current.state.replyContent).toBe('private draft');
+  });
+
+  it.each([
+    { ownerEpoch: 7, edited: true },
+    { ownerEpoch: 9, edited: true },
+    { ownerEpoch: 9, edited: false }
+  ])(
+    'releases private edits across verification (epoch $ownerEpoch, changed $edited)',
+    async ({ ownerEpoch, edited }) => {
+      const hook = await renderPrivateTopicSession();
+      const original = hook.result.current.commands.composer;
+      await act(() => {
+        original.changeContent('separate reply draft');
+        original.editReply(privateEdit);
+      });
+      const editor = hook.result.current.commands.composer;
+      if (edited) await act(() => editor.changeSnapshot(nonEmptyRichSnapshot(1, 'private edit')));
+      const revision = editor.getDraftRevision();
+      await hook.rerender({ accountScope: '', ownerEpoch: 7 });
+      expect(hook.result.current.state.replyEditRecovery).toBeNull();
+      expect(hook.result.current.state.replyContent).toBe('');
+      expect(editor.getDraftRevision()).not.toBe(revision);
+      await act(() => editor.changeSnapshot(nonEmptyRichSnapshot(2, 'late edit')));
+      await hook.rerender({ accountScope: JSON.stringify(['alice', ownerEpoch]), ownerEpoch });
+      expect(hook.result.current.state.replyEditRecovery).toBe(edited ? 'private edit' : null);
+      expect(hook.result.current.state.replyComposerIntent.kind).toBe('closed');
+      const restored = hook.result.current.commands.composer;
+      await act(() => {
+        restored.toggle(false);
+        restored.toggle(true);
+      });
+      expect(hook.result.current.state.replyContent).toBe('separate reply draft');
+      await act(() => restored.changeSnapshot(nonEmptyRichSnapshot(1, 'continued typing')));
+      expect(hook.result.current.state.replyContent).toBe('continued typing');
+    }
+  );
+
+  it('releases a pending private edit export on direct session renewal and ignores the late result', async () => {
+    const hook = await renderPrivateTopicSession();
+    await act(() => hook.result.current.commands.composer.editReply(privateEdit));
+    const editor = hook.result.current.commands.composer;
+    const pending = Promise.withResolvers<string>();
+    editor.editRecoveryRef.current = () => pending.promise;
+    await act(() => {
+      editor.changeSnapshot(nonEmptyRichSnapshot(1, 'confirmed draft'));
+      editor.detachEdit(privateEdit);
+    });
+    await hook.rerender({ accountScope: JSON.stringify(['alice', 9]), ownerEpoch: 9 });
+    await act(() => hook.result.current.commands.composer.detachEdit(privateEdit));
+    await act(async () => pending.resolve('late export'));
+    expect(hook.result.current.state.replyComposerIntent.kind).toBe('closed');
+    expect(hook.result.current.state.replyEditRecovery).toBe('confirmed draft');
+  });
+
+  it('distinguishes duplicate NodeSeek poll snapshots from edits even before the next render', async () => {
+    const hook = await renderNativeHook(() => useTopicSessionController({ notify: jest.fn(), topic: firstTopic }));
+    const editor = hook.result.current.commands.composer;
+    const poll = normalizePendingNodeSeekPoll({
+      localId: 'poll_draft_1',
+      title: '选一个',
+      multiple: false,
+      isPublic: false,
+      options: ['甲', '乙']
+    });
+    const snapshot = {
+      ...nonEmptyRichSnapshot(1, nodeSeekPendingPollToken(poll.localId)),
+      pendingNodeSeekPolls: [poll]
+    };
+    await act(() => {
+      editor.changeSnapshot(snapshot);
+      const submitted = editor.getDraftRevision();
+      editor.changeSnapshot({ ...snapshot, revision: 2, mode: 'source', pendingNodeSeekPolls: [{ ...poll }] });
+      expect(editor.getDraftRevision()).toBe(submitted);
+      editor.changeSnapshot({
+        ...snapshot,
+        revision: 3,
+        pendingNodeSeekPolls: [normalizePendingNodeSeekPoll({ ...poll, title: '新题目' })]
+      });
+      expect(editor.completeSubmission(submitted)).toBe(false);
+    });
+    expect(hook.result.current.state.replyPendingNodeSeekPolls[0]?.title).toBe('新题目');
   });
 
   it('keeps draft revision checks and uses the latest notification callback', async () => {
@@ -2957,6 +3083,23 @@ describe('topic query controller', () => {
     expect(onRetryIdentityStatus).toHaveBeenCalledTimes(1);
     expect(onRetryIdentityStatus).toHaveBeenCalledWith('yaohuo');
     expect(getTopic).toHaveBeenCalledTimes(1);
+  });
+
+  it('recovers the original Yaohuo Topic query after verification', async () => {
+    const topic = { ...firstTopic, source: 'yaohuo' as const, url: 'https://www.yaohuo.me/bbs-1.html' };
+    const showYaohuoLogin = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
+    const getTopic = jest
+      .fn<TestGetTopic>()
+      .mockRejectedValueOnce(Object.assign(new Error('验证'), { reason: 'cloudflare' }))
+      .mockResolvedValue({ ...firstDetail, ...topic });
+    await renderTopicController({ topic, showYaohuoLogin, readGateway: { getTopic } });
+    await waitFor(() => expect(showYaohuoLogin).toHaveBeenCalledTimes(1));
+    const recovery = showYaohuoLogin.mock.calls[0][1]!;
+    expect(recovery).toBeDefined();
+    await act(async () => {
+      expect(await recovery.resume()).toBe('completed');
+    });
+    expect(getTopic).toHaveBeenCalledTimes(2);
   });
 
   it('opens Yaohuo login for a typed anonymous Topic block', async () => {

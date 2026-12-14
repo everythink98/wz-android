@@ -150,6 +150,34 @@ function voteFetcher(html: string) {
 
 describe('runYaohuoAction', () => {
   it.each([
+    ['GET', 403],
+    ['POST', 503]
+  ] as const)('classifies a Yaohuo %s challenge without repeating the action', async (method, status) => {
+    const normal = fileReplyFetcher();
+    const fetcher = vi.fn(async (url: string, init?: RequestInit) =>
+      init?.method === method
+        ? new Response('', { status, headers: { 'cf-mitigated': 'challenge' } })
+        : normal(url, init)
+    );
+    await expect(
+      runYaohuoAction({
+        request: buildYaohuoReplyRequest({ topicId: 123, classId: 177, content: '保留附件', files }),
+        fetcher
+      })
+    ).rejects.toMatchObject({ source: 'yaohuo', reason: 'cloudflare', status });
+    expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(
+      method === 'GET' ? ['GET'] : ['GET', 'GET', 'POST']
+    );
+  });
+  it('keeps a plain forbidden Yaohuo action distinct from a challenge', async () => {
+    await expect(
+      runYaohuoAction({
+        request: buildYaohuoFavoriteRequest({ topicId: '123', classId: '177' }),
+        fetcher: async () => new Response('禁止访问', { status: 403 })
+      })
+    ).rejects.toThrow('妖火请求失败：HTTP 403');
+  });
+  it.each([
     ['', ''],
     [undefined, '淡定.gif']
   ])(

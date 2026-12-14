@@ -27,6 +27,7 @@ import {
 import type { useAccountCredentialController } from '../useAccountCredentialController';
 import { useWebViewDocumentMount } from './useWebViewDocumentMount';
 import type { CustomLoginController, LoginWebViewDocument } from '../useCustomLoginController';
+import { AccountVerificationPage, type VerificationBrowser } from './AccountVerificationPage';
 import { CleanAuthSubmitWebView } from './CleanAuthSubmitWebView';
 import { CustomLoginFormView } from './CustomLoginFormView';
 import { LoginCaptchaSheet } from './LoginCaptchaSheet';
@@ -36,6 +37,12 @@ import { TwoFactorStepView } from './TwoFactorStepView';
 import { hiddenBrowserStyles } from '../accountHostStyles';
 import { useLoginFormProbe } from './useLoginFormProbe';
 
+const accessChallengeActions = {
+  check: { subtitle: '验证后仅核对登录结果，不会重复提交。', actionLabel: '验证后核对登录' },
+  restart: { subtitle: '上次人机验证已提交，需返回登录重新验证。', actionLabel: '返回登录' },
+  submit: { subtitle: '上次人机验证尚未提交，过期后需重新验证。', actionLabel: '验证后继续登录' },
+  'two-factor': { subtitle: '请在返回后确认二步验证码仍然有效。', actionLabel: '返回二步验证' }
+};
 const SITE_TITLES: Record<CustomLoginSite, string> = {
   linuxdo: '登录 linux.do',
   nodeseek: '登录 NodeSeek',
@@ -90,7 +97,10 @@ function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
       width: '100%',
       maxWidth: 480
     },
+    confirmationAction: { minHeight: 48, justifyContent: 'center' },
+    resumeAction: { minHeight: 48, justifyContent: 'center', marginHorizontal: 16 },
     verificationHint: {
+      textAlign: 'center',
       color: theme.muted,
       fontFamily,
       ...textSizeStyle(fontSize(12), fontSize(18))
@@ -105,6 +115,7 @@ function WebViewMountTracker({ onMount, generation }: { onMount: () => () => voi
 
 type UnifiedLoginModalProps = {
   controller: CustomLoginController;
+  verificationBrowser?: VerificationBrowser;
   credentials: Pick<
     ReturnType<typeof useAccountCredentialController>,
     | 'handleCredentialLoginFormMessage'
@@ -118,6 +129,7 @@ type UnifiedLoginModalProps = {
 
 export function UnifiedLoginModal({
   controller,
+  verificationBrowser,
   credentials,
   activeDocumentRef,
   sessionSummary = ''
@@ -183,7 +195,7 @@ export function UnifiedLoginModal({
   };
 
   const fallbackState = state?.phase === 'legacy_webview' || state?.phase === 'github_oauth' ? state : null;
-  const keyboard = useAndroidModalKeyboard(visible && !fallbackState);
+  const keyboard = useAndroidModalKeyboard(visible && !fallbackState && phase !== 'access_challenge');
 
   // The verification sheet covers the form while its keyboard is dismissed.
   useEffect(() => {
@@ -251,11 +263,16 @@ export function UnifiedLoginModal({
         <View style={styles.centerContent} accessibilityLiveRegion="polite" testID="login-confirmation-pending">
           <Text style={styles.verificationHint}>{state.notice?.message || '登录已提交，当前账号待确认。'}</Text>
           <AppButton
+            style={styles.confirmationAction}
             label="重新核对当前账号"
             variant="primary"
             onPress={() => controller.onPendingConfirmation('retry-confirmation')}
           />
-          <AppButton label="重新登录" onPress={() => controller.onPendingConfirmation('restart-login')} />
+          <AppButton
+            style={styles.confirmationAction}
+            label="重新登录"
+            onPress={() => controller.onPendingConfirmation('restart-login')}
+          />
         </View>
       );
     if (state.phase === 'two_factor' || (state.phase === 'clean_submit_stage2' && state.submitKind === 'two-factor')) {
@@ -285,6 +302,7 @@ export function UnifiedLoginModal({
 
     return (
       <CustomLoginFormView
+        userAgent={verificationBrowser?.userAgent || undefined}
         state={state}
         form={controller}
         onInlineCaptchaMount={trackDocument('stage1', controller.inlineCaptchaNonce)}
@@ -320,7 +338,21 @@ export function UnifiedLoginModal({
       onRequestClose={() => dismissView('hardware-back')}
     >
       <SafeAreaProvider style={styles.modalSurface}>
-        {fallbackState ? (
+        {state.phase === 'access_challenge' ? (
+          <>
+            {!controller.webViewBlockMessage && (
+              <WebViewMountTracker onMount={trackDocument('legacy', legacyWebViewKey)} generation={legacyWebViewKey} />
+            )}
+            <AccountVerificationPage
+              target={state.site}
+              {...verificationBrowser}
+              {...accessChallengeActions[state.continuation.kind]}
+              onContinue={controller.onAccessChallengeContinue}
+              onClose={handleClose}
+              blockMessage={controller.webViewBlockMessage}
+            />
+          </>
+        ) : fallbackState ? (
           <LegacyLoginWebViewSurface
             state={fallbackState}
             sessionSummary={sessionSummary}
@@ -360,6 +392,7 @@ export function UnifiedLoginModal({
                   generation={legacyWebViewKey}
                 />
                 <WebView
+                  userAgent={verificationBrowser?.userAgent || undefined}
                   key={legacyWebViewKey}
                   ref={bindLegacyWebView}
                   testID="login-webview"
@@ -494,6 +527,7 @@ export function UnifiedLoginModal({
             </View>
             {captchaPopup && captchaAttempt ? (
               <LoginCaptchaSheet
+                userAgent={verificationBrowser?.userAgent || undefined}
                 key={captchaAttempt}
                 site={captchaPopup.site}
                 provider={captchaPopup.provider}
@@ -513,6 +547,7 @@ export function UnifiedLoginModal({
 
         {controller.stage2Request ? (
           <CleanAuthSubmitWebView
+            userAgent={verificationBrowser?.userAgent || undefined}
             key={`stage2:${controller.stage2Request.site}:${controller.stage2Request.attemptId}`}
             request={controller.stage2Request}
             canSubmit={controller.claimStage2Submission}
@@ -539,6 +574,7 @@ export function UnifiedLoginModal({
                 />
                 {resumeBrowserOtp ? (
                   <AppButton
+                    style={styles.resumeAction}
                     label="继续浏览器授权"
                     disabled={state.phase !== 'session_init' || state.challengeVisible === true}
                     onPress={controller.onContinueBrowserOtp}
@@ -548,6 +584,7 @@ export function UnifiedLoginModal({
             ) : null}
             <WebViewMountTracker onMount={trackDocument('sessionInit', sessionInitKey)} generation={sessionInitKey} />
             <WebView
+              userAgent={verificationBrowser?.userAgent || undefined}
               key={sessionInitKey}
               ref={bindSessionInitWebView}
               testID="linuxdo-session-init-webview"

@@ -41,7 +41,9 @@ import {
   Trash2
 } from 'lucide-react-native';
 import { sourceCatalog } from '@/domain/forum/sourceCatalog';
-import type { TopicCreationSource, TopicDraftAttachment } from '@/domain/forum/topicComposer';
+import { canonicalTopicUrl } from '@/domain/reader/readerData';
+import type { TopicComposerRouteRuntimeValue } from './TopicComposerRouteRuntime';
+import type { TopicDraftAttachment } from '@/domain/forum/topicComposer';
 import { validateTopicDraft, validateTopicEdit } from '@/domain/forum/topicComposer';
 import { createTopicComposerPanels, type TopicComposerPanel, type TopicPanelRequest } from './topicComposerPanels';
 import type { SiteSessionViewModels } from '@/domain/session/siteSessionState';
@@ -140,6 +142,8 @@ export function TopicComposerScreen({
   enabledSources,
   onBack,
   onOpenAccount,
+  onCheckAccount,
+  onOpenOriginal,
   onManageSources
 }: {
   active?: boolean;
@@ -149,7 +153,9 @@ export function TopicComposerScreen({
   sessions: SiteSessionViewModels;
   enabledSources: readonly string[];
   onBack: () => void;
-  onOpenAccount: (source: TopicCreationSource) => void;
+  onOpenAccount: TopicComposerRouteRuntimeValue['openAccount'];
+  onCheckAccount: TopicComposerRouteRuntimeValue['checkAccount'];
+  onOpenOriginal: (url: string) => void;
   onManageSources: () => void;
 }) {
   const { styles, theme } = useReaderThemeStyles(createTopicComposerStyles);
@@ -489,6 +495,12 @@ export function TopicComposerScreen({
     unresolved ||
     !c.session?.canWrite ||
     !c.enabled;
+  const checkingAccount = Boolean(
+    c.session?.isVerifying ||
+    c.session?.loggingOut ||
+    c.session?.status === 'verifying' ||
+    c.session?.status === 'authorizing'
+  );
   const renderDraftRecovery = () => {
     if (c.loading && (!draft || c.enabled)) return <LoadingState compact text="恢复草稿中" />;
     if (!c.enabled)
@@ -512,15 +524,36 @@ export function TopicComposerScreen({
           <AppButton label="重试保存并恢复" onPress={() => c.retryDraft()} disabled={c.busy} />
         </>
       );
-    const loggedIn = c.session?.isLoggedIn;
+    const { session, source } = c;
+    if (
+      source &&
+      session &&
+      (session.restoreFailed ||
+        session.logoutPending ||
+        (!session.currentUser && session.identityTrust === 'unknown' && (session.lastError || session.isVerifying)))
+    ) {
+      const label = session.restoreFailed ? '重试读取' : session.logoutPending ? '核对退出结果' : '核对账号';
+      return (
+        <>
+          <Text style={styles.text}>{session.summaryLabel}</Text>
+          <AppButton
+            label={session.isVerifying && !session.restoreFailed ? '核对中' : label}
+            disabled={checkingAccount}
+            onPress={() => onCheckAccount(source)}
+          />
+        </>
+      );
+    }
+    const loggedIn = session?.isLoggedIn;
     return (
       <>
         <Text style={styles.text}>{loggedIn ? '草稿暂时无法读取' : '登录后创建和恢复你的草稿'}</Text>
         <AppButton
           label={loggedIn ? '重试读取草稿' : '登录当前网站'}
+          disabled={!loggedIn && checkingAccount}
           onPress={() => {
             if (loggedIn) c.retryDraft();
-            else if (c.source) onOpenAccount(c.source);
+            else if (source) onOpenAccount(source);
           }}
         />
       </>
@@ -654,7 +687,12 @@ export function TopicComposerScreen({
                     <AppButton
                       label="到原站核对"
                       onPress={() => {
-                        if (c.source) onOpenAccount(c.source);
+                        if (!c.source || !hasPanelAccess()) return;
+                        onOpenOriginal(
+                          draft?.edit
+                            ? canonicalTopicUrl(draft.source, draft.edit.topicId)
+                            : sourceCatalog[c.source].baseUrl
+                        );
                       }}
                     />
                     <AppButton
@@ -685,7 +723,11 @@ export function TopicComposerScreen({
                       {!c.session?.canWrite ? (
                         <View style={styles.row}>
                           <Text style={styles.error}>请确认登录状态后发布</Text>
-                          <AppButton label="检测登录" onPress={() => onOpenAccount(draft.source)} />
+                          <AppButton
+                            label="检测登录"
+                            disabled={checkingAccount}
+                            onPress={panelAction(() => onCheckAccount(draft.source))}
+                          />
                         </View>
                       ) : null}
                       <ScrollView
@@ -726,8 +768,19 @@ export function TopicComposerScreen({
                       {c.contextError ? (
                         <View style={styles.row}>
                           <Text style={styles.error}>{c.contextError}</Text>
-                          {c.contextNeedsVerification ? (
-                            <AppButton label="验证登录" disabled={c.busy} onPress={() => onOpenAccount(draft.source)} />
+                          {c.contextAccountAction === 'login' ? (
+                            <AppButton label="去登录" disabled={c.busy} onPress={() => onOpenAccount(draft.source)} />
+                          ) : c.contextAccountAction === 'verification' ? (
+                            <AppButton
+                              label="去验证"
+                              disabled={c.busy}
+                              onPress={() =>
+                                onOpenAccount(draft.source, c.contextError, {
+                                  kind: 'website',
+                                  isCurrent: () => panelOwner.current.active && hasPanelAccess()
+                                })
+                              }
+                            />
                           ) : null}
                           <AppButton
                             label="重试加载规则"

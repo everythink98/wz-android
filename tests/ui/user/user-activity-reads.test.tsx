@@ -74,6 +74,7 @@ function setup(
             notify,
             readerData: createEmptyReaderData(),
             readGateway: gateway,
+            openLogin: jest.fn(),
             showLinuxDoVerification: jest.fn(() => undefined),
             showNodeSeekVerification,
             showYaohuoLogin: jest.fn(),
@@ -336,6 +337,7 @@ describe('NodeSeek profile error recovery', () => {
       account: {
         readGateway: fixture.gateway,
         reconcileAccountStatus: async () => undefined,
+        openLogin: jest.fn(),
         requestNodeSeekVerification: jest.fn(),
         sessionEpochs: initialForumSessionEpochs,
         showLinuxDoVerification: jest.fn(() => undefined),

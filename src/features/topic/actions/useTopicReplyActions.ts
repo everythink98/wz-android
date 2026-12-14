@@ -131,6 +131,7 @@ export function useTopicReplyActions({
   authenticatedFetcher,
   linuxDoUserAgent,
   requestAccountRecheck,
+  openLogin,
   showLinuxDoVerification,
   sessionEpochs,
   ensureWritableSession,
@@ -271,7 +272,7 @@ export function useTopicReplyActions({
             return;
           }
           if (isLoginRequiredError(error)) {
-            showLinuxDoVerification(errorMessage(error));
+            openLogin('linuxdo', errorMessage(error));
             return;
           }
           if (isRawUnauthorized(error) || errorRequiresAccountRecheck(error))
@@ -289,6 +290,7 @@ export function useTopicReplyActions({
       ownsActionVisit,
       linuxDoUserAgent,
       requestAccountRecheck,
+      openLogin,
       showLinuxDoVerification,
       ensureWritableSession,
       isWritableSessionTicketCurrent,

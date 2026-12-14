@@ -1,4 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { sessionSources } from '@/domain/forum/sourceCatalog';
 import type { UserIdentity } from '@/domain/forum/models';
 import { normalizeInitialAuthBaseline, type InitialAuthBaseline } from '@/domain/session/customLoginMachine';
 import type { AccountSessionSnapshot, SessionSite } from '@/domain/session/siteSessionState';
@@ -201,13 +202,16 @@ export function saveAccountSessionSnapshot(
   });
 }
 
-export function loadAccountSessionMigrationCompleted() {
+export function loadPendingAccountMigrations() {
   return operations.run(MIGRATION_STORAGE_KEY, async () => {
     const trace = beginDiagnosticTrace('session', 'load', { store: 'account-session-migration' });
     try {
-      const completed = (await readStoredAccountKey(MIGRATION_STORAGE_KEY)) === '1';
-      finishDiagnosticTrace(trace, 'success', { state: completed ? 'complete' : 'missing' });
-      return completed;
+      const marker = await readStoredAccountKey(MIGRATION_STORAGE_KEY);
+      // Older installs only recorded completion for the whole app.
+      const pending = marker?.startsWith('pending:') ? marker.slice('pending:'.length).split(',') : null;
+      const remaining = marker === '1' ? [] : sessionSources.filter((site) => !pending || pending.includes(site));
+      finishDiagnosticTrace(trace, 'success', { state: remaining.length ? 'missing' : 'complete' });
+      return remaining;
     } catch {
       finishDiagnosticTrace(trace, 'failure', { reason: 'storage_error' });
       throw new Error('本机账号迁移标记读取失败。');
@@ -215,11 +219,11 @@ export function loadAccountSessionMigrationCompleted() {
   });
 }
 
-export function markAccountSessionMigrationCompleted() {
+export function savePendingAccountMigrations(remaining: readonly SessionSite[]) {
   return operations.run(MIGRATION_STORAGE_KEY, async () => {
     const trace = beginDiagnosticTrace('session', 'save', { store: 'account-session-migration' });
     try {
-      await AsyncStorage.setItem(MIGRATION_STORAGE_KEY, '1');
+      await AsyncStorage.setItem(MIGRATION_STORAGE_KEY, remaining.length ? 'pending:' + remaining.join(',') : '1');
       finishDiagnosticTrace(trace, 'success', { state: 'persisted' });
     } catch (error) {
       finishDiagnosticTrace(trace, 'failure', { reason: 'storage_error' });

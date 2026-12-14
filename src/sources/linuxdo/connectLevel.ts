@@ -4,7 +4,8 @@ import { parseForumUserLink } from '@/domain/forum/links';
 import type { DiscourseLevelRequirement } from '@/domain/forum/discourseLevel';
 import { LINUXDO_BASE_URL } from './protocol';
 
-export const LINUXDO_CONNECT_HOME = 'https://connect.linux.do/';
+import { LINUXDO_CONNECT_HOME } from '@/domain/forum/sourceUrls';
+export { LINUXDO_CONNECT_HOME };
 
 export class ConnectLevelError extends Error {}
 

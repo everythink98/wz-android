@@ -29,12 +29,13 @@ export type TopicRouteRuntimeValue = {
     requestAccountRecheck: RequestAccountRecheck;
     readGateway: ReadGateway;
     reconcileAccountStatus: (source: SessionSource) => Promise<unknown>;
+    openLogin: (site: SessionSource, message?: string) => void;
     requestNodeSeekVerification: (message: string, recovery: ReadRecovery) => void;
     showLinuxDoVerification: (
       message?: string,
       request?: LinuxDoVerificationRequest
     ) => void | boolean | Promise<void | boolean>;
-    showYaohuoLogin: (message?: string) => void;
+    showYaohuoLogin: (message?: string, recovery?: ReadRecovery) => void;
   };
   appActive: boolean;
   contentWidth: number;

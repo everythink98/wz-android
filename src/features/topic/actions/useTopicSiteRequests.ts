@@ -71,9 +71,9 @@ export function useTopicSiteRequests(
   {
     getNodeSeekUserAgent,
     linuxDoUserAgent,
-    showLinuxDoVerification,
+    openLogin,
     notify
-  }: Pick<TopicActionsRuntime, 'getNodeSeekUserAgent' | 'linuxDoUserAgent' | 'showLinuxDoVerification' | 'notify'>,
+  }: Pick<TopicActionsRuntime, 'getNodeSeekUserAgent' | 'linuxDoUserAgent' | 'openLogin' | 'notify'>,
   {
     assertWritableTicket,
     authenticatedFetcher,
@@ -366,14 +366,14 @@ export function useTopicSiteRequests(
         const failure = siteActionFailure(error);
         if (isLoginRequiredError(error)) {
           const message = failure.message;
-          showLinuxDoVerification(message);
+          openLogin('linuxdo', message);
           throw new HandledMutationError(message, 'blocked', 'login_required');
         }
         if (!replyDelivery) notify(failure.message);
         throw failure;
       }
     },
-    [assertWritableTicket, authenticatedFetcher, linuxDoUserAgent, notify, setUnknownAction, showLinuxDoVerification]
+    [assertWritableTicket, authenticatedFetcher, linuxDoUserAgent, notify, setUnknownAction, openLogin]
   );
   return { runNodeSeekRequest, materializeNodeSeekPolls, runYaohuoRequest, runLinuxDoRequest };
 }

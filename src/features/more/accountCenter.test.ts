@@ -55,6 +55,14 @@ function nodeSeekProfile() {
 }
 
 describe('account center view', () => {
+  it('keeps the primary action unavailable during a check or authorization', () => {
+    const sessions = projectTestAccountSessions(createSiteSessionStates({}));
+    sessions.linuxdo.isVerifying = true;
+    sessions.nodeseek.status = 'authorizing';
+    const views = createSiteAccountViews(sessions, emptyCredentialSummaries());
+    expect(views[0].primaryCommand).toBeNull();
+    expect(views[1].primaryCommand).toBeNull();
+  });
   it('orders all sites and maps the primary action from session and credential state', () => {
     const credentials = emptyCredentialSummaries();
     credentials.nodeseek = { site: 'nodeseek', state: 'saved', hasCredential: true, protection: 'biometric' };
@@ -84,7 +92,7 @@ describe('account center view', () => {
       primaryCommand: { type: 'open-user', user: sessions.linuxdo.currentUser },
       primaryLabel: '查看我的主页'
     });
-    expect(views[2]).toMatchObject({ primaryCommand: { type: 'open-login', site: 'yaohuo' }, primaryLabel: '去验证' });
+    expect(views[2]).toMatchObject({ primaryCommand: { type: 'verify-site', site: 'yaohuo' }, primaryLabel: '去验证' });
     expect(accountCenterSummary(views)).toBe('待处理 2 · 已登录 1/3');
   });
 
@@ -173,7 +181,8 @@ describe('account center view', () => {
       identityTrust: 'unknown',
       identityLabel: 'alice',
       needsAttention: true,
-      primaryCommand: { type: 'open-user', user: sessions.nodeseek.currentUser },
+      primaryCommand: { type: 'check-site', site: 'nodeseek' },
+      primaryLabel: '核对账号',
       user: { id: '7' }
     });
     expect(accountCenterSummary(views)).toBe('待处理 1 · 已登录 0/3');

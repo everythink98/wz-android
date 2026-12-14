@@ -57,7 +57,7 @@ export function LoginCaptchaSheet({
   blockMessage,
   provider,
   ...captcha
-}: Pick<CaptchaOnlyWebViewProps, 'site' | 'nonce' | 'onToken' | 'onError' | 'onWebViewMount'> & {
+}: Pick<CaptchaOnlyWebViewProps, 'userAgent' | 'site' | 'nonce' | 'onToken' | 'onError' | 'onWebViewMount'> & {
   provider: PopupProvider;
   expanded: boolean;
   onExpandedChange: (expanded: boolean) => void;

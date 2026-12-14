@@ -939,13 +939,20 @@ describe('customLoginMachine explicit transitions & guards', () => {
     });
     expect(discourseOk.phase).toBe('session_init');
 
-    const redirectLegacy = reduceCustomLoginState(s2, {
-      type: 'stage2-redirect-legacy',
-      ...ids,
-      reason: 'cf-challenge',
-      message: '请过盾'
+    const challenge = reduceCustomLoginState(s2, { type: 'stage2-access-challenge', ...ids, writeSent: false });
+    expect(challenge.phase).toBe('access_challenge');
+    expect(reduceCustomLoginState(challenge, { type: 'check-after-challenge', ...ids })).toBe(challenge);
+    const returned = reduceCustomLoginState(challenge, {
+      type: 'legacy-webview-back-to-form',
+      sessionId: ids.sessionId
     });
-    expect(redirectLegacy.phase).toBe('legacy_webview');
+    expect(returned).toMatchObject({
+      phase: 'custom_form',
+      inlineCaptcha: null,
+      inlineCaptchaGeneration: genBeforeReject + 1
+    });
+    const sent = reduceCustomLoginState(s2, { type: 'stage2-access-challenge', ...ids, writeSent: true });
+    expect(reduceCustomLoginState(sent, { type: 'check-after-challenge', ...ids }).phase).toBe('verifying');
   });
 
   it('reopens browser OTP with a fresh attempt and supports switching to GitHub or cancelling', () => {

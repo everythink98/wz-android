@@ -23,7 +23,12 @@ import {
   type TopicEditContext,
   type TopicTagSearchResult
 } from '@/domain/forum/topicComposer';
-import { createSiteSessionViewModel, type SiteSessionViewModels } from '@/domain/session/siteSessionState';
+import {
+  createAccountSessionSnapshot,
+  createAccountSessionViewModel,
+  createSiteSessionViewModel,
+  type SiteSessionViewModels
+} from '@/domain/session/siteSessionState';
 import type { StructuredReplyComposer, StructuredReplyComposerHandle } from '@/ui/composer/StructuredReplyComposer';
 import type { ComposerSnapshot } from '@/domain/forum/structuredComposer';
 import type { ComposerHostMessage } from '@/ui/composer/structuredComposerBridge';
@@ -48,6 +53,7 @@ jest.mock('@/features/topic-composer/TopicComposerRouteRuntime', () => ({
     enabledSources: ['linuxdo', 'nodeseek', 'yaohuo'],
     sessions: mockRouteSessions(),
     appActive: (require('react') as typeof import('react')).useContext(mockComposerAppActive),
+    checkAccount: jest.fn(),
     openAccount: () => {}
   })
 }));
@@ -296,7 +302,7 @@ function controllerFor(draft: TopicDraft, overrides: Partial<Controller> = {}): 
     cancelAttachmentUpload: () => undefined,
     error: '',
     contextError: '',
-    contextNeedsVerification: false,
+    contextAccountAction: undefined,
     errors: {},
     saveStatus: '已保存',
     attempt: null,
@@ -339,7 +345,9 @@ function Harness({
   overrides = {},
   sessionModels = sessions,
   topInset = 24,
-  onOpenAccount = jest.fn()
+  onOpenAccount = jest.fn<ComponentProps<typeof TopicComposerScreen>['onOpenAccount']>(),
+  onCheckAccount = jest.fn(),
+  onOpenOriginal = jest.fn()
 }: {
   active?: boolean;
   editorEnabled?: boolean;
@@ -347,7 +355,9 @@ function Harness({
   overrides?: Partial<Controller>;
   sessionModels?: SiteSessionViewModels;
   topInset?: number;
-  onOpenAccount?: (source: TopicCreationSource) => void;
+  onOpenAccount?: ComponentProps<typeof TopicComposerScreen>['onOpenAccount'];
+  onCheckAccount?: (source: TopicCreationSource) => void;
+  onOpenOriginal?: (url: string) => void;
 }) {
   const [draft, setDraft] = useState(initialDraft);
   const stable = useRef(controllerFor(initialDraft));
@@ -367,6 +377,8 @@ function Harness({
         enabledSources={['linuxdo', 'nodeseek', 'yaohuo']}
         onBack={jest.fn()}
         onOpenAccount={onOpenAccount}
+        onCheckAccount={onCheckAccount}
+        onOpenOriginal={onOpenOriginal}
         onManageSources={jest.fn()}
       />
     </SafeAreaProvider>
@@ -545,8 +557,20 @@ describe('Create topic screen', () => {
     expect(view.getByRole('button', { name: '发布' })).toBeDisabled();
     expect(view.queryByText('上次发布结果尚未确认，请先到原站核对。')).toBeNull();
     expect(view.queryByText('已核对，未发布')).toBeNull();
-    await view.rerender(<Harness initialDraft={draft} overrides={{ busy: false, attempt }} />);
+    const onOpenOriginal = jest.fn();
+    const onOpenAccount = jest.fn<ComponentProps<typeof TopicComposerScreen>['onOpenAccount']>();
+    await view.rerender(
+      <Harness
+        initialDraft={draft}
+        overrides={{ busy: false, attempt }}
+        onOpenOriginal={onOpenOriginal}
+        onOpenAccount={onOpenAccount}
+      />
+    );
     expect(view.getByText('已核对，未发布')).toBeTruthy();
+    await press(view.getByRole('button', { name: '到原站核对' }));
+    expect(onOpenOriginal).toHaveBeenCalledWith('https://linux.do');
+    expect(onOpenAccount).not.toHaveBeenCalled();
   });
 
   it('shows local draft body, local save status, pending save notice and disabled submit when editing offline with an unknown receipt', async () => {
@@ -570,9 +594,13 @@ describe('Create topic screen', () => {
       status: 'unknown' as const,
       result: { status: 'unknown' as const, message: '提交结果未知，请先到原站核对，勿重复提交' }
     };
+    const onOpenOriginal = jest.fn();
+    const onOpenAccount = jest.fn<ComponentProps<typeof TopicComposerScreen>['onOpenAccount']>();
     const view = await render(
       <Harness
         initialDraft={draft}
+        onOpenAccount={onOpenAccount}
+        onOpenOriginal={onOpenOriginal}
         overrides={{
           editing: true,
           context: null,
@@ -587,7 +615,9 @@ describe('Create topic screen', () => {
     expect(view.getByText(/已恢复本机草稿/)).toBeTruthy();
     expect(view.queryByText(/已载入原站最新内容/)).toBeNull();
     expect(view.getByText('上次保存结果尚未确认，请先到原站核对。')).toBeTruthy();
-    expect(view.getByRole('button', { name: '到原站核对' })).toBeTruthy();
+    await press(view.getByRole('button', { name: '到原站核对' }));
+    expect(onOpenOriginal).toHaveBeenCalledWith('https://www.nodeseek.com/post-123-1');
+    expect(onOpenAccount).not.toHaveBeenCalled();
     expect(view.getByRole('button', { name: '已核对，未保存' })).toBeTruthy();
     expect(view.getByText('网络连接失败')).toBeTruthy();
     expect(view.getByRole('button', { name: '重试加载规则' })).toBeTruthy();
@@ -1806,29 +1836,96 @@ describe('Create topic screen', () => {
     expect(view.queryByLabelText('queued.png 缩略图')).toBeNull();
   });
 
-  it('offers explicit login verification after a rules challenge while preserving the editable draft', async () => {
-    const onOpenAccount = jest.fn();
-    const reloadContext = jest.fn();
+  it.each([
+    ['linuxdo', 'failed', '核对账号'],
+    ['nodeseek', 'checking', '核对中'],
+    ['yaohuo', 'anonymous', '登录当前网站'],
+    ['linuxdo', 'initial', '登录当前网站']
+  ] as const)('routes a draftless %s composer with %s identity to %s', async (source, state, label) => {
+    const onCheckAccount = jest.fn();
+    const onOpenAccount = jest.fn<ComponentProps<typeof TopicComposerScreen>['onOpenAccount']>();
+    const session = createAccountSessionViewModel({
+      ...createAccountSessionSnapshot(source),
+      identityTrust: state === 'anonymous' ? 'none' : 'unknown',
+      isVerifying: state === 'checking',
+      lastError: state === 'initial' || state === 'checking' ? undefined : '核对请求失败'
+    });
     const view = await render(
       <Harness
-        initialDraft={draftFor('linuxdo')}
+        initialDraft={draftFor(source)}
+        overrides={{ draft: null, session }}
+        sessionModels={{ ...sessions, [source]: session }}
         onOpenAccount={onOpenAccount}
-        overrides={{
-          context: null,
-          contextError: '请完成原站验证后重试',
-          contextNeedsVerification: true,
-          reloadContext
-        }}
+        onCheckAccount={onCheckAccount}
       />
     );
-    expect(onOpenAccount).not.toHaveBeenCalled();
-    expect(view.getByLabelText('帖子标题').props.value).toBe('草稿标题');
-    await press(view.getByText('验证登录'));
-    expect(onOpenAccount).toHaveBeenCalledWith('linuxdo');
-    await press(view.getByText('重试加载规则'));
-    expect(reloadContext).toHaveBeenCalledTimes(1);
-    expect(mockStructuredProps.readOnly).toBe(false);
+    await fireEvent.press(view.getByRole('button', { name: label }));
+    if (state === 'failed') expect(onCheckAccount).toHaveBeenCalledWith(source);
+    else expect(onCheckAccount).not.toHaveBeenCalled();
+    if (state === 'initial' || state === 'anonymous') expect(onOpenAccount).toHaveBeenCalledWith(source);
+    else expect(onOpenAccount).not.toHaveBeenCalled();
   });
+
+  it.each(['unknown', 'restore', 'checking', 'logout'] as const)(
+    'checks only the draft account for an unwritable %s session',
+    async (state) => {
+      const onOpenAccount = jest.fn<ComponentProps<typeof TopicComposerScreen>['onOpenAccount']>();
+      const onCheckAccount = jest.fn();
+      const session = {
+        ...sessions.yaohuo,
+        canWrite: false,
+        identityTrust: 'unknown' as const,
+        isVerifying: state === 'checking',
+        ...(state === 'restore' ? { restoreFailed: true as const } : {}),
+        ...(state === 'logout' ? { loggingOut: true as const } : {})
+      };
+      const view = await render(
+        <Harness
+          initialDraft={draftFor('yaohuo')}
+          overrides={{ session }}
+          onOpenAccount={onOpenAccount}
+          onCheckAccount={onCheckAccount}
+        />
+      );
+      await fireEvent.press(view.getByText('检测登录'));
+      expect(onOpenAccount).not.toHaveBeenCalled();
+      if (state === 'checking' || state === 'logout') expect(onCheckAccount).not.toHaveBeenCalled();
+      else expect(onCheckAccount).toHaveBeenCalledWith('yaohuo');
+    }
+  );
+
+  it.each(['login', 'verification'] as const)(
+    'offers %s after a rules failure while preserving the editable draft',
+    async (action) => {
+      const onOpenAccount = jest.fn<ComponentProps<typeof TopicComposerScreen>['onOpenAccount']>();
+      const reloadContext = jest.fn();
+      const view = await render(
+        <Harness
+          initialDraft={draftFor('linuxdo')}
+          onOpenAccount={onOpenAccount}
+          overrides={{
+            context: null,
+            contextError: action === 'login' ? '登录已过期' : '请完成原站验证后重试',
+            contextAccountAction: action,
+            reloadContext
+          }}
+        />
+      );
+      expect(onOpenAccount).not.toHaveBeenCalled();
+      expect(view.getByLabelText('帖子标题').props.value).toBe('草稿标题');
+      await press(view.getByText(action === 'login' ? '去登录' : '去验证'));
+      if (action === 'login') expect(onOpenAccount).toHaveBeenCalledWith('linuxdo');
+      else
+        expect(onOpenAccount).toHaveBeenCalledWith(
+          'linuxdo',
+          '请完成原站验证后重试',
+          expect.objectContaining({ kind: 'website', isCurrent: expect.any(Function) })
+        );
+      await press(view.getByText('重试加载规则'));
+      expect(reloadContext).toHaveBeenCalledTimes(1);
+      expect(mockStructuredProps.readOnly).toBe(false);
+    }
+  );
 
   it.each(['linuxdo', 'nodeseek'] as const)(
     'keeps a pending %s WebView snapshot alive while concealing the old account draft during recovery',

@@ -173,6 +173,7 @@ function Harness({
         })
       ),
       linuxDoUserAgent: () => 'safe-agent',
+      openLogin: noop,
       showLinuxDoVerification,
       ensureNodeImageApiKey: async () => null,
       ensureWritableSession: async (source) => ({ source, identityKey: `${source}:7`, sessionEpoch: 0 }),

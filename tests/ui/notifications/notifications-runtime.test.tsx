@@ -1,4 +1,6 @@
-import { linuxDoWebViewMessage } from '../../helpers/linuxDoWebViewMessage';
+import { jest as mockJest } from '@jest/globals';
+import { reportLinuxDoWebLogin } from '../reportLinuxDoWebLogin';
+import { createLoginWebViewFixture } from '../account/loginWebViewFixture';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { projectTestAccountSessions } from '../../helpers/accountSessions';
 import React from 'react';
@@ -21,6 +23,7 @@ import {
   type NotificationOperationOutcome
 } from '@/features/notifications/useNotificationsRuntime';
 import { useAccountRuntime } from '@/features/account/useAccountRuntime';
+import { createAccountSurfaceOpener } from '@/features/account/openAccountSurface';
 import { NotificationDetailRoute } from '@/features/notifications/NotificationDetailRoute';
 import {
   NotificationRouteRuntimeProvider,
@@ -73,13 +76,20 @@ jest.mock('react-native-safe-area-context', () => ({
   ...jest.requireActual<typeof import('react-native-safe-area-context')>('react-native-safe-area-context'),
   useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 })
 }));
+const mockLoginWebViews = createLoginWebViewFixture();
 jest.mock('react-native-webview', () => {
   const ReactModule = require('react') as typeof React;
   const { View } = require('react-native') as typeof import('react-native');
   return {
     WebView: ReactModule.forwardRef(function MockWebView(props: Record<string, unknown>, ref) {
-      ReactModule.useImperativeHandle(ref, () => ({ stopLoading: jest.fn(), injectJavaScript: jest.fn() }), []);
-      return ReactModule.createElement(View, { ...props, testID: 'notification-login-webview' });
+      const testID = String(props.testID || 'notification-login-webview');
+      const injectJavaScript = ReactModule.useMemo(() => mockJest.fn(), []);
+      ReactModule.useImperativeHandle(ref, () => ({ stopLoading: jest.fn(), injectJavaScript }), [injectJavaScript]);
+      ReactModule.useLayoutEffect(
+        () => mockLoginWebViews.mount(testID, { props, injectJavaScript }),
+        [testID, props, injectJavaScript]
+      );
+      return ReactModule.createElement(View, { ...props, testID });
     })
   };
 });
@@ -461,8 +471,8 @@ describe('notification runtime', () => {
         contentWidth: 360,
         notify,
         reconcileAccountStatus: account.read.reconcileAccountStatus,
-        openAccountSurface: async (_source, message, recovery) => {
-          await account.hosts.showLinuxDoVerification(message, recovery);
+        openAccountSurface: async (source, message, recovery) => {
+          await createAccountSurfaceOpener(account)(source, message, recovery);
         },
         composer: {
           ensureNodeImageApiKey: account.write.ensureNodeImageApiKey,
@@ -520,23 +530,17 @@ describe('notification runtime', () => {
         await waitFor(() => expect(committedAccount.read.accountSessionViewModels.linuxdo.lastError).toBeTruthy());
       await waitFor(() => expect(view.getByText('去登录')).toBeTruthy());
       await fireEvent.press(view.getByText('去登录'));
-      await waitFor(() => expect(view.getByTestId('notification-login-webview')).toBeTruthy());
-      expect(committedAccount.hosts.linuxDoVerificationVisible).toBe(true);
+      expect(await view.findByTestId('custom-login-account-input')).toBeTruthy();
+      expect(view.queryByText('检测登录')).toBeNull();
+      expect(committedAccount.hosts.surfaces.linuxdo).toBe(true);
+      const finishLogin = await mockLoginWebViews.submitFixtureCredentials('linuxdo', view, 'alice');
       expect(fetcher.mock.calls.filter(([url]) => url.includes('/t/201'))).toHaveLength(1);
       restored = true;
-      await fireEvent(
-        view.getByTestId('notification-login-webview'),
-        'message',
-        linuxDoWebViewMessage('https://linux.do', {
-          documentKey: 'https://linux.do/latest:1234',
-          userAgent: 'Saved fixture browser UA',
-          status: 'logged-in',
-          hasChallengeMarker: false,
-          hasSessionInitialization: true
-        })
-      );
-      await fireEvent.press(view.getByText('检测登录'));
-      await waitFor(() => expect(committedAccount.hosts.linuxDoVerificationVisible).toBe(false));
+      await finishLogin({ outcome: 'discourse-session', userId: '7', username: 'alice' });
+      const initialization = 'linuxdo-session-init-webview';
+      const page = await view.findByTestId(initialization, { includeHiddenElements: true });
+      await reportLinuxDoWebLogin(page, mockLoginWebViews.views.get(initialization)!.injectJavaScript.mock.calls);
+      await waitFor(() => expect(committedAccount.hosts.surfaces.linuxdo).toBe(false));
       await waitFor(() => expect(view.getByText('恢复后的正文')).toBeTruthy());
       expect(fetcher.mock.calls.every(([, init]) => !init?.method || init.method === 'GET')).toBe(true);
     } finally {

@@ -19,6 +19,8 @@ import { NetworkSettingsRoute } from '@/features/more/NetworkSettingsRoute';
 import { NodeSeekCreditsRoute } from '@/features/more/NodeSeekCreditsRoute';
 import { LinuxDoCreditRoute } from '@/features/more/LinuxDoCreditRoute';
 import { NotificationsRoute } from '@/features/notifications/NotificationRoute';
+import { NotificationRouteRuntimeProvider } from '@/features/notifications/NotificationRouteRuntime';
+import { NavigationContainer } from '@react-navigation/native';
 import { SearchRoute } from '@/features/search/SearchRoute';
 import type { ReadGateway } from '@/sources/readGateway';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
@@ -225,7 +227,7 @@ jest.mock('@/features/account/useAccountRuntime', () => ({
         requestNodeSeekVerification: jest.fn(),
         showLinuxDoVerification: mockShowLinuxDoVerification,
         showYaohuoLogin: jest.fn(),
-        surfaces: { linuxdo: {}, nodeseek: {}, yaohuo: {} }
+        surfaces: { linuxdo: false, linuxdoCredit: false, nodeseek: false, yaohuo: false }
       },
       read: {
         accountIdentityPending: false,
@@ -478,6 +480,67 @@ describe('app runtime startup', () => {
     await waitFor(() => expect(hook.result.current.routes!.moreRouteRuntime.account).not.toBe(original.account));
     expect(hook.result.current.routes!.moreRouteRuntime.account.read.sessions.linuxdo.status).toBe('expired');
     await hook.unmount();
+  });
+
+  it.each([
+    ['linuxdo', 'notifications', '登录 linux.do'],
+    ['nodeseek', 'notifications', '登录 NodeSeek'],
+    ['yaohuo', 'notifications', '登录 妖火'],
+    ['linuxdo', 'composer', '登录 linux.do'],
+    ['nodeseek', 'composer', '登录 NodeSeek'],
+    ['yaohuo', 'composer', '登录 妖火']
+  ] as const)('opens the native %s login from %s', async (site, entry, title) => {
+    mockActualAccount = true;
+    mockActualNotifications = entry === 'notifications';
+    mockInitialForegroundReady = true;
+    mockNetworkReady = true;
+    mockReaderData = createEmptyReaderData();
+    mockReaderData.settings.contentSources = mockReaderData.settings.contentSources.map((item) => ({
+      ...item,
+      enabled: item.source === site
+    }));
+    await AsyncStorage.setItem('account-session.migration.v1', '1');
+    await saveAccountSessionSnapshot({ ...createAccountSessionSnapshot(site), identityTrust: 'none' });
+    const storage = jest.spyOn(SecureStore, 'getItemAsync').mockResolvedValue(null);
+    let runtime!: ReturnType<typeof useAppRuntime>;
+    const navigation = { navigate: jest.fn(), setParams: jest.fn(), isFocused: () => true };
+    function Harness() {
+      runtime = useAppRuntime();
+      return (
+        <>
+          {entry === 'notifications' && runtime.routes ? (
+            <NotificationRouteRuntimeProvider value={runtime.routes.notificationRouteRuntime}>
+              <NavigationContainer>
+                <NotificationsRoute
+                  navigation={navigation as never}
+                  route={{ key: 'notifications', name: 'notifications', params: { source: site } }}
+                />
+              </NavigationContainer>
+            </NotificationRouteRuntimeProvider>
+          ) : null}
+          {runtime.accountHost}
+        </>
+      );
+    }
+    const view = await render(<Harness />, { wrapper: QueryTestWrapper });
+    try {
+      await waitFor(() => expect(runtime.routes).not.toBeNull());
+      if (entry === 'notifications') {
+        await fireEvent.press(await view.findByRole('button', { name: /^去登录 / }));
+      } else {
+        await act(async () => {
+          await runtime.routes!.topicComposerRouteRuntime.openAccount(site);
+        });
+      }
+      expect(await view.findByTestId('custom-login-account-input')).toBeTruthy();
+      expect(view.getByText(title)).toBeTruthy();
+      expect(view.queryByText('检测登录')).toBeNull();
+    } finally {
+      await view.unmount();
+      storage.mockRestore();
+      await AsyncStorage.removeItem(`account-session.v1.${site}`);
+      await AsyncStorage.removeItem('account-session.migration.v1');
+    }
   });
 
   it('loads foreground NodeSeek unread counts and notifications after native security responses recover in the shared browser', async () => {

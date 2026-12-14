@@ -15,6 +15,8 @@ import {
 } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
 
+const INITIALIZATION_INCOMPLETE = '网站登录初始化尚未完成，请重新打开登录页后检测登录。';
+
 function loginCookies(header: string) {
   return header
     .split(';')
@@ -28,6 +30,7 @@ export async function readLinuxDoAccountStatus({
   readManagedCookieHeader,
   signal,
   foreground,
+  requireInitialization,
   userAgent
 }: {
   fetcher: Fetcher;
@@ -35,6 +38,7 @@ export async function readLinuxDoAccountStatus({
   signal: AbortSignal;
   userAgent: string;
   foreground?: boolean;
+  requireInitialization?: boolean;
 }): Promise<AccountStatusObservation> {
   const trace = beginDiagnosticTrace('session', 'refresh', { source: 'linuxdo' });
   const readHeader = async () => {
@@ -52,6 +56,9 @@ export async function readLinuxDoAccountStatus({
     });
     let currentUser: UserIdentity | null = null;
     for (let attempt = 0; ; attempt++) {
+      // No login cookie can mean the website has already signed out. Let the identity read decide.
+      const names = requireInitialization ? summarizeLinuxDoCookieHeader(header).names : undefined;
+      if (names?.includes('_t') && !names.includes('_rt')) throw new Error(INITIALIZATION_INCOMPLETE);
       try {
         currentUser = await getCurrentUserIdentity({
           source: 'linuxdo',
@@ -61,6 +68,7 @@ export async function readLinuxDoAccountStatus({
           signal
         });
         if (signal.aborted) throw new Error(REQUEST_CANCELED_MESSAGE);
+        if (currentUser && names && !names.includes('_t')) throw new Error(INITIALIZATION_INCOMPLETE);
         finishDiagnosticTrace(trace, 'success', {
           source: 'linuxdo',
           state: 'confirmed',

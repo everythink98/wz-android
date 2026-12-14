@@ -26,6 +26,7 @@ export type SearchGroup = {
 
 type RemoteSearchAction =
   | { type: 'yaohuo-login'; message: string }
+  | { type: 'yaohuo-verification'; message: string }
   | { type: 'nodeseek-verification'; message: string }
   | { type: 'linuxdo-verification'; message: string };
 

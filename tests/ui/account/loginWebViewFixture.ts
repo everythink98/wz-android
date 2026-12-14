@@ -1,4 +1,7 @@
 import type { jest } from '@jest/globals';
+import { act, fireEvent, type render } from '@testing-library/react-native';
+import { LOGIN_FORM_ADAPTERS } from '@/domain/session/loginFormAdapters';
+import type { SessionSite } from '@/domain/session/siteSessionState';
 
 type MockWebViewRecord = {
   props: Record<string, unknown>;
@@ -50,5 +53,40 @@ export function createLoginWebViewFixture() {
     return JSON.parse(match[1]) as string;
   }
 
-  return { views, mount, emitWebViewMessage, extractStage1Nonce, extractStage2AttemptId };
+  async function submitFixtureCredentials(
+    site: SessionSite,
+    view: Awaited<ReturnType<typeof render>>,
+    account: string
+  ) {
+    const origin = new URL(LOGIN_FORM_ADAPTERS[site].loginUrl).origin;
+    await fireEvent.changeText(await view.findByTestId('custom-login-account-input'), account);
+    await fireEvent.changeText(view.getByTestId('custom-login-secret-input'), 'fixture');
+    if (site === 'linuxdo') await fireEvent.press(view.getByTestId('custom-login-submit-button'));
+    const widget = site === 'linuxdo' ? 'popup-stage1-webview-hcaptcha' : 'inline-turnstile-webview';
+    const nonce = extractStage1Nonce(widget);
+    await act(async () =>
+      emitWebViewMessage(widget, origin, {
+        type: 'stage1-token',
+        site,
+        provider: site === 'linuxdo' ? 'hcaptcha' : 'turnstile',
+        nonce,
+        token: 'fixture',
+        obtainedAt: Date.now()
+      })
+    );
+    if (site !== 'linuxdo') await fireEvent.press(view.getByTestId('custom-login-submit-button'));
+    const attemptId = extractStage2AttemptId();
+    return async (result: Record<string, unknown>) =>
+      act(async () =>
+        emitWebViewMessage('stage2-clean-submit-webview', origin, {
+          type: 'stage2-result',
+          site,
+          attemptId,
+          writeSent: true,
+          ...result
+        })
+      );
+  }
+
+  return { views, mount, emitWebViewMessage, extractStage1Nonce, extractStage2AttemptId, submitFixtureCredentials };
 }

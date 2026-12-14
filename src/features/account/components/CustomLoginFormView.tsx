@@ -203,10 +203,12 @@ type LoginForm = Pick<
 export function CustomLoginFormView({
   state,
   form,
+  userAgent,
   onInlineCaptchaMount
 }: {
   state: CustomLoginState;
   form: LoginForm;
+  userAgent?: string;
   onInlineCaptchaMount?: () => () => void;
 }) {
   const { webViewBlockMessage, browserOtpBlockMessage, inlineCaptchaNonce, accountValue, secretValue } = form;
@@ -493,6 +495,7 @@ export function CustomLoginFormView({
             <View style={styles.inlineCaptchaSlot} onLayout={handleInlineSlotLayout} testID="inline-turnstile-slot">
               {form.shouldMountInlineStage1 && !webViewBlockMessage ? (
                 <CaptchaOnlyWebView
+                  userAgent={userAgent}
                   key={`${state.site}:turnstile:${state.inlineCaptchaGeneration}:${inlineCaptchaNonce}`}
                   site={state.site}
                   provider="turnstile"

@@ -4,7 +4,7 @@ import { afterEach } from '@jest/globals';
 import { act, render, renderHook as renderNativeHook, waitFor } from '@testing-library/react-native';
 import { actAndWait } from '../../helpers/actAndWait';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { onlineManager } from '@tanstack/react-query';
+import { focusManager, onlineManager } from '@tanstack/react-query';
 import { useFeedController } from '@/features/feed/useFeedController';
 import { useVerificationController, type LinuxDoRecoveryPanel } from '@/features/account/useVerificationController';
 import * as cloudflareEgressDiagnostics from '@/platform/network/cloudflareEgressDiagnostics';
@@ -98,7 +98,7 @@ function aggregateReadPlanScope(
   ).cacheScope;
 }
 
-function feedTopic<S extends 'nodeseek' | 'linuxdo' | 'v2ex'>(
+function feedTopic<S extends Source>(
   source: S,
   id: string,
   title: string,
@@ -109,7 +109,9 @@ function feedTopic<S extends 'nodeseek' | 'linuxdo' | 'v2ex'>(
       ? `https://www.nodeseek.com/post-${id}-1`
       : source === 'v2ex'
         ? `https://www.v2ex.com/t/${id}`
-        : `https://linux.do/t/${id}`;
+        : source === 'yaohuo'
+          ? `https://www.yaohuo.me/bbs-${id}.html`
+          : `https://linux.do/t/${id}`;
   return { source, id, title, url, author: 'alice', createdAt: '2026-07-20T00:00:00.000Z', replyCount: 0, ...details };
 }
 
@@ -171,7 +173,11 @@ function useFeedRuntime({
       )
   } as ReadGateway;
   const catalog = useForumCatalogRuntime({
-    active: (catalogActive ?? active) && !linuxDoVerificationActive,
+    active:
+      (catalogActive ?? active) &&
+      !linuxDoVerificationActive &&
+      !options.nodeSeekVerificationActive &&
+      !options.yaohuoVerificationActive,
     deferSecondary: deferSecondaryCatalogs,
     enabledFeedSources: sourceProjection.enabledSources,
     readGateway,
@@ -1542,6 +1548,227 @@ describe('Feed controller sessions', () => {
 
     await actAndWait(() => Promise.resolve());
     expect(showNodeSeekVerification).not.toHaveBeenCalled();
+  });
+
+  it.each(['nodeseek', 'yaohuo'] as const)(
+    'resumes the %s list and directory together for each challenge order',
+    async (site) => {
+      for (const order of ['cached-directory', 'list-first', 'together'] as const) {
+        const present = jest.fn<void, [message?: string, recovery?: ReadRecovery]>();
+        const category: Category = { source: site, id: '7', name: '版块' };
+        const topic = feedTopic(site, '7', '主题');
+        const second = Promise.withResolvers<void>();
+        let visible = false;
+        let verified = false;
+        const load = jest.fn(async (kind: 'categories' | 'feed') => {
+          if ((kind === 'categories' && order === 'list-first') || (kind === 'feed' && order === 'cached-directory'))
+            await second.promise;
+          if (!verified) throw Object.assign(new Error('网站验证'), { reason: 'cloudflare' });
+        });
+        const gateway = feedGateway({
+          getCategories: async ({ source }) => {
+            if (source !== site) return { items: [] };
+            await load('categories');
+            return { items: [category] };
+          },
+          getFeed: async ({ source }) => {
+            if (source !== site) return lastTopicPage([]);
+            await load('feed');
+            return lastTopicPage([topic]);
+          }
+        });
+        const hook = await renderHook(() =>
+          useFeedRuntime({
+            readGateway: gateway,
+            catalogActive: order === 'cached-directory',
+            showYaohuoLogin: present,
+            showNodeSeekVerification: present,
+            yaohuoVerificationActive: site === 'yaohuo' && visible,
+            nodeSeekVerificationActive: site === 'nodeseek' && visible
+          })
+        );
+        try {
+          if (order === 'cached-directory') await waitFor(() => expect(load).toHaveBeenCalledWith('categories'));
+          await switchFeedSource(hook, site);
+          await waitFor(() => expect(present).toHaveBeenCalledTimes(1));
+          const recovery = present.mock.calls[0][1]!;
+          visible = true;
+          await hook.rerender(undefined);
+          await act(async () => second.resolve());
+          await waitFor(() => expect(hook.result.current.feedOutcomeKind).toBe('auth'));
+          expect(load).toHaveBeenCalledTimes(2);
+          verified = true;
+          await act(async () => expect(await recovery.resume()).toBe('completed'));
+          visible = false;
+          await hook.rerender(undefined);
+          expect(load.mock.calls.map(([op]) => op).sort()).toEqual(['categories', 'categories', 'feed', 'feed']);
+          await waitFor(() => expect(hook.result.current.activeFeedState.items).toEqual([topic]));
+          expect(hook.result.current.categories).toContainEqual(category);
+          expect(present).toHaveBeenCalledTimes(1);
+        } finally {
+          second.resolve();
+          await hook.unmount();
+        }
+      }
+    }
+  );
+
+  it.each(['switch', 'rejected'] as const)('stops a dual challenge before the second read on %s', async (scenario) => {
+    const present = jest.fn<void, [message?: string, recovery?: ReadRecovery]>();
+    const delayed = Promise.withResolvers<void>();
+    const read = jest.fn(async () => {
+      if (read.mock.calls.length === 3) {
+        await delayed.promise;
+        if (scenario === 'switch') return;
+      }
+      throw Object.assign(new Error('网站验证'), { reason: 'cloudflare' });
+    });
+    const gateway = feedGateway({
+      getCategories: async ({ source }) => {
+        if (source === 'nodeseek') await read();
+        return { items: [] };
+      },
+      getFeed: async ({ source }) => {
+        if (source === 'nodeseek') await read();
+        return lastTopicPage([]);
+      }
+    });
+    const hook = await renderHook(() =>
+      useFeedRuntime({ readGateway: gateway, catalogActive: false, showNodeSeekVerification: present })
+    );
+    try {
+      await switchFeedSource(hook, 'nodeseek');
+      await waitFor(() => expect(present).toHaveBeenCalledTimes(1));
+      expect(read).toHaveBeenCalledTimes(2);
+      const recovery = present.mock.calls[0][1]!;
+      let resumed!: ReturnType<ReadRecovery['resume']>;
+      await act(async () => {
+        resumed = recovery.resume();
+      });
+      expect(read).toHaveBeenCalledTimes(3);
+      if (scenario === 'switch') await switchFeedSource(hook, 'v2ex');
+      await act(async () => {
+        delayed.resolve();
+        expect(await resumed).toBe(scenario === 'switch' ? 'stale' : 'verification-required');
+      });
+      expect(read).toHaveBeenCalledTimes(3);
+      expect(present).toHaveBeenCalledTimes(1);
+    } finally {
+      delayed.resolve();
+      await hook.unmount();
+    }
+  });
+
+  it.each(['cancel', 'continue', 'challenged', 'refresh-challenged'] as const)(
+    'scopes Yaohuo category verification to the failed read on %s',
+    async (action) => {
+      let visible = false;
+      const showYaohuoLogin = jest.fn<void, [message?: string, recovery?: ReadRecovery]>();
+      const category = { source: 'yaohuo' as const, id: 'life', name: '生活' };
+      const read = jest.fn(async () => {
+        if (
+          read.mock.calls.length === 1 ||
+          action === 'challenged' ||
+          (action === 'refresh-challenged' && read.mock.calls.length === 2)
+        )
+          throw Object.assign(new Error('网站验证'), { reason: 'cloudflare' });
+        return { items: [category], errors: {} };
+      });
+      const gateway = feedGateway({
+        getCategories: async ({ source }) => (source === 'yaohuo' ? read() : { items: [] })
+      });
+      const hook = await renderHook(() =>
+        useFeedRuntime({
+          showYaohuoLogin,
+          catalogActive: action !== 'continue',
+          readGateway: gateway,
+          yaohuoVerificationActive: visible
+        })
+      );
+      await switchFeedSource(hook, 'yaohuo');
+      await waitFor(() => expect(showYaohuoLogin).toHaveBeenCalledTimes(1));
+      const recovery = showYaohuoLogin.mock.calls[0][1]!;
+      expect(recovery.queryKey.slice(0, 3)).toEqual(['forum', 'yaohuo', 'categories']);
+      visible = true;
+      await hook.rerender(undefined);
+      await act(async () => {
+        onlineManager.setOnline(false);
+        onlineManager.setOnline(true);
+      });
+      expect(read).toHaveBeenCalledTimes(1);
+      visible = false;
+      await hook.rerender(undefined);
+      const canceled = action === 'cancel' || action === 'refresh-challenged';
+      if (!canceled) {
+        await act(async () => {
+          expect(await recovery.resume()).toBe(action === 'continue' ? 'completed' : 'verification-required');
+        });
+      }
+      expect(read).toHaveBeenCalledTimes(canceled ? 1 : 2);
+      expect(showYaohuoLogin).toHaveBeenCalledTimes(1);
+      if (canceled) {
+        await actAndWait(() => hook.result.current.refreshFeed());
+        expect(read).toHaveBeenCalledTimes(2);
+        if (action === 'cancel') {
+          await waitFor(() => expect(hook.result.current.categories).toContainEqual(category));
+          expect(showYaohuoLogin).toHaveBeenCalledTimes(1);
+        } else {
+          await waitFor(() => expect(showYaohuoLogin).toHaveBeenCalledTimes(2));
+          await act(async () => expect(await showYaohuoLogin.mock.calls[1][1]!.resume()).toBe('completed'));
+          expect(read).toHaveBeenCalledTimes(3);
+        }
+      }
+      await switchFeedSource(hook, 'linuxdo');
+      expect(await recovery.resume()).toBe('stale');
+    }
+  );
+
+  it('skips the background Feed refresh when Yaohuo verification is visible', async () => {
+    const getFeed = jest.fn(async () => lastTopicPage([]));
+    let visible = false;
+    const hook = await renderHook(() =>
+      useFeedRuntime({ readGateway: feedGateway({ getFeed }), yaohuoVerificationActive: visible, isAtTop: () => true })
+    );
+    await waitFor(() => expect(getFeed).toHaveBeenCalledTimes(1));
+    const now = jest.spyOn(Date, 'now');
+    try {
+      for (const challenge of [true, false]) {
+        visible = challenge;
+        await hook.rerender(undefined);
+        await act(async () => {
+          focusManager.setFocused(false);
+        });
+        now.mockReturnValue(Date.now() + 31 * 60_000);
+        await act(async () => {
+          focusManager.setFocused(true);
+        });
+        expect(getFeed).toHaveBeenCalledTimes(challenge ? 1 : 2);
+      }
+    } finally {
+      now.mockRestore();
+      focusManager.setFocused(undefined);
+    }
+  });
+
+  it('offers a scoped Yaohuo Feed read after a website challenge', async () => {
+    const showYaohuoLogin = jest.fn<void, [message?: string, recovery?: ReadRecovery]>();
+    const read = jest
+      .fn()
+      .mockRejectedValueOnce(Object.assign(new Error('网站验证'), { reason: 'cloudflare' }))
+      .mockResolvedValue(lastTopicPage([]));
+    const gateway = feedGateway({ getFeed: async ({ source }) => (source === 'yaohuo' ? read() : lastTopicPage([])) });
+    const hook = await renderHook(() => useFeedRuntime({ showYaohuoLogin, readGateway: gateway }));
+    await switchFeedSource(hook, 'yaohuo');
+    await waitFor(() => expect(showYaohuoLogin).toHaveBeenCalledTimes(1));
+    const recovery = showYaohuoLogin.mock.calls[0][1]!;
+    expect(recovery).toBeDefined();
+    await act(async () => {
+      expect(await recovery.resume()).toBe('completed');
+    });
+    expect(read).toHaveBeenCalledTimes(2);
+    await switchFeedSource(hook, 'linuxdo');
+    expect(await recovery.resume()).toBe('stale');
+    expect(read).toHaveBeenCalledTimes(2);
   });
 
   it('opens Yaohuo login once per explicit Feed intent', async () => {

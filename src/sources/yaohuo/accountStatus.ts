@@ -18,6 +18,7 @@ import {
 } from '@/platform/diagnostics/diagnostics';
 import { normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
 import { checkYaohuoLoginDirect, fetchYaohuoHtml } from './reader';
+import { yaohuoLoginRequiredError } from './sessionParser';
 import { parseYaohuoProfileFields } from './userParser';
 import { parseYaohuoListDocument } from './feedParser';
 import { YAOHUO_BASE_URL, yaohuoUserProfileActivityUrl } from './protocol';
@@ -71,6 +72,7 @@ export async function readYaohuoAccountStatus({
     markDiagnosticStage(trace, 'credential', { source: 'yaohuo', hasCredential: Boolean(cookieHeader) });
     const check = await checkYaohuoLoginDirect({ yaohuoFetcher: diagnosticFetcher, signal });
     const expired = 'reason' in check && check.reason === 'expired';
+    if (check.reason === 'verification') throw yaohuoLoginRequiredError('verification');
     if (!check.ok && !expired) throw new Error(check.message || '妖火登录状态暂时无法确认。');
     if (expired) {
       if (signal.aborted) throw new Error(REQUEST_CANCELED_MESSAGE);

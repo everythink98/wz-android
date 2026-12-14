@@ -24,6 +24,7 @@ export type AccountStatusObservation = {
 };
 
 export type AccountSessionSnapshot = SiteSessionState & {
+  restoreFailed?: true;
   identityTrust: IdentityTrust;
   handoffPending?: true;
   logoutPending?: true;
@@ -40,6 +41,8 @@ export type SiteSessionViewModel = {
   isLoggedIn: boolean;
   isVerifying: boolean;
   canWrite: boolean;
+  loggingOut?: true;
+  restoreFailed?: true;
   logoutPending?: true;
   identityTrust: IdentityTrust;
   currentUser?: UserIdentity;
@@ -111,6 +114,7 @@ export function accountSessionAccess(snapshot: AccountSessionSnapshot) {
   const identityKey = accountSessionIdentityKey(snapshot);
   const authenticated = identityKey !== `${snapshot.site}:anonymous`;
   const identityTrust =
+    snapshot.restoreFailed ||
     snapshot.handoffPending ||
     snapshot.logoutPending ||
     (snapshot.identityTrust === 'confirmed' && !authenticated) ||
@@ -350,7 +354,10 @@ export function createSiteSessionViewModel(state: SiteSessionState): SiteSession
 }
 
 export function createAccountSessionViewModel(snapshot: AccountSessionSnapshot): SiteSessionViewModel {
-  return sessionViewModel(snapshot, accountSessionAccess(snapshot), snapshot.logoutPending);
+  const view = sessionViewModel(snapshot, accountSessionAccess(snapshot), snapshot.logoutPending);
+  return snapshot.restoreFailed
+    ? { ...view, restoreFailed: true, summaryLabel: snapshot.isVerifying ? '正在读取本地账号' : '本地账号读取失败' }
+    : view;
 }
 
 export function nodeSeekUserIdForSession(state: SiteSessionViewModel) {

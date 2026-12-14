@@ -93,6 +93,74 @@ afterEach(() => {
 
 describe('Original-site logout requests', () => {
   it.each([
+    [403, '<title>NodeSeek | security check</title>', true],
+    [403, '<script src="/cdn-cgi/challenge-platform/foo"></script>', true],
+    [403, '<div class="cf-turnstile"></div>', true],
+    [403, '<h1>Forbidden</h1>', false],
+    [200, '<form>Login<div class="cf-turnstile"></div></form>', false],
+    [200, '<p>Home</p><script src="/cdn-cgi/challenge-platform/foo"></script>', false]
+  ] as const)('identifies headerless NodeSeek challenges for HTTP %s %s', async (status, body, challenge) => {
+    for (const script of [
+      buildSiteLogoutScript('nodeseek', 'blocked', 'sample'),
+      buildNodeSeekCredentialSubmitScript('blocked', 'sample', 'sample', 'fixture')
+    ]) {
+      const sandbox = createBrowserSandbox(getCustomLoginSiteOrigin('nodeseek'));
+      sandbox.fetchMock.mockResolvedValueOnce(new Response(body, { status, headers: { 'Content-Type': 'text/html' } }));
+      runInNewContext(script, sandbox.context);
+      await sandbox.waitForPost();
+      const result = JSON.parse(sandbox.postMessage.mock.calls[0][0]);
+      expect(result.reason === 'cf-challenge').toBe(challenge);
+      expect(result.writeSent).toBe(true);
+    }
+  });
+
+  it.each(['linuxdo', 'nodeseek', 'yaohuo'] as const)(
+    'reports a challenge separately from ordinary failures for %s logout',
+    async (site) => {
+      for (const [status, challenge] of [
+        [403, true],
+        [429, true],
+        [403, false],
+        [429, false]
+      ] as const) {
+        const sandbox = createBrowserSandbox(getCustomLoginSiteOrigin(site));
+        sandbox.fetchMock.mockResolvedValueOnce(
+          new Response('', { status, headers: challenge ? { 'cf-mitigated': 'challenge' } : {} })
+        );
+        runInNewContext(buildSiteLogoutScript(site, 'denial', 'fixture'), sandbox.context);
+        await sandbox.waitForPost();
+        expect(parseStage2BridgeMessage(sandbox.postMessage.mock.calls[0][0], site, 'denial')).toMatchObject({
+          status,
+          writeSent: site === 'nodeseek',
+          reason: challenge ? 'cf-challenge' : status === 429 ? 'rate-limited' : 'http-error'
+        });
+        expect(sandbox.fetchMock).toHaveBeenCalledTimes(1);
+      }
+    }
+  );
+
+  it.each(['nodeseek', 'yaohuo'] as const)('separates a CF challenge from a plain 403 for %s login', async (site) => {
+    for (const challenge of [false, true]) {
+      const sandbox = createBrowserSandbox(getCustomLoginSiteOrigin(site));
+      sandbox.fetchMock.mockResolvedValueOnce(
+        new Response('', { status: 403, headers: challenge ? { 'cf-mitigated': 'challenge' } : {} })
+      );
+      const script =
+        site === 'nodeseek'
+          ? buildNodeSeekCredentialSubmitScript('blocked', 'sample', 'sample', 'fixture')
+          : buildYaohuoCredentialSubmitScript('blocked', 'sample', 'sample', 'cloudflare', {
+              provider: 'turnstile',
+              token: 'fixture',
+              obtainedAt: 1
+            });
+      runInNewContext(script, sandbox.context);
+      await sandbox.waitForPost();
+      const result = JSON.parse(sandbox.postMessage.mock.calls[0][0]);
+      expect(result.reason === 'cf-challenge').toBe(challenge);
+      if (!challenge) expect(result.outcome).not.toBe('redirect-legacy');
+    }
+  });
+  it.each([
     ['{"redirect_url":"/"}', 'application/json', false, true],
     ['{}', 'application/json', false, false],
     ['{"redirect_url":"/","errors":["denied"]}', 'application/json', false, false],
@@ -117,6 +185,27 @@ describe('Original-site logout requests', () => {
         status: 200,
         receipt: recognized ? 'discourse-logout' : undefined
       });
+    }
+  );
+
+  it.each(['csrf', 'captcha', 'session'] as const)(
+    'records exactly which LinuxDo step was challenged at %s',
+    async (step) => {
+      const sandbox = createBrowserSandbox(getCustomLoginSiteOrigin('linuxdo'));
+      if (step !== 'csrf') sandbox.fetchMock.mockResolvedValueOnce(Response.json({ csrf: 'fixture' }));
+      if (step === 'session') sandbox.fetchMock.mockResolvedValueOnce(Response.json({ success: true }));
+      sandbox.fetchMock.mockResolvedValueOnce(
+        new Response('<html></html>', {
+          status: step === 'captcha' ? 200 : 403,
+          headers: { 'cf-mitigated': 'challenge' }
+        })
+      );
+      runInNewContext(buildLinuxDoCredentialSubmitScript('cf-step', 'fixture', 'fixture', 'fixture'), sandbox.context);
+      await sandbox.waitForPost();
+      const result = parseStage2BridgeMessage(sandbox.postMessage.mock.calls[0][0], 'linuxdo', 'cf-step');
+      expect(result).toMatchObject({ reason: 'cf-challenge', writeSent: step === 'session' });
+      expect(result && 'captchaUnused' in result && result.captchaUnused === true).toBe(step === 'csrf');
+      expect(sandbox.fetchMock).toHaveBeenCalledTimes(step === 'csrf' ? 1 : step === 'captcha' ? 2 : 3);
     }
   );
 
@@ -160,11 +249,15 @@ describe('Original-site logout requests', () => {
         })
       );
       expect(sandbox.fetchMock.mock.calls[0][1]).not.toHaveProperty('body');
-      expect(parseStage2BridgeMessage(sandbox.postMessage.mock.calls[0][0], 'nodeseek', 'logout-1')).toMatchObject({
-        outcome: 'logout-submit',
-        writeSent: true,
-        receipt: recognized ? 'nodeseek-response' : undefined
-      });
+      expect(parseStage2BridgeMessage(sandbox.postMessage.mock.calls[0][0], 'nodeseek', 'logout-1')).toMatchObject(
+        challenge
+          ? { outcome: 'uncertain', reason: 'cf-challenge', writeSent: true }
+          : {
+              outcome: 'logout-submit',
+              writeSent: true,
+              receipt: recognized ? 'nodeseek-response' : undefined
+            }
+      );
     }
   );
 

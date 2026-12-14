@@ -218,10 +218,27 @@ describe('Yaohuo topic creation', () => {
     }
   });
 
+  it.each([
+    ['captcha', 200, '<title>访问验证</title>', 'verification'],
+    ['cloudflare', 503, '', 'cloudflare'],
+    ['login page', 200, '请先登录网站', 'expired']
+  ] as const)('keeps the Yaohuo posting rule failure reason for %s', async (_, status, html, reason) => {
+    const fetcher = vi.fn(
+      async () =>
+        new Response(html, { status, headers: reason === 'cloudflare' ? { 'cf-mitigated': 'challenge' } : {} })
+    );
+    await expect(loadYaohuoTopicCreationContext({ fetcher, userAgent: 'test' })).rejects.toMatchObject({
+      source: 'yaohuo',
+      reason
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
   it('stops before dispatch when the form read requires verification', async () => {
     const fetcher = vi.fn(async () => new Response('<title>访问验证</title>'));
     await expect(createYaohuoTopic({ input: input(), fetcher, userAgent: 'test' })).rejects.toMatchObject({
-      loginRequired: true
+      loginRequired: true,
+      reason: 'verification'
     });
     expect(fetcher).toHaveBeenCalledTimes(1);
   });

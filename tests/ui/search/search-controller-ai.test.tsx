@@ -1269,6 +1269,26 @@ describe('linux.do AI search controller', () => {
     await waitFor(() => expect(showLogin).toHaveBeenCalledTimes(2));
   });
 
+  it('recovers the original Yaohuo Search query after verification', async () => {
+    const showYaohuoLogin = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
+    const searchTopics = jest
+      .fn<ReadGateway['searchTopics']>()
+      .mockRejectedValueOnce(Object.assign(new Error('验证'), { reason: 'cloudflare' }))
+      .mockResolvedValue(lastTopicPage([]));
+    const hook = await renderSearchController(createGateway({ searchTopics }), {
+      showYaohuoLogin,
+      sessionViewModels: loggedInYaohuoSessions
+    });
+    await runSearch(hook, { query: 'test', source: 'yaohuo' });
+    await waitFor(() => expect(showYaohuoLogin).toHaveBeenCalledTimes(1));
+    const recovery = showYaohuoLogin.mock.calls[0][1]!;
+    expect(recovery).toBeDefined();
+    await act(async () => {
+      expect(await recovery.resume()).toBe('completed');
+    });
+    expect(searchTopics).toHaveBeenCalledTimes(2);
+  });
+
   it('deduplicates pending Yaohuo retries and rearms login after submission or success', async () => {
     const showYaohuoLogin = jest.fn<(message?: string) => void>();
     const pending = Promise.withResolvers<SearchResponse>();

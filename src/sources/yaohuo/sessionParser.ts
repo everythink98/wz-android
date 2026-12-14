@@ -1,3 +1,4 @@
+import { isCloudflareChallengeResponse } from '@/platform/network/cloudflareChallenge';
 import type { HTMLElement } from 'node-html-parser';
 import type { UserIdentity } from '@/domain/forum/models';
 import { elementText, isRecord, parseHtml, textContentFromHtml } from '@/domain/forum/html';
@@ -52,7 +53,7 @@ export function yaohuoLoginRequiredError(reason = 'expired') {
     reason === 'missing_cookie'
       ? '请先登录妖火'
       : reason === 'verification'
-        ? '妖火需要完成访问验证，请在登录页完成验证后重试'
+        ? '妖火需要完成访问验证，请验证后重试'
         : '妖火登录已失效，请重新登录'
   );
   Object.assign(error, {
@@ -71,6 +72,23 @@ export function ensureYaohuoHtmlLoggedIn(html: string, responseUrl = '') {
   }
 }
 
+export function checkYaohuoChallenge(response: Response, body: string) {
+  // A successful sign-in document may contain an ordinary Turnstile widget.
+  if (
+    isCloudflareChallengeResponse({
+      status: response.status,
+      headers: response.headers,
+      bodyText: response.ok ? undefined : body
+    })
+  ) {
+    throw Object.assign(new Error('妖火需要完成网站验证'), {
+      source: 'yaohuo',
+      reason: 'cloudflare',
+      status: response.status
+    });
+  }
+}
+
 export async function readYaohuoJsonResponse(
   response: Response,
   url: string,
@@ -79,6 +97,7 @@ export async function readYaohuoJsonResponse(
   const responseUrl = requireYaohuoRequestUrl(response.url || url);
   if (isYaohuoLoginRedirect(response, url)) throw yaohuoLoginRequiredError();
   const body = await response.text();
+  checkYaohuoChallenge(response, body);
   let data: unknown;
   try {
     data = JSON.parse(body);
@@ -162,7 +181,7 @@ export function checkYaohuoLoginHtml(html: string, url?: string) {
     loginUrl: YAOHUO_LOGIN_URL,
     message: loginRequired
       ? loginReason === 'verification'
-        ? '妖火需要完成访问验证，请在登录页完成验证后重试'
+        ? '妖火需要完成访问验证，请验证后重试'
         : '妖火登录已失效，请重新登录。'
       : currentUser
         ? undefined

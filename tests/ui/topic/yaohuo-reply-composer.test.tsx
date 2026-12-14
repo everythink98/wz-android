@@ -210,7 +210,7 @@ describe('Yaohuo reply composer', () => {
     expect(onUploadImage).toHaveBeenLastCalledWith({ start: 14, end: 14 });
   });
 
-  it('accepts the parent echo of local typing while waiting for the keyboard', async () => {
+  it('accepts parent and input echoes of local typing while waiting for the keyboard', async () => {
     const keyboard = Promise.withResolvers<void>();
     const onUploadImage = jest.fn();
     const onContentChange = jest.fn<(value: string) => void>();
@@ -229,6 +229,7 @@ describe('Yaohuo reply composer', () => {
     await fireEvent(input, 'selectionChange', { nativeEvent: { selection: { start: 1, end: 1 } } });
     await fireEvent.press(view.getByLabelText('图片'));
     await view.rerender(composer('前后'));
+    await fireEvent.changeText(input, '前后');
     await act(async () => keyboard.resolve());
     expect(onUploadImage).toHaveBeenCalledWith({ start: 1, end: 1 });
     expect(onContentChange).toHaveBeenLastCalledWith('前后');
@@ -333,6 +334,30 @@ describe('Yaohuo reply composer', () => {
   });
   beforeEach(() => {
     jest.clearAllMocks();
+  });
+
+  it('enables and disables Send with the visible text before the portal echoes it', async () => {
+    const onSubmit = jest.fn();
+    const composer = (content: string) => (
+      <YaohuoReplyComposer
+        actionBusy={false}
+        content={content}
+        onContentChange={jest.fn(() => undefined)}
+        onSubmit={onSubmit}
+      />
+    );
+    const view = await render(composer(''));
+    const input = view.getByLabelText('私信回复内容');
+    const send = () => view.getByLabelText('发送回复');
+    await fireEvent.changeText(input, '刚粘贴的文字');
+    expect(send().props.accessibilityState.disabled).toBe(false);
+    await fireEvent.press(send());
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    await view.rerender(composer('刚粘贴的文字'));
+    await fireEvent.changeText(input, '  ');
+    expect(send().props.accessibilityState.disabled).toBe(true);
+    await fireEvent.press(send());
+    expect(onSubmit).toHaveBeenCalledTimes(1);
   });
 
   it('keeps typing current before the parent echoes it through the portal', async () => {

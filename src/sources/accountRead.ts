@@ -12,6 +12,7 @@ export function readAccountStatus(
   {
     fetcher,
     linuxDoUserAgent,
+    requireLinuxDoInitialization,
     nodeSeekUserAgent,
     readManagedCookieHeader,
     signal,
@@ -20,6 +21,7 @@ export function readAccountStatus(
   }: {
     fetcher: Fetcher;
     linuxDoUserAgent: string;
+    requireLinuxDoInitialization?: boolean;
     nodeSeekUserAgent: string;
     readManagedCookieHeader: (exactUrl: string) => Promise<ManagedCookieReadResult>;
     signal: AbortSignal;
@@ -38,7 +40,14 @@ export function readAccountStatus(
           source,
           fetcher,
           (scopedFetcher) =>
-            readStatus({ fetcher: scopedFetcher, readManagedCookieHeader, signal, foreground, userAgent }),
+            readStatus({
+              fetcher: scopedFetcher,
+              readManagedCookieHeader,
+              signal,
+              foreground,
+              userAgent,
+              ...(linuxDo && requireLinuxDoInitialization && { requireInitialization: true })
+            }),
           () => !signal.aborted
         );
       }

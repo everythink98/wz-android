@@ -67,6 +67,7 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
     isRouteFocused,
     sessionEpochs,
     linuxDoUserAgent,
+    openLogin,
     showLinuxDoVerification,
     ensureWritableSession,
     fetcher,
@@ -584,7 +585,7 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
               )
                 throw error;
               const message = errorMessage(error);
-              if (isLoginRequiredError(error)) showLinuxDoVerification(message);
+              if (isLoginRequiredError(error)) openLogin('linuxdo', message);
               else notify(message);
               throw new HandledMutationError(message, 'failure', normalizeDiagnosticReason(error));
             }
@@ -608,7 +609,7 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
       policyScopeRef,
       queryClient,
       refreshWholeTopicRef,
-      showLinuxDoVerification,
+      openLogin,
       policies
     ]
   );

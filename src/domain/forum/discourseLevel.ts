@@ -60,6 +60,7 @@ export function formatDiscourseLevelHeading({
 
 export type LinuxDoLevelProfile = DiscourseLevelProfile & {
   connectError?: string;
+  connectVerificationRequired?: true;
   connectAccountVerified?: boolean;
 };
 
@@ -69,6 +70,7 @@ export function withoutConnectProgress(profile: LinuxDoLevelProfile, connectErro
     source: 'summary',
     estimate: false,
     connectAccountVerified: undefined,
+    connectVerificationRequired: undefined,
     requirements: [],
     achievedCount: 0,
     totalCount: 0,

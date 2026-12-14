@@ -403,6 +403,86 @@ describe('account status queries', () => {
     ).toHaveLength(1);
   });
 
+  it('does not let a delayed Cookie read probe the account opened by a newer login', async () => {
+    const cookie = Promise.withResolvers<string>();
+    const readNodeSeekCookieHeader = jest.fn(() => cookie.promise);
+    const { hook } = await renderStatusController({
+      enabledSources: ['linuxdo'],
+      enabledSourcesReady: true,
+      readNodeSeekCookieHeader
+    });
+    try {
+      await waitFor(() => expect(hook.result.current.hydrated).toBe(true));
+      await hook.rerender({ renderedEnabledSources: ['linuxdo', 'nodeseek'] });
+      await waitFor(() => expect(readNodeSeekCookieHeader).toHaveBeenCalledTimes(1));
+      await act(async () => hook.result.current.beginAccountIdentityCheck('nodeseek', 9));
+      await act(async () => cookie.resolve('session=candidate'));
+      await waitFor(async () =>
+        expect(await accountSessionStore.loadPendingAccountMigrations()).not.toContain('nodeseek')
+      );
+      expect(mockGetCurrentUser).not.toHaveBeenCalled();
+      expect(hook.result.current.accountSessionViewModels.nodeseek.isVerifying).toBe(true);
+    } finally {
+      cookie.resolve('');
+      await hook.unmount();
+    }
+  });
+
+  it('migrates a disabled site only on its first enable, including after restart', async () => {
+    const readNodeSeekCookieHeader = jest.fn(async () => undefined);
+    const options = { enabledSourcesReady: true, readNodeSeekCookieHeader };
+    const first = await renderStatusController({ ...options, enabledSources: ['linuxdo'] });
+    await waitFor(() => expect(first.hook.result.current.hydrated).toBe(true));
+    expect(readNodeSeekCookieHeader).not.toHaveBeenCalled();
+    await first.hook.unmount();
+    const { hook } = await renderStatusController({ ...options, enabledSources: ['linuxdo'] });
+    try {
+      await waitFor(() => expect(hook.result.current.hydrated).toBe(true));
+      expect(mockReadLinuxDoCookieHeader).toHaveBeenCalledTimes(1);
+      expect(readNodeSeekCookieHeader).not.toHaveBeenCalled();
+      await hook.rerender({ renderedEnabledSources: ['linuxdo', 'nodeseek'] });
+      await waitFor(() => expect(readNodeSeekCookieHeader).toHaveBeenCalledTimes(1));
+      await hook.rerender({ renderedEnabledSources: ['linuxdo'] });
+      await hook.rerender({ renderedEnabledSources: ['linuxdo', 'nodeseek'] });
+      expect(readNodeSeekCookieHeader).toHaveBeenCalledTimes(1);
+      expect(mockReadLinuxDoCookieHeader).toHaveBeenCalledTimes(1);
+    } finally {
+      await hook.unmount();
+    }
+  });
+
+  it('keeps a recovered site eligible while another site is still migrating', async () => {
+    const read = AsyncStorage.getItem.bind(AsyncStorage);
+    let failing = true;
+    const reader = jest
+      .spyOn(AsyncStorage, 'getItem')
+      .mockImplementation((key) =>
+        key === 'account-session.v1.nodeseek' && failing ? Promise.reject(new Error('unavailable')) : read(key)
+      );
+    const pending = Promise.withResolvers<string | undefined>();
+    mockReadLinuxDoCookieHeader.mockReturnValueOnce(pending.promise);
+    const readNodeSeekCookieHeader = jest.fn(async () => undefined);
+    const { hook } = await renderStatusController({
+      enabledSources: ['linuxdo', 'nodeseek'],
+      enabledSourcesReady: true,
+      readNodeSeekCookieHeader
+    });
+    try {
+      await waitFor(() => expect(mockReadLinuxDoCookieHeader).toHaveBeenCalled());
+      expect(hook.result.current.hydrated).toBe(false);
+      await waitFor(() => expect(hook.result.current.accountSessionViewModels.nodeseek.restoreFailed).toBe(true));
+      failing = false;
+      await act(async () => hook.result.current.retryStoredSite('nodeseek'));
+      await act(async () => pending.resolve(undefined));
+      await waitFor(() => expect(hook.result.current.hydrated).toBe(true));
+      await waitFor(() => expect(readNodeSeekCookieHeader).toHaveBeenCalledTimes(1));
+    } finally {
+      pending.resolve(undefined);
+      await hook.unmount();
+      reader.mockRestore();
+    }
+  });
+
   it('probes only migration candidates and marks the one-time migration complete', async () => {
     mockGetCurrentUser.mockResolvedValue(nodeSeekUser);
     const readNodeSeekCookieHeader = jest.fn(async () => 'session=candidate');
@@ -414,7 +494,7 @@ describe('account status queries', () => {
 
     await waitFor(() => expect(first.hook.result.current.hydrated).toBe(true));
     expect(mockGetCurrentUser).toHaveBeenCalledTimes(1);
-    expect(await AsyncStorage.getItem('account-session.migration.v1')).toBe('1');
+    expect(await accountSessionStore.loadPendingAccountMigrations()).not.toContain('nodeseek');
     expect(await AsyncStorage.getItem('account-session.v1.nodeseek')).toContain('"state":"authenticated"');
   });
 
@@ -450,7 +530,7 @@ describe('account status queries', () => {
 
       expect(hook.result.current.hydrated).toBe(true);
       expect(hook.result.current.statusBusy).toBe(false);
-      expect(await AsyncStorage.getItem('account-session.migration.v1')).toBe('1');
+      expect(await accountSessionStore.loadPendingAccountMigrations()).not.toContain('nodeseek');
       expect(
         diagnosticEvents.filter((event) => event.operation === 'account-migration' && event.phase === 'finish')
       ).toEqual([expect.objectContaining({ outcome: 'partial', reason: 'timeout' })]);
@@ -491,7 +571,7 @@ describe('account status queries', () => {
 
       expect(hook.result.current.hydrated).toBe(true);
       expect(hook.result.current.statusBusy).toBe(false);
-      expect(await AsyncStorage.getItem('account-session.migration.v1')).toBe('1');
+      expect(await accountSessionStore.loadPendingAccountMigrations()).not.toContain('nodeseek');
       await act(async () => pending.resolve('session=late'));
       expect(mockGetCurrentUser).not.toHaveBeenCalled();
     } finally {
@@ -566,7 +646,7 @@ describe('account status queries', () => {
 
   it('finishes hydration with diagnostic partial when the migration marker cannot be saved', async () => {
     jest.spyOn(AsyncStorage, 'setItem').mockRejectedValueOnce(new Error('PRIVATE_MIGRATION_STORAGE'));
-    const { hook } = await renderStatusController({ enabledSources: [], enabledSourcesReady: true });
+    const { hook } = await renderStatusController({ enabledSources: ['nodeseek'], enabledSourcesReady: true });
     await waitFor(() => expect(hook.result.current.hydrated).toBe(true));
     expect(mockGetCurrentUser).not.toHaveBeenCalled();
     expect(
@@ -631,10 +711,9 @@ describe('account status queries', () => {
   });
 
   it('ignores a restore loader rejection after its owner unmounts', async () => {
-    const loading = Promise.withResolvers<boolean>();
-    jest
-      .spyOn(accountSessionStore, 'loadAccountSessionMigrationCompleted')
-      .mockImplementationOnce(() => loading.promise);
+    const loading =
+      Promise.withResolvers<Awaited<ReturnType<typeof accountSessionStore.loadPendingAccountMigrations>>>();
+    jest.spyOn(accountSessionStore, 'loadPendingAccountMigrations').mockImplementationOnce(() => loading.promise);
     const { hook, notify } = await renderStatusController({ enabledSources: ['nodeseek'] });
     await hook.unmount();
 
@@ -655,10 +734,9 @@ describe('account status queries', () => {
 
   it('ignores a retired restore loader rejection after the fresh StrictMode owner hydrates', async () => {
     await AsyncStorage.setItem('account-session.migration.v1', '1');
-    const loading = Promise.withResolvers<boolean>();
-    jest
-      .spyOn(accountSessionStore, 'loadAccountSessionMigrationCompleted')
-      .mockImplementationOnce(() => loading.promise);
+    const loading =
+      Promise.withResolvers<Awaited<ReturnType<typeof accountSessionStore.loadPendingAccountMigrations>>>();
+    jest.spyOn(accountSessionStore, 'loadPendingAccountMigrations').mockImplementationOnce(() => loading.promise);
     const { latest, mount, notify, root } = createStrictRestoreHarness();
     try {
       await mount();
@@ -678,7 +756,7 @@ describe('account status queries', () => {
       expect(notify).not.toHaveBeenCalled();
       expect(mockGetCurrentUser).not.toHaveBeenCalled();
     } finally {
-      loading.resolve(true);
+      loading.resolve([]);
       await act(async () => root.unmount());
     }
   });
@@ -698,7 +776,9 @@ describe('account status queries', () => {
     await act(async () => {
       cookie.resolve(undefined);
     });
-    await waitFor(async () => expect(await AsyncStorage.getItem('account-session.migration.v1')).toBe('1'));
+    await waitFor(async () =>
+      expect(await accountSessionStore.loadPendingAccountMigrations()).not.toContain('nodeseek')
+    );
 
     expect(hook.result.current.hydrated).toBe(true);
     expect(readCookie).toHaveBeenCalledTimes(1);

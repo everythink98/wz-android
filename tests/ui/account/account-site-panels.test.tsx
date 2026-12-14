@@ -1211,7 +1211,7 @@ describe('Account site panels', () => {
     await act(() =>
       mockLoginWebViewProps.onHttpError({ nativeEvent: { url: 'https://linux.do/latest', statusCode: 429 } })
     );
-    expect(props.onSetLinuxDoWebViewError).toHaveBeenCalledWith(expect.stringContaining('429'), 1, 5);
+    expect(props.onSetLinuxDoWebViewError).toHaveBeenCalledWith(expect.stringContaining('429'), 1, 5, 429);
     expect(view.getByLabelText('检测并继续')).toBeTruthy();
 
     jest.mocked(props.onSetLinuxDoWebViewError).mockClear();

@@ -237,6 +237,22 @@ describe('linux.do level profile', () => {
     }
   );
 
+  it('keeps Connect verification actionable after both reads are challenged without losing activity', async () => {
+    const blocked = () => new Response('', { status: 403, headers: { 'cf-mitigated': 'challenge' } });
+    const webViewFetcher = vi.fn<Fetcher>(async () => blocked());
+    const fetcher = createLinuxDoWebViewFallbackFetcher({
+      defaultFetcher: async (url) => (url === CONNECT_HOME ? blocked() : forumSummary()),
+      webViewFetcher
+    });
+    const profile = await getLinuxDoLevelProfile({ fetcher, expectedUsername: 'alice' });
+    expect(webViewFetcher).toHaveBeenCalledOnce();
+    expect(profile).toMatchObject({
+      connectVerificationRequired: true,
+      activity: { daysVisited: 119 },
+      requirements: []
+    });
+  });
+
   it('uses the existing managed WebView fallback if a Connect GET receives a direct challenge', async () => {
     const defaultFetcher = vi.fn<Fetcher>(async (url) =>
       url === CONNECT_HOME

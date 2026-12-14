@@ -6,10 +6,10 @@ import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import {
   claimPendingLinuxDoOtpAuth,
   clearPendingLinuxDoOtpAuthIfMatch,
-  loadAccountSessionMigrationCompleted,
+  loadPendingAccountMigrations,
   loadAccountSessionSnapshot,
   loadPendingLinuxDoOtpAuth,
-  markAccountSessionMigrationCompleted,
+  savePendingAccountMigrations,
   markAccountSessionHandoffPending,
   PENDING_LINUXDO_OTP_AUTH_TTL_MS,
   saveAccountSessionSnapshot,
@@ -247,12 +247,13 @@ describe('account session store', () => {
     expect(asyncStorage.__store.get('account-session.v1.nodeseek')).toBe('{bad json');
   });
 
-  it('exposes one global migration marker without per-source recovery state', async () => {
-    await expect(loadAccountSessionMigrationCompleted()).resolves.toBe(false);
-
-    await markAccountSessionMigrationCompleted();
-
-    await expect(loadAccountSessionMigrationCompleted()).resolves.toBe(true);
+  it('keeps unfinished sites in a single marker and honors legacy completion', async () => {
+    expect((await loadPendingAccountMigrations()).sort()).toEqual(['linuxdo', 'nodeseek', 'yaohuo']);
+    await savePendingAccountMigrations(['yaohuo']);
+    await expect(loadPendingAccountMigrations()).resolves.toEqual(['yaohuo']);
+    await savePendingAccountMigrations([]);
+    expect(asyncStorage.__store.get('account-session.migration.v1')).toBe('1');
+    await expect(loadPendingAccountMigrations()).resolves.toEqual([]);
     expect([...asyncStorage.__store.keys()]).toEqual(['account-session.migration.v1']);
   });
 });

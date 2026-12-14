@@ -463,6 +463,7 @@ describe('Topic Route external links', () => {
         username="reader"
         blockMessage=""
         onClose={jest.fn()}
+        getUserAgent={() => 'Forum browser'}
         beginAuthorization={beginAuthorization}
       />
     );
@@ -481,6 +482,9 @@ describe('Topic Route external links', () => {
     expect(beginAuthorization).toHaveBeenCalledTimes(1);
     expect(view.queryByTestId('linuxdo-packet-page', { includeHiddenElements: true })).toBeNull();
     await act(async () => preparation.resolve());
+    expect(view.getByTestId('linuxdo-packet-page', { includeHiddenElements: true }).props.userAgent).toBe(
+      'Forum browser'
+    );
     const navigate = view.getByTestId('linuxdo-packet-page', { includeHiddenElements: true }).props
       .onShouldStartLoadWithRequest;
     await act(async () =>

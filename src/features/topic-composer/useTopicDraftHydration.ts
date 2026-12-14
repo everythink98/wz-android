@@ -1,4 +1,5 @@
 import { captureTopicDraftInput } from '@/domain/forum/topicDraftSchema';
+import { sameDraftItems } from '@/domain/forum/structuredComposer';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   applyTopicEditReceipt,
@@ -17,7 +18,7 @@ import { verifyTopicDraftAttachments } from '@/platform/media/topicDraftAttachme
 import { errorMessage } from '@/platform/network/errors';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
-import { isUnresolvedSubmission, restoredSubmission, sameDraftItems } from './topicDraftState';
+import { isUnresolvedSubmission, restoredSubmission } from './topicDraftState';
 import type { TopicDraftBodySource } from './useTopicDraftPersistence';
 
 type Scope = { source: TopicCreationSource | null; identityKey: string; target: string; editTopicId?: string };
@@ -66,9 +67,15 @@ export function useTopicDraftHydration(input: {
     source: TopicCreationSource,
     identityKey: string,
     topicId: string,
-    signal: AbortSignal
+    signal: AbortSignal,
+    verifiedEpoch?: number
   ): Promise<TopicEditContext>;
-  captureEditVerification(scope: { identityKey: string; target: string; sessionEpoch: number }): {
+  captureEditVerification(scope: {
+    source: TopicCreationSource;
+    identityKey: string;
+    target: string;
+    sessionEpoch: number;
+  }): {
     isCurrent(): boolean;
     open(message: string, recovery: ReadRecovery): void | Promise<boolean>;
   };
@@ -108,13 +115,13 @@ export function useTopicDraftHydration(input: {
     if (state.phase !== 'verification-required' || state.key !== key || keyRef.current !== key) return;
     const { scope, sessionEpoch } = inputRef.current;
     const { source, identityKey, target, editTopicId } = scope;
-    if (source !== 'linuxdo' || !editTopicId) return;
+    if (!source || !editTopicId) return;
     const hasCurrentDraft = () => {
       const value = inputRef.current.getDraft();
       return value?.source === source && value.identityKey === identityKey && topicDraftTarget(value) === target;
     };
     if (hasCurrentDraft()) return;
-    const access = inputRef.current.captureEditVerification({ identityKey, target, sessionEpoch });
+    const access = inputRef.current.captureEditVerification({ source, identityKey, target, sessionEpoch });
     const controller = new AbortController();
     const owns = () =>
       keyRef.current === key &&
@@ -129,27 +136,49 @@ export function useTopicDraftHydration(input: {
     try {
       const accepted = await access.open(state.message, {
         queryKey: ['topic-edit-context', identityKey, editTopicId, sessionEpoch, controller],
+        explicit: true,
         isCurrent,
         cancel,
-        resume: async () => {
+        resume: async (signal) => {
           const pending = current.current;
-          if (pending.phase !== 'verification-requested' || !isCurrent()) return 'stale';
-          publish({ ...pending, phase: 'verification-reading' });
+          if (pending.phase !== 'verification-requested' || signal?.aborted || !isCurrent()) return 'stale';
+          const reading = { ...pending, phase: 'verification-reading' as const };
+          const attempt = new AbortController();
+          // A foreground check can end while the verification page stays open.
+          // Release its slot immediately, even if the transport settles after the next check.
+          const release = () => {
+            if (current.current === reading && owns()) publish(pending);
+          };
+          const abort = () => {
+            release();
+            attempt.abort();
+          };
+          controller.signal.addEventListener('abort', abort, { once: true });
+          signal?.addEventListener('abort', abort, { once: true });
+          publish(reading);
           try {
-            const context = await inputRef.current.readEditContext(source, identityKey, editTopicId, controller.signal);
-            if (!isCurrent()) return 'stale';
+            const context = await inputRef.current.readEditContext(
+              source,
+              identityKey,
+              editTopicId,
+              attempt.signal,
+              sessionEpoch
+            );
+            if (attempt.signal.aborted || !isCurrent()) return 'stale';
             publish({ phase: 'requested', key, request: { verifiedEdit: { key, sessionEpoch, context } } });
             controller.abort();
             return 'completed';
           } catch (cause) {
-            if (!isCurrent()) return 'stale';
+            if (attempt.signal.aborted || !isCurrent()) return 'stale';
             if (sourceErrorFromUnknown(source, cause).kind === 'verification-required') return 'verification-required';
             inputRef.current.reportVerificationError(cause);
             publish({ phase: 'failed', key, request: state.request });
             controller.abort();
             throw cause;
           } finally {
-            if (owns()) publish(pending);
+            controller.signal.removeEventListener('abort', abort);
+            signal?.removeEventListener('abort', abort);
+            release();
           }
         }
       });
@@ -245,7 +274,7 @@ export function useTopicDraftHydration(input: {
     })().catch((cause) => {
       if (!owns()) return;
       publish(
-        source === 'linuxdo' && editTopicId && sourceErrorFromUnknown(source, cause).kind === 'verification-required'
+        editTopicId && sourceErrorFromUnknown(source, cause).kind === 'verification-required'
           ? { phase: 'verification-required', key, request, message: errorMessage(cause) }
           : { phase: 'failed', key, request }
       );

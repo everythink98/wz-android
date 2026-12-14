@@ -287,6 +287,7 @@ const feedRuntime = {
   account: {
     linuxDoVerificationVisible: false,
     nodeSeekVerificationVisible: false,
+    yaohuoVerificationVisible: false,
     readGateway,
     requestNodeSeekVerification: jest.fn(),
     sessionEpochs: initialForumSessionEpochs,

@@ -20,6 +20,7 @@ const STAGE2_SHELL_TIMEOUT_MS = 35_000;
 export type CleanAuthSubmitRequest = Pick<CustomLoginStage2Request, 'site' | 'attemptId' | 'submitScript'>;
 
 type CleanAuthSubmitWebViewProps = {
+  userAgent?: string;
   request: CleanAuthSubmitRequest;
   testID?: string;
   onResult: (result: Stage2ResultMessage) => void;
@@ -28,6 +29,7 @@ type CleanAuthSubmitWebViewProps = {
 };
 
 export function CleanAuthSubmitWebView({
+  userAgent,
   request,
   testID,
   onResult,
@@ -137,6 +139,7 @@ export function CleanAuthSubmitWebView({
       style={hiddenBrowserStyles.host}
     >
       <WebView
+        userAgent={userAgent || undefined}
         key={generation}
         ref={webViewRef}
         testID={testID ?? 'stage2-clean-submit-webview'}

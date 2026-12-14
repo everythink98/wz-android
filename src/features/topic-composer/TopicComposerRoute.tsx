@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import * as WebBrowser from 'expo-web-browser';
+import { openHttpUrl } from '@/ui/navigation/openHttpUrl';
 import { useIsFocused, usePreventRemove, StackActions, type NavigationAction } from '@react-navigation/native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import type { Topic, TopicDetail } from '@/domain/forum/models';
@@ -184,6 +186,10 @@ export function TopicComposerRoute({ route, navigation }: NativeStackScreenProps
       enabledSources={runtime.enabledSources}
       onBack={() => goBackFromFocusedRoute(navigation)}
       onOpenAccount={runtime.openAccount}
+      onCheckAccount={runtime.checkAccount}
+      onOpenOriginal={(url) => {
+        if (navigation.isFocused()) openHttpUrl(url, runtime.notify, WebBrowser.openBrowserAsync);
+      }}
       onManageSources={() => openContentSourceSettings(navigation)}
     />
   );

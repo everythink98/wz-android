@@ -16,11 +16,9 @@ import {
   type TopicComposerRouteRuntimeValue
 } from '@/features/topic-composer/TopicComposerRouteRuntime';
 import { useAccountRuntime } from '@/features/account/useAccountRuntime';
+import { createAccountSurfaceOpener } from '@/features/account/openAccountSurface';
 import * as SecureStore from 'expo-secure-store';
-import {
-  markAccountSessionMigrationCompleted,
-  saveAccountSessionSnapshot
-} from '@/platform/storage/accountSessionStore';
+import { savePendingAccountMigrations, saveAccountSessionSnapshot } from '@/platform/storage/accountSessionStore';
 import { createEmptyReaderState } from '@/domain/reader/readerRecordState';
 import { saveLocalImageFileToLibrary } from '@/platform/media/imageSave';
 import { ForumSessionEpochProvider } from '@/platform/media/mediaSessionEpoch';
@@ -181,7 +179,7 @@ async function mount(
   const readerCommit = jest.fn<void, Parameters<TopicRouteRuntimeValue['reader']['commit']>>();
   // Each fixture starts with a completed login, including after tests that leave a handoff pending.
   await saveAccountSessionSnapshot(seedLinuxDoAccount(), () => true);
-  await markAccountSessionMigrationCompleted();
+  await savePendingAccountMigrations([]);
   let challenged = true;
   const requests: string[] = [];
   const fetcher: Fetcher = async (url, init) => {
@@ -238,6 +236,7 @@ async function mount(
         readGateway: nodeSeek ? { ...account.read.readGateway, ...nodeSeek.gateway } : account.read.readGateway,
         reconcileAccountStatus: account.read.reconcileAccountStatus,
         requestNodeSeekVerification: nodeSeek?.verify ?? account.hosts.requestNodeSeekVerification,
+        openLogin: createAccountSurfaceOpener(account),
         showLinuxDoVerification: account.hosts.showLinuxDoVerification,
         showYaohuoLogin: account.hosts.showYaohuoLogin
       },
@@ -267,6 +266,7 @@ async function mount(
       getLinuxDoTopicCreationContext: read.readGateway.getLinuxDoTopicCreationContext,
       getTopicEditContext: read.readGateway.getTopicEditContext,
       getTopic: read.readGateway.getTopic,
+      checkAccount: (site) => void account.center.handleAccountCenterCommand({ type: 'check-site', site }),
       openAccount: () => undefined,
       notify
     };

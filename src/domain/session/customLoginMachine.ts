@@ -226,6 +226,16 @@ type CustomLoginBrowserOtpRedeemState = CustomLoginBaseState & {
   attemptId: string;
 };
 
+type CustomLoginAccessChallengeState = CustomLoginBaseState & {
+  phase: 'access_challenge';
+  attemptId: string;
+  continuation:
+    | ({ kind: 'check' } & Pick<LoginVerification, 'pendingReceipt' | 'approvedUserId' | 'returnPhaseOnUnconfirmed'>)
+    | { kind: 'restart' }
+    | { kind: 'submit'; payload: Stage1CaptchaPayload; enteredAccount: string }
+    | { kind: 'two-factor'; challenge: LinuxDoSecondFactorChallenge; method?: DiscourseSecondFactorMethod };
+};
+
 type CustomLoginLegacyWebViewState = CustomLoginBaseState & {
   phase: 'legacy_webview';
   attemptId: string;
@@ -274,6 +284,7 @@ export type CustomLoginState =
   | CustomLoginBrowserOtpWaitState
   | CustomLoginBrowserOtpPrepareState
   | CustomLoginBrowserOtpRedeemState
+  | CustomLoginAccessChallengeState
   | CustomLoginLegacyWebViewState
   | CustomLoginSessionInitState
   | CustomLoginVerifyingState
@@ -321,11 +332,14 @@ type LoginAttemptEvent =
   | { type: 'captcha-popup-dismissed' }
   | { type: 'captcha-popup-failed'; message: string; tone?: 'warning' | 'error' }
   | { type: 'stage2-dispatched' }
+  | { type: 'stage2-access-challenge'; writeSent: boolean; captchaUnused?: boolean }
+  | { type: 'continue-after-challenge'; nextAttemptId: string; expired: boolean }
+  | { type: 'check-after-challenge' }
   | { type: 'stage2-require-2fa'; challenge: SecondFactorChallenge; notice?: CustomLoginNotice | null }
   | { type: 'stage2-rejected'; receipt: RejectedReceipt }
   | {
       type: 'stage2-redirect-legacy';
-      reason: Exclude<LegacyWebViewReason, 'cf-recovery' | 'user-fallback' | 'two-factor-fallback'>;
+      reason: Exclude<LegacyWebViewReason, 'cf-recovery' | 'user-fallback' | 'two-factor-fallback' | 'cf-challenge'>;
       targetUrl?: string;
       message?: string;
     }
@@ -414,7 +428,7 @@ export function createUnknownAuthBaseline(site: SessionSite): InitialAuthBaselin
 export function createInitialAuthBaseline(
   snapshot: Pick<
     AccountSessionSnapshot,
-    'site' | 'status' | 'identityTrust' | 'currentUser' | 'handoffPending' | 'logoutPending'
+    'site' | 'status' | 'identityTrust' | 'currentUser' | 'handoffPending' | 'logoutPending' | 'restoreFailed'
   >
 ): InitialAuthBaseline {
   const normalizedSnapshot: AccountSessionSnapshot = {
@@ -425,6 +439,7 @@ export function createInitialAuthBaseline(
     identityTrust: snapshot.identityTrust,
     handoffPending: snapshot.handoffPending,
     logoutPending: snapshot.logoutPending,
+    restoreFailed: snapshot.restoreFailed,
     ...(snapshot.currentUser ? { currentUser: snapshot.currentUser } : {})
   };
   const access = accountSessionAccess(normalizedSnapshot);
@@ -1118,6 +1133,32 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
           bumpInlineGeneration: true
         });
       }
+      if (event.type === 'stage2-access-challenge') {
+        return {
+          ...baseFields(state),
+          phase: 'access_challenge',
+          attemptId: state.attemptId,
+          continuation: event.writeSent
+            ? {
+                kind: 'check',
+                pendingReceipt: {
+                  kind: 'uncertain',
+                  site: state.site,
+                  reason: 'cf-challenge',
+                  enteredAccount: state.enteredAccount
+                },
+                returnPhaseOnUnconfirmed: 'custom_form'
+              }
+            : !event.captchaUnused
+              ? { kind: 'restart' }
+              : state.twoFactorChallenge?.site === 'linuxdo'
+                ? { kind: 'two-factor', challenge: state.twoFactorChallenge, method: state.selectedSecondFactorMethod }
+                : state.captchaPayload
+                  ? { kind: 'submit', payload: state.captchaPayload, enteredAccount: state.enteredAccount }
+                  : { kind: 'restart' },
+          notice: null
+        };
+      }
       if (event.type === 'stage2-redirect-legacy') {
         return {
           ...baseFields(state),
@@ -1306,6 +1347,61 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
       return state;
     }
 
+    case 'access_challenge': {
+      if (event.type === 'legacy-webview-back-to-form') {
+        return toCustomForm(state, {
+          notice: {
+            tone: 'info',
+            message:
+              state.continuation.kind === 'check' ? '登录结果尚未确认，请先核对账号。' : '请重新完成人机验证后登录。'
+          },
+          bumpInlineGeneration: true
+        });
+      }
+      if (!('attemptId' in event) || !matchesAttempt(state, event.attemptId)) return state;
+      const next = state.continuation;
+      if (event.type === 'continue-after-challenge' && (next.kind === 'submit' || next.kind === 'two-factor')) {
+        if (event.expired)
+          return toCustomForm(state, {
+            bumpInlineGeneration: true,
+            notice: { tone: 'warning', message: '上次人机验证已过期，请重新验证。' }
+          });
+        if (next.kind === 'two-factor')
+          return {
+            ...baseFields(state),
+            phase: 'two_factor',
+            attemptId: null,
+            challenge: next.challenge,
+            selectedMethod: next.method,
+            notice: null
+          };
+        if (!event.nextAttemptId || event.nextAttemptId === state.attemptId) return state;
+        return {
+          ...baseFields(state),
+          phase: 'clean_submit_stage2',
+          attemptId: event.nextAttemptId,
+          submitKind: 'credentials',
+          enteredAccount: next.enteredAccount,
+          captchaPayload: next.payload,
+          twoFactorChallenge: null,
+          stageStatusText: '正在提交登录…',
+          notice: null
+        };
+      }
+      if (event.type !== 'check-after-challenge' || next.kind !== 'check') return state;
+      return {
+        ...baseFields(state),
+        phase: 'verifying',
+        attemptId: state.attemptId,
+        pendingReceipt: next.pendingReceipt,
+        lastReceipt: next.pendingReceipt,
+        returnPhaseOnUnconfirmed: next.returnPhaseOnUnconfirmed,
+        approvedUserId: next.approvedUserId,
+        verificationChallengeHandled: true,
+        notice: null
+      };
+    }
+
     case 'legacy_webview': {
       if (event.type === 'legacy-webview-login-cleared') {
         if (!matchesAttempt(state, event.attemptId)) return state;
@@ -1412,11 +1508,25 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
       const notice = formatLoginOutcomeNotice(outcome);
       if (event.reconciled.status === 'unknown' || event.reconciled.status === 'stale') {
         if (
-          state.site === 'linuxdo' &&
           !state.verificationChallengeHandled &&
           event.reconciled.status === 'unknown' &&
           event.reconciled.errorInfo?.kind === 'verification-required'
         ) {
+          if (state.site !== 'linuxdo') {
+            // The identity read was challenged. Keep the original receipt for the next read.
+            return {
+              ...baseFields(state),
+              phase: 'access_challenge',
+              attemptId: state.attemptId,
+              continuation: {
+                kind: 'check',
+                pendingReceipt: state.pendingReceipt,
+                approvedUserId: state.approvedUserId,
+                returnPhaseOnUnconfirmed: state.returnPhaseOnUnconfirmed
+              },
+              notice
+            };
+          }
           return {
             ...state,
             phase: 'session_init',

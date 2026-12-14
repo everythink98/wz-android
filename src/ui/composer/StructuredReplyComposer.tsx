@@ -19,7 +19,7 @@ import {
 } from 'react';
 import { WebView, type WebViewMessageEvent, type WebViewNavigation } from 'react-native-webview';
 import { ChevronDown, CodeXml, Maximize2, Minimize2, Redo2, TextCursorInput, Undo2, X } from 'lucide-react-native';
-import { composerMarkdownIsEmpty, isTopicReplyIntent } from '@/domain/forum/structuredComposer';
+import { composerMarkdownIsEmpty, isTopicReplyIntent, sameDraftItems } from '@/domain/forum/structuredComposer';
 import type {
   ComposerIntent,
   ComposerMode,
@@ -1429,7 +1429,7 @@ export const StructuredReplyComposer = forwardRef<
                 ownsSubmission() &&
                 current.markdown === snapshot.markdown &&
                 current.validationIssues.length === 0 &&
-                JSON.stringify(current.pendingNodeSeekPolls) === JSON.stringify(snapshot.pendingNodeSeekPolls)
+                sameDraftItems(current.pendingNodeSeekPolls, snapshot.pendingNodeSeekPolls)
               )
                 completed = complete();
               return completed;

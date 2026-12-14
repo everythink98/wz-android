@@ -18,7 +18,7 @@ export type SearchRouteRuntimeValue = {
     sessionEpochs: ForumSessionEpochs;
     sessionViewModels: SiteSessionViewModels;
     showLinuxDoVerification: (message?: string, recovery?: ReadRecovery) => void | boolean | Promise<void | boolean>;
-    showYaohuoLogin: (message?: string) => void;
+    showYaohuoLogin: (message?: string, recovery?: ReadRecovery) => void;
   };
   catalogCategories: Category[];
   notify: (message: string) => void;

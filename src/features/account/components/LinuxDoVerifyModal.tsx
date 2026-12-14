@@ -23,6 +23,7 @@ import type { LinuxDoRecoveryPanel } from '../useVerificationController';
 import { useLinuxDoVerificationPage, type LinuxDoVerificationPageProps } from './useLinuxDoVerificationPage';
 
 type Props = LinuxDoVerificationPageProps & {
+  userAgent?: string;
   recoveryPanel?: LinuxDoRecoveryPanel;
   inlineRecovery?: InlineLoginWebView;
   checking: boolean;
@@ -265,6 +266,7 @@ export function LinuxDoVerifyModal(props: Props) {
         </ScrollView>
       ) : web && showLinuxDoPanel && mountLinuxDoWebView && !webViewBlockMessage && !page.needsRemount ? (
         <WebView
+          userAgent={props.userAgent || undefined}
           key={linuxDoWebViewKey}
           ref={linuxDoWebViewRef}
           source={page.webViewProps.source}

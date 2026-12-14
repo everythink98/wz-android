@@ -275,7 +275,7 @@ export function useSearchController({
   sessionViewModels: SiteSessionViewModels;
   showLinuxDoVerification: (message?: string, recovery?: ReadRecovery) => void | boolean | Promise<void | boolean>;
   showNodeSeekVerification: (message: string, recovery: ReadRecovery) => void;
-  showYaohuoLogin: (message?: string) => void;
+  showYaohuoLogin: (message?: string, recovery?: ReadRecovery) => void;
   readGateway: ReadGateway;
 }) {
   const queryClient = useQueryClient();
@@ -435,6 +435,13 @@ export function useSearchController({
         );
         if (source === 'yaohuo' && yaohuoErrorRequiresLoginPanel(sourceError)) {
           return { kind: 'action-required', group, action: { type: 'yaohuo-login', message: sourceError.message } };
+        }
+        if (source === 'yaohuo' && sourceError.kind === 'verification-required') {
+          return {
+            kind: 'action-required',
+            group,
+            action: { type: 'yaohuo-verification', message: sourceError.message }
+          };
         }
         if (source === 'nodeseek' && sourceError.kind === 'verification-required') {
           return {
@@ -961,7 +968,7 @@ export function useSearchController({
       showYaohuoLogin(message);
       return;
     }
-    const source = type === 'linuxdo-verification' ? 'linuxdo' : 'nodeseek';
+    const source = type === 'linuxdo-verification' ? 'linuxdo' : type === 'yaohuo-verification' ? 'yaohuo' : 'nodeseek';
     if (source !== submittedSearch.source || !(error instanceof SearchPageError)) return;
     const recoveryTicket = searchRecovery.capture();
     const isCurrent = () => searchRecovery.current(recoveryTicket) && enabledSearchSourcesRef.current.includes(source);
@@ -990,6 +997,7 @@ export function useSearchController({
       }
     };
     if (source === 'linuxdo') void showLinuxDoVerification(message, recovery);
+    else if (source === 'yaohuo') showYaohuoLogin(message, recovery);
     else showNodeSeekVerification(message, recovery);
   }, [
     queryClient,

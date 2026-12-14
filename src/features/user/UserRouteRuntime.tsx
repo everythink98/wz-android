@@ -11,10 +11,11 @@ export type UserRouteRuntimeValue = {
   account: {
     readGateway: ReadGateway;
     reconcileAccountStatus: (source: SessionSource) => Promise<unknown>;
-    requestNodeSeekVerification: (message: string, recovery?: ReadRecovery) => void;
+    openLogin: (site: SessionSource, message?: string) => void;
+    requestNodeSeekVerification: (message: string, recovery: ReadRecovery) => void;
     sessionEpochs: ForumSessionEpochs;
     showLinuxDoVerification: (message?: string, recovery?: ReadRecovery) => void | boolean | Promise<void | boolean>;
-    showYaohuoLogin: (message?: string) => void;
+    showYaohuoLogin: (message?: string, recovery?: ReadRecovery) => void;
   };
   nodeSeekMessaging: { identityKey: string | undefined; available: boolean };
   notify: (message: string) => void;

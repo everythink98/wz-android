@@ -187,6 +187,7 @@ function createRuntime({
     getEmojiUrls: async () => ({}),
     getLinuxDoTopicCreationContext: ({ signal }) =>
       loadLinuxDoTopicCreationContext({ fetcher, userAgent: 'fixture', signal }),
+    checkAccount: jest.fn(),
     openAccount: jest.fn<TopicComposerRouteRuntimeValue['openAccount']>(),
     notify: jest.fn()
   };
@@ -257,6 +258,8 @@ function ComposerTestHost({
         enabledSources={runtime.enabledSources}
         onBack={onBack}
         onOpenAccount={runtime.openAccount}
+        onCheckAccount={runtime.checkAccount}
+        onOpenOriginal={jest.fn()}
         onManageSources={onManageSources}
       />
     </SafeAreaProvider>
@@ -588,6 +591,123 @@ describe('H12 offline untouched edit recovery & refocus receipt settlement', () 
     }
     expect((await loadTopicDraft('yaohuo', `yaohuo:${accountId}`))?.body).toBe('保留这段');
   });
+  it('uses only the authorized foreground read to recover NodeSeek editing while verification is still open', async () => {
+    const accountId = '42';
+    const transport = createTopicEditTransport('nodeseek', accountId);
+    const fetcher = jest
+      .fn<Fetcher>(transport.fetcher)
+      .mockResolvedValueOnce(new Response('', { status: 403, headers: { 'cf-mitigated': 'challenge' } }));
+    const runtime = createRuntime({ accountId, fetcher });
+    let controller!: Controller;
+    const page = createComposerPage({ kind: 'edit', source: 'nodeseek', topicId: '123' }, (value) => {
+      controller = value;
+    });
+    const view = await render(page(runtime));
+    try {
+      const verify = await view.findByRole('button', { name: '完成验证后继续' });
+      await fireEvent.press(verify);
+      const [source, , recovery] = jest.mocked(runtime.openAccount).mock.calls[0]!;
+      expect(source).toBe('nodeseek');
+      if (!recovery || !('queryKey' in recovery)) throw new Error('Missing NodeSeek edit recovery');
+      // The NodeSeek verification document stays mounted until the foreground read finishes.
+      const write = jest
+        .fn<TopicComposerRouteRuntimeValue['ensureWritableSession']>()
+        .mockRejectedValue(new Error('登录页面尚未完成，请关闭后重试'));
+      runtime.ensureWritableSession = write;
+      await act(async () => {
+        expect(await recovery.resume()).toBe('completed');
+      });
+      await waitFor(() => expect(controller.editContext?.source).toBe('nodeseek'));
+      expect(controller.draft?.body).toBe(transport.state.body);
+      expect(write).not.toHaveBeenCalled();
+      expect(fetcher.mock.calls.every(([, init]) => !init?.method || init.method === 'GET')).toBe(true);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it.each(['nodeseek', 'linuxdo', 'yaohuo'] as const)(
+    'retries an interrupted %s edit verification before the canceled read settles',
+    async (source) => {
+      const accountId = String(60000 + ++sequence);
+      const transport = createTopicEditTransport(source, accountId);
+      const fetcher = jest
+        .fn<Fetcher>(transport.fetcher)
+        .mockResolvedValueOnce(new Response('', { status: 403, headers: { 'cf-mitigated': 'challenge' } }));
+      const runtime = createRuntime({ accountId, fetcher });
+      let controller!: Controller;
+      const page = createComposerPage({ kind: 'edit', source, topicId: '123' }, (value) => {
+        controller = value;
+      });
+      const view = await render(page(runtime));
+      const stalled = Promise.withResolvers<void>();
+      const checking = new AbortController();
+      try {
+        await fireEvent.press(await view.findByRole('button', { name: '完成验证后继续' }));
+        const recovery = jest.mocked(runtime.openAccount).mock.calls[0]![2];
+        if (!recovery || !('queryKey' in recovery)) throw new Error('Missing edit read recovery');
+        const read = jest.spyOn(runtime, 'getTopicEditContext').mockImplementationOnce(async () => {
+          await stalled.promise;
+          throw new Error('late network error');
+        });
+        let interrupted!: ReturnType<typeof recovery.resume>;
+        await act(async () => {
+          interrupted = recovery.resume(checking.signal);
+        });
+        expect(read).toHaveBeenCalledTimes(1);
+        const firstSignal = read.mock.calls[0]![0].signal;
+        await act(async () => {
+          checking.abort();
+          expect(firstSignal?.aborted).toBe(true);
+          expect(recovery.isCurrent?.()).toBe(true);
+          const retry = recovery.resume(new AbortController().signal);
+          stalled.resolve();
+          expect(await interrupted).toBe('stale');
+          expect(await recovery.resume()).toBe('stale');
+          expect(await retry).toBe('completed');
+        });
+        await waitFor(() => expect(controller.editContext?.source).toBe(source));
+        expect(controller.draft?.body).toBe(transport.state.body);
+        expect(read).toHaveBeenCalledTimes(2);
+        expect(runtime.openAccount).toHaveBeenCalledTimes(1);
+        expect(transport.writes()).toHaveLength(0);
+      } finally {
+        stalled.resolve();
+        await view.unmount();
+      }
+    }
+  );
+
+  it('recovers the first Yaohuo edit read after verification without submitting or changing accounts', async () => {
+    const accountId = '42';
+    const transport = createTopicEditTransport('yaohuo', accountId);
+    const fetcher = jest
+      .fn<Fetcher>(transport.fetcher)
+      .mockResolvedValueOnce(new Response('', { status: 403, headers: { 'cf-mitigated': 'challenge' } }));
+    const runtime = createRuntime({ accountId, fetcher });
+    let controller!: Controller;
+    const page = createComposerPage({ kind: 'edit', source: 'yaohuo', topicId: '123' }, (value) => {
+      controller = value;
+    });
+    const view = await render(page(runtime));
+    try {
+      await waitFor(() => expect(controller.loading).toBe(false));
+      expect(controller.recoverInitialEditRead).toBeDefined();
+      await fireEvent.press(view.getByRole('button', { name: '完成验证后继续' }));
+      const [source, , recovery] = jest.mocked(runtime.openAccount).mock.calls[0]!;
+      expect(source).toBe('yaohuo');
+      if (!recovery || !('queryKey' in recovery)) throw new Error('Missing Yaohuo edit recovery');
+      await act(async () => {
+        expect(await recovery.resume()).toBe('completed');
+      });
+      await waitFor(() => expect(controller.editContext?.source).toBe('yaohuo'));
+      expect(controller.draft?.body).toBe(transport.state.body);
+      expect(fetcher.mock.calls.every(([, init]) => !init?.method || init.method === 'GET')).toBe(true);
+    } finally {
+      await view.unmount();
+    }
+  });
+
   it('offers verification for the new editor account while preserving the previous account draft', async () => {
     const originalId = String(60000 + ++sequence);
     const nextId = String(60000 + ++sequence);

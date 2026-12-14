@@ -144,12 +144,13 @@ export function YaohuoReplyComposer({
     if (focusSignal) requestAnimationFrame(() => inputRef.current?.focus());
   }, [focusSignal]);
   const inputBusy = actionBusy || Boolean(imagePending);
+  const hasContent = Boolean(inputContent.trim());
   const displayError = error || imageError;
   const displayStatus = imageError ? '' : status;
 
   const changeContent = useCallback(
     (value: string) => {
-      if (onContentChange(value) === false) return;
+      if (value === contentRef.current || onContentChange(value) === false) return;
       contentVersionRef.current += 1;
       contentRef.current = value;
       setInputContent(value);
@@ -279,8 +280,8 @@ export function YaohuoReplyComposer({
           minWidth={84}
           label={actionBusy ? (uploadingImage ? '上传中' : '发送中') : '发送回复'}
           loading={actionBusy}
-          variant={content.trim() ? 'solid' : 'default'}
-          disabled={inputBusy || Boolean(disabledReason) || !content.trim()}
+          variant={hasContent ? 'solid' : 'default'}
+          disabled={inputBusy || Boolean(disabledReason) || !hasContent}
           onPress={() => onSubmit?.()}
         />
       </View>

@@ -95,7 +95,7 @@ export function userSourceRecoveryTarget(source: Source, error: SourceErrorInfo)
       : source === 'nodeseek'
         ? 'nodeseek-verification'
         : source === 'yaohuo'
-          ? 'yaohuo-login'
+          ? 'yaohuo-verification'
           : null;
   }
   return source === 'yaohuo' && (error.kind === 'login-required' || error.kind === 'login-expired')
@@ -118,6 +118,7 @@ export function useUserController({
   sessionEpochs = initialForumSessionEpochs,
   notify,
   onRetryIdentityStatus,
+  openLogin,
   readerData,
   showLinuxDoVerification,
   showNodeSeekVerification,
@@ -131,8 +132,9 @@ export function useUserController({
   onRetryIdentityStatus?: (source: SessionSource) => Promise<unknown> | unknown;
   readerData: ReaderView;
   showLinuxDoVerification: (message?: string, recovery?: ReadRecovery) => void | boolean | Promise<void | boolean>;
-  showNodeSeekVerification: (message?: string, recovery?: ReadRecovery) => void;
-  showYaohuoLogin: (message?: string) => void;
+  openLogin: (site: SessionSource, message?: string) => void;
+  showNodeSeekVerification: (message: string, recovery: ReadRecovery) => void;
+  showYaohuoLogin: (message?: string, recovery?: ReadRecovery) => void;
   readGateway: ReadGateway;
   user: UserReference;
 }) {
@@ -365,7 +367,7 @@ export function useUserController({
         return;
       const sourceError = sourceErrorFromUnknown(source, error);
       const target = userSourceRecoveryTarget(source, sourceError);
-      if (target === 'linuxdo-verification' || target === 'nodeseek-verification') {
+      if (target === 'linuxdo-verification' || target === 'nodeseek-verification' || target === 'yaohuo-verification') {
         const canonicalMatches = () =>
           !selectedNeedsResolution ||
           queryClient.getQueryData<UserReference>(resolutionKey)?.id === (identity || undefined);
@@ -390,6 +392,7 @@ export function useUserController({
           }
         };
         if (target === 'linuxdo-verification') void showLinuxDoVerification(sourceError.message, recovery);
+        else if (target === 'yaohuo-verification') showYaohuoLogin(sourceError.message, recovery);
         else showNodeSeekVerification(sourceError.message, recovery);
       } else if (target === 'yaohuo-login') {
         showYaohuoLoginForRead(
@@ -455,7 +458,7 @@ export function useUserController({
         } else if (blockedPlan.reason === 'login-required' && selectedUser.source === 'yaohuo') {
           showYaohuoLoginForRead('请先登录妖火后再读取。');
         } else if (blockedPlan.reason === 'login-required' && selectedUser.source === 'nodeseek') {
-          showNodeSeekVerification('请先登录 NodeSeek 后再打开用户主页');
+          openLogin('nodeseek', '请先登录 NodeSeek 后再打开用户主页');
         }
         return 'stale';
       }

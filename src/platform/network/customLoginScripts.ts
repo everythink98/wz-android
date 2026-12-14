@@ -72,7 +72,13 @@ type Stage2RedirectOrFailure = {
   writeSent: boolean;
   status?: number;
 } & (
-  | { outcome: 'redirect-legacy'; reason: Stage2LegacyRedirectReason; targetUrl?: string; message?: string }
+  | {
+      outcome: 'redirect-legacy';
+      reason: Stage2LegacyRedirectReason;
+      captchaUnused?: true;
+      targetUrl?: string;
+      message?: string;
+    }
   | { outcome: 'rejected'; message: string; code?: string; reason?: string }
   | { outcome: 'uncertain'; reason: string; message?: string }
 );
@@ -971,6 +977,14 @@ function stage2CommonPreamble(site: CustomLoginSite, attemptId: string) {
     const mime = response.headers?.get?.('content-type') || '';
     if (mime && !/html/i.test(mime)) return false;
     const body = String(text || '').trimStart();
+    if (site === 'nodeseek' && body.startsWith('<') && (response.status === 403 || body.includes('/cdn-cgi/challenge-platform/'))) {
+      const doc = new DOMParser().parseFromString(body, 'text/html');
+      if (response.status === 403 && (/^NodeSeek\\s*\\|\\s*security check$/i.test(doc.title.trim()) || doc.querySelector('.cf-turnstile'))) return true;
+      if (doc.querySelector('script[src*="/cdn-cgi/challenge-platform/"]')) {
+        doc.querySelectorAll('script, style').forEach(node => node.remove());
+        if (!doc.body.textContent.trim()) return true;
+      }
+    }
     return body.startsWith('<') && (/<(?:form|div)\\b[^>]*\\bid=["'](?:challenge-form|cf-challenge-running|challenge-stage)["']/i.test(body) ||
       /<script\\b[^>]*>[\\s\\S]*?window\\._cf_chl_opt\\s*=/i.test(body) ||
       (response.status >= 400 && /<title[^>]*>\\s*(?:just a moment|checking your browser|请稍候)[. …！!]*<\\/title>/i.test(body)));
@@ -1079,11 +1093,13 @@ function linuxDoCsrfJs(step: keyof typeof csrfChallengeMessages) {
             writeSent: false,
             reason: 'cf-challenge',
             status: csrfRes.status,
+            captchaUnused: true,
             message: '${csrfChallengeMessages[step]}'
           });
           return;
         }
-        post({ outcome: 'uncertain', writeSent: false, reason: 'csrf-unavailable', status: csrfRes.status });
+        post({ outcome: 'uncertain', writeSent: false, reason: csrfRes.status === 429 ? 'rate-limited' : 'csrf-unavailable', status: csrfRes.status,
+          message: csrfRes.status === 429 ? '原站限制了请求频率，请稍后再试。' : '暂时无法取得登录凭据，请稍后重试。' });
         return;
       }`;
 }
@@ -1142,17 +1158,17 @@ ${discourseSessionResponseParserJs()}
       try { captchaJson = captchaText ? JSON.parse(captchaText) : null; } catch { captchaJson = null; }
       const captchaSoftFailed =
         Boolean(captchaJson && typeof captchaJson === 'object' && (captchaJson.failed === 'FAILED' || typeof captchaJson.error === 'string' && captchaJson.error.trim()));
+      if (isCloudflareChallengeBody(captchaRes, captchaText)) {
+        post({
+          outcome: 'redirect-legacy',
+          writeSent: false,
+          reason: 'cf-challenge',
+          status: captchaRes.status,
+          message: '人机验证提交时触发安全校验，请完成后重试。'
+        });
+        return;
+      }
       if (!captchaRes.ok || captchaSoftFailed) {
-        if (isCloudflareChallengeBody(captchaRes, captchaText)) {
-          post({
-            outcome: 'redirect-legacy',
-            writeSent: false,
-            reason: 'cf-challenge',
-            status: captchaRes.status,
-            message: '人机验证提交时触发安全校验，请完成后重试。'
-          });
-          return;
-        }
         const captchaError =
           (captchaJson && typeof captchaJson.error === 'string' && captchaJson.error.trim()) ||
           (captchaJson && Array.isArray(captchaJson.errors) && typeof captchaJson.errors[0] === 'string' && captchaJson.errors[0].trim());
@@ -1160,7 +1176,8 @@ ${discourseSessionResponseParserJs()}
           post({ outcome: 'rejected', writeSent: false, message: captchaError, status: captchaRes.status });
           return;
         }
-        post({ outcome: 'uncertain', writeSent: false, reason: 'hcaptcha-create-failed', status: captchaRes.status });
+        post({ outcome: 'uncertain', writeSent: false, reason: captchaRes.status === 429 ? 'rate-limited' : 'hcaptcha-create-failed', status: captchaRes.status,
+          message: captchaRes.status === 429 ? '原站限制了请求频率，请稍后再试。' : '原站未确认人机验证，请重新验证。' });
         return;
       }
 
@@ -1278,7 +1295,11 @@ function nodeSeekSignInResponseHandlerJs() {
     persistSecurityToken(res, data);
     const bodyMessage = data && typeof data.message === 'string' ? data.message.trim() : '';
     const isHighRisk = /high risk action/i.test(bodyMessage) || /high risk action/i.test(rawText);
-    if (res.status === 403 || isHighRisk) {
+    if (isCloudflareChallengeBody(res, rawText)) {
+      post({ outcome: 'redirect-legacy', writeSent: true, reason: 'cf-challenge', status: res.status });
+      return;
+    }
+    if (isHighRisk) {
       post({
         outcome: 'redirect-legacy',
         writeSent: true,
@@ -1490,6 +1511,11 @@ export function buildYaohuoCredentialSubmitScript(
         redirect: 'follow',
         headers: { Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' }
       });
+      const getHtml = await getRes.text().catch(() => '');
+      if (isCloudflareChallengeBody(getRes, getHtml)) {
+        post({ outcome: 'redirect-legacy', writeSent: false, reason: 'cf-challenge', captchaUnused: true, status: getRes.status });
+        return;
+      }
       if (!getRes.ok) {
         post({
           outcome: 'rejected',
@@ -1500,7 +1526,6 @@ export function buildYaohuoCredentialSubmitScript(
         });
         return;
       }
-      const getHtml = await getRes.text().catch(() => '');
       const getDoc = new DOMParser().parseFromString(getHtml, 'text/html');
       const form =
         getDoc.querySelector('form[name="login"]') ||
@@ -1560,6 +1585,10 @@ export function buildYaohuoCredentialSubmitScript(
         body: params.toString()
       });
       const postHtml = await postRes.text().catch(() => '');
+      if (isCloudflareChallengeBody(postRes, postHtml)) {
+        post({ outcome: 'redirect-legacy', writeSent: true, reason: 'cf-challenge', status: postRes.status });
+        return;
+      }
       if (!postRes.ok) {
         post({ outcome: 'uncertain', writeSent: true, reason: 'http-error', status: postRes.status });
         return;
@@ -1639,25 +1668,36 @@ ${stage2CommonPreamble(site, attemptId)}
   (async () => {
     let writeSent = false;
     try {
+      const denied = (response, text) => {
+        const challenge = isCloudflareChallengeBody(response, text);
+        if (!challenge && response.ok) return false;
+        const reason = challenge ? 'cf-challenge' : response.status === 429 ? 'rate-limited' : 'http-error';
+        const message = challenge ? '退出登录需要先完成网站验证。'
+          : response.status === 429 ? '原站限制了请求频率，请稍后再试。'
+          : '原站返回 HTTP ' + response.status + '，暂时无法退出。';
+        post({ outcome: writeSent ? 'uncertain' : 'rejected', writeSent, status: response.status, reason, message });
+        return true;
+      };
       // NodeSeek's page handler overrides the logout link with a POST.
       let path = '/api/account/signOut';
       let request = { method: 'POST', headers: { 'content-type': 'application/json', 'x-csrf-challenge': 'simple-token' } };
       if (site === 'linuxdo') {
         const csrfResponse = await fetchWithTimeout('/session/csrf', { credentials: 'include', headers: ajaxHeaders });
-        const csrf = csrfResponse.ok ? (await csrfResponse.json()).csrf : null;
+        const text = await csrfResponse.text();
+        if (denied(csrfResponse, text)) return;
+        let csrf;
+        try { csrf = JSON.parse(text)?.csrf?.trim(); } catch { csrf = null; }
         if (typeof csrf !== 'string' || !csrf || !username || username === '.' || username === '..') {
-          post({ outcome: 'rejected', writeSent, message: '无法读取 linux.do 当前会话的退出信息。' });
+          post({ outcome: 'rejected', writeSent, status: csrfResponse.status, reason: 'csrf-unavailable', message: '未取得退出凭据，本次未发送退出请求，请稍后重试。' });
           return;
         }
         path = '/session/' + encodeURIComponent(username);
         request = { method: 'DELETE', headers: { ...ajaxHeaders, 'X-CSRF-Token': csrf, 'Discourse-Logged-In': 'true', 'Discourse-Present': 'true' } };
       } else if (site === 'yaohuo') {
         const page = await fetchWithTimeout('/myfile.aspx', { credentials: 'include' });
-        if (!page.ok) {
-          post({ outcome: 'rejected', writeSent, message: '无法打开妖火原站的账户页。', status: page.status });
-          return;
-        }
-        const doc = new DOMParser().parseFromString(await page.text(), 'text/html');
+        const html = await page.text();
+        if (denied(page, html)) return;
+        const doc = new DOMParser().parseFromString(html, 'text/html');
         const submit = Array.from(doc.querySelectorAll('button, input[type="submit"]')).find((button) =>
           /退出登录|退出登陆|注销|^退出$/.test(String(button.textContent || button.value || '').trim())
         );
@@ -1682,15 +1722,11 @@ ${stage2CommonPreamble(site, attemptId)}
       }
       writeSent = true;
       const response = await fetchWithTimeout(path, { ...request, credentials: 'include', cache: 'no-store' });
-      if (!response.ok) {
-        post({ outcome: 'uncertain', writeSent, reason: 'http-error', status: response.status });
-        return;
-      }
+      const text = await response.text();
+      if (denied(response, text)) return;
       const finalUrl = response.url ? new URL(response.url) : null;
       let receipt;
       if (response.status === 200 && finalUrl && finalUrl.origin === expectedOrigin) {
-        const text = await response.text();
-        if (!isCloudflareChallengeBody(response, text)) {
           const exactEndpoint = !response.redirected && finalUrl.href === new URL(path, expectedOrigin).href;
           if (site === 'linuxdo' && exactEndpoint && /application\\/json/i.test(response.headers.get('content-type') || '')) {
             let data;
@@ -1704,7 +1740,6 @@ ${stage2CommonPreamble(site, attemptId)}
             if (form?.method.toLowerCase() === 'post' && new URL(form.getAttribute('action') || finalUrl.href, finalUrl).origin === expectedOrigin && form.querySelector('#logname[name="logname"]') &&
                 form.querySelector('#password[name="logpass"]')) receipt = 'yaohuo-login-form';
           }
-        }
       }
       post({ outcome: 'logout-submit', writeSent, status: response.status, receipt });
     } catch (error) {
@@ -1962,6 +1997,9 @@ export function parseStage2BridgeMessage(
         outcome: 'redirect-legacy',
         writeSent,
         reason,
+        ...(!writeSent && reason === 'cf-challenge' && msg.captchaUnused === true
+          ? { captchaUnused: true as const }
+          : {}),
         ...(targetUrl ? { targetUrl } : {}),
         ...(message ? { message } : {}),
         ...(status !== undefined ? { status } : {})

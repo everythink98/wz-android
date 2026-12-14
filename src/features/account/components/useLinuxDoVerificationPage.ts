@@ -53,7 +53,12 @@ export type LinuxDoVerificationPageProps = {
   onLoginFormDocumentRetired?: (attempt: number) => void;
   onResetLinuxDoWebView: () => void;
   onRetryRecovery?: () => void;
-  onSetLinuxDoWebViewError: (value: string, webViewKey?: number, credentialAttempt?: number) => void;
+  onSetLinuxDoWebViewError: (
+    value: string,
+    webViewKey?: number,
+    credentialAttempt?: number,
+    recoverableHttpStatus?: 429
+  ) => void;
   onSetLoadingLinuxDoPage: (value: boolean, webViewKey?: number) => void;
   onVerificationPageEvent?: (event: LinuxDoVerificationPageEvent, webViewKey: number) => void;
   onForumDocument?: (webViewKey: number, event: LinuxDoForumDocumentEvent) => void;
@@ -155,9 +160,12 @@ export function useLinuxDoVerificationPage({
     updateDeadline(key, value);
     onSetLoadingLinuxDoPage(value, key);
   };
-  const showHttpFailure = (statusCode: number) => {
+  const showHttpFailure = (statusCode: number, url: string) => {
     // A 403 may be the interactive challenge itself; keep the site's page usable.
-    if (statusCode !== 403) {
+    if (statusCode === 429 && (stage === 'returning' || isForumDocument(url))) {
+      form.retire();
+      onSetLinuxDoWebViewError('原站暂时限制请求频率（HTTP 429），请稍后检测。', key, credentialAttempt, 429);
+    } else if (statusCode !== 403) {
       form.retire();
       onSetLinuxDoWebViewError(`页面返回 HTTP ${statusCode}，可以重新打开后再试。`, key, credentialAttempt);
     }
@@ -232,7 +240,7 @@ export function useLinuxDoVerificationPage({
       if (started.logChallengeEntry) record('challenge-open', CHALLENGE_URL);
       record('load-start', url);
       publishPage();
-      if (started.httpStatus !== undefined) showHttpFailure(started.httpStatus);
+      if (started.httpStatus !== undefined) showHttpFailure(started.httpStatus, url);
       else if (!started.hasLoadError) onSetLinuxDoWebViewError('', key, credentialAttempt);
       setLoading(isLoading && !started.hasLoadError);
     },
@@ -243,7 +251,7 @@ export function useLinuxDoVerificationPage({
       const { hasLoadError, httpStatus } = document.finished(url, syntheticError);
       record('load-end', url, { hasLoadError });
       setLoading(false);
-      if (httpStatus !== undefined) showHttpFailure(httpStatus);
+      if (httpStatus !== undefined) showHttpFailure(httpStatus, url);
       else if (!hasLoadError) onSetLinuxDoWebViewError('', key, credentialAttempt);
       // CDK relies on native success-only injection, not Android's synthetic error finish.
       if (stage === 'challenge') return;
@@ -309,7 +317,7 @@ export function useLinuxDoVerificationPage({
       });
       if (!document.httpFailed(url, statusCode)) return;
       setLoading(false);
-      showHttpFailure(statusCode);
+      showHttpFailure(statusCode, url);
     },
     onRenderProcessGone: () => {
       if (!isCurrent()) return;
