@@ -250,16 +250,23 @@ describe('Network proxy settings', () => {
     }
   });
 
-  it('gives proxy passwords secure input semantics', async () => {
-    const view = await render(proxyScreen());
+  it.each(['添加代理', '编辑代理'])(
+    'keeps the proxy password masked and out of system autofill in %s',
+    async (action) => {
+      const view = await render(
+        proxyScreen({ proxyState: { enabled: false, activeId: primaryProfile.id, profiles: [primaryProfile] } })
+      );
+      await fireEvent.press(action === '添加代理' ? view.getByText(action) : view.getByLabelText(action));
+      const password = view.getByLabelText('密码');
 
-    await fireEvent.press(view.getByText('添加代理'));
-    const password = view.getByLabelText('密码');
-
-    expect(password.props.secureTextEntry).toBe(true);
-    expect(password.props.textContentType).toBe('password');
-    expect(password.props.autoComplete).toBe('current-password');
-  });
+      expect(password.props.secureTextEntry).toBe(true);
+      expect(password.props.autoComplete).toBe('off');
+      expect(password.props.importantForAutofill).toBe('no');
+      expect(password.props.textContentType).toBeUndefined();
+      await fireEvent.changeText(password, 'updated-fixture');
+      expect(password.props.value).toBe('updated-fixture');
+    }
+  );
 
   it('selects and edits existing proxy profiles without losing their identity', async () => {
     const onSelectProfile = jest.fn(async (_id: string) => undefined);

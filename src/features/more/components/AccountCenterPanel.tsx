@@ -361,6 +361,7 @@ function CredentialEditor({
             aria-label={`${view.label} 登录账号`}
             autoCapitalize="none"
             autoComplete="off"
+            importantForAutofill="no"
             autoCorrect={false}
             style={styles.input}
             value={account}
@@ -375,6 +376,7 @@ function CredentialEditor({
             aria-label={`${view.label} 登录密码`}
             autoCapitalize="none"
             autoComplete="off"
+            importantForAutofill="no"
             autoCorrect={false}
             secureTextEntry
             style={styles.input}

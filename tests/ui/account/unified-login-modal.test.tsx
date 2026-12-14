@@ -36,6 +36,7 @@ import {
 } from '@/platform/storage/accountSessionStore';
 import { credentialVault } from '@/platform/storage/credentialVault';
 import { QueryTestWrapper } from '../QueryTestWrapper';
+import { hideAndroidKeyboard, showAndroidKeyboard } from '../androidKeyboard';
 import { seedLinuxDoAccount } from '../seedLinuxDoAccount';
 import { settleLocalIdentityRestore } from '../settleLocalIdentityRestore';
 
@@ -656,6 +657,105 @@ describe('linux.do login close and cookie handoff', () => {
       }
     }
   );
+});
+
+describe('Android login keyboard and autofill', () => {
+  it.each(['linuxdo', 'nodeseek', 'yaohuo'] as const)(
+    'opts both %s credentials out of system autofill',
+    async (site) => {
+      const { view, runtime } = await renderUnifiedRuntime(site, async () => new Response('unused'));
+      try {
+        await openFixtureLogin(runtime, site);
+        const account = await view.findByTestId('custom-login-account-input');
+        const secret = view.getByTestId('custom-login-secret-input');
+        for (const field of [account, secret]) {
+          expect(field.props.autoComplete).toBe('off');
+          expect(field.props.importantForAutofill).toBe('no');
+          expect(field.props.textContentType).toBeUndefined();
+        }
+        expect(secret.props.secureTextEntry).toBe(true);
+      } finally {
+        await view.unmount();
+      }
+    }
+  );
+
+  it.each(['nodeseek', 'yaohuo'] as const)(
+    'keeps the %s inputs, password visibility and inline challenge through keyboard cycles',
+    async (site) => {
+      const { view, runtime } = await renderUnifiedRuntime(site, async () => new Response('unused'));
+      try {
+        await openFixtureLogin(runtime, site);
+        const captcha = await view.findByTestId('inline-turnstile-webview');
+        const account = view.getByTestId('custom-login-account-input');
+        const secret = view.getByTestId('custom-login-secret-input');
+        const viewport = view.getByTestId('unified-login-header').parent!;
+        await fireEvent(viewport, 'layout', { nativeEvent: { layout: { x: 0, y: 24, width: 400, height: 752 } } });
+        await fireEvent.changeText(account, 'alice');
+        await fireEvent.changeText(secret, 'fixture');
+        await fireEvent.press(view.getByTestId('custom-login-secret-toggle'));
+        for (const top of [500, 460]) {
+          await showAndroidKeyboard(top);
+          expect(viewport).toHaveStyle({ paddingBottom: 776 - top });
+          await hideAndroidKeyboard();
+          expect(mockInlineStage1MountCount).toBe(1);
+          expect(view.getByTestId('inline-turnstile-webview')).toBe(captcha);
+          expect(view.getByTestId('custom-login-account-input')).toBe(account);
+          expect(view.getByTestId('custom-login-secret-input')).toBe(secret);
+          expect(account.props.value).toBe('alice');
+          expect(secret.props.value).toBe('fixture');
+          expect(secret.props.secureTextEntry).toBe(false);
+          expect(viewport).toHaveStyle({ paddingBottom: 0 });
+        }
+      } finally {
+        await hideAndroidKeyboard();
+        await view.unmount();
+      }
+    }
+  );
+
+  it('avoids an existing keyboard on opening and keeps the original login page mounted on dismissal', async () => {
+    const { view, runtime } = await renderUnifiedRuntime('linuxdo', async () => Response.json({}));
+    try {
+      await showAndroidKeyboard(480);
+      await openFixtureLogin(runtime, 'linuxdo');
+      const webLogin = await view.findByTestId('login-method-legacy-webview');
+      const viewport = view.getByTestId('unified-login-header').parent!;
+      await fireEvent(viewport, 'layout', { nativeEvent: { layout: { x: 0, y: 0, width: 400, height: 800 } } });
+      expect(viewport).toHaveStyle({ paddingBottom: 320 });
+      await fireEvent.press(webLogin);
+      const page = await view.findByTestId('login-webview');
+      await hideAndroidKeyboard();
+      expect(view.getByTestId('login-webview')).toBe(page);
+    } finally {
+      await hideAndroidKeyboard();
+      await view.unmount();
+    }
+  });
+
+  it('keeps the second factor input and one-time code hint after keyboard dismissal', async () => {
+    const ui = await renderUnifiedRuntime('linuxdo', async () => Response.json({}));
+    try {
+      const finish = await submitFixtureLogin('linuxdo', ui);
+      await finish({
+        outcome: 'require-2fa',
+        reason: 'invalid_second_factor',
+        totpEnabled: true,
+        hCaptchaTempExpiresAt: Date.now() + 90000,
+        securityKeyEnabled: false
+      });
+      const code = await ui.view.findByTestId('two-factor-code-input');
+      await showAndroidKeyboard(500);
+      await fireEvent.changeText(code, '123');
+      await hideAndroidKeyboard();
+      expect(ui.view.getByTestId('two-factor-code-input') === code).toBe(true);
+      expect(code.props.value).toBe('123');
+      expect(code.props.autoComplete).toBe('one-time-code');
+    } finally {
+      await hideAndroidKeyboard();
+      await ui.view.unmount();
+    }
+  });
 });
 
 describe('UnifiedLoginModal Section 8.2 #4: inline Turnstile zero auto-submit & Aliyun V3 contract', () => {

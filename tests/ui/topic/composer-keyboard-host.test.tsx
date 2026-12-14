@@ -3,6 +3,7 @@ import * as ReactNative from 'react-native';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { ComposerKeyboardHost, type ComposerKeyboardHostHandle } from '@/ui/composer/ComposerKeyboardHost';
 import { ModalSheetFrame } from '@/ui/controls/ModalSheetFrame';
+import { hideAndroidKeyboard, showAndroidKeyboard } from '../androidKeyboard';
 import { act, fireEvent, render } from '../render';
 const native = require('react-native') as typeof import('react-native');
 const platformVersion = Object.getOwnPropertyDescriptor(ReactNative.Platform, 'Version')!;
@@ -174,7 +175,7 @@ describe('Composer keyboard native host', () => {
     expect(padding()).toBe(0);
   });
 
-  it('retains legacy KAV avoidance and leaves ordinary Hosts out of local Insets tracking', async () => {
+  it('avoids the keyboard on legacy Android without local IME inset tracking', async () => {
     Object.defineProperty(ReactNative.Platform, 'Version', { configurable: true, value: 28 });
     const ref = createRef<ComposerKeyboardHostHandle>();
     const view = await render(
@@ -182,8 +183,16 @@ describe('Composer keyboard native host', () => {
         <ReactNative.TextInput />
       </ModalSheetFrame>
     );
-    expect(view.getByTestId('composer-modal-keyboard-host').props.children.props.behavior).toBe('padding');
     expect(view.getByTestId('composer-modal-keyboard-host').props.trackImeInsets).not.toBe(true);
+    const root = view.getByTestId('modal-sheet').parent!;
+    await fireEvent(root, 'layout', { nativeEvent: { layout: { x: 0, y: 0, width: 400, height: 800 } } });
+    try {
+      await showAndroidKeyboard(500);
+      expect(root).toHaveStyle({ paddingBottom: 300 });
+    } finally {
+      await hideAndroidKeyboard();
+    }
+    expect(root).toHaveStyle({ paddingBottom: 0 });
     await view.rerender(<ComposerKeyboardHost ref={ref} enabled testID="ordinary-host" />);
     expect(view.getByTestId('ordinary-host').props.trackImeInsets).not.toBe(true);
   });

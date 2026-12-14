@@ -435,8 +435,8 @@ export function CustomLoginFormView({
             onChangeText={form.onAccountChange}
             autoCapitalize="none"
             autoCorrect={false}
-            autoComplete="username"
-            textContentType="username"
+            autoComplete="off"
+            importantForAutofill="no"
             returnKeyType="next"
             editable={!isBusy}
           />
@@ -451,6 +451,8 @@ export function CustomLoginFormView({
             secureTextEntry={state.phase === 'captcha_popup_stage1' || !secretVisible}
             autoCapitalize="none"
             autoCorrect={false}
+            autoComplete="off"
+            importantForAutofill="no"
             returnKeyType="done"
             editable={!isBusy}
             onSubmitEditing={handlePrimarySubmit}

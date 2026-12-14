@@ -64,8 +64,8 @@ function SearchFilterBody({
   page: SearchFilterPage;
   scrollOffsetsRef: RefObject<ScrollOffsets>;
 }) {
-  // The legacy Android KAV remounts on keyboard hide. Seed only the new native
-  // viewport; ordinary draft renders must not control an in-progress scroll.
+  // Restore the offset on page entry. Editing and keyboard changes leave the
+  // current native scroll position alone.
   const [initialOffset] = useState(() => scrollOffsetsRef.current[page] ?? { x: 0, y: 0 });
   return (
     <ScrollView

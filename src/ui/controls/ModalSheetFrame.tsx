@@ -124,8 +124,7 @@ export function ModalSheetFrame({
     ['onImeInsets']
   );
   const imeStyle = useAnimatedStyle(() => ({ paddingBottom: trackImeInsets ? imeBottom.value : 0 }));
-  const { androidKeyboardResetKey, androidKeyboardVisible, initialKeyboardTop, windowBottom, setWindowBottom } =
-    useAndroidModalKeyboard(visible && keyboardAvoiding && !localImeInsets);
+  const keyboard = useAndroidModalKeyboard(visible && keyboardAvoiding && !localImeInsets);
   const sheet = (
     <>
       <Pressable
@@ -157,28 +156,23 @@ export function ModalSheetFrame({
     >
       {sheet}
     </Animated.View>
-  ) : keyboardAvoiding ? (
+  ) : keyboardAvoiding && Platform.OS !== 'android' ? (
     <KeyboardAvoidingView
       onTouchStart={recordUserInteraction}
       onTouchMove={recordUserInteraction}
-      key={Platform.OS === 'android' && !keyboardHostRef ? `${visible}-${androidKeyboardResetKey}` : undefined}
       behavior={keyboardHostRef ? 'padding' : 'height'}
-      enabled={keyboardAvoidingEnabled && visible && (Platform.OS !== 'android' || androidKeyboardVisible)}
-      onLayout={
-        initialKeyboardTop === undefined
-          ? undefined
-          : ({ nativeEvent: { layout } }) => setWindowBottom(layout.y + layout.height)
-      }
-      style={[
-        styles.root,
-        keyboardAvoidingEnabled &&
-          initialKeyboardTop !== undefined && { paddingBottom: Math.max(0, windowBottom - initialKeyboardTop) }
-      ]}
+      enabled={keyboardAvoidingEnabled && visible}
+      style={styles.root}
     >
       {sheet}
     </KeyboardAvoidingView>
   ) : (
-    <View style={styles.root} onTouchStart={recordUserInteraction} onTouchMove={recordUserInteraction}>
+    <View
+      onLayout={keyboard.onLayout}
+      style={[styles.root, { paddingBottom: keyboardAvoidingEnabled ? keyboard.paddingBottom : 0 }]}
+      onTouchStart={recordUserInteraction}
+      onTouchMove={recordUserInteraction}
+    >
       {sheet}
     </View>
   );

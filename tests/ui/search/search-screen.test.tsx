@@ -5,6 +5,7 @@ import type { FlashListProps } from '@shopify/flash-list';
 import { RecyclerViewManager } from '@shopify/flash-list/dist/recyclerview/RecyclerViewManager';
 import { useRecyclerViewController } from '@shopify/flash-list/dist/recyclerview/hooks/useRecyclerViewController';
 import { act, fireEvent, render as renderNative, waitFor, within } from '../render';
+import { hideAndroidKeyboard, showAndroidKeyboard } from '../androidKeyboard';
 import React, { Suspense, useState } from 'react';
 import {
   createNavigationContainerRef,
@@ -3355,39 +3356,35 @@ describe('Search state', () => {
           await fireEvent.press(view.getByLabelText(rangeEntry));
         }
 
-        for (let cycle = 0; cycle < 2; cycle += 1) {
-          const body = filterBody();
-          const initialOffset = body.props.contentOffset ?? { x: 0, y: 0 };
-          const offset = { x: 0, y: rangeEntry ? 0 : 16 + cycle * 12 };
-          await act(() =>
-            DeviceEventEmitter.emit('keyboardDidShow', {
-              duration: 250,
-              easing: 'keyboard',
-              endCoordinates: { height: 300, width: 400, screenX: 0, screenY: 500 }
-            })
-          );
+        const body = filterBody();
+        const input = view.getByLabelText(field);
+        const initialOffset = body.props.contentOffset;
+        const offsets = rangeEntry ? [0, 0] : [16, 28];
+        for (const y of offsets) {
+          await showAndroidKeyboard(500);
           await fireEvent.scroll(body, {
             nativeEvent: {
-              contentOffset: offset,
+              contentOffset: { x: 0, y },
               contentSize: { width: 400, height: 1600 },
               layoutMeasurement: { width: 400, height: 400 }
             }
           });
-          await fireEvent.changeText(view.getByLabelText(field), value);
-          // Editing must not issue a new controlled scroll offset to the existing native view.
+          await fireEvent.changeText(input, value);
           expect(filterBody()).toBe(body);
-          expect(body.props.contentOffset ?? { x: 0, y: 0 }).toEqual(initialOffset);
-          await act(() => DeviceEventEmitter.emit('keyboardDidHide', {}));
-
-          const restoredBody = filterBody();
-          expect(restoredBody).not.toBe(body);
-          // The native ScrollView consumes this starting offset after the KAV remount.
-          expect(restoredBody.props.contentOffset ?? { x: 0, y: 0 }).toEqual(offset);
-          expect(view.getByLabelText(field).props.value).toBe(value);
+          expect(body.props.contentOffset).toEqual(initialOffset);
+          await hideAndroidKeyboard();
+          expect(filterBody()).toBe(body);
+          expect(body.props.contentOffset).toEqual(initialOffset);
+          expect(view.getByLabelText(field)).toBe(input);
+          expect(input.props.value).toBe(value);
         }
         if (rangeEntry) {
           await fireEvent.press(view.getByRole('button', { name: '确认范围' }));
           expect(mainBody().props.contentOffset).toEqual({ x: 0, y: 120 });
+        } else {
+          await fireEvent.press(view.getByLabelText('选择时间范围'));
+          await fireEvent.press(view.getByTestId('search-filter-back'));
+          expect(mainBody().props.contentOffset).toEqual({ x: 0, y: offsets.at(-1) });
         }
         expect(view.getByLabelText(collapse).props.accessibilityState.expanded).toBe(true);
 
@@ -3399,7 +3396,7 @@ describe('Search state', () => {
         if (rangeEntry) await fireEvent.press(view.getByLabelText(rangeEntry));
         expect(view.getByLabelText(field).props.value).toBe('');
       } finally {
-        await act(() => DeviceEventEmitter.emit('keyboardDidHide', {}));
+        await hideAndroidKeyboard();
         platform.restore();
       }
     }

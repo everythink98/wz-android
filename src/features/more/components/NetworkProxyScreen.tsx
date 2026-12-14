@@ -566,14 +566,14 @@ function ProxyInput({
       <TextInput
         accessibilityLabel={label}
         autoCapitalize={autoCapitalize}
-        autoComplete={secureTextEntry ? 'current-password' : undefined}
+        autoComplete={secureTextEntry ? 'off' : undefined}
+        importantForAutofill={secureTextEntry ? 'no' : undefined}
         autoCorrect={false}
         keyboardType={keyboardType}
         placeholder={placeholder || label}
         placeholderTextColor={theme.muted}
         secureTextEntry={secureTextEntry}
         style={styles.input}
-        textContentType={secureTextEntry ? 'password' : undefined}
         value={value}
         onChange={recordUserInteraction}
         onChangeText={onChangeText}

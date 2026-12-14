@@ -1,31 +1,18 @@
 import { describe, expect, it, jest } from '@jest/globals';
-import React from 'react';
-import { AppState, Keyboard, Platform, StyleSheet, Text } from 'react-native';
+import { useState } from 'react';
+import { AppState, Platform, StyleSheet, Text, TextInput } from 'react-native';
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import { userPresent, recordUserInteraction } from '@/platform/network/userPresence';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { ModalSheetFrame, ModalSheetHeader } from '@/ui/controls/ModalSheetFrame';
 import { NavigationBackdropProvider, NavigationBackdropTarget } from '@/ui/navigation/NavigationGlass';
-import { act, fireEvent, render, within } from '../render';
+import { hideAndroidKeyboard, showAndroidKeyboard } from '../androidKeyboard';
+import { fireEvent, render, within } from '../render';
 
-jest.mock('react-native', () => {
-  const ReactModule = require('react') as typeof React;
-  const actual = jest.requireActual<typeof import('react-native')>('react-native');
-  let nextKeyboardAvoidingInstance = 0;
-  const KeyboardAvoidingView = ({ children, ...props }: React.PropsWithChildren<Record<string, unknown>>) => {
-    const [instance] = ReactModule.useState(() => (nextKeyboardAvoidingInstance += 1));
-    return ReactModule.createElement(
-      actual.View,
-      { ...props, testID: 'keyboard-avoiding-view', accessibilityValue: { text: String(instance) } },
-      children
-    );
-  };
-  return new Proxy(actual, {
-    get(target, property, receiver) {
-      return property === 'KeyboardAvoidingView' ? KeyboardAvoidingView : Reflect.get(target, property, receiver);
-    }
-  });
-});
+function DraftInput() {
+  const [draft, setDraft] = useState('');
+  return <TextInput testID="draft" value={draft} onChangeText={setDraft} />;
+}
 
 describe('ModalSheetFrame', () => {
   it.each([0, 24, 48])(
@@ -88,67 +75,91 @@ describe('ModalSheetFrame', () => {
       await fireEvent.press(view.getByRole('button', { name: '测试按钮' }));
       expect(press).toHaveBeenCalledTimes(1);
       expect(userPresent()).toBe(true);
-      expect(view.getByTestId('keyboard-avoiding-view').props.onStartShouldSetResponder).toBeUndefined();
+      expect(view.getByTestId('modal-sheet').parent?.props.onStartShouldSetResponder).toBeUndefined();
     } finally {
       clock.mockRestore();
       AppState.currentState = previous;
     }
   });
-  it('releases Android keyboard avoidance after every keyboard dismissal', async () => {
-    const originalPlatform = Platform.OS;
-    Object.defineProperty(Platform, 'OS', { configurable: true, value: 'android' });
-    let showKeyboard: (() => void) | undefined;
-    let hideKeyboard: (() => void) | undefined;
-    jest.spyOn(Keyboard, 'addListener').mockImplementation((event, listener) => {
-      if (event === 'keyboardDidShow') showKeyboard = listener as typeof showKeyboard;
-      if (event === 'keyboardDidHide') hideKeyboard = listener as typeof hideKeyboard;
-      return { remove: jest.fn() } as never;
-    });
-
+  it('releases Android keyboard avoidance without replacing the input or losing its draft', async () => {
+    const platform = jest.replaceProperty(Platform, 'OS', 'android');
     try {
       const view = await render(
         <ModalSheetFrame backdropLabel="关闭测试弹层" visible onRequestClose={jest.fn()}>
-          <Text>测试弹层</Text>
+          <DraftInput />
         </ModalSheetFrame>
       );
-      const keyboardAvoidingView = () => view.getByTestId('keyboard-avoiding-view');
-
-      expect(keyboardAvoidingView().props.enabled).toBe(false);
-      let instance = keyboardAvoidingView().props.accessibilityValue.text;
-      for (let cycle = 0; cycle < 2; cycle += 1) {
-        await act(async () => showKeyboard?.());
-        expect(keyboardAvoidingView().props.enabled).toBe(true);
-        expect(keyboardAvoidingView().props.accessibilityValue.text).toBe(instance);
-        await act(async () => hideKeyboard?.());
-        expect(keyboardAvoidingView().props.enabled).toBe(false);
-        expect(keyboardAvoidingView().props.accessibilityValue.text).not.toBe(instance);
-        instance = keyboardAvoidingView().props.accessibilityValue.text;
+      const root = view.getByTestId('modal-sheet').parent!;
+      const input = view.getByTestId('draft');
+      await fireEvent(root, 'layout', { nativeEvent: { layout: { x: 0, y: 0, width: 400, height: 800 } } });
+      for (const top of [500, 460]) {
+        await showAndroidKeyboard(top);
+        expect(root).toHaveStyle({ paddingBottom: 800 - top });
+        await fireEvent.changeText(input, `draft-${top}`);
+        await hideAndroidKeyboard();
+        expect(view.getByTestId('draft').props.value).toBe(`draft-${top}`);
+        expect(view.getByTestId('draft')).toBe(input);
+        expect(root).toHaveStyle({ paddingBottom: 0 });
       }
     } finally {
-      Object.defineProperty(Platform, 'OS', { configurable: true, value: originalPlatform });
+      await hideAndroidKeyboard();
+      platform.restore();
     }
   });
 
-  it('initializes legacy avoidance from a keyboard already open in the modal window', async () => {
+  it('resumes Android keyboard avoidance from the latest layout without waiting for a new layout', async () => {
     const platform = jest.replaceProperty(Platform, 'OS', 'android');
-    const metrics = jest
-      .spyOn(Keyboard, 'metrics')
-      .mockReturnValue({ screenY: 480, screenX: 0, width: 400, height: 320 });
-    const visible = jest.spyOn(Keyboard, 'isVisible').mockReturnValue(true);
+    const sheet = (enabled: boolean) => (
+      <ModalSheetFrame visible keyboardAvoiding={enabled} backdropLabel="关闭" onRequestClose={jest.fn()}>
+        <DraftInput />
+      </ModalSheetFrame>
+    );
     try {
+      const view = await render(sheet(true));
+      const root = view.getByTestId('modal-sheet').parent!;
+      const input = view.getByTestId('draft');
+      await fireEvent(root, 'layout', { nativeEvent: { layout: { x: 0, y: 0, width: 400, height: 800 } } });
+      await showAndroidKeyboard(500);
+      expect(root).toHaveStyle({ paddingBottom: 300 });
+
+      await view.rerender(sheet(false));
+      expect(root).toHaveStyle({ paddingBottom: 0 });
+      await view.rerender(sheet(true));
+      expect(root).toHaveStyle({ paddingBottom: 300 });
+
+      await view.rerender(sheet(false));
+      await fireEvent(root, 'layout', { nativeEvent: { layout: { x: 0, y: 0, width: 400, height: 640 } } });
+      await showAndroidKeyboard(460);
+      expect(root).toHaveStyle({ paddingBottom: 0 });
+      await view.rerender(sheet(true));
+      expect(root).toHaveStyle({ paddingBottom: 180 });
+      expect(view.getByTestId('draft')).toBe(input);
+    } finally {
+      await hideAndroidKeyboard();
+      platform.restore();
+    }
+  });
+
+  it('avoids an already open keyboard and only pads the part still overlapping a resized window', async () => {
+    const platform = jest.replaceProperty(Platform, 'OS', 'android');
+    try {
+      await showAndroidKeyboard(480);
       const view = await render(
         <ModalSheetFrame visible backdropLabel="关闭" onRequestClose={() => {}}>
           <Text>内容</Text>
         </ModalSheetFrame>
       );
-      const root = view.getByTestId('keyboard-avoiding-view');
-      for (const height of [800, 480]) {
+      const root = view.getByTestId('modal-sheet').parent!;
+      for (const height of [800, 480, 600]) {
         await fireEvent(root, 'layout', { nativeEvent: { layout: { x: 0, y: 0, width: 400, height } } });
-        expect(StyleSheet.flatten(root.props.style).paddingBottom ?? 0).toBe(Math.max(0, height - 480));
+        expect(root).toHaveStyle({ paddingBottom: Math.max(0, height - 480) });
       }
+      await showAndroidKeyboard(420);
+      expect(root).toHaveStyle({ paddingBottom: 180 });
+      await hideAndroidKeyboard();
+      expect(root).toHaveStyle({ paddingBottom: 0 });
     } finally {
-      visible.mockRestore();
-      metrics.mockRestore();
+      await hideAndroidKeyboard();
       platform.restore();
     }
   });

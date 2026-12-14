@@ -182,20 +182,8 @@ export function UnifiedLoginModal({
     setLoadedLoginForm(null);
   };
 
-  const isScrollFormPhase =
-    phase === 'custom_form' ||
-    phase === 'session_init' ||
-    phase === 'confirmation_pending' ||
-    phase === 'captcha_popup_stage1' ||
-    phase === 'clean_submit_stage2' ||
-    phase === 'two_factor' ||
-    phase === 'browser_otp_wait' ||
-    phase === 'browser_otp_prepare' ||
-    phase === 'browser_otp_redeem' ||
-    (phase === 'verifying' && state?.phase === 'verifying' && state.returnPhaseOnUnconfirmed !== 'legacy_webview');
-
-  const { androidKeyboardResetKey, androidKeyboardVisible, initialKeyboardTop, windowBottom, setWindowBottom } =
-    useAndroidModalKeyboard(visible && isScrollFormPhase);
+  const fallbackState = state?.phase === 'legacy_webview' || state?.phase === 'github_oauth' ? state : null;
+  const keyboard = useAndroidModalKeyboard(visible && !fallbackState);
 
   // The verification sheet covers the form while its keyboard is dismissed.
   useEffect(() => {
@@ -254,7 +242,6 @@ export function UnifiedLoginModal({
   const resumeBrowserOtp = state.phase === 'session_init' && state.resumeOtp === true;
   const interactiveChallenge = state.phase === 'session_init' && (state.challengeVisible === true || resumeBrowserOtp);
   const subtitle = buildHeaderSubtitle(state, sessionSummary, controller.proxyEnabled);
-  const fallbackState = state.phase === 'legacy_webview' || state.phase === 'github_oauth' ? state : null;
   const shouldMountLegacyOrGitHub = fallbackState !== null && !controller.webViewBlockMessage;
   const legacyLoading =
     shouldMountLegacyOrGitHub && (legacyLoadState?.key === legacyWebViewKey ? legacyLoadState.loading : true);
@@ -306,6 +293,15 @@ export function UnifiedLoginModal({
   })();
 
   const bottomPadding = Math.max(20, safeAreaInsets?.bottom ?? 0);
+  const scrollForm = (
+    <ScrollView
+      overScrollMode="never"
+      keyboardShouldPersistTaps="handled"
+      contentContainerStyle={[styles.scrollContent, { paddingBottom: bottomPadding }]}
+    >
+      {scrollBody}
+    </ScrollView>
+  );
   const resetLegacyDocument = (action: () => void) => {
     setWebViewError('');
     lastProbedUrlRef.current = '';
@@ -453,7 +449,8 @@ export function UnifiedLoginModal({
             importantForAccessibility={interactiveChallenge ? 'no-hide-descendants' : 'auto'}
           >
             <View
-              style={styles.flex}
+              onLayout={keyboard.onLayout}
+              style={[styles.flex, { paddingBottom: keyboard.paddingBottom }]}
               pointerEvents={captchaPopup ? 'none' : 'auto'}
               accessibilityElementsHidden={captchaPopup !== null}
               importantForAccessibility={captchaPopup ? 'no-hide-descendants' : 'auto'}
@@ -487,30 +484,11 @@ export function UnifiedLoginModal({
                     <LoadingState text="正在准备登录环境…" />
                   )}
                 </View>
+              ) : Platform.OS === 'android' ? (
+                scrollForm
               ) : (
-                <KeyboardAvoidingView
-                  key={Platform.OS === 'android' ? `${visible}-${androidKeyboardResetKey}` : undefined}
-                  behavior="height"
-                  enabled={visible && (Platform.OS !== 'android' || androidKeyboardVisible)}
-                  onLayout={
-                    initialKeyboardTop === undefined
-                      ? undefined
-                      : ({ nativeEvent: { layout } }) => setWindowBottom(layout.y + layout.height)
-                  }
-                  style={[
-                    styles.flex,
-                    initialKeyboardTop !== undefined && {
-                      paddingBottom: Math.max(0, windowBottom - initialKeyboardTop)
-                    }
-                  ]}
-                >
-                  <ScrollView
-                    overScrollMode="never"
-                    keyboardShouldPersistTaps="handled"
-                    contentContainerStyle={[styles.scrollContent, { paddingBottom: bottomPadding }]}
-                  >
-                    {scrollBody}
-                  </ScrollView>
+                <KeyboardAvoidingView behavior="height" style={styles.flex}>
+                  {scrollForm}
                 </KeyboardAvoidingView>
               )}
             </View>

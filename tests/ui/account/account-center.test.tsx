@@ -306,6 +306,11 @@ describe('Account center user authentication', () => {
       const view = await render(<AccountCenterPanel {...panelProps(onCommand)} />);
       await fireEvent.press(view.getByLabelText('站点设置'));
       await fireEvent.press(view.getByText('设置'));
+      for (const label of ['NodeSeek 登录账号', 'NodeSeek 登录密码']) {
+        const input = view.getByLabelText(label);
+        expect(input.props.autoComplete).toBe('off');
+        expect(input.props.importantForAutofill).toBe('no');
+      }
       for (let cycle = 0; cycle < 2; cycle += 1) {
         await act(() =>
           DeviceEventEmitter.emit('keyboardDidShow', {
