@@ -320,7 +320,7 @@ export async function readVerifiedSnapshot(sql: ReaderSql, current?: ReaderMeta)
   return readSnapshot(sql, settings, counts);
 }
 
-// Preserve native per-key conversion for NULs, invalid UTF-8 and non-text or long keys marked by NUL.
+// A NUL can be part of a key or the aggregate's marker for a long or non-text key.
 function decodeReaderKeys(bytes: Uint8Array): string[] | undefined {
   try {
     const json = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
@@ -328,6 +328,16 @@ function decodeReaderKeys(bytes: Uint8Array): string[] | undefined {
   } catch {
     return undefined;
   }
+}
+
+async function readKeysByKind(sql: ReaderSql, kind: ReaderCollection): Promise<string[]> {
+  // Some SQLite bindings truncate TEXT at NUL. Escape only those keys and keep native conversion for the rest.
+  const rows = await sql.getAllAsync<{ key: string; quotedKey: string | null }>(
+    `SELECT key, CASE WHEN typeof(key)='text' AND instr(key, char(0)) THEN json_quote(key) END AS quotedKey
+     FROM reader_records WHERE kind=?`,
+    kind
+  );
+  return rows.map(({ key, quotedKey }) => (quotedKey === null ? key : JSON.parse(quotedKey)));
 }
 
 export async function readReaderBootstrap(sql: ReaderSql): Promise<ReaderState> {
@@ -339,10 +349,8 @@ export async function readReaderBootstrap(sql: ReaderSql): Promise<ReaderState> 
      ) AS BLOB) AS keys FROM reader_records GROUP BY kind`
   );
   verifyRecordCounts(counts, rows);
-  const keysByKind = 'SELECT key FROM reader_records WHERE kind=?';
   for (const { kind, keys } of rows) {
-    const ids =
-      decodeReaderKeys(keys) ?? (await sql.getAllAsync<{ key: string }>(keysByKind, kind)).map((row) => row.key);
+    const ids = decodeReaderKeys(keys) ?? (await readKeysByKind(sql, kind));
     for (const id of ids) membership[kind][id] = true;
   }
   return { ...membership, settings, counts };

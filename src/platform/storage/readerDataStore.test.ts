@@ -1983,6 +1983,18 @@ describe('reader data storage authority', () => {
     expect(harness.queries.filter((sql) => /\bvalue\b|json_valid|json_type/i.test(sql))).toEqual([]);
   });
 
+  it('keeps distinct history keys with the same prefix when a long key forces a per-row read', async () => {
+    const store = await reopen();
+    const ids = ['中文😀', '中文😀\0a', '中文😀\0b', 'x'.repeat(257) + '\0end'];
+    const topics = ids.map((id) => ({ ...topic, source: 'v2ex' as const, id }));
+    for (const item of topics) await store.commitReaderCommand({ type: 'visit', topic: item, at });
+    closeTestConnections();
+
+    const state = await (await reopen()).loadReaderState();
+    expect(state.counts.history).toBe(topics.length);
+    expect(Object.keys(state.history).sort()).toEqual(topics.map(topicKey).sort());
+  });
+
   it.each([
     [256, 1],
     [257, 2]
