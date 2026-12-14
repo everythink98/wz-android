@@ -176,6 +176,14 @@ function sheetOpen(view: Rendered) {
   return view.getByTestId('composer-bottom-sheet', { includeHiddenElements: true }).props.pointerEvents === 'auto';
 }
 
+function waitForSheetUnmount(view: Rendered) {
+  return waitFor(() => {
+    // Formatting the mounted editor on a failed poll can block the close animation for the entire timeout.
+    const count = view.queryAllByTestId('composer-bottom-sheet', { includeHiddenElements: true }).length;
+    expect(count).toBe(0);
+  });
+}
+
 describe('composer submission through the production controller and sheet', () => {
   const transports: ComposerTransport[] = [];
   beforeEach(async () => {
@@ -458,11 +466,7 @@ describe('composer submission through the production controller and sheet', () =
     transport.outcome = 'success';
     await submit(view);
     await waitFor(() => expect(composerProofState(view).visible).toBe(false));
-    if (source === 'yaohuo') {
-      await waitFor(() =>
-        expect(view.queryByTestId('composer-bottom-sheet', { includeHiddenElements: true })).toBeNull()
-      );
-    }
+    if (source === 'yaohuo') await waitForSheetUnmount(view);
     expect(transport.requests).toHaveLength(2);
   });
   it('settles a confirmed reply even if the subsequent refresh fails', async () => {
@@ -493,9 +497,7 @@ describe('composer submission through the production controller and sheet', () =
     expect(view.getByRole('checkbox', { name: '是否通知楼主' }).props.accessibilityState.checked).toBe(false);
     await submit(view);
     await waitFor(() => expect(composerProofState(view)).toEqual({ visible: false, content: '', busy: false }));
-    await waitFor(() =>
-      expect(view.queryByTestId('composer-bottom-sheet', { includeHiddenElements: true })).toBeNull()
-    );
+    await waitForSheetUnmount(view);
     expect(transport.requests).toHaveLength(1);
   });
 
