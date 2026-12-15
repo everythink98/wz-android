@@ -135,6 +135,5 @@ describe('Topic formula rendering', () => {
     await waitFor(() => expect(view.getByTestId('forum-math-svg').props.xml).toBe('<svg>new</svg>'));
     await act(async () => resolveOld(svgResult));
     expect(view.getByTestId('forum-math-svg').props.xml).toBe('<svg>new</svg>');
-    await view.unmount();
   });
 });

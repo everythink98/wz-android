@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { useFocusEffect, useIsFocused } from '@react-navigation/native';
-import { Alert, AppState, Pressable, ScrollView, SectionList, StyleSheet, Text, View } from 'react-native';
+import { Alert, AppState, Pressable, ScrollView, SectionList, Text, View } from 'react-native';
 import { Check, ChevronRight, Copy, RefreshCw } from 'lucide-react-native';
 import * as Clipboard from 'expo-clipboard';
 import { IconButton } from '@/ui/controls/ButtonControls';
@@ -10,7 +10,6 @@ import { readNetworkLog, type NetworkLogEntry } from '@/platform/diagnostics/net
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
-import { createUiTypography, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
 import { errorMessage } from '@/platform/network/errors';
 import { sourceCatalog, sourceValues, type Source } from '@/domain/forum/sourceCatalog';
 import { checkForumConnectivity } from '@/sources/forumConnectivity';
@@ -23,6 +22,7 @@ import {
 import { NetworkProxyScreen } from './components/NetworkProxyScreen';
 import { useMoreRouteRuntime, type MoreRouteRuntimeValue } from './MoreRouteRuntime';
 import { createMoreScreenStyles } from './styles';
+import { createNetworkSettingsStyles } from './networkStyles';
 
 const modeRows: { id: NetworkMode; title: string; description: string }[] = [
   { id: 'system', title: '跟随系统', description: '使用 Android 的网络与 DNS 设置' },
@@ -32,58 +32,8 @@ const modeRows: { id: NetworkMode; title: string; description: string }[] = [
 const modeTitle = (mode?: NetworkMode) => modeRows.find((row) => row.id === mode)?.title;
 type Runtime = MoreRouteRuntimeValue['proxy'];
 
-function createSettingsStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const ui = createUiTypography(settings);
-  const accent = theme.dark ? theme.primary : theme.primaryStrong;
-  return StyleSheet.create({
-    page: { flex: 1, backgroundColor: theme.surface },
-    content: { paddingHorizontal: 20, paddingTop: 14, paddingBottom: 32, gap: 16 },
-    group: { borderBottomColor: theme.line, borderBottomWidth: StyleSheet.hairlineWidth },
-    heading: { ...ui.text(accent, 13, 18), fontWeight: '600', marginBottom: 2 },
-    status: { flexDirection: 'row', alignItems: 'center', paddingVertical: 10, gap: 12 },
-    row: {
-      minHeight: 48,
-      paddingVertical: 10,
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 12
-    },
-    rowCopy: { flex: 1, minWidth: 0, gap: 2 },
-    divider: { height: StyleSheet.hairlineWidth, backgroundColor: theme.line },
-    title: { ...ui.text(theme.ink, 15, 21), fontWeight: '500' },
-    active: { color: accent },
-    pressed: { opacity: 0.6 },
-    description: ui.text(theme.muted, 13, 19),
-    error: ui.text(theme.danger, 13, 19),
-    logToolbar: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      paddingHorizontal: 12,
-      backgroundColor: theme.surface,
-      borderBottomColor: theme.line,
-      borderBottomWidth: StyleSheet.hairlineWidth
-    },
-    logFilters: { flex: 1, minWidth: 0 },
-    logList: { paddingHorizontal: 20, paddingBottom: 24 },
-    logDay: { ...ui.text(accent, 13, 18), paddingTop: 16, paddingBottom: 4, fontWeight: '600' },
-    logRow: {
-      gap: 4,
-      paddingVertical: 10,
-      backgroundColor: theme.surface,
-      borderBottomColor: theme.line,
-      borderBottomWidth: StyleSheet.hairlineWidth
-    },
-    logLine: { flexDirection: 'row', alignItems: 'baseline', gap: 10 },
-    logSite: { flex: 1, ...ui.text(theme.ink, 14, 20), fontWeight: '600' },
-    logTime: { ...ui.text(theme.muted, 12, 17), fontVariant: ['tabular-nums'] },
-    logFeedback: { marginHorizontal: 16, marginTop: 10 },
-
-    logResult: { flexShrink: 1, textAlign: 'right' }
-  });
-}
-
 function Section({ title, children }: { title: string; children: ReactNode }) {
-  const { styles } = useReaderThemeStyles(createSettingsStyles);
+  const { styles } = useReaderThemeStyles(createNetworkSettingsStyles);
   return (
     <View>
       <Text accessibilityRole="header" style={styles.heading}>
@@ -109,7 +59,7 @@ function ChoiceRow({
   disabled?: boolean;
   onPress: () => void;
 }) {
-  const { styles, theme } = useReaderThemeStyles(createSettingsStyles);
+  const { styles, theme } = useReaderThemeStyles(createNetworkSettingsStyles);
   return (
     <>
       {divider && <View style={styles.divider} />}
@@ -127,7 +77,7 @@ function ChoiceRow({
         {selected === undefined ? (
           <ChevronRight size={18} color={theme.muted} />
         ) : (
-          <View style={{ width: 20 }}>{selected && <Check size={20} color={styles.active.color} />}</View>
+          <View style={styles.checkSlot}>{selected && <Check size={20} color={styles.active.color} />}</View>
         )}
       </Pressable>
     </>
@@ -140,7 +90,7 @@ const logFilters = [
 ];
 
 function NetworkLogScreen({ focused }: { focused: boolean }) {
-  const { styles } = useReaderThemeStyles(createSettingsStyles);
+  const { styles } = useReaderThemeStyles(createNetworkSettingsStyles);
   const [entries, setEntries] = useState<NetworkLogEntry[]>([]);
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [failuresOnly, setFailuresOnly] = useState(false);
@@ -258,7 +208,7 @@ function NetworkLogScreen({ focused }: { focused: boolean }) {
 }
 
 function ConnectivityTest({ fetcher, routeLabel }: { fetcher: Runtime['networkProxyFetcher']; routeLabel: string }) {
-  const { styles } = useReaderThemeStyles(createSettingsStyles);
+  const { styles } = useReaderThemeStyles(createNetworkSettingsStyles);
   const request = useRef<AbortController | null>(null);
   const [results, setResults] = useState<Partial<Record<Source, Awaited<ReturnType<typeof checkForumConnectivity>>>>>();
   useEffect(() => () => request.current?.abort(), []);
@@ -321,7 +271,7 @@ function NetworkSettingsOverview({
   openLog: () => void;
   openVerification?: () => void;
 }) {
-  const { styles } = useReaderThemeStyles(createSettingsStyles);
+  const { styles } = useReaderThemeStyles(createNetworkSettingsStyles);
   const [systemNetwork, setSystemNetwork] = useState<string>();
   useFocusEffect(
     useCallback(() => {

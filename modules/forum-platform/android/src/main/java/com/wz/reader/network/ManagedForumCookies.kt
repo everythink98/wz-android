@@ -1,7 +1,5 @@
 package com.wz.reader
 
-import android.os.Handler
-import android.os.Looper
 import android.webkit.CookieManager
 import com.facebook.react.modules.network.CookieJarContainer
 import java.io.IOException
@@ -23,6 +21,7 @@ internal const val FORUM_MEDIA_SOURCE_HEADER = "X-WZ-Forum-Media-Source"
 internal const val FORUM_MEDIA_IDENTITY_HEADER = "X-WZ-Forum-Media-Identity"
 internal const val FORUM_MEDIA_KIND_HEADER = "X-WZ-Forum-Media-Kind"
 internal const val FORUM_MEDIA_GENERATION_HEADER = "X-WZ-Read-Network-Generation"
+internal val NO_STORE_CACHE_CONTROL: CacheControl = CacheControl.Builder().noStore().build()
 
 private class MediaRequestCookiePolicy(credentialSource: String?) {
   private sealed interface Access {
@@ -99,7 +98,7 @@ internal class ForumMediaRequestInterceptor(
         }
       }
       .tag(ForumMediaRequestTag::class.java, ForumMediaRequestTag(source, kind))
-      .cacheControl(CacheControl.Builder().noStore().build())
+      .cacheControl(NO_STORE_CACHE_CONTROL)
       .build()
     return MediaRequestCookieContext.withPolicy(policy) {
       chain.proceed(sanitized)
@@ -146,9 +145,7 @@ internal class ReadOnlyWebViewCookieHandler(
     return try {
       val header = cookieReader(uri.toString())
       responses.observed(uri.toString(), source.takeIf { mediaPolicy == null }, header)
-      if (publicMedia) {
-        cfClearanceValues(header).filter(String::isNotBlank).joinToString("; ") { "cf_clearance=$it" }
-      } else header
+      if (publicMedia) cfClearanceCookieHeader(header) else header
     } catch (error: Exception) {
       responses.observed(uri.toString(), null, null)
       if (mediaPolicy == null) throw error else null
@@ -174,7 +171,7 @@ internal class ReadOnlyCookieJarContainer(
     delegate.loadForRequest(url)
 }
 
-private fun managedCookieSourceForHost(host: String?): String? {
+internal fun managedCookieSourceForHost(host: String?): String? {
   val normalizedHost = host?.lowercase(Locale.US) ?: return null
   return when {
     normalizedHost == "nodeseek.com" || normalizedHost.endsWith(".nodeseek.com") -> "nodeseek"
@@ -273,7 +270,7 @@ internal object ManagedForumCookies {
     val cookieManager = CookieManager.getInstance()
     val completion = CountDownLatch(plan.expirations.size)
     val callbackFailure = AtomicReference<Throwable?>(null)
-    val posted = Handler(Looper.getMainLooper()).post {
+    val posted = mainLooperHandler.post {
       for ((url, value) in plan.expirations) {
         try {
           cookieManager.setCookie(url, value) { _ ->

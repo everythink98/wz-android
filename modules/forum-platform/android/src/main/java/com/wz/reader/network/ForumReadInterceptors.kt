@@ -1,7 +1,6 @@
 package com.wz.reader
 
 import android.webkit.CookieManager
-import okhttp3.CacheControl
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.Request
@@ -77,7 +76,7 @@ internal class ForumReadRequestInterceptor : Interceptor {
             source.takeIf { cookiePolicy == "clearance-only" && (it == "linuxdo" || it == "nodeseek") },
             request.url
           ))
-          cacheControl(CacheControl.Builder().noStore().build())
+          cacheControl(NO_STORE_CACHE_CONTROL)
         }
         if (
           source != null &&
@@ -105,10 +104,8 @@ internal class ForumReadClearanceInterceptor(
     policy.observe(request, sourceForUrl)
     val sanitized = request.newBuilder().removeHeader("Cookie")
     if (policy.allowsCookies) {
-      val clearance = cfClearanceValues(cookieReader(url.toString())).filter { it.isNotBlank() }
-      if (clearance.isNotEmpty()) {
-        sanitized.header("Cookie", clearance.joinToString("; ") { "cf_clearance=$it" })
-      }
+      val clearance = cfClearanceCookieHeader(cookieReader(url.toString()))
+      if (clearance.isNotEmpty()) sanitized.header("Cookie", clearance)
     }
     // Clearance-only reads never own authenticated response-cookie writes or fallback.
     responses.observed(url.toString(), null, null)

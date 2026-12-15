@@ -14,18 +14,44 @@ export function nativeDiagnosticJournal(): NativeDiagnosticModule | undefined {
   return NativeModules.DiagnosticsModule as NativeDiagnosticModule | undefined;
 }
 
-export function diagnosticBuildContext() {
+type DiagnosticBuildContext = {
+  appVersion: string;
+  versionCode: number;
+  buildId?: string;
+  processSessionId?: string;
+};
+
+let cachedBuildContext:
+  | {
+      module: NativeDiagnosticModule | undefined;
+      rawBuildId: unknown;
+      rawProcessSessionId: unknown;
+      value: DiagnosticBuildContext;
+    }
+  | undefined;
+
+export function diagnosticBuildContext(): DiagnosticBuildContext {
   const module = nativeDiagnosticJournal();
-  return {
+  const rawBuildId = module?.buildId;
+  const rawProcessSessionId = module?.processSessionId;
+  if (
+    cachedBuildContext &&
+    cachedBuildContext.module === module &&
+    cachedBuildContext.rawBuildId === rawBuildId &&
+    cachedBuildContext.rawProcessSessionId === rawProcessSessionId
+  ) {
+    return cachedBuildContext.value;
+  }
+  const value: DiagnosticBuildContext = {
     appVersion: appConfig.expo.version,
     versionCode: appConfig.expo.android.versionCode,
-    ...(typeof module?.buildId === 'string' && /^[a-f0-9]{32}$/.test(module.buildId)
-      ? { buildId: module.buildId }
-      : {}),
-    ...(typeof module?.processSessionId === 'string' && /^process-[a-f0-9]{32}$/.test(module.processSessionId)
-      ? { processSessionId: module.processSessionId }
+    ...(typeof rawBuildId === 'string' && /^[a-f0-9]{32}$/.test(rawBuildId) ? { buildId: rawBuildId } : {}),
+    ...(typeof rawProcessSessionId === 'string' && /^process-[a-f0-9]{32}$/.test(rawProcessSessionId)
+      ? { processSessionId: rawProcessSessionId }
       : {})
   };
+  cachedBuildContext = { module, rawBuildId, rawProcessSessionId, value };
+  return value;
 }
 
 export type DiagnosticJournalSnapshot = {
@@ -55,6 +81,9 @@ export async function readDiagnosticJournal(deadline = Date.now() + 5_000): Prom
     if (!result || typeof result !== 'object') return { ...empty, status: 'failed' };
     const raw = result as Record<string, unknown>;
     const health: Record<string, number | boolean> = {};
+    const copyCount = (targetKey: string, value: unknown) => {
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) health[targetKey] = value;
+    };
     const counts = [
       'droppedCount',
       'rotationCount',
@@ -65,16 +94,13 @@ export async function readDiagnosticJournal(deadline = Date.now() + 5_000): Prom
     const source = raw.health && typeof raw.health === 'object' ? (raw.health as Record<string, unknown>) : {};
     health.available = source.available === true;
     for (const key of ['queueDroppedCount', 'crashWriteFailureCount', 'crashReadFailureCount']) {
-      const value = source[key];
-      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) health[key] = value;
+      copyCount(key, source[key]);
     }
     for (const channel of ['js', 'native']) {
       const values = source[channel];
       if (!values || typeof values !== 'object') continue;
       for (const key of counts) {
-        const value = (values as Record<string, unknown>)[key];
-        if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
-          health[`${channel}${key[0].toUpperCase()}${key.slice(1)}`] = value;
+        copyCount(`${channel}${key[0].toUpperCase()}${key.slice(1)}`, (values as Record<string, unknown>)[key]);
       }
     }
     return {

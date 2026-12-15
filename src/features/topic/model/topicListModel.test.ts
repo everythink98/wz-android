@@ -11,15 +11,11 @@ import {
   topicListReadingRevision,
   type TopicListItem
 } from './topicListModel';
+import { createTestReply } from '../../../../tests/helpers/topicFixtures';
 
 const selectionToken = '{"owners":[],"prefix":[],"version":1}';
 
-const reply: Reply = {
-  author: 'alice',
-  contentHtml: '<p>reply</p>',
-  createdAt: '2026-08-09T00:00:00.000Z',
-  floor: 2
-};
+const reply: Reply = createTestReply(2, 'alice', '<p>reply</p>', { createdAt: '2026-08-09T00:00:00.000Z' });
 
 function acceptedAnswerItem(
   html: string,

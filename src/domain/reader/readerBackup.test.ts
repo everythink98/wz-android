@@ -15,6 +15,8 @@ import {
   parseReaderBackupJson
 } from './readerBackup';
 import type { Topic } from '@/domain/forum/models';
+import { expectExcludes } from '../../../tests/unit/checks';
+import { createTestTopic } from '../../../tests/helpers/topicFixtures';
 
 describe('reader JSON backup', () => {
   it.each(['favorite', 'profile'] as const)('removes every copy of a private topic identified in the %s', (marker) => {
@@ -55,15 +57,7 @@ describe('reader JSON backup', () => {
   });
   it('drops private LinuxDo topics and matching cross-collection tombstones on export, import and migration', () => {
     const data = createEmptyReaderData();
-    const topic: Topic = {
-      source: 'linuxdo',
-      id: '7',
-      title: 'Private conversation',
-      author: 'alice',
-      createdAt: '',
-      url: 'https://linux.do/t/7',
-      isPrivateMessage: true
-    };
+    const topic: Topic = createTestTopic('linuxdo', '7', { title: 'Private conversation', isPrivateMessage: true });
     const record = { topic, savedAt: '2026-05-20T00:00:00Z' };
     data.favorites['linuxdo:7'] = record;
     data.deletedRecords.history['linuxdo:7'] = record.savedAt;
@@ -100,15 +94,7 @@ describe('reader JSON backup', () => {
       ...createEmptyReaderData(),
       favorites: {
         ['__proto__']: {
-          topic: {
-            source: 'linuxdo',
-            id: '7',
-            title: 'Private conversation',
-            author: 'alice',
-            createdAt: '',
-            url: 'https://linux.do/t/7',
-            isPrivateMessage: true
-          },
+          topic: createTestTopic('linuxdo', '7', { title: 'Private conversation', isPrivateMessage: true }),
           savedAt: '2026-05-20T00:00:00Z'
         }
       },
@@ -200,9 +186,7 @@ describe('reader JSON backup', () => {
     expect(parsed).not.toHaveProperty('later');
     expect(parsed).not.toHaveProperty('subscriptions');
     expect(parsed.deletedRecords).not.toHaveProperty('subscriptions');
-    expect(json).not.toContain('secret');
-    expect(json).not.toContain('nodeseekCookie');
-    expect(json).not.toContain('sidyaohuo');
+    expectExcludes(json, 'secret', 'nodeseekCookie', 'sidyaohuo');
   });
 
   it('exports current content source preferences once in their configured order', () => {
@@ -253,14 +237,7 @@ describe('reader JSON backup', () => {
   it('preserves literal entity text across saving, exporting and importing a topic', () => {
     const data = createEmptyReaderData();
     const title = 'How to print &amp;lt; and &#128512; literally';
-    const topic: Topic = {
-      source: 'v2ex',
-      id: '7',
-      title,
-      author: 'alice',
-      createdAt: '',
-      url: 'https://www.v2ex.com/t/7'
-    };
+    const topic: Topic = createTestTopic('v2ex', '7', { title });
     data.history[topicKey(topic)] = { topic, savedAt: '2026-05-20T00:00:00.000Z' };
     const json = exportReaderBackupJson(data);
     expect(JSON.parse(json).history['v2ex:7'].topic.title).toBe(title);
@@ -315,16 +292,13 @@ describe('reader JSON backup', () => {
   });
 
   it('keeps yaohuo reader records in current local JSON backups', () => {
-    const topic: Topic = {
-      source: 'yaohuo',
-      id: '1',
+    const topic: Topic = createTestTopic('yaohuo', '1', {
       title: '妖火帖子',
-      author: 'alice',
       category: '妖火茶馆',
       url: 'https://yaohuo.me/bbs-1.html',
       createdAt: '2026-05-20T00:00:00.000Z',
       replyCount: 1
-    };
+    });
     const data = createEmptyReaderData();
     data.favorites[topicKey(topic)] = { topic, savedAt: '2026-05-20T00:00:00.000Z' };
 

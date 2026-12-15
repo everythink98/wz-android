@@ -1,4 +1,4 @@
-import type { HTMLElement } from 'node-html-parser';
+import { HTMLElement } from 'node-html-parser';
 import { normalizeTopicId } from '@/domain/forum/numericValues';
 import { mergeTopics, TopicMerge } from '@/domain/forum/feed';
 import {
@@ -26,14 +26,18 @@ import {
   elementText,
   escapeHtmlFully,
   escapeHtmlText,
+  hasHtmlAncestor,
   hasRenderableHtmlContent,
+  htmlClassTokens,
   isRecord,
+  nodeTagName,
   parsePositiveInteger,
   parseHtml,
   textExcerpt,
   textExcerptFromPlainText,
   textContentFromHtml,
-  toIsoString
+  toIsoString,
+  walkHtmlElements
 } from '@/domain/forum/html';
 import { prepareSanitizedForumContent } from '@/domain/forum/topicContentSplit';
 import {
@@ -400,22 +404,38 @@ function parseV2exReplyDetail(
     const fields: Partial<Record<'floor' | 'content' | 'avatar' | 'ago' | 'time', HTMLElement>> = {};
     let authorLevelLabel: string | undefined;
     let thanksCount: number | undefined;
+    let strongMemberLink: HTMLElement | undefined;
+    let darkMemberLink: HTMLElement | undefined;
+    let anyMemberLink: HTMLElement | undefined;
     // Use the decoded class attribute so entity-separated names match the original CSS selectors.
-    for (const node of element.querySelectorAll('[class], time')) {
-      const names = node.getAttribute('class')?.split(/\s+/) ?? [];
-      if (names.includes('no')) fields.floor ??= node;
-      if (names.includes('reply_content')) fields.content ??= node;
-      if (names.includes('avatar') && node.localName === 'img') fields.avatar ??= node;
-      if (names.includes('badge') && names.includes('pro')) authorLevelLabel = 'Pro';
-      const ago = names.includes('ago');
-      if (ago) fields.ago ??= node;
-      const small = names.includes('small');
-      const time = !fields.time && (ago || node.localName === 'time' || (small && names.includes('fade')));
-      if (!time && (!small || thanksCount)) continue;
-      const thanks = parseV2exThanksCount(node);
-      if (small) thanksCount ??= thanks;
-      if (time && !thanks) fields.time = node;
-    }
+    walkHtmlElements(element, (node, tag) => {
+      const names = htmlClassTokens(node);
+      if (names || tag === 'time') {
+        const classNames = names ?? [];
+        if (classNames.includes('no')) fields.floor ??= node;
+        if (classNames.includes('reply_content')) fields.content ??= node;
+        if (classNames.includes('avatar') && tag === 'img') fields.avatar ??= node;
+        if (classNames.includes('badge') && classNames.includes('pro')) authorLevelLabel = 'Pro';
+        const ago = classNames.includes('ago');
+        if (ago) fields.ago ??= node;
+        const small = classNames.includes('small');
+        const time = !fields.time && (ago || tag === 'time' || (small && classNames.includes('fade')));
+        if (time || (small && !thanksCount)) {
+          const thanks = parseV2exThanksCount(node);
+          if (small) thanksCount ??= thanks;
+          if (time && !thanks) fields.time = node;
+        }
+      }
+      if (tag === 'a' && node.rawAttrs && (!strongMemberLink || !darkMemberLink || !anyMemberLink)) {
+        const href = node.getAttribute('href');
+        if (href && href.startsWith('/member/')) {
+          if (!strongMemberLink && hasHtmlAncestor(node.parentNode, (a) => nodeTagName(a) === 'strong'))
+            strongMemberLink = node;
+          if (!darkMemberLink && names?.includes('dark')) darkMemberLink = node;
+          if (!anyMemberLink) anyMemberLink = node;
+        }
+      }
+    });
     const floor = parsePositiveInteger(fields.floor?.text);
     const replyTimeText = elementText(fields.time);
     const createdAt =
@@ -427,10 +447,7 @@ function parseV2exReplyDetail(
       '';
     const replyContent = fields.content?.innerHTML || '';
     const replyTarget = v2exReplyTarget(replyContent);
-    const authorLink =
-      element.querySelector('strong a[href^="/member/"]') ||
-      element.querySelector('a.dark[href^="/member/"]') ||
-      element.querySelector('a[href^="/member/"]');
+    const authorLink = strongMemberLink || darkMemberLink || anyMemberLink;
     const author = elementText(authorLink);
     const preparedContent = prepareSanitizedForumContent(replyContent, {
       baseUrl: BASE_URL,
@@ -459,16 +476,39 @@ function parseV2exReplyDetail(
 }
 
 const PAGE_CONTROLS = 'a[href], input[onclick], button[onclick]';
-const TOPIC_CONTENT = `:is(.topic_content, .reply_content, .subtle, .markdown_body, blockquote, ${REPLY_ROWS})`;
-// Ignore both a content wrapper acting as a link and controls nested inside it.
-const TOPIC_PAGE_CONTROLS = `:is(${PAGE_CONTROLS}):not(${TOPIC_CONTENT}, ${TOPIC_CONTENT} *)`;
+const V2EX_TOPIC_CONTENT_CLASS_PATTERN = /(?:^|\s)(?:topic_content|reply_content|subtle|markdown_body)(?:\s|$)/;
+
+function isV2exTopicContentNode(node: HTMLElement, tag: string) {
+  if (tag === 'blockquote') return true;
+  if (!node.rawAttrs) return false;
+  const id = node.getAttribute('id');
+  if (id && id.startsWith('r_')) return true;
+  const className = node.getAttribute('class');
+  return Boolean(className && V2EX_TOPIC_CONTENT_CLASS_PATTERN.test(className));
+}
+
+function collectV2exTopicPageControls(root: HTMLElement) {
+  // Ignore both a content wrapper acting as a link and controls nested inside it.
+  const controls: HTMLElement[] = [];
+  walkHtmlElements(root, (node, tag) => {
+    if (isV2exTopicContentNode(node, tag)) return false;
+    if (
+      node.rawAttrs &&
+      ((tag === 'a' && node.hasAttribute('href')) ||
+        ((tag === 'input' || tag === 'button') && node.hasAttribute('onclick')))
+    ) {
+      controls.push(node);
+    }
+  });
+  return controls;
+}
 
 function parseV2exLinkedTopicPages(root: HTMLElement, id: string) {
   const linkedPages = new Set<number>();
   const expectedOrigin = new URL(BASE_URL).origin;
   const expectedPath = `/t/${encodeURIComponent(id)}`;
   const topicPageUrl = `${BASE_URL}${expectedPath}`;
-  for (const link of root.querySelectorAll(TOPIC_PAGE_CONTROLS)) {
+  for (const link of collectV2exTopicPageControls(root)) {
     const rawHref = v2exPageControlHref(link);
     if (!rawHref.includes('?')) continue;
     const isPager =

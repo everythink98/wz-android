@@ -1,11 +1,47 @@
-import { encodeNodeSeekPayload, encodeNodeSeekPostData } from '../../../tests/helpers/nodeSeekPayload';
+import { nodeSeekComment, encodeNodeSeekPayload, encodeNodeSeekPostData } from '../../../tests/helpers/nodeSeekPayload';
 import { describe, expect, it, vi } from 'vitest';
 import { nextNodeSeekListPage, optionalInteger, parseNodeSeekPageDocument } from './protocol';
 import { parseHtmlTopics } from './feedParser';
 import type { Fetcher } from '@/platform/network/request';
 import { withHtmlDecodedInputBudget, withHtmlWorkBudget } from '../../../tests/helpers/htmlWorkBudget';
+import { createTestTopic, testForumUser } from '../../../tests/helpers/topicFixtures';
 
 describe('NodeSeek reader', () => {
+  it.each([false, true])(
+    'bounds missing poll reads and discards unstarted work on cancellation (cancel=%s)',
+    async (cancel) => {
+      const { getNodeSeekReplies } = await import('./reader');
+      const controller = new AbortController();
+      const ids = Array.from({ length: 18 }, (_, index) => String(index + 1));
+      let active = 0;
+      let peak = 0;
+      const fetcher = vi.fn<Fetcher>(async () => {
+        peak = Math.max(peak, ++active);
+        await Promise.resolve();
+        if (cancel) controller.abort();
+        active--;
+        return new Response('Unavailable', { status: 503 });
+      });
+      const result = getNodeSeekReplies('1', {
+        fetcher,
+        signal: controller.signal,
+        order: 'oldest',
+        position: { kind: 'start' },
+        topicPage: {
+          topicId: '1',
+          order: 'oldest',
+          pollIds: [...ids, ...ids],
+          page: { items: [], hasMore: false, nextPage: null }
+        }
+      });
+      if (cancel) await expect(result).rejects.toThrow();
+      else expect((await result).nodeSeekPendingPollIds).toEqual(ids);
+      expect(peak).toBeGreaterThan(0);
+      expect(peak).toBeLessThanOrEqual(4);
+      expect(fetcher).toHaveBeenCalledTimes(cancel ? peak : ids.length);
+    }
+  );
+
   it('keeps the first rendered body, author links and distinct next and last pages', async () => {
     const { getNodeSeekTopic, getNodeSeekReplies } = await import('./reader');
     const html =
@@ -71,10 +107,8 @@ describe('NodeSeek reader', () => {
     const fetcher = async (input: string) => {
       const page = Number(new URL(input).pathname.split('-').at(-1));
       read.push(page);
-      const comments = [
-        { commentId: 1000 + page, floorIndex: 10 * (page - 1) + 1, poster: { name: 'bob' }, markdown: 'Reply ' + page }
-      ];
-      if (page === 1) comments.unshift({ commentId: 1, floorIndex: 0, poster: { name: 'op' }, markdown: 'Opening' });
+      const comments = [nodeSeekComment(1000 + page, 'bob', 'Reply ' + page, { floorIndex: 10 * (page - 1) + 1 })];
+      if (page === 1) comments.unshift(nodeSeekComment(1, 'op', 'Opening', { floorIndex: 0 }));
       const payload = encodeNodeSeekPostData({
         postId: 52,
         postPage: page,
@@ -142,14 +176,8 @@ describe('NodeSeek reader', () => {
     };
     expect(mergeRenderedNodeSeekReply(missing, reply)).toMatchObject(reply);
     const topic = {
-      source: 'nodeseek' as const,
-      id: '4',
-      author: 'alice',
-      title: 'topic',
-      url: 'https://www.nodeseek.com/post-4-1',
-      categoryId: 'daily',
+      ...createTestTopic('nodeseek', '4', { title: 'topic', categoryId: 'daily' }),
       contentHtml: 'body',
-      createdAt: '',
       replies: []
     };
     expect(mergeRenderedNodeSeekTopic({ ...topic, categoryId: undefined }, topic).categoryId).toBe('daily');
@@ -191,8 +219,8 @@ describe('NodeSeek reader', () => {
       const page = String(input).endsWith('-2') ? 2 : 1;
       const floor = page === 2 ? 11 : 3;
       const comments = [
-        { commentId: 1, floorIndex: 0, poster: { name: 'alice' }, markdown: '正文' },
-        { commentId: 2, floorIndex: floor, poster: { name: 'bob' }, markdown: '回复' }
+        nodeSeekComment(1, 'alice', '正文', { floorIndex: 0 }),
+        nodeSeekComment(2, 'bob', '回复', { floorIndex: floor })
       ];
       const payload = encodeNodeSeekPostData({
         postId: 42,
@@ -621,13 +649,7 @@ describe('NodeSeek reader', () => {
     expect(feed[0]?.excerpt).toBe('How to type &copy; &amp; &#128; and <tag> in Markdown');
     expect(feed[1]?.excerpt).toBe('Literal &copy; &amp;copy; &#x1F600 in content');
 
-    const profile = {
-      source: 'nodeseek' as const,
-      id: '7',
-      username: 'alice',
-      displayName: 'alice',
-      url: 'https://www.nodeseek.com/space/7'
-    };
+    const profile = { ...testForumUser('nodeseek', '7', 'alice'), displayName: 'alice' };
     const userTopics = parseNodeSeekUserTopics(
       profile,
       [{ post_id: 701, title: 'Topic', text: 'Literal &copy; &amp; &#128; summary' }],
@@ -676,13 +698,7 @@ describe('NodeSeek contract fixes (pre-fix regressions)', () => {
   it('does not treat topic access rank as reply floor in user list-comments (#10)', async () => {
     const { parseNodeSeekUserReplies } = await import('./userParser');
     const { sourceDiagnosticSummary } = await import('@/platform/diagnostics/sourceDiagnosticSummary');
-    const profile = {
-      source: 'nodeseek' as const,
-      id: '42',
-      username: 'alice',
-      displayName: 'alice',
-      url: 'https://www.nodeseek.com/space/42'
-    };
+    const profile = { ...testForumUser('nodeseek', '42', 'alice'), displayName: 'alice' };
     const result = parseNodeSeekUserReplies(
       profile,
       [

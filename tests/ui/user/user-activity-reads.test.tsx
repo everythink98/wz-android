@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook, waitFor } from '@testing-library/react-native';
-import { actAndWait } from '../../helpers/actAndWait';
+import { actStart, actResolveAndWait, actAndWait } from '../../helpers/actAndWait';
 import { createNavigationContainerRef, NavigationContainer } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { createReadGateway } from '@/sources/readGateway';
@@ -14,13 +14,17 @@ import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
 import type { Source, UserReference } from '@/domain/forum/models';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
-import { createSiteSessionStates } from '@/domain/session/siteSessionState';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { fireEvent, render } from '../render';
-import { projectTestAccountSessions } from '../../helpers/accountSessions';
+import {
+  createLoggedInSession,
+  projectTestAccountSessions,
+  createSiteSessionStates
+} from '../../helpers/accountSessions';
 
 import { createUserActivityResponse, laneFor } from '../../fixtures/userActivityEvidence';
+import { testForumUser } from '../../helpers/topicFixtures';
 
 type Handoff = 'settled' | 'open' | 'resuming';
 
@@ -90,10 +94,10 @@ const Stack = createNativeStackNavigator<RootStackParamList>();
 it('keeps a User activity error out of the shared Account profile status', async () => {
   appQueryClient.clear();
   const fixture = setup('linuxdo');
-  const user = { source: 'linuxdo' as const, id: 'alice', username: 'alice', url: 'https://linux.do/u/alice' };
+  const user = testForumUser('linuxdo', 'alice', 'alice');
   const session = projectTestAccountSessions(
     createSiteSessionStates({
-      linuxdo: { site: 'linuxdo', status: 'logged-in', cookieSummary: [], isVerifying: false, currentUser: user }
+      linuxdo: createLoggedInSession('linuxdo', { currentUser: user })
     })
   ).linuxdo;
   const userPage = await fixture.mount(user);
@@ -164,29 +168,25 @@ describe('NodeSeek profile error recovery', () => {
         username: 'alice',
         url: 'https://www.nodeseek.com/member?t=alice'
       });
-      try {
-        if (target === 'topic page') {
-          await waitFor(() => expect(hook.result.current.userProfile?.nextTopicsCursor).toBe('2'));
-          await actAndWait(() => hook.result.current.loadMoreActivity('topics'));
-        }
-        await waitFor(() => expect(fixture.showNodeSeekVerification).toHaveBeenCalledTimes(1));
-        const recovery = fixture.showNodeSeekVerification.mock.calls[0]?.[1];
-        expect(recovery?.isCurrent?.()).toBe(true);
-        fixture.setHandoff('open');
+      if (target === 'topic page') {
+        await waitFor(() => expect(hook.result.current.userProfile?.nextTopicsCursor).toBe('2'));
+        await actAndWait(() => hook.result.current.loadMoreActivity('topics'));
+      }
+      await waitFor(() => expect(fixture.showNodeSeekVerification).toHaveBeenCalledTimes(1));
+      const recovery = fixture.showNodeSeekVerification.mock.calls[0]?.[1];
+      expect(recovery?.isCurrent?.()).toBe(true);
+      fixture.setHandoff('open');
+      await act(async () => hook.rerender(undefined));
+      expect(recovery?.isCurrent?.()).toBe(true);
+      fixture.setHandoff('resuming');
+      await actAndWait(() => expect(recovery?.resume()).resolves.toBe('completed'));
+      expect(requests.filter((handoff) => handoff === 'resuming')).toHaveLength(1);
+      expect(fixture.showNodeSeekVerification).toHaveBeenCalledTimes(1);
+      if (target === 'topic page') {
         await act(async () => hook.rerender(undefined));
-        expect(recovery?.isCurrent?.()).toBe(true);
-        fixture.setHandoff('resuming');
-        await actAndWait(() => expect(recovery?.resume()).resolves.toBe('completed'));
-        expect(requests.filter((handoff) => handoff === 'resuming')).toHaveLength(1);
-        expect(fixture.showNodeSeekVerification).toHaveBeenCalledTimes(1);
-        if (target === 'topic page') {
-          await act(async () => hook.rerender(undefined));
-          await waitFor(() =>
-            expect(hook.result.current.userProfile?.topics?.map(({ id }) => id)).toEqual(['101', '202'])
-          );
-        }
-      } finally {
-        await hook.unmount();
+        await waitFor(() =>
+          expect(hook.result.current.userProfile?.topics?.map(({ id }) => id)).toEqual(['101', '202'])
+        );
       }
     }
   );
@@ -235,10 +235,7 @@ describe('NodeSeek profile error recovery', () => {
       });
       const previous = hook.result.current.userProfile;
       refreshing = true;
-      let refresh!: ReturnType<typeof hook.result.current.refreshUser>;
-      await act(async () => {
-        refresh = hook.result.current.refreshUser();
-      });
+      const { pending: refresh } = await actStart(() => hook.result.current.refreshUser());
       await waitFor(() => {
         expect(fixture.urls.map(laneFor).slice(-2)).toEqual(['topics', 'replies']);
         expect(hook.result.current.userBusy).toBe(true);
@@ -253,10 +250,11 @@ describe('NodeSeek profile error recovery', () => {
         await Promise.resolve();
       });
       const afterDuplicate = fixture.urls.length;
-      await act(async () => {
-        repliesResponse.resolve(new Response('activity unavailable', { status: 503 }));
-        await expect(refresh).resolves.toBe('failed');
-      });
+      await actResolveAndWait(
+        repliesResponse,
+        () => expect(refresh).resolves.toBe('failed'),
+        new Response('activity unavailable', { status: 503 })
+      );
       expect(whileRefreshing).toEqual({ headerBusy: true, results: previous });
       expect(afterDuplicate).toBe(beforeDuplicate);
       expect(hook.result.current.userProfile).toBe(previous);
@@ -288,30 +286,26 @@ describe('NodeSeek profile error recovery', () => {
         return Response.json({ success: true, [lane === 'topics' ? 'discussions' : 'comments']: [row] });
       });
       const hook = await fixture.mount();
-      try {
-        await waitFor(() => expect(hook.result.current.userProfile?.[lane]).toHaveLength(1));
-        await actAndWait(() => hook.result.current.loadMoreActivity(lane));
-        await waitFor(() => expect(hook.result.current.userProfile?.[lane]).toHaveLength(2));
-        failing = true;
-        await actAndWait(() => expect(hook.result.current.refreshUser()).resolves.toBe('failed'));
-        await waitFor(() =>
-          expect(
-            lane === 'topics' ? hook.result.current.userTopicsError : hook.result.current.userRepliesError
-          ).not.toBeNull()
-        );
-        expect(hook.result.current.userProfile?.[lane]).toHaveLength(2);
-        const before = fixture.urls.length;
-        failing = false;
-        await act(async () => {
-          await (lane === 'topics' ? hook.result.current.retryUserTopics() : hook.result.current.retryUserReplies());
-        });
-        expect(fixture.urls.slice(before).map((url) => [laneFor(url), new URL(url).searchParams.get('page')])).toEqual([
-          [lane, '1']
-        ]);
-        await waitFor(() => expect(hook.result.current.userProfile?.[lane]).toHaveLength(1));
-      } finally {
-        await hook.unmount();
-      }
+      await waitFor(() => expect(hook.result.current.userProfile?.[lane]).toHaveLength(1));
+      await actAndWait(() => hook.result.current.loadMoreActivity(lane));
+      await waitFor(() => expect(hook.result.current.userProfile?.[lane]).toHaveLength(2));
+      failing = true;
+      await actAndWait(() => expect(hook.result.current.refreshUser()).resolves.toBe('failed'));
+      await waitFor(() =>
+        expect(
+          lane === 'topics' ? hook.result.current.userTopicsError : hook.result.current.userRepliesError
+        ).not.toBeNull()
+      );
+      expect(hook.result.current.userProfile?.[lane]).toHaveLength(2);
+      const before = fixture.urls.length;
+      failing = false;
+      await actAndWait(() =>
+        lane === 'topics' ? hook.result.current.retryUserTopics() : hook.result.current.retryUserReplies()
+      );
+      expect(fixture.urls.slice(before).map((url) => [laneFor(url), new URL(url).searchParams.get('page')])).toEqual([
+        [lane, '1']
+      ]);
+      await waitFor(() => expect(hook.result.current.userProfile?.[lane]).toHaveLength(1));
     }
   );
 
@@ -367,28 +361,24 @@ describe('NodeSeek profile error recovery', () => {
       { wrapper: QueryTestWrapper }
     );
     const requestedPaths = () => fixture.urls.map((url) => new URL(url).pathname);
-    try {
-      const retry = await view.findByRole('button', { name: '重试资料' });
-      expect(requestedPaths()).toEqual(failedPath === lookup ? [lookup] : [lookup, profilePath]);
-      expect(view.queryByRole('button', { name: '关注' })).toBeNull();
+    const retry = await view.findByRole('button', { name: '重试资料' });
+    expect(requestedPaths()).toEqual(failedPath === lookup ? [lookup] : [lookup, profilePath]);
+    expect(view.queryByRole('button', { name: '关注' })).toBeNull();
 
-      if (leaves) {
-        const queuedPress = retry.props.onClick;
-        expect(queuedPress).toEqual(expect.any(Function));
-        await act(() => navigationRef.navigate('MainTabs', { screen: 'feed' }));
-        expect(navigationRef.getCurrentRoute()?.name).toBe('MainTabs');
-        await act(() => queuedPress({ target: 1, currentTarget: 1, nativeEvent: {} }));
-        expect(requestedPaths()).toEqual([lookup]);
-        return;
-      }
-
-      await fireEvent.press(retry);
-      expect(await view.findByRole('button', { name: '关注' })).toBeTruthy();
-      expect(requestedPaths().filter((path) => path === lookup)).toHaveLength(failedPath === lookup ? 2 : 1);
-      expect(requestedPaths().filter((path) => path === profilePath)).toHaveLength(failedPath === profilePath ? 2 : 1);
-    } finally {
-      await view.unmount();
+    if (leaves) {
+      const queuedPress = retry.props.onClick;
+      expect(queuedPress).toEqual(expect.any(Function));
+      await act(() => navigationRef.navigate('MainTabs', { screen: 'feed' }));
+      expect(navigationRef.getCurrentRoute()?.name).toBe('MainTabs');
+      await act(() => queuedPress({ target: 1, currentTarget: 1, nativeEvent: {} }));
+      expect(requestedPaths()).toEqual([lookup]);
+      return;
     }
+
+    await fireEvent.press(retry);
+    expect(await view.findByRole('button', { name: '关注' })).toBeTruthy();
+    expect(requestedPaths().filter((path) => path === lookup)).toHaveLength(failedPath === lookup ? 2 : 1);
+    expect(requestedPaths().filter((path) => path === profilePath)).toHaveLength(failedPath === profilePath ? 2 : 1);
   });
 });
 
@@ -412,14 +402,13 @@ describe.each(['nodeseek', 'linuxdo', 'v2ex', 'yaohuo'] as const)('%s independen
       const good = hook.result.current.userProfile?.[other];
       const before = fixture.urls.length;
       fixture.fail(undefined);
-      await act(async () => {
-        await (lane === 'topics' ? hook.result.current.retryUserTopics() : hook.result.current.retryUserReplies());
-      });
+      await actAndWait(() =>
+        lane === 'topics' ? hook.result.current.retryUserTopics() : hook.result.current.retryUserReplies()
+      );
       await waitFor(() => expect(hook.result.current.userProfile?.[lane]).toHaveLength(1));
       expect(hook.result.current.userProfile?.[other]).toBe(good);
       expect(fixture.urls.slice(before).some((url) => laneFor(url) === other)).toBe(false);
       expect(fixture.urls.slice(before)).toHaveLength(1);
-      await hook.unmount();
     }
   );
 
@@ -435,7 +424,6 @@ describe.each(['nodeseek', 'linuxdo', 'v2ex', 'yaohuo'] as const)('%s independen
     }
     expect(fixture.urls.filter((url) => laneFor(url) === 'topics')).toHaveLength(1);
     expect(fixture.urls.filter((url) => laneFor(url) === 'replies')).toHaveLength(1);
-    await hook.unmount();
   });
 
   it('distinguishes a successful empty activity result from a failed read', async () => {
@@ -444,7 +432,6 @@ describe.each(['nodeseek', 'linuxdo', 'v2ex', 'yaohuo'] as const)('%s independen
     await waitFor(() => expect(hook.result.current.userProfile?.replies).toEqual([]));
     expect(hook.result.current.userTopicsError).toBeNull();
     expect(hook.result.current.userRepliesError).toBeNull();
-    await hook.unmount();
   });
 
   it.each(['topics', 'replies'] as const)('retains trusted %s data when a refresh fails', async (lane) => {
@@ -457,7 +444,6 @@ describe.each(['nodeseek', 'linuxdo', 'v2ex', 'yaohuo'] as const)('%s independen
     await actAndWait(() => expect(hook.result.current.refreshUser()).resolves.toBe('failed'));
     expect(hook.result.current.userProfile?.[lane]).toBe(previous);
     expect(hook.result.current.userError).toBeNull();
-    await hook.unmount();
   });
 });
 
@@ -497,27 +483,23 @@ describe('Yaohuo user activity pagination', () => {
           : { hasMore: profile?.hasMoreReplies, cursor: profile?.nextRepliesCursor };
       };
       const loadMore = () => hook.result.current.loadMoreActivity(lane);
-      try {
-        await waitFor(() => expect(activity()).toHaveLength(initialCount));
-        await actAndWait(() => loadMore());
-        await waitFor(() => expect(activity()).toHaveLength(initialCount + 1));
-        await actAndWait(() => loadMore());
-        await waitFor(() => expect(continuation().hasMore).toBe(false));
-        const afterRedirect = continuation();
-        await actAndWait(() => loadMore());
+      await waitFor(() => expect(activity()).toHaveLength(initialCount));
+      await actAndWait(() => loadMore());
+      await waitFor(() => expect(activity()).toHaveLength(initialCount + 1));
+      await actAndWait(() => loadMore());
+      await waitFor(() => expect(continuation().hasMore).toBe(false));
+      const afterRedirect = continuation();
+      await actAndWait(() => loadMore());
 
-        expect({
-          afterRedirect,
-          items: activity()?.length,
-          pagesRequested: fixture.urls.filter((url) => laneFor(url) === lane).map(pageNumber)
-        }).toEqual({
-          afterRedirect: { hasMore: false, cursor: null },
-          items: initialCount + 1,
-          pagesRequested: [1, 2, 3]
-        });
-      } finally {
-        await hook.unmount();
-      }
+      expect({
+        afterRedirect,
+        items: activity()?.length,
+        pagesRequested: fixture.urls.filter((url) => laneFor(url) === lane).map(pageNumber)
+      }).toEqual({
+        afterRedirect: { hasMore: false, cursor: null },
+        items: initialCount + 1,
+        pagesRequested: [1, 2, 3]
+      });
     }
   );
 
@@ -554,22 +536,18 @@ describe('Yaohuo user activity pagination', () => {
         ? hook.result.current.userProfile?.hasMoreTopics
         : hook.result.current.userProfile?.hasMoreReplies;
     const loadMore = () => hook.result.current.loadMoreActivity(lane);
-    try {
-      await waitFor(() => expect(activity()).toHaveLength(initialCount));
-      expect(hasMore()).toBe(true);
+    await waitFor(() => expect(activity()).toHaveLength(initialCount));
+    expect(hasMore()).toBe(true);
 
-      await actAndWait(() => loadMore());
-      await waitFor(() => expect(activity()).toHaveLength(initialCount + 1));
-      expect(hasMore()).toBe(forward);
-      await actAndWait(() => loadMore());
+    await actAndWait(() => loadMore());
+    await waitFor(() => expect(activity()).toHaveLength(initialCount + 1));
+    expect(hasMore()).toBe(forward);
+    await actAndWait(() => loadMore());
 
-      expect(fixture.urls.filter((url) => laneFor(url) === lane).map(pageNumber)).toEqual(forward ? [1, 2, 3] : [1, 2]);
-      await waitFor(() => {
-        expect(activity()).toHaveLength(initialCount + (forward ? 2 : 1));
-        expect(hasMore()).toBe(false);
-      });
-    } finally {
-      await hook.unmount();
-    }
+    expect(fixture.urls.filter((url) => laneFor(url) === lane).map(pageNumber)).toEqual(forward ? [1, 2, 3] : [1, 2]);
+    await waitFor(() => {
+      expect(activity()).toHaveLength(initialCount + (forward ? 2 : 1));
+      expect(hasMore()).toBe(false);
+    });
   });
 });

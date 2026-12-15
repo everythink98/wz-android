@@ -9,22 +9,16 @@ const mockInjectJavaScript = jest.fn();
 const mockWebViewRender = jest.fn<(url: string) => void>();
 const mockWebViewPropsByUrl = new Map<string, Record<string, any>>();
 
-jest.mock('react-native-webview', () => {
-  const ReactModule = require('react') as typeof React;
-  const Native = require('react-native') as typeof import('react-native');
-  return {
-    WebView: ReactModule.forwardRef(function MockWebView(props: Record<string, any>, ref) {
+jest.mock('react-native-webview', () =>
+  require('../webViewMock').createWebViewMock({
+    forwardProps: false,
+    handle: () => ({ injectJavaScript: mockInjectJavaScript, stopLoading: jest.fn() }),
+    onRender: (props: Record<string, any>) => {
       mockWebViewRender(props.source.uri);
       mockWebViewPropsByUrl.set(props.source.uri, props);
-      const handle = ReactModule.useMemo(
-        () => ({ injectJavaScript: mockInjectJavaScript, stopLoading: jest.fn() }),
-        []
-      );
-      ReactModule.useImperativeHandle(ref, () => handle, [handle]);
-      return ReactModule.createElement(Native.View);
-    })
-  };
-});
+    }
+  })
+);
 
 function createHostProps() {
   const requests: React.ComponentProps<typeof HiddenBrowserHost>['requests'] = { linuxDo: null, nodeSeek: null };

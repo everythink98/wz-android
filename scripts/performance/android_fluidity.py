@@ -116,17 +116,21 @@ def deadline_windows(frames, period, windows):
     timed = sorted(((int(row["vsync_ns"]), row) for row in frames if optional_int(row["vsync_ns"]) is not None),
                    key=lambda item: (item[0], int(item[1]["token"])))
     complete_targets = len(timed) == len(frames)
-    pairs = missed_target_pairs([row for _, row in timed], period)
+    targets = [at for at, _ in timed]
+    pairs = missed_target_pairs([row for _, row in timed], period) if complete_targets else []
+    # Pairs come from adjacent sorted targets, so both endpoint lists are monotonic.
+    starts = [int(a['vsync_ns']) for a, _ in pairs]
+    ends = [int(b['vsync_ns']) for _, b in pairs]
     presented = sorted({int(row["shown"]) for row in frames})
     result = {}
     for name, lo, hi in windows:
         if hi <= lo:
             continue
-        selected = [row for at, row in timed if at is not None and lo <= at < hi]
-        adjacent = sum(lo <= int(a['vsync_ns']) and int(b['vsync_ns']) < hi for a, b in pairs)
+        selected = bisect_left(targets, hi) - bisect_left(targets, lo)
+        adjacent = max(0, bisect_left(ends, hi) - bisect_left(starts, lo))
         observed = presented[bisect_left(presented, lo):bisect_left(presented, hi)]
         gaps = [b - a for a, b in zip(observed, observed[1:])]
-        result[name] = {"presentedFramesWithExpectedVsync": len(selected), "expectedAdjacentPresentedMissPairs": adjacent if complete_targets else None,
+        result[name] = {"presentedFramesWithExpectedVsync": selected, "expectedAdjacentPresentedMissPairs": adjacent if complete_targets else None,
                         "distinctPresentations": len(observed), "maxPresentedGapMs": round(max(gaps) / 1e6, 3) if gaps else None}
     return result
 

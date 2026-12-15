@@ -55,10 +55,11 @@ class TopicShareCaptureTest {
     val random = Random(7)
     try {
       val file = writeTopicShareCapture(directory, width, height, {}) { writer ->
-        val row = IntArray(width)
+        val pixels = IntArray(width * 8)
         for (y in 0 until height) {
-          for (x in row.indices) row[x] = random.nextInt()
-          writer.row(row)
+          val start = (y % 8) * width
+          for (x in 0 until width) pixels[start + x] = random.nextInt()
+          writer.row(pixels, start)
         }
       }
       DataInputStream(file.inputStream()).use { input ->

@@ -48,12 +48,12 @@ internal data class ForumOwnerSelectionSlice(
   val endAffinity: ForumSelectionAffinity
 )
 
-internal enum class ForumSelectionFailure {
-  BlankIdentity,
-  DuplicateNativeId,
-  DuplicateRowKey,
-  InvalidSelectionToken,
-  RevisionReused
+internal enum class ForumSelectionFailure(val eventCode: String) {
+  BlankIdentity("blank-identity"),
+  DuplicateNativeId("duplicate-native-id"),
+  DuplicateRowKey("duplicate-row-key"),
+  InvalidSelectionToken("invalid-selection-token"),
+  RevisionReused("revision-reused")
 }
 
 internal sealed interface ForumSelectionUpdate {
@@ -260,20 +260,11 @@ internal class ForumSelectionDocument {
     val first = document.boundary(documentId, towardEnd = false) ?: return false
     val last = document.boundary(documentId, towardEnd = true) ?: return false
     val start = ForumSelectionAnchor(
-      documentId,
-      document.revision,
-      first.definition.rowKey,
-      0,
-      0,
-      ForumSelectionAffinity.Upstream
+      documentId, document.revision, first.definition.rowKey, 0, 0, ForumSelectionAffinity.Upstream
     )
     val end = ForumSelectionAnchor(
-      documentId,
-      document.revision,
-      last.definition.rowKey,
-      last.token.owners.lastIndex,
-      last.token.owners.last().text.length,
-      ForumSelectionAffinity.Downstream
+      documentId, document.revision, last.definition.rowKey,
+      last.token.owners.lastIndex, last.token.owners.last().text.length, ForumSelectionAffinity.Downstream
     )
     val selection = Selection.All(ForumSelectionRange(start, end))
     if (current.selection == selection) return false
@@ -283,10 +274,8 @@ internal class ForumSelectionDocument {
 
   fun expectedOwnerTexts(documentId: String, rowKey: String): List<String>? =
     (state as? DocumentState.Ready)?.document?.row(rowKey)
-    ?.takeIf { it.definition.documentId == documentId }
-    ?.token
-    ?.owners
-    ?.map { it.text }
+      ?.takeIf { it.definition.documentId == documentId }
+      ?.token?.owners?.map { it.text }
 
   fun anchor(
     documentId: String,
@@ -296,15 +285,7 @@ internal class ForumSelectionDocument {
     affinity: ForumSelectionAffinity
   ): ForumSelectionAnchor? {
     val revision = (state as? DocumentState.Ready)?.document?.revision ?: return null
-    val anchor = ForumSelectionAnchor(
-      documentId,
-      revision,
-      rowKey,
-      ownerOrdinal,
-      utf16Offset,
-      affinity
-    )
-    return anchor.takeIf(::isValid)
+    return ForumSelectionAnchor(documentId, revision, rowKey, ownerOrdinal, utf16Offset, affinity).takeIf(::isValid)
   }
 
   fun selectedSlice(documentId: String, rowKey: String, ownerOrdinal: Int): ForumOwnerSelectionSlice? {
@@ -372,16 +353,29 @@ internal class ForumSelectionDocument {
   fun compareAnchors(left: ForumSelectionAnchor, right: ForumSelectionAnchor): Int? {
     val document = (state as? DocumentState.Ready)?.document ?: return null
     if (left.documentId != right.documentId || left.revision != document.revision || right.revision != document.revision) return null
-    val leftRow = rowIndex(left)
-    val rightRow = rowIndex(right)
+    val leftRow = rowIndex(document, left.documentId, left.rowKey)
+    val rightRow = rowIndex(document, right.documentId, right.rowKey)
     if (leftRow < 0 || rightRow < 0) return null
     return comparePositions(left, right, leftRow, rightRow)
   }
 
-  private fun rowIndex(anchor: ForumSelectionAnchor): Int {
-    val document = (state as? DocumentState.Ready)?.document ?: return -1
-    val index = document.rowIndexesByKey[anchor.rowKey] ?: return -1
-    return if (document.rows[index].definition.documentId == anchor.documentId) index else -1
+  fun compareOwnerOrder(
+    documentId: String,
+    leftRowKey: String,
+    leftOwnerOrdinal: Int,
+    rightRowKey: String,
+    rightOwnerOrdinal: Int
+  ): Int? {
+    val document = (state as? DocumentState.Ready)?.document ?: return null
+    val leftRow = rowIndex(document, documentId, leftRowKey)
+    val rightRow = rowIndex(document, documentId, rightRowKey)
+    if (leftRow < 0 || rightRow < 0) return null
+    return if (leftRow != rightRow) leftRow.compareTo(rightRow) else leftOwnerOrdinal.compareTo(rightOwnerOrdinal)
+  }
+
+  private fun rowIndex(document: CompiledDocument, documentId: String, rowKey: String): Int {
+    val index = document.rowIndexesByKey[rowKey] ?: return -1
+    return if (document.rows[index].definition.documentId == documentId) index else -1
   }
 
   private fun isValid(anchor: ForumSelectionAnchor): Boolean {
@@ -404,46 +398,67 @@ private object SelectionTokenParser {
   private const val MAX_OWNERS = 2_048
   private const val MAX_TAPE_ENTRIES = 8_192
   private const val MAX_SEGMENTS = 8_192
+  private val EMPTY_TOKEN = SelectionToken("", emptyList())
+  private const val CANONICAL_EMPTY_TOKEN = """{"owners":[],"prefix":[],"version":1}"""
+  private const val VERSION_FIRST_EMPTY_TOKEN = """{"version":1,"prefix":[],"owners":[]}"""
 
-  fun parse(raw: String): SelectionToken? = runCatching {
-    val root = JSONObject(raw)
-    if (root.optInt("version", -1) != 1) return null
-    val prefix = parseSegments(root.optJSONArray("prefix") ?: JSONArray()) ?: return null
-    val ownersJson = root.optJSONArray("owners") ?: return null
-    if (ownersJson.length() > MAX_OWNERS) return null
-    val owners = ArrayList<OwnerToken>(ownersJson.length())
-    repeat(ownersJson.length()) { ownerIndex ->
-      val ownerJson = ownersJson.optJSONObject(ownerIndex) ?: return null
-      val text = ownerJson.optStringStrict("text") ?: return null
-      val tapeJson = ownerJson.optJSONArray("tape") ?: return null
-      if (tapeJson.length() > MAX_TAPE_ENTRIES) return null
-      val tape = ArrayList<CopyInsertion>(tapeJson.length())
-      var previousOffset = -1
-      repeat(tapeJson.length()) { tapeIndex ->
-        val insertionJson = tapeJson.optJSONObject(tapeIndex) ?: return null
-        val at = insertionJson.optInt("at", -1)
-        val insertedText = insertionJson.optStringStrict("text") ?: return null
-        if (at < previousOffset || at < 0 || at > text.length) return null
-        previousOffset = at
-        tape += CopyInsertion(at, insertedText)
+  fun parse(raw: String): SelectionToken? {
+    if (raw == CANONICAL_EMPTY_TOKEN || raw == VERSION_FIRST_EMPTY_TOKEN) return EMPTY_TOKEN
+    return runCatching {
+      val root = JSONObject(raw)
+      if (root.optInt("version", -1) != 1) return null
+      val prefixJson = root.optJSONArray("prefix")
+      val prefix = if (prefixJson == null) "" else parseSegments(prefixJson) ?: return null
+      val ownersJson = root.optJSONArray("owners") ?: return null
+      val ownerCount = ownersJson.length()
+      if (ownerCount > MAX_OWNERS) return null
+      if (ownerCount == 0) return if (prefix.isEmpty()) EMPTY_TOKEN else SelectionToken(prefix, emptyList())
+      val owners = ArrayList<OwnerToken>(ownerCount)
+      repeat(ownerCount) { ownerIndex ->
+        val ownerJson = ownersJson.optJSONObject(ownerIndex) ?: return null
+        val text = ownerJson.optStringStrict("text") ?: return null
+        val tapeJson = ownerJson.optJSONArray("tape") ?: return null
+        val tapeCount = tapeJson.length()
+        if (tapeCount > MAX_TAPE_ENTRIES) return null
+        val tape = if (tapeCount == 0) {
+          emptyList()
+        } else {
+          ArrayList<CopyInsertion>(tapeCount).also { list ->
+            var previousOffset = -1
+            repeat(tapeCount) { tapeIndex ->
+              val insertionJson = tapeJson.optJSONObject(tapeIndex) ?: return null
+              val at = insertionJson.optInt("at", -1)
+              val insertedText = insertionJson.optStringStrict("text") ?: return null
+              if (at < previousOffset || at < 0 || at > text.length) return null
+              previousOffset = at
+              list += CopyInsertion(at, insertedText)
+            }
+          }
+        }
+        val trailing = parseSegments(ownerJson.optJSONArray("trailing") ?: return null) ?: return null
+        owners += OwnerToken(text, tape, trailing)
       }
-      val trailing = parseSegments(ownerJson.optJSONArray("trailing") ?: return null) ?: return null
-      owners += OwnerToken(text, tape, trailing)
-    }
-    SelectionToken(prefix, owners)
-  }.getOrNull()
+      SelectionToken(prefix, owners)
+    }.getOrNull()
+  }
 
   private fun parseSegments(array: JSONArray): String? {
-    if (array.length() > MAX_SEGMENTS) return null
-    if (array.length() == 0) return ""
+    val count = array.length()
+    if (count > MAX_SEGMENTS) return null
+    if (count == 0) return ""
+    if (count == 1) return parseSegmentText(array.optJSONObject(0))
     return buildString {
-      repeat(array.length()) { index ->
-        val item = array.optJSONObject(index) ?: return null
-        val kind = item.optStringStrict("kind") ?: return null
-        if (kind != "media" && kind != "separator") return null
-        append(item.optStringStrict("text") ?: return null)
+      repeat(count) { index ->
+        append(parseSegmentText(array.optJSONObject(index)) ?: return null)
       }
     }
+  }
+
+  private fun parseSegmentText(item: JSONObject?): String? {
+    if (item == null) return null
+    val kind = item.optStringStrict("kind") ?: return null
+    if (kind != "media" && kind != "separator") return null
+    return item.optStringStrict("text")
   }
 }
 

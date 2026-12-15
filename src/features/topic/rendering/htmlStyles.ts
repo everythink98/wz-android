@@ -1,5 +1,12 @@
+import { wrappedRow } from '@/ui/theme/layout';
 import { StyleSheet } from 'react-native';
-import { type ReadingTypography, fontFamilyValue, LINK_COLOR, type ReaderTheme } from '@/ui/theme/tokens';
+import {
+  createReaderFontSizer,
+  fontFamilyValue,
+  readerLinkColor,
+  type ReaderTheme,
+  type ReadingTypography
+} from '@/ui/theme/tokens';
 import type { ForumContentPart } from '@/domain/forum/topicContentSplit';
 
 export function contentBoundaryForContinuation(continuation: ForumContentPart) {
@@ -10,77 +17,31 @@ export function contentBoundaryForContinuation(continuation: ForumContentPart) {
 }
 
 export function createHtmlRendererStyles(settings: ReadingTypography, theme: ReaderTheme) {
-  const linkColor = theme.dark ? theme.primary : LINK_COLOR;
-  const appFontFamily = fontFamilyValue(settings.fontFamily);
+  const linkColor = readerLinkColor(theme);
+  const fontFamily = fontFamilyValue(settings.fontFamily);
+  const scale = createReaderFontSizer(settings);
+  const text = (color: string, size: number, lineHeight: number, fontWeight?: '600') => ({
+    color,
+    fontFamily,
+    fontSize: scale(size),
+    lineHeight: scale(lineHeight),
+    ...(fontWeight ? { fontWeight } : {})
+  });
+  const refText = (color: string, size: number, fontWeight?: '600') => ({
+    ...text(color, size, 18, fontWeight),
+    includeFontPadding: false,
+    textAlignVertical: 'center' as const
+  });
+  const htmlReplyReferenceLabel = refText(theme.muted, 12);
   return StyleSheet.create({
-    htmlMentionLink: {
-      color: linkColor,
-      fontFamily: appFontFamily,
-      fontSize: Math.round(15 * settings.fontScale),
-      fontWeight: '600',
-      lineHeight: Math.round(24 * settings.fontScale)
-    },
-    htmlFloorLink: {
-      color: linkColor,
-      fontFamily: appFontFamily,
-      fontSize: Math.round(13 * settings.fontScale),
-      fontWeight: '600',
-      lineHeight: Math.round(22 * settings.fontScale)
-    },
-    htmlReplyReferenceRow: {
-      alignItems: 'center',
-      alignSelf: 'stretch',
-      flexDirection: 'row',
-      flexWrap: 'wrap',
-      gap: 5,
-      marginBottom: 4,
-      marginTop: -1
-    },
-    htmlReplyReferenceLabel: {
-      color: theme.muted,
-      fontFamily: appFontFamily,
-      fontSize: Math.round(12 * settings.fontScale),
-      includeFontPadding: false,
-      lineHeight: Math.round(18 * settings.fontScale),
-      textAlignVertical: 'center'
-    },
-    htmlReplyReferenceMentionText: {
-      color: linkColor,
-      fontFamily: appFontFamily,
-      fontSize: Math.round(13 * settings.fontScale),
-      fontWeight: '600',
-      includeFontPadding: false,
-      lineHeight: Math.round(18 * settings.fontScale),
-      textAlignVertical: 'center'
-    },
-    htmlReplyReferenceSeparator: {
-      color: theme.muted,
-      fontFamily: appFontFamily,
-      fontSize: Math.round(12 * settings.fontScale),
-      includeFontPadding: false,
-      lineHeight: Math.round(18 * settings.fontScale),
-      textAlignVertical: 'center'
-    },
-    htmlReplyReferenceFloorText: {
-      color: theme.muted,
-      fontFamily: appFontFamily,
-      fontSize: Math.round(12 * settings.fontScale),
-      fontWeight: '600',
-      includeFontPadding: false,
-      lineHeight: Math.round(18 * settings.fontScale),
-      textAlignVertical: 'center'
-    },
-    inlineForumImageText: {
-      color: theme.ink,
-      fontFamily: appFontFamily,
-      fontSize: Math.round(16 * settings.fontScale),
-      lineHeight: Math.round(20 * settings.fontScale)
-    },
-    inlineForumImage: {
-      width: Math.round(104 * settings.fontScale),
-      height: Math.round(82 * settings.fontScale),
-      marginHorizontal: 2,
-      resizeMode: 'contain'
-    }
+    htmlMentionLink: text(linkColor, 15, 24, '600'),
+    htmlFloorLink: text(linkColor, 13, 22, '600'),
+    htmlReplyReferenceRow: { ...wrappedRow(5), alignSelf: 'stretch', marginBottom: 4, marginTop: -1 },
+    htmlReplyReferenceLabel,
+    htmlReplyReferenceMentionText: refText(linkColor, 13, '600'),
+    htmlReplyReferenceSeparator: htmlReplyReferenceLabel,
+    htmlReplyReferenceFloorText: refText(theme.muted, 12, '600'),
+    inlineForumImageText: text(theme.ink, 16, 20),
+    inlineForumImage: { width: scale(104), height: scale(82), marginHorizontal: 2, resizeMode: 'contain' }
   });
 }

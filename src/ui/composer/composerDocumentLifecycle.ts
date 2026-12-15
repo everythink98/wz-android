@@ -17,6 +17,7 @@ type InstalledDocument = Omit<DocumentInit, 'payload'> & {
   properties: EditorProperties;
   lastSent: string;
   confirmed: Draft;
+  confirmedRequestId?: string;
   revision: number;
 };
 type Phase = 'empty' | 'loading' | 'loading-retained' | 'timed-out' | 'timed-out-retained' | 'ready' | 'gone';
@@ -156,8 +157,14 @@ export function createComposerDocumentLifecycle(initial: DocumentInit | null) {
     setRevision(revision: number) {
       if (installed) installed.revision = revision;
     },
-    confirm(snapshot: ComposerSnapshot) {
+    get confirmedText() {
+      return installed?.confirmedRequestId
+        ? { id: installed.confirmedRequestId, markdown: installed.confirmed.markdown }
+        : undefined;
+    },
+    confirm(snapshot: ComposerSnapshot, requestId?: string) {
       if (!installed) return;
+      installed.confirmedRequestId = requestId;
       installed.confirmed = { markdown: snapshot.markdown, pendingNodeSeekPolls: snapshot.pendingNodeSeekPolls };
       installed.lastSent = snapshot.markdown;
       installed.revision = snapshot.revision;

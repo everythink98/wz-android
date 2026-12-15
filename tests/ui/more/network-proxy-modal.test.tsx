@@ -8,26 +8,13 @@ import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { NetworkProxyScreen } from '@/features/more/components/NetworkProxyScreen';
 import { createTheme, resolveReaderStyleSettings } from '@/ui/theme/tokens';
 import { createMoreScreenStyles } from '@/features/more/styles';
+import { expectTexts } from '../checks';
 
 let mockBottomInset = 0;
 jest.mock('react-native-safe-area-context', () => ({
   ...jest.requireActual<typeof import('react-native-safe-area-context')>('react-native-safe-area-context'),
   useSafeAreaInsets: () => ({ top: 0, right: 0, bottom: mockBottomInset, left: 0 })
 }));
-
-jest.mock('lucide-react-native', () => {
-  const Icon = () => null;
-  return {
-    Activity: Icon,
-    ArrowLeft: Icon,
-    Check: Icon,
-    Info: Icon,
-    Pencil: Icon,
-    Plus: Icon,
-    Trash2: Icon,
-    X: Icon
-  };
-});
 
 const readerData = createEmptyReaderData();
 const theme = createTheme(readerData.settings);
@@ -104,9 +91,7 @@ describe('Network proxy settings', () => {
     await fireEvent.press(view.getByText('添加代理'));
     await fireEvent.press(view.getByLabelText('确定'));
 
-    expect(view.getByText('请填写名称')).toBeTruthy();
-    expect(view.getByText('请填写服务器')).toBeTruthy();
-    expect(view.getByText('端口必须是 1-65535')).toBeTruthy();
+    expectTexts(view, '请填写名称', '请填写服务器', '端口必须是 1-65535');
     expect(onUpsertProfile).not.toHaveBeenCalled();
   });
 
@@ -152,9 +137,7 @@ describe('Network proxy settings', () => {
     await fireEvent.changeText(view.getByLabelText('密码'), ' ');
     await fireEvent.press(view.getByLabelText('确定'));
 
-    await waitFor(() => {
-      expect(alert).toHaveBeenCalledWith('服务器代理', '代理保存失败');
-    });
+    await waitFor(() => expect(alert).toHaveBeenCalledWith('服务器代理', '代理保存失败'));
     expect(onUpsertProfile).toHaveBeenCalledWith(
       expect.objectContaining({
         name: '公司代理',
@@ -284,9 +267,7 @@ describe('Network proxy settings', () => {
     );
 
     await fireEvent.press(view.getByText('备用代理'));
-    await waitFor(() => {
-      expect(onSelectProfile).toHaveBeenCalledWith(backupProfile.id);
-    });
+    await waitFor(() => expect(onSelectProfile).toHaveBeenCalledWith(backupProfile.id));
 
     await fireEvent.press(view.getAllByLabelText('编辑代理')[1]);
     expect(view.getByText('编辑代理')).toBeTruthy();
@@ -295,7 +276,7 @@ describe('Network proxy settings', () => {
     await fireEvent.changeText(view.getByLabelText('名称'), '家庭代理');
     await fireEvent.press(view.getByLabelText('确定'));
 
-    await waitFor(() => {
+    await waitFor(() =>
       expect(onUpsertProfile).toHaveBeenCalledWith(
         expect.objectContaining({
           id: backupProfile.id,
@@ -304,8 +285,8 @@ describe('Network proxy settings', () => {
           host: 'proxy.example.com',
           port: 8080
         })
-      );
-    });
+      )
+    );
   });
 
   it.each([0, 24, 48])(
@@ -358,8 +339,6 @@ describe('Network proxy settings', () => {
       buttons?.find((button) => button.text === '删除')?.onPress?.();
       await Promise.resolve();
     });
-    await waitFor(() => {
-      expect(onDeleteProfile).toHaveBeenCalledWith(backupProfile.id);
-    });
+    await waitFor(() => expect(onDeleteProfile).toHaveBeenCalledWith(backupProfile.id));
   });
 });

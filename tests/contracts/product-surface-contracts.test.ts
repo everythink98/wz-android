@@ -37,6 +37,7 @@ import {
   RELEASE_CAPABILITY_IDS
 } from './capabilities.mjs';
 import capabilitiesJson from './capabilities.json';
+import { createSessionRuntimeSnapshot } from '../helpers/accountSessions';
 
 const rootDir = path.resolve(__dirname, '../..');
 
@@ -283,15 +284,10 @@ describe('sourceCatalog, readPlan, feedOptions, searchFilters, and topicActions 
         state: 'blocked',
         reason: 'identity-pending'
       });
-      const anonymousSession: ForumReadSession = {
-        source,
-        sourceEnabled: true,
-        authenticated: false,
+      const anonymousSession: ForumReadSession = createSessionRuntimeSnapshot(source, {
         identityKey: '',
-        identityTrust: 'confirmed',
-        authSurfaceOpen: false,
-        sessionEpoch: 1
-      };
+        identityTrust: 'confirmed'
+      });
       expect(resolveForumReadPlan(source, 'search', true, anonymousSession)).toMatchObject({
         state: 'ready',
         lane: 'public',
@@ -311,15 +307,10 @@ describe('sourceCatalog, readPlan, feedOptions, searchFilters, and topicActions 
     }
 
     // Yaohuo has zero remote public read operations (local categories only when unauthenticated).
-    const yaohuoAnonymous: ForumReadSession = {
-      source: 'yaohuo',
-      sourceEnabled: true,
-      authenticated: false,
+    const yaohuoAnonymous: ForumReadSession = createSessionRuntimeSnapshot('yaohuo', {
       identityKey: '',
-      identityTrust: 'confirmed',
-      authSurfaceOpen: false,
-      sessionEpoch: 1
-    };
+      identityTrust: 'confirmed'
+    });
     for (const operation of ALL_READ_OPERATIONS) {
       expect(forumReadOperationIsPublic('yaohuo', operation)).toBe(false);
       if (operation === 'categories') {

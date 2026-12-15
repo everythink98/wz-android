@@ -6,6 +6,7 @@ import { DetailActionButton, type DetailActionTone } from '@/features/topic/comp
 import { createTopicStyles } from '@/features/topic/styles';
 import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
 import { fireEvent, render } from '../render';
+import { expectNoTexts, expectTexts } from '../checks';
 
 const TestIcon = (({ color, fill, size, strokeWidth }: LucideProps) => (
   <View
@@ -94,13 +95,11 @@ describe('topic post action rail', () => {
       </>
     );
 
-    expect(view.queryByText('heart')).toBeNull();
-    expect(view.queryByText('party blob')).toBeNull();
+    expectNoTexts(view, 'heart', 'party blob');
     expect(view.getByLabelText('heart 2')).toBeTruthy();
     expect(view.getByText('2')).toBeTruthy();
     expect(view.getByLabelText('party blob 3')).toBeTruthy();
-    expect(view.getByText('3')).toBeTruthy();
-    expect(view.getByText('加电')).toBeTruthy();
+    expectTexts(view, '3', '加电');
   });
 
   it('offers the reaction accessibility action only while the button can be used', async () => {
@@ -120,8 +119,7 @@ describe('topic post action rail', () => {
   it('keeps compact actions labeled, caps their count, and invokes the action once', async () => {
     const { onPress, view } = await renderAction({ compact: true, count: 100 });
 
-    expect(view.getByText('赞')).toBeTruthy();
-    expect(view.getByText('99+')).toBeTruthy();
+    expectTexts(view, '赞', '99+');
     expect(view.queryByText('100')).toBeNull();
     await fireEvent.press(view.getByRole('button', { name: '点赞' }));
     expect(onPress).toHaveBeenCalledTimes(1);

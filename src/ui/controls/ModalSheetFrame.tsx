@@ -1,72 +1,35 @@
+import { fillSpace } from '@/ui/theme/layout';
 import { useAndroidModalKeyboard } from './useAndroidModalKeyboard';
 import { recordUserInteraction } from '@/platform/network/userPresence';
 import { useContext, useLayoutEffect, type ReactNode, type RefObject } from 'react';
-import { KeyboardAvoidingView, Modal, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Modal, Platform, Pressable, Text, View } from 'react-native';
 import { X } from 'lucide-react-native';
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import { IconButton } from './ButtonControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { NavigationGlass } from '@/ui/navigation/NavigationGlass';
-import { createUiTypography, readerRadii, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
 import {
   ComposerKeyboardHost,
   type ComposerKeyboardHostHandle,
   type ComposerImeInsetsEvent
 } from '@/ui/composer/ComposerKeyboardHost';
 import Animated, { useAnimatedStyle, useEvent, useSharedValue } from 'react-native-reanimated';
-
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const ui = createUiTypography(settings);
-  return StyleSheet.create({
-    root: {
-      flex: 1,
-      justifyContent: 'flex-end'
-    },
-    backdrop: {
-      ...StyleSheet.absoluteFill,
-      backgroundColor: 'rgba(0, 0, 0, 0.32)'
-    },
-    sheet: {
-      maxHeight: '82%',
-      gap: 12,
-      overflow: 'hidden',
-      borderTopColor: theme.line,
-      borderTopWidth: StyleSheet.hairlineWidth,
-      borderTopLeftRadius: readerRadii.sheet,
-      borderTopRightRadius: readerRadii.sheet,
-      paddingHorizontal: 16,
-      paddingTop: 9
-    },
-    handle: {
-      alignSelf: 'center',
-      width: 36,
-      height: 4,
-      borderRadius: readerRadii.pill,
-      backgroundColor: theme.lineStrong
-    },
-    header: { minHeight: 48, flexDirection: 'row', alignItems: 'center', gap: 12 },
-    headerCopy: { flex: 1, minWidth: 0, gap: 2 },
-    title: ui.weightedText('600', theme.ink, 17, 22),
-    subtitle: ui.text(theme.muted, 12, 17)
-  });
-}
+import { createModalSheetFrameStyles } from './styles';
 
 export function ModalSheetHeader({
   title,
   subtitle,
   closeLabel,
-  closeTestID,
   closeDisabled = false,
   onClose
 }: {
   title: string;
   subtitle?: string;
   closeLabel: string;
-  closeTestID?: string;
   closeDisabled?: boolean;
   onClose: () => void;
 }) {
-  const { styles } = useReaderThemeStyles(createStyles);
+  const { styles } = useReaderThemeStyles(createModalSheetFrameStyles);
   return (
     <View testID="modal-sheet-header" style={styles.header}>
       <View style={styles.headerCopy}>
@@ -75,14 +38,7 @@ export function ModalSheetHeader({
         </Text>
         {subtitle ? <Text style={styles.subtitle}>{subtitle}</Text> : null}
       </View>
-      <IconButton
-        icon={X}
-        iconOnly
-        label={closeLabel}
-        testID={closeTestID}
-        disabled={closeDisabled}
-        onPress={onClose}
-      />
+      <IconButton icon={X} iconOnly label={closeLabel} disabled={closeDisabled} onPress={onClose} />
     </View>
   );
 }
@@ -94,7 +50,6 @@ export function ModalSheetFrame({
   keyboardAvoiding = true,
   keyboardAvoidingEnabled = true,
   keyboardHostRef,
-  autoShowIme = false,
   visible,
   onRequestClose
 }: {
@@ -104,11 +59,10 @@ export function ModalSheetFrame({
   keyboardAvoiding?: boolean;
   keyboardAvoidingEnabled?: boolean;
   keyboardHostRef?: RefObject<ComposerKeyboardHostHandle | null>;
-  autoShowIme?: boolean;
   visible: boolean;
   onRequestClose: () => void;
 }) {
-  const { styles } = useReaderThemeStyles(createStyles);
+  const { styles } = useReaderThemeStyles(createModalSheetFrameStyles);
   const safeAreaInsets = useContext(SafeAreaInsetsContext);
   const localImeInsets = Platform.OS === 'android' && Number(Platform.Version) >= 30 && !!keyboardHostRef;
   const trackImeInsets = localImeInsets && keyboardAvoiding && keyboardAvoidingEnabled && visible;
@@ -156,16 +110,6 @@ export function ModalSheetFrame({
     >
       {sheet}
     </Animated.View>
-  ) : keyboardAvoiding && Platform.OS !== 'android' ? (
-    <KeyboardAvoidingView
-      onTouchStart={recordUserInteraction}
-      onTouchMove={recordUserInteraction}
-      behavior={keyboardHostRef ? 'padding' : 'height'}
-      enabled={keyboardAvoidingEnabled && visible}
-      style={styles.root}
-    >
-      {sheet}
-    </KeyboardAvoidingView>
   ) : (
     <View
       onLayout={keyboard.onLayout}
@@ -182,11 +126,10 @@ export function ModalSheetFrame({
         <ComposerKeyboardHost
           ref={keyboardHostRef}
           enabled={visible}
-          autoShowIme={autoShowIme && visible}
           trackImeInsets={trackImeInsets}
           onImeInsets={trackImeInsets ? onImeInsets : undefined}
           testID="composer-modal-keyboard-host"
-          style={{ flex: 1 }}
+          style={fillSpace}
         >
           {content}
         </ComposerKeyboardHost>

@@ -2,22 +2,18 @@ import { useState, type PropsWithChildren } from 'react';
 import { ScrollView, View } from 'react-native';
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import { defaultContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
-import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { AppearancePanel } from '@/features/more/components/AppearancePanel';
 import { ContentSourcesPanel } from '@/features/more/components/ContentSourcesPanel';
 import { MoreUpdatePanel } from '@/features/more/components/MoreUpdatePanel';
-import { MoreUtilityPanels, type MoreUtilityCapabilities } from '@/features/more/components/MoreUtilityPanels';
+import { MoreUtilityPanels } from '@/features/more/components/MoreUtilityPanels';
 import { NetworkProxyScreen } from '@/features/more/components/NetworkProxyScreen';
 import { createMoreScreenStyles } from '@/features/more/styles';
 import { type NetworkProxyProfile, type NetworkProxyState } from '@/platform/network/networkProxy';
 import { formatAppUpdateDownloadProgress, type AppUpdateInfo } from '@/platform/update/appUpdate';
 import { createAppUpdateProgress } from '@/platform/update/appUpdateOperation';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
+import { createVisualMoreUtilityCapabilities, noop, noopAsync, noStyles } from '../../scenarioFixtures';
 import type { VisualScenarioDefinition } from '../../types';
-
-const noop = () => undefined;
-const noopAsync = async () => undefined;
-const noStyles = () => null;
 
 function MoreScreenFrame({ children }: PropsWithChildren) {
   const { styles } = useReaderThemeStyles(createMoreScreenStyles);
@@ -30,34 +26,13 @@ function MoreScreenFrame({ children }: PropsWithChildren) {
 
 function UtilityOverviewScenario() {
   const { settings } = useReaderThemeStyles(noStyles);
-  const runtime: MoreUtilityCapabilities = {
-    library: {
-      open: noop
-    },
-    backup: {
-      readerStatus: 'ready',
-      operation: 'idle',
-      exportFile: noop,
-      importFile: noop
-    },
-    diagnostics: {
-      busy: false,
-      exportLog: noop
-    },
-    proxy: {
-      summary: '跟随系统',
-      open: noop
-    },
-    settings: {
-      value: { ...createEmptyReaderData().settings, ...settings },
-      visible: false,
-      changeVisible: noop,
-      update: noop
-    }
-  };
   return (
     <MoreScreenFrame>
-      <MoreUtilityPanels runtime={runtime} contentSourcesExpanded={false} onContentSourcesExpandedChange={noop} />
+      <MoreUtilityPanels
+        runtime={createVisualMoreUtilityCapabilities(settings)}
+        contentSourcesExpanded={false}
+        onContentSourcesExpandedChange={noop}
+      />
     </MoreScreenFrame>
   );
 }

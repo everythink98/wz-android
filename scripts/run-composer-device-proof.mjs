@@ -1554,19 +1554,39 @@ export async function runComposerDeviceProof() {
               );
               if (!edited) throw new Error('Could not apply the source edit to the live CodeMirror document');
               await verify(dom, 'source-edit', expected);
-              await dom.evaluate(
-                "window.ubbCspViolations=0; document.addEventListener('securitypolicyviolation',()=>window.ubbCspViolations++); true"
-              );
+              // Failed poster images are removed by the card's error handler. Inspect their policy before removal.
+              await dom.evaluate(`(() => {
+                window.ubbCspViolations = 0;
+                document.addEventListener('securitypolicyviolation', () => window.ubbCspViolations++);
+                window.ubbFailedCovers = new WeakMap();
+                document.addEventListener('error', ({ target }) => {
+                  if (!(target instanceof HTMLImageElement)) return;
+                  const card = target.closest('.yaohuo-video-card');
+                  if (card) window.ubbFailedCovers.set(card, target.getAttribute('referrerpolicy'));
+                }, true);
+                return true;
+              })()`);
               rich();
               await verify(dom, 'rich', expected);
-              const media = await dom.evaluate(
-                "(function(){const cards=[...document.querySelectorAll('.yaohuo-video-card')];return {cards:cards.length,video:document.querySelectorAll('video').length,cover:cards[0]?.querySelector('img')?.getAttribute('referrerpolicy'),connect:document.querySelector('meta[http-equiv=\"Content-Security-Policy\"]')?.content,violations:window.ubbCspViolations};})()"
-              );
+              const media = await dom.evaluate(`(() => {
+                const cards = [...document.querySelectorAll('.yaohuo-video-card')];
+                return {
+                  covers: cards.map(card => {
+                    const cover = card.querySelector('img');
+                    return cover ? cover.getAttribute('referrerpolicy') : window.ubbFailedCovers.get(card);
+                  }),
+                  failedCovers: cards.filter(card => window.ubbFailedCovers.has(card)).length,
+                  video: document.querySelectorAll('video').length,
+                  connect: document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.content,
+                  violations: window.ubbCspViolations
+                };
+              })()`);
+              result.failedCovers = media.failedCovers;
               if (
-                media.cards !== 2 ||
+                media.covers.length !== 2 ||
+                media.covers.some((policy) => policy !== 'no-referrer') ||
                 media.video !== 0 ||
                 media.violations !== 0 ||
-                media.cover !== 'no-referrer' ||
                 !media.connect?.includes("media-src 'none'") ||
                 !media.connect?.includes("connect-src 'none'")
               )
@@ -1967,7 +1987,13 @@ export async function runComposerDeviceProof() {
             adb('shell', 'ime', 'set', 'com.callstack.agentdevice.imehelper/.TestInputMethodService');
             replay('message-input', submitLabel);
             adb('shell', 'ime', 'set', ime);
-            adb('shell', 'input', 'keyevent', 'KEYCODE_ESCAPE');
+            // Wait for the real IME before Back so it closes the keyboard, not the editor.
+            await receipt(
+              token,
+              (value) =>
+                value.keyboardShown && /type=ime[^\r\n]*?\bvisible=true/.test(adb('shell', 'dumpsys', 'window'))
+            );
+            adb('shell', 'input', 'keyevent', 'KEYCODE_BACK');
             await receipt(token, (value) => value.keyboardShown === false);
             agent(['press', scenario.source === 'yaohuo' ? 'editable=true' : 'id="structured-composer-webview"']);
             await receipt(token, (value) => value.keyboardShown);
@@ -2297,7 +2323,7 @@ export async function runComposerDeviceProof() {
             replay('manual-close', submitLabel, launcher, closeLabel);
             await receipt(token, (value) => !value.keyboardShown && (message || !value.visible));
             agent(['press', 'text="下一次成功"']);
-            replay('open-editor', submitLabel, message ? '继续编辑' : launcher);
+            replay('open-editor', submitLabel, message ? '继续编辑私信草稿' : launcher);
             await receipt(token, (value) => value.keyboardShown);
             const retained = snapshot(directory, 'retained');
             if (!retained.some((node) => node.label?.includes('Local mock reply; never sent.')))

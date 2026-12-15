@@ -8,6 +8,7 @@ import { selectDiagnosticProofSerial, verifyDiagnosticProof } from '../../script
 import { readProofAvd } from '../../scripts/isolated-proof-avd.mjs';
 
 import { deviceProofFixture } from '../../scripts/device-proof-build.mjs';
+import { expectIncludes } from '../unit/checks';
 
 const require = createRequire(import.meta.url);
 const { SourceMapGenerator } = require('source-map');
@@ -127,13 +128,10 @@ describe('isolated diagnostic device proof', () => {
       scheme: 'wzdiag',
       javaFault: true
     });
-    expect(fixture.init).toContain('afterEvaluate');
-    expect(fixture.init).toContain('dev/diagnostics-proof/index.tsx');
-    expect(fixture.init).toContain("getByName('release')");
+    expectIncludes(fixture.init, 'afterEvaluate', 'dev/diagnostics-proof/index.tsx', "getByName('release')");
     expect(fixture.buildId).toMatch(/^[a-f0-9]{32}$/);
     expect(fixture.init).toContain(`'"${fixture.buildId}"'`);
-    expect(fixture.manifest).toContain('android:debuggable="true"');
-    expect(fixture.manifest).toContain('DiagnosticsProofFaultActivity');
+    expectIncludes(fixture.manifest, 'android:debuggable="true"', 'DiagnosticsProofFaultActivity');
     expect(fixture.java).toContain('throw new IllegalStateException("PRIVATE_TEST_PAYLOAD")');
     expect(readFileSync(path.join(process.cwd(), 'index.ts'), 'utf8')).not.toContain('diagnostics-proof');
   });

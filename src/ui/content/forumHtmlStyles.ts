@@ -1,15 +1,17 @@
+import { bottomDivider, centeredRow, outlinedSurface } from '@/ui/theme/layout';
 import { StyleSheet } from 'react-native';
 import { useMemo, type ComponentProps } from 'react';
 import type RenderHTML from 'react-native-render-html';
 import {
-  readerRadii,
   alphaColor,
+  createReaderFontSizer,
   fontFamilyValue,
   lineHeightMultiplier,
-  LINK_COLOR,
   READER_APP_FONT_FAMILY,
-  type ReadingTypography,
-  type ReaderTheme
+  readerLinkColor,
+  readerRadii,
+  type ReaderTheme,
+  type ReadingTypography
 } from '@/ui/theme/tokens';
 import { DISCOURSE_CALLOUT_TITLE_CLASS, DISCOURSE_CALLOUT_TONE_CLASS_PREFIX } from '@/domain/forum/callouts';
 import { isLocalReaderFontFamily } from '@/domain/reader/readerFonts';
@@ -53,35 +55,46 @@ export function buildHtmlRenderingStyles({
   settings: ReadingTypography;
   theme: ReaderTheme;
 }) {
-  const baseFontSize = Math.round(16 * settings.fontScale);
-  const baseLineHeight = Math.round(baseFontSize * lineHeightMultiplier(settings.lineHeight));
-  const replyFontSize = Math.round(15 * settings.fontScale);
-  const linkColor = theme.dark ? theme.primary : LINK_COLOR;
-  const appFontFamily = fontFamilyValue(settings.fontFamily);
-  const htmlBaseStyle: HtmlBaseStyle = {
-    color: theme.ink,
-    fontFamily: appFontFamily,
-    fontSize: baseFontSize,
-    lineHeight: baseLineHeight
+  const scale = createReaderFontSizer(settings);
+  const lineHeight = lineHeightMultiplier(settings.lineHeight);
+  const paragraphSize = (points: number) => {
+    const fontSize = scale(points);
+    return { fontSize, lineHeight: Math.round(fontSize * lineHeight) };
   };
-  const htmlParagraph = {
-    marginBottom: 18,
-    marginTop: 0
-  };
+  const base = paragraphSize(16);
+  const relativeSize = (factor: number) => ({
+    fontSize: Math.round(base.fontSize * factor),
+    lineHeight: Math.round(base.lineHeight * factor)
+  });
+  const linkColor = readerLinkColor(theme);
+  const htmlBaseStyle: HtmlBaseStyle = { color: theme.ink, fontFamily: fontFamilyValue(settings.fontFamily), ...base };
   const heading = (
     size: number,
-    lineHeight: number,
-    weight: '600' | '700',
+    height: number,
+    fontWeight: '600' | '700',
     marginTop: number,
     marginBottom: number
-  ) => ({
-    fontSize: Math.round(size * settings.fontScale),
-    fontWeight: weight,
-    lineHeight: Math.round(lineHeight * settings.fontScale),
-    marginBottom,
-    marginTop
-  });
-  const listPaddingLeft = Math.round(28 * settings.fontScale);
+  ) => ({ fontSize: scale(size), lineHeight: scale(height), fontWeight, marginTop, marginBottom });
+  const bold = { fontWeight: '700' } as const;
+  const strike = { textDecorationLine: 'line-through' } as const;
+  const list = { marginBottom: 10, marginTop: 6, paddingLeft: scale(28) };
+  const panel = outlinedSurface(theme, 'content', 'surface2');
+  const monospace = {
+    backgroundColor: theme.surface2,
+    borderRadius: readerRadii.badge,
+    fontFamily: 'monospace',
+    paddingVertical: 1
+  };
+  const cell = {
+    borderColor: theme.line,
+    borderBottomWidth: 1,
+    borderRightWidth: 1,
+    color: theme.ink,
+    flexShrink: 0,
+    paddingHorizontal: 10,
+    paddingVertical: 8
+  };
+  const attachmentMeta = { color: theme.muted, fontSize: scale(12) };
   const mentionStyle = {
     alignSelf: 'flex-start' as const,
     backgroundColor: alphaColor(linkColor, theme.dark ? 0.2 : 0.12),
@@ -95,46 +108,21 @@ export function buildHtmlRenderingStyles({
     textDecorationLine: 'none' as const
   };
   const htmlTagsStyles: HtmlTagsStyles = {
-    body: {
-      backgroundColor: 'transparent'
-    },
-    p: htmlParagraph,
+    body: { backgroundColor: 'transparent' },
+    p: { marginBottom: 18, marginTop: 0 },
     h1: heading(24, 32, '700', 20, 8),
     h2: heading(20, 28, '700', 16, 8),
     h3: heading(18, 26, '600', 14, 8),
     h4: heading(16, 24, '600', 16, 8),
     h5: heading(15, 22, '600', 12, 6),
     h6: heading(14, 21, '600', 12, 6),
-    strong: {
-      fontWeight: '700'
-    },
-    hr: {
-      borderBottomColor: theme.line,
-      borderBottomWidth: StyleSheet.hairlineWidth,
-      marginBottom: 8,
-      marginTop: 8
-    },
-    a: {
-      color: linkColor
-    },
-    img: {
-      borderRadius: readerRadii.content,
-      marginBottom: 8,
-      marginTop: 6
-    },
-    li: {
-      marginBottom: 2
-    },
-    ul: {
-      marginBottom: 10,
-      marginTop: 6,
-      paddingLeft: listPaddingLeft
-    },
-    ol: {
-      marginBottom: 10,
-      marginTop: 6,
-      paddingLeft: listPaddingLeft
-    },
+    strong: bold,
+    hr: { ...bottomDivider(theme), marginBottom: 8, marginTop: 8 },
+    a: { color: linkColor },
+    img: { borderRadius: readerRadii.content, marginBottom: 8, marginTop: 6 },
+    li: { marginBottom: 2 },
+    ul: list,
+    ol: list,
     blockquote: {
       backgroundColor: 'transparent',
       borderLeftColor: theme.lineStrong,
@@ -146,33 +134,9 @@ export function buildHtmlRenderingStyles({
       paddingRight: 4,
       paddingTop: 2
     },
-    pre: {
-      backgroundColor: theme.surface2,
-      borderColor: theme.line,
-      borderWidth: StyleSheet.hairlineWidth,
-      borderRadius: readerRadii.content,
-      marginBottom: 10,
-      marginTop: 10,
-      padding: 12
-    },
-    code: {
-      backgroundColor: theme.surface2,
-      borderRadius: readerRadii.badge,
-      fontFamily: 'monospace',
-      fontSize: Math.round(14 * settings.fontScale),
-      paddingHorizontal: 4,
-      paddingVertical: 1
-    },
-    kbd: {
-      backgroundColor: theme.surface2,
-      borderBottomWidth: 2,
-      borderColor: theme.lineStrong,
-      borderRadius: readerRadii.badge,
-      borderWidth: 1,
-      fontFamily: 'monospace',
-      paddingHorizontal: 5,
-      paddingVertical: 1
-    },
+    pre: { ...panel, marginBottom: 10, marginTop: 10, padding: 12 },
+    code: { ...monospace, fontSize: scale(14), paddingHorizontal: 4 },
+    kbd: { ...monospace, borderBottomWidth: 2, borderColor: theme.lineStrong, borderWidth: 1, paddingHorizontal: 5 },
     mark: {
       backgroundColor: alphaColor(theme.warning, theme.dark ? 0.24 : 0.16),
       color: theme.ink
@@ -187,114 +151,33 @@ export function buildHtmlRenderingStyles({
       color: theme.ink,
       textDecorationLine: 'line-through'
     },
-    s: {
-      textDecorationLine: 'line-through'
-    },
-    big: {
-      fontSize: Math.round(baseFontSize * 1.5),
-      lineHeight: Math.round(baseLineHeight * 1.5)
-    },
-    small: {
-      fontSize: Math.round(baseFontSize * 0.75),
-      lineHeight: Math.round(baseLineHeight * 0.75)
-    },
-    table: {
-      backgroundColor: 'transparent'
-    },
-    tr: {
-      flexDirection: 'row',
-      flexWrap: 'nowrap'
-    },
-    th: {
-      backgroundColor: theme.surface2,
-      borderColor: theme.line,
-      borderBottomWidth: 1,
-      borderRightWidth: 1,
-      color: theme.ink,
-      flexShrink: 0,
-      fontWeight: '600',
-      paddingHorizontal: 10,
-      paddingVertical: 8
-    },
-    td: {
-      backgroundColor: theme.surface,
-      borderColor: theme.line,
-      borderBottomWidth: 1,
-      borderRightWidth: 1,
-      color: theme.ink,
-      flexShrink: 0,
-      paddingHorizontal: 10,
-      paddingVertical: 8
-    }
+    s: strike,
+    big: relativeSize(1.5),
+    small: relativeSize(0.75),
+    table: { backgroundColor: 'transparent' },
+    tr: { flexDirection: 'row', flexWrap: 'nowrap' },
+    th: { ...cell, backgroundColor: theme.surface2, fontWeight: '600' },
+    td: { ...cell, backgroundColor: theme.surface }
   };
   const htmlClassesStyles: HtmlClassesStyles = {
-    [HTML_REPLY_CONTENT_CLASS]: {
-      fontSize: replyFontSize,
-      lineHeight: Math.round(replyFontSize * lineHeightMultiplier(settings.lineHeight))
-    },
-    'bbcode-b': {
-      fontWeight: '700'
-    },
-    'bbcode-i': {
-      fontStyle: 'italic'
-    },
-    'bbcode-u': {
-      textDecorationLine: 'underline'
-    },
-    'bbcode-s': {
-      textDecorationLine: 'line-through'
-    },
+    [HTML_REPLY_CONTENT_CLASS]: paragraphSize(15),
+    'bbcode-b': bold,
+    'bbcode-i': { fontStyle: 'italic' },
+    'bbcode-u': { textDecorationLine: 'underline' },
+    'bbcode-s': strike,
     'forum-user-mention': mentionStyle,
     'mention-group': mentionStyle,
-    'forum-attachment': {
-      backgroundColor: theme.surface2,
-      borderColor: theme.line,
-      borderRadius: readerRadii.content,
-      borderWidth: StyleSheet.hairlineWidth,
-      marginBottom: 12,
-      marginTop: 8,
-      paddingHorizontal: 12,
-      paddingVertical: 12
-    },
-    'forum-attachment-item': {
-      marginTop: 8
-    },
-    'forum-attachment-meta': {
-      color: theme.muted,
-      fontSize: Math.round(12 * settings.fontScale),
-      lineHeight: Math.round(18 * settings.fontScale)
-    },
-    'forum-attachment-title': {
-      color: theme.ink,
-      fontSize: Math.round(14 * settings.fontScale),
-      fontWeight: '700',
-      lineHeight: Math.round(21 * settings.fontScale)
-    },
-    'forum-attachment-actions': {
-      alignItems: 'center',
-      flexDirection: 'row',
-      flexWrap: 'wrap',
-      marginTop: 8
-    },
-    'forum-attachment-action': {
-      color: linkColor,
-      fontWeight: '700',
-      marginRight: 8
-    },
-    'forum-attachment-count': {
-      color: theme.muted,
-      fontSize: Math.round(12 * settings.fontScale)
-    },
-    'forum-attachment-note': {
-      color: theme.muted,
-      fontSize: Math.round(12 * settings.fontScale),
-      marginTop: 4
-    },
+    'forum-attachment': { ...panel, marginBottom: 12, marginTop: 8, paddingHorizontal: 12, paddingVertical: 12 },
+    'forum-attachment-item': { marginTop: 8 },
+    'forum-attachment-meta': { ...attachmentMeta, lineHeight: scale(18) },
+    'forum-attachment-title': { color: theme.ink, fontSize: scale(14), fontWeight: '700', lineHeight: scale(21) },
+    'forum-attachment-actions': { ...centeredRow, flexWrap: 'wrap', marginTop: 8 },
+    'forum-attachment-action': { color: linkColor, fontWeight: '700', marginRight: 8 },
+    'forum-attachment-count': attachmentMeta,
+    'forum-attachment-note': { ...attachmentMeta, marginTop: 4 },
     ...(enableDiscourseCallouts
       ? {
-          [DISCOURSE_CALLOUT_TITLE_CLASS]: {
-            fontWeight: '700'
-          },
+          [DISCOURSE_CALLOUT_TITLE_CLASS]: bold,
           [`${DISCOURSE_CALLOUT_TONE_CLASS_PREFIX}primary`]: { color: theme.primary },
           [`${DISCOURSE_CALLOUT_TONE_CLASS_PREFIX}success`]: { color: theme.success },
           [`${DISCOURSE_CALLOUT_TONE_CLASS_PREFIX}warning`]: { color: theme.warning },

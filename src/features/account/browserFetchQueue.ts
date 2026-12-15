@@ -116,12 +116,6 @@ function browserFetchRequestView(request: BrowserFetchQueueRequest): BrowserFetc
   };
 }
 
-function browserFetchPriorityRank(intent: BrowserFetchIntent | undefined) {
-  if (intent?.priority === 'write') return 3;
-  if (intent?.priority === 'foreground') return 2;
-  return 1;
-}
-
 type QueueEntry<T> = {
   request: T;
   timeout?: ReturnType<typeof setTimeout>;
@@ -155,15 +149,23 @@ export function createBrowserFetchQueue<T extends BrowserFetchQueueRequest>({
   timeoutMessage: string;
 }) {
   let slot: QueueSlot<T> = { phase: 'idle' };
-  let queued: QueueEntry<T>[] = [];
+  // Each session assigns monotonically increasing request IDs. Maps preserve FIFO inside each priority.
+  const writes = new Map<number, QueueEntry<T>>();
+  const foreground = new Map<number, QueueEntry<T>>();
+  const background = new Map<number, QueueEntry<T>>();
+  const queues = [writes, foreground, background];
+  const queuedCount = () => writes.size + foreground.size + background.size;
+  const waiting = (id: number) => writes.get(id) ?? foreground.get(id) ?? background.get(id);
   const cleanup = (entry: QueueEntry<T>) => {
     if (entry.timeout !== undefined) clearTimeout(entry.timeout);
     if (entry.abortHandler) entry.request.abortSignal?.removeEventListener('abort', entry.abortHandler);
   };
   const startNext = (): void => {
-    while (slot.phase === 'idle' && queued.length) {
-      const entry = queued.shift();
-      if (!entry) continue;
+    while (slot.phase === 'idle') {
+      const queue = queues.find((group) => group.size);
+      if (!queue) return;
+      const entry = queue.values().next().value!;
+      queue.delete(entry.request.id);
       const { request } = entry;
       const starting: QueueSlot<T> = { phase: 'starting', entry };
       slot = starting;
@@ -187,7 +189,7 @@ export function createBrowserFetchQueue<T extends BrowserFetchQueueRequest>({
       }
       slot = { phase: 'active', deadline: 'navigation', entry };
       entry.timeout = setTimeout(() => cancel(request.id, timeoutMessage), timeoutMs);
-      onStarted?.(request, queued.length);
+      onStarted?.(request, queuedCount());
       if (slot.phase === 'active' && slot.entry === entry) onActiveRequest(browserFetchRequestView(request));
     }
   };
@@ -216,9 +218,9 @@ export function createBrowserFetchQueue<T extends BrowserFetchQueueRequest>({
       }
       return true;
     }
-    const index = queued.indexOf(entry);
-    if (index < 0) return false;
-    queued.splice(index, 1);
+    const queue = queues.find((group) => group.get(entry.request.id) === entry);
+    if (!queue) return false;
+    queue.delete(entry.request.id);
     cleanup(entry);
     settle();
     startNext();
@@ -226,9 +228,7 @@ export function createBrowserFetchQueue<T extends BrowserFetchQueueRequest>({
   };
   const cancel = (id: number, message: string | Error, options: { skipStopLoading?: boolean } = {}): boolean => {
     const entry =
-      (slot.phase === 'active' || slot.phase === 'starting') && slot.entry.request.id === id
-        ? slot.entry
-        : queued.find(({ request }) => request.id === id);
+      (slot.phase === 'active' || slot.phase === 'starting') && slot.entry.request.id === id ? slot.entry : waiting(id);
     if (!entry) return false;
     return finish(
       entry,
@@ -249,14 +249,10 @@ export function createBrowserFetchQueue<T extends BrowserFetchQueueRequest>({
       const entry: QueueEntry<T> = { request };
       entry.abortHandler = () => cancel(request.id, '请求已取消');
       request.abortSignal?.addEventListener('abort', entry.abortHandler, { once: true });
-      const rank = browserFetchPriorityRank(request.browserFetchIntent);
-      const index =
-        rank === 1
-          ? -1
-          : queued.findIndex(({ request: other }) => browserFetchPriorityRank(other.browserFetchIntent) < rank);
-      if (index < 0) queued.push(entry);
-      else queued.splice(index, 0, entry);
-      onQueued?.(request, queued.length);
+      const priority = request.browserFetchIntent?.priority;
+      const queue = priority === 'write' ? writes : priority === 'foreground' ? foreground : background;
+      queue.set(request.id, entry);
+      onQueued?.(request, queuedCount());
       startNext();
     },
     cancel,
@@ -298,9 +294,10 @@ export function createBrowserFetchQueue<T extends BrowserFetchQueueRequest>({
     dispose() {
       const wasActive = slot.phase === 'active';
       const current = slot.phase === 'active' || slot.phase === 'starting' ? slot.entry : null;
-      const entries = current ? [current, ...queued] : queued;
+      const entries = queues.flatMap((group) => Array.from(group.values()));
+      if (current) entries.unshift(current);
       slot = { phase: 'disposed' };
-      queued = [];
+      for (const group of queues) group.clear();
       try {
         if (wasActive) stopLoading();
       } finally {

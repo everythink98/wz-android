@@ -1,21 +1,18 @@
+import { createListenerSet } from '@/domain/shared/listenerSet';
+
 type PaymentOutcome = 'submitted' | 'canceled' | 'failed' | 'unknown';
 type PaymentPhase = 'idle' | 'paying' | 'unknown' | 'paid';
 
 export function createStardustPayments() {
   const phases = new Map<string, Exclude<PaymentPhase, 'idle'>>();
-  const listeners = new Set<() => void>();
+  const listeners = createListenerSet();
   const publish = (key: string, phase: PaymentPhase) => {
     if (phase === 'idle') phases.delete(key);
     else phases.set(key, phase);
-    for (const listener of listeners) listener();
+    listeners.notify();
   };
   return {
-    subscribe(listener: () => void) {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    },
+    subscribe: listeners.subscribe,
     phase: (key: string): PaymentPhase => phases.get(key) ?? 'idle',
     async pay(key: string, oneTime: boolean, send: () => Promise<PaymentOutcome>) {
       if (phases.has(key)) return undefined;

@@ -51,24 +51,18 @@ describe('Android history opening layout', () => {
       />
     );
     const view = await render(viewport([]));
-    try {
-      await view.rerender(viewport(history));
-      expect(renderedItems.size).toBeGreaterThan(0);
-      expect(renderedItems.size).toBeLessThan(6);
-      expect(onLoad).not.toHaveBeenCalled();
-      for (let frame = 1; frame <= 8 && callbacks.size && !onLoad.mock.calls.length; frame++) {
-        const currentFrame = [...callbacks.values()];
-        callbacks.clear();
-        await act(async () => {
-          currentFrame.forEach((callback) => callback((frame * 1000) / 120));
-        });
-      }
-      expect(onLoad).toHaveBeenCalledTimes(1);
-      expect(view.getByText('记录 0')).toBeTruthy();
-      expect(view.getByText('记录 5')).toBeTruthy();
-    } finally {
-      await view.unmount();
+    await view.rerender(viewport(history));
+    expect(renderedItems.size).toBeGreaterThan(0);
+    expect(renderedItems.size).toBeLessThan(6);
+    expect(onLoad).not.toHaveBeenCalled();
+    for (let frame = 1; frame <= 8 && callbacks.size && !onLoad.mock.calls.length; frame++) {
+      const currentFrame = [...callbacks.values()];
+      callbacks.clear();
+      await act(async () => currentFrame.forEach((callback) => callback((frame * 1000) / 120)));
     }
+    expect(onLoad).toHaveBeenCalledTimes(1);
+    expect(view.getByText('记录 0')).toBeTruthy();
+    expect(view.getByText('记录 5')).toBeTruthy();
   });
 
   it('cancels a pending initial layout when history immediately closes', async () => {

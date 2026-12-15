@@ -9,6 +9,8 @@ import {
 } from './compatibleImageSources';
 import type { Fetcher } from '@/platform/network/request';
 import * as svgPosterRenderer from './svgPosterRenderer';
+import { expectCalledOnce, expectNoCalls } from '../../../tests/unit/checks';
+import { textFetcher } from '../../../tests/helpers/textFetcher';
 
 const complexSvg = readFileSync('tests/fixtures/complex-svg-document.svg', 'utf8');
 
@@ -157,12 +159,9 @@ describe('compatible remote image sources', () => {
       },
       uri: 'https://images.example.com/cache.svg'
     };
-    const fetcher = vi.fn<Fetcher>(
-      async () =>
-        new Response('<svg width="10" height="5"></svg>', {
-          headers: { 'content-type': 'image/svg+xml' }
-        })
-    );
+    const fetcher = textFetcher('<svg width="10" height="5"></svg>', {
+      headers: { 'content-type': 'image/svg+xml' }
+    });
     const renderPoster = vi.fn(async () => poster(10, 5, 'file:///cache/cache.png'));
 
     const [first, concurrent] = await Promise.all([
@@ -173,8 +172,7 @@ describe('compatible remote image sources', () => {
 
     expect(concurrent).toBe(first);
     expect(cached).toBe(first);
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(renderPoster).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ fetcher, renderPoster });
     expect(fetcher).toHaveBeenCalledWith(
       source.uri,
       expect.objectContaining({
@@ -223,8 +221,7 @@ describe('compatible remote image sources', () => {
       dimensions: { height: 5, width: 10 },
       requestIdentity: compatibleImageRequestIdentity(source)
     });
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(renderPoster).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ fetcher, renderPoster });
   });
 
   it('aborts an abortable SVG fetch after its final body consumer releases', async () => {
@@ -258,9 +255,7 @@ describe('compatible remote image sources', () => {
     const blockingRenderPoster = vi.fn(
       () => new Promise<ReturnType<typeof poster>>((resolve) => posterResolvers.push(resolve))
     );
-    const fetcher = vi.fn<Fetcher>(
-      async () => new Response('<svg width="10" height="5"></svg>', { headers: { 'content-type': 'image/svg+xml' } })
-    );
+    const fetcher = textFetcher('<svg width="10" height="5"></svg>', { headers: { 'content-type': 'image/svg+xml' } });
     const first = recoverCompatibleSvgArtifact(
       { uri: 'https://images.example.com/queued-cancel-blocker-1.svg' },
       { fetcher, renderPoster: blockingRenderPoster }
@@ -271,9 +266,9 @@ describe('compatible remote image sources', () => {
     );
     await vi.waitFor(() => expect(posterResolvers).toHaveLength(2));
     const queuedController = new AbortController();
-    const queuedFetcher = vi.fn<Fetcher>(
-      async () => new Response('<svg width="10" height="5"></svg>', { headers: { 'content-type': 'image/svg+xml' } })
-    );
+    const queuedFetcher = textFetcher('<svg width="10" height="5"></svg>', {
+      headers: { 'content-type': 'image/svg+xml' }
+    });
     const queuedRenderPoster = vi.fn(async () => poster(10, 5, 'file:///cache/queued-canceled.png'));
     const queued = recoverCompatibleSvgArtifact(
       { uri: 'https://images.example.com/queued-canceled.svg' },
@@ -285,8 +280,7 @@ describe('compatible remote image sources', () => {
     await expect(queued).resolves.toBeNull();
     posterResolvers.forEach((resolve, index) => resolve(poster(10, 5, `file:///cache/queue-blocker-${index}.png`)));
     await Promise.all([first, second]);
-    expect(queuedFetcher).not.toHaveBeenCalled();
-    expect(queuedRenderPoster).not.toHaveBeenCalled();
+    expectNoCalls({ queuedFetcher, queuedRenderPoster });
   });
 
   it('rebuilds an evicted poster from the preserved SVG without another network request', async () => {

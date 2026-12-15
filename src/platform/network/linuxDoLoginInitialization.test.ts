@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { waitForLinuxDoLoginInitialization, type LinuxDoLoginPage } from './linuxDoLoginInitialization';
 import { readManagedCookieHeader } from './managedCookies';
+import { expectNoCalls } from '../../../tests/unit/checks';
 
 vi.mock('./managedCookies', async (original) => ({
   ...(await original<typeof import('./managedCookies')>()),
@@ -37,8 +38,7 @@ describe('linux.do page initialization handoff', () => {
     const done = vi.fn();
     const result = run().then(done);
     await vi.advanceTimersByTimeAsync(200);
-    expect(done).not.toHaveBeenCalled();
-    expect(readManagedCookieHeader).not.toHaveBeenCalled();
+    expectNoCalls({ done, readManagedCookieHeader });
     page!.hasChallengeMarker = false;
     await vi.advanceTimersByTimeAsync(100);
     await result;
@@ -49,8 +49,7 @@ describe('linux.do page initialization handoff', () => {
     const done = vi.fn();
     const result = run().then(done);
     await vi.advanceTimersByTimeAsync(200);
-    expect(done).not.toHaveBeenCalled();
-    expect(readManagedCookieHeader).not.toHaveBeenCalled();
+    expectNoCalls({ done, readManagedCookieHeader });
     page!.hasSessionInitialization = true;
     vi.mocked(readManagedCookieHeader).mockResolvedValue({ status: 'ok', header: '_t=PRIVATE' });
     await vi.advanceTimersByTimeAsync(100);

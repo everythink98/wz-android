@@ -9,7 +9,7 @@ import type { ForumMediaRequestContext } from '@/platform/media/mediaRequestCont
 
 import type { Source } from '@/domain/forum/models';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { type ReaderStyleSettings, fontFamilyValue, textSizeStyle, type ReaderTheme } from '@/ui/theme/tokens';
+import { createAvatarStyles } from './avatarStyles';
 
 type AvatarImageState =
   { kind: 'native'; retryCount: 0 | 1 } | { kind: 'fallback' } | { kind: 'svg'; xml: string } | { kind: 'text' };
@@ -49,7 +49,7 @@ export const Avatar = memo(function Avatar({
   tiny?: boolean;
   uri?: string;
 }) {
-  const { styles } = useReaderThemeStyles(createStyles);
+  const { styles } = useReaderThemeStyles(createAvatarStyles);
   const mediaContext = useForumMediaRequestContext(contentSource);
 
   return (
@@ -135,33 +135,4 @@ function AvatarImage({
       onError={retryOrFailImage}
     />
   );
-}
-
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  return StyleSheet.create({
-    avatar: {
-      alignItems: 'center',
-      justifyContent: 'center',
-      width: 34,
-      height: 34,
-      overflow: 'hidden',
-      backgroundColor: theme.surface2,
-      borderColor: theme.line,
-      borderRadius: 17,
-      borderWidth: StyleSheet.hairlineWidth
-    },
-    small: { width: 32, height: 32, borderRadius: 16 },
-    tiny: { width: 24, height: 24, borderRadius: 12 },
-    topic: { width: 42, height: 42, borderRadius: 21 },
-    large: { width: 56, height: 56, borderRadius: 28 },
-    image: { width: '100%', height: '100%' },
-    text: {
-      color: theme.primary,
-      fontFamily: fontFamilyValue(settings.uiFontFamily),
-      ...textSizeStyle(13),
-      fontWeight: '700'
-    },
-    smallText: textSizeStyle(11),
-    largeText: textSizeStyle(22)
-  });
 }

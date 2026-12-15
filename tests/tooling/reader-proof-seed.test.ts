@@ -5,7 +5,6 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
-import { sqliteParameters } from '../helpers/sqliteParameters';
 import namespace from '../../dev/reader-storage-proof/namespace.json';
 import { readerSchema } from '@/platform/storage/readerDatabase';
 
@@ -68,28 +67,24 @@ function storage(name: string) {
 vi.mock('@react-native-async-storage/async-storage', () => ({
   default: storage('')
 }));
-vi.mock('expo-sqlite', () => ({
-  get defaultDatabaseDirectory() {
-    return harness.root;
-  },
-  deleteDatabaseAsync: async (name: string, directory = harness.root) => rmSync(path.join(directory, name)),
-  openDatabaseAsync: async (name: string, _options?: unknown, directory = harness.root) => {
-    if (name === namespace.sidecar) harness.crossDriverOpens++;
-    mkdirSync(directory, { recursive: true });
-    const databasePath = directory + '/' + name;
-    const db = new DatabaseSync(databasePath);
-    return {
-      databasePath,
-      execAsync: async (sql: string) => db.exec(sql),
-      runAsync: async (sql: string, ...args: unknown[]) => {
-        return db.prepare(sql).run(...sqliteParameters(args));
-      },
-      getFirstAsync: async (sql: string, ...args: unknown[]) => db.prepare(sql).get(...sqliteParameters(args)) ?? null,
-      getAllAsync: async (sql: string, ...args: unknown[]) => db.prepare(sql).all(...sqliteParameters(args)),
-      closeAsync: async () => db.close()
-    };
-  }
-}));
+vi.mock('expo-sqlite', async () => {
+  const { wrapSqliteDatabaseSync } = await import('../helpers/fileBackedSqlite');
+  return {
+    get defaultDatabaseDirectory() {
+      return harness.root;
+    },
+    deleteDatabaseAsync: async (name: string, directory = harness.root) => rmSync(path.join(directory, name)),
+    openDatabaseAsync: async (name: string, _options?: unknown, directory = harness.root) => {
+      if (name === namespace.sidecar) harness.crossDriverOpens++;
+      mkdirSync(directory, { recursive: true });
+      const databasePath = directory + '/' + name;
+      return {
+        databasePath,
+        ...wrapSqliteDatabaseSync(new DatabaseSync(databasePath))
+      };
+    }
+  };
+});
 vi.mock('@/platform/diagnostics/nativeDiagnosticJournal', () => ({
   diagnosticBuildContext: () =>
     harness.validBuild ? { buildId: 'a'.repeat(32), processSessionId: harness.processIdentity } : {}
@@ -160,18 +155,18 @@ it('can seed after an older process died between probe insertion and removal wit
   expect(await sidecar.getItem(key)).toBeNull();
   expect(rows(harness.root)).toEqual(original);
 });
-it.each(['unrelated', `v2:process-${'b'.repeat(32)}:${'1'.repeat(32)}`])(
-  'preserves a foreign or live sidecar challenge',
-  async (value) => {
-    const { seedReaderProof } = await import('../../dev/reader-storage-proof/seed');
-    const sidecar = storage(namespace.sidecar);
-    const key = 'reader-storage-proof-sidecar-challenge';
-    await sidecar.setMany({ [key]: value });
-    await expect(seedReaderProof(createEmptyReaderData(), '9'.repeat(32))).rejects.toThrow('Unowned or active');
-    expect(await sidecar.getItem(key)).toBe(value);
-    expect(rows(harness.root)).toHaveLength(55);
-  }
-);
+it.each([
+  ['foreign', 'unrelated'],
+  ['live', `v2:process-${'b'.repeat(32)}:${'1'.repeat(32)}`]
+])('preserves a %s sidecar challenge', async (_kind, value) => {
+  const { seedReaderProof } = await import('../../dev/reader-storage-proof/seed');
+  const sidecar = storage(namespace.sidecar);
+  const key = 'reader-storage-proof-sidecar-challenge';
+  await sidecar.setMany({ [key]: value });
+  await expect(seedReaderProof(createEmptyReaderData(), '9'.repeat(32))).rejects.toThrow('Unowned or active');
+  expect(await sidecar.getItem(key)).toBe(value);
+  expect(rows(harness.root)).toHaveLength(55);
+});
 it.each(['empty', 'stale marker'])('refuses an occupied private database with %s', async (mode) => {
   const { seedReaderProof, ownerKey } = await import('../../dev/reader-storage-proof/seed');
   const directory = path.join(harness.root, namespace.directory);

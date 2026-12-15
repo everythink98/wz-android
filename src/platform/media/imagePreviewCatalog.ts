@@ -1,7 +1,10 @@
 import { isAllowedDataImageUrl } from '@/domain/forum/html';
 import {
   activeForumImagePreviewUrl as activePreviewUrl,
+  createForumImageUrlResolver,
   fallbackForumBodyImageSource,
+  isInlineForumImage,
+  type ForumImageUrlResolver,
   selectImageOriginalSource,
   forumImageAttributeValue as attributeValue,
   isInlineForumImageUrl,
@@ -140,6 +143,13 @@ function imagePreviewEntryFromDescriptor(
   const originalUri =
     lightboxOriginal || originalSource || dataOriginal || bestPreviewSource(candidates) || dataSource || displayUri;
   if (!originalUri) return null;
+  const item: ImagePreviewItem = { displayUri: displayUri || originalUri, originalUri };
+  if (descriptor.alt) item.alt = descriptor.alt;
+  if (descriptor.readingOrigin) item.readingOrigin = descriptor.readingOrigin;
+  if (displaySize) item.displaySize = displaySize;
+  if (descriptor.referrerPolicy) item.referrerPolicy = descriptor.referrerPolicy;
+  if (!candidates.length && !dataSource && !dataOriginal && !originalSource && !lightboxOriginal)
+    return { item, aliases: [originalUri] };
   const aliases = new Set([displayUri || originalUri, originalUri, lightboxOriginal, originalSource]);
   for (const candidate of candidates) {
     const raw = srcsetUrl(candidate);
@@ -152,17 +162,7 @@ function imagePreviewEntryFromDescriptor(
   }
   aliases.add(dataOriginal).add(dataSource).add(source);
   aliases.delete('');
-  return {
-    item: {
-      displayUri: displayUri || originalUri,
-      originalUri,
-      ...(descriptor.alt ? { alt: descriptor.alt } : {}),
-      ...(descriptor.readingOrigin ? { readingOrigin: descriptor.readingOrigin } : {}),
-      ...(displaySize ? { displaySize } : {}),
-      ...(descriptor.referrerPolicy ? { referrerPolicy: descriptor.referrerPolicy } : {})
-    },
-    aliases: [...aliases]
-  };
+  return { item, aliases: [...aliases] };
 }
 
 export function projectImagePreviewCatalog(
@@ -281,22 +281,32 @@ export function imagePreviewItemAt(preview: ImagePreviewList, index: number) {
   return preview.itemOverrideIndex === index && preview.itemOverride ? preview.itemOverride : preview.items[index];
 }
 
-export function selectImageDisplaySource(
+// A plain src is reused for classification, display and preview. Responsive images typically use distinct URLs.
+export function selectRenderedForumImage(
   attributes: Record<string, string | undefined>,
   contentWidth: number,
   pixelRatio: number
+) {
+  const resolve = attributes.srcset ? undefined : createForumImageUrlResolver();
+  if (isInlineForumImage(attributes, resolve)) return 'inline';
+  const display = selectImageDisplaySource(attributes, contentWidth, pixelRatio, resolve);
+  return display && { display, originalUri: selectImageOriginalSource(attributes, '', resolve) || display.uri };
+}
+
+export function selectImageDisplaySource(
+  attributes: Record<string, string | undefined>,
+  contentWidth: number,
+  pixelRatio: number,
+  resolve?: ForumImageUrlResolver
 ): { uri: string; candidateKind: ImageDisplayCandidateKind; displaySize?: ImageDisplaySize } | null {
   const displaySize = imageDisplaySize(attributeValue(attributes, 'width'), attributeValue(attributes, 'height'));
-  const srcsetUri = selectResponsiveSrcsetImageUrlFromCandidates(
-    parseSrcsetCandidates(attributeValue(attributes, 'srcset')),
-    contentWidth,
-    pixelRatio
-  );
-  if (srcsetUri) {
-    return { uri: srcsetUri, candidateKind: 'srcset', ...(displaySize ? { displaySize } : {}) };
-  }
-  const fallback = fallbackForumBodyImageSource(attributes);
-  return fallback && { ...fallback, ...(displaySize ? { displaySize } : {}) };
+  const srcset = attributeValue(attributes, 'srcset');
+  const srcsetUri =
+    srcset && selectResponsiveSrcsetImageUrlFromCandidates(parseSrcsetCandidates(srcset), contentWidth, pixelRatio);
+  const source = srcsetUri
+    ? { uri: srcsetUri, candidateKind: 'srcset' as const }
+    : fallbackForumBodyImageSource(attributes, resolve);
+  return source && displaySize ? { uri: source.uri, candidateKind: source.candidateKind, displaySize } : source;
 }
 
 function imageDisplaySize(rawWidth = '', rawHeight = ''): ImageDisplaySize | undefined {

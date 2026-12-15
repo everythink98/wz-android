@@ -14,12 +14,15 @@ import {
   FORUM_TERMINAL_TAB_TAG,
   FORUM_VIDEO_STICKER_TAG,
   FORUM_VIDEO_TAG,
+  hasHtmlClass,
+  htmlClassTokens,
   htmlElementAttribute,
   normalizeForumMarkupForSanitization,
   parseForumContentHtml,
   setHtmlElementAttribute,
   transformForumDescendants,
-  transformForumElements
+  transformForumElements,
+  walkHtmlElements
 } from './html';
 import { parseUrl, resolveSafeHttpUrl, resolveSafeImageUrl, resolveSafeLinkUrl } from './safeUrls';
 import { safeCssColor, stripCssImportant } from './safeCssColor';
@@ -166,12 +169,6 @@ const imageFileSizePattern = /\b\d+(?:\.\d+)?\s*(?:bytes?|[KMGT]?B)\b/i;
 const imageMetadataCaptionPattern =
   /^(?:图片|image)\s*\d{2,5}\s*[x×]\s*\d{2,5}(?:\s|&nbsp;)*\d+(?:\.\d+)?\s*(?:bytes?|[KMGT]?B)$/i;
 
-function classTokens(value: string | undefined) {
-  return String(value || '')
-    .split(/\s+/)
-    .filter(Boolean);
-}
-
 type ImageMetadataText = {
   prefix: string;
   suffix: string;
@@ -272,7 +269,7 @@ function imageMetadataCandidates(root: HTMLElement) {
   // A sibling image may follow its caption. Resolve that relationship before indexing text.
   const candidates = new Map<HTMLElement, 'meta' | 'caption'>();
   for (const node of imageFreeDivs) {
-    if (classTokens(node.getAttribute('class')).includes('meta')) candidates.set(node, 'meta');
+    if (hasHtmlClass(node, 'meta')) candidates.set(node, 'meta');
     else if (node.parentNode && imageParents.has(node.parentNode)) candidates.set(node, 'caption');
   }
   return candidates;
@@ -317,7 +314,8 @@ function oneboxImages(node: HTMLElement) {
   let thumbnail: HTMLElement | undefined;
   let siteIcon: HTMLElement | undefined;
   for (const image of node.querySelectorAll('img')) {
-    const classes = classTokens(image.getAttribute('class'));
+    const classes = htmlClassTokens(image);
+    if (!classes) continue;
     if (!thumbnail && classes.includes('thumbnail')) thumbnail = image;
     if (!siteIcon && classes.includes('site-icon')) siteIcon = image;
     if (thumbnail && siteIcon) break;
@@ -335,7 +333,7 @@ function fallbackHost(value: string) {
 
 function sanitizeDiscourseOneboxes(root: HTMLElement, baseUrl: string) {
   transformForumElements(root, root.querySelectorAll('aside'), (node) => {
-    if (!classTokens(node.getAttribute('class')).includes('onebox')) {
+    if (!hasHtmlClass(node, 'onebox')) {
       return;
     }
     const links = node.querySelectorAll('a');
@@ -373,8 +371,10 @@ function sanitizeIframes(root: HTMLElement, baseUrl: string) {
       return [];
     }
     if (embed.type === 'bilibili') {
-      for (const name of Object.keys(node.attributes)) {
-        node.removeAttribute(name);
+      if (node.rawAttrs) {
+        for (const name of Object.keys(node.rawAttributes)) {
+          node.removeAttribute(name);
+        }
       }
       setHtmlElementAttribute(node, 'src', embed.embedUrl);
       node.setAttribute('allowfullscreen', 'true');
@@ -460,7 +460,7 @@ function sanitizePlayableAudio(root: HTMLElement, baseUrl: string) {
 function sanitizePlayableVideos(root: HTMLElement, baseUrl: string) {
   // Resolve stickers first so an enclosing video cannot borrow a nested sticker's source.
   const videos = root.querySelectorAll('video');
-  const stickers = videos.filter((node) => classTokens(node.getAttribute('class')).includes('sticker'));
+  const stickers = videos.filter((node) => hasHtmlClass(node, 'sticker'));
   transformForumElements(root, stickers, (node) => nodeSeekStickerVideo(node, baseUrl));
   transformForumElements(root, videos, (node) => {
     const source = mediaSource(node, baseUrl);
@@ -616,7 +616,7 @@ type TerminalStyle = { backgroundColor?: string; color?: string };
 
 function elementTerminalStyle(node: HTMLElement) {
   const style: TerminalStyle = {};
-  for (const token of classTokens(node.getAttribute('class'))) {
+  for (const token of htmlClassTokens(node) ?? []) {
     const match = /^xterm-(fg|bg)-(\d+)$/.exec(token);
     if (!match) continue;
     const color = xtermColor(Number.parseInt(match[2], 10));
@@ -813,9 +813,11 @@ function sanitizeNodeSeekAnsiReportSections(root: HTMLElement) {
 function removeAutoClosedLightboxParagraphs(root: HTMLElement, markup: string) {
   if (!markup.includes('lightbox-wrapper')) return;
   const shells: HTMLElement[] = [];
-  const parents = new Set(root.querySelectorAll('.lightbox-wrapper').map((node) => node.parentNode));
+  const parents = new Set<HTMLElement>();
+  walkHtmlElements(root, (node) => {
+    if (hasHtmlClass(node, 'lightbox-wrapper') && node.parentNode) parents.add(node.parentNode);
+  });
   for (const parent of parents) {
-    if (!parent) continue;
     let previous: HTMLElement | undefined;
     for (const node of parent.childNodes) {
       if (node instanceof TextNode && /^[\t\n\f\r ]*$/.test(node.rawText)) continue;
@@ -841,8 +843,11 @@ function sanitizeElementAttributes(
   baseUrl: string,
   absoluteAttributeBase: () => string | undefined
 ) {
+  if (!node.rawAttrs) return;
   const tagName = nodeTagName(node);
-  for (const [name, rawValue] of Object.entries(node.rawAttributes)) {
+  const rawAttributes = node.rawAttributes;
+  for (const name of Object.keys(rawAttributes)) {
+    const rawValue = rawAttributes[name];
     const lower = name.toLowerCase();
     if (
       lower.startsWith('on') ||
@@ -902,25 +907,50 @@ export function sanitizeContentHtmlWithRoot(
   if (hasAnsi) sanitizeNodeSeekAnsiCodeBlocks(root);
   if (hasAnsi || normalizedHtml.includes(FORUM_TERMINAL_CODE_CLASS)) sanitizeNodeSeekAnsiReportSections(root);
   transformRoot?.(root);
-  const markup = root.toString().toLowerCase();
-  for (const selector of ['script', 'style', 'noscript']) {
-    if (markup.includes(`<${selector}`)) transformForumElements(root, root.querySelectorAll(selector), () => []);
-  }
-  if (markup.includes('data-cfemail') || markup.includes('/cdn-cgi/l/email-protection#')) {
-    restoreCloudflareEmails(root, baseUrl);
-  }
-  if (markup.includes('nsk-magic-tabs')) sanitizeNodeSeekMagicTabs(root);
-  if (markup.includes('<video')) sanitizePlayableVideos(root, baseUrl);
-  if (markup.includes('<audio')) sanitizePlayableAudio(root, baseUrl);
-  const svgCandidates = markup.includes('<picture') ? resolvePictureSources(root, baseUrl) : undefined;
-  if (markup.includes('<iframe')) sanitizeIframes(root, baseUrl);
-  if (markup.includes('bilibili.com')) sanitizeNsVideoImages(root, baseUrl);
-  if (markup.includes('<aside')) sanitizeDiscourseOneboxes(root, baseUrl);
-  if (markup.includes('<div')) removeForumImageMetadata(root);
+  const removedTags: HTMLElement[] = [];
+  let hasCfEmail = false;
+  let hasMagicTabs = false;
+  let hasVideo = false;
+  let hasAudio = false;
+  let hasPicture = false;
+  let hasIframe = false;
+  let hasBilibili = false;
+  let hasAside = false;
+  let hasDiv = false;
+  walkHtmlElements(root, (node, tag) => {
+    if (tag === 'script' || tag === 'style' || tag === 'noscript') {
+      removedTags.push(node);
+      return false;
+    }
+    if (tag === 'video') hasVideo = true;
+    else if (tag === 'audio') hasAudio = true;
+    else if (tag === 'picture') hasPicture = true;
+    else if (tag === 'iframe') hasIframe = true;
+    else if (tag === 'aside') hasAside = true;
+    else if (tag === 'div') hasDiv = true;
+    const rawAttrs = node.rawAttrs;
+    if (rawAttrs) {
+      if (!hasCfEmail && /data-cfemail|\/cdn-cgi\/l\/email-protection#/i.test(rawAttrs)) hasCfEmail = true;
+      if (!hasMagicTabs && /nsk-magic-tabs/i.test(rawAttrs)) hasMagicTabs = true;
+      if (!hasBilibili && /bilibili\.com/i.test(rawAttrs)) hasBilibili = true;
+    }
+  });
+  if (removedTags.length) transformForumElements(root, removedTags, () => []);
+  if (hasCfEmail) restoreCloudflareEmails(root, baseUrl);
+  if (hasMagicTabs) sanitizeNodeSeekMagicTabs(root);
+  if (hasVideo) sanitizePlayableVideos(root, baseUrl);
+  if (hasAudio) sanitizePlayableAudio(root, baseUrl);
+  const svgCandidates = hasPicture ? resolvePictureSources(root, baseUrl) : undefined;
+  if (hasIframe) sanitizeIframes(root, baseUrl);
+  if (hasBilibili) sanitizeNsVideoImages(root, baseUrl);
+  if (hasAside) sanitizeDiscourseOneboxes(root, baseUrl);
+  if (hasDiv) removeForumImageMetadata(root);
   // Preserve invalid-base handling, but only validate once when an absolute HTTP URL needs it.
   let validBase: boolean | undefined;
   const absoluteAttributeBase = () => ((validBase ??= !!parseUrl(baseUrl, baseUrl)) ? undefined : baseUrl);
-  for (const node of root.querySelectorAll('*')) sanitizeElementAttributes(node, baseUrl, absoluteAttributeBase);
+  walkHtmlElements(root, (node) => {
+    if (node.rawAttrs) sanitizeElementAttributes(node, baseUrl, absoluteAttributeBase);
+  });
   afterSanitizeRoot?.(root);
   return { contentHtml: root.toString(), root, svgCandidates };
 }

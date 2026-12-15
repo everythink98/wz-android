@@ -1,21 +1,15 @@
 import { StyleSheet } from 'react-native';
+import { centeredSquare, fillSpace, row, screenSurface, topDivider } from '@/ui/theme/layout';
 import {
-  type ReaderStyleSettings,
   alphaColor,
-  fontFamilyValue,
+  createUiTypography,
   readerRadii,
-  type ReaderTheme,
-  textSizeStyle
+  type ReaderStyleSettings,
+  type ReaderTheme
 } from '@/ui/theme/tokens';
 
 export const hiddenBrowserStyles = StyleSheet.create({
-  webView: {
-    flex: 0,
-    width: 1,
-    height: 1,
-    opacity: 0,
-    backgroundColor: 'transparent'
-  },
+  webView: { flex: 0, width: 1, height: 1, opacity: 0, backgroundColor: 'transparent' },
   host: {
     position: 'absolute',
     top: 0,
@@ -31,35 +25,16 @@ export const hiddenBrowserStyles = StyleSheet.create({
 });
 
 export function createAccountHostStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const fontFamily = fontFamilyValue(settings.uiFontFamily);
+  const ui = createUiTypography(settings);
   const success = theme.dark ? '#3DD68C' : '#218358';
   return StyleSheet.create({
-    flex: {
-      flex: 1
-    },
-    webView: {
-      flex: 1,
-      backgroundColor: theme.surface
-    },
-    verificationStatus: {
-      backgroundColor: theme.surface,
-      flexGrow: 1,
-      padding: 24,
-      justifyContent: 'center',
-      gap: 12
-    },
-    verificationContent: {
-      alignSelf: 'center',
-      width: '100%',
-      maxWidth: 440,
-      gap: 12
-    },
+    flex: fillSpace,
+    webView: screenSurface(theme),
+    verificationStatus: { backgroundColor: theme.surface, flexGrow: 1, padding: 24, justifyContent: 'center', gap: 12 },
+    verificationContent: { alignSelf: 'center', width: '100%', maxWidth: 440, gap: 12 },
     verificationStatusIcon: {
-      alignItems: 'center',
-      justifyContent: 'center',
+      ...centeredSquare(52),
       alignSelf: 'flex-start',
-      width: 52,
-      height: 52,
       borderRadius: readerRadii.surface,
       backgroundColor: theme.primarySoft,
       marginBottom: 8
@@ -69,44 +44,13 @@ export function createAccountHostStyles(theme: ReaderTheme, settings: ReaderStyl
     verificationWarning: { color: theme.warning },
     verificationSuccessBackground: { backgroundColor: alphaColor(success, theme.dark ? 0.12 : 0.08) },
     verificationWarningBackground: { backgroundColor: alphaColor(theme.warning, theme.dark ? 0.12 : 0.08) },
-    verificationTitle: {
-      color: theme.ink,
-      fontFamily,
-      ...textSizeStyle(Math.round(20 * settings.uiFontScale)),
-      fontWeight: '600'
-    },
-    verificationBody: {
-      color: theme.muted,
-      fontFamily,
-      ...textSizeStyle(Math.round(14 * settings.uiFontScale), Math.round(22 * settings.uiFontScale))
-    },
-    verificationHint: {
-      color: theme.muted,
-      fontFamily,
-      ...textSizeStyle(Math.round(12 * settings.uiFontScale), Math.round(18 * settings.uiFontScale))
-    },
-    verificationResult: {
-      borderTopColor: theme.line,
-      borderTopWidth: StyleSheet.hairlineWidth,
-      paddingTop: 16,
-      marginTop: 4,
-      gap: 6
-    },
-    verificationResultHeader: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      gap: 8
-    },
-    verificationResultBody: {
-      marginLeft: 26
-    },
-    verificationResultLabel: {
-      flex: 1,
-      color: theme.ink,
-      fontFamily,
-      ...textSizeStyle(Math.round(14 * settings.uiFontScale)),
-      fontWeight: '500'
-    }
+    verificationTitle: ui.weightedText('600', theme.ink, 20),
+    verificationBody: ui.text(theme.muted, 14, 22),
+    verificationHint: ui.text(theme.muted, 12, 18),
+    verificationResult: { ...topDivider(theme), paddingTop: 16, marginTop: 4, gap: 6 },
+    verificationResultHeader: row(8),
+    verificationResultBody: { marginLeft: 26 },
+    verificationResultLabel: { flex: 1, ...ui.weightedText('500', theme.ink, 14) }
   });
 }
 

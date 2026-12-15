@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { StyleSheet, Text, TextInput, type TextInputInstance, View } from 'react-native';
+import { Text, TextInput, type TextInputInstance, View } from 'react-native';
 import { ChevronDown, ImagePlus } from 'lucide-react-native';
 import type { UploadProgressEvent } from '@/platform/network/request';
 import { recordUserInteraction } from '@/platform/network/userPresence';
@@ -8,74 +8,9 @@ import { replaceComposerSelection } from './plainTextSelection';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import {
-  createReaderFontSizer,
-  createUiTypography,
-  readerRadii,
-  type ReaderStyleSettings,
-  alphaColor,
-  fontFamilyValue,
-  type ReaderTheme,
-  textSizeStyle
-} from '@/ui/theme/tokens';
+import { createYaohuoReplyComposerStyles } from './styles';
 
 type Selection = { start: number; end: number };
-
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const fontFamily = fontFamilyValue(settings.fontFamily);
-  const scaled = createReaderFontSizer(settings);
-  const neutral = theme.dark ? '#ffffff' : '#000000';
-  const neutralSurface = alphaColor(neutral, theme.dark ? 0.06 : 0.035);
-  const neutralBorder = alphaColor(neutral, theme.dark ? 0.12 : 0.09);
-  const ui = createUiTypography(settings);
-  return StyleSheet.create({
-    composer: { gap: 10, paddingHorizontal: 16, paddingTop: 14, width: '100%' },
-    titleRow: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      justifyContent: 'space-between',
-      minHeight: 40
-    },
-    title: { flex: 1, ...ui.text(theme.ink, 15), fontWeight: '600' },
-    input: {
-      backgroundColor: theme.surface,
-      borderColor: neutralBorder,
-      borderRadius: readerRadii.control,
-      borderWidth: StyleSheet.hairlineWidth,
-      color: theme.ink,
-      fontFamily,
-      ...textSizeStyle(scaled(14), scaled(21)),
-      maxHeight: 180,
-      minHeight: 92,
-      paddingHorizontal: 12,
-      paddingVertical: 9,
-      textAlignVertical: 'top'
-    },
-    actions: { alignItems: 'center', flexDirection: 'row', gap: 8, justifyContent: 'flex-end' },
-    actionsWithTools: { justifyContent: 'space-between' },
-    disabledReason: ui.text(theme.muted, 12, 18),
-    error: ui.text(theme.danger, 12, 18),
-    status: ui.text(theme.muted, 12, 18),
-    pendingImageBanner: {
-      alignItems: 'center',
-      backgroundColor: neutralSurface,
-      borderColor: neutralBorder,
-      borderRadius: readerRadii.control,
-      borderWidth: StyleSheet.hairlineWidth,
-      flexDirection: 'row',
-      flexWrap: 'wrap',
-      gap: 8,
-      justifyContent: 'space-between',
-      paddingHorizontal: 10,
-      paddingVertical: 8
-    },
-    pendingImageText: {
-      ...ui.text(theme.ink, 12, 18),
-      flexShrink: 1
-    },
-    pendingImageActions: { alignItems: 'center', flexDirection: 'row', gap: 6 }
-  });
-}
 
 export function YaohuoReplyComposer({
   actionBusy,
@@ -116,7 +51,7 @@ export function YaohuoReplyComposer({
   onSubmit?: () => void;
   onUploadImage?: (selection: Selection) => unknown;
 }) {
-  const { styles, theme } = useReaderThemeStyles(createStyles);
+  const { styles, theme } = useReaderThemeStyles(createYaohuoReplyComposerStyles);
   const inputRef = useRef<TextInputInstance>(null);
   // Portal forwards parent props after the input's native change has committed.
   // Echo typing locally so TextInput never restores the preceding parent value.

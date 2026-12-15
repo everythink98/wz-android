@@ -34,6 +34,23 @@ type LibraryRecord = TopicRecord | FollowedUserRecord;
 const isTopicRecord = (record: LibraryRecord): record is TopicRecord => 'topic' in record;
 const isUserRecord = (record: LibraryRecord): record is FollowedUserRecord => 'user' in record;
 
+function createRecordProjection<RecordType extends LibraryRecord>(
+  isRecord: (record: LibraryRecord) => record is RecordType
+) {
+  let previous: readonly Awaited<ReturnType<typeof queryReaderPage>>[] = [];
+  let flattened: RecordType[] = [];
+  return (next: readonly Awaited<ReturnType<typeof queryReaderPage>>[]) => {
+    const prefix = previous.every((page, i) => page === next[i]) ? previous.length : 0;
+    const result = prefix ? flattened.slice() : [];
+    for (let i = prefix; i < next.length; i++) {
+      for (const record of next[i]!.records) if (isRecord(record)) result.push(record);
+    }
+    previous = next;
+    flattened = result;
+    return result;
+  };
+}
+
 function useCollectionPages<RecordType extends LibraryRecord>(
   request: Omit<ReaderPageRequest, 'after'>,
   enabled: boolean,
@@ -51,15 +68,8 @@ function useCollectionPages<RecordType extends LibraryRecord>(
     retry: false
   });
   const pages = query.data?.pages;
-  const records = useMemo(() => {
-    const result: RecordType[] = [];
-    for (const page of pages ?? []) {
-      for (const record of page.records) {
-        if (isRecord(record)) result.push(record);
-      }
-    }
-    return result;
-  }, [isRecord, pages]);
+  const collect = useMemo(() => createRecordProjection(isRecord), [isRecord]);
+  const records = useMemo(() => collect(pages ?? []), [collect, pages]);
   return { query, queryKey, records };
 }
 

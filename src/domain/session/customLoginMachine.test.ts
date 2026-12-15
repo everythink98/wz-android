@@ -20,6 +20,7 @@ import {
   type InitialAuthBaseline,
   type LoginSubmissionReceipt
 } from './customLoginMachine';
+import { testAccountSnapshot, createLoggedInSession } from '../../../tests/helpers/accountSessions';
 
 function anonymousBaseline(site: CustomLoginSite): InitialAuthBaseline {
   return { site, status: 'anonymous', identityTrust: 'none', identityKey: `${site}:anonymous` };
@@ -61,13 +62,7 @@ function makeLoggedInReconcile(
 ): AccountReconcileResult {
   return {
     status,
-    session: {
-      site,
-      status: 'logged-in',
-      cookieSummary: ['_t'],
-      isVerifying: false,
-      currentUser: user
-    }
+    session: createLoggedInSession(site, { cookieSummary: ['_t'], currentUser: user })
   };
 }
 
@@ -260,14 +255,11 @@ describe('customLoginMachine baseline & outcome evaluation', () => {
 
   it('freezes non-sensitive InitialAuthBaseline and downgrades handoffPending to unknown', () => {
     const alice = makeUser('linuxdo', '101', 'alice');
-    const confirmedSnapshot: AccountSessionSnapshot = {
-      site: 'linuxdo',
+    const confirmedSnapshot: AccountSessionSnapshot = testAccountSnapshot('linuxdo', 'confirmed', {
       status: 'logged-in',
       cookieSummary: ['_t', '_rt'],
-      isVerifying: false,
-      identityTrust: 'confirmed',
       currentUser: alice
-    };
+    });
     expect(createInitialAuthBaseline(confirmedSnapshot)).toEqual({
       site: 'linuxdo',
       status: 'logged-in',
@@ -290,13 +282,7 @@ describe('customLoginMachine baseline & outcome evaluation', () => {
       username: 'alice'
     });
 
-    const anonSnapshot: AccountSessionSnapshot = {
-      site: 'nodeseek',
-      status: 'anonymous',
-      cookieSummary: [],
-      isVerifying: false,
-      identityTrust: 'none'
-    };
+    const anonSnapshot: AccountSessionSnapshot = testAccountSnapshot('nodeseek', 'none');
     expect(createInitialAuthBaseline(anonSnapshot)).toEqual({
       site: 'nodeseek',
       status: 'anonymous',

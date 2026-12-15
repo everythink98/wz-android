@@ -1,5 +1,5 @@
 import { useSyncExternalStore, type ReactNode } from 'react';
-import { Dimensions, PixelRatio, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
+import { Dimensions, PixelRatio, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 import { ActivityIndicator, List } from 'react-native-paper';
 import { ChevronDown, ChevronRight, type LucideIcon } from 'lucide-react-native';
 import Animated, {
@@ -11,70 +11,9 @@ import Animated, {
   withTiming
 } from 'react-native-reanimated';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { createUiTypography, readerRadii, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
-
-function createExpandableStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const ui = createUiTypography(settings);
-  return StyleSheet.create({
-    group: {
-      backgroundColor: theme.surface,
-      borderColor: theme.line,
-      borderRadius: readerRadii.surface,
-      borderWidth: 0,
-      paddingHorizontal: 14,
-      paddingVertical: 12
-    },
-    groupList: {
-      backgroundColor: 'transparent',
-      borderRadius: 0,
-      paddingHorizontal: 0,
-      borderBottomColor: theme.line,
-      borderBottomWidth: StyleSheet.hairlineWidth
-    },
-    menuButton: {
-      alignItems: 'center',
-      paddingVertical: 10,
-      paddingLeft: 0,
-      paddingRight: 0,
-      justifyContent: 'center',
-      minHeight: 60,
-      borderRadius: readerRadii.control
-    },
-    nestedButton: { minHeight: 48, paddingVertical: 6 },
-    menuIcon: {
-      alignItems: 'center',
-      justifyContent: 'center',
-      width: 32,
-      height: 32,
-      borderRadius: 9,
-      backgroundColor: theme.primarySoft
-    },
-    quietMenuIcon: { width: 20, height: 20, backgroundColor: 'transparent' },
-    active: { color: theme.dark ? theme.primary : theme.primaryStrong },
-    quietRow: { gap: 12 },
-    quietTitle: { flexShrink: 0, maxWidth: '60%' },
-    quietChevron: { width: 18, height: 18, opacity: 1 },
-    quietTrailing: { flexShrink: 1, maxWidth: '75%', marginLeft: 'auto' },
-    quietBody: { paddingTop: 0, paddingBottom: 4 },
-    menuLabel: ui.weightedText('500', theme.ink, 15, 20),
-    menuChevron: { alignItems: 'center', justifyContent: 'center', width: 24, height: 24, opacity: 0.6 },
-    trailing: { flexDirection: 'row', alignItems: 'center', gap: 6, maxWidth: '52%' },
-    trailingValue: { flexShrink: 1, textAlign: 'right' },
-    row: { marginVertical: 0, alignItems: 'center', gap: 10 },
-    content: { paddingLeft: 0, paddingVertical: 0, minWidth: 0 },
-    body: { gap: 10, paddingTop: 8 },
-    meta: ui.text(theme.muted, 12, 17),
-    panelTitle: ui.weightedText('600', theme.ink, 15, 20),
-    disabled: { opacity: 0.45 }
-  });
-}
+import { createExpandableStyles, expandableContentStyles as contentStyles } from './styles';
 
 const DISCLOSURE_TIMING = { duration: 200, easing: Easing.out(Easing.cubic), reduceMotion: ReduceMotion.System };
-const contentStyles = StyleSheet.create({
-  clip: { overflow: 'hidden' },
-  measured: { position: 'absolute', width: '100%' }
-});
-
 export function ExpandableContent({
   children,
   expanded,
@@ -136,7 +75,6 @@ export function MenuButton({
   disabled = false,
   icon,
   label,
-  nested = false,
   prominent = false,
   quiet = false,
   testID,
@@ -150,7 +88,6 @@ export function MenuButton({
   disabled?: boolean;
   icon?: LucideIcon;
   label: string;
-  nested?: boolean;
   prominent?: boolean;
   quiet?: boolean;
   testID?: string;
@@ -165,10 +102,10 @@ export function MenuButton({
     PixelRatio.getFontScale
   );
   const { styles, theme, settings } = useReaderThemeStyles(createExpandableStyles);
-  const inlineValue = Boolean(value) && !nested && !valueBelow && systemFontScale * settings.uiFontScale <= 1.25;
+  const inlineValue = Boolean(value) && !valueBelow && systemFontScale * settings.uiFontScale <= 1.25;
   const Icon = icon;
   const active = quiet && expanded;
-  const elementColor = active ? styles.active.color : nested ? theme.primary : theme.muted;
+  const elementColor = active ? styles.active.color : theme.muted;
   const isDisabled = disabled || busy;
   return (
     <List.Item
@@ -177,17 +114,17 @@ export function MenuButton({
       accessibilityLabel={accessibilityLabel}
       accessibilityState={{ disabled: isDisabled, expanded, busy }}
       disabled={isDisabled}
-      style={[styles.menuButton, nested && styles.nestedButton, isDisabled && styles.disabled]}
+      style={[styles.menuButton, isDisabled && styles.disabled]}
       containerStyle={[styles.row, quiet && styles.quietRow]}
       contentStyle={[styles.content, quiet && inlineValue && styles.quietTitle]}
       title={label}
-      titleStyle={[prominent ? styles.panelTitle : styles.menuLabel, (active || nested) && { color: elementColor }]}
+      titleStyle={[prominent ? styles.panelTitle : styles.menuLabel, active && { color: elementColor }]}
       titleNumberOfLines={0}
       description={inlineValue ? undefined : value || undefined}
       descriptionStyle={styles.meta}
       descriptionNumberOfLines={valueBelow ? 0 : 2}
       left={
-        nested || !Icon
+        !Icon
           ? undefined
           : () => (
               <View style={[styles.menuIcon, quiet && styles.quietMenuIcon]}>

@@ -8,7 +8,8 @@ import { markNodeSeekReplyReferenceNodes, normalizeForumUserMentionNodes } from 
 import { parseNodeSeekPageDocument } from '@/sources/nodeseek/protocol';
 import { normalizeRenderedNodeSeekPollRoot, parseRenderedNodeSeekTopicHtml } from '@/sources/nodeseek/topicParser';
 import { sanitizeLinuxDoContentHtml } from '@/sources/linuxdo/parser';
-import { parseYaohuoTopicHtml, parseYaohuoRepliesDocument } from '@/sources/yaohuo/topicParser';
+import { parseYaohuoRepliesDocument } from '@/sources/yaohuo/topicParser';
+import { parseYaohuoTopicHtml } from '../../tests/helpers/yaohuoHtml';
 
 export type ContentWork = {
   layout: string;
@@ -107,14 +108,14 @@ export function measureContentWork<T>(sample: ContentWork, task: () => T, root?:
   const regexBudget =
     (sample.inputChars + sample.fixtureNodes) * 256 * (1 + Math.ceil(Math.log2(sample.inputChars + 1))) + 10_000;
   try {
-    for (const key of ['querySelector', 'querySelectorAll', 'closest', 'getAttribute']) {
+    for (const key of ['querySelector', 'querySelectorAll', 'closest', 'getAttribute', 'hasAttribute']) {
       const descriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, key);
       check(descriptor?.value, `Missing selector: ${key}`);
       define(HTMLElement.prototype, key, {
         ...descriptor,
         value: function (this: HTMLElement, ...args: unknown[]) {
           register(this);
-          if (!setup && key === 'getAttribute') sample.domReads++;
+          if (!setup && (key === 'getAttribute' || key === 'hasAttribute')) sample.domReads++;
           return Reflect.apply(descriptor.value, this, args);
         }
       });

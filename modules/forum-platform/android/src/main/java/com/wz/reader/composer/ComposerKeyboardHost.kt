@@ -18,7 +18,6 @@ import android.view.WindowInsetsAnimationController
 import android.view.animation.LinearInterpolator
 import android.view.animation.PathInterpolator
 import android.view.inputmethod.InputMethodManager
-import android.widget.EditText
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.facebook.react.bridge.Arguments
@@ -77,16 +76,9 @@ private class KeyboardHiddenEvent(
 
 /** Keeps IME content alive until the editor's controlled hide animation has completed. */
 open class ComposerKeyboardHost(context: ThemedReactContext) : ReactViewGroup(context) {
-  private enum class AutoImePhase {
-    DISABLED, DISABLED_WITH_REQUEST, ENABLED, ENABLED_WITH_REQUEST
-  }
-  private var autoImePhase = AutoImePhase.DISABLED
+  private var hostEnabled = false
   private var dismissOnDisable = false
   private val defaultDescendantFocusability = descendantFocusability
-  private val hostEnabled: Boolean
-    get() = autoImePhase == AutoImePhase.ENABLED || autoImePhase == AutoImePhase.ENABLED_WITH_REQUEST
-  private val autoImeRequested: Boolean
-    get() = autoImePhase == AutoImePhase.DISABLED_WITH_REQUEST || autoImePhase == AutoImePhase.ENABLED_WITH_REQUEST
   private var hiddenLayoutHeight = 0
   private sealed class HideCycle(val request: HideRequest?) {
     data object Idle : HideCycle(null)
@@ -113,7 +105,6 @@ open class ComposerKeyboardHost(context: ThemedReactContext) : ReactViewGroup(co
   private val hostPosition = IntArray(2)
   private val focusListener = ViewTreeObserver.OnGlobalFocusChangeListener { _, focus ->
     pending?.let { if (focus !== it.focus) cancelRequest(it) }
-    showAutoImeWhenReady()
   }
 
   private class HideRequest(
@@ -152,17 +143,12 @@ open class ComposerKeyboardHost(context: ThemedReactContext) : ReactViewGroup(co
       if (releasingFocus != null && token != null) standardHide(releasingFocus, token)
       resetImeInsets()
     }
-    autoImePhase = when {
-      !value -> AutoImePhase.DISABLED
-      autoImeRequested -> AutoImePhase.ENABLED_WITH_REQUEST
-      else -> AutoImePhase.ENABLED
-    }
+    hostEnabled = value
     updateDescendantFocusability()
     if (!value) {
       if (releasingFocus != null && findFocus() === releasingFocus) releasingFocus.clearFocus()
     } else {
       syncImeInsets()
-      showAutoImeWhenReady()
     }
   }
 
@@ -173,31 +159,6 @@ open class ComposerKeyboardHost(context: ThemedReactContext) : ReactViewGroup(co
 
   private fun updateDescendantFocusability() {
     descendantFocusability = if (dismissOnDisable && !hostEnabled) FOCUS_BLOCK_DESCENDANTS else defaultDescendantFocusability
-  }
-
-  fun setAutoShowIme(value: Boolean) {
-    updateAutoImeRequest(value)
-    showAutoImeWhenReady()
-  }
-
-  private fun updateAutoImeRequest(value: Boolean) {
-    autoImePhase = if (hostEnabled) {
-      if (value) AutoImePhase.ENABLED_WITH_REQUEST else AutoImePhase.ENABLED
-    } else {
-      if (value) AutoImePhase.DISABLED_WITH_REQUEST else AutoImePhase.DISABLED
-    }
-  }
-
-  private fun showAutoImeWhenReady() {
-    if (!autoImeRequested || !windowAvailable()) return
-    val focus = findFocus() as? EditText ?: return
-    val token = windowToken
-    post {
-      if (!autoImeRequested || !windowAvailable() || windowToken != token || findFocus() !== focus) return@post
-      updateAutoImeRequest(false)
-      ViewCompat.getWindowInsetsController(this)?.show(WindowInsetsCompat.Type.ime())
-        ?: (context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(focus, 0)
-    }
   }
 
   fun setHiddenLayoutHeight(value: Float) {
@@ -276,11 +237,9 @@ open class ComposerKeyboardHost(context: ThemedReactContext) : ReactViewGroup(co
     focusObserver = viewTreeObserver.also { it.addOnGlobalFocusChangeListener(focusListener) }
     if (Build.VERSION.SDK_INT >= 30) observeImeAnimation()
     syncImeInsets()
-    showAutoImeWhenReady()
   }
 
   override fun onDetachedFromWindow() {
-    updateAutoImeRequest(false)
     pending?.let(::cancelRequest)
     resetImeInsets()
     focusObserver?.takeIf { it.isAlive }?.removeOnGlobalFocusChangeListener(focusListener)
@@ -305,7 +264,6 @@ open class ComposerKeyboardHost(context: ThemedReactContext) : ReactViewGroup(co
       currentImeInsets = null
       resetImeInsets(focusLost = true)
     }
-    if (hasWindowFocus) showAutoImeWhenReady()
   }
 
   override fun dispatchKeyEventPreIme(event: KeyEvent): Boolean {
@@ -438,7 +396,7 @@ open class ComposerKeyboardHost(context: ThemedReactContext) : ReactViewGroup(co
               val animator = ValueAnimator.ofFloat(0f, 1f)
               request.animator = animator
               animator.duration = 285
-              animator.interpolator = LinearInterpolator()
+              animator.interpolator = LINEAR_INTERPOLATOR
               animator.addUpdateListener {
                 if (pending !== request) return@addUpdateListener
                 if (!owns(request)) { cancelRequest(request); return@addUpdateListener }
@@ -617,19 +575,16 @@ open class ComposerKeyboardHost(context: ThemedReactContext) : ReactViewGroup(co
     } catch (_: RuntimeException) { false }
   }
 
-  protected open fun emitImeBack() {
+  private inline fun dispatchHostEvent(create: (surfaceId: Int) -> Event<*>) {
     val reactContext = context as ThemedReactContext
-    UIManagerHelper.getEventDispatcherForReactTag(reactContext, id)?.dispatchEvent(
-      ImeBackEvent(UIManagerHelper.getSurfaceId(reactContext), id),
-    )
+    UIManagerHelper.getEventDispatcherForReactTag(reactContext, id)
+      ?.dispatchEvent(create(UIManagerHelper.getSurfaceId(reactContext)))
   }
 
-  protected open fun emitKeyboardHidden(requestId: Double, success: Boolean) {
-    val reactContext = context as ThemedReactContext
-    UIManagerHelper.getEventDispatcherForReactTag(reactContext, id)?.dispatchEvent(
-      KeyboardHiddenEvent(UIManagerHelper.getSurfaceId(reactContext), id, requestId, success),
-    )
-  }
+  protected open fun emitImeBack() = dispatchHostEvent { ImeBackEvent(it, id) }
+
+  protected open fun emitKeyboardHidden(requestId: Double, success: Boolean) =
+    dispatchHostEvent { KeyboardHiddenEvent(it, id, requestId, success) }
 
   private fun emitImeInsets(overlap: Int, imeBottom: Int) {
     dispatchImeInsets(
@@ -640,16 +595,13 @@ open class ComposerKeyboardHost(context: ThemedReactContext) : ReactViewGroup(co
     )
   }
 
-  protected open fun dispatchImeInsets(bottom: Double, keyboardBottom: Double, focusEpoch: Int, focused: Boolean) {
-    val reactContext = context as ThemedReactContext
-    UIManagerHelper.getEventDispatcherForReactTag(reactContext, id)?.dispatchEvent(
-      ImeInsetsEvent(UIManagerHelper.getSurfaceId(reactContext), id, bottom, keyboardBottom, focusEpoch, focused),
-    )
-  }
+  protected open fun dispatchImeInsets(bottom: Double, keyboardBottom: Double, focusEpoch: Int, focused: Boolean) =
+    dispatchHostEvent { ImeInsetsEvent(it, id, bottom, keyboardBottom, focusEpoch, focused) }
 
   companion object {
     private const val LAYOUT_ACK_TIMEOUT_MS = 1_000L
     private val HIDE_INTERPOLATOR = PathInterpolator(0.2f, 0f, 0f, 1f)
+    private val LINEAR_INTERPOLATOR = LinearInterpolator()
   }
 }
 
@@ -670,9 +622,6 @@ class ComposerKeyboardHostManager : ReactViewManager() {
 
   @ReactProp(name = "trackImeInsets", defaultBoolean = false)
   fun setTrackImeInsets(view: ReactViewGroup, value: Boolean) = (view as ComposerKeyboardHost).setTrackImeInsets(value)
-
-  @ReactProp(name = "autoShowIme", defaultBoolean = false)
-  fun setAutoShowIme(view: ReactViewGroup, value: Boolean) = (view as ComposerKeyboardHost).setAutoShowIme(value)
 
   @ReactProp(name = "hiddenLayoutHeight", defaultFloat = 0f)
   fun setHiddenLayoutHeight(view: ReactViewGroup, value: Float) = (view as ComposerKeyboardHost).setHiddenLayoutHeight(value)

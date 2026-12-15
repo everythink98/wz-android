@@ -18,17 +18,10 @@ vi.mock('@react-navigation/native', () => ({
 }));
 
 import { isNativeStackScreen, navigateMainTab, openLibraryRoute, pushTopicRoute, pushUserRoute } from './appNavigation';
+import { createTestTopic, testForumUser } from '../../tests/helpers/topicFixtures';
 
-const topic: Topic = {
-  source: 'linuxdo',
-  id: '42',
-  title: 'Topic 42',
-  author: 'alice',
-  url: 'https://linux.do/t/42',
-  createdAt: '2026-01-01T00:00:00.000Z',
-  replyCount: 0
-};
-const user: UserReference = { source: 'linuxdo', id: '7', username: 'alice', url: 'https://linux.do/u/alice' };
+const topic: Topic = createTestTopic('linuxdo', '42', { createdAt: '2026-01-01T00:00:00.000Z', replyCount: 0 });
+const user: UserReference = testForumUser('linuxdo', '7', 'alice');
 
 describe('navigation commands', () => {
   beforeEach(() => {

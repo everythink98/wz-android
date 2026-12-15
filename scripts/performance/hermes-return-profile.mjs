@@ -154,10 +154,16 @@ export function summarizeReturn(report, map, expected) {
     [50, 120],
     [120, 300]
   ];
-  const windows = spans.map(([startMs, endMs]) => {
-    const inside = samples.filter((s) => s.afterBackMs >= startMs && s.afterBackMs < endMs);
-    return { startMs, endMs, samples: inside.length, mappedSamples: inside.filter((s) => s.stack.length).length };
-  });
+  const windows = spans.map(([startMs, endMs]) => ({ startMs, endMs, samples: 0, mappedSamples: 0 }));
+  for (const sample of samples) {
+    for (const window of windows) {
+      if (sample.afterBackMs >= window.startMs && sample.afterBackMs < window.endMs) {
+        window.samples++;
+        if (sample.stack.length) window.mappedSamples++;
+        break;
+      }
+    }
+  }
   return {
     round: report.round,
     pid,

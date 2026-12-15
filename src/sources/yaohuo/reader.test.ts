@@ -1,3 +1,4 @@
+import { withResponseUrl } from '../../../tests/helpers/jsonResponse';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
@@ -8,15 +9,60 @@ import {
   getYaohuoTopicDirect,
   searchYaohuoDirect
 } from './reader';
-import { parseYaohuoListDocument, parseYaohuoListHtml } from './feedParser';
-import { parseYaohuoCurrentUserHtml, readYaohuoJsonResponse } from './sessionParser';
+import { parseYaohuoListDocument } from './feedParser';
+import { checkYaohuoLoginHtml, readYaohuoJsonResponse } from './sessionParser';
 import { parseYaohuoDate } from './normalization';
-import { parseYaohuoFavoriteRecordId, parseYaohuoRepliesDocument, parseYaohuoTopicHtml } from './topicParser';
+import { parseYaohuoFavoriteRecordId, parseYaohuoRepliesDocument } from './topicParser';
+import { parseYaohuoListHtml, parseYaohuoTopicHtml } from '../../../tests/helpers/yaohuoHtml';
 import { yaohuoUserReplyNextPageUrlFromRoot, yaohuoUserTopicNextPageUrlFromRoot } from './protocol';
 import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { parseHtml } from '@/domain/forum/html';
 import { FORUM_BOUNDED_INLINE_IMAGE_ATTRIBUTE } from '@/domain/forum/forumContentMedia';
 import type { ReplyOrder, ReplyWindowPosition, Topic } from '@/domain/forum/models';
+import { expectExcludes, expectIncludes } from '../../../tests/unit/checks';
+import { testForumUser } from '../../../tests/helpers/topicFixtures';
+import { textFetcher } from '../../../tests/helpers/textFetcher';
+
+const YAOHUO_REPLIES_URL = 'https://www.yaohuo.me/bbs/book_re.aspx';
+
+function replyPageResponse(html: string, queryOrUrl: string) {
+  const url = queryOrUrl.startsWith('http') ? queryOrUrl : `${YAOHUO_REPLIES_URL}?${queryOrUrl}`;
+  return withResponseUrl(new Response(html), url);
+}
+
+function parseTopicPage(id: string, html: string) {
+  return parseYaohuoTopicHtml(html, { id, url: `https://www.yaohuo.me/bbs-${id}.html` });
+}
+
+function yaohuoTopicFixture(overrides: Partial<Topic> = {}): Topic {
+  return {
+    source: 'yaohuo',
+    id: '123',
+    title: '妖火帖子',
+    author: 'alice',
+    url: 'https://www.yaohuo.me/bbs-123.html',
+    createdAt: '2026-05-20T00:00:00.000Z',
+    replyCount: 0,
+    categoryId: '177',
+    ...overrides
+  };
+}
+
+function withFakeTime<T>(iso: string, run: () => T): T {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(iso));
+  try {
+    const result = run();
+    if (result instanceof Promise) {
+      return result.finally(() => vi.useRealTimers()) as T;
+    }
+    vi.useRealTimers();
+    return result;
+  } catch (error) {
+    vi.useRealTimers();
+    throw error;
+  }
+}
 
 function readFirstReplyWindow(response: Response, order: ReplyOrder, replyCount: number) {
   return getYaohuoRepliesDirect({
@@ -69,13 +115,11 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('rejects an adjacent reply page when the returned address and page field disagree', async () => {
-    const fetcher = async (input: string) => {
-      const response = new Response(
-        '<input name="page" value="1"><div class="line1" data-floor="1"><span class="retext">内容</span><span class="renick">Alice</span></div>'
+    const fetcher = async (input: string) =>
+      replyPageResponse(
+        '<input name="page" value="1"><div class="line1" data-floor="1"><span class="retext">内容</span><span class="renick">Alice</span></div>',
+        input
       );
-      Object.defineProperty(response, 'url', { value: input });
-      return response;
-    };
     await expect(
       getYaohuoRepliesDirect({
         id: '123',
@@ -96,8 +140,7 @@ describe('Android direct yaohuo API', () => {
       })
     ).rejects.toThrow('未确认请求的回复页');
   });
-  it('keeps a real legacy reply count separate from a count mentioned by the author', async () => {
-    const { parseYaohuoTopicHtml } = await import('./topicParser');
+  it('keeps a real legacy reply count separate from a count mentioned by the author', () => {
     const body = '<title>计数</title><div class="bbscontent"><!--listS--><p>更多回帖(99)</p><!--listE--></div>';
     expect(parseYaohuoTopicHtml(body, { id: '55' }).replyCount).toBeUndefined();
     expect(parseYaohuoTopicHtml(body + '更多回帖(4)', { id: '55' }).replyCount).toBe(4);
@@ -193,20 +236,14 @@ describe('Android direct yaohuo API', () => {
     const html =
       '<form name="login" method="post"><input id="logname" name="logname"><input id="password" name="logpass"></form>';
     const loginUrl = 'https://www.yaohuo.me/waplogin.aspx?siteid=1000';
-    const redirectedFeed = (url: string) => {
-      const response = new Response(html);
-      Object.defineProperty(response, 'url', { value: url });
-      return getYaohuoFeedDirect({ yaohuoFetcher: async () => response });
-    };
+    const redirectedFeed = (url: string) =>
+      getYaohuoFeedDirect({ yaohuoFetcher: async () => withResponseUrl(new Response(html), url) });
     await expect(redirectedFeed(loginUrl)).rejects.toMatchObject({ reason: 'expired', loginRequired: true });
     await expect(redirectedFeed('https://example.org/waplogin.aspx?siteid=1000')).rejects.toThrow('妖火链接不属于');
     expect(() => parseYaohuoListHtml(html, { url: loginUrl })).toThrow('妖火登录已失效');
-    const response = new Response(html);
-    Object.defineProperty(response, 'url', { value: loginUrl });
-    await expect(searchYaohuoDirect({ query: '主题', yaohuoFetcher: async () => response })).rejects.toMatchObject({
-      reason: 'expired',
-      loginRequired: true
-    });
+    await expect(
+      searchYaohuoDirect({ query: '主题', yaohuoFetcher: async () => withResponseUrl(new Response(html), loginUrl) })
+    ).rejects.toMatchObject({ reason: 'expired', loginRequired: true });
   });
 
   it('preserves site notices for direct reads without inventing a topic or fetching favorites', async () => {
@@ -285,8 +322,8 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('fetches yaohuo through the native read-only cookie jar', async () => {
-    const yaohuoFetcher = vi.fn(
-      async () => new Response('<div class="listdata"><a href="/bbs-123.html">妖火主题</a>/alice/阅1/05-20 10:00</div>')
+    const yaohuoFetcher = textFetcher(
+      '<div class="listdata"><a href="/bbs-123.html">妖火主题</a>/alice/阅1/05-20 10:00</div>'
     );
 
     const result = await getYaohuoFeedDirect({
@@ -321,16 +358,13 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('keeps explicitly pinned Yaohuo topics ahead of newer topics without classifying their titles as badges', async () => {
-    const yaohuoFetcher = vi.fn(
-      async () =>
-        new Response(`
+    const yaohuoFetcher = textFetcher(`
       <ul class="post-items">
         <li class="post-item"><a class="post-title" href="/bbs-125.html">论坛公告<span class="post-flag">置顶</span></a>
           <span class="post-time" title="2026-05-01 08:00:00">5月1日</span></li>
         <li class="post-item"><a class="post-title" href="/bbs-126.html">【置顶】这是标题<span class="post-flag">赏</span></a>
           <span class="post-time" title="2026-08-01 08:00:00">8月1日</span></li>
-      </ul>`)
-    );
+      </ul>`);
     const feed = await getYaohuoFeedDirect({ category: '288', yaohuoFetcher });
 
     expect(feed.items.map(({ title, pinned }) => [title, pinned === true])).toEqual([
@@ -340,8 +374,8 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('uses the all-category yaohuo feed when category is blank', async () => {
-    const yaohuoFetcher = vi.fn(
-      async () => new Response('<div class="listdata"><a href="/bbs-123.html">妖火主题</a>/alice/阅1/05-20 10:00</div>')
+    const yaohuoFetcher = textFetcher(
+      '<div class="listdata"><a href="/bbs-123.html">妖火主题</a>/alice/阅1/05-20 10:00</div>'
     );
 
     await getYaohuoFeedDirect({
@@ -357,8 +391,8 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('keeps all-category yaohuo pagination on the all feed URL', async () => {
-    const yaohuoFetcher = vi.fn(
-      async () => new Response('<div class="listdata"><a href="/bbs-123.html">妖火主题</a>/alice/阅1/05-20 10:00</div>')
+    const yaohuoFetcher = textFetcher(
+      '<div class="listdata"><a href="/bbs-123.html">妖火主题</a>/alice/阅1/05-20 10:00</div>'
     );
 
     await getYaohuoFeedDirect({
@@ -444,13 +478,10 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('keeps yaohuo search results returned by the official page without local keyword filtering', async () => {
-    const yaohuoFetcher = vi.fn(
-      async () =>
-        new Response(`
+    const yaohuoFetcher = textFetcher(`
       <div class="listdata"><a href="/bbs-321.html">安卓手机免流设置</a>/alice/阅1/05-20 10:00</div>
       <div class="listdata"><a href="/bbs-322.html">怎么把别的设备消息转过来？</a>/bob/阅1/05-19 10:00</div>
-    `)
-    );
+    `);
 
     const result = await searchYaohuoDirect({
       query: '安卓手机免',
@@ -461,12 +492,9 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('keeps the selected yaohuo board on search results when the result link omits classid', async () => {
-    const yaohuoFetcher = vi.fn(
-      async () =>
-        new Response(`
+    const yaohuoFetcher = textFetcher(`
       <div class="listdata"><a href="/bbs-321.html">妖火茶馆搜索结果</a>/alice/阅1/05-20 10:00</div>
-    `)
-    );
+    `);
 
     const result = await searchYaohuoDirect({
       query: '茶馆',
@@ -481,10 +509,8 @@ describe('Android direct yaohuo API', () => {
     });
   });
 
-  it('keeps yaohuo search results in the official page order while parsing times', async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-05-25T01:00:00+08:00'));
-    try {
+  it('keeps yaohuo search results in the official page order while parsing times', () =>
+    withFakeTime('2026-05-25T01:00:00+08:00', async () => {
       const result = await searchYaohuoDirect({
         query: '搜索',
         page: 1,
@@ -501,15 +527,11 @@ describe('Android direct yaohuo API', () => {
       expect(result.items[0].createdAt).toBe('2026-05-23T16:05:00.000Z');
       expect(result.items[1].createdAt).toBe('2026-05-25T15:50:00.000Z');
       expect(result.items[2].createdAt).toBe('2026-05-25T07:20:00.000Z');
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+    }));
 
   it('fetches later yaohuo search pages through the search pagination endpoint', async () => {
-    const yaohuoFetcher = vi.fn(
-      async () =>
-        new Response('<div class="listdata"><a href="/bbs-456.html">第二页结果</a>/alice/阅1/05-20 10:00</div>')
+    const yaohuoFetcher = textFetcher(
+      '<div class="listdata"><a href="/bbs-456.html">第二页结果</a>/alice/阅1/05-20 10:00</div>'
     );
 
     const result = await searchYaohuoDirect({
@@ -604,10 +626,8 @@ describe('Android direct yaohuo API', () => {
     );
   });
 
-  it('parses yaohuo relative list times as real Beijing times', () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-05-25T01:00:00+08:00'));
-    try {
+  it('parses yaohuo relative list times as real Beijing times', () =>
+    withFakeTime('2026-05-25T01:00:00+08:00', () => {
       const result = parseYaohuoListHtml(
         `
         <div class="listdata line1"><a class="topic-link" href="/bbs-1539321.html">午夜主题</a>/alice/阅1 <span class="right">今天 午夜</span></div>
@@ -615,10 +635,7 @@ describe('Android direct yaohuo API', () => {
         <div class="listdata line1"><a class="topic-link" href="/bbs-1539323.html">昨天主题</a>/carol/阅1 <span class="right">昨天 00:05</span></div>
         <div class="listdata line2"><a class="topic-link" href="/bbs-1539324.html">下午主题</a>/dave/阅1 <span class="right">下午 3:20</span></div>
       `,
-        {
-          page: 1,
-          limit: 30
-        }
+        { page: 1, limit: 30 }
       );
 
       expect(result.items.find((item) => item.id === '1539321')?.createdAt).toBe('2026-05-24T16:00:00.000Z');
@@ -626,48 +643,29 @@ describe('Android direct yaohuo API', () => {
       expect(result.items.find((item) => item.id === '1539322')?.createdAt).toBe('2026-05-25T15:50:00.000Z');
       expect(result.items.find((item) => item.id === '1539323')?.createdAt).toBe('2026-05-23T16:05:00.000Z');
       expect(result.items.find((item) => item.id === '1539324')?.createdAt).toBe('2026-05-25T07:20:00.000Z');
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+    }));
 
-  it('uses yaohuo period-only list times as official display text and Beijing time', () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-05-25T07:30:00+08:00'));
-    try {
+  it('uses yaohuo period-only list times as official display text and Beijing time', () =>
+    withFakeTime('2026-05-25T07:30:00+08:00', () => {
       const result = parseYaohuoListHtml(
-        `
-        <div class="listdata line1"><a class="topic-link" href="/bbs-1539321.html">午夜主题</a>/alice/阅1 <span class="right">今天 午夜</span></div>
-      `,
-        {
-          page: 1,
-          limit: 30
-        }
+        '<div class="listdata line1"><a class="topic-link" href="/bbs-1539321.html">午夜主题</a>/alice/阅1 <span class="right">今天 午夜</span></div>',
+        { page: 1, limit: 30 }
       );
 
       expect(result.items[0].createdAt).toBe('2026-05-24T16:00:00.000Z');
       expect(result.items[0].lastReplyAt).toBe('2026-05-24T16:00:00.000Z');
       expect(result.items[0].displayTimeText).toBe('今天 午夜');
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+    }));
 
-  it('parses yaohuo numeric relative list times from the current clock snapshot', () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-05-25T09:30:00+08:00'));
-    try {
+  it('parses yaohuo numeric relative list times from the current clock snapshot', () =>
+    withFakeTime('2026-05-25T09:30:00+08:00', () => {
       const result = parseYaohuoListHtml(
         `
         <div class="listdata line1"><a class="topic-link" href="/bbs-1539321.html">分钟主题</a>/alice/阅1 <span class="right">20分钟前</span></div>
         <div class="listdata line2"><a class="topic-link" href="/bbs-1539322.html">小时主题</a>/bob/阅1 <span class="right">7小时前</span></div>
         <div class="listdata line1"><a class="topic-link" href="/bbs-1539323.html">天主题</a>/carol/阅1 <span class="right">2天前</span></div>
       `,
-        {
-          page: 1,
-          limit: 30,
-          preserveOrder: true
-        }
+        { page: 1, limit: 30, preserveOrder: true }
       );
 
       expect(result.items.map((item) => item.createdAt)).toEqual([
@@ -676,10 +674,7 @@ describe('Android direct yaohuo API', () => {
         '2026-05-23T01:30:00.000Z'
       ]);
       expect(result.items.map((item) => item.displayTimeText)).toEqual(['20分钟前', '7小时前', '2天前']);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+    }));
 
   it('uses one Beijing clock snapshot for all rows in a single yaohuo list parse', () => {
     const firstNow = new Date('2026-05-25T01:00:00+08:00').getTime();
@@ -695,10 +690,7 @@ describe('Android direct yaohuo API', () => {
         <div class="listdata line1"><a class="topic-link" href="/bbs-1539321.html">第一条</a>/alice/阅1 <span class="right">1小时前</span></div>
         <div class="listdata line2"><a class="topic-link" href="/bbs-1539322.html">第二条</a>/bob/阅1 <span class="right">1小时前</span></div>
       `,
-        {
-          page: 1,
-          limit: 30
-        }
+        { page: 1, limit: 30 }
       );
 
       expect(result.items.find((item) => item.id === '1539321')?.createdAt).toBe('2026-05-24T16:00:00.000Z');
@@ -708,10 +700,8 @@ describe('Android direct yaohuo API', () => {
     }
   });
 
-  it('sorts yaohuo list rows by newest real time and keeps equal-time rows in source order', () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-05-25T01:00:00+08:00'));
-    try {
+  it('sorts yaohuo list rows by newest real time and keeps equal-time rows in source order', () =>
+    withFakeTime('2026-05-25T01:00:00+08:00', () => {
       const result = parseYaohuoListHtml(
         `
         <div class="listdata line1"><a class="topic-link" href="/bbs-1539321.html">第一条同时间</a>/alice/阅1 <span class="right">今天 午夜</span></div>
@@ -719,17 +709,11 @@ describe('Android direct yaohuo API', () => {
         <div class="listdata line1"><a class="topic-link" href="/bbs-1539323.html">更新主题</a>/carol/阅1 <span class="right">今天 23:50</span></div>
         <div class="listdata line2"><a class="topic-link" href="/bbs-1539324.html">旧主题</a>/dave/阅1 <span class="right">昨天 00:05</span></div>
       `,
-        {
-          page: 1,
-          limit: 30
-        }
+        { page: 1, limit: 30 }
       );
 
       expect(result.items.map((item) => item.id)).toEqual(['1539323', '1539321', '1539322', '1539324']);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+    }));
 
   it('uses yaohuo class ids from list row links before falling back to the selected class', () => {
     const result = parseYaohuoListHtml(
@@ -739,68 +723,46 @@ describe('Android direct yaohuo API', () => {
         <a href="/bbs/book_re.aspx?classid=213&amp;id=1539321">0</a>回/1阅 <span class="right">05-20 10:00</span>
       </div>
     `,
-      {
-        page: 1,
-        limit: 30
-      }
+      { page: 1, limit: 30 }
     );
 
-    expect(result.items[0]).toMatchObject({
-      id: '1539321',
-      categoryId: '213',
-      category: '悬赏问答'
-    });
+    expect(result.items[0]).toMatchObject({ id: '1539321', categoryId: '213', category: '悬赏问答' });
   });
 
-  it('rolls partial yaohuo dates back across a new-year boundary', () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-01-01T00:30:00+08:00'));
-    try {
+  it('rolls partial yaohuo dates back across a new-year boundary', () =>
+    withFakeTime('2026-01-01T00:30:00+08:00', () => {
       const result = parseYaohuoListHtml(
         `
         <div class="listdata line1"><a class="topic-link" href="/bbs-1539321.html">跨年主题</a>/alice/阅1/12-31 23:50</div>
         <div class="listdata line2"><a class="topic-link" href="/bbs-1539322.html">新年主题</a>/bob/阅1/01-01 00:10</div>
       `,
-        {
-          classId: '177',
-          page: 1,
-          limit: 30
-        }
+        { classId: '177', page: 1, limit: 30 }
       );
 
       expect(result.items.find((item) => item.id === '1539321')?.createdAt).toBe('2025-12-31T15:50:00.000Z');
       expect(result.items.find((item) => item.id === '1539322')?.createdAt).toBe('2025-12-31T16:10:00.000Z');
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+    }));
 
-  it('uses Beijing time to infer partial yaohuo dates when the device month is still last year', () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2025-12-31T16:30:00.000Z'));
-    const yearSpy = vi.spyOn(Date.prototype, 'getFullYear').mockReturnValue(2025);
-    const monthSpy = vi.spyOn(Date.prototype, 'getMonth').mockReturnValue(11);
-    try {
-      const result = parseYaohuoListHtml(
-        `
+  it('uses Beijing time to infer partial yaohuo dates when the device month is still last year', () =>
+    withFakeTime('2025-12-31T16:30:00.000Z', () => {
+      const yearSpy = vi.spyOn(Date.prototype, 'getFullYear').mockReturnValue(2025);
+      const monthSpy = vi.spyOn(Date.prototype, 'getMonth').mockReturnValue(11);
+      try {
+        const result = parseYaohuoListHtml(
+          `
         <div class="listdata line1"><a class="topic-link" href="/bbs-1539321.html">跨年主题</a>/alice/阅1/12-31 23:50</div>
         <div class="listdata line2"><a class="topic-link" href="/bbs-1539322.html">新年主题</a>/bob/阅1/01-01 00:10</div>
       `,
-        {
-          classId: '177',
-          page: 1,
-          limit: 30
-        }
-      );
+          { classId: '177', page: 1, limit: 30 }
+        );
 
-      expect(result.items.find((item) => item.id === '1539321')?.createdAt).toBe('2025-12-31T15:50:00.000Z');
-      expect(result.items.find((item) => item.id === '1539322')?.createdAt).toBe('2025-12-31T16:10:00.000Z');
-    } finally {
-      yearSpy.mockRestore();
-      monthSpy.mockRestore();
-      vi.useRealTimers();
-    }
-  });
+        expect(result.items.find((item) => item.id === '1539321')?.createdAt).toBe('2025-12-31T15:50:00.000Z');
+        expect(result.items.find((item) => item.id === '1539322')?.createdAt).toBe('2025-12-31T16:10:00.000Z');
+      } finally {
+        yearSpy.mockRestore();
+        monthSpy.mockRestore();
+      }
+    }));
 
   it('skips yaohuo non-topic links that only contain unrelated numeric parameters', () => {
     const result = parseYaohuoListHtml(
@@ -840,17 +802,14 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('checks login from the exact top2 self-account navigation without sending Cookie to a server', async () => {
-    const yaohuoFetcher = vi.fn(
-      async () =>
-        new Response(`
+    const yaohuoFetcher = textFetcher(`
       <div class="top2">
         <a href="/myfile.aspx">我的地盘</a>
         <a href="/bbs/userinfo.aspx?touserid=7">火友</a>
         <a href="/bbs/book_list_search.aspx">帖子</a>
         <a href="/bbs/messagelist.aspx">信箱</a>
       </div>
-    `)
-    );
+    `);
 
     const result = await checkYaohuoLoginDirect({
       yaohuoFetcher
@@ -867,12 +826,9 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('keeps an ordinary Yaohuo content page unknown without current-user proof', async () => {
-    const yaohuoFetcher = vi.fn(
-      async () =>
-        new Response(`
+    const yaohuoFetcher = textFetcher(`
       <div class="listdata"><a href="/bbs-123.html">公开主题</a>/访客/阅1/05-20 10:00</div>
-    `)
-    );
+    `);
 
     const result = await checkYaohuoLoginDirect({
       yaohuoFetcher
@@ -935,17 +891,14 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('recognizes the complete Yaohuo self-account navigation returned to a logged-in WebView', async () => {
-    const yaohuoFetcher = vi.fn(
-      async () =>
-        new Response(`
+    const yaohuoFetcher = textFetcher(`
       <div class="top2">
         <a href="/myfile.aspx">我的地盘</a>
         <a href="/bbs/userinfo.aspx?touserid=42">空间</a>
         <a href="/bbs/book_list_search.aspx">帖子</a>
         <a href="/bbs/messagelist.aspx">信箱</a>
       </div>
-    `)
-    );
+    `);
 
     const result = await checkYaohuoLoginDirect({
       yaohuoFetcher
@@ -963,22 +916,19 @@ describe('Android direct yaohuo API', () => {
 
   it('keeps a partial top2 user link unknown', () => {
     expect(
-      parseYaohuoCurrentUserHtml(`
+      checkYaohuoLoginHtml(`
       <div class="top2">
         <a href="/bbs/userinfo.aspx?touserid=42">空间</a>
         <a href="/bbs-123.html">公开主题</a>
       </div>
-    `)
+    `).currentUser ?? null
     ).toBeNull();
   });
 
   it('returns an explicit Yaohuo guest page as expired instead of throwing', async () => {
-    const yaohuoFetcher = vi.fn(
-      async () =>
-        new Response('请先登录网站 <a href="/waplogin.aspx">登录</a>', {
-          status: 200
-        })
-    );
+    const yaohuoFetcher = textFetcher('请先登录网站 <a href="/waplogin.aspx">登录</a>', {
+      status: 200
+    });
 
     await expect(
       checkYaohuoLoginDirect({
@@ -1035,16 +985,18 @@ describe('Android direct yaohuo API', () => {
       `
     ]
   ])('does not infer the current Yaohuo user from %s', (_label, html) => {
-    expect(parseYaohuoCurrentUserHtml(html)).toBeNull();
+    expect(checkYaohuoLoginHtml(html).currentUser ?? null).toBeNull();
   });
 
   it('does not accept legacy top welcome or logout text as identity proof', () => {
-    const currentUser = parseYaohuoCurrentUserHtml(
-      '<div class="top">火友的<a href="/bbs/userinfo.aspx?touserid=7">空间</a> <a href="/bbs/logout.aspx">退出</a></div>'
-    );
-    const fallbackUser = parseYaohuoCurrentUserHtml(
-      '<div class="top"><a href="/bbs/userinfo.aspx?touserid=8">我的地盘</a> <a href="/bbs/logout.aspx">退出</a></div>'
-    );
+    const currentUser =
+      checkYaohuoLoginHtml(
+        '<div class="top">火友的<a href="/bbs/userinfo.aspx?touserid=7">空间</a> <a href="/bbs/logout.aspx">退出</a></div>'
+      ).currentUser ?? null;
+    const fallbackUser =
+      checkYaohuoLoginHtml(
+        '<div class="top"><a href="/bbs/userinfo.aspx?touserid=8">我的地盘</a> <a href="/bbs/logout.aspx">退出</a></div>'
+      ).currentUser ?? null;
 
     expect(currentUser).toBeNull();
     expect(fallbackUser).toBeNull();
@@ -1069,8 +1021,8 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('uses the Android WebView provider identity for yaohuo read requests', async () => {
-    const yaohuoFetcher = vi.fn(
-      async () => new Response('<div class="listdata"><a href="/bbs-123.html">妖火主题</a>/alice/阅1/05-20 10:00</div>')
+    const yaohuoFetcher = textFetcher(
+      '<div class="listdata"><a href="/bbs-123.html">妖火主题</a>/alice/阅1/05-20 10:00</div>'
     );
 
     await getYaohuoFeedDirect({
@@ -1096,16 +1048,7 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('keeps the yaohuo topic read independent from the ordinary reply window', async () => {
-    const topic: Topic = {
-      source: 'yaohuo',
-      id: '123',
-      title: '妖火帖子',
-      author: 'alice',
-      url: 'https://www.yaohuo.me/bbs-123.html',
-      createdAt: '2026-05-20T00:00:00.000Z',
-      replyCount: 1,
-      categoryId: '177'
-    };
+    const topic = yaohuoTopicFixture({ replyCount: 1 });
     const yaohuoFetcher = vi.fn(async (input: string) => {
       if (input.includes('book_re.aspx')) {
         throw new Error('topic read must not fetch replies');
@@ -1119,18 +1062,12 @@ describe('Android direct yaohuo API', () => {
       );
     });
 
-    const detail = await getYaohuoTopicDirect({
-      topic,
-      yaohuoFetcher
-    });
+    const detail = await getYaohuoTopicDirect({ topic, yaohuoFetcher });
 
     expect(yaohuoFetcher).toHaveBeenNthCalledWith(1, 'https://www.yaohuo.me/bbs-123.html', expect.any(Object));
     expect(detail.replyCount).toBe(1);
     expect(detail).toMatchObject({
-      mediaReferrer: {
-        documentUrl: 'https://www.yaohuo.me/bbs-123.html',
-        documentPolicy: 'same-origin'
-      },
+      mediaReferrer: { documentUrl: 'https://www.yaohuo.me/bbs-123.html', documentPolicy: 'same-origin' },
       replies: [],
       replyCompleteness: 'partial',
       replyHasMore: true
@@ -1138,16 +1075,6 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('loads the original favorite record with the topic detail', async () => {
-    const topic: Topic = {
-      source: 'yaohuo',
-      id: '123',
-      title: '妖火帖子',
-      author: 'alice',
-      url: 'https://www.yaohuo.me/bbs-123.html',
-      createdAt: '2026-05-20T00:00:00.000Z',
-      replyCount: 0,
-      categoryId: '177'
-    };
     const yaohuoFetcher = vi.fn(async (input: string) => {
       if (input.includes('/bbs/favlist.aspx')) {
         return new Response(`
@@ -1157,18 +1084,13 @@ describe('Android direct yaohuo API', () => {
           </div>
         `);
       }
-      if (input.includes('/bbs/book_re.aspx')) {
-        return new Response('');
-      }
+      if (input.includes('/bbs/book_re.aspx')) return new Response('');
       return new Response(
         '<div class="content">[标题] 妖火帖子 (阅1) [时间] 2026-05-20 10:00</div><div class="bbscontent"><!--listS--><p>body</p><!--listE--></div><a href="/bbs/book_list.aspx?classid=177">妖火茶馆</a>'
       );
     });
 
-    const detail = await getYaohuoTopicDirect({
-      topic,
-      yaohuoFetcher
-    });
+    const detail = await getYaohuoTopicDirect({ topic: yaohuoTopicFixture(), yaohuoFetcher });
 
     const favoriteUrl = vi
       .mocked(yaohuoFetcher)
@@ -1180,32 +1102,15 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('keeps the topic readable when the favorite state is unavailable', async () => {
-    const topic: Topic = {
-      source: 'yaohuo',
-      id: '123',
-      title: '妖火帖子',
-      author: 'alice',
-      url: 'https://www.yaohuo.me/bbs-123.html',
-      createdAt: '2026-05-20T00:00:00.000Z',
-      replyCount: 0,
-      categoryId: '177'
-    };
     const yaohuoFetcher = vi.fn(async (input: string) => {
-      if (input.includes('/bbs/favlist.aspx')) {
-        throw new Error('favorite list unavailable');
-      }
-      if (input.includes('/bbs/book_re.aspx')) {
-        return new Response('');
-      }
+      if (input.includes('/bbs/favlist.aspx')) throw new Error('favorite list unavailable');
+      if (input.includes('/bbs/book_re.aspx')) return new Response('');
       return new Response(
         '<div class="content">[标题] 妖火帖子 (阅1) [时间] 2026-05-20 10:00</div><div class="bbscontent"><!--listS--><p>body</p><!--listE--></div><a href="/bbs/book_list.aspx?classid=177">妖火茶馆</a>'
       );
     });
 
-    const detail = await getYaohuoTopicDirect({
-      topic,
-      yaohuoFetcher
-    });
+    const detail = await getYaohuoTopicDirect({ topic: yaohuoTopicFixture(), yaohuoFetcher });
 
     expect(detail.contentHtml).toContain('body');
     expect(detail.replies).toEqual([]);
@@ -1249,11 +1154,8 @@ describe('Android direct yaohuo API', () => {
   );
 
   it('keeps favorite state unknown when the site shows a next button without a page address', async () => {
-    const fetcher = vi.fn(
-      async () =>
-        new Response(
-          '<title>收藏夹</title><div class="modern-list-item"><a href="/bbs-456.html">同名主题</a><button data-fav-id="987"></button></div><button>下一页</button>'
-        )
+    const fetcher = textFetcher(
+      '<title>收藏夹</title><div class="modern-list-item"><a href="/bbs-456.html">同名主题</a><button data-fav-id="987"></button></div><button>下一页</button>'
     );
     await expect(getYaohuoFavoriteState({ id: '123', title: '同名主题', yaohuoFetcher: fetcher })).resolves.toBeNull();
     expect(fetcher).toHaveBeenCalledTimes(1);
@@ -1304,21 +1206,11 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('does not send yaohuo cookies to an off-site topic url', async () => {
-    const topic: Topic = {
-      source: 'yaohuo',
-      id: '123',
-      title: '妖火帖子',
-      author: 'alice',
-      url: 'https://evil.example/bbs-123.html',
-      createdAt: '2026-05-20T00:00:00.000Z',
-      replyCount: 1,
-      categoryId: '177'
-    };
-    const yaohuoFetcher = vi.fn(async () => new Response(''));
+    const yaohuoFetcher = textFetcher('');
 
     await expect(
       getYaohuoTopicDirect({
-        topic,
+        topic: yaohuoTopicFixture({ url: 'https://evil.example/bbs-123.html', replyCount: 1 }),
         yaohuoFetcher
       })
     ).rejects.toThrow('妖火链接不属于 www.yaohuo.me');
@@ -1327,49 +1219,38 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('keeps the list category when yaohuo topic detail omits class links', async () => {
-    const topic: Topic = {
-      source: 'yaohuo',
-      id: '456',
-      title: '妖火资源帖',
-      author: 'alice',
-      url: 'https://www.yaohuo.me/bbs-456.html',
-      createdAt: '2026-05-20T00:00:00.000Z',
-      replyCount: 0,
-      categoryId: '201',
-      category: '资源分享'
-    };
-    const yaohuoFetcher = vi.fn(async (input: string) => {
-      if (input.includes('book_re.aspx')) {
-        return new Response('');
-      }
-      return new Response(
-        '<div class="content">[标题] 妖火资源帖 (阅1) [时间] 2026-05-20 10:00</div><div class="subtitle"><a href="/userinfo.aspx">alice</a></div><div class="bbscontent"><!--listS--><p>body</p><!--listE--></div>'
-      );
-    });
+    const yaohuoFetcher = vi.fn(
+      async (input: string) =>
+        new Response(
+          input.includes('book_re.aspx')
+            ? ''
+            : '<div class="content">[标题] 妖火资源帖 (阅1) [时间] 2026-05-20 10:00</div><div class="subtitle"><a href="/userinfo.aspx">alice</a></div><div class="bbscontent"><!--listS--><p>body</p><!--listE--></div>'
+        )
+    );
 
     const detail = await getYaohuoTopicDirect({
-      topic,
+      topic: yaohuoTopicFixture({
+        id: '456',
+        title: '妖火资源帖',
+        url: 'https://www.yaohuo.me/bbs-456.html',
+        categoryId: '201',
+        category: '资源分享'
+      }),
       yaohuoFetcher
     });
 
     expect(yaohuoFetcher.mock.calls.some(([input]) => String(input).includes('book_re.aspx'))).toBe(false);
-    expect(detail).toMatchObject({
-      categoryId: '201',
-      category: '资源分享'
-    });
+    expect(detail).toMatchObject({ categoryId: '201', category: '资源分享' });
   });
 
   it('reads yaohuo topic author level from the original poster row only', () => {
-    const detail = parseYaohuoTopicHtml(
+    const detail = parseTopicPage(
+      '1559685',
       `
       <div class="content">[标题] 妖火等级主题 (阅1) [时间] 2026-05-20 10:00</div>
       <div class="bbscontent"><!--listS--><p>body</p><!--listE--></div>
       <div class="louzhuxinxi subtitle">[楼主]<a href="/bbs/userinfo.aspx?touserid=36925">一葉知秋</a>(4级水面的小草)[荣誉]</div>
-    `,
-      {
-        id: '1559685',
-        url: 'https://www.yaohuo.me/bbs-1559685.html'
-      }
+    `
     );
 
     expect(detail.author).toBe('一葉知秋');
@@ -1377,18 +1258,15 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('does not treat an ordinary Yaohuo discussion about access verification as a challenge page', () => {
-    const detail = parseYaohuoTopicHtml(
+    const detail = parseTopicPage(
+      '1559686',
       `
       <div class="content">[标题] 访问验证实现讨论 (阅1) [时间] 2026-05-20 10:00</div>
       <div class="subtitle"><a href="/userinfo.aspx?touserid=1">alice</a></div>
       <div class="bbscontent"><!--listS-->
         <p>这里讨论访问验证，“请先登录网站”只是错误提示示例，变量是 <code>window.CAPTCHA_CONFIG = {}</code>。</p>
       <!--listE--></div>
-    `,
-      {
-        id: '1559686',
-        url: 'https://www.yaohuo.me/bbs-1559686.html'
-      }
+    `
     );
 
     expect(detail.title).toBe('访问验证实现讨论');
@@ -1408,7 +1286,8 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('maps yaohuo vote options to unified polls with state', () => {
-    const detail = parseYaohuoTopicHtml(
+    const detail = parseTopicPage(
+      '123',
       `
       <div class="content">[标题] 妖火投票 (阅2) [时间] 2026-05-20 10:00</div>
       <div class="subtitle"><a href="/userinfo.aspx?touserid=1">alice</a></div>
@@ -1419,11 +1298,7 @@ describe('Android direct yaohuo API', () => {
       </div>
       <span>已投票</span>
       <a href="/bbs/book_list.aspx?classid=177">妖火茶馆</a>
-    `,
-      {
-        id: '123',
-        url: 'https://www.yaohuo.me/bbs-123.html'
-      }
+    `
     );
 
     expect(detail.polls).toEqual([
@@ -1443,7 +1318,8 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('maps yaohuo vote options wrapped in block elements with vote suffix counts', () => {
-    const detail = parseYaohuoTopicHtml(
+    const detail = parseTopicPage(
+      '123',
       `
       <div class="content">[标题] 妖火投票 (阅2) [时间] 2026-05-20 10:00</div>
       <div class="subtitle"><a href="/userinfo.aspx?touserid=1">alice</a></div>
@@ -1453,11 +1329,7 @@ describe('Android direct yaohuo API', () => {
         <ul><li><a href="/bbs/book_view_toVote.aspx?vid=56">[投票] 选项 B(3票)</a></li></ul>
       </div>
       <a href="/bbs/book_list.aspx?classid=177">妖火茶馆</a>
-    `,
-      {
-        id: '123',
-        url: 'https://www.yaohuo.me/bbs-123.html'
-      }
+    `
     );
 
     expect(detail.polls?.[0].options).toEqual([
@@ -1467,7 +1339,8 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('maps yaohuo multi-choice polls to selectable polls with choice limits', () => {
-    const detail = parseYaohuoTopicHtml(
+    const detail = parseTopicPage(
+      '123',
       `
       <div class="content">[标题] 妖火多选投票 (阅2) [时间] 2026-05-20 10:00</div>
       <div class="subtitle"><a href="/userinfo.aspx?touserid=1">alice</a></div>
@@ -1477,11 +1350,7 @@ describe('Android direct yaohuo API', () => {
         <a href="/bbs/book_view_toVote.aspx?vid=56">[投票] 选项 B (5)</a>
       </div>
       <a href="/bbs/book_list.aspx?classid=177">妖火茶馆</a>
-    `,
-      {
-        id: '123',
-        url: 'https://www.yaohuo.me/bbs-123.html'
-      }
+    `
     );
 
     expect(detail.polls?.[0]).toMatchObject({
@@ -1495,7 +1364,8 @@ describe('Android direct yaohuo API', () => {
   it.each([false, true])(
     'reads the modern single-choice poll with voted=%s without authored or reply state',
     (voted) => {
-      const detail = parseYaohuoTopicHtml(
+      const detail = parseTopicPage(
+        '123',
         `
       <body${voted ? ' data-has-voted="true"' : ''}>
         <div class="content">[标题] 妖火投票 (阅2) [时间] 2026-10-09 12:00</div>
@@ -1514,8 +1384,7 @@ describe('Android direct yaohuo API', () => {
           <div class="vote-option-row"><div class="vote-option-text">回复伪投票</div><button class="vote-button" data-id="123" data-vid="99">投票</button></div>
         </div></div>
       </body>
-      `,
-        { id: '123', url: 'https://www.yaohuo.me/bbs-123.html' }
+      `
       );
 
       expect(detail.polls).toEqual([
@@ -1586,7 +1455,8 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('keeps yaohuo resource download content rendered outside the main post block', () => {
-    const detail = parseYaohuoTopicHtml(
+    const detail = parseTopicPage(
+      '456',
       `
       <div class="content">[标题] 软件资源 (阅2) [时间] 2026-05-20 10:00</div>
       <div class="subtitle"><a href="/userinfo.aspx?touserid=1">alice</a></div>
@@ -1597,24 +1467,24 @@ describe('Android direct yaohuo API', () => {
       <div class="download">下载地址：<a href="https://pan.quark.cn/s/abc">夸克网盘</a><br>提取码：1234</div>
       更多回帖(1)
       <a href="/bbs/book_list.aspx?classid=201">资源分享</a>
-    `,
-      {
-        id: '456',
-        url: 'https://www.yaohuo.me/bbs-456.html'
-      }
+    `
     );
 
-    expect(detail.contentHtml).toContain('软件说明');
-    expect(detail.contentHtml).toContain('版本介绍：免登录使用修图特权。');
-    expect(detail.contentHtml).toContain('下载地址');
-    expect(detail.contentHtml).toContain('夸克网盘');
-    expect(detail.contentHtml).toContain('提取码：1234');
-    expect(detail.contentHtml).toContain('https://pan.quark.cn/s/abc');
+    expectIncludes(
+      detail.contentHtml,
+      '软件说明',
+      '版本介绍：免登录使用修图特权。',
+      '下载地址',
+      '夸克网盘',
+      '提取码：1234',
+      'https://pan.quark.cn/s/abc'
+    );
     expect(detail.contentHtml).not.toContain('更多回帖');
   });
 
   it('keeps yaohuo video-only topic content', () => {
-    const detail = parseYaohuoTopicHtml(
+    const detail = parseTopicPage(
+      '1560017',
       `
       <div class="content">[标题] 视频主题 (阅2) [时间] 2026-05-20 10:00</div>
       <div class="subtitle"><a href="/userinfo.aspx?touserid=1">alice</a></div>
@@ -1623,20 +1493,16 @@ describe('Android direct yaohuo API', () => {
       </div>
       更多回帖(1)
       <a href="/bbs/book_list.aspx?classid=177">妖火茶馆</a>
-    `,
-      {
-        id: '1560017',
-        url: 'https://www.yaohuo.me/bbs-1560017.html'
-      }
+    `
     );
 
-    expect(detail.contentHtml).toContain('<forum-video');
-    expect(detail.contentHtml).toContain('src="https://www.yaohuo.me/uploads/demo.mp4"');
+    expectIncludes(detail.contentHtml, '<forum-video', 'src="https://www.yaohuo.me/uploads/demo.mp4"');
     expect(detail.excerpt).toBe('');
   });
 
   it('keeps yaohuo video blocks after the marked post body', () => {
-    const detail = parseYaohuoTopicHtml(
+    const detail = parseTopicPage(
+      '1560017',
       `
       <div class="content">[标题] 视频主题 (阅2) [时间] 2026-05-20 10:00</div>
       <div class="subtitle"><a href="/userinfo.aspx?touserid=1">alice</a></div>
@@ -1646,20 +1512,16 @@ describe('Android direct yaohuo API', () => {
       <video controls><source src="/uploads/after-body.mp4" type="video/mp4"></video>
       更多回帖(1)
       <a href="/bbs/book_list.aspx?classid=177">妖火茶馆</a>
-    `,
-      {
-        id: '1560017',
-        url: 'https://www.yaohuo.me/bbs-1560017.html'
-      }
+    `
     );
 
-    expect(detail.contentHtml).toContain('正文');
-    expect(detail.contentHtml).toContain('src="https://www.yaohuo.me/uploads/after-body.mp4"');
+    expectIncludes(detail.contentHtml, '正文', 'src="https://www.yaohuo.me/uploads/after-body.mp4"');
     expect(detail.contentHtml).not.toContain('更多回帖');
   });
 
   it('keeps yaohuo activity reward status in topic content', () => {
-    const detail = parseYaohuoTopicHtml(
+    const detail = parseTopicPage(
+      '1478784',
       `
       <div class="rectangle-container">
         <div class="notification-text"><i><svg></svg></i><span><span>派币</span><span>550000</span>已结束</span></div>
@@ -1669,27 +1531,27 @@ describe('Android direct yaohuo API', () => {
         <div class="Postinfo"><span>[标题]</span>49元开京东Plus会员<span>(阅45708)</span><br><span>[时间]<span>2025-10-28 01:20</span></span><span id="stamp-badge">获赏<span>1586</span></span></div>
         <div class="bbscontent"><!--listS-->618期间开通双倍积分哦！<!--listE--></div>
       </div>
-    `,
-      {
-        id: '1478784',
-        url: 'https://www.yaohuo.me/bbs-1478784.html'
-      }
+    `
     );
 
     expect(detail).toMatchObject({
       title: '49元开京东Plus会员',
       viewCount: 45708
     });
-    expect(detail.contentHtml).toContain('派币 550000 已结束');
-    expect(detail.contentHtml).toContain('礼金 550000 每人 200');
-    expect(detail.contentHtml).toContain('获赏 1586');
-    expect(detail.contentHtml).toContain('618期间开通双倍积分哦！');
-    expect(detail.contentHtml).toContain('<blockquote>');
+    expectIncludes(
+      detail.contentHtml,
+      '派币 550000 已结束',
+      '礼金 550000 每人 200',
+      '获赏 1586',
+      '618期间开通双倍积分哦！',
+      '<blockquote>'
+    );
     expect(detail.contentHtml).not.toContain('<svg');
   });
 
   it('keeps the real yaohuo article and attachment shape together', () => {
-    const detail = parseYaohuoTopicHtml(
+    const detail = parseTopicPage(
+      '1540797',
       `
       <div id="book-view-content" class="content">
         <div class="Postinfo"><span>[标题]</span>Hypic醒图国际版 v8.7.0 免登录使用所有特权<span>(阅276)</span><br/><span>[时间]<span>2026-05-28 16:54</span></span></div>
@@ -1716,33 +1578,27 @@ describe('Android direct yaohuo API', () => {
         </div></div></div></div>
         <div class="louzhuxinxi subtitle"><span>[楼主]</span><a href="/bbs/userinfo.aspx?touserid=36925">李慕婉o</a></div>
         更多回帖(1)
-    `,
-      {
-        id: '1540797',
-        url: 'https://www.yaohuo.me/bbs-1540797.html'
-      }
+    `
     );
 
-    expect(detail.contentHtml).toContain('应用简介');
-    expect(detail.contentHtml).toContain('Hypic（醒图国际版）');
-    expect(detail.contentHtml).toContain('版本特色');
-    expect(detail.contentHtml).toContain('核心亮点功能');
-    expect(detail.contentHtml).toContain('温馨提示');
-    expect(detail.contentHtml).toContain('夸克网盘下载');
+    expectIncludes(
+      detail.contentHtml,
+      '应用简介',
+      'Hypic（醒图国际版）',
+      '版本特色',
+      '核心亮点功能',
+      '温馨提示',
+      '夸克网盘下载'
+    );
     expect(detail.contentHtml.match(/class="forum-attachment"/g)).toHaveLength(1);
-    expect(detail.contentHtml).toContain('扣50个妖晶');
-    expect(detail.contentHtml).toContain('Hypic醒图国际版 v8.7.0 免登录使用所有特权');
-    expect(detail.contentHtml).toContain('(1次)');
+    expectIncludes(detail.contentHtml, '扣50个妖晶', 'Hypic醒图国际版 v8.7.0 免登录使用所有特权', '(1次)');
     expect(detail.contentHtml).not.toMatch(/KL_show_next_list|attachmenSum|attachmentinfo|attachmentnumber/);
     expect(detail.contentHtml).not.toMatch(/<br\s*\/?>(?:\s*<br\s*\/?>)*\s*<div class="forum-attachment"/i);
-    expect(detail.contentHtml).not.toContain('李慕婉o');
-    expect(detail.contentHtml).not.toContain('更多回帖');
+    expectExcludes(detail.contentHtml, '李慕婉o', '更多回帖');
   });
 
   it('fetches later reply pages from Android using the topic category id', async () => {
-    const yaohuoFetcher = vi.fn(
-      async () => new Response('<input name="page" value="3"><div class="line1">[61楼] reply</div>')
-    );
+    const yaohuoFetcher = textFetcher('<input name="page" value="3"><div class="line1">[61楼] reply</div>');
 
     await getYaohuoRepliesDirect({
       id: '123',
@@ -1799,17 +1655,17 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('resolves a target floor through one server-routed reply-page request', async () => {
-    const response = new Response(`
+    const response = replyPageResponse(
+      `
       <form><input name="page" value="16" /></form>
       <div class="list-reply line1" id="floor-90" data-floor="90">
         <span class="retext">target reply</span>
         <span class="renick"><a href="/bbs/userinfo.aspx?touserid=1">alice</a></span>
       </div>
       <a href="/bbs/book_re.aspx?classid=177&amp;id=1560939&amp;page=17">下一页</a>
-    `);
-    Object.defineProperty(response, 'url', {
-      value: 'https://www.yaohuo.me/bbs/book_re.aspx?classid=177&id=1560939&tofloor=90'
-    });
+    `,
+      'classid=177&id=1560939&tofloor=90'
+    );
     const yaohuoFetcher = vi.fn(async () => response);
 
     const result = await getYaohuoRepliesDirect({
@@ -1836,15 +1692,10 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('rejects a target window when 妖火 does not confirm its resolved page', async () => {
-    const response = new Response(`
-      <div class="list-reply line1" id="floor-90" data-floor="90">
-        <span class="retext">target reply</span>
-        <span class="renick"><a href="/bbs/userinfo.aspx?touserid=1">alice</a></span>
-      </div>
-    `);
-    Object.defineProperty(response, 'url', {
-      value: 'https://www.yaohuo.me/bbs/book_re.aspx?classid=177&id=1560939&tofloor=90'
-    });
+    const response = replyPageResponse(
+      '<div class="list-reply line1" id="floor-90" data-floor="90"><span class="retext">target reply</span><span class="renick"><a href="/bbs/userinfo.aspx?touserid=1">alice</a></span></div>',
+      'classid=177&id=1560939&tofloor=90'
+    );
 
     await expect(
       getYaohuoRepliesDirect({
@@ -1857,18 +1708,19 @@ describe('Android direct yaohuo API', () => {
     ).rejects.toThrow('妖火未确认目标楼层所在页');
   });
 
+  const legacyReplyRows = (floors: number[]) =>
+    floors
+      .map(
+        (floor) =>
+          `<div class="list-reply line1" data-floor="${floor}"><span class="retext">reply ${floor}</span><span class="renick">user-${floor}</span></div>`
+      )
+      .join('');
+
   it('renders a server-routed 妖火 edge window when the hinted first floor was deleted', async () => {
-    const response = new Response(`
-      <input name="replyPage" value="1" />
-      <input name="loadedThroughPage" value="1" />
-      ${Array.from({ length: 7 }, (_, index) => {
-        const floor = index + 2;
-        return `<div class="list-reply line1" data-floor="${floor}"><span class="retext">reply ${floor}</span><span class="renick">user-${floor}</span></div>`;
-      }).join('')}
-    `);
-    Object.defineProperty(response, 'url', {
-      value: 'https://www.yaohuo.me/bbs/book_re.aspx?id=1570569&classid=177&tofloor=1'
-    });
+    const response = replyPageResponse(
+      `<input name="replyPage" value="1" /><input name="loadedThroughPage" value="1" />${legacyReplyRows([2, 3, 4, 5, 6, 7, 8])}`,
+      'id=1570569&classid=177&tofloor=1'
+    );
 
     const result = await readFirstReplyWindow(response, 'oldest', 8);
 
@@ -1883,17 +1735,10 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('preserves empty rows selected by the 妖火 reply collection', async () => {
-    const response = new Response(`
-      <input name="replyPage" value="1" />
-      <div class="list-reply line1" data-floor="1">
-        <span class="retext">first</span><span class="renick">alice</span>
-      </div>
-      <div class="line2"></div>
-      <div class="list-reply line1" data-floor="3"><span class="retext"></span></div>
-    `);
-    Object.defineProperty(response, 'url', {
-      value: 'https://www.yaohuo.me/bbs/book_re.aspx?id=1570569&classid=177&tofloor=1'
-    });
+    const response = replyPageResponse(
+      '<input name="replyPage" value="1" /><div class="list-reply line1" data-floor="1"><span class="retext">first</span><span class="renick">alice</span></div><div class="line2"></div><div class="list-reply line1" data-floor="3"><span class="retext"></span></div>',
+      'id=1570569&classid=177&tofloor=1'
+    );
 
     const result = await readFirstReplyWindow(response, 'oldest', 3);
 
@@ -1906,13 +1751,10 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('rejects a 妖火 exact target that only matches a synthesized floor', async () => {
-    const response = new Response(`
-      <input name="replyPage" value="1" />
-      <div class="list-reply line1"><span class="retext">reply without a floor marker</span></div>
-    `);
-    Object.defineProperty(response, 'url', {
-      value: 'https://www.yaohuo.me/bbs/book_re.aspx?id=1570569&classid=177&tofloor=1'
-    });
+    const response = replyPageResponse(
+      '<input name="replyPage" value="1" /><div class="list-reply line1"><span class="retext">reply without a floor marker</span></div>',
+      'id=1570569&classid=177&tofloor=1'
+    );
 
     await expect(
       getYaohuoRepliesDirect({
@@ -1926,10 +1768,7 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('accepts a confirmed empty 妖火 oldest start when the authoritative count is zero', async () => {
-    const response = new Response('<input name="replyPage" value="1" />');
-    Object.defineProperty(response, 'url', {
-      value: 'https://www.yaohuo.me/bbs/book_re.aspx?id=1570569&classid=177&tofloor=1'
-    });
+    const response = replyPageResponse('<input name="replyPage" value="1" />', 'id=1570569&classid=177&tofloor=1');
 
     await expect(readFirstReplyWindow(response, 'oldest', 0)).resolves.toMatchObject({
       items: [],
@@ -1940,28 +1779,19 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('rejects an explicit wrong 妖火 topic identity before projecting replies', async () => {
-    const response = new Response(`
-      <input name="replyPage" value="1" />
-      <div class="list-reply line1" data-floor="1"><span class="retext">wrong topic reply</span></div>
-    `);
-    Object.defineProperty(response, 'url', {
-      value: 'https://www.yaohuo.me/bbs/book_re.aspx?id=9999999&classid=177&page=1'
-    });
+    const response = replyPageResponse(
+      '<input name="replyPage" value="1" /><div class="list-reply line1" data-floor="1"><span class="retext">wrong topic reply</span></div>',
+      'id=9999999&classid=177&page=1'
+    );
 
     await expect(readFirstReplyWindow(response, 'newest', 1)).rejects.toThrow('主题身份不一致');
   });
 
   it('renders the confirmed newest 妖火 page when the reply hint becomes stale', async () => {
-    const response = new Response(`
-      <input name="replyPage" value="1" />
-      ${Array.from({ length: 7 }, (_, index) => {
-        const floor = index + 2;
-        return `<div class="list-reply line1" data-floor="${floor}"><span class="retext">reply ${floor}</span><span class="renick">user-${floor}</span></div>`;
-      }).join('')}
-    `);
-    Object.defineProperty(response, 'url', {
-      value: 'https://www.yaohuo.me/bbs/book_re.aspx?id=1570569&classid=177&tofloor=7'
-    });
+    const response = replyPageResponse(
+      `<input name="replyPage" value="1" />${legacyReplyRows([2, 3, 4, 5, 6, 7, 8])}`,
+      'id=1570569&classid=177&tofloor=7'
+    );
 
     const result = await readFirstReplyWindow(response, 'newest', 7);
 
@@ -1977,15 +1807,10 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('reads a confirmed ordinary 妖火 window when the caller reply count is stale zero', async () => {
-    const response = new Response(`
-      <input name="replyPage" value="1" />
-      <div class="list-reply line1" data-floor="8">
-        <span class="retext">still readable</span><span class="renick">alice</span>
-      </div>
-    `);
-    Object.defineProperty(response, 'url', {
-      value: 'https://www.yaohuo.me/bbs/book_re.aspx?id=1570569&classid=177&page=1'
-    });
+    const response = replyPageResponse(
+      '<input name="replyPage" value="1" /><div class="list-reply line1" data-floor="8"><span class="retext">still readable</span><span class="renick">alice</span></div>',
+      'id=1570569&classid=177&page=1'
+    );
 
     const result = await readFirstReplyWindow(response, 'newest', 0);
 
@@ -1994,10 +1819,7 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('fails closed on an empty 妖火 ordinary window without requesting a count refresh', async () => {
-    const response = new Response('<input name="replyPage" value="1" />');
-    Object.defineProperty(response, 'url', {
-      value: 'https://www.yaohuo.me/bbs/book_re.aspx?id=1570569&classid=177&tofloor=1'
-    });
+    const response = replyPageResponse('<input name="replyPage" value="1" />', 'id=1570569&classid=177&tofloor=1');
 
     const error = await readFirstReplyWindow(response, 'oldest', 8).then(
       () => null,
@@ -2022,15 +1844,11 @@ describe('Android direct yaohuo API', () => {
       const page = targetFloor === 558 ? 1 : targetFloor === 1 ? 19 : Number(url.searchParams.get('page'));
       const firstFloor = page === 1 ? 529 : page === 2 ? 499 : page === 18 ? 18 : 1;
       const count = page === 19 ? 17 : 30;
-      const rows = Array.from({ length: count }, (_, index) => {
-        const floor = firstFloor + index;
-        return `<div class="list-reply line1" data-floor="${floor}"><span class="retext">reply ${floor}</span><span class="renick">user-${floor}</span></div>`;
-      }).join('');
-      const response = new Response(
-        `<input name="page" value="${page}" />${rows}<a href="/bbs/book_re.aspx?id=1560940&classid=177&page=${page + 1}">下一页</a>`
+      const rows = legacyReplyRows(Array.from({ length: count }, (_, index) => firstFloor + index));
+      return replyPageResponse(
+        `<input name="page" value="${page}" />${rows}<a href="/bbs/book_re.aspx?id=1560940&classid=177&page=${page + 1}">下一页</a>`,
+        input
       );
-      Object.defineProperty(response, 'url', { value: input });
-      return response;
     });
 
     const load = (order: ReplyOrder, position: ReplyWindowPosition, replyCount = detail.replyCount) =>
@@ -2106,16 +1924,15 @@ describe('Android direct yaohuo API', () => {
       // Source page/floor metadata only; all reply content is synthetic.
       const floors =
         page === 19 ? [13, 12, 11, 9, 8, 7, 6, 5, 4, 3, 2, 1] : [...Array.from({ length: 29 }, (_, i) => 558 - i), 527];
-      const url = `https://www.yaohuo.me/bbs/book_re.aspx?id=1560939&classid=177&page=${page}`;
       const rows = floors
         .map(
           (floor) => `<div class="list-reply" data-floor="${floor}"><span class="retext">reply ${floor}</span></div>`
         )
         .join('');
-      const response = new Response(
-        `<input name="page" value="${page}" />${rows}${page === 1 ? '<a href="?id=1560939&classid=177&page=2">下一页</a>' : ''}`
+      const response = replyPageResponse(
+        `<input name="page" value="${page}" />${rows}${page === 1 ? '<a href="?id=1560939&classid=177&page=2">下一页</a>' : ''}`,
+        `id=1560939&classid=177&page=${page}`
       );
-      Object.defineProperty(response, 'url', { value: url });
       const yaohuoFetcher = vi.fn(async () => response);
       const result = await getYaohuoRepliesDirect({
         id: '1560939',
@@ -2148,13 +1965,11 @@ describe('Android direct yaohuo API', () => {
   );
 
   it('rejects a mismatched 妖火 cursor page even when its sparse rows are readable', async () => {
-    const response = new Response(
+    const response = replyPageResponse(
       '<input name="page" value="19" /><div class="list-reply" data-floor="1"><span class="retext">one</span></div>' +
-        '<div class="list-reply" data-floor="3"><span class="retext">three</span></div>'
+        '<div class="list-reply" data-floor="3"><span class="retext">three</span></div>',
+      'id=1560939&classid=177&page=19'
     );
-    Object.defineProperty(response, 'url', {
-      value: 'https://www.yaohuo.me/bbs/book_re.aspx?id=1560939&classid=177&page=19'
-    });
     await expect(
       getYaohuoRepliesDirect({
         id: '1560939',
@@ -2190,32 +2005,16 @@ describe('Android direct yaohuo API', () => {
   );
 
   it('rejects a wrong 妖火 tail page but renders a confirmed changing edge', async () => {
-    const row =
-      '<div class="list-reply line1" data-floor="558"><span class="retext">reply 558</span><span class="renick">user-558</span></div>';
-    const wrongPageFetcher = vi.fn(async (input: string) => {
-      const response = new Response(`<input name="page" value="2" />${row}`);
-      Object.defineProperty(response, 'url', { value: input.replace('page=1', 'page=2') });
-      return response;
-    });
-    const advancingFetcher = vi.fn(async (input: string) => {
-      const response = new Response(
-        `<input name="page" value="1" />${row}<div class="list-reply line1" data-floor="559"><span class="retext">reply 559</span><span class="renick">user-559</span></div>`
-      );
-      Object.defineProperty(response, 'url', { value: input });
-      return response;
-    });
-    const staleCountFetcher = vi.fn(async (input: string) => {
-      const response = new Response(
-        '<input name="page" value="1" /><div class="list-reply line1" data-floor="557"><span class="retext">reply 557</span><span class="renick">user-557</span></div>'
-      );
-      Object.defineProperty(response, 'url', { value: input });
-      return response;
-    });
-    const emptyFetcher = vi.fn(async (input: string) => {
-      const response = new Response('<input name="page" value="1" />');
-      Object.defineProperty(response, 'url', { value: input });
-      return response;
-    });
+    const wrongPageFetcher = vi.fn(async (input: string) =>
+      replyPageResponse(`<input name="page" value="2" />${legacyReplyRows([558])}`, input.replace('page=1', 'page=2'))
+    );
+    const advancingFetcher = vi.fn(async (input: string) =>
+      replyPageResponse(`<input name="page" value="1" />${legacyReplyRows([558, 559])}`, input)
+    );
+    const staleCountFetcher = vi.fn(async (input: string) =>
+      replyPageResponse(`<input name="page" value="1" />${legacyReplyRows([557])}`, input)
+    );
+    const emptyFetcher = vi.fn(async (input: string) => replyPageResponse('<input name="page" value="1" />', input));
     const options = {
       id: '1560941',
       categoryId: '177',
@@ -2245,10 +2044,9 @@ describe('Android direct yaohuo API', () => {
     expect(emptyError).toBeInstanceOf(Error);
     expect((emptyError as Error).message).toContain('普通回复窗口为空');
     expect((emptyError as { reason?: unknown }).reason).toBeUndefined();
-    expect(wrongPageFetcher.mock.calls[0]?.[0]).toContain('page=1');
-    expect(advancingFetcher.mock.calls[0]?.[0]).toContain('page=1');
-    expect(staleCountFetcher.mock.calls[0]?.[0]).toContain('page=1');
-    expect(emptyFetcher.mock.calls[0]?.[0]).toContain('page=1');
+    for (const spy of [wrongPageFetcher, advancingFetcher, staleCountFetcher, emptyFetcher]) {
+      expect(spy.mock.calls[0]?.[0]).toContain('page=1');
+    }
   });
 
   it.each([
@@ -2268,10 +2066,7 @@ describe('Android direct yaohuo API', () => {
       </div>`
         )
         .join('')}</div></div>`;
-    const response = new Response(html);
-    Object.defineProperty(response, 'url', {
-      value: `https://www.yaohuo.me/bbs/book_re.aspx?id=1560939&page=${page}`
-    });
+    const response = replyPageResponse(html, `id=1560939&page=${page}`);
     const result = await getYaohuoRepliesDirect({
       id: '1560939',
       categoryId: '177',
@@ -2393,30 +2188,19 @@ describe('Android direct yaohuo API', () => {
     }
   });
 
-  it('keeps period-only yaohuo reply times parsed outside list cards', () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-05-25T07:30:00+08:00'));
-    try {
-      const result = parseReplies(`
-        <div class="line1">
-          回复内容 <span class="retime">今天 午夜</span>
-          <a href="/bbs/userinfo.aspx?touserid=1">bob</a>
-        </div>
-      `);
+  it('keeps period-only yaohuo reply times parsed outside list cards', () =>
+    withFakeTime('2026-05-25T07:30:00+08:00', () => {
+      const result = parseReplies(
+        '<div class="line1">回复内容 <span class="retime">今天 午夜</span><a href="/bbs/userinfo.aspx?touserid=1">bob</a></div>'
+      );
 
       expect(result.items[0].createdAt).toBe('2026-05-24T16:00:00.000Z');
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+    }));
 
   it('keeps yaohuo replies without floor labels readable without inventing a floor', () => {
     const result = parseReplies(
       '<div class="line1">回复内容 <a href="/userinfo.aspx?touserid=1">bob</a> 05-20 10:01</div>',
-      {
-        page: 3,
-        limit: 30
-      }
+      { page: 3, limit: 30 }
     );
 
     expect(result.items[0]).toMatchObject({ author: 'bob', floor: undefined });
@@ -2430,49 +2214,29 @@ describe('Android direct yaohuo API', () => {
       reason: 'cloudflare'
     });
     await expect(readYaohuoJsonResponse(challenge(), url, 'invalid')).rejects.toMatchObject({ reason: 'cloudflare' });
-    const page = new Response(
-      '<form name="login" method="post"><input id="logname" name="logname"><input id="password" name="logpass"><div class="cf-turnstile"></div></form>',
-      { headers: { 'content-type': 'text/html' } }
+    const page = withResponseUrl(
+      new Response(
+        '<form name="login" method="post"><input id="logname" name="logname"><input id="password" name="logpass"><div class="cf-turnstile"></div></form>',
+        { headers: { 'content-type': 'text/html' } }
+      ),
+      url
     );
-    Object.defineProperty(page, 'url', { value: url });
     await expect(getYaohuoFeedDirect({ yaohuoFetcher: async () => page })).rejects.toMatchObject({ reason: 'expired' });
   });
 
   it('surfaces yaohuo verification responses without clearing cookies', async () => {
-    const yaohuoFetcher = vi.fn(
-      async () =>
-        new Response('<script>window.CAPTCHA_CONFIG={}</script>', {
-          status: 200
-        })
-    );
+    const yaohuoFetcher = textFetcher('<script>window.CAPTCHA_CONFIG={}</script>', { status: 200 });
 
-    await expect(
-      searchYaohuoDirect({
-        query: '测试',
-        yaohuoFetcher
-      })
-    ).rejects.toMatchObject({
+    await expect(searchYaohuoDirect({ query: '测试', yaohuoFetcher })).rejects.toMatchObject({
       loginRequired: true,
       reason: 'verification'
     });
   });
 
   it('surfaces non-200 yaohuo verification pages as HTTP errors', async () => {
-    const yaohuoFetcher = vi.fn(
-      async () =>
-        new Response('<script>window.CAPTCHA_CONFIG={}</script>', {
-          status: 403
-        })
-    );
+    const yaohuoFetcher = textFetcher('<script>window.CAPTCHA_CONFIG={}</script>', { status: 403 });
 
-    await expect(
-      getYaohuoFeedDirect({
-        yaohuoFetcher
-      })
-    ).rejects.toMatchObject({
-      message: 'HTTP 403',
-      status: 403
-    });
+    await expect(getYaohuoFeedDirect({ yaohuoFetcher })).rejects.toMatchObject({ message: 'HTTP 403', status: 403 });
   });
 
   it('paginates live root-relative /book_re.aspx replies across descending, ascending, and last pages with 30-per-page fallback', async () => {
@@ -2489,87 +2253,46 @@ describe('Android direct yaohuo API', () => {
     const yaohuoFetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
       if (url.searchParams.get('tofloor') === '1' || url.searchParams.get('page') === '10') {
-        const response = new Response(
-          `<input name="page" value="10" /><div class="recontent"><div class="forum-container">${makeRows(lastPageFloors)}</div></div>`
+        return replyPageResponse(
+          `<input name="page" value="10" /><div class="recontent"><div class="forum-container">${makeRows(lastPageFloors)}</div></div>`,
+          'id=1615469&classid=177&tofloor=1&page=10'
         );
-        Object.defineProperty(response, 'url', {
-          value: 'https://www.yaohuo.me/bbs/book_re.aspx?id=1615469&classid=177&tofloor=1&page=10'
-        });
-        return response;
       }
-      if (url.searchParams.get('page') === '2') {
-        const response = new Response(
-          `<input name="page" value="2" /><div class="recontent"><div class="forum-container">${makeRows(page2Floors)}</div></div><a href="/book_re.aspx?action=class&amp;siteid=1000&amp;classid=177&amp;id=1615469&amp;ot=0&amp;page=3">下一页</a>`
-        );
-        Object.defineProperty(response, 'url', {
-          value: 'https://www.yaohuo.me/bbs/book_re.aspx?id=1615469&classid=177&page=2'
-        });
-        return response;
-      }
-      const response = new Response(
-        `<input name="page" value="1" /><div class="recontent"><div class="forum-container">${makeRows(page1Floors)}</div></div><a href="/book_re.aspx?action=class&amp;siteid=1000&amp;classid=177&amp;id=1615469&amp;ot=0&amp;page=2">下一页</a>`
+      const page = url.searchParams.get('page') === '2' ? 2 : 1;
+      const floors = page === 2 ? page2Floors : page1Floors;
+      return replyPageResponse(
+        `<input name="page" value="${page}" /><div class="recontent"><div class="forum-container">${makeRows(floors)}</div></div><a href="/book_re.aspx?action=class&amp;siteid=1000&amp;classid=177&amp;id=1615469&amp;ot=0&amp;page=${page + 1}">下一页</a>`,
+        `id=1615469&classid=177&page=${page}`
       );
-      Object.defineProperty(response, 'url', {
-        value: 'https://www.yaohuo.me/bbs/book_re.aspx?id=1615469&classid=177&page=1'
-      });
-      return response;
     });
+    const loadPage = (
+      order: ReplyOrder,
+      position: ReplyWindowPosition,
+      id = '1615469',
+      fetcher = yaohuoFetcher,
+      replyCount = 295
+    ) => getYaohuoRepliesDirect({ id, categoryId: '177', order, position, replyCount, yaohuoFetcher: fetcher });
 
     // Descending (倒序) start on page 1 -> must advance to page 2 via root-relative /book_re.aspx
-    const descStart = await getYaohuoRepliesDirect({
-      id: 'yaohuo:1615469',
-      categoryId: '177',
-      order: 'newest',
-      position: { kind: 'start' },
-      replyCount: 295,
-      yaohuoFetcher
-    });
+    const descStart = await loadPage('newest', { kind: 'start' }, 'yaohuo:1615469');
     expect(descStart).toMatchObject({ currentPage: 1, hasMore: true, nextPage: 2, previousPage: null });
     expect(descStart.items[0]?.floor).toBe(295);
 
     // Descending (倒序) middle cursor page 2 -> must continue to page 3 and know newer page 1
-    const descPage2 = await getYaohuoRepliesDirect({
-      id: '1615469',
-      categoryId: '177',
-      order: 'newest',
-      position: { kind: 'cursor', page: 2, offset: null },
-      replyCount: 295,
-      yaohuoFetcher
-    });
+    const descPage2 = await loadPage('newest', { kind: 'cursor', page: 2, offset: null });
     expect(descPage2).toMatchObject({ currentPage: 2, hasMore: true, nextPage: 3, previousPage: 1 });
 
     // Ascending (正序) start via tofloor=1 lands on last page 10 -> nextPage=9 (newer), previousPage=null
-    const ascStart = await getYaohuoRepliesDirect({
-      id: '1615469',
-      categoryId: '177',
-      order: 'oldest',
-      position: { kind: 'start' },
-      replyCount: 295,
-      yaohuoFetcher
-    });
+    const ascStart = await loadPage('oldest', { kind: 'start' });
     expect(ascStart).toMatchObject({ currentPage: 10, hasMore: true, nextPage: 9, previousPage: null });
     expect(ascStart.items[0]?.floor).toBe(1);
 
     // Ascending (正序) cursor on middle page 2 -> nextPage=1 (newer), previousPage=3 (older via /book_re.aspx)
-    const ascPage2 = await getYaohuoRepliesDirect({
-      id: '1615469',
-      categoryId: '177',
-      order: 'oldest',
-      position: { kind: 'cursor', page: 2, offset: null },
-      replyCount: 295,
-      yaohuoFetcher
-    });
+    const ascPage2 = await loadPage('oldest', { kind: 'cursor', page: 2, offset: null });
     expect(ascPage2).toMatchObject({ currentPage: 2, hasMore: true, nextPage: 1, previousPage: 3 });
 
     // Last page (末页) in descending order -> stops cleanly with hasMore: false
-    const descLast = await getYaohuoRepliesDirect({
-      id: '1615469',
-      categoryId: '177',
-      order: 'newest',
-      position: { kind: 'cursor', page: 10, offset: null },
-      replyCount: 295,
-      yaohuoFetcher
-    });
+    const descLast = await loadPage('newest', { kind: 'cursor', page: 10, offset: null });
     expect(descLast).toMatchObject({ currentPage: 10, hasMore: false, nextPage: null, previousPage: 9 });
 
     // Fallback page size is 30 (not 21): 25 total replies fits on page 1; 35 total with unrelated next link falls back to page 2
@@ -2580,32 +2303,25 @@ describe('Android direct yaohuo API', () => {
     expect(smallTotal).toMatchObject({ hasMore: false, nextPage: null });
     const safeFallback = parseReplies(
       '<input name="getTotal" value="35" /><div class="line1" data-floor="35">row</div><a href="/book_re.aspx?id=999&classid=177&page=2">下一页</a>',
-      {
-        page: 1,
-        limit: 30,
-        acceptsNextPage: (href) => href.includes('id=1615469')
-      }
+      { page: 1, limit: 30, acceptsNextPage: (href) => href.includes('id=1615469') }
     );
     expect(safeFallback).toMatchObject({ hasMore: true, nextPage: 2 });
 
     // Real live last-page quirk: page 17/17 still renders active "下一页" pointing to page=18;
     // when #1 is deleted (minFloor > 1), checking "第 17/17 页" must stop pagination without wrapping to page 1.
-    const lastPageDeletedFloor1 = new Response(
+    const lastPageDeletedFloor1 = replyPageResponse(
       `<input name="page" value="17" /><div class="recontent"><div class="forum-container">${makeRows([30, 29, 2])}</div></div>` +
         `<div class="showpage">第 17/17 页，共 510 条</div>` +
-        `<a href="book_re.aspx?action=class&amp;siteid=1000&amp;classid=177&amp;id=1615469&amp;ot=0&amp;page=18">下一页</a>`
+        `<a href="book_re.aspx?action=class&amp;siteid=1000&amp;classid=177&amp;id=1615469&amp;ot=0&amp;page=18">下一页</a>`,
+      'id=1615469&classid=177&page=17'
     );
-    Object.defineProperty(lastPageDeletedFloor1, 'url', {
-      value: 'https://www.yaohuo.me/bbs/book_re.aspx?id=1615469&classid=177&page=17'
-    });
-    const descLastDeleted1 = await getYaohuoRepliesDirect({
-      id: '1615469',
-      categoryId: '177',
-      order: 'newest',
-      position: { kind: 'cursor', page: 17, offset: null },
-      replyCount: 510,
-      yaohuoFetcher: async () => lastPageDeletedFloor1
-    });
+    const descLastDeleted1 = await loadPage(
+      'newest',
+      { kind: 'cursor', page: 17, offset: null },
+      '1615469',
+      vi.fn(async () => lastPageDeletedFloor1),
+      510
+    );
     expect(descLastDeleted1).toMatchObject({ currentPage: 17, hasMore: false, nextPage: null, previousPage: 16 });
   });
 
@@ -2684,7 +2400,8 @@ describe('Android direct yaohuo API', () => {
   });
 
   it('does not fabricate lastReplyAt from opening createdAt and marks legacy .toupiao polls readonly', () => {
-    const detail = parseYaohuoTopicHtml(
+    const detail = parseTopicPage(
+      '123',
       `
       <div class="content">[标题] 妖火投票 (阅2) [时间] 2026-05-20 10:00</div>
       <div class="subtitle"><a href="/userinfo.aspx?touserid=1">alice</a></div>
@@ -2694,8 +2411,7 @@ describe('Android direct yaohuo API', () => {
         <a href="/bbs/book_view_toVote.aspx?vid=56">[投票] 选项 B (5)</a>
       </div>
       <a href="/bbs/book_list.aspx?classid=177">妖火茶馆</a>
-    `,
-      { id: '123', url: 'https://www.yaohuo.me/bbs-123.html' }
+    `
     );
     expect(detail.createdAt).toBe('2026-05-20T02:00:00.000Z');
     expect(detail.lastReplyAt).toBeUndefined();
@@ -2732,13 +2448,7 @@ describe('Android direct yaohuo API', () => {
       return new Response(page1);
     });
     const result = await getYaohuoUserTopics(
-      {
-        source: 'yaohuo',
-        id: '7',
-        username: '火友',
-        displayName: '火友',
-        url: 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=7'
-      },
+      { ...testForumUser('yaohuo', '7', '火友'), displayName: '火友' },
       { fetcher }
     );
     expect(result.topics).toHaveLength(20);
@@ -2748,7 +2458,6 @@ describe('Android direct yaohuo API', () => {
 
   it('marks an empty user topic list page as expected-empty instead of parse-empty without setting classId 0', async () => {
     const { getYaohuoUserTopics } = await import('./user');
-    const { sourceDiagnosticSummary } = await import('@/platform/diagnostics/sourceDiagnosticSummary');
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
       if (url.pathname === '/bbs/userinfo.aspx') {
@@ -2760,13 +2469,7 @@ describe('Android direct yaohuo API', () => {
       return new Response('<main></main>');
     });
     const result = await getYaohuoUserTopics(
-      {
-        source: 'yaohuo',
-        id: '7',
-        username: 'alice',
-        displayName: 'alice',
-        url: 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=7'
-      },
+      { ...testForumUser('yaohuo', '7', 'alice'), displayName: 'alice' },
       { fetcher }
     );
     expect(result.topics).toEqual([]);

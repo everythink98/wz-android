@@ -1,35 +1,32 @@
+/* eslint-disable @typescript-eslint/no-require-imports -- Defer non-home source module evaluation across Metro, Jest, and Vitest. */
 import { createReadingBatchLoader } from './readingBatches';
 import { getCategories as getForumCategories, getFeed as getForumFeed, getSourceCategories } from './feedRead';
-import { READ_PREPARATION_BUDGET_MS, readWithinAggregateSourceBudget, type ReadPreparation } from './readAggregation';
-import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import {
+  lazyModule,
+  READ_PREPARATION_BUDGET_MS,
+  readWithinAggregateSourceBudget,
+  type ReadPreparation
+} from './readAggregation';
+import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
+import type {
   getReply as getForumReply,
   getReplies as getForumReplies,
   getTopic as getForumTopic,
   getUserDetails as getForumUserDetails,
-  getUserTopics as getForumUserTopics,
-  getUserReplies as getForumUserReplies
+  getUserTopics as getForumUserTopics
 } from './sourceRead';
-import { searchTopics as searchForumTopics } from './searchRead';
-import {
+import type { searchTopics as searchForumTopics } from './searchRead';
+import type {
   searchLinuxDoSemantic as searchLinuxDoSemanticDirect,
   searchLinuxDoTags,
   searchLinuxDoUsers
 } from '@/sources/linuxdo/search';
 import { resolveNodeSeekUser as resolveNodeSeekUserDirect } from '@/sources/nodeseek/reader';
-import {
-  getNodeSeekAccountOverview as getNodeSeekAccountOverviewDirect,
-  getNodeSeekAttendanceBoard as getNodeSeekAttendanceBoardDirect,
-  getNodeSeekCredits as getNodeSeekCreditsDirect,
-  getNodeSeekStardustCredits as getNodeSeekStardustCreditsDirect
-} from '@/sources/nodeseek/accountData';
-import { getYaohuoAccountOverview as getYaohuoAccountOverviewDirect } from '@/sources/yaohuo/accountData';
-import { getLinuxDoCreditAccount, getLinuxDoCreditTransactions } from '@/sources/linuxdo/credit';
+import type { getNodeSeekAccountOverview as getNodeSeekAccountOverviewDirect } from '@/sources/nodeseek/accountData';
 import { LinuxDoCreditError } from '@/domain/forum/linuxDoCredit';
-import { getLinuxDoLevelProfile as getLocalLinuxDoLevelProfile } from '@/sources/linuxdo/level';
+import type { getLinuxDoLevelProfile as getLocalLinuxDoLevelProfile } from '@/sources/linuxdo/level';
 import { type LinuxDoLevelProfile } from '@/domain/forum/discourseLevel';
 import { getLinuxDoEmojiUrls, type LinuxDoOptions, type LinuxDoReadAuth } from '@/sources/linuxdo/reader';
-import { loadLinuxDoInteractionConfig } from '@/sources/linuxdo/interactionConfig';
 import {
   RequestCanceledError,
   REQUEST_CANCELED_MESSAGE,
@@ -91,11 +88,56 @@ import {
 
 import type { DiscourseReadingRuntime } from '@/platform/query/discourseReadingRuntime';
 import { collectLinuxDoReading, getLinuxDoReadingBatch, getLinuxDoTopicReading } from '@/sources/linuxdo/reading';
-import { loadLinuxDoTopicCreationContext } from '@/sources/linuxdo/topicCreation';
-import { loadLinuxDoTopicEditContext } from '@/sources/linuxdo/topicEditing';
-import { loadNodeSeekTopicEditContext } from '@/sources/nodeseek/topicEditing';
-import { loadYaohuoTopicEditContext } from '@/sources/yaohuo/topicEditing';
 import type { TopicCreationSource } from '@/domain/forum/topicComposer';
+
+const loadSourceRead = lazyModule(
+  () => require('./sourceRead'),
+  () => import('./sourceRead')
+);
+const loadSearchRead = lazyModule(
+  () => require('./searchRead'),
+  () => import('./searchRead')
+);
+const loadLinuxDoSearch = lazyModule(
+  () => require('@/sources/linuxdo/search'),
+  () => import('@/sources/linuxdo/search')
+);
+const loadNodeSeekAccountData = lazyModule(
+  () => require('@/sources/nodeseek/accountData'),
+  () => import('@/sources/nodeseek/accountData')
+);
+const loadYaohuoAccountData = lazyModule(
+  () => require('@/sources/yaohuo/accountData'),
+  () => import('@/sources/yaohuo/accountData')
+);
+const loadLinuxDoCredit = lazyModule(
+  () => require('@/sources/linuxdo/credit'),
+  () => import('@/sources/linuxdo/credit')
+);
+const loadLinuxDoLevel = lazyModule(
+  () => require('@/sources/linuxdo/level'),
+  () => import('@/sources/linuxdo/level')
+);
+const loadLinuxDoInteractionConfigModule = lazyModule(
+  () => require('@/sources/linuxdo/interactionConfig'),
+  () => import('@/sources/linuxdo/interactionConfig')
+);
+const loadLinuxDoTopicCreation = lazyModule(
+  () => require('@/sources/linuxdo/topicCreation'),
+  () => import('@/sources/linuxdo/topicCreation')
+);
+const loadLinuxDoTopicEditing = lazyModule(
+  () => require('@/sources/linuxdo/topicEditing'),
+  () => import('@/sources/linuxdo/topicEditing')
+);
+const loadNodeSeekTopicEditing = lazyModule(
+  () => require('@/sources/nodeseek/topicEditing'),
+  () => import('@/sources/nodeseek/topicEditing')
+);
+const loadYaohuoTopicEditing = lazyModule(
+  () => require('@/sources/yaohuo/topicEditing'),
+  () => import('@/sources/yaohuo/topicEditing')
+);
 
 type GetFeedOptions = Parameters<typeof getForumFeed>[0];
 
@@ -104,6 +146,7 @@ type SearchTopicsOptions = Parameters<typeof searchForumTopics>[0];
 type GetTopicOptions = Parameters<typeof getForumTopic>[0];
 
 export async function getTopic(options: GetTopicOptions, trace?: DiagnosticTrace): Promise<PreparedTopicDetail> {
+  const { getTopic: getForumTopic } = await loadSourceRead();
   const detail = await getForumTopic({ ...options, diagnosticTrace: trace });
   const sourcePreparedAndTraced = options.source === 'nodeseek' && Boolean(detail.preparedContent);
   if (trace && !sourcePreparedAndTraced) {
@@ -131,6 +174,7 @@ export async function getReplies(
   options: GetRepliesOptions,
   trace?: DiagnosticTrace
 ): Promise<PreparedRepliesResponse> {
+  const { getReplies: getForumReplies } = await loadSourceRead();
   const response = await getForumReplies(options);
   if (trace) markDiagnosticStage(trace, 'parse', { source: options.source, state: 'source-parsed' });
   const preparedResponse = prepareRepliesContent(response, options.source, options.id);
@@ -144,6 +188,7 @@ export async function getReplies(
 }
 
 async function getReply(options: Parameters<typeof getForumReply>[0], trace?: DiagnosticTrace): Promise<PreparedReply> {
+  const { getReply: getForumReply } = await loadSourceRead();
   const reply = await getForumReply(options);
   if (trace) markDiagnosticStage(trace, 'parse', { source: options.source, state: 'source-parsed' });
   const prepared = prepareReplyContent(reply, options.source, 'quoted-reply');
@@ -376,15 +421,15 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
     const includedSources = aggregate
       ? sourcesInCatalogOrder(aggregate.sites.map((plan) => plan.source))
       : enabledSnapshot;
+    const cancelSuperseded = (): never => {
+      if (ownsTrace) finishDiagnosticTrace(trace, 'stale', { source, reason: 'superseded' });
+      throw new Error(REQUEST_CANCELED_MESSAGE);
+    };
     if (
       (expected && (expected.source !== source || expected.operation !== readOperation)) ||
       (aggregate && dependencies.getEnabledSources && !sameEnabledSources(enabledSnapshot, includedSources))
-    ) {
-      if (ownsTrace) {
-        finishDiagnosticTrace(trace, 'stale', { reason: 'superseded', source });
-      }
-      throw new Error(REQUEST_CANCELED_MESSAGE);
-    }
+    )
+      cancelSuperseded();
     const planSources = source === 'all' ? includedSources : [source];
     const sites = new Map(planSources.map((site) => [site, captureSite(site, readOperation, enabledSnapshot)]));
     const planFor = (site: Source) => sites.get(site)?.plan;
@@ -395,10 +440,8 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
       forumReadSites(expected).some(
         (site) => site.operation !== readOperation || planFor(site.source)?.cacheScope !== site.cacheScope
       )
-    ) {
-      if (ownsTrace) finishDiagnosticTrace(trace, 'stale', { reason: 'superseded', source });
-      throw new Error(REQUEST_CANCELED_MESSAGE);
-    }
+    )
+      cancelSuperseded();
     if (source !== 'all' && directPlan?.state === 'blocked') {
       const error = blockedReadError(source, directPlan);
       if (ownsTrace) finishDiagnosticTrace(trace, 'blocked', { reason: normalizeDiagnosticReason(error), source });
@@ -841,12 +884,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         }
         throw error;
       }
-      if (!readIsCurrent()) {
-        if (ownsTrace) {
-          finishDiagnosticTrace(trace, 'stale', { source, reason: 'superseded' });
-        }
-        throw new Error(REQUEST_CANCELED_MESSAGE);
-      }
+      if (!readIsCurrent()) cancelSuperseded();
       const sourceError = sourceErrorFromUnknown(source, error);
       const recheckAccount =
         source === 'linuxdo' &&
@@ -863,12 +901,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
             (planSource === source ? (recheckAccount ? 'account-recheck-required' : sourceError.reason) : undefined)
         );
       }
-      if (!readIsCurrent()) {
-        if (ownsTrace) {
-          finishDiagnosticTrace(trace, 'stale', { source, reason: 'superseded' });
-        }
-        throw new Error(REQUEST_CANCELED_MESSAGE);
-      }
+      if (!readIsCurrent()) cancelSuperseded();
       if (ownsTrace) {
         const reason = normalizeDiagnosticReason(error);
         finishDiagnosticTrace(
@@ -956,41 +989,69 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
       )
   );
 
+  type AccountAccess = { fetcher: Fetcher; nodeSeekUserAgent?: string; userAgent?: string };
+  const accountDataReader =
+    <Input extends ManagedAccountDataOptions & AccountAccess, T>(
+      source: SessionSource,
+      operation: 'getAccountOverview' | 'getAccountLedger' | 'attendance',
+      run: (input: Input) => Promise<T>
+    ) =>
+    (options: Omit<Input, keyof AccountAccess>, context?: ReadGatewayReadContext) =>
+      readAccountData(
+        source,
+        operation,
+        options,
+        run as (input: Omit<Input, keyof AccountAccess> & AccountAccess) => Promise<T>,
+        context
+      );
+
   return {
     reading: dependencies.reading,
-    getLinuxDoCreditAccount(
-      options: ManagedAccountDataOptions & { username: string },
-      context?: ReadGatewayReadContext
-    ) {
-      return readAccountData('linuxdo', 'getAccountOverview', options, getLinuxDoCreditAccount, context);
-    },
-    getLinuxDoCreditTransactions(
-      options: ManagedAccountDataOptions & { username: string; page: number },
-      context?: ReadGatewayReadContext
-    ) {
-      return readAccountData('linuxdo', 'getAccountLedger', options, getLinuxDoCreditTransactions, context);
-    },
-    getNodeSeekAccountOverview(
-      options: ManagedAccountDataOptions & Pick<Parameters<typeof getNodeSeekAccountOverviewDirect>[0], 'homepage'>,
-      context?: ReadGatewayReadContext
-    ) {
-      return readAccountData('nodeseek', 'getAccountOverview', options, getNodeSeekAccountOverviewDirect, context);
-    },
-    getNodeSeekAttendanceBoard(options: ManagedAccountDataOptions, context?: ReadGatewayReadContext) {
-      return readAccountData('nodeseek', 'attendance', options, getNodeSeekAttendanceBoardDirect, context);
-    },
-    getNodeSeekCredits(options: ManagedAccountDataOptions & { page?: number }, context?: ReadGatewayReadContext) {
-      return readAccountData('nodeseek', 'getAccountLedger', options, getNodeSeekCreditsDirect, context);
-    },
-    getNodeSeekStardustCredits(
-      options: ManagedAccountDataOptions & { beforeId?: number },
-      context?: ReadGatewayReadContext
-    ) {
-      return readAccountData('nodeseek', 'getAccountLedger', options, getNodeSeekStardustCreditsDirect, context);
-    },
-    getYaohuoAccountOverview(options: ManagedAccountDataOptions, context?: ReadGatewayReadContext) {
-      return readAccountData('yaohuo', 'getAccountOverview', options, getYaohuoAccountOverviewDirect, context);
-    },
+    getLinuxDoCreditAccount: accountDataReader(
+      'linuxdo',
+      'getAccountOverview',
+      async (input: ManagedAccountDataOptions & { username: string } & AccountAccess) =>
+        (await loadLinuxDoCredit()).getLinuxDoCreditAccount(input)
+    ),
+    getLinuxDoCreditTransactions: accountDataReader(
+      'linuxdo',
+      'getAccountLedger',
+      async (input: ManagedAccountDataOptions & { username: string; page: number } & AccountAccess) =>
+        (await loadLinuxDoCredit()).getLinuxDoCreditTransactions(input)
+    ),
+    getNodeSeekAccountOverview: accountDataReader(
+      'nodeseek',
+      'getAccountOverview',
+      async (
+        input: ManagedAccountDataOptions &
+          Pick<Parameters<typeof getNodeSeekAccountOverviewDirect>[0], 'homepage'> &
+          AccountAccess
+      ) => (await loadNodeSeekAccountData()).getNodeSeekAccountOverview(input)
+    ),
+    getNodeSeekAttendanceBoard: accountDataReader(
+      'nodeseek',
+      'attendance',
+      async (input: ManagedAccountDataOptions & AccountAccess) =>
+        (await loadNodeSeekAccountData()).getNodeSeekAttendanceBoard(input)
+    ),
+    getNodeSeekCredits: accountDataReader(
+      'nodeseek',
+      'getAccountLedger',
+      async (input: ManagedAccountDataOptions & { page?: number } & AccountAccess) =>
+        (await loadNodeSeekAccountData()).getNodeSeekCredits(input)
+    ),
+    getNodeSeekStardustCredits: accountDataReader(
+      'nodeseek',
+      'getAccountLedger',
+      async (input: ManagedAccountDataOptions & { beforeId?: number } & AccountAccess) =>
+        (await loadNodeSeekAccountData()).getNodeSeekStardustCredits(input)
+    ),
+    getYaohuoAccountOverview: accountDataReader(
+      'yaohuo',
+      'getAccountOverview',
+      async (input: ManagedAccountDataOptions & AccountAccess) =>
+        (await loadYaohuoAccountData()).getYaohuoAccountOverview(input)
+    ),
     getTopicReading(id: string, options: { signal?: AbortSignal; trackVisit?: boolean } = {}) {
       return read(
         'linuxdo',
@@ -1055,6 +1116,7 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         'getLinuxDoInteractionConfig',
         'interaction-config',
         async ({ discourseAuth, fetcher, trace }) => {
+          const { loadLinuxDoInteractionConfig } = await loadLinuxDoInteractionConfigModule();
           const config = await loadLinuxDoInteractionConfig({
             ...options,
             fetcher,
@@ -1079,28 +1141,42 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         options.source,
         'searchTopics',
         'search',
-        (credentials) =>
-          searchForumTopics({
+        async (credentials) => {
+          const { searchTopics: searchForumTopics } = await loadSearchRead();
+          return searchForumTopics({
             ...options,
             ...credentials,
             yaohuoScope: credentials.aggregateFeedScopes?.yaohuo
-          }),
+          });
+        },
         context,
         options.signal
       );
     },
     searchTagOptions(request: ManagedTagOptionSearchOptions, context?: ReadGatewayReadContext) {
-      return readDiscourse('searchTagOptions', 'search-tags', request, searchLinuxDoTags, context);
+      return readDiscourse(
+        'searchTagOptions',
+        'search-tags',
+        request,
+        async (input) => (await loadLinuxDoSearch()).searchLinuxDoTags(input),
+        context
+      );
     },
     searchUserOptions(request: ManagedUserOptionSearchOptions, context?: ReadGatewayReadContext) {
-      return readDiscourse('searchUserOptions', 'search-users', request, searchLinuxDoUsers, context);
+      return readDiscourse(
+        'searchUserOptions',
+        'search-users',
+        request,
+        async (input) => (await loadLinuxDoSearch()).searchLinuxDoUsers(input),
+        context
+      );
     },
     searchSemanticTopics(request: ManagedSemanticTopicSearchOptions, context?: ReadGatewayReadContext) {
       return readDiscourse(
         'searchSemanticTopics',
         'semantic-search',
         request,
-        ({ query, ...options }) => searchLinuxDoSemanticDirect(query, options),
+        async ({ query, ...options }) => (await loadLinuxDoSearch()).searchLinuxDoSemantic(query, options),
         context
       );
     },
@@ -1112,13 +1188,15 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         options.source,
         'getTopicCreationContext',
         'topic-creation-context',
-        ({ discourseAuth, fetcher }) =>
-          loadLinuxDoTopicCreationContext({
+        async ({ discourseAuth, fetcher }) => {
+          const { loadLinuxDoTopicCreationContext } = await loadLinuxDoTopicCreation();
+          return loadLinuxDoTopicCreationContext({
             fetcher,
             userAgent: discourseAuth?.userAgent || '',
             expectedIdentityKey: discourseAuth?.identityKey,
             signal: options.signal
-          }),
+          });
+        },
         context,
         options.signal
       );
@@ -1137,13 +1215,13 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         options.source,
         'getTopicEditContext',
         'topic-edit-context',
-        ({ fetcher }) => {
+        async ({ fetcher }) => {
           const input = { ...options, fetcher };
           return options.source === 'linuxdo'
-            ? loadLinuxDoTopicEditContext(input)
+            ? (await loadLinuxDoTopicEditing()).loadLinuxDoTopicEditContext(input)
             : options.source === 'nodeseek'
-              ? loadNodeSeekTopicEditContext(input)
-              : loadYaohuoTopicEditContext(input);
+              ? (await loadNodeSeekTopicEditing()).loadNodeSeekTopicEditContext(input)
+              : (await loadYaohuoTopicEditing()).loadYaohuoTopicEditContext(input);
         },
         context,
         options.signal
@@ -1157,14 +1235,15 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         source,
         'getLevelProfile',
         'level',
-        ({ discourseAuth, fetcher, levelOwnership, signal }) => {
+        async ({ discourseAuth, fetcher, levelOwnership, signal }) => {
           if (discourseAuth?.authenticated !== true || !levelOwnership?.expectedUsername) {
             throw Object.assign(new Error('请先完成 linux.do 登录 / 验证。'), {
               source: 'linuxdo' as const,
               loginRequired: true
             });
           }
-          return getLocalLinuxDoLevelProfile({
+          const { getLinuxDoLevelProfile } = await loadLinuxDoLevel();
+          return getLinuxDoLevelProfile({
             ...options,
             ...levelOwnership,
             userAgent: discourseAuth.userAgent,
@@ -1260,13 +1339,13 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
       );
     },
     getUserDetails(options: ManagedUserDetailsOptions, context?: ReadGatewayReadContext) {
-      return readUserProfile(options, getForumUserDetails, context);
+      return readUserProfile(options, async (input) => (await loadSourceRead()).getUserDetails(input), context);
     },
     getUserTopics(options: ManagedUserActivityOptions, context?: ReadGatewayReadContext) {
-      return readUserProfile(options, getForumUserTopics, context);
+      return readUserProfile(options, async (input) => (await loadSourceRead()).getUserTopics(input), context);
     },
     getUserReplies(options: ManagedUserActivityOptions, context?: ReadGatewayReadContext) {
-      return readUserProfile(options, getForumUserReplies, context);
+      return readUserProfile(options, async (input) => (await loadSourceRead()).getUserReplies(input), context);
     },
     resolveNodeSeekUser(options: ManagedResolveNodeSeekUserOptions, context?: ReadGatewayReadContext) {
       return read(

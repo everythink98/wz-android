@@ -2,7 +2,33 @@ import { safeInjectedJson } from '@/domain/network/scriptEncoding';
 import { NODESEEK_BROWSER_GUEST_CONTROLS } from './nodeSeekGuestControls';
 import { NODEIMAGE_AUTH_URL, NODEIMAGE_URL } from '@/domain/forum/sourceUrls';
 
-export const NODESEEK_LOGIN_PROBE_SCRIPT = String.raw`
+function throttledReportScheduleJs(inactiveGuard: string, activeObserverCheck: string) {
+  return `  const THROTTLE_MS = 120;
+  let throttleTimer = null;
+  let lastReportAt = 0;
+  const cancelScheduled = () => {
+    if (throttleTimer !== null) {
+      clearTimeout(throttleTimer);
+      throttleTimer = null;
+    }
+  };
+  const scheduleReport = () => {
+    if (${inactiveGuard}) return;
+    const elapsed = Date.now() - lastReportAt;
+    if (elapsed >= THROTTLE_MS) {
+      report();
+      return;
+    }
+    if (throttleTimer === null) {
+      throttleTimer = setTimeout(() => {
+        throttleTimer = null;
+        if (${activeObserverCheck}) report();
+      }, THROTTLE_MS - elapsed);
+    }
+  };`;
+}
+
+export const NODESEEK_LOGIN_PROBE_SCRIPT = `
 (() => {
   if (window.top !== window || !window.ReactNativeWebView || !document.documentElement) return;
   const type = 'nodeseek-login';
@@ -17,16 +43,7 @@ export const NODESEEK_LOGIN_PROBE_SCRIPT = String.raw`
     else current.observer.disconnect();
   }
   let previousState = '';
-  const THROTTLE_MS = 120;
-  let throttleTimer = null;
-  let lastReportAt = 0;
   let disconnected = false;
-  const cancelScheduled = () => {
-    if (throttleTimer !== null) {
-      clearTimeout(throttleTimer);
-      throttleTimer = null;
-    }
-  };
   ${NODESEEK_BROWSER_GUEST_CONTROLS}
   const report = () => {
     if (disconnected) return;
@@ -40,7 +57,7 @@ export const NODESEEK_LOGIN_PROBE_SCRIPT = String.raw`
     const configName = String(configUser && (configUser.member_name || configUser.username || configUser.name || configUser.displayName) || '').trim();
     const hasConfigUser = Number.isInteger(configId) && configId > 0 && Boolean(configName);
     const usernameLink = document.querySelector('a.Username[href*="/space/"], .Username a[href*="/space/"]');
-    const hasAccountMarker = /\/space\/\d+/i.test(String(usernameLink?.getAttribute('href') || ''))
+    const hasAccountMarker = /\\/space\\/\\d+/i.test(String(usernameLink?.getAttribute('href') || ''))
       || Boolean(document.querySelector('a[href*="/api/account/signOut"]'));
     const pageStatus = hasConfigUser ? 'logged-in' : hasVisibleNodeSeekGuestControls() ? 'logged-out' : hasAccountMarker ? 'logged-in' : 'unknown';
     const hasChallengeMarker = Boolean(document.querySelector('#challenge-form, #cf-challenge-running, .cf-turnstile, iframe[src^="https://challenges.cloudflare.com/"]'));
@@ -56,22 +73,7 @@ export const NODESEEK_LOGIN_PROBE_SCRIPT = String.raw`
       userAgent: navigator.userAgent || ''
     }));
   };
-  const scheduleReport = () => {
-    if (disconnected) return;
-    const elapsed = Date.now() - lastReportAt;
-    if (elapsed >= THROTTLE_MS) {
-      report();
-      return;
-    }
-    if (throttleTimer === null) {
-      throttleTimer = setTimeout(() => {
-        throttleTimer = null;
-        if (!disconnected && window.__WZ_ACCOUNT_PAGE_OBSERVER__?.observer === observer) {
-          report();
-        }
-      }, THROTTLE_MS - elapsed);
-    }
-  };
+${throttledReportScheduleJs('disconnected', '!disconnected && window.__WZ_ACCOUNT_PAGE_OBSERVER__?.observer === observer')}
   const observer = new MutationObserver(scheduleReport);
   const disconnect = () => {
     disconnected = true;
@@ -172,16 +174,7 @@ export const LINUXDO_WEBVIEW_PROBE_SCRIPT = `
     window.removeEventListener('hashchange', window.__WZ_LINUXDO_SESSION_INIT_LISTENER__);
   }
   let previousState = '';
-  const THROTTLE_MS = 120;
-  let throttleTimer = null;
-  let lastReportAt = 0;
   let stopped = false;
-  const cancelScheduled = () => {
-    if (throttleTimer !== null) {
-      clearTimeout(throttleTimer);
-      throttleTimer = null;
-    }
-  };
   const report = () => {
     if (stopped) return;
     cancelScheduled();
@@ -219,22 +212,7 @@ export const LINUXDO_WEBVIEW_PROBE_SCRIPT = `
       userAgent: navigator.userAgent || ""
     }));
   };
-  const scheduleReport = () => {
-    if (stopped || window.__WZ_LINUXDO_PAGE_OBSERVER__ !== observer) return;
-    const elapsed = Date.now() - lastReportAt;
-    if (elapsed >= THROTTLE_MS) {
-      report();
-      return;
-    }
-    if (throttleTimer === null) {
-      throttleTimer = setTimeout(() => {
-        throttleTimer = null;
-        if (!stopped && window.__WZ_LINUXDO_PAGE_OBSERVER__ === observer) {
-          report();
-        }
-      }, THROTTLE_MS - elapsed);
-    }
-  };
+${throttledReportScheduleJs('stopped || window.__WZ_LINUXDO_PAGE_OBSERVER__ !== observer', '!stopped && window.__WZ_LINUXDO_PAGE_OBSERVER__ === observer')}
   const observer = new MutationObserver(scheduleReport);
   window.__WZ_LINUXDO_PAGE_OBSERVER__ = observer;
   window.__WZ_LINUXDO_PAGE_OBSERVER_CANCEL__ = () => {
@@ -312,15 +290,24 @@ function nodeImageDocumentGuardScript(expectedUrl: string) {
 }
 
 const nodeImageKeyReaderScript = `
+  const isProviderPayloadOk = (data) =>
+    Boolean(data && typeof data === "object" && data.success !== false && !data.error &&
+      data.data?.success !== false && !data.data?.error);
+  const parseNodeSeekId = (owner) => {
+    const id = typeof owner === "string" || Number.isSafeInteger(owner) ? String(owner).trim() : "";
+    return /^[1-9][0-9]*$/.test(id) ? id : "";
+  };
+  const fetchNodeImageGet = (path) =>
+    fetch("${NODEIMAGE_API_BASE_URL}" + path, {
+      credentials: "include", redirect: "error",
+      headers: { Accept: "application/json" }
+    });
   const readProviderKey = (data) => {
-    if (!data || typeof data !== "object" || data.success === false || data.error ||
-        data.data?.success === false || data.data?.error) return null;
+    if (!isProviderPayloadOk(data)) return null;
     for (const entry of [data, data.data]) {
       const key = [entry?.api_key, entry?.apiKey].find(value => typeof value === "string" && value.trim());
       if (!key) continue;
-      const owner = entry.nodeseek_id;
-      const id = typeof owner === "string" || Number.isSafeInteger(owner) ? String(owner).trim() : "";
-      const nodeSeekUserId = /^[1-9][0-9]*$/.test(id) ? id : "";
+      const nodeSeekUserId = parseNodeSeekId(entry.nodeseek_id);
       return nodeSeekUserId ? { apiKey: key.trim(), nodeSeekUserId } : { apiKey: key.trim() };
     }
     return null;
@@ -328,13 +315,10 @@ const nodeImageKeyReaderScript = `
 
 const nodeImageVerifiedStatusBracketScript = `
   const readProviderStatus = (data) => {
-    if (!data || typeof data !== "object" || data.success === false || data.error ||
-        data.data?.success === false || data.data?.error) return null;
+    if (!isProviderPayloadOk(data)) return null;
     for (const entry of [data, data.data]) {
       if (!entry || typeof entry !== "object" || entry.isAuthenticated !== true) continue;
-      const owner = entry.nodeseek_id;
-      const id = typeof owner === "string" || Number.isSafeInteger(owner) ? String(owner).trim() : "";
-      const nodeSeekUserId = /^[1-9][0-9]*$/.test(id) ? id : "";
+      const nodeSeekUserId = parseNodeSeekId(entry.nodeseek_id);
       const rawUserId = entry.userId;
       const providerUserId =
         typeof rawUserId === "number"
@@ -344,11 +328,7 @@ const nodeImageVerifiedStatusBracketScript = `
             : "";
       const username = typeof entry.username === "string" ? entry.username.trim() : "";
       if (!nodeSeekUserId && (!username || !providerUserId)) continue;
-      return {
-        nodeSeekUserId,
-        providerUserId,
-        nodeSeekUsername: username
-      };
+      return { nodeSeekUserId, providerUserId, nodeSeekUsername: username };
     }
     return null;
   };
@@ -360,13 +340,8 @@ const nodeImageVerifiedStatusBracketScript = `
     && before.nodeSeekUsername.toLowerCase() === after.nodeSeekUsername.toLowerCase();
   const fetchProviderStatus = async () => {
     if (String(location.href || "") !== pageUrl.href) return null;
-    const statusResponse = await fetch("${NODEIMAGE_API_BASE_URL}/api/user/status", {
-      credentials: "include", redirect: "error",
-      headers: { Accept: "application/json" }
-    });
-    if (!statusResponse || !statusResponse.ok) return null;
-    const statusData = await statusResponse.json().catch(() => null);
-    return readProviderStatus(statusData);
+    const statusResponse = await fetchNodeImageGet("/api/user/status");
+    return statusResponse?.ok ? readProviderStatus(await statusResponse.json().catch(() => null)) : null;
   };
   const resolveVerifiedProviderOwner = async (initialKey) => {
     if (initialKey.nodeSeekUserId) return initialKey;
@@ -374,13 +349,9 @@ const nodeImageVerifiedStatusBracketScript = `
     try {
       const before = await fetchProviderStatus();
       if (!before || String(location.href || "") !== pageUrl.href) return null;
-      const confirmResponse = await fetch("${NODEIMAGE_API_BASE_URL}/api/user/api-key", {
-        credentials: "include", redirect: "error",
-        headers: { Accept: "application/json" }
-      });
-      if (!confirmResponse || !confirmResponse.ok) return null;
-      const confirmData = await confirmResponse.json().catch(() => null);
-      const confirmKey = readProviderKey(confirmData);
+      const confirmResponse = await fetchNodeImageGet("/api/user/api-key");
+      if (!confirmResponse?.ok) return null;
+      const confirmKey = readProviderKey(await confirmResponse.json().catch(() => null));
       if (!confirmKey || confirmKey.apiKey !== initialKey.apiKey) return null;
       if (confirmKey.nodeSeekUserId) return confirmKey;
       const after = await fetchProviderStatus();
@@ -404,37 +375,21 @@ ${nodeImageDocumentGuardScript(NODEIMAGE_URL)}
 ${nodeImageKeyReaderScript}
   (async () => {
     try {
-      const response = await fetch("${NODEIMAGE_API_BASE_URL}/api/user/api-key", {
-        credentials: "include", redirect: "error",
-        headers: { Accept: "application/json" }
-      });
+      const response = await fetchNodeImageGet("/api/user/api-key");
       const data = await response.json().catch(() => null);
       const key = readProviderKey(data);
       if (response.ok && key) {
-        if (key.nodeSeekUserId) {
-          post({ type: "nodeimage-session-key", ...key });
-        } else {
-          post({ type: "nodeimage-session-owner-unconfirmed" });
-        }
+        post(key.nodeSeekUserId ? { type: "nodeimage-session-key", ...key } : { type: "nodeimage-session-owner-unconfirmed" });
         return;
       }
       const contentType = String(response.headers.get("content-type") || "").toLowerCase();
-      if (
-        response.status === 401
-        && contentType.includes("application/json")
-        && data
-        && typeof data.error === "string"
-        && data.error.trim()
-      ) {
+      if (response.status === 401 && contentType.includes("application/json") && typeof data?.error === "string" && data.error.trim()) {
         post({ type: "nodeimage-session-expired", status: response.status });
         return;
       }
       post({ type: "nodeimage-session-error", status: response.status });
     } catch (error) {
-      post({
-        type: "nodeimage-session-error",
-        error: String(error && error.message || error || "unknown")
-      });
+      post({ type: "nodeimage-session-error", error: String(error && error.message || error || "unknown") });
     }
   })();
 })();
@@ -546,13 +501,9 @@ ${nodeImageVerifiedStatusBracketScript}
       if (!verified) {
         return;
       }
-      const response = await fetch(nodeImageApiBaseUrl + "/api/user/api-key", {
-        credentials: "include", redirect: "error",
-        headers: { Accept: "application/json" }
-      });
+      const response = await fetchNodeImageGet("/api/user/api-key");
       if (response.ok) {
-        const data = await response.json().catch(() => null);
-        const key = readProviderKey(data);
+        const key = readProviderKey(await response.json().catch(() => null));
         const resolved = key ? await resolveVerifiedProviderOwner(key) : null;
         if (resolved && (resolved.nodeSeekUserId || resolved.nodeSeekUsername)) {
           post({ type: "nodeimage-api-key", ...resolved });

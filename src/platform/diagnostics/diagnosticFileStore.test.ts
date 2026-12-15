@@ -190,6 +190,7 @@ import { diagnosticRef, type DiagnosticEvent, type DiagnosticFields } from './di
 import { createDiagnosticExport, pruneDiagnosticExports } from './diagnosticExportFiles';
 import { readDiagnosticJournal } from './nativeDiagnosticJournal';
 import { readNativeReadNetworkDiagnosticLines } from './nativeReadNetworkDiagnostics';
+import { expectExcludes, expectIncludes } from '../../../tests/unit/checks';
 
 it('retains socket failure categories and actual request budgets without exporting exception text', async () => {
   const lines = await readNativeReadNetworkDiagnosticLines({
@@ -670,8 +671,7 @@ describe('diagnostic file store', () => {
       const crashLines = crash.trimEnd().split('\n');
       expect(crashLines).toHaveLength(3);
       expect(JSON.parse(crashLines[1])).toMatchObject({ ...queued, buildId: 'b'.repeat(32) });
-      expect(crash).toContain('"isFatal":true');
-      expect(crash).toContain('"operation":"open"');
+      expectIncludes(crash, '"isFatal":true', '"operation":"open"');
     } finally {
       held.resolve();
     }
@@ -1249,44 +1249,49 @@ describe('diagnostic file store', () => {
     const exported = boundary.shared[0].content;
     expect(exported).toContain('"type":"native-read-network"');
     for (const phase of connectionPhases) expect(exported).toContain(`"nativePhase":"${phase}"`);
-    expect(exported).toContain('"nativePhase":"connection-acquired"');
-    expect(exported).toContain('"operation":"cookie-response"');
-    expect(exported).toContain('"cookieCount":2');
-    expect(exported).toContain('"cookieResult":"applied"');
-    expect(exported).toContain('"cookieKind":"login"');
-    expect(exported).toContain('"cookieAction":"delete"');
-    expect(exported).toContain('"hasLoginCookie":false');
-    expect(exported).toContain('"requestCookieEpoch":2');
-    expect(exported).toContain('"checkedInCurrentProcess":false');
-    expect(exported).not.toContain('cookieHash');
-    expect(exported).not.toContain('cfClearanceHash');
-    expect(exported).toContain('"cookieEndpoint":"site-config"');
-    expect(exported).toContain('"loginCookieCount":2');
-    expect(exported).toContain('"storedLoginCookieCount":1');
-    expect(exported).toContain('"isLoginCookieCurrent":false');
-    expect(exported).toContain('"hasCfClearance":true');
-    expect(exported).toContain('"hasDiscoursePresent":false');
-    expect(exported).toContain('"hasStoredCfClearance":true');
-    expect(exported).toContain('"isCfClearanceCurrent":false');
-    expect(exported).toContain('"cfClearanceCount":3');
-    expect(exported).toContain('"storedCfClearanceCount":2');
-    expect(exported).toContain('"cfClearanceDistinctCount":2');
-    expect(exported).toContain('"storedCfClearanceDistinctCount":1');
-    expect(exported).toContain('"cfClearancePartitionedCount":1');
-    expect(exported).toContain('"cfClearanceUnpartitionedCount":2');
-    expect(exported).toContain('"cfClearanceInfoResult":"success"');
-    expect(exported).toContain('"didCfClearanceChange":true');
-    expect(exported).toContain('"userAgentHash":"0123abcd"');
-    expect(exported).toContain('"traceId":"trace-43"');
-    expect(exported).toContain('"appSessionId":"session-native-91827"');
-    expect(exported).toContain('"mediaRef":"media-43"');
-    expect(exported).toContain('"imageConsumer":"svg-probe"');
-    expect(exported).toContain('"generation":3');
-    expect(exported).toContain('"addressFamily":"ipv4"');
-    expect(exported).toContain('"networkProtocol":"h2"');
-    expect(exported).toContain('"nativePhase":"publish"');
-    expect(exported).toContain('"forumPoolId":"708192"');
-    expect(exported).toContain('"mediaPoolId":"8192a3"');
+    expectIncludes(
+      exported,
+      '"nativePhase":"connection-acquired"',
+      '"operation":"cookie-response"',
+      '"cookieCount":2',
+      '"cookieResult":"applied"',
+      '"cookieKind":"login"',
+      '"cookieAction":"delete"',
+      '"hasLoginCookie":false',
+      '"requestCookieEpoch":2',
+      '"checkedInCurrentProcess":false'
+    );
+    expectExcludes(exported, 'cookieHash', 'cfClearanceHash');
+    expectIncludes(
+      exported,
+      '"cookieEndpoint":"site-config"',
+      '"loginCookieCount":2',
+      '"storedLoginCookieCount":1',
+      '"isLoginCookieCurrent":false',
+      '"hasCfClearance":true',
+      '"hasDiscoursePresent":false',
+      '"hasStoredCfClearance":true',
+      '"isCfClearanceCurrent":false',
+      '"cfClearanceCount":3',
+      '"storedCfClearanceCount":2',
+      '"cfClearanceDistinctCount":2',
+      '"storedCfClearanceDistinctCount":1',
+      '"cfClearancePartitionedCount":1',
+      '"cfClearanceUnpartitionedCount":2',
+      '"cfClearanceInfoResult":"success"',
+      '"didCfClearanceChange":true',
+      '"userAgentHash":"0123abcd"',
+      '"traceId":"trace-43"',
+      '"appSessionId":"session-native-91827"',
+      '"mediaRef":"media-43"',
+      '"imageConsumer":"svg-probe"',
+      '"generation":3',
+      '"addressFamily":"ipv4"',
+      '"networkProtocol":"h2"',
+      '"nativePhase":"publish"',
+      '"forumPoolId":"708192"',
+      '"mediaPoolId":"8192a3"'
+    );
     const exportedEvents = exported
       .trim()
       .split('\n')

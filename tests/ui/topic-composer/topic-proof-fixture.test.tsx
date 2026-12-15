@@ -4,7 +4,6 @@ import { createRoot } from 'test-renderer';
 import type { DatabaseSync } from 'node:sqlite';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { NavigationContainerRefWithCurrent } from '@react-navigation/native';
-import { sqliteParameters as mockSqliteParameters } from '../../helpers/sqliteParameters';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import * as DraftStore from '@/platform/persistence/topicDrafts';
 import {
@@ -29,11 +28,13 @@ jest.mock('expo-sqlite', () => ({
     const { DatabaseSync } = jest.requireActual<typeof import('node:sqlite')>('node:sqlite');
     const db = mockDatabases.get(name) || new DatabaseSync(':memory:');
     mockDatabases.set(name, db);
+    const adapter = require('../../helpers/fileBackedSqlite').wrapSqliteDatabaseSync(db, {
+      onClose: () => undefined
+    });
     return {
-      execAsync: async (sql: string) => db.exec(sql),
-      runAsync: async (sql: string, ...args: unknown[]) => db.prepare(sql).run(...mockSqliteParameters(args)),
+      ...adapter,
       getFirstAsync: async (sql: string, ...args: unknown[]) => {
-        const result = db.prepare(sql).get(...mockSqliteParameters(args)) ?? null;
+        const result = await adapter.getFirstAsync(sql, ...args);
         if (mockDraftReadGate && sql.includes('FROM topic_drafts')) {
           const gate = mockDraftReadGate;
           mockDraftReadGate = undefined;
@@ -41,17 +42,12 @@ jest.mock('expo-sqlite', () => ({
           await gate.resume;
         }
         return result;
-      },
-      getAllAsync: async (sql: string, ...args: unknown[]) => db.prepare(sql).all(...mockSqliteParameters(args))
+      }
     };
   }
 }));
 jest.mock('expo-file-system', () => require('../topicProofFileSystem').topicProofFileSystem);
-jest.mock('react-native-reanimated', () => ({
-  ...jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated'),
-  __esModule: true,
-  useAnimatedReaction: () => {}
-}));
+jest.mock('react-native-reanimated', () => require('../reanimatedMock').createReanimatedMock({ noopReaction: true }));
 jest.mock('@react-navigation/native', () => {
   const actual = jest.requireActual<typeof import('@react-navigation/native')>('@react-navigation/native');
   return {

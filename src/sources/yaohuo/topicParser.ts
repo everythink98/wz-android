@@ -6,7 +6,11 @@ import {
   elementText,
   forumNodeText,
   escapeHtmlFully,
+  hasHtmlAncestor,
+  hasHtmlClass,
   hasRenderableHtmlContent,
+  htmlClassTokens,
+  nodeTagName,
   parseHtml,
   parseForumContentHtml,
   parsePositiveInteger,
@@ -14,6 +18,7 @@ import {
   textExcerpt,
   transformForumDescendants,
   transformForumElements,
+  walkHtmlElements,
   type ForumTextTape
 } from '@/domain/forum/html';
 import { prepareSanitizedForumContent } from '@/domain/forum/topicContentSplit';
@@ -41,7 +46,6 @@ import {
   yaohuoAuthorLevelLabel,
   yaohuoTrailingTimeText
 } from './normalization';
-import { ensureYaohuoHtmlLoggedIn } from './sessionParser';
 
 function extractMarkedContent(html: string, start: string, end: string) {
   const marked = extractMarkedContentBounds(html, start, end);
@@ -644,9 +648,59 @@ export function parseYaohuoFavoriteRecordId(html: string, topicId: string | numb
   return yaohuoFavoriteRecordInDocument(parseHtml(html), expectedTopicId);
 }
 
+const YAOHUO_FAVORITE_CONTENT_CLASS_PATTERN = /(?:^|\s)(?:bbscontent|recontent)(?:\s|$)/;
+const YAOHUO_REPLY_CONTENT_CLASS_PATTERN = /(?:^|\s)(?:retext|post-content)(?:\s|$)/;
+const YAOHUO_REPLY_ROW_CLASS_PATTERN = /(?:^|\s)(?:list-reply|line1|line2)(?:\s|$)/;
+const YAOHUO_REPLY_ROWS_SELECTOR =
+  'div.list-reply, div.line1, div.line2, .recontent > .forum-container > div.forum-post, .recontent [data-reply-id][data-floor]';
+
+function isClassOrBlockquote(pattern: RegExp) {
+  return (node: HTMLElement, tag = nodeTagName(node)) =>
+    tag === 'blockquote' || Boolean(node.rawAttrs && pattern.test(node.getAttribute('class') || ''));
+}
+
+const isYaohuoReplyContentNode = isClassOrBlockquote(YAOHUO_REPLY_CONTENT_CLASS_PATTERN);
+const isYaohuoFavoriteContentNode = isClassOrBlockquote(YAOHUO_FAVORITE_CONTENT_CLASS_PATTERN);
+
 function elementsOutsideContent(root: HTMLElement, selector: string, content: string) {
-  if (root.parentNode && root.closest(content)) return [];
-  return root.querySelectorAll(`:not(:is(${content}), :is(${content}) *):is(${selector})`);
+  const isContent =
+    content === replyContent
+      ? isYaohuoReplyContentNode
+      : content === '.bbscontent, .recontent, blockquote'
+        ? isYaohuoFavoriteContentNode
+        : (node: HTMLElement) => node.matches(content);
+  if (hasHtmlAncestor(root, (current) => isContent(current))) return [];
+  const results: HTMLElement[] = [];
+  const isReplyRows = selector === YAOHUO_REPLY_ROWS_SELECTOR;
+  const match =
+    selector === '.modern-list-item'
+      ? (node: HTMLElement) => hasHtmlClass(node, 'modern-list-item')
+      : (node: HTMLElement) => node.matches(selector);
+  walkHtmlElements(root, (node, tag) => {
+    if (isContent(node, tag)) return false;
+    if (!isReplyRows) {
+      if (match(node)) results.push(node);
+      return;
+    }
+    if (!node.rawAttrs) return;
+    const isLegacyOrModernRow =
+      tag === 'div' &&
+      (YAOHUO_REPLY_ROW_CLASS_PATTERN.test(node.getAttribute('class') || '') ||
+        (hasHtmlClass(node, 'forum-post') &&
+          node.parentNode instanceof HTMLElement &&
+          hasHtmlClass(node.parentNode, 'forum-container') &&
+          node.parentNode.parentNode instanceof HTMLElement &&
+          hasHtmlClass(node.parentNode.parentNode, 'recontent')));
+    if (
+      isLegacyOrModernRow ||
+      (node.hasAttribute('data-reply-id') &&
+        node.hasAttribute('data-floor') &&
+        hasHtmlAncestor(node.parentNode, (current) => hasHtmlClass(current, 'recontent')))
+    ) {
+      results.push(node);
+    }
+  });
+  return results;
 }
 
 function favoriteRecordIds(item: HTMLElement) {
@@ -770,11 +824,6 @@ function yaohuoReplyNavigation(root: HTMLElement, links: readonly HTMLElement[],
 
 type TopicLocation = { id: string; url?: string };
 
-export function parseYaohuoTopicHtml(html: string, location: TopicLocation): TopicDetail {
-  ensureYaohuoHtmlLoggedIn(html, location.url);
-  return parseYaohuoTopicDocument(parseHtml(html), html, location);
-}
-
 export function parseYaohuoTopicDocument(root: HTMLElement, html: string, { id, url }: TopicLocation): TopicDetail {
   const { links, notices: siteNotices, voteContainer, emptyReplies } = yaohuoTopicControls(root);
   const bbsContentElement = root.querySelector('div.bbscontent');
@@ -868,26 +917,26 @@ function parseFloor(value: string) {
 const replyContent = '.retext, .post-content, blockquote';
 const replyControl = `:not(:is(${replyContent}), :is(${replyContent}) *)`;
 
-function explicitReplyFloor(row: HTMLElement) {
+function explicitReplyFloor(row: HTMLElement, floorNumber0: HTMLElement | undefined) {
   const floor =
     parsePositiveInteger(row.getAttribute('data-floor')) ||
     parsePositiveInteger(String(row.getAttribute('id') || '').match(/floor-(\d+)/i)?.[1]) ||
-    parsePositiveInteger(
-      row
-        .querySelector('.floornumber0')
-        ?.getAttribute('title')
-        ?.match(/原\s*(\d+)\s*楼/i)?.[1]
-    );
+    parsePositiveInteger(floorNumber0?.getAttribute('title')?.match(/原\s*(\d+)\s*楼/i)?.[1]);
   if (floor) return floor;
   const firstNode = row.childNodes.find((node) => forumNodeText(node).trim());
-  if (firstNode instanceof HTMLElement && firstNode.matches(replyContent)) return;
+  if (firstNode instanceof HTMLElement && isYaohuoReplyContentNode(firstNode)) return;
   return parseFloor(elementText(row).match(/^\s*\[(沙发|椅子|板凳|\d+楼?)\]/)?.[1] || '');
 }
 
-function yaohuoReplyContentHtml(row: HTMLElement, authorLink: HTMLElement | null | undefined) {
-  const rewardHtml = row.querySelector('.remoney')?.toString() || '';
-  const body = row.children.find((child) => child.matches('.post-content'));
-  const replyTextHtml = body?.innerHTML ?? row.querySelector('.retext')?.innerHTML;
+function yaohuoReplyContentHtml(
+  row: HTMLElement,
+  authorLink: HTMLElement | null | undefined,
+  remoney: HTMLElement | undefined,
+  retext: HTMLElement | undefined
+) {
+  const rewardHtml = remoney?.toString() || '';
+  const body = row.children.find((child) => hasHtmlClass(child, 'post-content'));
+  const replyTextHtml = body?.innerHTML ?? retext?.innerHTML;
   if (rewardHtml || replyTextHtml !== undefined) {
     return `${rewardHtml}${replyTextHtml || ''}`;
   }
@@ -904,33 +953,42 @@ function yaohuoReplyContentHtml(row: HTMLElement, authorLink: HTMLElement | null
 }
 
 function yaohuoReplyDeletePath(row: HTMLElement, floor: number | undefined, url?: string) {
-  if (!row.querySelector('a[href*="book_re_del.aspx" i]')) return '';
   const children = row.children;
-  const bodyIndex = children.findIndex((child) => child.matches('.retext, .post-content'));
+  const bodyIndex = children.findIndex((child) => hasHtmlClass(child, 'retext') || hasHtmlClass(child, 'post-content'));
   const legacyHeader = new Set<HTMLElement>();
-  if (bodyIndex === -1 && floor !== undefined && row.matches('.line1, .line2, .list-reply')) {
+  if (bodyIndex === -1 && floor !== undefined && YAOHUO_REPLY_ROW_CLASS_PATTERN.test(row.getAttribute('class') || '')) {
     for (const child of row.childNodes) {
       if (child instanceof HTMLElement) {
         if (
-          child.matches('a[href]') &&
-          (child.matches('.replyicon, .delete-myfloor') || /^(?:删|删除|删除回复)$/.test(elementText(child)))
+          nodeTagName(child) === 'a' &&
+          child.hasAttribute('href') &&
+          (hasHtmlClass(child, 'replyicon') ||
+            hasHtmlClass(child, 'delete-myfloor') ||
+            /^(?:删|删除|删除回复)$/.test(elementText(child)))
         )
           legacyHeader.add(child);
-        else if (!child.matches('.floornumber, .floornumber0') && !/^[\[\]【】#\d楼层\s]*$/.test(elementText(child)))
+        else if (
+          !hasHtmlClass(child, 'floornumber') &&
+          !hasHtmlClass(child, 'floornumber0') &&
+          !/^[\[\]【】#\d楼层\s]*$/.test(elementText(child))
+        )
           break;
       } else if (!/^[\[\]【】#\d楼层\s]*$/.test(forumNodeText(child))) break;
     }
     if (
       !row.hasAttribute('data-reid') &&
       !row.hasAttribute('data-reply-id') &&
-      ![...legacyHeader].some((link) => link.matches('.replyicon, .delete-myfloor'))
+      ![...legacyHeader].some((link) => hasHtmlClass(link, 'replyicon') || hasHtmlClass(link, 'delete-myfloor'))
     )
       legacyHeader.clear();
   }
   const controls = children.flatMap((child, index) => {
-    if (child.matches('.admin-actions, .user-remanage')) return child.querySelectorAll(`a[href]${replyControl}`);
+    if (hasHtmlClass(child, 'admin-actions') || hasHtmlClass(child, 'user-remanage'))
+      return child.querySelectorAll(`a[href]${replyControl}`);
     // On the legacy page the action anchors are direct siblings before the authored body.
-    return ((index < bodyIndex && !row.matches('.forum-post')) || legacyHeader.has(child)) && child.matches('a[href]')
+    return ((index < bodyIndex && !hasHtmlClass(row, 'forum-post')) || legacyHeader.has(child)) &&
+      nodeTagName(child) === 'a' &&
+      child.hasAttribute('href')
       ? [child]
       : [];
   });
@@ -938,7 +996,10 @@ function yaohuoReplyDeletePath(row: HTMLElement, floor: number | undefined, url?
   if (!deletes.length) return '';
   try {
     const replyLink = controls.find(
-      (link) => link.matches('a.replyicon') && /book_re\.aspx/i.test(link.getAttribute('href') || '')
+      (link) =>
+        nodeTagName(link) === 'a' &&
+        hasHtmlClass(link, 'replyicon') &&
+        /book_re\.aspx/i.test(link.getAttribute('href') || '')
     );
     const replyUrl = replyLink && new URL(replyLink.getAttribute('href')!, url || BASE_URL);
     const replyTopic = replyUrl && extractTopicParts(replyUrl.href).id;
@@ -962,11 +1023,7 @@ function yaohuoReplyDeletePath(row: HTMLElement, floor: number | undefined, url?
   }
 }
 
-function yaohuoReplyTarget(row: HTMLElement, byFloor: ReadonlyMap<number, YaohuoReplyHeader>, url?: string) {
-  const href = row
-    .querySelector(':is(.reother, .replay-other) a[href*="tofloor="]:not(.retext, .retext *, blockquote *)')
-    ?.getAttribute('href');
-  if (!href) return undefined;
+function yaohuoReplyTarget(href: string, byFloor: ReadonlyMap<number, YaohuoReplyHeader>, url?: string) {
   let floor: number;
   try {
     floor = parsePositiveInteger(new URL(href.replace(/&amp;/gi, '&'), url || BASE_URL).searchParams.get('tofloor'));
@@ -988,19 +1045,75 @@ function yaohuoReplyTarget(row: HTMLElement, byFloor: ReadonlyMap<number, Yaohuo
 type YaohuoReplyHeader = ReturnType<typeof yaohuoReplyHeader>;
 
 function yaohuoReplyHeader(row: HTMLElement) {
-  const floor = explicitReplyFloor(row);
   const value = row.getAttribute('data-reply-id');
   const commentId =
     value && /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : undefined;
-  const header = row.children.find((child) => child.matches('.post-header'));
+  const header = row.children.find((child) => hasHtmlClass(child, 'post-header'));
+  const fields: Record<string, HTMLElement | undefined> = {};
+  let hasReplyContent = false,
+    hasDeleteAnchor = false,
+    toFloorHref: string | undefined;
+  const inHeader = (node: HTMLElement) => Boolean(header && hasHtmlAncestor(node.parentNode, (a) => a === header));
+  walkHtmlElements(row, (node, tag) => {
+    const classes = htmlClassTokens(node);
+    if (!hasReplyContent && (tag === 'blockquote' || classes?.includes('retext') || classes?.includes('post-content')))
+      hasReplyContent = true;
+    if (classes) {
+      for (const name of ['floornumber0', 'renick', 'remoney', 'retext'] as const)
+        if (!fields[name] && classes.includes(name)) fields[name] = node;
+      if (!fields.postDate && classes.includes('post-date') && inHeader(node)) fields.postDate = node;
+      if (!fields.retime && classes.includes('retime') && !hasHtmlAncestor(node, isYaohuoReplyContentNode))
+        fields.retime = node;
+    }
+    if (tag !== 'a' || !node.rawAttrs) return;
+    const href = node.getAttribute('href');
+    if (!href) return;
+    if (!hasDeleteAnchor && /book_re_del\.aspx/i.test(href)) hasDeleteAnchor = true;
+    if (href.includes('userinfo')) {
+      if (inHeader(node)) {
+        fields.headerUserLink ??= node;
+        if (!fields.headerNickUserLink && hasHtmlAncestor(node.parentNode, (a) => hasHtmlClass(a, 'user-nick')))
+          fields.headerNickUserLink = node;
+      } else if (!header && !commentId) {
+        if (
+          !fields.renickUserLink &&
+          hasHtmlAncestor(node.parentNode, (a) => hasHtmlClass(a, 'renick')) &&
+          !hasHtmlAncestor(node, isYaohuoReplyContentNode)
+        )
+          fields.renickUserLink = node;
+        if (node.parentNode === row) fields.directUserLink = node;
+      }
+    }
+    if (
+      !toFloorHref &&
+      href.includes('tofloor=') &&
+      hasHtmlAncestor(node.parentNode, (a) => hasHtmlClass(a, 'reother') || hasHtmlClass(a, 'replay-other')) &&
+      !hasHtmlAncestor(node, (a) => nodeTagName(a) === 'blockquote' || hasHtmlClass(a, 'retext'))
+    )
+      toFloorHref = href;
+  });
+  const floor = explicitReplyFloor(row, fields.floornumber0);
   const authorLink =
     header || commentId
-      ? header?.querySelector('.user-nick a[href*="userinfo"]') || header?.querySelector('a[href*="userinfo"]')
-      : row.querySelector(`.renick a[href*="userinfo"]${replyControl}`) ||
-        row.children.filter((link) => link.matches('a[href*="userinfo"]')).at(-1);
-  const author = elementText(authorLink) || elementText(row.querySelector('.renick'));
+      ? fields.headerNickUserLink || fields.headerUserLink
+      : fields.renickUserLink || fields.directUserLink;
+  const author = elementText(authorLink) || elementText(fields.renick);
   const authorId = extractUserIdFromHref(authorLink?.getAttribute('href'));
-  return { row, floor, commentId, header, authorLink, author, authorId };
+  return {
+    row,
+    floor,
+    commentId,
+    header,
+    authorLink,
+    author,
+    authorId,
+    timeElement: fields.postDate ?? fields.retime,
+    remoney: fields.remoney,
+    retext: fields.retext,
+    hasReplyContent,
+    hasDeleteAnchor,
+    toFloorHref
+  };
 }
 
 export function parseYaohuoRepliesDocument(
@@ -1039,10 +1152,10 @@ export function parseYaohuoRepliesDocument(
   const topic = extractTopicParts(url);
   const items = headers.slice(0, limit).map((slot) => {
     // Preserve unnumbered slots while sorting confirmed floors.
-    const { row, floor, commentId, header, authorLink, author, authorId } =
-      slot.floor === undefined ? slot : ordered[nextFloor++];
+    const entry = slot.floor === undefined ? slot : ordered[nextFloor++];
+    const { row, floor, commentId, header, authorLink, author, authorId } = entry;
     const own = Boolean(viewer && header && authorId === viewer.userId && commentId);
-    const serverDeletePath = yaohuoReplyDeletePath(row, floor, url);
+    const serverDeletePath = entry.hasDeleteAnchor ? yaohuoReplyDeletePath(row, floor, url) : '';
     const deletePath =
       serverDeletePath ||
       (own && topic.id && Number(topic.classId) > 0
@@ -1062,15 +1175,14 @@ export function parseYaohuoRepliesDocument(
       Number.isSafeInteger(Number(attachments))
         ? { userId: viewer.userId, ...viewer.fee, attachments: Number(attachments) }
         : undefined;
-    const timeElement = header?.querySelector('.post-date') ?? row.querySelector(`.retime${replyControl}`);
     const createdAt = parseYaohuoDate(
-      timeElement
-        ? elementText(timeElement)
-        : row.querySelector(replyContent)
+      entry.timeElement
+        ? elementText(entry.timeElement)
+        : entry.hasReplyContent
           ? ''
           : yaohuoTrailingTimeText(elementText(row))
     );
-    const contentOnly = yaohuoReplyContentHtml(row, authorLink);
+    const contentOnly = yaohuoReplyContentHtml(row, authorLink, entry.remoney, entry.retext);
     const preparedContent = prepareSanitizedForumContent(contentOnly, {
       baseUrl: url || `${BASE_URL}/bbs/book_re.aspx`,
       role: 'reply',
@@ -1078,7 +1190,7 @@ export function parseYaohuoRepliesDocument(
       transformRoot: normalizeYaohuoStreams,
       afterSanitizeRoot: markYaohuoFaceImages
     });
-    const replyTarget = yaohuoReplyTarget(row, byFloor, url);
+    const replyTarget = entry.toFloorHref ? yaohuoReplyTarget(entry.toFloorHref, byFloor, url) : undefined;
     return {
       author,
       ...(commentId ? { commentId } : {}),

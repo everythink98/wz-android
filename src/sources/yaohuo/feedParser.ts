@@ -5,9 +5,13 @@ import {
   absoluteUrl,
   elementText,
   forumNodeText,
+  hasHtmlAncestor,
+  hasHtmlClass,
+  htmlClassTokens,
   parseHtml,
   textExcerptFromPlainText,
-  toIsoString
+  toIsoString,
+  walkHtmlElements
 } from '@/domain/forum/html';
 import { accessRequirementFromPlainText } from '@/domain/forum/accessRequirements';
 import {
@@ -29,7 +33,6 @@ import {
   yaohuoCount,
   yaohuoDisplayTimeText
 } from './normalization';
-import { ensureYaohuoHtmlLoggedIn } from './sessionParser';
 
 function extractClassIdFromRow(links: readonly HTMLElement[]) {
   for (const item of links) {
@@ -38,12 +41,9 @@ function extractClassIdFromRow(links: readonly HTMLElement[]) {
   }
 }
 
-function yaohuoListTitle(link: HTMLElement, text: string) {
-  const { childNodes } = link;
-  if (childNodes.length === 1 && childNodes[0].nodeType === 3 && !childNodes[0].rawText.includes('<')) return text;
-  const titleRoot = parseHtml(link.innerHTML);
-  const flags = new Set(titleRoot.querySelectorAll('.post-flag'));
-  return forumNodeText(titleRoot, flags).replace(/\s+/g, ' ').trim();
+function yaohuoListTitle(link: HTMLElement, text: string, postFlags: readonly HTMLElement[]) {
+  if (!postFlags.length || (link.childNodes.length === 1 && link.childNodes[0].nodeType === 3)) return text;
+  return forumNodeText(link, new Set(postFlags)).replace(/\s+/g, ' ').trim();
 }
 
 function findTopicLink(links: readonly HTMLElement[]) {
@@ -86,29 +86,42 @@ function parseListItem(
   names: ReadonlyMap<string, string>,
   seen: ReadonlySet<string>
 ): Topic | null {
-  const links = element.querySelectorAll('a[href]');
+  const links: HTMLElement[] = [];
+  const postFlags: HTMLElement[] = [];
+  const rights: HTMLElement[] = [];
+  let counts: HTMLElement | undefined, postTime: HTMLElement | undefined, postAuthor: HTMLElement | undefined;
+  walkHtmlElements(element, (node, tag) => {
+    if (!node.rawAttrs) return;
+    if (tag === 'a' && node.hasAttribute('href')) links.push(node);
+    const classes = htmlClassTokens(node);
+    if (!classes) return;
+    if (classes.includes('post-flag')) postFlags.push(node);
+    if (!counts && classes.includes('post-count')) counts = node;
+    if (!postTime && classes.includes('post-time')) postTime = node;
+    if (classes.includes('right')) rights.push(node);
+    if (!postAuthor && classes.includes('post-author')) postAuthor = node;
+  });
   const topic = findTopicLink(links);
   if (!topic) return null;
   const { link, href, linkText } = topic;
   const { id, classId, url } = extractTopicParts(href);
   if (!id || seen.has(id)) return null;
   const text = elementText(element);
-  const pinned = element
-    .querySelectorAll('.post-flag')
-    .some((badge) => badge.getAttribute('title') === '置顶' || /^(置顶|顶|置)$/.test(elementText(badge)));
-  const title = yaohuoListTitle(link, linkText);
+  const pinned = postFlags.some(
+    (badge) => badge.getAttribute('title') === '置顶' || /^(置顶|顶|置)$/.test(elementText(badge))
+  );
+  const title = yaohuoListTitle(link, linkText, postFlags);
   const resolvedClassId = classId || extractClassIdFromRow(links) || fallbackClassId;
   const metadata = text.replace(linkText, ' ');
   const accessRequirement = accessRequirementFromPlainText(title === linkText ? metadata : text.replace(title, ' '));
-  const counts = element.querySelector('.post-count');
-  const replyCount = listReplyCount(counts?.querySelectorAll('a[href]') ?? links, id);
+  const countLinks = counts ? links.filter((anchor) => hasHtmlAncestor(anchor.parentNode, (a) => a === counts)) : links;
+  const replyCount = listReplyCount(countLinks, id);
   const countText = elementText(counts) || text;
   // Start at the first digit of a run so malformed counts cannot retry every suffix.
   const viewCount = yaohuoCount(countText.match(/阅\s*(\d+)/)?.[1] || countText.match(/(?:^|\D)(\d+)\s*阅/)?.[1]);
-  const postTime = element.querySelector('.post-time');
   let displayTimeText = elementText(postTime);
   if (!displayTimeText) {
-    for (const candidate of element.querySelectorAll('.right')) {
+    for (const candidate of rights) {
       displayTimeText = elementText(candidate);
       if (displayTimeText) break;
     }
@@ -116,7 +129,7 @@ function parseListItem(
   displayTimeText ||= yaohuoDisplayTimeText(metadata);
   const createdAt =
     toIsoString(postTime?.getAttribute('title'), '+08:00') || parseYaohuoDate(displayTimeText || metadata, now);
-  const author = elementText(element.querySelector('.post-author')) || fallbackAuthor(text, title);
+  const author = elementText(postAuthor) || fallbackAuthor(text, title);
   const authorLink = links.find((anchor) => /userinfo|touserid/.test(anchor.getAttribute('href') || ''));
   const authorHref = authorLink?.getAttribute('href') || '';
   const authorId = extractUserIdFromHref(authorHref);
@@ -203,14 +216,6 @@ type YaohuoListPage = YaohuoListQuery & {
 
 type ListFlags = { preserveOrder?: boolean; allowEmpty?: boolean };
 
-export function parseYaohuoListHtml(
-  html: string,
-  options: YaohuoListQuery & ListFlags & { url?: string } = {}
-): FeedResponse {
-  ensureYaohuoHtmlLoggedIn(html, options.url);
-  return parseYaohuoListDocument(parseHtml(html), html, options);
-}
-
 export function parseYaohuoListDocument(
   root: ReturnType<typeof parseHtml>,
   html: string,
@@ -224,10 +229,29 @@ export function parseYaohuoListDocument(
     pageLinks
   }: YaohuoListPage & ListFlags = {}
 ): FeedResponse {
-  let rows = root.querySelectorAll('.listdata, .post-items > li.post-item');
-  if (!rows.length) {
-    rows = root.querySelectorAll('div.line1, div.line2');
-  }
+  const primaryRows: HTMLElement[] = [];
+  const fallbackRows: HTMLElement[] = [];
+  let compactCandidates = 0;
+  walkHtmlElements(root, (node, tag) => {
+    if (!node.rawAttrs) return;
+    const classes = htmlClassTokens(node);
+    if (classes) {
+      if (
+        classes.includes('listdata') ||
+        (tag === 'li' &&
+          classes.includes('post-item') &&
+          node.parentNode &&
+          hasHtmlClass(node.parentNode, 'post-items'))
+      )
+        primaryRows.push(node);
+      else if (tag === 'div' && (classes.includes('line1') || classes.includes('line2'))) fallbackRows.push(node);
+    }
+    if (tag === 'a') {
+      const href = node.getAttribute('href');
+      if (href && (href.includes('/bbs-') || href.includes('book_view'))) compactCandidates++;
+    }
+  });
+  const rows = primaryRows.length ? primaryRows : fallbackRows;
   const seen = new Set<string>();
   const items: Topic[] = [];
   const now = currentYaohuoClock();
@@ -259,7 +283,6 @@ export function parseYaohuoListDocument(
     hasMore: Boolean(nextPage),
     nextPage
   };
-  const compactCandidates = root.querySelectorAll('a[href*="/bbs-"], a[href*="book_view"]').length;
   const candidateCount = Math.max(rows.length, chunks.length, compactCandidates);
   const expectedEmpty =
     candidateCount === 0 &&

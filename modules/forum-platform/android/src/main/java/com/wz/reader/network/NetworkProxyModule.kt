@@ -58,6 +58,10 @@ internal fun readDefaultWebViewUserAgentOnMainThread(
   }
 }
 
+private val WHITESPACE_RUN = Regex("\\s+")
+private val DIRECT_EXECUTOR = Executor(Runnable::run)
+internal val mainLooperHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
+
 internal class DefaultWebViewUserAgentReader {
   private sealed interface CacheState {
     data object Unread : CacheState
@@ -70,23 +74,17 @@ internal class DefaultWebViewUserAgentReader {
     postToMainThread: (Runnable) -> Boolean,
     readUserAgent: () -> String
   ): String {
-    when (val current = state) {
-      is CacheState.Ready -> return current.value
-      CacheState.Unread -> Unit
-    }
+    (state as? CacheState.Ready)?.let { return it.value }
     return readDefaultWebViewUserAgentOnMainThread(isMainThread, postToMainThread, readUserAgent = {
-      when (val current = state) {
-        is CacheState.Ready -> current.value
-        CacheState.Unread -> {
-          val userAgent = try {
-            readUserAgent()
-          } catch (error: AssertionError) {
-            throw IllegalStateException("默认浏览器身份读取失败", error)
-          }
-          userAgent.trim().replace(Regex("\\s+"), " ").also {
-            check(it.isNotEmpty()) { "默认浏览器身份读取失败" }
-            state = CacheState.Ready(it)
-          }
+      (state as? CacheState.Ready)?.value ?: run {
+        val userAgent = try {
+          readUserAgent()
+        } catch (error: AssertionError) {
+          throw IllegalStateException("默认浏览器身份读取失败", error)
+        }
+        userAgent.trim().replace(WHITESPACE_RUN, " ").also {
+          check(it.isNotEmpty()) { "默认浏览器身份读取失败" }
+          state = CacheState.Ready(it)
         }
       }
     })
@@ -98,7 +96,7 @@ private val processDefaultUserAgentReader = DefaultWebViewUserAgentReader()
 internal fun readProcessDefaultWebViewUserAgent(context: Context): String =
   processDefaultUserAgentReader.read(
     isMainThread = Looper.myLooper() == Looper.getMainLooper(),
-    postToMainThread = { action -> Handler(Looper.getMainLooper()).post(action) },
+    postToMainThread = mainLooperHandler::post,
     readUserAgent = { WebSettings.getDefaultUserAgent(context) }
   )
 
@@ -393,10 +391,10 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
   fun readConnectLevelSessionFingerprint(promise: Promise) {
     val fingerprint = runCatching {
       val token = ManagedForumCookies.readHeader("https://connect.linux.do/").orEmpty()
-        .split(';')
+        .splitToSequence(';')
         .map(String::trim)
-        .filter { it.substringBefore('=') == "auth.session-token" }
-        .map { it.substringAfter('=', "").trim() }
+        .filter { it.startsWith("auth.session-token=") }
+        .map { it.substringAfter('=').trim() }
         .filter(String::isNotEmpty)
         .distinct()
         .singleOrNull() ?: return@runCatching null
@@ -405,32 +403,28 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
     promise.resolve(fingerprint)
   }
 
-  @ReactMethod
-  fun readManagedCookieHeader(exactUrl: String, promise: Promise) {
-    try {
-      if (!ManagedForumCookies.supports(exactUrl)) {
-        promise.resolve(Arguments.createMap().apply {
-          putString("status", "unsupported")
-        })
-        return
-      }
-      promise.resolve(Arguments.createMap().apply {
-        putString("status", "ok")
-        putString("header", ManagedForumCookies.readHeader(exactUrl).orEmpty())
-      })
-    } catch (error: Exception) {
-      promise.reject("cookie_read_failed", "无法读取当前 WebView Cookie", error)
-    }
+  private inline fun resolveCatching(promise: Promise, code: String, message: String, action: () -> Any?) {
+    try { promise.resolve(action()) } catch (error: Exception) { promise.reject(code, message, error) }
   }
+
+  @ReactMethod
+  fun readManagedCookieHeader(exactUrl: String, promise: Promise) =
+    resolveCatching(promise, "cookie_read_failed", "无法读取当前 WebView Cookie") {
+      Arguments.createMap().apply {
+        if (!ManagedForumCookies.supports(exactUrl)) putString("status", "unsupported")
+        else {
+          putString("status", "ok")
+          putString("header", ManagedForumCookies.readHeader(exactUrl).orEmpty())
+        }
+      }
+    }
 
   @ReactMethod
   fun recoverForumReadChannel(source: String, expectedGeneration: Double, traceIdentity: String, promise: Promise) {
     runOnWorker(promise, "forum_read_channel_recovery_failed") {
       try {
         val result = NetworkProxyRuntime.recoverForumReadChannel(
-          source,
-          requireReadNetworkGeneration(expectedGeneration),
-          traceIdentity
+          source, requireReadNetworkGeneration(expectedGeneration), traceIdentity
         )
         promise.resolve(Arguments.createMap().apply {
           putBoolean("ok", true)
@@ -447,17 +441,14 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
   }
 
   @ReactMethod
-  fun retainReadNetworkGeneration(generation: Double, promise: Promise) {
-    try {
+  fun retainReadNetworkGeneration(generation: Double, promise: Promise) =
+    resolveCatching(promise, "read_network_generation_retain_failed", "无法保留读取网络运行时") {
       val lease = NetworkProxyRuntime.retainReadNetworkGeneration(requireReadNetworkGeneration(generation))
-      promise.resolve(Arguments.createMap().apply {
+      Arguments.createMap().apply {
         putBoolean("retained", lease.retained)
         putDouble("generation", lease.generation.toDouble())
-      })
-    } catch (error: Exception) {
-      promise.reject("read_network_generation_retain_failed", "无法保留读取网络运行时", error)
+      }
     }
-  }
 
   @ReactMethod
   fun acknowledgeReadNetworkRuntimeApply(
@@ -465,35 +456,24 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
     previousGeneration: Double,
     generation: Double,
     promise: Promise
-  ) {
-    try {
-      promise.resolve(
-        NetworkProxyRuntime.acknowledgeReadNetworkRuntimeApply(
-          traceIdentity,
-          requireReadNetworkGeneration(previousGeneration),
-          requireReadNetworkGeneration(generation)
-        )
-      )
-    } catch (error: Exception) {
-      promise.reject("read_network_runtime_apply_ack_failed", "无法确认读取网络运行时状态发布", error)
-    }
+  ) = resolveCatching(promise, "read_network_runtime_apply_ack_failed", "无法确认读取网络运行时状态发布") {
+    NetworkProxyRuntime.acknowledgeReadNetworkRuntimeApply(
+      traceIdentity, requireReadNetworkGeneration(previousGeneration), requireReadNetworkGeneration(generation)
+    )
   }
 
   @ReactMethod
-  fun releaseReadNetworkGeneration(generation: Double, promise: Promise) {
-    try {
-      promise.resolve(NetworkProxyRuntime.releaseReadNetworkGeneration(requireReadNetworkGeneration(generation)))
-    } catch (error: Exception) {
-      promise.reject("read_network_generation_release_failed", "无法释放读取网络运行时", error)
+  fun releaseReadNetworkGeneration(generation: Double, promise: Promise) =
+    resolveCatching(promise, "read_network_generation_release_failed", "无法释放读取网络运行时") {
+      NetworkProxyRuntime.releaseReadNetworkGeneration(requireReadNetworkGeneration(generation))
     }
-  }
 
   @ReactMethod
   fun getSystemNetworkType(promise: Promise) {
-    try {
+    val type = try {
       val network = connectivity.activeNetwork
       val caps = network?.let(connectivity::getNetworkCapabilities)
-      promise.resolve(when {
+      when {
         network == null -> "offline"
         caps == null -> "unknown"
         caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "vpn"
@@ -501,39 +481,35 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
         caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
         caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
         else -> "unknown"
-      })
-    } catch (_: SecurityException) {
-      promise.resolve("unknown")
-    }
+      }
+    } catch (_: SecurityException) { "unknown" }
+    promise.resolve(type)
   }
 
   @ReactMethod
-  fun readNetworkDiagnosticEvents(promise: Promise) {
-    try {
-      val events = Arguments.createArray()
-      NetworkProxyRuntime.readNetworkDiagnosticEvents().forEach { event ->
-        events.pushMap(Arguments.createMap().apply {
-          putDouble("timeMs", event.timeMs.toDouble())
-          event.fields.forEach { (key, value) ->
-            when (value) {
-              is Boolean -> putBoolean(key, value)
-              is Number -> putDouble(key, value.toDouble())
-              is String -> putString(key, value)
+  fun readNetworkDiagnosticEvents(promise: Promise) =
+    resolveCatching(promise, "network_diagnostics_read_failed", "无法读取原生网络诊断") {
+      Arguments.createArray().apply {
+        NetworkProxyRuntime.readNetworkDiagnosticEvents().forEach { event ->
+          pushMap(Arguments.createMap().apply {
+            putDouble("timeMs", event.timeMs.toDouble())
+            event.fields.forEach { (key, value) ->
+              when (value) {
+                is Boolean -> putBoolean(key, value)
+                is Number -> putDouble(key, value.toDouble())
+                is String -> putString(key, value)
+              }
             }
-          }
-        })
+          })
+        }
       }
-      promise.resolve(events)
-    } catch (error: Exception) {
-      promise.reject("network_diagnostics_read_failed", "无法读取原生网络诊断", error)
     }
-  }
 
   @ReactMethod
   fun setLinuxDoCookieResponseBarrier(blocked: Boolean, reason: String, diagnostics: ReadableMap, promise: Promise) {
     runOnWorker(promise, "cookie_barrier_failed") {
       try {
-        LinuxDoCookieResponses.store.setBarrier(blocked, reason, diagnostics.toHashMap().filterValues { it != null }.mapValues { it.value!! })
+        LinuxDoCookieResponses.store.setBarrier(blocked, reason, diagnostics.toNonNullMap())
         promise.resolve(null)
       } catch (_: Exception) {
         promise.reject("cookie_barrier_failed", "登录会话交接未完成，请重试")
@@ -551,11 +527,15 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
   fun clearManagedLoginCookies(source: String, diagnostics: ReadableMap, promise: Promise) {
     runOnWorker(promise, "cookie_clear_failed") {
       try {
-        promise.resolve(ManagedForumCookies.clearLoginCookies(source, diagnostics.toHashMap().filterValues { it != null }.mapValues { it.value!! }))
+        promise.resolve(ManagedForumCookies.clearLoginCookies(source, diagnostics.toNonNullMap()))
       } catch (error: Exception) {
         promise.reject("cookie_clear_failed", "无法清除登录 Cookie", error)
       }
     }
+  }
+
+  private fun ReadableMap.toNonNullMap(): Map<String, Any> = buildMap {
+    toHashMap().forEach { (key, value) -> if (value != null) put(key, value) }
   }
 
   @ReactMethod(isBlockingSynchronousMethod = true)
@@ -571,15 +551,9 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
     val port = if (profile.hasKey("port")) profile.getDouble("port").toInt() else 0
     val username = if (profile.hasKey("username")) profile.getString("username")?.trim() else null
     val password = if (profile.hasKey("password")) profile.getString("password") else null
-    if (protocol != "http" && protocol != "socks5") {
-      throw IllegalArgumentException("代理类型不正确")
-    }
-    if (host.isBlank()) {
-      throw IllegalArgumentException("服务器不能为空")
-    }
-    if (port < 1 || port > 65535) {
-      throw IllegalArgumentException("端口必须是 1-65535")
-    }
+    require(protocol == "http" || protocol == "socks5") { "代理类型不正确" }
+    require(host.isNotBlank()) { "服务器不能为空" }
+    require(port in 1..65535) { "端口必须是 1-65535" }
     val connectionHost = if (host.any { it.code > 127 }) {
       requireNotNull(normalizeProxyDnsName(host)) { "服务器域名无效" }
     } else host
@@ -592,23 +566,14 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
     }
     webViewProxyOperations.run {
       proxyServers.requireCurrent(owner)
-      awaitWebViewProxySet(port)
-    }
-  }
-
-  private fun awaitWebViewProxySet(port: Int) {
-    awaitWebViewProxyOperation(
-      "WebView 代理设置超时",
-      onTimeoutOrLateCompletion = ::restoreWebViewProxyFromRuntime
-    ) { complete ->
-      ProxyController.getInstance().setProxyOverride(webViewProxyConfig(port), { runnable -> runnable.run() }) {
-        complete()
+      awaitWebViewProxyOperation("WebView 代理设置超时", onTimeoutOrLateCompletion = ::restoreWebViewProxyFromRuntime) { complete ->
+        ProxyController.getInstance().setProxyOverride(webViewProxyConfig(port), DIRECT_EXECUTOR, complete)
       }
     }
   }
 
   private fun webViewProxyConfig(port: Int) = ProxyConfig.Builder()
-    .addProxyRule("http://127.0.0.1:" + port)
+    .addProxyRule("http://127.0.0.1:$port")
     .addBypassRule("localhost")
     .addBypassRule("*.localhost")
     .addBypassRule("127.*")
@@ -618,22 +583,11 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
     .build()
 
   private fun clearWebViewProxy() {
-    if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-      return
-    }
+    if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) return
     webViewProxyOperations.run {
       proxyServers.requireCurrent(owner)
-      awaitWebViewProxyClear()
-    }
-  }
-
-  private fun awaitWebViewProxyClear() {
-    awaitWebViewProxyOperation(
-      "WebView 代理清除超时",
-      onTimeoutOrLateCompletion = ::restoreWebViewProxyFromRuntime
-    ) { complete ->
-      ProxyController.getInstance().clearProxyOverride({ runnable -> runnable.run() }) {
-        complete()
+      awaitWebViewProxyOperation("WebView 代理清除超时", onTimeoutOrLateCompletion = ::restoreWebViewProxyFromRuntime) { complete ->
+        ProxyController.getInstance().clearProxyOverride(DIRECT_EXECUTOR, complete)
       }
     }
   }
@@ -642,35 +596,20 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
     proxyServers.markWebViewUnconfirmed()
     try {
       webViewProxyRestoreExecutor.execute {
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-          return@execute
-        }
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) return@execute
         try {
           webViewProxyOperations.run {
             val generation = proxyServers.generation()
             val port = NetworkProxyRuntime.currentLocalProxyPort()
-            if (port == null) {
-              awaitWebViewProxyOperation(
-                "WebView 代理恢复超时",
-                onLateCompletion = {
-                  restoreWebViewProxyIfStateChanged(proxyServers, generation, ::restoreWebViewProxyFromRuntime)
-                }
-              ) { complete ->
-                ProxyController.getInstance().clearProxyOverride({ runnable -> runnable.run() }) {
-                  complete()
-                }
+            awaitWebViewProxyOperation(
+              "WebView 代理恢复超时",
+              onLateCompletion = {
+                restoreWebViewProxyIfStateChanged(proxyServers, generation, ::restoreWebViewProxyFromRuntime)
               }
-            } else {
-              awaitWebViewProxyOperation(
-                "WebView 代理恢复超时",
-                onLateCompletion = {
-                  restoreWebViewProxyIfStateChanged(proxyServers, generation, ::restoreWebViewProxyFromRuntime)
-                }
-              ) { complete ->
-                ProxyController.getInstance().setProxyOverride(webViewProxyConfig(port), { runnable -> runnable.run() }) {
-                  complete()
-                }
-              }
+            ) { complete ->
+              val controller = ProxyController.getInstance()
+              if (port == null) controller.clearProxyOverride(DIRECT_EXECUTOR, complete)
+              else controller.setProxyOverride(webViewProxyConfig(port), DIRECT_EXECUTOR, complete)
             }
           }
         } catch (_: Exception) {
@@ -682,9 +621,7 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
 
   private fun statusMap(ok: Boolean, port: Int?) = Arguments.createMap().apply {
     putBoolean("ok", ok)
-    if (port != null) {
-      putDouble("port", port.toDouble())
-    }
+    if (port != null) putDouble("port", port.toDouble())
   }
 
   private fun beginTransition() {

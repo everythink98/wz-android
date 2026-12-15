@@ -8,25 +8,13 @@ import {
   type ComponentProps,
   type ReactNode
 } from 'react';
-import { Platform, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { Platform, Pressable, Text, View, useWindowDimensions } from 'react-native';
 import { useMappingHelper } from '@shopify/flash-list';
 import { Eye, MessageCircle, Pin } from 'lucide-react-native';
 import type { SearchTopic, Topic } from '@/domain/forum/models';
 import { forumAccessRequirementText, sourceLabel, topicListDisplayTimeText } from '@/domain/forum/presentation';
 import { highlightTextParts } from '@/ui/text/highlight';
-import {
-  createReaderFontSizer,
-  createUiTypography,
-  readerRadii,
-  type ReaderStyleSettings,
-  sourceBadgeColorStyle,
-  topicTagColorStyles,
-  alphaColor,
-  fontFamilyValue,
-  topicListSpacing,
-  type ReaderTheme,
-  textSizeStyle
-} from '@/ui/theme/tokens';
+import { sourceBadgeColorStyle, topicTagColorStyles, type ReaderTheme } from '@/ui/theme/tokens';
 import {
   selectTopicListItemState,
   type TopicListItemState,
@@ -37,13 +25,10 @@ import { ContentLoadingPlaceholder, SkeletonBlock } from '@/ui/controls/ContentL
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { topicKey } from '@/domain/reader/readerData';
 import { NativeListIcon } from '@/ui/list/NativeListIcon';
+import { TOPIC_CARD_AVATAR_SIZE, UNREAD_DOT_SIZE, createTopicCardStyles } from './topicCardStyles';
 
 const TOPIC_CARD_TAG_LIMIT = 3;
 const TOPIC_OPEN_GUARD_MS = 500;
-const TOPIC_CARD_INSET = 16;
-const TOPIC_CARD_AVATAR_SIZE = 24;
-const UNREAD_DOT_SIZE = 6;
-
 type TopicCardProps = {
   carouselLayout?: ReturnType<typeof useTopicCarouselCardLayout>;
   highlightQuery?: string;
@@ -130,8 +115,8 @@ function UnreadTopicTitle({
   dotStyle
 }: {
   title: HighlightedTextProps;
-  typography: ReturnType<typeof createStyles>['cardTitle'];
-  dotStyle: ReturnType<typeof createStyles>['unreadDot'];
+  typography: ReturnType<typeof createTopicCardStyles>['cardTitle'];
+  dotStyle: ReturnType<typeof createTopicCardStyles>['unreadDot'];
 }) {
   const { fontScale } = useWindowDimensions();
   const [firstLine, setFirstLine] = useState<FirstLineCenter>();
@@ -182,7 +167,7 @@ export function TopicCard({
   testID,
   onOpenTopic
 }: TopicCardProps) {
-  const { settings, styles, theme } = useReaderThemeStyles(createStyles);
+  const { settings, styles, theme } = useReaderThemeStyles(createTopicCardStyles);
   const { getMappingKey } = useMappingHelper();
   const lastOpen = useRef<{ key: string; at: number } | null>(null);
   const openTopicPress = useCallback(() => {
@@ -408,12 +393,12 @@ export const TopicListCard = memo(function TopicListCard({
 });
 
 export function TopicListSeparator() {
-  const { styles } = useReaderThemeStyles(createStyles);
+  const { styles } = useReaderThemeStyles(createTopicCardStyles);
   return <View testID="topic-list-separator" style={styles.topicListSeparator} />;
 }
 
 export function useTopicCarouselCardLayout() {
-  const { styles } = useReaderThemeStyles(createStyles);
+  const { styles } = useReaderThemeStyles(createTopicCardStyles);
   const { fontScale } = useWindowDimensions();
   return useMemo(() => {
     const { paddingTop, paddingBottom } = styles.topicCardCarouselInsets;
@@ -446,7 +431,7 @@ export function TopicListPlaceholder({
   label: string;
   fillHeight?: number;
 }) {
-  const { styles } = useReaderThemeStyles(createStyles);
+  const { styles } = useReaderThemeStyles(createTopicCardStyles);
   const rowHeight =
     styles.topicCardPressable.paddingTop +
     styles.topicCardPressable.paddingBottom +
@@ -472,19 +457,19 @@ export function TopicListPlaceholder({
               />
             </View>
             <View style={styles.topicMetadata}>
-              <SkeletonBlock style={[styles.placeholderTag, { width: 42 }]} />
-              <SkeletonBlock style={[styles.placeholderTag, { width: 58 }]} />
-              <SkeletonBlock style={[styles.placeholderTag, { width: 36 }]} />
+              <SkeletonBlock style={[styles.placeholderTag, styles.placeholderTagFirst]} />
+              <SkeletonBlock style={[styles.placeholderTag, styles.placeholderTagSecond]} />
+              <SkeletonBlock style={[styles.placeholderTag, styles.placeholderTagThird]} />
             </View>
             <View style={styles.topicFooterRow}>
               <View style={styles.topicAuthorChip}>
                 <SkeletonBlock style={styles.placeholderAvatar} />
-                <SkeletonBlock style={[styles.placeholderByline, { width: '40%' }]} />
-                <SkeletonBlock style={[styles.placeholderByline, { width: '20%' }]} />
+                <SkeletonBlock style={[styles.placeholderByline, styles.placeholderAuthor]} />
+                <SkeletonBlock style={[styles.placeholderByline, styles.placeholderTime]} />
               </View>
               <View style={styles.topicStatGroup}>
-                <SkeletonBlock style={[styles.placeholderByline, { width: 30 }]} />
-                <SkeletonBlock style={[styles.placeholderByline, { width: 30 }]} />
+                <SkeletonBlock style={[styles.placeholderByline, styles.placeholderStat]} />
+                <SkeletonBlock style={[styles.placeholderByline, styles.placeholderStat]} />
               </View>
             </View>
           </View>
@@ -492,172 +477,4 @@ export function TopicListPlaceholder({
       ))}
     </ContentLoadingPlaceholder>
   );
-}
-
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const { size: fontSize, text } = createUiTypography(settings);
-  const badgeText = text(theme.muted, 11, 16);
-  const statText = text(theme.muted, 12, 17);
-  const readingFontFamily = fontFamilyValue(settings.fontFamily);
-  const readingFontSize = createReaderFontSizer(settings);
-  const { padding: densityPadding, gap: densityGap } = topicListSpacing[settings.listDensity];
-  return StyleSheet.create({
-    topicListSeparator: { height: StyleSheet.hairlineWidth, backgroundColor: theme.line },
-    placeholderTitleSlot: { height: readingFontSize(23), justifyContent: 'center' },
-    placeholderTitle: { height: readingFontSize(14) },
-    placeholderTag: { height: fontSize(16) },
-    placeholderAvatar: {
-      width: TOPIC_CARD_AVATAR_SIZE,
-      height: TOPIC_CARD_AVATAR_SIZE,
-      borderRadius: TOPIC_CARD_AVATAR_SIZE / 2
-    },
-    placeholderByline: { height: fontSize(9), flexShrink: 1 },
-    topicRowShell: { position: 'relative', overflow: 'hidden', width: '100%' },
-    topicRowSurface: { backgroundColor: theme.surface },
-    topicCardPressable: {
-      gap: densityGap,
-      paddingHorizontal: TOPIC_CARD_INSET,
-      paddingTop: densityPadding + 2,
-      paddingBottom: densityPadding
-    },
-    topicCardCarouselInsets: { paddingTop: densityPadding - 4, paddingBottom: densityPadding - 8 },
-    topicCardAboveAction: { paddingBottom: 0 },
-    topicMetadata: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      flexWrap: 'wrap',
-      columnGap: 8,
-      rowGap: 4
-    },
-    topicCarouselMetadataItem: { flexShrink: 1 },
-    topicSourceBadge: {
-      ...badgeText,
-      maxWidth: '100%',
-      overflow: 'hidden',
-      color: theme.ink,
-      fontWeight: '600'
-    },
-    topicPinnedBadge: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 4,
-      paddingHorizontal: 6,
-      paddingVertical: 2,
-      borderRadius: readerRadii.badge,
-      backgroundColor: alphaColor(theme.primary, theme.dark ? 0.16 : 0.08)
-    },
-    topicPinnedLabel: { color: theme.dark ? theme.primary : theme.primaryStrong },
-    topicCategoryBadge: {
-      ...badgeText,
-      maxWidth: '100%',
-      overflow: 'hidden',
-      fontWeight: '500'
-    },
-    timeText: {
-      ...statText,
-      flexShrink: 0,
-      maxWidth: '65%',
-      fontVariant: ['tabular-nums']
-    },
-    cardTitle: {
-      color: theme.ink,
-      fontFamily: readingFontFamily,
-      fontSize: readingFontSize(16),
-      fontWeight: '600',
-      includeFontPadding: false,
-      lineHeight: readingFontSize(23)
-    },
-    cardTitleRead: { color: theme.muted },
-    unreadDot: {
-      position: 'absolute',
-      start: -(TOPIC_CARD_INSET + UNREAD_DOT_SIZE) / 2,
-      width: UNREAD_DOT_SIZE,
-      height: UNREAD_DOT_SIZE,
-      borderRadius: UNREAD_DOT_SIZE / 2,
-      backgroundColor: theme.primary
-    },
-    excerpt: {
-      color: theme.muted,
-      fontFamily: readingFontFamily,
-      ...textSizeStyle(readingFontSize(13), readingFontSize(19))
-    },
-    highlightText: { color: theme.dark ? theme.primary : theme.primaryStrong, fontWeight: '700' },
-    topicAccessBadge: {
-      ...badgeText,
-      maxWidth: '100%',
-      overflow: 'hidden',
-      color: theme.danger,
-      fontWeight: '600',
-      backgroundColor: alphaColor(theme.danger, theme.dark ? 0.16 : 0.08),
-      borderColor: alphaColor(theme.danger, 0.34),
-      borderRadius: readerRadii.badge,
-      borderWidth: StyleSheet.hairlineWidth,
-      paddingHorizontal: 8,
-      paddingVertical: 3,
-      textAlignVertical: 'center'
-    },
-    topicFooterRow: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      flexWrap: 'wrap',
-      justifyContent: 'space-between',
-      columnGap: 10,
-      rowGap: 5
-    },
-    topicFooterActionRow: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      gap: 8,
-      marginTop: densityGap,
-      paddingHorizontal: TOPIC_CARD_INSET,
-      paddingBottom: densityPadding
-    },
-    topicFooterPressable: { flex: 1, minWidth: 0, alignSelf: 'stretch', justifyContent: 'center' },
-    topicAuthorChip: {
-      // Keep space for the avatar and a short byline before moving the entire stats row below it.
-      flexBasis: 76,
-      flexGrow: 1,
-      flexShrink: 1,
-      minWidth: 0,
-      alignItems: 'center',
-      flexDirection: 'row',
-      gap: 7
-    },
-    topicAuthorTextGroup: { flex: 1, minWidth: 0, gap: 2 },
-    topicByline: { alignItems: 'baseline', flexDirection: 'row', gap: 8 },
-    topicAuthorName: {
-      ...text(theme.muted, 13, 18),
-      flexShrink: 1,
-      minWidth: 0,
-      fontWeight: '500'
-    },
-    topicDuplicateSources: statText,
-    topicStatGroup: {
-      flexShrink: 0,
-      maxWidth: '100%',
-      marginLeft: 'auto',
-      alignItems: 'center',
-      flexDirection: 'row',
-      gap: 10
-    },
-    topicCarouselStats: { maxWidth: '65%' },
-    topicStatItem: { flexShrink: 1, minWidth: 0, alignItems: 'center', flexDirection: 'row', gap: 4 },
-    topicStatIcon: { width: 14, height: 14 },
-    topicStatText: {
-      ...statText,
-      flexShrink: 1,
-      fontWeight: '400',
-      fontVariant: ['tabular-nums']
-    },
-    topicTagPill: {
-      maxWidth: '100%',
-      alignItems: 'center',
-      borderRadius: readerRadii.badge,
-      justifyContent: 'center',
-      paddingHorizontal: 7,
-      paddingVertical: 2
-    },
-    topicTagText: { ...badgeText, fontWeight: '500', textAlignVertical: 'center' },
-    topicTagMoreText: { ...badgeText, fontWeight: '600', textAlignVertical: 'center' }
-  });
 }

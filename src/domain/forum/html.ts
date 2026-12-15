@@ -141,6 +141,7 @@ export function decodeHtmlEntities(value: unknown) {
 
 interface HtmlAttributeReadableNode {
   attributes?: Record<string, string | undefined>;
+  rawAttrs?: unknown;
   rawAttributes?: Record<string, string | null | undefined>;
   getAttribute?: (name: string) => string | undefined;
 }
@@ -154,22 +155,29 @@ export function htmlElementAttribute(
   name: string
 ): string | undefined {
   if (!node) return undefined;
+  if (node.rawAttrs === '') return undefined;
   const target = name.toLowerCase();
-  if (node.rawAttributes) {
-    for (const [key, rawValue] of Object.entries(node.rawAttributes)) {
-      if (key.toLowerCase() === target) {
+  const rawAttributes = node.rawAttributes;
+  if (rawAttributes) {
+    for (const key in rawAttributes) {
+      if (!Object.prototype.hasOwnProperty.call(rawAttributes, key)) continue;
+      if (key === target || key.toLowerCase() === target) {
+        const rawValue = rawAttributes[key];
         return rawValue === null || rawValue === undefined ? '' : decodeHtmlAttribute(rawValue);
       }
     }
     return undefined;
   }
-  if (node.attributes) {
-    if (Object.prototype.hasOwnProperty.call(node.attributes, name)) {
-      const value = node.attributes[name];
+  const attributes = node.attributes;
+  if (attributes) {
+    if (Object.prototype.hasOwnProperty.call(attributes, name)) {
+      const value = attributes[name];
       return value === undefined ? undefined : String(value);
     }
-    for (const [key, value] of Object.entries(node.attributes)) {
-      if (key.toLowerCase() === target) {
+    for (const key in attributes) {
+      if (!Object.prototype.hasOwnProperty.call(attributes, key)) continue;
+      if (key === target || key.toLowerCase() === target) {
+        const value = attributes[key];
         return value === undefined ? undefined : String(value);
       }
     }
@@ -181,11 +189,15 @@ export function htmlElementAttributes(
   node: HtmlAttributeReadableNode | null | undefined
 ): Record<string, string | undefined> {
   if (!node) return {};
-  if (node.rawAttributes) {
+  if (node.rawAttrs === '') return {};
+  const rawAttributes = node.rawAttributes;
+  if (rawAttributes) {
     const result: Record<string, string | undefined> = {};
-    for (const [key, rawValue] of Object.entries(node.rawAttributes)) {
+    for (const key in rawAttributes) {
+      if (!Object.prototype.hasOwnProperty.call(rawAttributes, key)) continue;
       const lower = key.toLowerCase();
       if (!(lower in result)) {
+        const rawValue = rawAttributes[key];
         result[lower] = rawValue === null || rawValue === undefined ? '' : decodeHtmlAttribute(rawValue);
       }
     }
@@ -202,7 +214,8 @@ export function setHtmlElementAttribute(
   if (!node) return;
   const stringValue = String(value);
   if (typeof node.setAttribute === 'function') {
-    node.setAttribute(name, node.rawAttributes ? escapeHtmlAttribute(stringValue) : stringValue);
+    const usesRawAttributes = node.rawAttrs !== undefined || Boolean(node.rawAttributes);
+    node.setAttribute(name, usesRawAttributes ? escapeHtmlAttribute(stringValue) : stringValue);
     return;
   }
   if (node.attributes) {
@@ -412,6 +425,10 @@ export function createClosestElementLookup(selector: string | Iterable<HTMLEleme
   };
 }
 
+export function closestInPage(root: HTMLElement, selector: string) {
+  return createClosestElementLookup(root.parentNode ? selector : root.querySelectorAll(selector));
+}
+
 // Reuse the node's native parser options without copying or replacing its existing siblings.
 export function forumElementReplacementNodes(node: HTMLElement, html: string): Node[] {
   const previous = node.childNodes;
@@ -491,16 +508,26 @@ export function transformForumDescendants(root: HTMLElement, transform: (node: H
   changes.applyAll();
 }
 
+const RENDERABLE_MEDIA_TAGS = new Set([
+  'img',
+  'iframe',
+  'audio',
+  'video',
+  FORUM_AUDIO_TAG,
+  FORUM_VIDEO_TAG,
+  FORUM_VIDEO_STICKER_TAG,
+  FORUM_LINK_CARD_TAG,
+  FORUM_TERMINAL_REPORT_TAG
+]);
+
 export function hasRenderableHtmlContent(value: unknown, parsedRoot?: ReturnType<typeof parseHtml>) {
-  if (parsedRoot ? elementText(parsedRoot) : textContentFromHtml(value)) {
-    return true;
-  }
+  if (parsedRoot ? elementText(parsedRoot) : textContentFromHtml(value)) return true;
   try {
-    return Boolean(
-      (parsedRoot || parseHtml(value)).querySelector(
-        `img, iframe, audio, video, ${FORUM_AUDIO_TAG}, ${FORUM_VIDEO_TAG}, ${FORUM_VIDEO_STICKER_TAG}, ${FORUM_LINK_CARD_TAG}, ${FORUM_TERMINAL_REPORT_TAG}`
-      )
-    );
+    let found = false;
+    walkHtmlElements(parsedRoot || parseHtml(value), (_node, tag) => {
+      if (RENDERABLE_MEDIA_TAGS.has(tag)) return ((found = true), 'stop');
+    });
+    return found;
   } catch {
     return new RegExp(
       `<(?:img|iframe|audio|video|${FORUM_AUDIO_TAG}|${FORUM_VIDEO_TAG}|${FORUM_VIDEO_STICKER_TAG}|${FORUM_LINK_CARD_TAG}|${FORUM_TERMINAL_REPORT_TAG})\\b`,
@@ -678,4 +705,40 @@ export function createForumTextIndex(root?: HTMLElement, excludedElements?: Read
 export function nodeTagName(node: unknown) {
   const record = node as { rawTagName?: unknown; tagName?: unknown };
   return String(record.rawTagName || record.tagName || '').toLowerCase();
+}
+
+// Match the previous selectors on decoded attributes, including &nbsp;.
+const HTML_CLASS_SEPARATOR = /\s+/;
+
+export function htmlClassTokens(node: HTMLElement): string[] | null {
+  if (!node.rawAttrs) return null;
+  const className = node.getAttribute('class');
+  return className ? className.split(HTML_CLASS_SEPARATOR) : null;
+}
+
+export function hasHtmlClass(node: HTMLElement, name: string) {
+  if (!node.rawAttrs) return false;
+  const className = node.getAttribute('class');
+  return Boolean(className && className.includes(name) && className.split(HTML_CLASS_SEPARATOR).includes(name));
+}
+
+export function hasHtmlAncestor(node: HTMLElement | null | undefined, predicate: (current: HTMLElement) => boolean) {
+  for (let current = node ?? null; current; current = current.parentNode) if (predicate(current)) return true;
+  return false;
+}
+
+export function walkHtmlElements(
+  root: HTMLElement,
+  visit: (node: HTMLElement, tag: string) => boolean | 'stop' | void
+) {
+  const stack: Node[] = [];
+  for (let index = root.childNodes.length - 1; index >= 0; index--) stack.push(root.childNodes[index]);
+  while (stack.length) {
+    const node = stack.pop();
+    if (!(node instanceof HTMLElement)) continue;
+    const outcome = visit(node, nodeTagName(node));
+    if (outcome === 'stop') return;
+    if (outcome === false) continue;
+    for (let index = node.childNodes.length - 1; index >= 0; index--) stack.push(node.childNodes[index]);
+  }
 }

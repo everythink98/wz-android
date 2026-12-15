@@ -5,7 +5,6 @@ import { Button, Text, View } from 'react-native';
 import { useQueryClient } from '@tanstack/react-query';
 import type { Reply, TopicDetail } from '@/domain/forum/models';
 import type { SessionSite } from '@/domain/session/siteSessionState';
-import { createSiteSessionStates } from '@/domain/session/siteSessionState';
 import {
   ensureWritableSessionTicket,
   validateWritableSessionTicket,
@@ -19,7 +18,8 @@ import { useTopicActionsController } from '@/features/topic/actions/useTopicActi
 import { ReplyComposerSheet } from '@/features/topic/components/ReplyComposerSheet';
 import { createTopicStyles } from '@/features/topic/styles';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { projectTestAccountSessions, testAccountUser } from '../helpers/accountSessions';
+import { projectTestAccountSessions, testAccountUser, createSiteSessionStates } from '../helpers/accountSessions';
+import { jsonResponse } from '../helpers/jsonResponse';
 import { mockUploadReceipt, mockYaohuoUploadCapability } from '../helpers/uploadReceipt';
 
 export type ComposerOutcome = 'success' | 'network-error' | 'rejected' | 'unconfirmed' | 'refresh-error';
@@ -105,7 +105,7 @@ export function createComposerTransport(
         transport.uploads++;
         transport.onChange();
         return mockUploadReceipt(
-          Response.json(
+          jsonResponse(
             url.href === 'https://aapi.helioho.st/upload.php'
               ? { code: 200, data: { url: 'https://example.invalid/composer-proof.png' } }
               : { url: 'https://example.invalid/composer-proof.png' }
@@ -120,7 +120,7 @@ export function createComposerTransport(
         if (topic) {
           prepareRequestToSend(init);
           const id = Number(topic[1]);
-          return Response.json({
+          return jsonResponse({
             id,
             archetype: 'regular',
             details: { can_create_post: true },

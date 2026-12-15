@@ -3,9 +3,11 @@ import type { Category, NodeSeekFeedFilter, Topic } from '@/domain/forum/models'
 import type { NodeSeekSearchFilter } from '@/domain/forum/searchFilters';
 import {
   absoluteUrl,
+  closestInPage,
   createClosestElementLookup,
   elementText,
   forumNodeText,
+  hasHtmlClass,
   isRecord,
   textExcerptFromPlainText,
   toIsoString
@@ -33,10 +35,12 @@ function counterText(element: HTMLElement | null) {
 
 const secondaryLists = 'aside, nav, footer, #topic-carousel, .topic-carousel-wrapper, .topic-carousel-panel';
 
-function listLookups() {
+function listLookups(root?: HTMLElement) {
+  const lists = root?.querySelectorAll('.post-list') ?? [];
   return {
-    nearestList: createClosestElementLookup('.post-list'),
-    secondary: createClosestElementLookup(secondaryLists)
+    lists,
+    nearestList: createClosestElementLookup(root && !root.parentNode ? lists : '.post-list'),
+    secondary: root ? closestInPage(root, secondaryLists) : createClosestElementLookup(secondaryLists)
   };
 }
 
@@ -146,18 +150,21 @@ function renderedTopicLink(row: HTMLElement, { nearestList, secondary }: ReturnT
 }
 
 export function nodeSeekListRows({ root }: NodeSeekPageDocument) {
-  const { nearestList, secondary } = listLookups();
+  return collectRows(root, listLookups(root));
+}
+
+function collectRows(root: HTMLElement, { lists: allLists, nearestList, secondary }: ReturnType<typeof listLookups>) {
   const rows: HTMLElement[] = [];
   function appendChildRows(parent: HTMLElement) {
-    for (const item of parent.children) if (!item.matches(secondaryLists)) rows.push(item);
+    for (const item of parent.children) if (secondary(item) !== item) rows.push(item);
   }
-  const lists = root.querySelectorAll('.post-list').filter((list) => !secondary(list));
+  const lists = allLists.filter((list) => !secondary(list));
   if (lists.length) {
     for (const list of lists) {
       for (const row of list.children) {
-        if (row.matches(secondaryLists) || row.matches('.post-list')) continue;
-        if (row.matches('.post-list-item')) rows.push(row);
-        else if (row.matches('ul, ol')) appendChildRows(row);
+        if (secondary(row) === row || nearestList(row) === row) continue;
+        if (hasHtmlClass(row, 'post-list-item')) rows.push(row);
+        else if (row.localName === 'ul' || row.localName === 'ol') appendChildRows(row);
         else {
           const start = rows.length;
           for (const item of row.querySelectorAll('.post-list-item')) {
@@ -179,10 +186,17 @@ export function nodeSeekListRows({ root }: NodeSeekPageDocument) {
 }
 
 export function parseHtmlTopics(document: NodeSeekPageDocument, rows = nodeSeekListRows(document)) {
-  if (!rows) return parseUnstructuredTopics(document.root);
+  return renderTopics(document, rows, listLookups());
+}
+
+function renderTopics(
+  document: NodeSeekPageDocument,
+  rows: HTMLElement[] | null,
+  lookups: ReturnType<typeof listLookups>
+) {
+  if (!rows) return parseUnstructuredTopics(document.root, lookups.secondary);
   const renderedItems: Topic[] = [];
   const seen = new Set<string>();
-  const lookups = listLookups();
   for (const row of rows) {
     const topic = renderedTopicLink(row, lookups);
     if (!topic || seen.has(topic.id)) continue;
@@ -227,10 +241,9 @@ export function parseHtmlTopics(document: NodeSeekPageDocument, rows = nodeSeekL
   return renderedItems;
 }
 
-function parseUnstructuredTopics(root: HTMLElement) {
+function parseUnstructuredTopics(root: HTMLElement, secondary: ReturnType<typeof listLookups>['secondary']) {
   const items: Topic[] = [];
   const seen = new Set<string>();
-  const secondary = createClosestElementLookup(secondaryLists);
   // Adjacent links often share a large parent. Only the title removed from its text varies.
   let previous: { parent: HTMLElement | null; text: string; excerpt: string } | undefined;
   for (const link of root.querySelectorAll('a[href*="post-"]')) {
@@ -285,30 +298,36 @@ export function mergeRenderedTopicsWithEmbedded(renderedItems: Topic[], upstream
   });
 }
 
-export function parseNodeSeekSearchTopics(document: NodeSeekPageDocument) {
-  const { embedded, html, root } = document;
-  const rows = nodeSeekListRows(document);
-  const renderedItems = parseHtmlTopics(document, rows);
-  const useRenderedSearch =
-    renderedItems.length > 0 ||
-    Boolean(root.querySelector('form[action*="/search"], input[name="q"], .post-list, .empty-state, .notice, .alert'));
+export function parseNodeSeekList(document: NodeSeekPageDocument, mode: 'feed' | 'search', html = document.html) {
+  const { embedded, root } = document;
+  const lookups = listLookups(root);
+  const rows = collectRows(root, lookups);
+  const renderedItems = renderTopics(document, rows, lookups);
   const groups = embedded ? embeddedTopicGroups(embedded) : [];
   const upstreamItems = normalizeEmbeddedTopics(groups);
-  if (useRenderedSearch) {
-    let candidateCount = rows?.length ?? 0;
-    if (!rows && renderedItems.length) {
-      candidateCount = Math.max(
-        (html.match(/<li\b[^>]*\bpost-list-item\b/gi) || []).length,
-        (html.match(/<a\b[^>]*href=["'][^"']*post-/gi) || []).length
-      );
-    }
-    // Rendered links were already deduplicated before merging metadata.
-    return { candidateCount, items: mergeRenderedTopicsWithEmbedded(renderedItems, upstreamItems) };
+  const searchMarker = 'form[action*="/search"], input[name="q"], .post-list, .empty-state, .notice, .alert';
+  const useRendered = renderedItems.length > 0 || Boolean(mode === 'feed' ? rows : root.querySelector(searchMarker));
+  if (!useRendered) {
+    const candidateCount = groups.reduce((count, group) => count + group.length, 0);
+    return { useRendered, candidateCount, items: upstreamItems };
   }
+  let candidateCount = rows?.length ?? 0;
+  if (!rows && renderedItems.length) {
+    candidateCount = Math.max(
+      (html.match(/<li\b[^>]*\bpost-list-item\b/gi) || []).length,
+      (html.match(/<a\b[^>]*href=["'][^"']*post-/gi) || []).length
+    );
+  }
+  return { useRendered, candidateCount, items: mergeRenderedTopicsWithEmbedded(renderedItems, upstreamItems) };
+}
+
+export function parseNodeSeekSearchTopics(document: NodeSeekPageDocument) {
+  const { candidateCount, items, useRendered } = parseNodeSeekList(document, 'search');
+  if (useRendered) return { candidateCount, items };
   const seen = new Set<string>();
   return {
-    candidateCount: groups.reduce((count, group) => count + group.length, 0),
-    items: upstreamItems.filter((topic) => {
+    candidateCount,
+    items: items.filter((topic) => {
       if (seen.has(topic.id)) return false;
       seen.add(topic.id);
       return true;

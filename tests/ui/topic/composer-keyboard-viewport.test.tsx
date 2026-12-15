@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals
 import { presetNativeTag } from '../nativeHostMocks';
 import { act, fireEvent, render, within } from '../render';
 import { ComposerBottomSheet } from '@/ui/sheets/ComposerBottomSheet';
+import { layoutEvent } from '../../helpers/nativeEvents';
 
 const mockKeyboard = { height: { value: 0 }, state: { value: 0 } };
 const mockWindowKeyboard = { height: { value: 0 }, progress: { value: 0 } };
@@ -29,16 +30,25 @@ jest.mock('react-native-keyboard-controller', () => ({
     return mockKeyboard;
   }
 }));
-jest.mock('react-native-reanimated', () => ({
-  ...jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated'),
-  __esModule: true,
-  default: {
-    ...jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated').default,
-    View: require('react-native').View,
-    createAnimatedComponent: (component: unknown) => component
-  },
-  useSharedValue: (value: unknown) =>
-    (require('react') as typeof React).useRef({
+jest.mock('react-native-reanimated', () =>
+  require('../reanimatedMock').createReanimatedMock({
+    directRunners: {
+      runOnUI:
+        (callback: (...args: unknown[]) => unknown) =>
+        (...args: unknown[]) => {
+          if (mockQueuedUI) mockQueuedUI.push(() => callback(...args));
+          else callback(...args);
+        }
+    },
+    overrides: {
+      cancelAnimation: () => undefined,
+      withTiming: (animationTarget: number, _config: unknown, callback?: (finished: boolean) => void) => ({
+        animationTarget,
+        callback
+      })
+    },
+    plainComponents: true,
+    sharedValue: (value: unknown) => ({
       value,
       get() {
         return this.value;
@@ -55,51 +65,21 @@ jest.mock('react-native-reanimated', () => ({
           else finish();
         } else this.value = next;
       }
-    }).current,
-  withTiming: (animationTarget: number, _config: unknown, callback?: (finished: boolean) => void) => ({
-    animationTarget,
-    callback
-  }),
-  cancelAnimation: () => undefined,
-  useEvent: (handler: (event: object) => void) => (event: { nativeEvent: object }) => handler(event.nativeEvent),
-
-  runOnJS: (callback: (...args: unknown[]) => unknown) => callback,
-  runOnUI:
-    (callback: (...args: unknown[]) => unknown) =>
-    (...args: unknown[]) => {
-      if (mockQueuedUI) mockQueuedUI.push(() => callback(...args));
-      else callback(...args);
+    }),
+    trackAnimatedReactions: {
+      initialPrevious: undefined,
+      refPrevious: false,
+      register: (frame: () => void) => {
+        mockFrames.add(frame);
+        return () => {
+          mockFrames.delete(frame);
+        };
+      }
     },
-  useAnimatedStyle: (factory: () => Record<string, unknown>) => {
-    const { useRef, useEffect } = require('react') as typeof React;
-    const current = useRef(factory);
-    current.current = factory;
-    useEffect(() => {
-      const read = () => current.current();
-      mockAnimatedStyles.add(read);
-      return () => {
-        mockAnimatedStyles.delete(read);
-      };
-    }, []);
-    return factory();
-  },
-  useAnimatedReaction: (prepare: () => unknown, react: (value: unknown, previous: unknown) => void) => {
-    const { useEffect } = require('react') as typeof React;
-    useEffect(() => {
-      let previous: unknown;
-      const frame = () => {
-        const value = prepare();
-        react(value, previous);
-        previous = value;
-      };
-      mockFrames.add(frame);
-      frame();
-      return () => {
-        mockFrames.delete(frame);
-      };
-    }, [prepare, react]);
-  }
-}));
+    trackAnimatedStyles: () => mockAnimatedStyles,
+    useEvent: true
+  })
+);
 jest.mock('react-native-safe-area-context', () => ({
   ...jest.requireActual<typeof import('react-native-safe-area-context')>('react-native-safe-area-context'),
   useSafeAreaInsets: () => ({ top: mockTopInset, bottom: 24, left: 0, right: 0 })
@@ -205,9 +185,11 @@ describe('Composer native keyboard viewport', () => {
         mockKeyboard.state.value = mockKeyboardState.OPEN;
         const view = await render(sheet());
         if (!fixedContent) {
-          await fireEvent(view.getByTestId('composer-bottom-sheet-content'), 'layout', {
-            nativeEvent: { layout: { width: 400, height: measuredHeight, x: 0, y: 0 } }
-          });
+          await fireEvent(
+            view.getByTestId('composer-bottom-sheet-content'),
+            'layout',
+            layoutEvent(400, measuredHeight)
+          );
         }
         const windowHeight = Dimensions.get('window').height;
         const availableHeight = Math.max(320, windowHeight - 24);
@@ -616,9 +598,7 @@ describe('Composer native keyboard viewport', () => {
           </ComposerBottomSheet>
         );
         if (kind === 'dynamic') {
-          await fireEvent(view.getByTestId('composer-bottom-sheet-content'), 'layout', {
-            nativeEvent: { layout: { width: 400, height: 208, x: 0, y: 0 } }
-          });
+          await fireEvent(view.getByTestId('composer-bottom-sheet-content'), 'layout', layoutEvent(400, 208));
         }
         const advance = async () =>
           act(() => {
@@ -779,14 +759,14 @@ describe('Composer native keyboard viewport', () => {
           );
         else if (end === 'unmount') await view.unmount();
         else if (end === 'background')
-          await act(() => {
+          await act(() =>
             jest
               .mocked(AppState.addEventListener)
               .mock.calls.slice(subscriptions)
               .forEach(([event, callback]) => {
                 if (event === 'change') callback('background');
-              });
-          });
+              })
+          );
         else await act(() => jest.advanceTimersByTime(2500));
         await rejected;
         expect(dispatch).toHaveBeenCalledWith(tag, 'cancelHide', args);
@@ -823,9 +803,7 @@ describe('Composer native keyboard viewport', () => {
     );
     const view = await render(host(true));
     expect(view.getByText('focus=0')).toBeTruthy();
-    await fireEvent(view.getByTestId('composer-bottom-sheet-content'), 'layout', {
-      nativeEvent: { layout: { width: 400, height: 208, x: 0, y: 0 } }
-    });
+    await fireEvent(view.getByTestId('composer-bottom-sheet-content'), 'layout', layoutEvent(400, 208));
     expect(view.getByText('focus=1')).toBeTruthy();
     mockHoldAnimations = true;
     await view.rerender(host(false));
@@ -853,9 +831,7 @@ describe('Composer native keyboard viewport', () => {
       </ComposerBottomSheet>
     );
     const view = await render(host(true));
-    await fireEvent(view.getByTestId('composer-bottom-sheet-content'), 'layout', {
-      nativeEvent: { layout: { width: 400, height: 208, x: 0, y: 0 } }
-    });
+    await fireEvent(view.getByTestId('composer-bottom-sheet-content'), 'layout', layoutEvent(400, 208));
     expect(view.getByText('focus=1')).toBeTruthy();
     onPresentationChange.mockClear();
     await view.rerender(host(false));
@@ -883,7 +859,7 @@ describe('Composer native keyboard viewport', () => {
       expect(fixedGeometry().maxHeight).toBe(
         Math.round(Math.max(320, Dimensions.get('window').height - 24) * 0.75) + 24
       );
-      await fireEvent(content, 'layout', { nativeEvent: { layout: { width: 400, height, x: 0, y: 0 } } });
+      await fireEvent(content, 'layout', layoutEvent(400, height));
       expect(fixedGeometry().height).toBeUndefined();
       expect(view.getByText('focus=1')).toBe(editor);
     }
@@ -906,9 +882,7 @@ describe('Composer native keyboard viewport', () => {
       </ComposerBottomSheet>
     );
     const view = await render(host(true));
-    await fireEvent(view.getByTestId('composer-bottom-sheet-content'), 'layout', {
-      nativeEvent: { layout: { width: 400, height: 208, x: 0, y: 0 } }
-    });
+    await fireEvent(view.getByTestId('composer-bottom-sheet-content'), 'layout', layoutEvent(400, 208));
     mockHoldAnimations = true;
     await view.rerender(host(false));
     expect(mockKeyboardSubscriptions).toBe(1);
@@ -925,9 +899,11 @@ describe('Composer native keyboard viewport', () => {
       );
       const windowHeight = Dimensions.get('window').height;
       const padding = StyleSheet.flatten(view.getByTestId('composer-bottom-sheet-content').props.style).paddingBottom;
-      await fireEvent(view.getByTestId('composer-bottom-sheet-content'), 'layout', {
-        nativeEvent: { layout: { width: 400, height: bodyHeight + padding, x: 0, y: 0 } }
-      });
+      await fireEvent(
+        view.getByTestId('composer-bottom-sheet-content'),
+        'layout',
+        layoutEvent(400, bodyHeight + padding)
+      );
       const originalContentLimit = Math.round(Math.max(320, windowHeight - 24) * 0.75);
       expect(fixedGeometry().height).toBeUndefined();
       expect(fixedGeometry().maxHeight).toBe(originalContentLimit + 24);
@@ -951,7 +927,7 @@ describe('Composer native keyboard viewport', () => {
     );
     const windowHeight = Dimensions.get('window').height;
     const content = view.getByTestId('composer-bottom-sheet-content');
-    await fireEvent(content, 'layout', { nativeEvent: { layout: { width: 400, height: 208, x: 0, y: 0 } } });
+    await fireEvent(content, 'layout', layoutEvent(400, 208));
     const footerBottom = () =>
       fixedBottom() - fixedGeometry().paddingBottom - StyleSheet.flatten(content.props.style).paddingBottom;
     for (const height of [300, 180, 24, 12, 0]) {
@@ -972,10 +948,7 @@ describe('Composer native keyboard viewport', () => {
         {() => <Text>正文</Text>}
       </ComposerBottomSheet>
     );
-    if (!fixed)
-      await fireEvent(view.getByTestId('composer-bottom-sheet-content'), 'layout', {
-        nativeEvent: { layout: { width: 400, height: 800, x: 0, y: 0 } }
-      });
+    if (!fixed) await fireEvent(view.getByTestId('composer-bottom-sheet-content'), 'layout', layoutEvent(400, 800));
     const geometry = fixedGeometry();
     expect(fixedBottom() - (geometry.height ?? geometry.maxHeight!)).toBeGreaterThanOrEqual(mockTopInset);
     expect(fixedBottom() - geometry.paddingBottom).toBe(height - keyboardHeight);

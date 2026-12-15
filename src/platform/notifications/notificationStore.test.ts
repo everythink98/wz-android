@@ -3,14 +3,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const storage = vi.hoisted(() => new Map<string, string>());
-vi.mock('@react-native-async-storage/async-storage', () => ({
-  default: {
-    getItem: vi.fn(async (key: string) => storage.get(key) || null),
-    setItem: vi.fn(async (key: string, value: string) => {
-      storage.set(key, value);
-    })
-  }
-}));
+vi.mock('@react-native-async-storage/async-storage', async () =>
+  (await import('../../../tests/helpers/storageMocks')).createMemoryAsyncStorage(storage)
+);
 
 import {
   advanceNotificationDelivery,
@@ -27,10 +22,10 @@ import {
   recordNotificationSnapshot,
   rememberChatDeliveryWork,
   resetNotificationSourceIdentity,
-  saveNotificationState,
   setGlobalNotificationIntent,
   setSourceNotificationIntent
 } from './notificationStore';
+import { saveNotificationState } from '../../../tests/helpers/notificationState';
 import * as sourceCatalog from '@/domain/forum/sourceCatalog';
 import {
   prepareChatDelivery,
@@ -454,16 +449,8 @@ describe('notification delivery state', () => {
   });
 
   it('rebuilds a silent baseline after global notifications are re-enabled', async () => {
-    const state = defaultNotificationState();
-    state.globalEnabled = true;
+    const state = storedNodeSeekDelivery();
     state.hasOptedIn = true;
-    state.sources.nodeseek = {
-      ...state.sources.nodeseek,
-      intentEnabled: true,
-      identityKey: 'nodeseek:7',
-      baselineReady: true,
-      deliveredIds: ['old']
-    };
     await saveNotificationState(state);
 
     const disabled = await setGlobalNotificationIntent(false);
@@ -477,15 +464,8 @@ describe('notification delivery state', () => {
   });
 
   it('advances a persisted source generation only for a new notification delivery scope', async () => {
-    const state = defaultNotificationState();
-    state.globalEnabled = true;
+    const state = storedNodeSeekDelivery();
     state.hasOptedIn = true;
-    state.sources.nodeseek = {
-      intentEnabled: true,
-      identityKey: 'nodeseek:7',
-      baselineReady: true,
-      deliveredIds: ['old']
-    };
     await saveNotificationState(state);
     const writes = vi.mocked(AsyncStorage.setItem).mock.calls.length;
 
@@ -583,16 +563,8 @@ describe('notification delivery state', () => {
   it.each(['global', 'source'] as const)(
     'keeps the disabled %s baseline clear when an old delivery rolls back',
     async (scope) => {
-      const state = defaultNotificationState();
-      state.globalEnabled = true;
+      const state = storedNodeSeekDelivery('old-id');
       state.hasOptedIn = true;
-      state.sources.nodeseek = {
-        intentEnabled: true,
-        identityKey: 'nodeseek:7',
-        baselineReady: true,
-        deliveredIds: ['old'],
-        notificationIdentifier: 'old-id'
-      };
       await saveNotificationState(state);
       const delivered = await recordNotificationDelivery(
         'nodeseek',
@@ -623,16 +595,8 @@ describe('notification delivery state', () => {
   );
 
   it('rejects an old baseline, matching digest plan, and rollback after a replacement baseline reuses its slot', async () => {
-    const state = defaultNotificationState();
-    state.globalEnabled = true;
+    const state = storedNodeSeekDelivery('previous-id');
     state.hasOptedIn = true;
-    state.sources.nodeseek = {
-      intentEnabled: true,
-      identityKey: 'nodeseek:7',
-      baselineReady: true,
-      deliveredIds: ['old'],
-      notificationIdentifier: 'previous-id'
-    };
     await saveNotificationState(state);
     const fields = { lastSuccessAt: '2026-11-20T00:00:00Z' };
     const old = await recordNotificationDelivery('nodeseek', legacyNodeSeekScope, ['old-scan'], fields, {
@@ -851,16 +815,7 @@ describe('notification delivery state', () => {
   );
 
   it('allows repeated compensation while the same notification identifier remains current', async () => {
-    const state = defaultNotificationState();
-    state.globalEnabled = true;
-    state.sources.nodeseek = {
-      ...state.sources.nodeseek,
-      intentEnabled: true,
-      identityKey: 'nodeseek:7',
-      baselineReady: true,
-      deliveredIds: ['old'],
-      notificationIdentifier: 'same-id'
-    };
+    const state = storedNodeSeekDelivery('same-id');
     await saveNotificationState(state);
     const first = await recordNotificationDelivery(
       'nodeseek',
@@ -934,17 +889,9 @@ describe('notification delivery state', () => {
   });
 
   it('restores the exact pre-commit watermark when rollback follows 200-id truncation', async () => {
-    const state = defaultNotificationState();
     const previousIds = Array.from({ length: 200 }, (_, index) => `old-${index}`);
-    state.globalEnabled = true;
-    state.sources.nodeseek = {
-      ...state.sources.nodeseek,
-      intentEnabled: true,
-      identityKey: 'nodeseek:7',
-      baselineReady: true,
-      deliveredIds: previousIds,
-      notificationIdentifier: 'old-id'
-    };
+    const state = storedNodeSeekDelivery('old-id');
+    state.sources.nodeseek.deliveredIds = previousIds;
     await saveNotificationState(state);
 
     const committed = await recordNotificationDelivery(

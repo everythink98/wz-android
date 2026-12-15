@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { Keyboard, StyleSheet, Text, View, type LayoutChangeEvent } from 'react-native';
+import { useEffect, useState, type ReactNode } from 'react';
+import { Keyboard, Text, View, type LayoutChangeEvent } from 'react-native';
 import {
   CheckCircle2,
   Cloud,
@@ -29,10 +29,10 @@ import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
 import { MenuButton } from '@/ui/controls/ExpandableControls';
 import { AuthNoticeBox, LoadingState } from '@/ui/controls/FeedbackStates';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { createUiTypography, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
 import { CaptchaOnlyWebView, type CaptchaOnlyErrorReason } from './CaptchaOnlyWebView';
 import type { CustomLoginController } from '../useCustomLoginController';
-import { LoginField, LoginFields, loginFormInsets, LoginVerificationOptions, toAuthNotice } from './LoginFormLayout';
+import { LoginField, LoginFields, LoginVerificationOptions, toAuthNotice } from './LoginFormLayout';
+import { createCustomLoginFormViewStyles } from '../loginStyles';
 
 const REMOUNT_ERROR_REASONS = new Set<CaptchaOnlyErrorReason>([
   'sdk-error',
@@ -53,121 +53,23 @@ type InlineWidgetStatus =
   | { kind: 'slow' }
   | { kind: 'error'; reason: CaptchaOnlyErrorReason; message: string };
 
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const ui = createUiTypography(settings);
-  const accentColor = theme.dark ? theme.primary : theme.primaryStrong;
-  return StyleSheet.create({
-    container: {
-      alignSelf: 'center',
-      width: '100%',
-      maxWidth: loginFormInsets.maxWidth,
-      paddingHorizontal: loginFormInsets.horizontal,
-      paddingTop: 4,
-      paddingBottom: 28,
-      gap: 22
-    },
-    credentialsSection: { gap: 4 },
-    savedCredentialRow: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'space-between',
-      gap: 8,
-      minHeight: 48,
-      paddingLeft: 2
-    },
-    savedCredentialCopy: {
-      flex: 1,
-      minWidth: 0,
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 8
-    },
-    savedCredentialText: {
-      flex: 1,
-      ...ui.weightedText('500', theme.ink, 14, 20)
-    },
-    savedCredentialFillButton: {
-      minHeight: 48,
-      justifyContent: 'center'
-    },
-    captchaSection: {
-      gap: 10
-    },
-    sectionLabel: {
-      ...ui.weightedText('600', theme.ink, 14, 20)
-    },
-    inlineCaptchaSlot: {
-      minHeight: 72,
-      width: '100%',
-      justifyContent: 'center',
-      overflow: 'hidden'
-    },
-    captchaStatusRow: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 8
-    },
-    captchaStatusText: {
-      flex: 1,
-      ...ui.text(theme.muted, 13, 19)
-    },
-    captchaHintRow: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'space-between',
-      gap: 8
-    },
-    captchaHintText: {
-      flex: 1,
-      ...ui.text(theme.muted, 13, 19)
-    },
-    captchaReadyText: {
-      color: accentColor,
-      fontWeight: '500'
-    },
-    captchaWarningText: {
-      color: theme.warning
-    },
-    captchaRetryButton: {
-      minHeight: 48,
-      justifyContent: 'center',
-      backgroundColor: 'transparent'
-    },
-    primaryButton: {
-      minHeight: 52,
-      justifyContent: 'center',
-      width: '100%'
-    },
-    divider: {
-      height: StyleSheet.hairlineWidth,
-      backgroundColor: theme.line,
-      marginLeft: 42
-    },
-    otherMethodsSection: {
-      gap: 2
-    },
-    otherMethodsHeading: {
-      ...ui.weightedText('500', theme.muted, 13, 18),
-      marginBottom: 4
-    },
-    otpWaitContent: { gap: 10 },
-    otpWaitTitle: {
-      ...ui.weightedText('600', theme.ink, 16)
-    },
-    otpWaitBody: ui.text(theme.muted, 13, 19),
-    otpWaitActions: {
-      gap: 10
-    },
-    ambiguousActions: {
-      flexDirection: 'row',
-      flexWrap: 'wrap',
-      alignItems: 'center',
-      gap: 8
-    },
-    ambiguousAction: {
-      minHeight: 48
-    }
-  });
+function blockNotice(message: string): AuthNotice {
+  return { kind: 'verification-required', tone: 'danger', message };
+}
+
+function LiveNotice({ notice, testID, children }: { notice: AuthNotice; testID?: string; children?: ReactNode }) {
+  return (
+    <View accessibilityLiveRegion="polite" testID={testID}>
+      <AuthNoticeBox notice={notice}>{children}</AuthNoticeBox>
+    </View>
+  );
+}
+
+function dismissAnd(action: () => void) {
+  return () => {
+    Keyboard.dismiss();
+    action();
+  };
 }
 
 type LoginForm = Pick<
@@ -212,7 +114,7 @@ export function CustomLoginFormView({
   onInlineCaptchaMount?: () => () => void;
 }) {
   const { webViewBlockMessage, browserOtpBlockMessage, inlineCaptchaNonce, accountValue, secretValue } = form;
-  const { styles, theme } = useReaderThemeStyles(createStyles);
+  const { styles, theme } = useReaderThemeStyles(createCustomLoginFormViewStyles);
   const [secretVisible, setSecretVisible] = useState(false);
   const [inlineContainerWidth, setInlineContainerWidth] = useState<number>();
   const [inlineStatus, setInlineStatus] = useState<InlineWidgetStatus>({ kind: 'loading' });
@@ -234,13 +136,9 @@ export function CustomLoginFormView({
     return (
       <View style={styles.container} testID="browser-otp-wait-view">
         {browserBlockMessage ? (
-          <View accessibilityLiveRegion="polite">
-            <AuthNoticeBox notice={{ kind: 'verification-required', tone: 'danger', message: browserBlockMessage }} />
-          </View>
+          <LiveNotice notice={blockNotice(browserBlockMessage)} />
         ) : state.notice ? (
-          <View accessibilityLiveRegion="polite">
-            <AuthNoticeBox notice={toAuthNotice(state.notice)} />
-          </View>
+          <LiveNotice notice={toAuthNotice(state.notice)} />
         ) : null}
 
         <View style={styles.otpWaitContent}>
@@ -252,16 +150,15 @@ export function CustomLoginFormView({
         </View>
 
         {state.fallbackVisible ? (
-          <View accessibilityLiveRegion="polite" testID="browser-otp-fallback-notice">
-            <AuthNoticeBox
-              notice={{
-                kind: 'verification-required',
-                tone: 'warning',
-                message:
-                  '返回应用后暂未收到回调。若设备安装了其他 Discourse 客户端，系统可能将授权回调交由其他默认应用处理，或浏览器尚未完成授权。'
-              }}
-            />
-          </View>
+          <LiveNotice
+            testID="browser-otp-fallback-notice"
+            notice={{
+              kind: 'verification-required',
+              tone: 'warning',
+              message:
+                '返回应用后暂未收到回调。若设备安装了其他 Discourse 客户端，系统可能将授权回调交由其他默认应用处理，或浏览器尚未完成授权。'
+            }}
+          />
         ) : null}
 
         <View style={styles.otpWaitActions}>
@@ -272,10 +169,7 @@ export function CustomLoginFormView({
             variant="solid"
             size="lg"
             style={styles.primaryButton}
-            onPress={() => {
-              Keyboard.dismiss();
-              form.onSwitchBrowserOtpToGitHub();
-            }}
+            onPress={dismissAnd(form.onSwitchBrowserOtpToGitHub)}
           />
           <AppButton
             testID="browser-otp-reopen"
@@ -301,17 +195,14 @@ export function CustomLoginFormView({
   }
 
   if (state.phase === 'browser_otp_prepare' || state.phase === 'browser_otp_redeem') {
+    const preparing = state.phase === 'browser_otp_prepare';
     return (
       <View style={styles.container} testID="browser-otp-progress-view">
-        {webViewBlockMessage ? (
-          <View accessibilityLiveRegion="polite">
-            <AuthNoticeBox notice={{ kind: 'verification-required', tone: 'danger', message: webViewBlockMessage }} />
-          </View>
-        ) : null}
+        {webViewBlockMessage ? <LiveNotice notice={blockNotice(webViewBlockMessage)} /> : null}
         <View style={styles.otpWaitContent}>
-          <LoadingState text={state.phase === 'browser_otp_prepare' ? '正在准备安全环境…' : '正在确认浏览器授权…'} />
+          <LoadingState text={preparing ? '正在准备安全环境…' : '正在确认浏览器授权…'} />
           <Text style={styles.otpWaitBody}>
-            {state.phase === 'browser_otp_prepare'
+            {preparing
               ? '正在等待代理状态与 Cookie 安全屏障就绪，请稍候。'
               : '正在兑换一次性授权凭证并核对实际登录账号，请稍候。'}
           </Text>
@@ -337,10 +228,6 @@ export function CustomLoginFormView({
       ? state.lastOutcome.actualUser
       : undefined;
 
-  const activeBlockNotice: AuthNotice | null = webViewBlockMessage
-    ? { kind: 'verification-required', tone: 'danger', message: webViewBlockMessage }
-    : null;
-
   const accountLabel =
     state.site === 'linuxdo' ? '用户名或邮箱' : state.site === 'nodeseek' ? '邮箱或用户名' : '账号 / 手机号 / ID';
   const inlineHintMessage = isInlineSolved
@@ -365,46 +252,39 @@ export function CustomLoginFormView({
 
   return (
     <View style={styles.container} testID="custom-login-form-view">
-      {activeBlockNotice ? (
-        <View accessibilityLiveRegion="polite">
-          <AuthNoticeBox notice={activeBlockNotice} />
-        </View>
-      ) : null}
+      {webViewBlockMessage ? <LiveNotice notice={blockNotice(webViewBlockMessage)} /> : null}
 
       {ambiguousUser ? (
-        <View accessibilityLiveRegion="polite" testID="ambiguous-baseline-banner">
-          <AuthNoticeBox
-            notice={{
-              kind: 'identity-unavailable',
-              tone: 'warning',
-              message: `当前读取到的账号为 @${ambiguousUser.username}。由于登录前账号基线未能核实，请确认这是你要使用的账号，或重新登录。`
-            }}
-          >
-            <View style={styles.ambiguousActions}>
-              <AppButton
-                testID="confirm-ambiguous-account-button"
-                label={`确认使用 @${ambiguousUser.username}`}
-                icon={CheckCircle2}
-                variant="primary"
-                style={styles.ambiguousAction}
-                disabled={isBusy}
-                onPress={form.onConfirmAmbiguousAccount}
-              />
-              <AppButton
-                testID="retry-ambiguous-account-button"
-                label="重新登录"
-                variant="default"
-                style={styles.ambiguousAction}
-                disabled={isBusy}
-                onPress={form.onRetryAmbiguousAccount}
-              />
-            </View>
-          </AuthNoticeBox>
-        </View>
+        <LiveNotice
+          testID="ambiguous-baseline-banner"
+          notice={{
+            kind: 'identity-unavailable',
+            tone: 'warning',
+            message: `当前读取到的账号为 @${ambiguousUser.username}。由于登录前账号基线未能核实，请确认这是你要使用的账号，或重新登录。`
+          }}
+        >
+          <View style={styles.ambiguousActions}>
+            <AppButton
+              testID="confirm-ambiguous-account-button"
+              label={`确认使用 @${ambiguousUser.username}`}
+              icon={CheckCircle2}
+              variant="primary"
+              style={styles.ambiguousAction}
+              disabled={isBusy}
+              onPress={form.onConfirmAmbiguousAccount}
+            />
+            <AppButton
+              testID="retry-ambiguous-account-button"
+              label="重新登录"
+              variant="default"
+              style={styles.ambiguousAction}
+              disabled={isBusy}
+              onPress={form.onRetryAmbiguousAccount}
+            />
+          </View>
+        </LiveNotice>
       ) : state.notice ? (
-        <View accessibilityLiveRegion="polite" testID="custom-login-notice">
-          <AuthNoticeBox notice={toAuthNotice(state.notice)} />
-        </View>
+        <LiveNotice testID="custom-login-notice" notice={toAuthNotice(state.notice)} />
       ) : null}
 
       <View style={styles.credentialsSection}>
@@ -533,12 +413,7 @@ export function CustomLoginFormView({
             {inlineHintMessage ? (
               <View style={styles.captchaHintRow} accessibilityLiveRegion="polite">
                 {isInlineSolved ? (
-                  <CheckCircle2
-                    size={17}
-                    strokeWidth={1.8}
-                    color={theme.dark ? theme.primary : theme.primaryStrong}
-                    accessible={false}
-                  />
+                  <CheckCircle2 size={17} strokeWidth={1.8} color={theme.accent} accessible={false} />
                 ) : null}
                 <Text
                   style={[
@@ -611,10 +486,7 @@ export function CustomLoginFormView({
                 (form.proxyEnabled ? '系统浏览器无法使用应用内代理，暂不可用' : '支持 GitHub 和通行密钥')
               }
               disabled={form.proxyEnabled || Boolean(browserOtpBlockMessage || webViewBlockMessage) || isBusy}
-              onPress={() => {
-                Keyboard.dismiss();
-                form.onStartBrowserOtp();
-              }}
+              onPress={dismissAnd(form.onStartBrowserOtp)}
             />
             <View style={styles.divider} />
             <MenuButton
@@ -624,10 +496,7 @@ export function CustomLoginFormView({
               valueBelow
               value="可切到后台完成 GitHub 二步验证"
               disabled={isBusy}
-              onPress={() => {
-                Keyboard.dismiss();
-                form.onOpenGitHubPathA();
-              }}
+              onPress={dismissAnd(form.onOpenGitHubPathA)}
             />
             <View style={styles.divider} />
           </>
@@ -637,10 +506,7 @@ export function CustomLoginFormView({
           icon={Globe}
           label="原站网页登录"
           disabled={isBusy}
-          onPress={() => {
-            Keyboard.dismiss();
-            form.onOpenLegacyWebView();
-          }}
+          onPress={dismissAnd(form.onOpenLegacyWebView)}
         />
       </View>
     </View>

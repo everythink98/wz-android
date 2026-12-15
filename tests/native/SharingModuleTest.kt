@@ -8,15 +8,9 @@ import android.content.res.Configuration
 import android.net.Uri
 import android.os.Looper
 import androidx.core.content.FileProvider
-import com.facebook.react.bridge.BridgeReactContext
-import expo.modules.kotlin.AppContext
-import expo.modules.kotlin.ModuleHolder
-import expo.modules.kotlin.ModulesProvider
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.events.EventName
-import expo.modules.kotlin.events.OnActivityResultPayload
 import expo.modules.kotlin.exception.CodedException
-import expo.modules.kotlin.modules.Module
 import expo.modules.sharing.SharingModule
 import expo.modules.sharing.SharingOptions
 import org.junit.After
@@ -30,7 +24,6 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
@@ -38,7 +31,6 @@ import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.annotation.LooperMode
 import java.io.File
-import java.lang.ref.WeakReference
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 
@@ -48,42 +40,23 @@ import java.util.concurrent.TimeUnit
 class SharingModuleTest {
     private lateinit var controller: ActivityController<ChooserActivity>
     private lateinit var activity: ChooserActivity
-    private lateinit var reactContext: BridgeReactContext
-    private lateinit var appContext: AppContext
-    private lateinit var holder: ModuleHolder<SharingModule>
+    private lateinit var harness: ExpoModuleTestHarness<SharingModule>
     private lateinit var file: File
+    private val holder get() = harness.holder
 
     @Before
     fun setUp() {
         controller = Robolectric.buildActivity(ChooserActivity::class.java).setup()
         activity = controller.get()
-        reactContext = object : BridgeReactContext(RuntimeEnvironment.getApplication()) {
-            override fun getCurrentActivity(): Activity = activity
-        }
-        appContext = AppContext(
-            object : ModulesProvider {
-                override fun getModulesMap(): Map<Class<out Module>, String?> = emptyMap()
-            },
-            expo.modules.core.ModuleRegistry(emptyList(), emptyList()),
-            WeakReference(reactContext)
-        )
-        val module = SharingModule()
-        appContext.registry.register(module, null)
-        holder = requireNotNull(appContext.registry.getModuleHolder(module))
-        appContext.onCreate()
-        file = File(reactContext.cacheDir, "share-test.png").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        harness = ExpoModuleTestHarness(SharingModule()) { activity }
+        file = File(harness.reactContext.cacheDir, "share-test.png").apply { writeBytes(byteArrayOf(1, 2, 3)) }
     }
 
     @After
     fun tearDown() {
         if (::file.isInitialized) file.delete()
-        if (::appContext.isInitialized) {
-            AppContext::class.java.declaredMethods.single {
-                it.name.startsWith("onDestroy") && it.parameterCount == 0
-            }.apply { isAccessible = true }.invoke(appContext)
-        }
-        shadowOf(Looper.getMainLooper()).idle()
-        if (::activity.isInitialized) activity.finish()
+        if (::harness.isInitialized) harness.tearDown()
+        else if (::activity.isInitialized) activity.finish()
     }
 
     @Test
@@ -205,7 +178,7 @@ class SharingModuleTest {
     }
 
     private fun deliverResult(requestCode: Int) {
-        holder.post(EventName.ON_ACTIVITY_RESULT, activity, OnActivityResultPayload(requestCode, Activity.RESULT_CANCELED, null))
+        harness.deliverActivityResult(requestCode, Activity.RESULT_CANCELED)
     }
 
     private class RecordingPromise : Promise {

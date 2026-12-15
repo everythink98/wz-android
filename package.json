@@ -1,6 +1,6 @@
 {
   "name": "wz-android",
-  "version": "1.3.178",
+  "version": "1.3.179",
   "private": true,
   "engines": {
     "node": ">=22.22.2 <23 || >=24.15.0 <25 || >=26 <27"
@@ -14,9 +14,6 @@
     },
     "autolinking": {
       "android": {
-        "exclude": [
-          "react-native-view-shot"
-        ],
         "buildFromSource": [
           "expo-blur",
           "expo-document-picker",
@@ -34,14 +31,15 @@
     "start": "expo start --dev-client",
     "visual:gallery": "node scripts/start-visual-gallery.mjs",
     "postinstall": "patch-package --error-on-fail && npm run build:composer",
-    "lint": "eslint . --max-warnings=0",
-    "format": "prettier --write \"**/*.{ts,tsx,mts,js,mjs,cjs,json,yml,yaml}\"",
-    "format:check": "prettier --check \"**/*.{ts,tsx,mts,js,mjs,cjs,json,yml,yaml}\"",
+    "lint": "eslint . --max-warnings=0 --concurrency=auto",
+    "format": "prettier --write \"**/*.{ts,tsx,mts,js,mjs,cjs,json,yml,yaml,less}\"",
+    "format:check": "prettier --check \"**/*.{ts,tsx,mts,js,mjs,cjs,json,yml,yaml,less}\" --cache --cache-location node_modules/.cache/prettier/.prettiercache",
+    "pretest": "npm run build:composer",
     "test": "vitest run --sequence.shuffle",
     "test:performance": "vitest run tests/integration/performance --sequence.shuffle --maxWorkers=1 --no-file-parallelism --silent=false --disableConsoleIntercept && npm test -- src/platform/query/discourseReadingRuntime.test.ts && npm run test:ui -- --runTestsByPath tests/ui/account/account-performance-stress.test.tsx tests/ui/account/session-controller-browser-flow.test.tsx tests/ui/search/search-performance-stress.test.tsx tests/ui/topic/composer-performance-stress.test.tsx tests/ui/topic/media-pressure.test.tsx tests/ui/app/app-navigator.test.tsx tests/ui/app/content-source-query-cleanup.test.tsx tests/ui/topic-composer/topic-composer-performance-stress.test.tsx tests/ui/topic-composer/topic-draft-controller.test.tsx tests/ui/notifications/notifications-performance-stress.test.tsx tests/ui/more/app-update-runtime.test.tsx",
     "test:architecture": "node scripts/run-node-tests.mjs \"tests/tooling/**/*.test.mjs\"",
     "pretest:ui": "npm run build:composer",
-    "test:ui": "jest --config jest.config.cjs --maxWorkers=1 --workerIdleMemoryLimit=1GB --randomize --showSeed",
+    "test:ui": "jest --config jest.config.cjs --maxWorkers=65% --workerIdleMemoryLimit=1GB --randomize --showSeed",
     "test:visual:device": "node scripts/run-visual-device.mjs",
     "test:composer:device": "node scripts/run-composer-device-proof.mjs",
     "test:device": "node scripts/run-device-replay.mjs",
@@ -51,13 +49,13 @@
     "test:docs": "node scripts/run-node-tests.mjs \"scripts/**/*.test.mjs\"",
     "check:docs": "node scripts/check-docs.mjs",
     "check:architecture": "node scripts/check-architecture.mjs",
-    "verify": "npm run lint && npm run format:check && npm run check:architecture && npm run test:architecture && npm test && npm run test:ui && npm run test:docs && npm run check:docs && npm run typecheck && node scripts/check-version.mjs",
+    "verify": "node scripts/run-verify.mjs",
     "preandroid": "npm run build:composer",
     "android": "expo run:android",
     "release:android": "node scripts/release-android.mjs",
     "profile:android": "node scripts/performance/android-baseline-profile.mjs",
     "smoke:android": "node scripts/smoke-android.mjs",
-    "typecheck": "tsc --noEmit --noUnusedLocals --noUnusedParameters --allowUnreachableCode false --allowUnusedLabels false"
+    "typecheck": "tsc --noEmit --incremental --tsBuildInfoFile node_modules/.cache/tsc/typecheck.tsbuildinfo --noUnusedLocals --noUnusedParameters --allowUnreachableCode false --allowUnusedLabels false"
   },
   "dependencies": {
     "@codemirror/commands": "6.11.0",
@@ -135,7 +133,6 @@
     "react-native-screens": "4.30.1",
     "react-native-svg": "15.16.0",
     "react-native-tab-view": "^4.3.2",
-    "react-native-view-shot": "6.1.1",
     "react-native-webview": "14.0.1",
     "react-native-worklets": "0.13.0",
     "react-native-zoom-toolkit": "^5.1.1",
@@ -157,6 +154,7 @@
     "jest": "30.5.2",
     "jest-expo": "58.0.16",
     "jsdom": "^30.0.1",
+    "less": "4.9.1",
     "patch-package": "8.0.1",
     "prettier": "^3.9.6",
     "test-renderer": "1.3.2",

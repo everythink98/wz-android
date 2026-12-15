@@ -5,6 +5,7 @@ import { Alert, DeviceEventEmitter, View } from 'react-native';
 import { confirmUploadRetry, confirmVideoCompatibility } from '@/ui/composer/UploadFeedback';
 import { YaohuoReplyComposer } from '@/ui/composer/YaohuoReplyComposer';
 import { act, fireEvent, render } from '../render';
+import { expectCalledOnce, expectNoCalls } from '../checks';
 
 const mockInputHandle = { blur: jest.fn(), focus: jest.fn(), setSelection: jest.fn() };
 const originalSetSelection = nativeHostMocks.textInput.setSelection;
@@ -157,11 +158,9 @@ describe('Yaohuo reply composer', () => {
     );
     await fireEvent.press(view.getByLabelText('图片'));
     expect(view.getByLabelText('私信回复内容').props.editable).toBe(true);
-    expect(mockInputHandle.blur).not.toHaveBeenCalled();
-    expect(onUploadImage).not.toHaveBeenCalled();
+    expectNoCalls({ blur: mockInputHandle.blur, onUploadImage });
     await act(() => hidden.resolve());
-    expect(onUploadImage).toHaveBeenCalledTimes(1);
-    expect(mockInputHandle.blur).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ onUploadImage, blur: mockInputHandle.blur });
   });
   it('keeps the picker closed when its keyboard handoff fails', async () => {
     const onUploadImage = jest.fn();

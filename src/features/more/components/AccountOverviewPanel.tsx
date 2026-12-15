@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import { Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { Pressable, Text, useWindowDimensions, View } from 'react-native';
 import type { SessionSite } from '@/domain/session/siteSessionState';
 import type { AccountCenterCommand } from '@/domain/session/accountCenter';
 import type { UserIdentity } from '@/domain/forum/models';
@@ -9,33 +9,9 @@ import { User } from 'lucide-react-native';
 import { SettingsAction, SettingsDisclosure } from './SettingsControls';
 import { ExpandableContent } from '@/ui/controls/ExpandableControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
 import type { MoreScreenStyles } from '../styles';
 import type { useAccountOverview } from '../useAccountOverview';
-
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  return StyleSheet.create({
-    section: { gap: 4 },
-    stats: { flexDirection: 'row', flexWrap: 'wrap' },
-    stat: { alignItems: 'center', justifyContent: 'center', minHeight: 60, paddingVertical: 4, width: '25%' },
-    statWide: { width: '50%' },
-    value: { fontSize: Math.round(18 * settings.uiFontScale), fontWeight: '600', fontVariant: ['tabular-nums'] },
-    placeholder: { color: theme.muted, fontWeight: '400' },
-    label: { fontSize: Math.round(12 * settings.uiFontScale), lineHeight: Math.round(17 * settings.uiFontScale) },
-    linkedLabel: { color: theme.dark ? theme.primary : theme.primaryStrong },
-    details: { flexDirection: 'row', flexWrap: 'wrap', rowGap: 6, paddingVertical: 8 },
-    detail: { flexBasis: 150, flexGrow: 1, paddingRight: 8 },
-    bio: { width: '100%' },
-    detailsActions: {
-      borderTopColor: theme.line,
-      borderTopWidth: StyleSheet.hairlineWidth,
-      flexDirection: 'row',
-      gap: 8,
-      paddingTop: 3
-    },
-    error: { alignItems: 'center', flexDirection: 'row', flexWrap: 'wrap', gap: 4 }
-  });
-}
+import { createAccountOverviewPanelStyles } from '../accountStyles';
 
 export function AccountOverviewPanel({
   data,
@@ -67,7 +43,7 @@ export function AccountOverviewPanel({
   const detailsExpanded = detailsState.owner === detailsOwner && detailsState.phase === 'expanded';
   const detailsVisited = detailsState.owner === detailsOwner && detailsState.phase !== 'unopened';
   const { width, fontScale } = useWindowDimensions();
-  const { styles: localStyles, settings } = useReaderThemeStyles(createStyles);
+  const { styles: localStyles, settings } = useReaderThemeStyles(createAccountOverviewPanelStyles);
   const largeText = settings.uiFontScale * fontScale >= 1.35 || width < 360;
   const profile = data.profile;
   const overview = data.overview;

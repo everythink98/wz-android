@@ -116,14 +116,14 @@ const validationIssueSchema = z.strictObject({
   from: z.number().int().nonnegative().optional(),
   to: z.number().int().nonnegative().optional()
 });
-const snapshotSchema = z.strictObject({
+const snapshotMetadata = {
   revision: z.number().int().nonnegative(),
-  markdown: z.string().max(MAX_COMPOSER_MARKDOWN_LENGTH),
   mode: composerModeSchema,
   isEmpty: z.boolean(),
   validationIssues: z.array(validationIssueSchema).max(MAX_COMPOSER_VALIDATION_ISSUES),
   pendingNodeSeekPolls: z.array(pendingPollSchema).max(MAX_COMPOSER_POLL_COUNT)
-});
+};
+const snapshotSchema = z.strictObject({ ...snapshotMetadata, markdown: z.string().max(MAX_COMPOSER_MARKDOWN_LENGTH) });
 const editorThemeSchema = z.strictObject({
   dark: z.boolean(),
   ink: z.string().max(40),
@@ -238,6 +238,7 @@ export const composerHostMessageSchema = z.discriminatedUnion('type', [
     payload: z
       .strictObject({
         requestId: z.string().min(1).max(80),
+        markdownFrom: z.string().min(1).max(80).optional(),
         closeDocumentEpoch: z.number().int().nonnegative().optional(),
         submission: z.strictObject({ documentEpoch: z.number().int().nonnegative() }).optional()
       })
@@ -303,6 +304,15 @@ export const composerEditorMessageSchema = z.discriminatedUnion('type', [
       isEmpty: z.boolean(),
       canUndo: z.boolean(),
       canRedo: z.boolean()
+    })
+  }),
+  z.strictObject({
+    type: z.literal('SNAPSHOT_METADATA'),
+    payload: z.strictObject({
+      documentEpoch: z.number().int().nonnegative(),
+      requestId: z.string().min(1).max(80),
+      markdownFrom: z.string().min(1).max(80),
+      snapshot: z.strictObject(snapshotMetadata)
     })
   }),
   z.strictObject({

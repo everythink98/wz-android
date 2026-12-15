@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, fireEvent, render, waitFor } from '../render';
-import React from 'react';
+import { actAndWait } from '../../helpers/actAndWait';
 import { StyleSheet, Text, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
@@ -24,6 +24,7 @@ import { seedLinuxDoAccount } from '../seedLinuxDoAccount';
 import { settleLocalIdentityRestore } from '../settleLocalIdentityRestore';
 
 import { createLoginWebViewFixture } from './loginWebViewFixture';
+import { expectCalledOnce, expectNoCalls, expectNoLabels, expectTexts } from '../checks';
 
 const {
   views: mockMountedWebViews,
@@ -33,38 +34,12 @@ const {
   extractStage2AttemptId
 } = createLoginWebViewFixture();
 
-jest.mock('react-native-safe-area-context', () => ({
-  ...jest.requireActual<typeof import('react-native-safe-area-context')>('react-native-safe-area-context'),
-  useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 })
-}));
-
-jest.mock('react-native-webview', () => {
-  const ReactModule = require('react') as typeof React;
-  const { View: NativeView } = require('react-native') as typeof import('react-native');
-  return {
-    WebView: ReactModule.forwardRef(function MockWebView(
-      props: Record<string, unknown>,
-      ref: React.ForwardedRef<unknown>
-    ) {
-      const testID = typeof props.testID === 'string' ? props.testID : 'unnamed-webview';
-      const injectJavaScript = ReactModule.useMemo(() => jest.fn(), []);
-      ReactModule.useImperativeHandle(
-        ref,
-        () => ({
-          stopLoading: jest.fn(),
-          injectJavaScript,
-          reload: jest.fn(),
-          postMessage: jest.fn()
-        }),
-        [injectJavaScript]
-      );
-      ReactModule.useLayoutEffect(() => {
-        return mockMountWebView(testID, { props, injectJavaScript });
-      }, [injectJavaScript, props, testID]);
-      return ReactModule.createElement(NativeView, { ...props, testID });
-    })
-  };
-});
+jest.mock('react-native-webview', () =>
+  (require('../webViewMock') as typeof import('../webViewMock')).createWebViewMock({
+    defaultTestID: 'unnamed-webview',
+    onLayoutSync: (testID, record) => mockMountWebView(testID, record)
+  })
+);
 
 jest.mock('@/platform/network/managedCookies', () => ({
   ...jest.requireActual<typeof import('@/platform/network/managedCookies')>('@/platform/network/managedCookies'),
@@ -188,8 +163,7 @@ describe('LoginWebViewSurface single source of truth', () => {
         paddingRight: 8
       });
       expect(view.getByTestId('login-webview-content')).toBeTruthy();
-      expect(view.getByText('正在打开登录页面…')).toBeTruthy();
-      expect(view.getByText('网络异常')).toBeTruthy();
+      expectTexts(view, '正在打开登录页面…', '网络异常');
       expect(view.root?.queryAll((node) => String(node.type) === 'Modal')).toHaveLength(0);
 
       await view.rerender(
@@ -214,8 +188,7 @@ describe('LoginWebViewSurface single source of truth', () => {
       });
       await fireEvent.press(view.getByTestId('surface-back'));
       await fireEvent.press(view.getByTestId('surface-close'));
-      expect(onBack).toHaveBeenCalledTimes(1);
-      expect(onClose).toHaveBeenCalledTimes(1);
+      expectCalledOnce({ onBack, onClose });
     } finally {
       await view.unmount();
     }
@@ -264,9 +237,7 @@ describe('UnifiedLoginModal restored legacy compatibility mode', () => {
 
       const { view, runtime } = await renderUnifiedRuntime(site, fetcher, { mode, proxyEnabled: true });
       try {
-        await act(async () => {
-          await runtime().center.handleAccountCenterCommand({ type: 'open-login', site });
-        });
+        await actAndWait(() => runtime().center.handleAccountCenterCommand({ type: 'open-login', site }));
         expect(await view.findByTestId('custom-login-form-view')).toBeTruthy();
         expect(view.queryByTestId('login-webview')).toBeNull();
         await fireEvent.press(view.getByTestId('login-method-legacy-webview'));
@@ -365,9 +336,7 @@ describe('UnifiedLoginModal restored legacy compatibility mode', () => {
     const fetcher = jest.fn<Fetcher>(async () => Response.json({ current_user: { id: 7, username: 'alice' } }));
     const { view, runtime } = await renderUnifiedRuntime('linuxdo', fetcher);
     try {
-      await act(async () => {
-        await runtime().center.handleAccountCenterCommand({ type: 'open-login', site: 'linuxdo' });
-      });
+      await actAndWait(() => runtime().center.handleAccountCenterCommand({ type: 'open-login', site: 'linuxdo' }));
       await fireEvent.press(await view.findByTestId('login-method-legacy-webview'));
       await waitFor(() => expect(view.getByTestId('login-webview')).toBeTruthy());
       expect((mockMountedWebViews.get('login-webview')?.props.source as { uri?: string })?.uri).toBe(
@@ -421,61 +390,54 @@ describe('UnifiedLoginModal restored legacy compatibility mode', () => {
   it('tracks floating loading pill across mainFrameLoadStart/loadEnd/error/renderProcessGone/refresh and renders errorBox', async () => {
     const fetcher = jest.fn<Fetcher>(async () => Response.json({}));
     const { view, runtime, rerender } = await renderUnifiedRuntime('yaohuo', fetcher);
-    try {
-      await act(async () => {
-        await runtime().center.handleAccountCenterCommand({ type: 'open-login', site: 'yaohuo' });
-      });
-      await fireEvent.press(await view.findByTestId('login-method-legacy-webview'));
-      const webView = await view.findByTestId('login-webview');
+    await actAndWait(() => runtime().center.handleAccountCenterCommand({ type: 'open-login', site: 'yaohuo' }));
+    await fireEvent.press(await view.findByTestId('login-method-legacy-webview'));
+    const webView = await view.findByTestId('login-webview');
 
-      const firstDocument = mockMountedWebViews.get('login-webview')!;
-      expect(firstDocument.props.userAgent).toBeUndefined();
-      expect(firstDocument.props.injectedJavaScript).toBeUndefined();
+    const firstDocument = mockMountedWebViews.get('login-webview')!;
+    expect(firstDocument.props.userAgent).toBeUndefined();
+    expect(firstDocument.props.injectedJavaScript).toBeUndefined();
 
-      // Starts loading on mount.
-      expect(view.getByText('正在打开登录页面…')).toBeTruthy();
+    // Starts loading on mount.
+    expect(view.getByText('正在打开登录页面…')).toBeTruthy();
 
-      // Finishes loading on loadEnd.
-      await fireEvent(webView, 'loadEnd', { nativeEvent: { url: 'https://www.yaohuo.me/waplogin.aspx?siteid=1000' } });
-      expect(view.queryByText('正在打开登录页面…')).toBeNull();
+    // Finishes loading on loadEnd.
+    await fireEvent(webView, 'loadEnd', { nativeEvent: { url: 'https://www.yaohuo.me/waplogin.aspx?siteid=1000' } });
+    expect(view.queryByText('正在打开登录页面…')).toBeNull();
 
-      expect(firstDocument.injectJavaScript).not.toHaveBeenCalled();
-      expect(fetcher).not.toHaveBeenCalled();
+    expectNoCalls({ injectJavaScript: firstDocument.injectJavaScript, fetcher });
 
-      // Resumes loading on mainFrameLoadStart, stops on onError and shows errorBox.
-      await fireEvent(webView, 'mainFrameLoadStart', { nativeEvent: { url: 'https://www.yaohuo.me/waplogin.aspx' } });
-      expect(view.getByText('正在打开登录页面…')).toBeTruthy();
+    // Resumes loading on mainFrameLoadStart, stops on onError and shows errorBox.
+    await fireEvent(webView, 'mainFrameLoadStart', { nativeEvent: { url: 'https://www.yaohuo.me/waplogin.aspx' } });
+    expect(view.getByText('正在打开登录页面…')).toBeTruthy();
 
-      await fireEvent(webView, 'error', { nativeEvent: { description: 'net::ERR_CONNECTION_TIMED_OUT' } });
-      expect(view.queryByText('正在打开登录页面…')).toBeNull();
-      expect(view.getByText('登录页面加载失败：net::ERR_CONNECTION_TIMED_OUT')).toBeTruthy();
+    await fireEvent(webView, 'error', { nativeEvent: { description: 'net::ERR_CONNECTION_TIMED_OUT' } });
+    expect(view.queryByText('正在打开登录页面…')).toBeNull();
+    expect(view.getByText('登录页面加载失败：net::ERR_CONNECTION_TIMED_OUT')).toBeTruthy();
 
-      // Refresh clears errorBox and shows loading pill again.
-      await fireEvent.press(view.getByTestId('legacy-webview-refresh-button'));
-      expect(view.queryByText(/net::ERR_CONNECTION_TIMED_OUT/)).toBeNull();
-      expect(view.getByText('正在打开登录页面…')).toBeTruthy();
+    // Refresh clears errorBox and shows loading pill again.
+    await fireEvent.press(view.getByTestId('legacy-webview-refresh-button'));
+    expect(view.queryByText(/net::ERR_CONNECTION_TIMED_OUT/)).toBeNull();
+    expect(view.getByText('正在打开登录页面…')).toBeTruthy();
 
-      await act(() =>
-        (firstDocument.props.onError as (event: unknown) => void)({ nativeEvent: { description: '旧页面错误' } })
-      );
-      expect(view.queryByText(/旧页面错误/)).toBeNull();
-      expect(view.getByText('正在打开登录页面…')).toBeTruthy();
+    await act(() =>
+      (firstDocument.props.onError as (event: unknown) => void)({ nativeEvent: { description: '旧页面错误' } })
+    );
+    expect(view.queryByText(/旧页面错误/)).toBeNull();
+    expect(view.getByText('正在打开登录页面…')).toBeTruthy();
 
-      // onRenderProcessGone hides loading pill and renders errorBox.
-      await fireEvent(view.getByTestId('login-webview'), 'renderProcessGone', {});
-      expect(view.queryByText('正在打开登录页面…')).toBeNull();
-      expect(view.getByText('登录页面已停止，请点击刷新重试。')).toBeTruthy();
+    // onRenderProcessGone hides loading pill and renders errorBox.
+    await fireEvent(view.getByTestId('login-webview'), 'renderProcessGone', {});
+    expect(view.queryByText('正在打开登录页面…')).toBeNull();
+    expect(view.getByText('登录页面已停止，请点击刷新重试。')).toBeTruthy();
 
-      // webViewBlockMessage hides loading pill and shows block error in errorBox.
-      await fireEvent.press(view.getByTestId('legacy-webview-refresh-button'));
-      expect(view.getByText('正在打开登录页面…')).toBeTruthy();
-      await rerender({ webViewBlockMessage: '代理切换中，请稍候。' });
-      expect(view.queryByText('正在打开登录页面…')).toBeNull();
-      expect(view.getByText('代理切换中，请稍候。')).toBeTruthy();
-      expect(view.queryByTestId('login-webview')).toBeNull();
-    } finally {
-      await view.unmount();
-    }
+    // webViewBlockMessage hides loading pill and shows block error in errorBox.
+    await fireEvent.press(view.getByTestId('legacy-webview-refresh-button'));
+    expect(view.getByText('正在打开登录页面…')).toBeTruthy();
+    await rerender({ webViewBlockMessage: '代理切换中，请稍候。' });
+    expect(view.queryByText('正在打开登录页面…')).toBeNull();
+    expect(view.getByText('代理切换中，请稍候。')).toBeTruthy();
+    expect(view.queryByTestId('login-webview')).toBeNull();
   });
 
   it('shows email guidance until the submitted login needs a read-only identity retry', async () => {
@@ -489,15 +451,13 @@ describe('UnifiedLoginModal restored legacy compatibility mode', () => {
     const { view, runtime } = await renderUnifiedRuntime('nodeseek', fetcher);
     const theme = createTheme({ theme: 'light' });
     try {
-      await act(async () => {
-        await runtime().center.handleAccountCenterCommand({ type: 'open-login', site: 'nodeseek' });
-      });
+      await actAndWait(() => runtime().center.handleAccountCenterCommand({ type: 'open-login', site: 'nodeseek' }));
       await waitFor(() => expect(view.getByTestId('inline-turnstile-webview')).toBeTruthy());
 
       await fireEvent.changeText(view.getByTestId('custom-login-account-input'), 'ns_alice');
       await fireEvent.changeText(view.getByTestId('custom-login-secret-input'), 'ns-secret');
       const nonce = extractStage1Nonce('inline-turnstile-webview');
-      await act(async () => {
+      await act(async () =>
         emitWebViewMessage('inline-turnstile-webview', 'https://www.nodeseek.com', {
           type: 'stage1-token',
           site: 'nodeseek',
@@ -505,14 +465,14 @@ describe('UnifiedLoginModal restored legacy compatibility mode', () => {
           nonce,
           token: 'tok-email-hint',
           obtainedAt: Date.now()
-        });
-      });
+        })
+      );
       await fireEvent.press(view.getByTestId('custom-login-submit-button'));
       await waitFor(() =>
         expect(view.getByTestId('stage2-clean-submit-webview', { includeHiddenElements: true })).toBeTruthy()
       );
       const attemptId = extractStage2AttemptId();
-      await act(async () => {
+      await act(async () =>
         emitWebViewMessage('stage2-clean-submit-webview', 'https://www.nodeseek.com', {
           type: 'stage2-result',
           site: 'nodeseek',
@@ -522,8 +482,8 @@ describe('UnifiedLoginModal restored legacy compatibility mode', () => {
           reason: 'nodeseek-email-signin',
           targetUrl: '/emailSignIn.html?token=abc123',
           message: '请完成邮箱验证以继续登录。'
-        });
-      });
+        })
+      );
 
       await waitFor(() => expect(view.getByTestId('unified-login-legacy-webview')).toBeTruthy());
       const promptNode = view.getByText('请完成邮箱验证以继续登录。');
@@ -553,15 +513,12 @@ describe('UnifiedLoginModal restored legacy compatibility mode', () => {
     const fetcher = jest.fn<Fetcher>(async () => Response.json({}));
     const { view, runtime } = await renderUnifiedRuntime('linuxdo', fetcher);
     try {
-      await act(async () => {
-        await runtime().center.handleAccountCenterCommand({ type: 'open-login', site: 'linuxdo' });
-      });
+      await actAndWait(() => runtime().center.handleAccountCenterCommand({ type: 'open-login', site: 'linuxdo' }));
       await fireEvent.press(await view.findByTestId('login-method-github-oauth'));
       await waitFor(() => expect(view.getByTestId('unified-login-github-oauth')).toBeTruthy());
 
       // Exact title & subtitle matching LinuxDoVerifyModal githubAuthMode.
-      expect(view.getByText('应用内 GitHub 登录')).toBeTruthy();
-      expect(view.getByText('完成 GitHub 授权后将自动返回主站，支持切后台确认 2FA')).toBeTruthy();
+      expectTexts(view, '应用内 GitHub 登录', '完成 GitHub 授权后将自动返回主站，支持切后台确认 2FA');
 
       // Zero nested Modals; header, back, and close testIDs preserved.
       expect(view.root?.queryAll((node) => String(node.type) === 'Modal')).toHaveLength(1);
@@ -570,8 +527,7 @@ describe('UnifiedLoginModal restored legacy compatibility mode', () => {
       expect(view.getByTestId('unified-login-close')).toBeTruthy();
 
       // Actions toolbar is completely omitted in github_oauth (matching LinuxDoVerifyModal.tsx:139).
-      expect(view.queryByLabelText('填入已保存登录信息')).toBeNull();
-      expect(view.queryByLabelText('网站验证')).toBeNull();
+      expectNoLabels(view, '填入已保存登录信息', '网站验证');
       expect(view.queryByTestId('legacy-webview-clear-button')).toBeNull();
       expect(view.root?.queryAll((node) => node.props.horizontal === true)).toHaveLength(0);
 

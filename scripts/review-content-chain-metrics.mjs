@@ -6,7 +6,8 @@ export const REVIEW_CHECK_NAMES = [
       'cf-words',
       'over-envelope',
       'challenge',
-      'whitespace-title-only-challenge',
+      'whitespace-title-only',
+      ...(source === 'linuxdo' ? ['whitespace-title-and-body'] : []),
       'reinjected-pending-deadline'
     ].map((sample) => `webview-${source}-${sample}`)
   ),

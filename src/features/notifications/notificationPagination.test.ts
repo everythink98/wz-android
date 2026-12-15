@@ -11,6 +11,7 @@ import {
   type NotificationListPage,
   type NotificationPageParam
 } from './notificationPagination';
+import { informationNotification } from '../../../tests/helpers/notificationFixtures';
 
 describe('notification pagination', () => {
   it.each(['all', 'linuxdo'] as const)('locates a late cursor cycle in %s without rescanning earlier pages', (list) => {
@@ -157,16 +158,13 @@ describe('notification pagination', () => {
   it.each(['refresh', 'partial retry', 'complete retry'] as const)(
     'keeps a newer row when %s overlaps a retained page',
     (read) => {
-      const old: ForumNotification = {
+      const old: ForumNotification = informationNotification({
         source: 'linuxdo',
         id: 'moved',
-        kind: 'reply',
         actor: { name: 'author' },
         title: 'old',
-        createdAt: null,
-        unread: true,
-        target: { type: 'information' }
-      };
+        unread: true
+      });
       const updated = { ...old, title: 'new', unread: false };
       const other = { ...old, source: 'nodeseek' as const };
       const retained = { ...old, id: 'retained' };
@@ -217,16 +215,8 @@ describe('notification pagination', () => {
   );
 
   it('merges another partial source page without losing valid messages or advancing that source', () => {
-    const item = (source: ForumNotification['source'], id: string): ForumNotification => ({
-      source,
-      id,
-      kind: 'reply',
-      actor: { name: 'author' },
-      title: id,
-      createdAt: null,
-      unread: true,
-      target: { type: 'information' }
-    });
+    const item = (source: ForumNotification['source'], id: string): ForumNotification =>
+      informationNotification({ source, id, actor: { name: 'author' }, title: id, unread: true });
     const known = item('linuxdo', 'known');
     const next = item('linuxdo', 'new');
     const other = item('nodeseek', 'other');

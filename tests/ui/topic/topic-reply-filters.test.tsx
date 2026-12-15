@@ -5,23 +5,27 @@ import { inactivePostInteractionActions } from '../topicInteractionFixture';
 import { composerHostMessages } from '../composerHostMessages';
 import * as keyboardHandoff from '@/ui/hooks/useKeyboardHandoff';
 import { createStardustPayments } from '@/features/topic/actions/stardustPayments';
-import { projectTestAccountSessions, testAccountUser } from '../../helpers/accountSessions';
-import { act, fireEvent, render, waitFor, within } from '../render';
+import {
+  confirmedSessionSnapshot,
+  projectTestAccountSessions,
+  testAccountUser,
+  createSiteSessionStates
+} from '../../helpers/accountSessions';
+import { pressLabels, act, fireEvent, render, waitFor, within } from '../render';
+import { actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 import { finishReplyLongPress } from './replyCopyGesture';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   PixelRatio,
   Dimensions,
   DeviceEventEmitter,
-  ScrollView,
   StyleSheet,
   Text,
   ToastAndroid,
   View,
   type StyleProp,
   type ViewStyle,
-  type ViewInstance,
-  type ScrollViewInstance
+  type ViewInstance
 } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
 import type {
@@ -55,7 +59,6 @@ import { NavigationBackdropProvider } from '@/ui/navigation/NavigationGlass';
 import { resolveReaderStyleSettings, createTheme, readerRadii } from '@/ui/theme/tokens';
 import type { InteractionType } from '@/domain/forum/topicActionState';
 import { decideTopicAction, type TopicActionDecisionFor } from '@/features/topic/actions/topicActionDecision';
-import { createSiteSessionStates } from '@/domain/session/siteSessionState';
 import type { TopicActionsController } from '@/features/topic/actions/useTopicActionsController';
 import type { useTopicController } from '@/features/topic/useTopicController';
 import {
@@ -80,10 +83,12 @@ import type { FlashListRef } from '@shopify/flash-list';
 import { RequestCanceledError } from '@/platform/network/request';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { renderHook } from '@testing-library/react-native';
-import { useRecyclerViewController } from '@shopify/flash-list/dist/recyclerview/hooks/useRecyclerViewController';
-import { createNativeScrollAnchor } from '../shared/nativeScrollAnchor';
 import { RecyclerViewManager } from '@shopify/flash-list/dist/recyclerview/RecyclerViewManager';
+import { measuredReplyList, mountReplyScroller, prepareReplyRecycler } from './replyRecycler';
 import { useBoundDetection } from '@shopify/flash-list/dist/recyclerview/hooks/useBoundDetection';
+import { createTestTopic, createTestReply } from '../../helpers/topicFixtures';
+import { layoutEvent, webViewMessage } from '../../helpers/nativeEvents';
+import { expectCalledOnce, expectLabels, expectNoCalls, expectNoLabels, expectNoTexts, expectTexts } from '../checks';
 
 const mockStartSweep = jest.fn((value: unknown) => value);
 jest.mock('react-native-reanimated', () => ({
@@ -161,8 +166,42 @@ function replyListScrollEvent(y: number, correction = 0, cycleId?: number) {
     }
   };
 }
+
+const beginReplyDrag = (...args: Parameters<typeof replyListScrollEvent>) =>
+  act(() => lastFlashListProps.onScrollBeginDrag(replyListScrollEvent(...args)));
+const scrollReplies = (...args: Parameters<typeof replyListScrollEvent>) =>
+  act(() => lastFlashListProps.onScroll(replyListScrollEvent(...args)));
+
 let mockBodyMediaViewportRowKeys: readonly string[] = [];
 let mockOriginalImageUpgradeStates: { enabled: boolean; html: string }[] = [];
+
+function currentRows(): TopicListItem[] {
+  return lastFlashListProps.data;
+}
+
+function replyHeader(
+  rows: TopicListItem[],
+  type: 'replyContent' | 'replySignatureContent' = 'replyContent',
+  title?: string
+) {
+  const row = rows.find(
+    (item) =>
+      item.type === type &&
+      item.content.type === 'disclosureHeader' &&
+      (title === undefined || item.content.titleLabel === title)
+  );
+  if (!row) throw new Error(`Missing ${type} disclosure ${title ?? 'header'}`);
+  return row;
+}
+
+function replyImage(
+  rows: TopicListItem[],
+  type: 'replyContent' | 'replySignatureContent' | 'replyQuoteContent' = 'replyContent'
+) {
+  const row = rows.find((item) => item.type === type && item.content.networkMediaCount === 1);
+  if (!row) throw new Error(`Missing ${type} image row`);
+  return row;
+}
 
 function reportViewableRows(items: readonly TopicListItem[], ...rows: TopicListItem[]) {
   return lastFlashListProps.onViewableItemsChanged({
@@ -177,44 +216,14 @@ function lastReplyListIndex(floor: number) {
 jest.mock('@shopify/flash-list', () => {
   const ReactModule = require('react') as typeof React;
   const { View: NativeView } = require('react-native') as typeof import('react-native');
-  const { useFlashListContext } = jest.requireActual<
-    typeof import('@shopify/flash-list/dist/recyclerview/RecyclerViewContextProvider')
-  >('@shopify/flash-list/dist/recyclerview/RecyclerViewContextProvider');
-  const { useLayoutState } = jest.requireActual<
-    typeof import('@shopify/flash-list/dist/recyclerview/hooks/useLayoutState')
-  >('@shopify/flash-list/dist/recyclerview/hooks/useLayoutState');
   const { ViewHolder } = jest.requireActual<typeof import('@shopify/flash-list/dist/recyclerview/ViewHolder')>(
     '@shopify/flash-list/dist/recyclerview/ViewHolder'
   );
-  return {
-    useFlashListContext,
-    useLayoutState,
-    FlashList: ReactModule.forwardRef(function FlashList(
-      {
-        accessibilityLabel,
-        data = [],
-        keyExtractor,
-        ListFooterComponent,
-        ListHeaderComponent,
-        renderItem,
-        testID,
-        ...props
-      }: {
-        accessibilityLabel?: string;
-        data?: TopicListItem[];
-        keyExtractor?: (item: TopicListItem, index: number) => string;
-        ListFooterComponent?: React.ReactNode;
-        ListHeaderComponent?: React.ReactNode;
-        renderItem?: (info: { item: TopicListItem; index: number }) => React.ReactNode;
-        testID?: string;
-        style?: React.ComponentProps<typeof View>['style'];
-        importantForAccessibility?: React.ComponentProps<typeof View>['importantForAccessibility'];
-        accessibilityElementsHidden?: boolean;
-        onTouchStart?: React.ComponentProps<typeof View>['onTouchStart'];
-        [key: string]: unknown;
-      },
-      ref: React.ForwardedRef<{ scrollToIndex: (options: unknown) => void; scrollToOffset: (options: unknown) => void }>
-    ) {
+  return require('../flashListMock').createFlashListMock({
+    hooks: 'actual-context-layout',
+    onRender: (props: Record<string, any>) => {
+      const data: TopicListItem[] = props.data ?? [];
+      const { keyExtractor, ListHeaderComponent, renderItem } = props;
       const oracleRefs = ReactModule.useRef<MockHolderProps['refHolder']>(new Map());
       const oracleRenderItem = ReactModule.useMemo<NonNullable<MockHolderProps['renderItem']>>(
         () => (info) => {
@@ -225,38 +234,6 @@ jest.mock('@shopify/flash-list', () => {
         },
         [data, renderItem]
       );
-      ReactModule.useImperativeHandle(ref, () => ({
-        scrollToIndex: (options: unknown) => {
-          const result = mockScrollToIndex(options);
-          if (!mockScrollToIndex.getMockImplementation()) {
-            const { index, viewOffset = 0 } = options as { index: number; viewOffset?: number };
-            const layout = mockGetLayout(index) || { y: index * 900 };
-            if (typeof props.onScroll === 'function')
-              props.onScroll({
-                nativeEvent: {
-                  ...replyListDragEvent.nativeEvent,
-                  contentOffset: { x: 0, y: layout.y + (mockGetFirstItemOffset() || 0) + viewOffset }
-                }
-              });
-          }
-          return result;
-        },
-        scrollToOffset: (options: unknown) => {
-          const result = mockScrollToOffset(options);
-          if (!mockScrollToOffset.getMockImplementation() && typeof props.onScroll === 'function')
-            props.onScroll({
-              nativeEvent: {
-                ...replyListDragEvent.nativeEvent,
-                contentOffset: { x: 0, y: (options as { offset: number }).offset }
-              }
-            });
-          return result;
-        },
-        getLayout: (index: number) =>
-          mockGetLayout(index) || { x: 0, y: index * 900, width: 320, height: 900, isHeightMeasured: true },
-        getFirstItemOffset: () => mockGetFirstItemOffset(),
-        getNativeScrollRef: () => mockTopicScrollView
-      }));
       lastFlashListItemTypes = data.map((item) => String((item as { type?: unknown }).type || 'unknown'));
       lastFlashListItemKeys = data.map((item, index) => keyExtractor?.(item, index) ?? String(index));
       const didLoad = ReactModule.useRef(false);
@@ -289,18 +266,49 @@ jest.mock('@shopify/flash-list', () => {
               )
               .slice(0, 1)
           : cells;
-      return ReactModule.createElement(
-        NativeView,
-        {
-          accessibilityLabel,
-          testID,
+      return {
+        cells: renderedCells,
+        containerProps: {
+          accessibilityLabel: props.accessibilityLabel,
+          testID: props.testID,
           style: props.style,
           importantForAccessibility: props.importantForAccessibility,
           accessibilityElementsHidden: props.accessibilityElementsHidden,
           onTouchStart: props.onTouchStart
         },
-        ListHeaderComponent,
-        ...renderedCells.map(({ item, index }, slot) =>
+        handle: {
+          scrollToIndex: (options: unknown) => {
+            const result = mockScrollToIndex(options);
+            if (!mockScrollToIndex.getMockImplementation()) {
+              const { index, viewOffset = 0 } = options as { index: number; viewOffset?: number };
+              const layout = mockGetLayout(index) || { y: index * 900 };
+              if (typeof props.onScroll === 'function')
+                props.onScroll({
+                  nativeEvent: {
+                    ...replyListDragEvent.nativeEvent,
+                    contentOffset: { x: 0, y: layout.y + (mockGetFirstItemOffset() || 0) + viewOffset }
+                  }
+                });
+            }
+            return result;
+          },
+          scrollToOffset: (options: unknown) => {
+            const result = mockScrollToOffset(options);
+            if (!mockScrollToOffset.getMockImplementation() && typeof props.onScroll === 'function')
+              props.onScroll({
+                nativeEvent: {
+                  ...replyListDragEvent.nativeEvent,
+                  contentOffset: { x: 0, y: (options as { offset: number }).offset }
+                }
+              });
+            return result;
+          },
+          getLayout: (index: number) =>
+            mockGetLayout(index) || { x: 0, y: index * 900, width: 320, height: 900, isHeightMeasured: true },
+          getFirstItemOffset: () => mockGetFirstItemOffset(),
+          getNativeScrollRef: () => mockTopicScrollView
+        },
+        renderCell: ({ index, item, slot }: { index: number; item: TopicListItem; slot: number }) =>
           mockRealViewportCells
             ? ReactModule.createElement(ViewHolder, {
                 key: `viewport-slot-${slot}`,
@@ -319,12 +327,9 @@ jest.mock('@shopify/flash-list', () => {
                 { key: mockRecycledReplySlot ? 'physical-reply-slot' : (keyExtractor?.(item, index) ?? index) },
                 renderItem?.({ item, index })
               )
-        ),
-        ListFooterComponent
-      );
-    }),
-    useMappingHelper: () => ({ getMappingKey: (key: string | number) => String(key) })
-  };
+      };
+    }
+  });
 });
 
 jest.mock('@/features/topic/selection/TopicSelectionSurface', () => {
@@ -360,100 +365,13 @@ jest.mock('@/features/topic/media/TopicBodyMediaCoordinator', () => {
 
 jest.mock('expo-image', () => ({ Image: () => null }));
 jest.mock('expo-clipboard', () => ({ setStringAsync: jest.fn(() => Promise.resolve()) }));
-jest.mock('expo-video', () => ({
-  VideoView: () => null,
-  useVideoPlayer: () => ({ pause: jest.fn(), play: jest.fn(), playing: false })
-}));
 
-jest.mock('react-native-render-html', () => {
-  const ReactModule = require('react') as typeof React;
-  const { Text: NativeText, View: NativeView } = require('react-native') as typeof import('react-native');
-  const Passthrough = ({ children }: { children?: React.ReactNode }) =>
-    ReactModule.createElement(ReactModule.Fragment, null, children);
-  const RenderersContext = ReactModule.createContext<Record<string, React.ComponentType<any>>>({});
-  const nodeText = (node: { children?: unknown[]; data?: unknown }): string =>
-    `${typeof node.data === 'string' ? node.data : ''}${
-      Array.isArray(node.children)
-        ? node.children.map((child) => nodeText(child as { children?: unknown[]; data?: unknown })).join('')
-        : ''
-    }`;
-  return {
-    useContentWidth: () => 720,
-    __useMockRenderers: () => ReactModule.useContext(RenderersContext),
-    HTMLContentModel: { block: 'block', mixed: 'mixed', textual: 'textual' },
-    HTMLElementModel: { fromCustomModel: () => ({}) },
-    RenderHTMLConfigProvider: ({
-      children,
-      defaultTextProps,
-      renderers = {}
-    }: {
-      children?: React.ReactNode;
-      defaultTextProps?: { selectable?: boolean };
-      renderers?: Record<string, React.ComponentType<any>>;
-    }) => {
-      ReactModule.useEffect(() => mockHtmlConfigMounted(defaultTextProps?.selectable), [defaultTextProps?.selectable]);
-      return ReactModule.createElement(RenderersContext.Provider, { value: renderers }, children);
-    },
-    TChildrenRenderer: ({ tchildren }: { tchildren: { children?: unknown[]; data?: unknown; nodeIndex?: number }[] }) =>
-      ReactModule.createElement(
-        NativeView,
-        null,
-        ...tchildren.map((child, index) =>
-          ReactModule.createElement(NativeText, { key: child.nodeIndex ?? index }, nodeText(child))
-        )
-      ),
-    TRenderEngineProvider: Passthrough,
-    defaultHTMLElementModels: {
-      details: { extend: () => ({}) },
-      summary: { extend: () => ({}) }
-    },
-    useTNodeChildrenProps: () => ({})
-  };
-});
-
-jest.mock('lucide-react-native', () => {
-  const Icon = () => null;
-  return {
-    ArrowRight: Icon,
-    Bookmark: Icon,
-    BookmarkCheck: Icon,
-    BookMarked: Icon,
-    Bug: Icon,
-    Check: Icon,
-    CheckCircle: Icon,
-    ChevronDown: Icon,
-    ChevronLeft: Icon,
-    ChevronRight: Icon,
-    ChevronUp: Icon,
-    CircleCheck: Icon,
-    CircleHelp: Icon,
-    ClipboardList: Icon,
-    CodeXml: Icon,
-    Copy: Icon,
-    Drumstick: Icon,
-    Flame: Icon,
-    Ham: Icon,
-    Lightbulb: Icon,
-    List: Icon,
-    ListOrdered: Icon,
-    MoreHorizontal: Icon,
-    UserRound: Icon,
-    Maximize2: Icon,
-    Minimize2: Icon,
-    Quote: Icon,
-    Redo2: Icon,
-    Search: Icon,
-    SquarePen: Icon,
-    Star: Icon,
-    ThumbsDown: Icon,
-    ThumbsUp: Icon,
-    TextCursorInput: Icon,
-    TriangleAlert: Icon,
-    Undo2: Icon,
-    X: Icon,
-    Zap: Icon
-  };
-});
+jest.mock('react-native-render-html', () =>
+  require('../renderHtmlMock').createRenderHtmlMock({
+    contentWidth: 720,
+    onConfigMount: (selectable?: boolean) => mockHtmlConfigMounted(selectable)
+  })
+);
 
 jest.mock('@/ui/avatar/Avatar', () => {
   const ReactModule = require('react') as typeof React;
@@ -762,14 +680,11 @@ const theme = createTheme(readerData.settings);
 const htmlStyles = buildHtmlRenderingStyles({ settings: readerData.settings, theme });
 const noop = () => undefined;
 const sourceReplies: Reply[] = [
-  { author: 'alice', contentHtml: '<p>first answer</p>', createdAt: '2026-07-14T00:01:00.000Z', floor: 1 },
-  {
-    author: 'bob',
-    contentHtml: '<p>second needle</p><img src="https://img.example.com/2.png">',
-    createdAt: '2026-07-14T00:02:00.000Z',
-    floor: 2
-  },
-  { author: 'alice', contentHtml: '<p>third needle</p>', createdAt: '2026-07-14T00:03:00.000Z', floor: 3 }
+  createTestReply(1, 'alice', '<p>first answer</p>', { createdAt: '2026-07-14T00:01:00.000Z' }),
+  createTestReply(2, 'bob', '<p>second needle</p><img src="https://img.example.com/2.png">', {
+    createdAt: '2026-07-14T00:02:00.000Z'
+  }),
+  createTestReply(3, 'alice', '<p>third needle</p>', { createdAt: '2026-07-14T00:03:00.000Z' })
 ];
 const replyWindowCases = (
   [
@@ -780,14 +695,12 @@ const replyWindowCases = (
   ] as const
 ).flatMap((source) => (['oldest', 'newest'] as const).map((order) => ({ ...source, order })));
 const topic: TopicDetail = {
-  source: 'v2ex',
-  id: 'topic-1',
-  title: '筛选测试主题',
-  author: 'alice',
-  authorId: 'alice',
-  url: 'https://www.v2ex.com/t/topic-1',
-  createdAt: '2026-07-14T00:00:00.000Z',
-  replyCount: sourceReplies.length,
+  ...createTestTopic('v2ex', 'topic-1', {
+    title: '筛选测试主题',
+    authorId: 'alice',
+    createdAt: '2026-07-14T00:00:00.000Z',
+    replyCount: sourceReplies.length
+  }),
   contentHtml: '',
   replies: sourceReplies
 };
@@ -800,7 +713,12 @@ const topicPoll: TopicPoll = {
   ]
 };
 
-function topicWithReplies(source: TopicDetail['source'], id: string, url: string, replies: Reply[]): TopicDetail {
+function topicWithReplies(
+  source: 'nodeseek' | 'linuxdo',
+  id: string,
+  replies: Reply[],
+  url = source === 'nodeseek' ? `https://www.nodeseek.com/post-${id}-1` : `https://linux.do/t/topic/${id}`
+): TopicDetail {
   return { ...topic, contentHtml: '<p>opening body</p>', id, replies, replyCount: replies.length, source, url };
 }
 
@@ -1209,6 +1127,14 @@ function TopicFilterHarness({
   );
 }
 
+function renderTopic(props: React.ComponentProps<typeof TopicFilterHarness> = {}) {
+  return render(<TopicFilterHarness {...props} />);
+}
+
+async function showNewestRepliesFirst(view: Awaited<ReturnType<typeof renderTopic>>) {
+  await pressLabels(view, '回复排序，当前正序', '倒序');
+}
+
 describe('NodeSeek reply count availability', () => {
   it('omits an unavailable NodeSeek total instead of showing the loaded window size', async () => {
     const nodeSeekTopic = {
@@ -1217,7 +1143,7 @@ describe('NodeSeek reply count availability', () => {
       url: 'https://www.nodeseek.com/post-topic-1-1',
       replyCount: undefined as unknown as number
     };
-    const view = await render(<TopicFilterHarness topicDetail={nodeSeekTopic} topicReplies={sourceReplies} />);
+    const view = await renderTopic({ topicDetail: nodeSeekTopic, topicReplies: sourceReplies });
 
     expect(view.getByTestId('topic-detail-loaded')).toBeTruthy();
     expect(view.queryByText('3 条')).toBeNull();
@@ -1265,7 +1191,7 @@ describe('Topic reply filters', () => {
       url: 'https://www.nodeseek.com/post-863650-1'
     };
     const next = { ...first, id: '928562', url: 'https://www.nodeseek.com/post-928562-1' };
-    const view = await render(<TopicFilterHarness selectedTopic={next} topicDetail={null} topicBusy />);
+    const view = await renderTopic({ selectedTopic: next, topicDetail: null, topicBusy: true });
     expect(view.queryByTestId('topic-screen-nodeseek-928562')).toBeNull();
 
     await view.rerender(<TopicFilterHarness topicDetail={first} />);
@@ -1289,8 +1215,8 @@ describe('Topic reply filters', () => {
     );
     const images = Array.from({ length: 8 }, (_, index) => `<img src="https://images.example/${index}.jpg">`);
     const detail = { ...topic, contentHtml: `<p>${images.join(separator)}</p>`, replyCount: 0, replies: [] };
-    const screen = await render(<TopicFilterHarness topicDetail={detail} topicReplies={[]} />);
-    const data = lastFlashListProps.data as TopicListItem[];
+    const screen = await renderTopic({ topicDetail: detail, topicReplies: [] });
+    const data = currentRows();
     const rows = data.flatMap((item, index) =>
       item.type === 'topicContent' && item.content.type === 'content' && item.content.row.type === 'richText'
         ? [index]
@@ -1325,7 +1251,7 @@ describe('Topic reply filters', () => {
   it('shares the non-selectable HTML configuration across mounted replies', async () => {
     mockHtmlConfigMounted.mockClear();
     const detail = { ...topic, contentHtml: '' };
-    const view = await render(<TopicFilterHarness topicDetail={detail} />);
+    const view = await renderTopic({ topicDetail: detail });
     expect(view.getByTestId('topic-detail-loaded')).toBeTruthy();
     expect(lastFlashListItemTypes.filter((type) => type.startsWith('reply')).length).toBeGreaterThan(1);
     expect(mockHtmlConfigMounted.mock.calls.filter(([selectable]) => selectable === false)).toHaveLength(1);
@@ -1347,8 +1273,7 @@ describe('Topic reply filters', () => {
       );
       const view = await render(page(true));
       await act(() => lastFlashListProps.onLoad());
-      await fireEvent.press(view.getByLabelText('回复排序，当前正序'));
-      await fireEvent.press(view.getByLabelText('倒序'));
+      await showNewestRepliesFirst(view);
       mockScrollToIndex.mockClear();
       if (dragged)
         await act(() => {
@@ -1375,10 +1300,10 @@ describe('Topic reply filters', () => {
     const uriB = replies[2].authorAvatar;
     const callsFor = <T,>(calls: readonly (readonly [T])[], value: T) => calls.filter(([key]) => key === value).length;
     mockRealViewportCells = true;
-    const view = await render(<TopicFilterHarness topicDetail={detail} topicReplies={replies} />);
+    const view = await renderTopic({ topicDetail: detail, topicReplies: replies });
     let control: Awaited<ReturnType<typeof render>> | undefined;
     try {
-      const data = lastFlashListProps.data as TopicListItem[];
+      const data = currentRows();
       const cells = data.filter((item): item is Extract<TopicListItem, { type: 'reply' }> => item.type === 'reply');
       expect(cells).toHaveLength(6);
       const observe = async (floors: number[]) => {
@@ -1442,9 +1367,7 @@ describe('Topic reply filters', () => {
       mockViewportBodyRender.mockClear();
       mockViewportBodyCommit.mockClear();
       await observe([4, 5]);
-      expect(mockViewportCellRender).not.toHaveBeenCalled();
-      expect(mockViewportBodyRender).not.toHaveBeenCalled();
-      expect(mockViewportBodyCommit).not.toHaveBeenCalled();
+      expectNoCalls({ mockViewportCellRender, mockViewportBodyRender, mockViewportBodyCommit });
 
       // Exercise the real memo boundary separately: the full harness rebuilds action props on rerender.
       const { MemoizedReplyItem: ActualMemoizedReplyItem } = jest.requireActual<
@@ -1522,18 +1445,15 @@ describe('Topic reply filters', () => {
     const view = await render(tree(firstReply));
     try {
       expect(lastFlashListItemTypes.filter((type) => type === 'reply')).toHaveLength(1);
-      expect(view.getByText('recycled-author-a')).toBeTruthy();
-      expect(view.getByText('recycled body A')).toBeTruthy();
+      expectTexts(view, 'recycled-author-a', 'recycled body A');
       expect(mockAvatarComponentLifecycle.mock.calls.filter(([, uri]) => uri === avatar)).toEqual([['mount', avatar]]);
       await fireEvent.press(view.getByText('#2'));
       expect(onLocateReply).toHaveBeenLastCalledWith({ floor: 2 });
       mockAvatarComponentLifecycle.mockClear();
 
       await view.rerender(tree(secondReply));
-      expect(view.queryByText('recycled-author-a')).toBeNull();
-      expect(view.queryByText('recycled body A')).toBeNull();
-      expect(view.getByText('recycled-author-b')).toBeTruthy();
-      expect(view.getByText('recycled body B')).toBeTruthy();
+      expectNoTexts(view, 'recycled-author-a', 'recycled body A');
+      expectTexts(view, 'recycled-author-b', 'recycled body B');
       expect(view.getByLabelText('avatar source linuxdo').props.accessibilityHint).toBe(avatar);
       await fireEvent.press(view.getByText('#3'));
       expect(onLocateReply).toHaveBeenLastCalledWith({ floor: 3 });
@@ -1556,7 +1476,7 @@ describe('Topic reply filters', () => {
     'keeps %s reply filters outside horizontal scroll surfaces',
     async (source) => {
       const detail = { ...topic, source };
-      const view = await render(<TopicFilterHarness topicDetail={detail} />);
+      const view = await renderTopic({ topicDetail: detail });
       let ancestor = view.getByLabelText('全部，已选择').parent;
       while (ancestor) {
         expect(ancestor.props.horizontal).not.toBe(true);
@@ -1576,7 +1496,7 @@ describe('Topic reply filters', () => {
     'keeps %s reply search above the keyboard through empty results and repeated keyboard layouts',
     async (source) => {
       const detail = { ...topic, source };
-      const view = await render(<TopicFilterHarness topicDetail={detail} />);
+      const view = await renderTopic({ topicDetail: detail });
       const viewport = () => view.getByTestId('topic-keyboard-viewport');
       const layout = (height: number) =>
         fireEvent(viewport(), 'layout', {
@@ -1648,7 +1568,7 @@ describe('Topic reply filters', () => {
       const sheet = await render(<ActualSheet {...props} />);
       const editor = sheet.getByTestId('structured-composer-webview');
       const message = (type: string, payload: object) =>
-        fireEvent(editor, 'message', { nativeEvent: { data: JSON.stringify({ type, payload }) } });
+        fireEvent(editor, 'message', webViewMessage({ type, payload }));
       await fireEvent(editor, 'loadEnd');
       await message('READY', { documentEpoch: 0, revision: 0 });
       await message('REQUEST_HOST_ACTION', {
@@ -1724,9 +1644,8 @@ describe('Topic reply filters', () => {
         .mockImplementation((_relative, callback) => callback(0, 640, 368, 52));
       mockMeasureTopicViewport.mockImplementation((callback) => callback(0, 80, 400, 420));
       mockScrollToOffset.mockImplementation(() => undefined);
-      const view = await render(<TopicFilterHarness topicDetail={detail} topicReplies={[]} />);
-      const layoutList = (height: number) =>
-        act(() => lastFlashListProps.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 400, height } } }));
+      const view = await renderTopic({ topicDetail: detail, topicReplies: [] });
+      const layoutList = (height: number) => act(() => lastFlashListProps.onLayout(layoutEvent(400, height)));
       const showKeyboard = () =>
         act(() =>
           DeviceEventEmitter.emit('keyboardDidShow', {
@@ -1940,9 +1859,7 @@ describe('Topic reply filters', () => {
       url: 'https://linux.do/t/2885866',
       contentHtml: `<aside class="quote" data-post="${postNumber}" data-topic="2686247" data-username="alice"><div class="title"><img width="24" height="24" src="https://example.com/alice.png"><a href="https://linux.do/t/2686247/${postNumber}">引用主题</a></div><blockquote>preview</blockquote></aside>`
     };
-    const view = await render(
-      <TopicFilterHarness topicDetail={quoteTopic} onOpenTopic={onOpenTopic} onLocateReply={onLocateReply} />
-    );
+    const view = await renderTopic({ topicDetail: quoteTopic, onOpenTopic, onLocateReply });
     const quoteCard = within(view.getByTestId(`topic-quote-2686247-${postNumber}`));
     expect(quoteCard.getByText('引用主题').props.numberOfLines).toBe(2);
     expect(quoteCard.getByText('alice').props.numberOfLines).toBe(1);
@@ -1975,7 +1892,7 @@ describe('Topic reply filters', () => {
     mockScrollToIndex.mockClear();
     const view = await render(tree(0));
     expect(mockScrollToOffset).not.toHaveBeenCalled();
-    await act(() => lastFlashListProps.onScroll(replyListScrollEvent(4000)));
+    await scrollReplies(4000);
     await view.rerender(tree(1, { kind: 'opening' }));
     await waitFor(() => expect(mockScrollToIndex).toHaveBeenCalledWith({ animated: false, index: 0, viewOffset: 0 }));
     expect(mockScrollToOffset).not.toHaveBeenCalled();
@@ -1987,41 +1904,34 @@ describe('Topic reply filters', () => {
     expect(onLocateReply).not.toHaveBeenCalled();
   });
   it('shows a Yaohuo site notice without fabricated content or reply tools', async () => {
-    const view = await render(
-      <TopicFilterHarness
-        selectedTopic={{ ...topic, source: 'yaohuo' }}
-        topicDetail={null}
-        topicReplies={[]}
-        topicError={{ kind: 'ordinary', message: '妖火提示：正在审核中！', reason: 'site-notice' }}
-      />
-    );
-    expect(view.getByText('妖火提示：正在审核中！')).toBeTruthy();
-    expect(view.getByText('重试')).toBeTruthy();
+    const view = await renderTopic({
+      selectedTopic: { ...topic, source: 'yaohuo' },
+      topicDetail: null,
+      topicReplies: [],
+      topicError: { kind: 'ordinary', message: '妖火提示：正在审核中！', reason: 'site-notice' }
+    });
+    expectTexts(view, '妖火提示：正在审核中！', '重试');
     expect(view.queryByTestId('topic-author')).toBeNull();
     expect(view.queryByText(topic.title)).toBeNull();
-    expect(view.queryByLabelText('写回复')).toBeNull();
-    expect(view.queryByLabelText('评论内查找')).toBeNull();
+    expectNoLabels(view, '写回复', '评论内查找');
     expect(view.queryByText('重试评论')).toBeNull();
   });
 
   it('shows an ended empty Yaohuo topic without reply tools or an error state', async () => {
     const ended: TopicDetail = { ...topic, source: 'yaohuo', closed: true, replyCount: 0, replies: [] };
-    const view = await render(<TopicFilterHarness topicDetail={ended} topicReplies={[]} />);
-    expect(view.getByText('已结束')).toBeTruthy();
-    expect(view.getByText('暂无回复')).toBeTruthy();
+    const view = await renderTopic({ topicDetail: ended, topicReplies: [] });
+    expectTexts(view, '已结束', '暂无回复');
     expect(view.queryByLabelText('写回复')).toBeNull();
     expect(view.queryByText('只看楼主')).toBeNull();
-    expect(view.queryByLabelText('评论内查找')).toBeNull();
-    expect(view.queryByLabelText('回复排序，当前正序')).toBeNull();
+    expectNoLabels(view, '评论内查找', '回复排序，当前正序');
     expect(view.queryByText('重试评论')).toBeNull();
   });
 
   it('keeps existing replies and reading tools visible after a Yaohuo topic ends', async () => {
     const ended: TopicDetail = { ...topic, source: 'yaohuo', closed: true, replyCount: sourceReplies.length };
-    const view = await render(<TopicFilterHarness topicDetail={ended} topicReplies={sourceReplies} />);
+    const view = await renderTopic({ topicDetail: ended, topicReplies: sourceReplies });
     expect(view.getByText('已结束')).toBeTruthy();
-    expect(view.getByLabelText('评论内查找')).toBeTruthy();
-    expect(view.getByLabelText('回复排序，当前正序')).toBeTruthy();
+    expectLabels(view, '评论内查找', '回复排序，当前正序');
     expect(view.queryByLabelText('写回复')).toBeNull();
     expect(view.queryByText('暂无回复')).toBeNull();
   });
@@ -2043,10 +1953,9 @@ describe('Topic reply filters', () => {
     };
     const topicReplies = [{ ...sourceReplies[0], authorId: '20', authorLevelLabel: '活跃' }];
     try {
-      const view = await render(<TopicFilterHarness topicDetail={topicDetail} topicReplies={topicReplies} />);
+      const view = await renderTopic({ topicDetail, topicReplies });
       expect(await view.findByTestId('topic-detail-loaded')).toBeTruthy();
-      expect(view.getByText('管理')).toBeTruthy();
-      expect(view.getByText('活跃')).toBeTruthy();
+      expectTexts(view, '管理', '活跃');
       expect(view.queryByText(/Lv\d+/)).toBeNull();
     } finally {
       renderer.mockRestore();
@@ -2098,15 +2007,13 @@ describe('Topic reply filters', () => {
 
         await view.rerender(tree(true));
 
-        expect(view.getByText('置顶')).toBeTruthy();
-        expect(view.getByText('已关闭')).toBeTruthy();
+        expectTexts(view, '置顶', '已关闭');
         expect(view.queryByLabelText('写回复')).toBeNull();
         expect(view.queryByTestId('navigation-glass')).toBeNull();
         expect(view.queryAllByLabelText('回复')).toHaveLength(0);
         expect(view.getByText(/Still readable opening/)).toBeTruthy();
         expect(view.getByText(/second needle/)).toBeTruthy();
-        expect(view.getByLabelText('评论内查找')).toBeTruthy();
-        expect(view.getByLabelText('回复排序，当前正序')).toBeTruthy();
+        expectLabels(view, '评论内查找', '回复排序，当前正序');
 
         await view.rerender(tree(false));
 
@@ -2149,14 +2056,12 @@ describe('Topic reply filters', () => {
     expect(decisionFor({ action: 'reply' }).allowed).toBe(false);
     expect(decisionFor({ action: 'like', target: closedTopic }).allowed).toBe(false);
     expect(decisionFor({ action: 'edit', reply: editableReply }).allowed).toBe(true);
-    const view = await render(
-      <TopicFilterHarness
-        decisionForOverride={decisionFor}
-        sessionOverride={hook.result.current}
-        topicDetail={closedTopic}
-        topicReplies={[editableReply]}
-      />
-    );
+    const view = await renderTopic({
+      decisionForOverride: decisionFor,
+      sessionOverride: hook.result.current,
+      topicDetail: closedTopic,
+      topicReplies: [editableReply]
+    });
     expect(view.queryByLabelText('写回复')).toBeNull();
     const composer = mockReplyComposerSheet.mock.lastCall?.[0];
     expect(composer?.visible).toBe(true);
@@ -2185,13 +2090,11 @@ describe('Topic reply filters', () => {
     const toast = jest.spyOn(ToastAndroid, 'show').mockImplementation(() => undefined);
     copy.mockClear();
 
-    const view = await render(
-      <TopicFilterHarness
-        loadedQuotedReplies={{ [`linuxdo:${acceptedTopic.id}:${acceptedFloor}`]: acceptedReply }}
-        topicDetail={acceptedTopic}
-        topicReplies={[]}
-      />
-    );
+    const view = await renderTopic({
+      loadedQuotedReplies: { [`linuxdo:${acceptedTopic.id}:${acceptedFloor}`]: acceptedReply },
+      topicDetail: acceptedTopic,
+      topicReplies: []
+    });
     await fireEvent.press(view.getByLabelText(`查看完整解决方案，第 ${acceptedFloor} 楼`));
     const preview = view.getByText(/accepted preview/);
     await fireEvent(preview, 'pressIn');
@@ -2215,7 +2118,7 @@ describe('Topic reply filters', () => {
     mockNodeSeekTopicReactionStats.mockReturnValue([{ label: '点赞', value: 7 }]);
 
     try {
-      const view = await render(<TopicFilterHarness topicDetail={nodeSeekTopic} topicReplies={[]} />);
+      const view = await renderTopic({ topicDetail: nodeSeekTopic, topicReplies: [] });
 
       expect(mockNodeSeekTopicReactionStats).toHaveBeenCalledTimes(1);
       expect(view.getByTestId('readonly-stat-点赞').props.children).toBe('点赞 7');
@@ -2234,12 +2137,9 @@ describe('Topic reply filters', () => {
         floor: 2,
         signatureHtml: '<img src="https://img.example/signature-1.webp">'
       },
-      {
-        author: 'second',
-        contentHtml: '<img src="https://img.example/reply-2.webp">',
-        createdAt: '2026-08-14T00:02:00.000Z',
-        floor: 3
-      }
+      createTestReply(3, 'second', '<img src="https://img.example/reply-2.webp">', {
+        createdAt: '2026-08-14T00:02:00.000Z'
+      })
     ];
     const quotedReply = {
       author: 'quoted',
@@ -2267,7 +2167,7 @@ describe('Topic reply filters', () => {
       topicReplies: replies
     };
     mockCompileForumContent.mockClear();
-    const view = await render(<TopicFilterHarness {...harnessProps} expandedQuotes={{ [quoteInstanceKey]: true }} />);
+    const view = await renderTopic({ ...harnessProps, expandedQuotes: { [quoteInstanceKey]: true } });
 
     await waitFor(() => expect(onImagePreviewDescriptors).toHaveBeenCalled());
     expect(onImagePreviewDescriptors.mock.calls.at(-1)?.[0].map((descriptor) => descriptor.source)).toEqual([
@@ -2287,8 +2187,7 @@ describe('Topic reply filters', () => {
     const registrationCount = onImagePreviewDescriptors.mock.calls.length;
 
     await fireEvent.changeText(view.getByLabelText('评论内查找'), 'needle');
-    await fireEvent.press(view.getByLabelText('回复排序，当前正序'));
-    await fireEvent.press(view.getByLabelText('倒序'));
+    await showNewestRepliesFirst(view);
     await act(() => lastFlashListProps.onViewableItemsChanged({ viewableItems: [] }));
     await view.rerender(<TopicFilterHarness {...harnessProps} expandedQuotes={{}} />);
     expect(lastFlashListItemTypes).not.toContain('topicQuoteContent');
@@ -2306,12 +2205,9 @@ describe('Topic reply filters', () => {
         {...harnessProps}
         expandedQuotes={{ [quoteInstanceKey]: true }}
         topicReplies={[
-          {
-            author: 'earlier',
-            contentHtml: '<img src="https://img.example/earlier.webp">',
-            createdAt: '2026-08-14T00:00:30.000Z',
-            floor: 4
-          },
+          createTestReply(4, 'earlier', '<img src="https://img.example/earlier.webp">', {
+            createdAt: '2026-08-14T00:00:30.000Z'
+          }),
           ...replies
         ]}
       />
@@ -2322,33 +2218,14 @@ describe('Topic reply filters', () => {
 
   it('scrolls an atomically anchored notification window without chasing pages', async () => {
     const pages: Reply[][] = [
+      [createTestReply(1, 'first', '<p>第一页</p>', { commentId: 101, createdAt: '2026-08-01T00:00:00.000Z' })],
       [
-        {
-          author: 'first',
-          commentId: 101,
-          contentHtml: '<p>第一页</p>',
-          createdAt: '2026-08-01T00:00:00.000Z',
-          floor: 1
-        }
-      ],
-      [
-        {
-          author: 'decoy',
+        createTestReply(21, 'decoy', '<p>同楼层但不是目标</p>', {
           commentId: 999,
-          contentHtml: '<p>同楼层但不是目标</p>',
-          createdAt: '2026-08-01T00:01:00.000Z',
-          floor: 21
-        }
+          createdAt: '2026-08-01T00:01:00.000Z'
+        })
       ],
-      [
-        {
-          author: 'target',
-          commentId: 11640077,
-          contentHtml: '<p>目标评论</p>',
-          createdAt: '2026-08-01T00:02:00.000Z',
-          floor: 99
-        }
-      ]
+      [createTestReply(99, 'target', '<p>目标评论</p>', { commentId: 11640077, createdAt: '2026-08-01T00:02:00.000Z' })]
     ];
     const targetTopic: TopicDetail = {
       ...topic,
@@ -2361,15 +2238,13 @@ describe('Topic reply filters', () => {
     const loadMore = jest.fn<() => void>();
     mockScrollToIndex.mockClear();
 
-    const view = await render(
-      <TopicFilterHarness
-        onLoadMoreReplies={loadMore}
-        replyHasMore
-        targetReply={{ commentId: 11640077, floor: 21 }}
-        topicDetail={targetTopic}
-        topicReplies={pages[2]}
-      />
-    );
+    const view = await renderTopic({
+      onLoadMoreReplies: loadMore,
+      replyHasMore: true,
+      targetReply: { commentId: 11640077, floor: 21 },
+      topicDetail: targetTopic,
+      topicReplies: pages[2]
+    });
 
     await waitFor(() => expect(view.getByTestId('reply-floor-99')).toBeTruthy());
     expect(loadMore).not.toHaveBeenCalled();
@@ -2395,12 +2270,7 @@ describe('Topic reply filters', () => {
           floor: 10,
           replyTarget: { floor: 3 }
         },
-        {
-          author: 'other-target',
-          contentHtml: '<p>另一个目标</p>',
-          createdAt: '2026-08-01T00:02:00.000Z',
-          floor: 4
-        },
+        createTestReply(4, 'other-target', '<p>另一个目标</p>', { createdAt: '2026-08-01T00:02:00.000Z' }),
         {
           author: 'other-caller',
           contentHtml: '<p>另一条回复关系</p>',
@@ -2421,21 +2291,18 @@ describe('Topic reply filters', () => {
       mockScrollToIndex.mockClear();
       jest.useFakeTimers();
       try {
-        const view = await render(
-          <TopicFilterHarness
-            nodeSeekUserId={nodeSeekUserId}
-            onLocateReply={locateReply}
-            topicDetail={targetTopic}
-            topicReplies={replies}
-          />
-        );
+        const view = await renderTopic({
+          nodeSeekUserId,
+          onLocateReply: locateReply,
+          topicDetail: targetTopic,
+          topicReplies: replies
+        });
         const target = view.getByRole('link', { name: '定位回复目标，第 3 楼' });
         const otherTarget = view.getByRole('link', { name: '定位回复目标，第 4 楼' });
 
         await fireEvent.press(target);
         await waitFor(() => {
-          expect(locateReply).toHaveBeenCalledTimes(1);
-          expect(mockScrollToIndex).toHaveBeenCalledTimes(1);
+          expectCalledOnce({ locateReply, mockScrollToIndex });
         });
         const targetHighlightStyle = () =>
           StyleSheet.flatten(view.getByTestId('reply-floor-3').parent?.parent?.props.style);
@@ -2477,13 +2344,11 @@ describe('Topic reply filters', () => {
         ready: stage === 'positioning',
         windowReady: false
       };
-      const view = await render(
-        <TopicFilterHarness
-          selectedTopic={targetTopic}
-          topicDetail={stage === 'cold' ? null : targetTopic}
-          readingEntry={entry}
-        />
-      );
+      const view = await renderTopic({
+        selectedTopic: targetTopic,
+        topicDetail: stage === 'cold' ? null : targetTopic,
+        readingEntry: entry
+      });
       const titleStyle = view.getByText(targetTopic.title).props.style;
       expect(view.getByTestId('topic-author')).toBeVisible();
       const progress = stage === 'positioning' ? '正在定位阅读位置' : '正在加载正文';
@@ -2539,21 +2404,13 @@ describe('Topic reply filters', () => {
         anonymousFetcher: unexpectedTransport,
         nodeSeekUserAgent: () => 'isolated-reading-probe',
         getEnabledSources: () => ['linuxdo'],
-        readSessionRuntimeSnapshot: (source) => ({
-          source,
-          authenticated: true,
-          authSurfaceOpen: false,
-          identityKey: `${source}:reading-probe`,
-          identityTrust: 'confirmed',
-          sessionEpoch: 0,
-          sourceEnabled: true
-        })
+        readSessionRuntimeSnapshot: (source) => confirmedSessionSnapshot(source, `${source}:reading-probe`, 0)
       });
       const getReplies = jest.fn<typeof base.getReplies>(async () => {
         await window;
         return prepareRepliesContent(
           {
-            items: [{ author: 'probe', floor: 16, contentHtml: '<p>probe target</p>', createdAt: '' }],
+            items: [createTestReply(16, 'probe', '<p>probe target</p>')],
             hasMore: false,
             nextPage: null,
             previousPage: null,
@@ -2633,12 +2490,9 @@ describe('Topic reply filters', () => {
     async (deleted) => {
       const targetTopic: TopicDetail = { ...topic, source: 'linuxdo', id: '181', replies: [], replyCount: 250 };
       const replies = (start: number) =>
-        Array.from({ length: 20 }, (_, index) => ({
-          author: 'reader',
-          contentHtml: '<p>reply</p>',
-          createdAt: '',
-          floor: start + index
-        })).filter((reply) => !deleted || reply.floor !== 181);
+        Array.from({ length: 20 }, (_, index) => createTestReply(start + index, 'reader', '<p>reply</p>')).filter(
+          (reply) => !deleted || reply.floor !== 181
+        );
       const location: TopicLocationTarget = { kind: 'reply', target: { floor: 181, readingResume: true } };
       const positioned = jest.fn();
       const tree = (windowReady: boolean) => (
@@ -2651,8 +2505,7 @@ describe('Topic reply filters', () => {
       );
       mockScrollToIndex.mockClear();
       const view = await render(tree(false));
-      expect(mockScrollToIndex).not.toHaveBeenCalled();
-      expect(positioned).not.toHaveBeenCalled();
+      expectNoCalls({ mockScrollToIndex, positioned });
       await view.rerender(tree(true));
       await waitFor(() => expect(mockScrollToIndex).toHaveBeenCalledTimes(1));
       expect(mockScrollToIndex).toHaveBeenCalledWith(
@@ -2662,18 +2515,12 @@ describe('Topic reply filters', () => {
         })
       );
       expect(positioned).toHaveBeenCalledTimes(1);
-      await view.unmount();
     }
   );
 
   it('consumes repeated same-topic HTML floor links as distinct route commands', async () => {
     const replies: Reply[] = [
-      {
-        author: 'target',
-        contentHtml: '<p>目标回复</p>',
-        createdAt: '2026-08-01T00:00:00.000Z',
-        floor: 3
-      }
+      createTestReply(3, 'target', '<p>目标回复</p>', { createdAt: '2026-08-01T00:00:00.000Z' })
     ];
     const targetTopic: TopicDetail = {
       ...topic,
@@ -2707,9 +2554,8 @@ describe('Topic reply filters', () => {
     async (target) => {
       mockFlashListLayoutReady = false;
       try {
-        const view = await render(<TopicFilterHarness targetReply={target === 'reply' ? { floor: 3 } : undefined} />);
-        expect(view.queryByLabelText('正在加载正文')).toBeNull();
-        expect(view.queryByLabelText('正在定位阅读位置')).toBeNull();
+        const view = await renderTopic({ targetReply: target === 'reply' ? { floor: 3 } : undefined });
+        expectNoLabels(view, '正在加载正文', '正在定位阅读位置');
         if (target === 'reply') expect(lastFlashListProps.initialScrollIndex).toBe(lastReplyListIndex(3));
         expect(mockScrollToIndex).not.toHaveBeenCalled();
         await act(() => lastFlashListProps.onLoad({ elapsedTimeInMs: 10 }));
@@ -2724,7 +2570,7 @@ describe('Topic reply filters', () => {
     mockFlashListLayoutReady = false;
     mockScrollToIndex.mockClear();
     try {
-      const view = await render(<TopicFilterHarness targetReply={{ floor: 3 }} targetReplyRequestId={1} />);
+      const view = await renderTopic({ targetReply: { floor: 3 }, targetReplyRequestId: 1 });
       expect(mockScrollToIndex).not.toHaveBeenCalled();
       await view.rerender(<TopicFilterHarness targetReply={{ floor: 2 }} targetReplyRequestId={2} />);
       expect(mockScrollToIndex).not.toHaveBeenCalled();
@@ -2742,9 +2588,7 @@ describe('Topic reply filters', () => {
     const replies = [...sourceReplies, { ...sourceReplies[0], floor: 10, replyTarget: { floor: 181 } }];
     const selected = { ...topic, source: 'nodeseek' as const, replies, replyCount: 250 };
     const locate = jest.fn(async (_target: ReplyLocationTarget) => 'failed');
-    const view = await render(
-      <TopicFilterHarness topicDetail={selected} topicReplies={replies} onLocateReply={locate} />
-    );
+    const view = await renderTopic({ topicDetail: selected, topicReplies: replies, onLocateReply: locate });
     await fireEvent.press(view.getByRole('link', { name: '定位回复目标，第 181 楼' }));
     expect(locate).toHaveBeenCalledWith({ floor: 181 });
     await fireEvent.changeText(view.getByLabelText('评论内查找'), '新的查找词');
@@ -2788,10 +2632,7 @@ describe('Topic reply filters', () => {
         });
       }
       expect(cancelReplyLocation).toHaveBeenCalledTimes(readerDragged ? 1 : 0);
-      await act(async () => {
-        targetWindow.resolve('completed');
-        await targetWindow.promise;
-      });
+      await actResolveAndWait(targetWindow, () => targetWindow.promise, 'completed');
       await view.rerender(tree([...replies, lateTarget]));
       await act(() => {
         lastFlashListProps.onContentSizeChange(320, 10000);
@@ -2859,11 +2700,9 @@ describe('Topic reply filters', () => {
       mockGetLayout.mockImplementation((index) => layouts()[index]);
       mockGetFirstItemOffset.mockImplementation(() => headerHeight);
       try {
-        const view = await render(
-          <TopicFilterHarness topicDetail={tallTopic} topicReplies={replies} readingRuntime={reading} />
-        );
+        const view = await renderTopic({ topicDetail: tallTopic, topicReplies: replies, readingRuntime: reading });
         const floor = content === 'opening' ? 1 : 2;
-        const items = lastFlashListProps.data as TopicListItem[];
+        const items = currentRows();
         const candidates = items.flatMap((item, index) => (topicListReadingFloor(item) === floor ? [index] : []));
         targetIndex = candidates.at(-1)!;
         expect(items[targetIndex].type).toBe(
@@ -2892,14 +2731,12 @@ describe('Topic reply filters', () => {
         mockScrollToIndex.mockClear();
         const location: TopicLocationTarget =
           floor === 1 ? { kind: 'opening' } : { kind: 'reply', target: { floor, readingResume: true } };
-        const reopened = await render(
-          <TopicFilterHarness
-            topicDetail={tallTopic}
-            topicReplies={replies}
-            location={location}
-            readingEntry={{ ...pendingReadingEntry(location), anchor, baseline: floor, highest: 4 }}
-          />
-        );
+        const reopened = await renderTopic({
+          topicDetail: tallTopic,
+          topicReplies: replies,
+          location,
+          readingEntry: { ...pendingReadingEntry(location), anchor, baseline: floor, highest: 4 }
+        });
         await waitFor(() => expect(mockScrollToIndex).toHaveBeenCalledTimes(1));
         const manager = {
           get props() {
@@ -2921,22 +2758,11 @@ describe('Topic reply filters', () => {
           setScrollDirection: () => undefined,
           computeVisibleIndices: () => ({ startIndex: targetIndex, endIndex: targetIndex })
         };
-        const nativeAnchor = createNativeScrollAnchor();
-        const hook = await renderHook(() =>
-          useRecyclerViewController(
-            manager as unknown as Parameters<typeof useRecyclerViewController>[0],
-            null,
-            {
-              current: {
-                scrollTo: ({ y }: { y: number }) => {
-                  nativeOffset = Math.max(0, Math.min(manager.getMaxScrollOffset(), y));
-                }
-              }
-            } as unknown as Parameters<typeof useRecyclerViewController>[2],
-            nativeAnchor.ref
-          )
-        );
-        nativeAnchor.connect(hook.result.current);
+        const { hook } = await mountReplyScroller(manager, {
+          scrollTo: ({ y }) => {
+            nativeOffset = Math.max(0, Math.min(manager.getMaxScrollOffset(), y));
+          }
+        });
         const command = mockScrollToIndex.mock.calls[0][0] as Parameters<
           typeof hook.result.current.handlerMethods.scrollToIndex
         >[0];
@@ -3029,19 +2855,10 @@ describe('Topic reply filters', () => {
           hook.result.current.applyOffsetCorrection();
         }
       };
-      const nativeAnchor = createNativeScrollAnchor((delta) => {
+      const { hook } = await mountReplyScroller(manager, { scrollTo: nativeScrollTo }, (delta) => {
         nativeOffset += delta;
       });
-      const hook = await renderHook(() =>
-        useRecyclerViewController(
-          manager as unknown as Parameters<typeof useRecyclerViewController>[0],
-          null,
-          { current: { scrollTo: nativeScrollTo } } as unknown as Parameters<typeof useRecyclerViewController>[2],
-          nativeAnchor.ref
-        )
-      );
-      nativeAnchor.connect(hook.result.current);
-      const view = await render(<TopicFilterHarness topicDetail={tallTopic} topicReplies={replies} />);
+      const view = await renderTopic({ topicDetail: tallTopic, topicReplies: replies });
       targetIndex = lastReplyListIndex(1);
       expect(lastFlashListItemTypes[targetIndex]).toBe('reply');
       for (const height of [240, 1800]) {
@@ -3062,15 +2879,21 @@ describe('Topic reply filters', () => {
         >[0];
         expect(command.index).toBe(targetIndex);
         await act(async () => {
-          hook.result.current.handlerMethods.scrollToOffset({ offset: 0, animated: false });
-          const scroll = hook.result.current.handlerMethods.scrollToIndex(command);
-          if (deferNativeAck) {
-            prefixHeight -= 600;
-            if (navigation === 'target-ack-before-layout') nativeScrollTo({ y: pendingNativeTarget });
-            hook.result.current.applyOffsetCorrection();
-            nativeScrollTo({ y: pendingNativeTarget });
+          jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+          try {
+            hook.result.current.handlerMethods.scrollToOffset({ offset: 0, animated: false });
+            const scroll = hook.result.current.handlerMethods.scrollToIndex(command);
+            if (deferNativeAck) {
+              prefixHeight -= 600;
+              if (navigation === 'target-ack-before-layout') nativeScrollTo({ y: pendingNativeTarget });
+              hook.result.current.applyOffsetCorrection();
+              nativeScrollTo({ y: pendingNativeTarget });
+            }
+            await jest.runAllTimersAsync();
+            await scroll;
+          } finally {
+            jest.useRealTimers();
           }
-          await scroll;
         });
         const headerY = layouts()[targetIndex].y - nativeOffset;
         expect(headerY).toBeGreaterThanOrEqual(0);
@@ -3156,22 +2979,11 @@ describe('Topic reply filters', () => {
           endIndex: layouts().findLastIndex((row) => row.y < logicalOffset + 800)
         })
       };
-      const nativeAnchor = createNativeScrollAnchor();
-      const hook = await renderHook(() =>
-        useRecyclerViewController(
-          manager as unknown as Parameters<typeof useRecyclerViewController>[0],
-          null,
-          {
-            current: {
-              scrollTo: ({ y }: { y: number }) => {
-                pendingNativeTarget = y;
-              }
-            }
-          } as unknown as Parameters<typeof useRecyclerViewController>[2],
-          nativeAnchor.ref
-        )
-      );
-      nativeAnchor.connect(hook.result.current);
+      const { hook } = await mountReplyScroller(manager, {
+        scrollTo: ({ y }) => {
+          pendingNativeTarget = y;
+        }
+      });
       mockGetLayout.mockImplementation((index) => layouts()[index]);
       mockGetFirstItemOffset.mockReturnValue(0);
       mockScrollToIndex.mockImplementation((command) =>
@@ -3204,16 +3016,12 @@ describe('Topic reply filters', () => {
       }
       if (change === 'new target') await view.rerender(tree(3, 2));
       if (change === 'inactive route' || change === 'interrupted native scroll') await view.rerender(tree(2, 1, false));
-      await act(async () => {
-        await jest.advanceTimersByTimeAsync(1000);
-      });
+      await actAndWait(() => jest.advanceTimersByTimeAsync(1000));
       if (change === 'interrupted native scroll') {
         pendingNativeTarget = 0;
         await view.rerender(tree(2, 1));
         expect(mockScrollToIndex).toHaveBeenCalledTimes(2);
-        await act(async () => {
-          await jest.advanceTimersByTimeAsync(1000);
-        });
+        await actAndWait(() => jest.advanceTimersByTimeAsync(1000));
       }
       const floor = change === 'new target' ? 3 : 2;
       const targetIndex = lastReplyListIndex(floor);
@@ -3264,8 +3072,7 @@ describe('Topic reply filters', () => {
       expect(positioned).toHaveBeenCalledTimes(change === 'inactive route' ? 0 : 1);
       if (change === 'inactive route') {
         await view.rerender(tree(2, 1));
-        expect(positioned).toHaveBeenCalledTimes(1);
-        expect(mockScrollToIndex).toHaveBeenCalledTimes(1);
+        expectCalledOnce({ positioned, mockScrollToIndex });
       }
       if (change !== 'inactive route' && change !== 'projected position')
         expect(
@@ -3294,15 +3101,13 @@ describe('Topic reply filters', () => {
       const entry = pendingReadingEntry(location, positioned);
       const detail: TopicDetail = { ...topic, source: 'linuxdo', contentHtml: '<p>Opening before the target</p>' };
       try {
-        const view = await render(
-          <TopicFilterHarness
-            topicDetail={detail}
-            topicReplies={[sourceReplies[1]]}
-            location={location}
-            readingEntry={entry}
-          />
-        );
-        const items = lastFlashListProps.data as TopicListItem[];
+        const view = await renderTopic({
+          topicDetail: detail,
+          topicReplies: [sourceReplies[1]],
+          location,
+          readingEntry: entry
+        });
+        const items = currentRows();
         const index = lastReplyListIndex(2);
         const initial = {
           data: items.slice(0, 1),
@@ -3324,7 +3129,7 @@ describe('Topic reply filters', () => {
         expect(estimate.isHeightMeasured).toBeFalsy();
         const viewportHeight = Math.ceil(estimate.y) + 100;
         await act(() => {
-          lastFlashListProps.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 320, height: viewportHeight } } });
+          lastFlashListProps.onLayout(layoutEvent(320, viewportHeight));
           lastFlashListProps.onLoad({ elapsedTimeInMs: 0 });
         });
         expect(mockScrollToIndex).toHaveBeenCalledWith(expect.objectContaining({ index }));
@@ -3343,7 +3148,7 @@ describe('Topic reply filters', () => {
         if (growth) {
           expect(manager.getLayout(index).y).toBeGreaterThan(viewportHeight);
           expect(positioned).not.toHaveBeenCalled();
-          await act(() => lastFlashListProps.onScroll(replyListScrollEvent(manager.getLayout(index).y)));
+          await scrollReplies(manager.getLayout(index).y);
         }
         expect(positioned).toHaveBeenCalledTimes(1);
         await view.unmount();
@@ -3362,9 +3167,9 @@ describe('Topic reply filters', () => {
       mockScrollToIndex.mockImplementation(() => undefined);
       const location: TopicLocationTarget = { kind: 'reply', target: { floor: 2, readingResume: true } };
       const entry = pendingReadingEntry(location);
-      const view = await render(<TopicFilterHarness location={location} readingEntry={entry} />);
+      const view = await renderTopic({ location, readingEntry: entry });
       await act(() => {
-        lastFlashListProps.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 320, height: 700 } } });
+        lastFlashListProps.onLayout(layoutEvent(320, 700));
         lastFlashListProps.onLoad({ elapsedTimeInMs: 0 });
       });
       expect(mockScrollToIndex).toHaveBeenCalledTimes(1);
@@ -3378,7 +3183,7 @@ describe('Topic reply filters', () => {
       } else {
         expect(mockScrollToIndex).toHaveBeenCalledTimes(2);
         const index = lastReplyListIndex(2);
-        await act(() => lastFlashListProps.onScroll(replyListScrollEvent(index * 900)));
+        await scrollReplies(index * 900);
         expect(entry.positioned).toHaveBeenCalledTimes(1);
       }
     }
@@ -3402,8 +3207,8 @@ describe('Topic reply filters', () => {
     const location: TopicLocationTarget = { kind: 'reply', target: { floor: 2, readingResume: true } };
     const entry = pendingReadingEntry(location, positioned);
     try {
-      const view = await render(<TopicFilterHarness location={location} readingEntry={entry} />);
-      const row = (lastFlashListProps.data as TopicListItem[])[lastReplyListIndex(2)];
+      const view = await renderTopic({ location, readingEntry: entry });
+      const row = currentRows()[lastReplyListIndex(2)];
       await view.rerender(
         <TopicFilterHarness
           location={location}
@@ -3414,13 +3219,13 @@ describe('Topic reply filters', () => {
         />
       );
       await act(() => {
-        lastFlashListProps.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 320, height: 798.09521484375 } } });
+        lastFlashListProps.onLayout(layoutEvent(320, 798.09521484375));
         lastFlashListProps.onLoad({ elapsedTimeInMs: 0 });
       });
       expect(positioned).not.toHaveBeenCalled();
-      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(2046.3333740234375)));
+      await scrollReplies(2046.3333740234375);
       expect(positioned).not.toHaveBeenCalled();
-      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(2045.3333740234375)));
+      await scrollReplies(2045.3333740234375);
       expect(positioned).toHaveBeenCalledTimes(1);
       await view.unmount();
     } finally {
@@ -3452,11 +3257,9 @@ describe('Topic reply filters', () => {
       failed: jest.fn()
     };
     try {
-      const view = await render(
-        <TopicFilterHarness location={location} readingEntry={{ ...entry, anchor: undefined }} />
-      );
+      const view = await renderTopic({ location, readingEntry: { ...entry, anchor: undefined } });
       const index = lastReplyListIndex(2);
-      const row = (lastFlashListProps.data as TopicListItem[])[index];
+      const row = currentRows()[index];
       await view.rerender(
         <TopicFilterHarness
           location={location}
@@ -3467,18 +3270,18 @@ describe('Topic reply filters', () => {
         />
       );
       await act(() => {
-        lastFlashListProps.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 320, height: 780 } } });
+        lastFlashListProps.onLayout(layoutEvent(320, 780));
         lastFlashListProps.onLoad({ elapsedTimeInMs: 0 });
       });
       expect(mockScrollToIndex).toHaveBeenLastCalledWith(expect.objectContaining({ index, viewOffset: 210 }));
       layout.height = 140;
-      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(1410)));
+      await scrollReplies(1410);
       expect(positioned).not.toHaveBeenCalled();
       expect(mockScrollToIndex).toHaveBeenLastCalledWith({ animated: false, index, viewPosition: 0, viewOffset: 139 });
-      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(1410)));
+      await scrollReplies(1410);
       expect(mockScrollToIndex).toHaveBeenCalledTimes(2);
       expect(positioned).not.toHaveBeenCalled();
-      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(1339)));
+      await scrollReplies(1339);
       expect(positioned).toHaveBeenCalledTimes(1);
       await view.unmount();
     } finally {
@@ -3493,12 +3296,10 @@ describe('Topic reply filters', () => {
     const positioned = jest.fn();
     mockScrollToOffset.mockImplementation(() => undefined);
     try {
-      const view = await render(
-        <TopicFilterHarness
-          location={{ kind: 'opening' }}
-          readingEntry={pendingReadingEntry({ kind: 'opening' }, positioned)}
-        />
-      );
+      const view = await renderTopic({
+        location: { kind: 'opening' },
+        readingEntry: pendingReadingEntry({ kind: 'opening' }, positioned)
+      });
       expect(positioned).toHaveBeenCalledTimes(1);
       await view.unmount();
     } finally {
@@ -3566,18 +3367,9 @@ describe('Topic reply filters', () => {
         return { startIndex: visible[0], endIndex: visible.at(-1) };
       }
     };
-    const nativeAnchor = createNativeScrollAnchor((delta) => {
+    const { hook, nativeAnchor } = await mountReplyScroller(manager, { scrollTo: nativeScroll }, (delta) => {
       anchorDelta += delta;
     });
-    const hook = await renderHook(() =>
-      useRecyclerViewController(
-        manager as unknown as Parameters<typeof useRecyclerViewController>[0],
-        null,
-        { current: { scrollTo: nativeScroll } } as unknown as Parameters<typeof useRecyclerViewController>[2],
-        nativeAnchor.ref
-      )
-    );
-    nativeAnchor.connect(hook.result.current);
     const commitLayout = (height: number) => {
       beforeHeight = height;
       hook.result.current.applyOffsetCorrection();
@@ -3854,87 +3646,88 @@ describe('Topic reply filters', () => {
       getEngagedIndices: () => [],
       computeVisibleIndices: () => ({ startIndex: Math.floor(offset / 400), endIndex: Math.floor(offset / 400) })
     };
-    const nativeAnchor = createNativeScrollAnchor(nativeCorrection);
-    const hook = await renderHook(() =>
-      useRecyclerViewController(
-        manager as unknown as Parameters<typeof useRecyclerViewController>[0],
-        null,
-        { current: { scrollTo: nativeScroll, scrollToEnd: nativeEnd } } as unknown as Parameters<
-          typeof useRecyclerViewController
-        >[2],
-        nativeAnchor.ref
-      )
+    const { hook } = await mountReplyScroller(
+      manager,
+      { scrollTo: nativeScroll, scrollToEnd: nativeEnd },
+      nativeCorrection
     );
-    nativeAnchor.connect(hook.result.current);
     let scroll: Promise<void>;
-    await act(() => {
-      scroll = hook.result.current.handlerMethods.scrollToIndex({ index: 8, animated: true, viewPosition: 0 });
-    });
-    expect(nativeScroll).not.toHaveBeenCalled();
-    if (change === 'new offset' || change === 'reader drag') {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+    try {
       await act(() => {
-        if (change === 'new offset') hook.result.current.handlerMethods.scrollToOffset({ offset: 40 });
-        else {
-          expect(hook.result.current.beginScrollInteraction('drag', 1)).toBe(true);
-          offset = 40;
-        }
-        data = data.slice(0, 2);
-        hook.result.current.applyOffsetCorrection();
+        scroll = hook.result.current.handlerMethods.scrollToIndex({ index: 8, animated: true, viewPosition: 0 });
       });
-      expect(offset).toBe(40);
-      expect(nativeScroll).toHaveBeenCalledTimes(change === 'new offset' ? 1 : 0);
-    } else {
-      await act(() => {
-        if (change === 'late momentum') expect(hook.result.current.beginScrollInteraction('momentum', 1)).toBe(false);
-        if (change === 'projection move') data = [{ key: 'prepended' }, ...data];
-        if (change === 'projection removal') data = data.slice(0, 2);
-        // Real updates queue a callback until a layout commit, unlike a synchronous no-op manager.
-        for (let commit = 0; commit < 12; commit++) hook.result.current.applyOffsetCorrection();
-      });
-      if (change === 'projection removal') {
-        expect(nativeScroll).toHaveBeenLastCalledWith(expect.objectContaining({ y: 0, animated: false }));
+      expect(nativeScroll).not.toHaveBeenCalled();
+      if (change === 'new offset' || change === 'reader drag') {
+        await act(() => {
+          if (change === 'new offset') hook.result.current.handlerMethods.scrollToOffset({ offset: 40 });
+          else {
+            expect(hook.result.current.beginScrollInteraction('drag', 1)).toBe(true);
+            offset = 40;
+          }
+          data = data.slice(0, 2);
+          hook.result.current.applyOffsetCorrection();
+        });
+        expect(offset).toBe(40);
+        expect(nativeScroll).toHaveBeenCalledTimes(change === 'new offset' ? 1 : 0);
       } else {
-        expect(nativeScroll).toHaveBeenLastCalledWith(
-          expect.objectContaining({ y: change === 'projection move' ? 3600 : 3200, animated: true })
-        );
-        if (change.startsWith('pending') || change === 'ack removal' || change === 'content size move') {
-          data =
-            change === 'pending move' || change === 'content size move'
-              ? [{ key: 'prepended' }, ...data]
-              : data.slice(0, 2);
-          await act(() => {
-            if (change === 'ack removal') hook.result.current.acceptScrollOffset(0, 2, 0);
-            else if (change === 'content size move') hook.result.current.onContentSizeChange(320, data.length * 400);
-            else hook.result.current.applyOffsetCorrection();
-          });
-          if (change === 'pending move' || change === 'content size move') {
-            expect(nativeScroll).toHaveBeenLastCalledWith(expect.objectContaining({ y: 3600, animated: true }));
+        await act(() => {
+          if (change === 'late momentum') expect(hook.result.current.beginScrollInteraction('momentum', 1)).toBe(false);
+          if (change === 'projection move') data = [{ key: 'prepended' }, ...data];
+          if (change === 'projection removal') data = data.slice(0, 2);
+          // Real updates queue a callback until a layout commit, unlike a synchronous no-op manager.
+          for (let commit = 0; commit < 12; commit++) hook.result.current.applyOffsetCorrection();
+        });
+        if (change === 'projection removal') {
+          expect(nativeScroll).toHaveBeenLastCalledWith(expect.objectContaining({ y: 0, animated: false }));
+        } else {
+          expect(nativeScroll).toHaveBeenLastCalledWith(
+            expect.objectContaining({ y: change === 'projection move' ? 3600 : 3200, animated: true })
+          );
+          if (change.startsWith('pending') || change === 'ack removal' || change === 'content size move') {
+            data =
+              change === 'pending move' || change === 'content size move'
+                ? [{ key: 'prepended' }, ...data]
+                : data.slice(0, 2);
+            await act(() => {
+              if (change === 'ack removal') hook.result.current.acceptScrollOffset(0, 2, 0);
+              else if (change === 'content size move') hook.result.current.onContentSizeChange(320, data.length * 400);
+              else hook.result.current.applyOffsetCorrection();
+            });
+            if (change === 'pending move' || change === 'content size move') {
+              expect(nativeScroll).toHaveBeenLastCalledWith(expect.objectContaining({ y: 3600, animated: true }));
+            }
+          }
+          if (change.startsWith('command clamp')) {
+            await act(() => {
+              if (change === 'command clamp after size') hook.result.current.onContentSizeChange(320, 4000);
+              expect(hook.result.current.acceptScrollOffset(1200, 1, 1200)).toBe(false);
+              hook.result.current.onContentSizeChange(320, 4000);
+              const command = nativeScroll.mock.calls.at(-1)![0];
+              // Android's immediate scrollTo does not stop an in-flight animated scroll.
+              const nativeOffset = command.animated ? 1600 : command.y;
+              if (hook.result.current.acceptScrollOffset(nativeOffset, 2, 3200)) offset = nativeOffset;
+              hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
+            });
+            expect(hook.result.current.getPendingScroll()).toBe('command');
+            await act(() => {
+              if (hook.result.current.acceptScrollOffset(3200, 3, 3200)) offset = 3200;
+              hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
+              data = [{ key: 'prepended' }, ...data];
+              hook.result.current.applyOffsetCorrection();
+            });
+            expect(nativeCorrection).toHaveBeenCalledWith(400);
+            expect(offset).toBe(3600);
           }
         }
-        if (change.startsWith('command clamp')) {
-          await act(() => {
-            if (change === 'command clamp after size') hook.result.current.onContentSizeChange(320, 4000);
-            expect(hook.result.current.acceptScrollOffset(1200, 1, 1200)).toBe(false);
-            hook.result.current.onContentSizeChange(320, 4000);
-            const command = nativeScroll.mock.calls.at(-1)![0];
-            // Android's immediate scrollTo does not stop an in-flight animated scroll.
-            const nativeOffset = command.animated ? 1600 : command.y;
-            if (hook.result.current.acceptScrollOffset(nativeOffset, 2, 3200)) offset = nativeOffset;
-            hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
-          });
-          expect(hook.result.current.getPendingScroll()).toBe('command');
-          await act(() => {
-            if (hook.result.current.acceptScrollOffset(3200, 3, 3200)) offset = 3200;
-            hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
-            data = [{ key: 'prepended' }, ...data];
-            hook.result.current.applyOffsetCorrection();
-          });
-          expect(nativeCorrection).toHaveBeenCalledWith(400);
-          expect(offset).toBe(3600);
-        }
       }
+      await act(async () => {
+        await jest.runAllTimersAsync();
+        await scroll!;
+      });
+    } finally {
+      jest.useRealTimers();
     }
-    await act(async () => await scroll!);
     expect(nativeEnd).not.toHaveBeenCalled();
   });
 
@@ -3947,7 +3740,7 @@ describe('Topic reply filters', () => {
     };
     lastFlashListItemTypes = [];
 
-    await render(<TopicFilterHarness topicDetail={longTopic} topicReplies={[]} />);
+    await renderTopic({ topicDetail: longTopic, topicReplies: [] });
 
     const contentItemCount = lastFlashListItemTypes.filter((type) => type === 'topicContent').length;
     expect(contentItemCount).toBeGreaterThan(1);
@@ -3974,8 +3767,8 @@ describe('Topic reply filters', () => {
     const compiledRow = (item: TopicListItem) =>
       item.type === 'topicContent' && item.content.type !== 'accessNotice' ? item.content.row : null;
     mockBodyMediaViewportRowKeys = [];
-    const view = await render(<TopicFilterHarness topicDetail={terminalTopic} topicReplies={[]} />);
-    const initialItems = lastFlashListProps.data as TopicListItem[];
+    const view = await renderTopic({ topicDetail: terminalTopic, topicReplies: [] });
+    const initialItems = currentRows();
     const headerItem = initialItems.find((item) => compiledRow(item)?.type === 'terminalReportHeader');
     const headerRow = headerItem ? compiledRow(headerItem) : null;
     if (!headerItem || headerRow?.type !== 'terminalReportHeader') throw new Error('terminal header missing');
@@ -3992,7 +3785,7 @@ describe('Topic reply filters', () => {
     expect(mockBodyMediaViewportRowKeys).toContain(imageItem.key);
 
     await fireEvent.press(view.getByRole('tab', { name: 'Code' }));
-    const codeItems = lastFlashListProps.data as TopicListItem[];
+    const codeItems = currentRows();
     const codeHeaderItem = codeItems.find((item) => compiledRow(item)?.type === 'terminalReportHeader');
     const codeItem = codeItems.find((item) =>
       compiledRow(item)?.ancestorFrames.some((frame) => frame.kind === 'terminalTab' && frame.tabId === codeTabId)
@@ -4006,25 +3799,18 @@ describe('Topic reply filters', () => {
   });
 
   it('admits an image on the first details expansion without waiting for a scroll', async () => {
-    const detailsReply: Reply = {
-      author: '80hou',
-      commentId: 88947312,
-      contentHtml:
-        '<details><summary>哼</summary><p>' +
+    const detailsReply: Reply = createTestReply(
+      12,
+      '80hou',
+      '<details><summary>哼</summary><p>' +
         '<img src="https://img.example.com/floor-12.png" width="630" height="840"></p></details>',
-      createdAt: '2026-08-23T07:17:00.000Z',
-      floor: 12
-    };
-    const detailsTopic: TopicDetail = topicWithReplies('nodeseek', '889473', 'https://www.nodeseek.com/post-889473-1', [
-      detailsReply
-    ]);
-    mockBodyMediaViewportRowKeys = [];
-    const view = await render(<TopicFilterHarness topicDetail={detailsTopic} topicReplies={[detailsReply]} />);
-    const collapsedItems = lastFlashListProps.data as TopicListItem[];
-    const headerItem = collapsedItems.find(
-      (item) => item.type === 'replyContent' && item.content.type === 'disclosureHeader'
+      { commentId: 88947312, createdAt: '2026-08-23T07:17:00.000Z' }
     );
-    if (!headerItem) throw new Error('details header missing');
+    const detailsTopic = topicWithReplies('nodeseek', '889473', [detailsReply]);
+    mockBodyMediaViewportRowKeys = [];
+    const view = await renderTopic({ topicDetail: detailsTopic, topicReplies: [detailsReply] });
+    const collapsedItems = currentRows();
+    const headerItem = replyHeader(collapsedItems);
     expect(collapsedItems.some((item) => item.type === 'replyContent' && item.content.networkMediaCount === 1)).toBe(
       false
     );
@@ -4032,11 +3818,8 @@ describe('Topic reply filters', () => {
     await act(() => reportViewableRows(collapsedItems, headerItem));
     await fireEvent.press(view.getByRole('button', { name: '哼' }));
 
-    const expandedItems = lastFlashListProps.data as TopicListItem[];
-    const imageItem = expandedItems.find(
-      (item) => item.type === 'replyContent' && item.content.networkMediaCount === 1
-    );
-    if (!imageItem) throw new Error('expanded image row missing');
+    const expandedItems = currentRows();
+    const imageItem = replyImage(expandedItems);
     expect(mockBodyMediaViewportRowKeys).toContain(imageItem.key);
   });
 
@@ -4050,51 +3833,41 @@ describe('Topic reply filters', () => {
       signatureHtml:
         '<details><summary>Signature media</summary><p><img src="https://img.example.com/signature.png"></p></details>'
     };
-    const signatureTopic: TopicDetail = topicWithReplies(
+    const signatureTopic = topicWithReplies(
       'linuxdo',
       'signature-first-expansion',
-      'https://linux.do/t/signature-first-expansion',
-      [signatureReply]
+      [signatureReply],
+      'https://linux.do/t/signature-first-expansion'
     );
     mockBodyMediaViewportRowKeys = [];
-    const view = await render(<TopicFilterHarness topicDetail={signatureTopic} topicReplies={[signatureReply]} />);
-    const collapsedItems = lastFlashListProps.data as TopicListItem[];
-    const headerItem = collapsedItems.find(
-      (item) => item.type === 'replySignatureContent' && item.content.type === 'disclosureHeader'
-    );
-    if (!headerItem) throw new Error('signature details header missing');
+    const view = await renderTopic({ topicDetail: signatureTopic, topicReplies: [signatureReply] });
+    const collapsedItems = currentRows();
+    const headerItem = replyHeader(collapsedItems, 'replySignatureContent');
 
     await act(() => reportViewableRows(collapsedItems, headerItem));
     await fireEvent.press(view.getByRole('button', { name: 'Signature media' }));
 
-    const imageItem = (lastFlashListProps.data as TopicListItem[]).find(
-      (item) => item.type === 'replySignatureContent' && item.content.networkMediaCount === 1
-    );
-    if (!imageItem) throw new Error('signature image row missing');
+    const imageItem = replyImage(currentRows(), 'replySignatureContent');
     expect(mockBodyMediaViewportRowKeys).toContain(imageItem.key);
   });
 
   it('keeps exact-region media rows stable across unrelated insert and reply reorder', async () => {
-    const detailsReply: Reply = {
-      author: '80hou',
-      commentId: 88947312,
-      contentHtml: '<details><summary>哼</summary><p>collapsed body</p></details>',
-      createdAt: '2026-08-23T07:17:00.000Z',
-      floor: 12
-    };
-    const initialTopic: TopicDetail = topicWithReplies(
+    const detailsReply: Reply = createTestReply(
+      12,
+      '80hou',
+      '<details><summary>哼</summary><p>collapsed body</p></details>',
+      { commentId: 88947312, createdAt: '2026-08-23T07:17:00.000Z' }
+    );
+    const initialTopic = topicWithReplies(
       'nodeseek',
       '889473-stable-media-window',
-      'https://www.nodeseek.com/post-889473-1',
-      [detailsReply]
+      [detailsReply],
+      'https://www.nodeseek.com/post-889473-1'
     );
     mockBodyMediaViewportRowKeys = [];
-    const view = await render(<TopicFilterHarness topicDetail={initialTopic} topicReplies={[detailsReply]} />);
-    const initialItems = lastFlashListProps.data as TopicListItem[];
-    const headerItem = initialItems.find(
-      (item) => item.type === 'replyContent' && item.content.type === 'disclosureHeader'
-    );
-    if (!headerItem) throw new Error('details header missing');
+    const view = await renderTopic({ topicDetail: initialTopic, topicReplies: [detailsReply] });
+    const initialItems = currentRows();
+    const headerItem = replyHeader(initialItems);
     const initialHeaderIndex = initialItems.indexOf(headerItem);
 
     await act(() =>
@@ -4105,29 +3878,25 @@ describe('Topic reply filters', () => {
     const stableRowKeys = [...mockBodyMediaViewportRowKeys];
     expect(stableRowKeys).toContain(headerItem.key);
 
-    const insertedReply: Reply = {
-      author: 'earlier',
+    const insertedReply: Reply = createTestReply(11, 'earlier', '<p>ordinary inserted reply</p>', {
       commentId: 88947311,
-      contentHtml: '<p>ordinary inserted reply</p>',
-      createdAt: '2026-08-23T07:16:00.000Z',
-      floor: 11
-    };
+      createdAt: '2026-08-23T07:16:00.000Z'
+    });
     const updatedTopic = { ...initialTopic, replies: [insertedReply, detailsReply], replyCount: 2 };
     await view.rerender(<TopicFilterHarness topicDetail={updatedTopic} topicReplies={[insertedReply, detailsReply]} />);
 
-    const updatedItems = lastFlashListProps.data as TopicListItem[];
+    const updatedItems = currentRows();
     const updatedHeaderIndex = updatedItems.findIndex((item) => item.key === headerItem.key);
     expect(updatedHeaderIndex).toBeGreaterThan(initialHeaderIndex);
     expect(mockBodyMediaViewportRowKeys).toEqual(stableRowKeys);
 
-    await fireEvent.press(view.getByLabelText('回复排序，当前正序'));
-    await fireEvent.press(view.getByLabelText('倒序'));
+    await showNewestRepliesFirst(view);
     const reorderedTopic = { ...updatedTopic, replies: [detailsReply, insertedReply] };
     await view.rerender(
       <TopicFilterHarness topicDetail={reorderedTopic} topicReplies={[detailsReply, insertedReply]} />
     );
 
-    const reorderedKeys = (lastFlashListProps.data as TopicListItem[]).map((item) => item.key);
+    const reorderedKeys = currentRows().map((item) => item.key);
     expect(reorderedKeys.filter((key) => key === headerItem.key)).toEqual([headerItem.key]);
     expect(reorderedKeys.indexOf(headerItem.key)).toBeLessThan(updatedHeaderIndex);
     expect(mockBodyMediaViewportRowKeys).toEqual(stableRowKeys);
@@ -4148,8 +3917,8 @@ describe('Topic reply filters', () => {
       url: 'https://linux.do/t/topic/callout-first-expansion'
     };
     mockBodyMediaViewportRowKeys = [];
-    const view = await render(<TopicFilterHarness topicDetail={calloutTopic} topicReplies={[]} />);
-    const collapsedItems = lastFlashListProps.data as TopicListItem[];
+    const view = await renderTopic({ topicDetail: calloutTopic, topicReplies: [] });
+    const collapsedItems = currentRows();
     const headerItem = collapsedItems.find(
       (item) =>
         item.type === 'topicContent' && item.content.type === 'content' && item.content.row.type === 'disclosureHeader'
@@ -4159,7 +3928,7 @@ describe('Topic reply filters', () => {
     await act(() => reportViewableRows(collapsedItems, headerItem));
     await fireEvent.press(view.getByRole('button', { name: 'Warning' }));
 
-    const imageItem = (lastFlashListProps.data as TopicListItem[]).find(
+    const imageItem = currentRows().find(
       (item) =>
         item.type === 'topicContent' && item.content.type === 'content' && item.content.row.networkMediaCount === 1
     );
@@ -4168,59 +3937,40 @@ describe('Topic reply filters', () => {
   });
 
   it('admits a nested details image only after its visible inner header expands', async () => {
-    const nestedReply: Reply = {
-      author: 'nested-author',
-      commentId: 88947313,
-      contentHtml:
-        '<details><summary>Outer</summary><details><summary>Inner</summary>' +
+    const nestedReply: Reply = createTestReply(
+      13,
+      'nested-author',
+      '<details><summary>Outer</summary><details><summary>Inner</summary>' +
         '<p><img src="https://img.example.com/nested.png"></p></details></details>',
-      createdAt: '2026-08-23T07:18:00.000Z',
-      floor: 13
-    };
-    const nestedTopic: TopicDetail = topicWithReplies(
-      'nodeseek',
-      'nested-first-expansion',
-      'https://www.nodeseek.com/post-nested-first-expansion-1',
-      [nestedReply]
+      { commentId: 88947313, createdAt: '2026-08-23T07:18:00.000Z' }
     );
+    const nestedTopic = topicWithReplies('nodeseek', 'nested-first-expansion', [nestedReply]);
     mockBodyMediaViewportRowKeys = [];
-    const view = await render(<TopicFilterHarness topicDetail={nestedTopic} topicReplies={[nestedReply]} />);
-    const collapsedItems = lastFlashListProps.data as TopicListItem[];
-    const outerHeader = collapsedItems.find(
-      (item) =>
-        item.type === 'replyContent' && item.content.type === 'disclosureHeader' && item.content.titleLabel === 'Outer'
-    );
-    if (!outerHeader) throw new Error('outer details header missing');
+    const view = await renderTopic({ topicDetail: nestedTopic, topicReplies: [nestedReply] });
+    const collapsedItems = currentRows();
+    const outerHeader = replyHeader(collapsedItems, 'replyContent', 'Outer');
 
     await act(() => reportViewableRows(collapsedItems, outerHeader));
     await fireEvent.press(view.getByRole('button', { name: 'Outer' }));
 
-    const outerExpandedItems = lastFlashListProps.data as TopicListItem[];
-    const innerHeader = outerExpandedItems.find(
-      (item) =>
-        item.type === 'replyContent' && item.content.type === 'disclosureHeader' && item.content.titleLabel === 'Inner'
-    );
-    if (!innerHeader) throw new Error('inner details header missing');
+    const outerExpandedItems = currentRows();
+    const innerHeader = replyHeader(outerExpandedItems, 'replyContent', 'Inner');
     await act(() => reportViewableRows(outerExpandedItems, innerHeader));
     await fireEvent.press(view.getByRole('button', { name: 'Inner' }));
 
-    const imageItem = (lastFlashListProps.data as TopicListItem[]).find(
-      (item) => item.type === 'replyContent' && item.content.networkMediaCount === 1
-    );
-    if (!imageItem) throw new Error('nested image row missing');
+    const imageItem = replyImage(currentRows());
     expect(mockBodyMediaViewportRowKeys).toContain(imageItem.key);
   });
 
   it('projects a visible opening quote into its first expanded media row and keeps visible images above it', async () => {
     const instanceKey = 'topic:opening-quote-viewport:linuxdo:quoted-topic:8';
-    const quotedReply: Reply = {
-      author: 'quoted-author',
-      contentHtml:
-        '<p><img src="https://img.example.com/opening-quote.png"></p>' +
+    const quotedReply: Reply = createTestReply(
+      8,
+      'quoted-author',
+      '<p><img src="https://img.example.com/opening-quote.png"></p>' +
         Array.from({ length: 12 }, (_, i) => `<pre><code>quoted line ${i}</code></pre>`).join(''),
-      createdAt: '2026-08-09T00:00:00.000Z',
-      floor: 8
-    };
+      { createdAt: '2026-08-09T00:00:00.000Z' }
+    );
     const quoteTopic: TopicDetail = {
       ...topic,
       contentHtml:
@@ -4242,8 +3992,8 @@ describe('Topic reply filters', () => {
       topicReplies: [] as Reply[]
     };
     mockBodyMediaViewportRowKeys = [];
-    const view = await render(<TopicFilterHarness expandedQuotes={{}} {...props} />);
-    const collapsedItems = lastFlashListProps.data as TopicListItem[];
+    const view = await renderTopic({ expandedQuotes: {}, ...props });
+    const collapsedItems = currentRows();
     const summaryItem = collapsedItems.find((item) => item.type === 'topicQuoteSummary');
     if (!summaryItem) throw new Error('opening quote summary missing');
     const summaryIndex = collapsedItems.indexOf(summaryItem);
@@ -4267,7 +4017,7 @@ describe('Topic reply filters', () => {
     );
     await view.rerender(<TopicFilterHarness expandedQuotes={{ [instanceKey]: true }} {...props} />);
 
-    const expandedItems = lastFlashListProps.data as TopicListItem[];
+    const expandedItems = currentRows();
     expect(expandedItems.findIndex((item) => item.key === imageBelow.key)).toBeGreaterThan(lastIndex + 2);
     const imageItem = expandedItems.find(
       (item) =>
@@ -4281,12 +4031,12 @@ describe('Topic reply filters', () => {
 
   it('projects a visible reply quote into its first expanded media row', async () => {
     const instanceKey = 'reply:comment:222:linuxdo:342888:1';
-    const quotedReply: Reply = {
-      author: 'quoted-author',
-      contentHtml: '<p><img src="https://img.example.com/reply-quote.png"></p>',
-      createdAt: '2026-02-17T00:00:00.000Z',
-      floor: 1
-    };
+    const quotedReply: Reply = createTestReply(
+      1,
+      'quoted-author',
+      '<p><img src="https://img.example.com/reply-quote.png"></p>',
+      { createdAt: '2026-02-17T00:00:00.000Z' }
+    );
     const quotingReply: Reply = {
       author: 'reader',
       commentId: 222,
@@ -4301,12 +4051,7 @@ describe('Topic reply filters', () => {
         }
       ]
     };
-    const quoteTopic: TopicDetail = topicWithReplies(
-      'linuxdo',
-      'reply-quote-viewport',
-      'https://linux.do/t/topic/reply-quote-viewport',
-      [quotingReply]
-    );
+    const quoteTopic = topicWithReplies('linuxdo', 'reply-quote-viewport', [quotingReply]);
     const props = {
       loadedQuotedReplies: { 'linuxdo:342888:1': quotedReply },
       selectedTopic: quoteTopic,
@@ -4314,18 +4059,15 @@ describe('Topic reply filters', () => {
       topicReplies: [quotingReply]
     };
     mockBodyMediaViewportRowKeys = [];
-    const view = await render(<TopicFilterHarness expandedQuotes={{}} {...props} />);
-    const collapsedItems = lastFlashListProps.data as TopicListItem[];
+    const view = await renderTopic({ expandedQuotes: {}, ...props });
+    const collapsedItems = currentRows();
     const summaryItem = collapsedItems.find((item) => item.type === 'replyQuoteSummary');
     if (!summaryItem) throw new Error('reply quote summary missing');
 
     await act(() => reportViewableRows(collapsedItems, summaryItem));
     await view.rerender(<TopicFilterHarness expandedQuotes={{ [instanceKey]: true }} {...props} />);
 
-    const imageItem = (lastFlashListProps.data as TopicListItem[]).find(
-      (item) => item.type === 'replyQuoteContent' && item.content.networkMediaCount === 1
-    );
-    if (!imageItem) throw new Error('reply quote image row missing');
+    const imageItem = replyImage(currentRows(), 'replyQuoteContent');
     expect(mockBodyMediaViewportRowKeys).toContain(imageItem.key);
   });
 
@@ -4351,22 +4093,20 @@ describe('Topic reply filters', () => {
     const referenceKey = `linuxdo:${acceptedTopic.id}:${acceptedFloor}`;
     mockBodyMediaViewportRowKeys = [];
     mockOriginalImageUpgradeStates = [];
-    const view = await render(
-      <TopicFilterHarness
-        loadedQuotedReplies={{ [referenceKey]: acceptedReply }}
-        topicDetail={acceptedTopic}
-        topicReplies={[]}
-      />
-    );
+    const view = await renderTopic({
+      loadedQuotedReplies: { [referenceKey]: acceptedReply },
+      topicDetail: acceptedTopic,
+      topicReplies: []
+    });
     await fireEvent.press(view.getByLabelText('收起已采纳答案'));
-    const collapsedItems = lastFlashListProps.data as TopicListItem[];
+    const collapsedItems = currentRows();
     const headerItem = collapsedItems.find((item) => item.type === 'topicAcceptedAnswer');
     if (!headerItem) throw new Error('accepted-answer header missing');
 
     await act(() => reportViewableRows(collapsedItems, headerItem));
     await fireEvent.press(view.getByLabelText('展开已采纳答案'));
 
-    const imageItem = (lastFlashListProps.data as TopicListItem[]).find(
+    const imageItem = currentRows().find(
       (item) =>
         item.type === 'topicAcceptedAnswer' &&
         item.content.some((content) => content.type === 'content' && content.row.networkMediaCount === 1)
@@ -4378,25 +4118,19 @@ describe('Topic reply filters', () => {
     expect(currentGate()).toBe(true);
     await act(() => lastFlashListProps.onViewableItemsChanged({ viewableItems: [] }));
     expect(currentGate()).toBe(false);
-    await act(() => reportViewableRows(lastFlashListProps.data as TopicListItem[], imageItem));
+    await act(() => reportViewableRows(currentRows(), imageItem));
     expect(currentGate()).toBe(true);
   });
 
   it('never lets ordinary list mutations claim the recorded media window', async () => {
-    const anchorReply: Reply = {
-      author: 'anchor',
+    const anchorReply: Reply = createTestReply(20, 'anchor', '<p><img src="https://img.example.com/anchor.png"></p>', {
       commentId: 920,
-      contentHtml: '<p><img src="https://img.example.com/anchor.png"></p>',
-      createdAt: '2026-08-23T08:00:00.000Z',
-      floor: 20
-    };
-    const trailingReply: Reply = {
-      author: 'trailing',
+      createdAt: '2026-08-23T08:00:00.000Z'
+    });
+    const trailingReply: Reply = createTestReply(30, 'trailing', '<p>trailing reply</p>', {
       commentId: 930,
-      contentHtml: '<p>trailing reply</p>',
-      createdAt: '2026-08-23T08:01:00.000Z',
-      floor: 30
-    };
+      createdAt: '2026-08-23T08:01:00.000Z'
+    });
     const extraReply = (floor: number): Reply => ({
       author: `extra-${floor}`,
       commentId: 900 + floor,
@@ -4404,28 +4138,20 @@ describe('Topic reply filters', () => {
       createdAt: '2026-08-23T07:59:00.000Z',
       floor
     });
-    const baseTopic: TopicDetail = topicWithReplies(
-      'nodeseek',
-      'ordinary-media-window-mutations',
-      'https://www.nodeseek.com/post-ordinary-media-window-mutations-1',
-      [anchorReply, trailingReply]
-    );
+    const baseTopic = topicWithReplies('nodeseek', 'ordinary-media-window-mutations', [anchorReply, trailingReply]);
     const mutations = ['insert', 'prepend', 'append', 'pagination', 'reorder', 'delete'] as const;
 
     for (const mutation of mutations) {
       mockBodyMediaViewportRowKeys = [];
-      const view = await render(
-        <TopicFilterHarness topicDetail={baseTopic} topicReplies={[anchorReply, trailingReply]} />
-      );
-      const initialItems = lastFlashListProps.data as TopicListItem[];
+      const view = await renderTopic({ topicDetail: baseTopic, topicReplies: [anchorReply, trailingReply] });
+      const initialItems = currentRows();
       const anchorItem = initialItems.find((item) => 'reply' in item && item.reply.commentId === anchorReply.commentId);
       if (!anchorItem) throw new Error(`anchor row missing for ${mutation}`);
       await act(() => reportViewableRows(initialItems, anchorItem));
       const stableRowKeys = [...mockBodyMediaViewportRowKeys];
 
       if (mutation === 'reorder') {
-        await fireEvent.press(view.getByLabelText('回复排序，当前正序'));
-        await fireEvent.press(view.getByLabelText('倒序'));
+        await showNewestRepliesFirst(view);
       } else {
         const nextReplies =
           mutation === 'prepend'
@@ -4448,7 +4174,7 @@ describe('Topic reply filters', () => {
         );
       }
 
-      const currentKeys = new Set((lastFlashListProps.data as TopicListItem[]).map((item) => item.key));
+      const currentKeys = new Set(currentRows().map((item) => item.key));
       const expectedKeys = mutation === 'delete' ? stableRowKeys.filter((key) => currentKeys.has(key)) : stableRowKeys;
       expect(mockBodyMediaViewportRowKeys).toEqual(expectedKeys);
       await view.unmount();
@@ -4456,19 +4182,13 @@ describe('Topic reply filters', () => {
   });
 
   it('fails closed when the media session epoch changes without new viewability', async () => {
-    const epochReply: Reply = {
-      author: 'epoch-author',
-      commentId: 950,
-      contentHtml: '<p><img src="https://img.example.com/epoch.png"></p>',
-      createdAt: '2026-08-23T08:10:00.000Z',
-      floor: 50
-    };
-    const epochTopic: TopicDetail = topicWithReplies(
-      'nodeseek',
-      'media-session-epoch',
-      'https://www.nodeseek.com/post-media-session-epoch-1',
-      [epochReply]
+    const epochReply: Reply = createTestReply(
+      50,
+      'epoch-author',
+      '<p><img src="https://img.example.com/epoch.png"></p>',
+      { commentId: 950, createdAt: '2026-08-23T08:10:00.000Z' }
     );
+    const epochTopic = topicWithReplies('nodeseek', 'media-session-epoch', [epochReply]);
     const tree = (mediaSessionIdentity: string) => (
       <TopicFilterHarness
         mediaSessionIdentity={mediaSessionIdentity}
@@ -4478,7 +4198,7 @@ describe('Topic reply filters', () => {
     );
     mockBodyMediaViewportRowKeys = [];
     const view = await render(tree('nodeseek:epoch-1'));
-    const initialItems = lastFlashListProps.data as TopicListItem[];
+    const initialItems = currentRows();
     const epochItem = initialItems.find((item) => 'reply' in item && item.reply.commentId === epochReply.commentId);
     if (!epochItem) throw new Error('epoch media row missing');
     await act(() => reportViewableRows(initialItems, epochItem));
@@ -4505,8 +4225,8 @@ describe('Topic reply filters', () => {
       source: 'nodeseek',
       url: 'https://www.nodeseek.com/post-890382-1'
     };
-    await render(<TopicFilterHarness topicDetail={article} topicReplies={[]} />);
-    const openingItems = (lastFlashListProps.data as TopicListItem[]).filter(
+    await renderTopic({ topicDetail: article, topicReplies: [] });
+    const openingItems = currentRows().filter(
       (item): item is Extract<TopicListItem, { type: 'topicContent' }> => item.type === 'topicContent'
     );
     const openingRows = openingItems.flatMap((item) => (item.content.type === 'content' ? [item.content.row] : []));
@@ -4519,29 +4239,19 @@ describe('Topic reply filters', () => {
   });
 
   it('gives a 2000-image reply to FlashList as direct bounded content rows', async () => {
-    const imageReply: Reply = {
-      author: 'image-poster',
-      commentId: 863650,
-      contentHtml: `<p>${Array.from(
-        { length: 2000 },
-        (_, index) => `<img src="https://img.example.com/${index}.jpg">`
-      ).join('')}</p>`,
-      createdAt: '2026-08-09T00:00:00.000Z',
-      floor: 2
-    };
-    const imageTopic: TopicDetail = {
-      ...topic,
-      source: 'nodeseek',
-      id: '863650',
-      url: 'https://www.nodeseek.com/post-863650-1',
-      contentHtml: '<p>opening body</p>',
-      replies: [imageReply],
-      replyCount: 1
-    };
+    const imageReply: Reply = createTestReply(
+      2,
+      'image-poster',
+      `<p>${Array.from({ length: 2000 }, (_, index) => `<img src="https://img.example.com/${index}.jpg">`).join(
+        ''
+      )}</p>`,
+      { commentId: 863650, createdAt: '2026-08-09T00:00:00.000Z' }
+    );
+    const imageTopic = topicWithReplies('nodeseek', '863650', [imageReply]);
     lastFlashListItemKeys = [];
     lastFlashListItemTypes = [];
 
-    await render(<TopicFilterHarness topicDetail={imageTopic} topicReplies={[imageReply]} />);
+    await renderTopic({ topicDetail: imageTopic, topicReplies: [imageReply] });
 
     const replyStartIndex = lastFlashListItemTypes.indexOf('replyStart');
     const replyEndIndex = lastFlashListItemTypes.indexOf('replyEnd', replyStartIndex + 1);
@@ -4561,18 +4271,15 @@ describe('Topic reply filters', () => {
       floor: 2,
       polls: [{ name: 'reply-choice', options: [{ id: 'yes', label: 'Yes' }] }]
     };
-    const pollTopic: TopicDetail = {
-      ...topic,
-      source: 'linuxdo',
-      id: 'poll-only-reply',
-      url: 'https://linux.do/t/poll-only-reply/864000',
-      contentHtml: '<p>opening body</p>',
-      replies: [pollReply],
-      replyCount: 1
-    };
+    const pollTopic = topicWithReplies(
+      'linuxdo',
+      'poll-only-reply',
+      [pollReply],
+      'https://linux.do/t/poll-only-reply/864000'
+    );
     lastFlashListItemTypes = [];
 
-    await render(<TopicFilterHarness topicDetail={pollTopic} topicReplies={[pollReply]} />);
+    await renderTopic({ topicDetail: pollTopic, topicReplies: [pollReply] });
 
     const replyStartIndex = lastFlashListItemTypes.indexOf('replyStart');
     const replyEndIndex = lastFlashListItemTypes.indexOf('replyEnd', replyStartIndex + 1);
@@ -4610,15 +4317,12 @@ describe('Topic reply filters', () => {
       source: 'linuxdo',
       url: 'https://linux.do/t/split-details'
     };
-    const view = await render(<TopicFilterHarness topicDetail={detailsTopic} topicReplies={[detailsReply]} />);
+    const view = await renderTopic({ topicDetail: detailsTopic, topicReplies: [detailsReply] });
 
     expect(view.getAllByText('Main header')).toHaveLength(1);
     expect(view.getAllByText('Reply header')).toHaveLength(1);
     expect(view.getAllByText('Signature header')).toHaveLength(1);
-    expect(view.queryByText('详情')).toBeNull();
-    expect(view.queryByText('Main body 1')).toBeNull();
-    expect(view.queryByText('Main body 2')).toBeNull();
-    expect(view.queryByText('Main body 3')).toBeNull();
+    expectNoTexts(view, '详情', 'Main body 1', 'Main body 2', 'Main body 3');
 
     await fireEvent.press(view.getByText('Main header'));
 
@@ -4650,14 +4354,10 @@ describe('Topic reply filters', () => {
       floor: 9,
       replyTarget: { author: { name: 'target-author' }, floor: 5 }
     };
-    const codeTopic: TopicDetail = topicWithReplies('linuxdo', '2556285', 'https://linux.do/t/topic/2556285', [
-      codeReply
-    ]);
-    const view = await render(<TopicFilterHarness topicDetail={codeTopic} topicReplies={[codeReply]} />);
+    const codeTopic = topicWithReplies('linuxdo', '2556285', [codeReply]);
+    const view = await renderTopic({ topicDetail: codeTopic, topicReplies: [codeReply] });
 
-    const replyItem = (lastFlashListProps.data as TopicListItem[]).find(
-      (item) => item.type === 'reply' && item.reply.floor === 9
-    );
+    const replyItem = currentRows().find((item) => item.type === 'reply' && item.reply.floor === 9);
     expect(replyItem).toBeDefined();
     expect(lastFlashListProps.getItemType(replyItem)).toBe('reply:codeBlock');
     const target = view.getByText(/target-author/);
@@ -4672,7 +4372,7 @@ describe('Topic reply filters', () => {
     const events = (operation: string) =>
       recordedEvents.filter((event) => event.operation === operation && event.phase === 'finish');
     try {
-      const view = await render(<TopicFilterHarness />);
+      const view = await renderTopic();
       expect(events('scroll-window')).toEqual([
         expect.objectContaining({
           itemCount: sourceReplies.length,
@@ -4680,12 +4380,12 @@ describe('Topic reply filters', () => {
           lastFloor: sourceReplies.at(-1)?.floor
         })
       ]);
-      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(2000)));
-      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(1900)));
+      await scrollReplies(2000);
+      await scrollReplies(1900);
       expect(events('scroll-position')).toHaveLength(0);
-      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(24)));
-      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(0)));
-      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(0)));
+      await scrollReplies(24);
+      await scrollReplies(0);
+      await scrollReplies(0);
       expect(events('scroll-position')).toEqual([
         expect.objectContaining({
           previousOffset: 1900,
@@ -4740,7 +4440,7 @@ describe('Topic reply filters', () => {
     };
 
     try {
-      const view = await render(<TopicFilterHarness topicDetail={imageTopic} topicReplies={[]} />);
+      const view = await renderTopic({ topicDetail: imageTopic, topicReplies: [] });
       await view.unmount();
 
       const aggregateEvents = recordedEvents.filter((event) => event.operation === 'topic-body-media');
@@ -4766,19 +4466,15 @@ describe('Topic reply filters', () => {
 
     try {
       const layoutTopic: TopicDetail = { ...topic, contentHtml: '<p>opening body</p>' };
-      const view = await render(<TopicFilterHarness topicDetail={layoutTopic} topicReplies={sourceReplies} />);
+      const view = await renderTopic({ topicDetail: layoutTopic, topicReplies: sourceReplies });
       now = 1_100;
       await view.rerender(
         <TopicFilterHarness selectedTopic={layoutTopic} topicDetail={{ ...layoutTopic }} topicReplies={sourceReplies} />
       );
       now = 1_250;
-      await fireEvent(view.getAllByTestId(/^topic-html-block-/)[0], 'layout', {
-        nativeEvent: { layout: { height: 100, width: 720, x: 0, y: 0 } }
-      });
+      await fireEvent(view.getAllByTestId(/^topic-html-block-/)[0], 'layout', layoutEvent(720, 100));
       now = 1_900;
-      await fireEvent(view.getAllByTestId(/^topic-html-block-/)[0], 'layout', {
-        nativeEvent: { layout: { height: 100, width: 720, x: 0, y: 0 } }
-      });
+      await fireEvent(view.getAllByTestId(/^topic-html-block-/)[0], 'layout', layoutEvent(720, 100));
       await view.unmount();
 
       const finish = recordedEvents.find((event) => event.operation === 'topic-body-media' && event.phase === 'finish');
@@ -4803,7 +4499,7 @@ describe('Topic reply filters', () => {
     const recordedEvents = captureDiagnosticEvents();
 
     try {
-      const view = await render(<TopicFilterHarness topicDetail={videoTopic} topicReplies={[]} />);
+      const view = await renderTopic({ topicDetail: videoTopic, topicReplies: [] });
       expect(view.queryAllByTestId('topic-managed-video-admitted')).toHaveLength(0);
       expect(view.getAllByTestId('topic-managed-video-waiting')).toHaveLength(5);
 
@@ -4866,7 +4562,7 @@ describe('Topic reply filters', () => {
       topicDetail: quoteTopic,
       topicReplies: [comment]
     };
-    const view = await render(<TopicFilterHarness {...props} />);
+    const view = await renderTopic(props);
     const quoteAvatar = () => within(view.getByTestId('topic-quote-42-1')).getByLabelText('avatar source linuxdo');
     const authorLifecycle = () => mockAvatarLifecycle.mock.calls.filter(([, uri]) => uri === avatar);
     const commentAvatar = () =>
@@ -4896,15 +4592,14 @@ describe('Topic reply filters', () => {
 
   it('inserts expanded opening-post quote content as direct FlashList rows', async () => {
     const quoteInstanceKey = 'topic:opening-quote-owner:linuxdo:quoted-topic:8';
-    const quotedReply: Reply = {
-      author: 'quoted-author',
-      contentHtml: `<p>${Array.from(
-        { length: 2000 },
-        (_, index) => `<img src="https://img.example.com/quote-${index}.jpg">`
-      ).join('')}</p>`,
-      createdAt: '2026-08-09T00:00:00.000Z',
-      floor: 8
-    };
+    const quotedReply: Reply = createTestReply(
+      8,
+      'quoted-author',
+      `<p>${Array.from({ length: 2000 }, (_, index) => `<img src="https://img.example.com/quote-${index}.jpg">`).join(
+        ''
+      )}</p>`,
+      { createdAt: '2026-08-09T00:00:00.000Z' }
+    );
     const quoteTopic: TopicDetail = {
       ...topic,
       source: 'linuxdo',
@@ -4923,7 +4618,7 @@ describe('Topic reply filters', () => {
       topicDetail: quoteTopic,
       topicReplies: [] as Reply[]
     };
-    const view = await render(<TopicFilterHarness expandedQuotes={{ [quoteInstanceKey]: true }} {...quoteProps} />);
+    const view = await renderTopic({ expandedQuotes: { [quoteInstanceKey]: true }, ...quoteProps });
 
     const summaryIndex = lastFlashListItemTypes.indexOf('topicQuoteSummary');
     expect(summaryIndex).toBeGreaterThan(0);
@@ -4951,10 +4646,8 @@ describe('Topic reply filters', () => {
     const rows = [quoted, known];
     const discussion = { ...topic, source: 'linuxdo' as const, id: '2885866', replies: rows };
     const prefetch = jest.fn();
-    const view = await render(
-      <TopicFilterHarness topicDetail={discussion} topicReplies={rows} onToggleTopicBodyQuote={prefetch} />
-    );
-    const items = lastFlashListProps.data as TopicListItem[];
+    const view = await renderTopic({ topicDetail: discussion, topicReplies: rows, onToggleTopicBodyQuote: prefetch });
+    const items = currentRows();
     const headers = items.filter((item) => item.type === 'replyQuoteSummary');
     expect(headers).toHaveLength(2);
     expect(prefetch).not.toHaveBeenCalled();
@@ -4993,14 +4686,13 @@ describe('Topic reply filters', () => {
     };
     await view.rerender(<TopicFilterHarness {...prepared} authorOnlyQuotedReferences={new Set([key])} />);
     expect(
-      (lastFlashListProps.data as TopicListItem[]).some(
+      currentRows().some(
         (item) => item.type === 'replyQuoteSummary' && item.quotedReply?.author === '原作者昵称' && !item.expanded
       )
     ).toBe(true);
     expect(catalog.mock.lastCall?.[0].map((image) => image.source)).not.toContain(remoteImage);
     await view.rerender(<TopicFilterHarness {...prepared} />);
     expect(catalog.mock.lastCall?.[0].map((image) => image.source)).toContain(remoteImage);
-    await view.unmount();
   });
 
   it('expands a same-topic opening quote from the current reply instead of stale quote cache', async () => {
@@ -5026,14 +4718,12 @@ describe('Topic reply filters', () => {
       replies: [currentReply],
       replyCount: 1
     };
-    const view = await render(
-      <TopicFilterHarness
-        expandedQuotes={{ [`topic:${topicId}:linuxdo:${topicId}:2`]: true }}
-        loadedQuotedReplies={{ [`linuxdo:${topicId}:2`]: cachedReply }}
-        topicDetail={quoteTopic}
-        topicReplies={[currentReply]}
-      />
-    );
+    const view = await renderTopic({
+      expandedQuotes: { [`topic:${topicId}:linuxdo:${topicId}:2`]: true },
+      loadedQuotedReplies: { [`linuxdo:${topicId}:2`]: cachedReply },
+      topicDetail: quoteTopic,
+      topicReplies: [currentReply]
+    });
     const rendered = JSON.stringify(view.toJSON(), ['children', 'props', 'testID']);
 
     expect(rendered).toContain('current same-topic body');
@@ -5062,13 +4752,11 @@ describe('Topic reply filters', () => {
       createdAt: '2026-10-16T00:00:00.000Z',
       floor: 4
     };
-    const view = await render(
-      <TopicFilterHarness
-        loadedQuotedReplies={{ [`linuxdo:${acceptedTopic.id}:4`]: acceptedReply }}
-        topicDetail={acceptedTopic}
-        topicReplies={[]}
-      />
-    );
+    const view = await renderTopic({
+      loadedQuotedReplies: { [`linuxdo:${acceptedTopic.id}:4`]: acceptedReply },
+      topicDetail: acceptedTopic,
+      topicReplies: []
+    });
     const checkCard = () => {
       expect(view.getByTestId('topic-accepted-answer')).toHaveStyle({
         borderRadius: readerRadii.content,
@@ -5127,13 +4815,11 @@ describe('Topic reply filters', () => {
     };
     const referenceKey = `linuxdo:${acceptedTopic.id}:${acceptedFloor}`;
     lastFlashListItemTypes = [];
-    const view = await render(
-      <TopicFilterHarness
-        loadedQuotedReplies={{ [referenceKey]: acceptedReply }}
-        topicDetail={acceptedTopic}
-        topicReplies={[]}
-      />
-    );
+    const view = await renderTopic({
+      loadedQuotedReplies: { [referenceKey]: acceptedReply },
+      topicDetail: acceptedTopic,
+      topicReplies: []
+    });
 
     expect(lastFlashListItemTypes.filter((type) => type.startsWith('topicAcceptedAnswer'))).toEqual([
       'topicAcceptedAnswer'
@@ -5145,8 +4831,7 @@ describe('Topic reply filters', () => {
     expect(lastFlashListItemTypes.filter((type) => type.startsWith('topicAcceptedAnswer'))).toEqual([
       'topicAcceptedAnswer'
     ]);
-    expect(view.getByLabelText('content-continuation-first')).toBeTruthy();
-    expect(view.getByLabelText('content-continuation-last')).toBeTruthy();
+    expectLabels(view, 'content-continuation-first', 'content-continuation-last');
   });
 
   it('measures a staged quote row before materializing the complete post', async () => {
@@ -5181,15 +4866,7 @@ describe('Topic reply filters', () => {
         }
       ]
     };
-    const linuxTopic: TopicDetail = {
-      ...topic,
-      source: 'linuxdo',
-      id: '2685882',
-      url: 'https://linux.do/t/topic/2685882',
-      contentHtml: '<p>opening body</p>',
-      replies: [quotingReply],
-      replyCount: 1
-    };
+    const linuxTopic = topicWithReplies('linuxdo', '2685882', [quotingReply]);
     const props = {
       expandedQuotes: { [instanceKey]: true },
       loadedQuotedReplies: { 'linuxdo:342888:1': quotedReply },
@@ -5201,11 +4878,11 @@ describe('Topic reply filters', () => {
     lastFlashListItemTypes = [];
 
     try {
-      const view = await render(<TopicFilterHarness {...props} />);
+      const view = await renderTopic(props);
       const quoteContentKeys = () =>
         lastFlashListItemKeys.filter((_key, index) => lastFlashListItemTypes[index] === 'replyQuoteContent');
       const quoteContentRows = () =>
-        (lastFlashListProps.data as TopicListItem[]).filter(
+        currentRows().filter(
           (item): item is Extract<TopicListItem, { type: 'replyQuoteContent' }> => item.type === 'replyQuoteContent'
         );
 
@@ -5222,14 +4899,10 @@ describe('Topic reply filters', () => {
       expect(within(measuredRows[1]).getByLabelText('content-continuation-middle')).toBeTruthy();
       expect(within(measuredRows[1]).queryByLabelText('content-continuation-last')).toBeNull();
 
-      await fireEvent(measuredRows[0], 'layout', {
-        nativeEvent: { layout: { height: 300, width: 720, x: 0, y: 0 } }
-      });
+      await fireEvent(measuredRows[0], 'layout', layoutEvent(720, 300));
       expect(lastFlashListItemTypes.filter((type) => type === 'replyQuoteContent')).toHaveLength(2);
 
-      await act(async () => {
-        pendingFrames.splice(0).forEach((callback) => callback(16));
-      });
+      await act(async () => pendingFrames.splice(0).forEach((callback) => callback(16)));
       await waitFor(() =>
         expect(lastFlashListItemTypes.filter((type) => type === 'replyQuoteContent')).toHaveLength(6)
       );
@@ -5258,28 +4931,20 @@ describe('Topic reply filters', () => {
       await view.rerender(<TopicFilterHarness {...props} loadedQuotedReplies={{ 'linuxdo:342888:1': changedReply }} />);
       expect(quoteContentKeys()).toHaveLength(2);
       const framesBeforeLayout = pendingFrames.length;
-      await fireEvent(view.getAllByTestId(/^reply-quote-materialization-/)[0], 'layout', {
-        nativeEvent: { layout: { height: 300, width: 720, x: 0, y: 0 } }
-      });
+      await fireEvent(view.getAllByTestId(/^reply-quote-materialization-/)[0], 'layout', layoutEvent(720, 300));
       const obsoleteFrames = pendingFrames.splice(framesBeforeLayout);
       expect(obsoleteFrames).toHaveLength(1);
       const replacementReply = { ...quotedReply, contentHtml: `${quotedReply.contentHtml}<p>current replacement</p>` };
       await view.rerender(
         <TopicFilterHarness {...props} loadedQuotedReplies={{ 'linuxdo:342888:1': replacementReply }} />
       );
-      await fireEvent(view.getAllByTestId(/^reply-quote-materialization-/)[0], 'layout', {
-        nativeEvent: { layout: { height: 300, width: 720, x: 0, y: 0 } }
-      });
+      await fireEvent(view.getAllByTestId(/^reply-quote-materialization-/)[0], 'layout', layoutEvent(720, 300));
       expect(cancelFrame).toHaveBeenCalled();
-      await act(async () => {
-        pendingFrames.splice(0).forEach((callback) => callback(32));
-      });
+      await act(async () => pendingFrames.splice(0).forEach((callback) => callback(32)));
       await waitFor(() => expect(quoteContentKeys().length).toBeGreaterThan(2));
       const replacementKeys = quoteContentKeys();
 
-      await act(async () => {
-        obsoleteFrames.forEach((callback) => callback(48));
-      });
+      await act(async () => obsoleteFrames.forEach((callback) => callback(48)));
       expect(quoteContentKeys()).toEqual(replacementKeys);
     } finally {
       requestFrame.mockRestore();
@@ -5295,9 +4960,7 @@ describe('Topic reply filters', () => {
       polls: []
     });
     mockCompileForumContent.mockClear();
-    const view = await render(
-      <TopicFilterHarness prepareContent={false} topicDetail={openingTopic} topicReplies={[]} />
-    );
+    const view = await renderTopic({ prepareContent: false, topicDetail: openingTopic, topicReplies: [] });
     expect(mockCompileForumContent).not.toHaveBeenCalled();
 
     const likedTopic = { ...openingTopic, liked: true };
@@ -5315,15 +4978,15 @@ describe('Topic reply filters', () => {
       ...topic,
       contentHtml: '<p>opening post <img src="https://img.example.com/opening.png"></p>'
     };
-    const view = await render(<TopicFilterHarness topicDetail={topicWithImage} topicReplies={[]} />);
-    const imageItem = (lastFlashListProps.data as TopicListItem[]).find(
+    const view = await renderTopic({ topicDetail: topicWithImage, topicReplies: [] });
+    const imageItem = currentRows().find(
       (item) =>
         item.type === 'topicContent' && item.content.type === 'content' && item.content.row.networkMediaCount === 1
     );
     if (!imageItem) throw new Error('opening image row missing');
     expect(view.getByTestId('topic-html-block-deferred')).toBeTruthy();
 
-    await act(() => reportViewableRows(lastFlashListProps.data as TopicListItem[], imageItem));
+    await act(() => reportViewableRows(currentRows(), imageItem));
     expect(view.getByTestId('topic-html-block-ready')).toBeTruthy();
 
     await act(() => lastFlashListProps.onViewableItemsChanged({ viewableItems: [] }));
@@ -5331,12 +4994,12 @@ describe('Topic reply filters', () => {
   });
 
   it('gates reply body, signature, and quoted content with their shared viewport row', async () => {
-    const quotedReply: Reply = {
-      author: 'quoted-author',
-      contentHtml: '<p>quoted image <img src="https://img.example.com/quoted.png"></p>',
-      createdAt: '2026-02-17T00:00:00.000Z',
-      floor: 1
-    };
+    const quotedReply: Reply = createTestReply(
+      1,
+      'quoted-author',
+      '<p>quoted image <img src="https://img.example.com/quoted.png"></p>',
+      { createdAt: '2026-02-17T00:00:00.000Z' }
+    );
     const reply: Reply = {
       author: 'reader',
       commentId: 222,
@@ -5352,25 +5015,18 @@ describe('Topic reply filters', () => {
       ],
       signatureHtml: '<p>signature image <img src="https://img.example.com/signature.png"></p>'
     };
-    const replyTopic: TopicDetail = topicWithReplies(
-      'linuxdo',
-      'reply-original-viewport',
-      'https://linux.do/t/topic/reply-original-viewport',
-      [reply]
-    );
+    const replyTopic = topicWithReplies('linuxdo', 'reply-original-viewport', [reply]);
     mockOriginalImageUpgradeStates = [];
-    const view = await render(
-      <TopicFilterHarness
-        expandedQuotes={{ 'reply:comment:222:linuxdo:342888:1': true }}
-        loadedQuotedReplies={{ 'linuxdo:342888:1': quotedReply }}
-        topicDetail={replyTopic}
-        topicReplies={[reply]}
-      />
-    );
+    const view = await renderTopic({
+      expandedQuotes: { 'reply:comment:222:linuxdo:342888:1': true },
+      loadedQuotedReplies: { 'linuxdo:342888:1': quotedReply },
+      topicDetail: replyTopic,
+      topicReplies: [reply]
+    });
     const urls = ['reply.png', 'signature.png', 'quoted.png'];
     const latestGate = (url: string) =>
       mockOriginalImageUpgradeStates.filter(({ html }) => html.includes(url)).at(-1)?.enabled;
-    const mediaRows = (lastFlashListProps.data as TopicListItem[]).filter((item) => {
+    const mediaRows = currentRows().filter((item) => {
       if (item.type === 'reply') {
         return Boolean(item.bodyContent?.networkMediaCount || item.signatureContent?.networkMediaCount);
       }
@@ -5386,7 +5042,7 @@ describe('Topic reply filters', () => {
     await act(() =>
       lastFlashListProps.onViewableItemsChanged({
         viewableItems: mediaRows.map((item) => ({
-          index: (lastFlashListProps.data as TopicListItem[]).indexOf(item),
+          index: currentRows().indexOf(item),
           isViewable: true,
           item
         }))
@@ -5427,12 +5083,11 @@ describe('Topic reply filters', () => {
       url: 'https://linux.do/t/topic/206'
     };
     mockScrollToIndex.mockClear();
-    const view = await render(<TopicFilterHarness topicDetail={solvedTopic} topicReplies={topicReplies} />);
+    const view = await renderTopic({ topicDetail: solvedTopic, topicReplies });
 
     const answerCard = within(view.getByTestId('topic-accepted-answer'));
     expect(answerCard.getByText('楼主昵称')).toBeTruthy();
-    expect(view.getByText('已采纳答案')).toBeTruthy();
-    expect(view.getByText('CyrilXu')).toBeTruthy();
+    expectTexts(view, '已采纳答案', 'CyrilXu');
     expect(answerCard.getByText(/采纳答案正文/)).toBeTruthy();
     expect(view.getByText('查看完整答案 · #2')).toBeTruthy();
     const opening = view.getByText(/提问正文/);
@@ -5453,8 +5108,7 @@ describe('Topic reply filters', () => {
     expect(answerCard.queryByText(/采纳答案正文/)).toBeNull();
     expect(view.getByLabelText('展开已采纳答案')).toBeTruthy();
 
-    await fireEvent.press(view.getByLabelText('展开已采纳答案'));
-    await fireEvent.press(view.getByLabelText('查看完整解决方案，第 2 楼'));
+    await pressLabels(view, '展开已采纳答案', '查看完整解决方案，第 2 楼');
     const acceptedReplyIndex = lastReplyListIndex(2);
     expect(acceptedReplyIndex).toBeGreaterThan(-1);
     expect(mockScrollToIndex).toHaveBeenCalledWith(
@@ -5480,13 +5134,11 @@ describe('Topic reply filters', () => {
     const referenceKey = `${source}:${solvedTopic.id}:${acceptedFloor}`;
     const instanceKey = `accepted-answer:${solvedTopic.id}:${referenceKey}`;
     const onToggleTopicBodyQuote = jest.fn<(options: ToggleTopicBodyQuoteOptions) => void>();
-    const view = await render(
-      <TopicFilterHarness
-        onToggleTopicBodyQuote={onToggleTopicBodyQuote}
-        topicDetail={solvedTopic}
-        topicReplies={[sourceReplies[0]]}
-      />
-    );
+    const view = await renderTopic({
+      onToggleTopicBodyQuote,
+      topicDetail: solvedTopic,
+      topicReplies: [sourceReplies[0]]
+    });
 
     expect(view.getByTestId('topic-accepted-answer')).toBeTruthy();
     await waitFor(() =>
@@ -5525,8 +5177,7 @@ describe('Topic reply filters', () => {
     );
 
     expect(view.getByText(/后分页采纳答案正文/)).toBeTruthy();
-    expect(view.getByText('采纳答案引用摘要')).toBeTruthy();
-    expect(view.getByText('只读投票')).toBeTruthy();
+    expectTexts(view, '采纳答案引用摘要', '只读投票');
     expect(view.getByTestId('topic-poll-undefined')).toBeTruthy();
     expect(view.getByText(`查看完整答案 · #${acceptedFloor}`)).toBeTruthy();
     await fireEvent.press(view.getByLabelText(`查看完整解决方案，第 ${acceptedFloor} 楼`));
@@ -5536,7 +5187,7 @@ describe('Topic reply filters', () => {
 
   it('offers a comment refresh only when the loaded topic is readable', async () => {
     const props = { selectedTopic: topic, topicReplies: [] };
-    const view = await render(<TopicFilterHarness {...props} topicDetail={null} />);
+    const view = await renderTopic({ ...props, topicDetail: null });
     await fireEvent.press(view.getByLabelText('更多操作'));
     expect(view.queryByLabelText('刷新评论')).toBeNull();
     expect(view.getByLabelText('刷新全文')).toBeTruthy();
@@ -5561,13 +5212,7 @@ describe('Topic reply filters', () => {
       source: 'linuxdo'
     };
     const onToggleTopicBodyQuote = jest.fn<(options: ToggleTopicBodyQuoteOptions) => void>();
-    const view = await render(
-      <TopicFilterHarness
-        onToggleTopicBodyQuote={onToggleTopicBodyQuote}
-        topicDetail={restrictedTopic}
-        topicReplies={[]}
-      />
-    );
+    const view = await renderTopic({ onToggleTopicBodyQuote, topicDetail: restrictedTopic, topicReplies: [] });
 
     expect(view.queryByTestId('topic-accepted-answer')).toBeNull();
     expect(onToggleTopicBodyQuote).not.toHaveBeenCalled();
@@ -5595,9 +5240,7 @@ describe('Topic reply filters', () => {
     };
     mockScrollToIndex.mockClear();
     const onLocateReply = jest.fn(async (_target: ReplyLocationTarget) => 'completed');
-    const view = await render(
-      <TopicFilterHarness onLocateReply={onLocateReply} topicDetail={solvedTopic} topicReplies={topicReplies} />
-    );
+    const view = await renderTopic({ onLocateReply, topicDetail: solvedTopic, topicReplies });
 
     await fireEvent.press(view.getByLabelText('回复排序，当前正序'));
     await fireEvent.press(view.getByText('倒序'));
@@ -5626,12 +5269,11 @@ describe('Topic reply filters', () => {
   });
 
   it('does not scroll on a later search change after sorting produced no matching replies', async () => {
-    const view = await render(<TopicFilterHarness />);
+    const view = await renderTopic();
     await fireEvent.changeText(view.getByLabelText('评论内查找'), '无匹配的查找词');
     await waitFor(() => expect(view.queryByTestId('reply-floor-2')).toBeNull());
     mockScrollToIndex.mockClear();
-    await fireEvent.press(view.getByLabelText('回复排序，当前正序'));
-    await fireEvent.press(view.getByLabelText('倒序'));
+    await showNewestRepliesFirst(view);
     expect(view.getByTestId('active-order').props.children).toBe('newest');
     expect(mockScrollToIndex).not.toHaveBeenCalled();
 
@@ -5649,14 +5291,12 @@ describe('Topic reply filters', () => {
     const onRefreshWholeTopic = jest.fn();
     const queryKey = forumQueryKeys.emojiUrls('linuxdo');
     appQueryClient.removeQueries({ queryKey, exact: true });
-    const view = await render(
-      <TopicFilterHarness
-        getDiscourseEmojiUrls={getDiscourseEmojiUrls}
-        onRefreshWholeTopic={onRefreshWholeTopic}
-        topicDetail={linuxdoTopic}
-        topicError={{ kind: 'ordinary', message: 'temporary topic failure', retryable: true }}
-      />
-    );
+    const view = await renderTopic({
+      getDiscourseEmojiUrls,
+      onRefreshWholeTopic,
+      topicDetail: linuxdoTopic,
+      topicError: { kind: 'ordinary', message: 'temporary topic failure', retryable: true }
+    });
     try {
       await waitFor(() => expect(getDiscourseEmojiUrls).toHaveBeenCalledTimes(1));
 
@@ -5709,26 +5349,20 @@ describe('Topic reply filters', () => {
     });
     appQueryClient.removeQueries({ queryKey: forumQueryKeys.emojiUrls('linuxdo'), exact: true });
     try {
-      const first = await render(
-        <TopicFilterHarness getDiscourseEmojiUrls={getDiscourseEmojiUrls} topicDetail={linuxDoTopic} />
+      const first = await renderTopic({ getDiscourseEmojiUrls, topicDetail: linuxDoTopic });
+      await waitFor(() =>
+        expect(first.getByTestId('reaction-heart').props.children).toContain('https://linux.do/session-heart.png')
       );
-      await waitFor(() => {
-        expect(first.getByTestId('reaction-heart').props.children).toContain('https://linux.do/session-heart.png');
-      });
       expect(getDiscourseEmojiUrls).toHaveBeenCalledTimes(1);
       jest.useFakeTimers();
       try {
         await first.unmount();
-        await act(() => {
-          jest.advanceTimersByTime(2);
-        });
+        await act(() => jest.advanceTimersByTime(2));
       } finally {
         jest.useRealTimers();
       }
 
-      const second = await render(
-        <TopicFilterHarness getDiscourseEmojiUrls={getDiscourseEmojiUrls} topicDetail={linuxDoTopic} />
-      );
+      const second = await renderTopic({ getDiscourseEmojiUrls, topicDetail: linuxDoTopic });
       expect(second.getByTestId('reaction-heart').props.children).toContain('https://linux.do/session-heart.png');
       expect(getDiscourseEmojiUrls).toHaveBeenCalledTimes(1);
       await second.unmount();
@@ -5803,9 +5437,7 @@ describe('Topic reply filters', () => {
     });
     const queryKey = forumQueryKeys.emojiUrls('linuxdo');
     appQueryClient.removeQueries({ queryKey, exact: true });
-    const view = await render(
-      <TopicFilterHarness getDiscourseEmojiUrls={getDiscourseEmojiUrls} topicDetail={linuxDoTopic} />
-    );
+    const view = await renderTopic({ getDiscourseEmojiUrls, topicDetail: linuxDoTopic });
     await waitFor(() => expect(appQueryClient.getQueryState(queryKey)?.status).toBe('error'));
     jest.useFakeTimers();
     try {
@@ -5832,18 +5464,14 @@ describe('Topic reply filters', () => {
     const queryKey = forumQueryKeys.emojiUrls('linuxdo');
     appQueryClient.removeQueries({ queryKey, exact: true });
     try {
-      const first = await render(
-        <TopicFilterHarness getDiscourseEmojiUrls={getDiscourseEmojiUrls} topicDetail={linuxDoTopic} />
-      );
+      const first = await renderTopic({ getDiscourseEmojiUrls, topicDetail: linuxDoTopic });
       await waitFor(() => expect(getDiscourseEmojiUrls).toHaveBeenCalledTimes(1));
       await first.unmount();
 
-      const second = await render(
-        <TopicFilterHarness getDiscourseEmojiUrls={getDiscourseEmojiUrls} topicDetail={linuxDoTopic} />
+      const second = await renderTopic({ getDiscourseEmojiUrls, topicDetail: linuxDoTopic });
+      await waitFor(() =>
+        expect(second.getByTestId('reaction-heart').props.children).toContain('https://linux.do/recovered-heart.png')
       );
-      await waitFor(() => {
-        expect(second.getByTestId('reaction-heart').props.children).toContain('https://linux.do/recovered-heart.png');
-      });
       expect(getDiscourseEmojiUrls).toHaveBeenCalledTimes(2);
       await second.unmount();
     } finally {
@@ -5861,7 +5489,7 @@ describe('Topic reply filters', () => {
         '<p>投票前正文<br><forum-nodeseek-poll id="source-poll"></forum-nodeseek-poll><br>投票后正文 <img class="sticker" src="/sticker.png"></p>',
       polls: [topicPoll]
     };
-    const view = await render(<TopicFilterHarness canUseNodeSeekActions topicDetail={nodeSeekTopic} />);
+    const view = await renderTopic({ canUseNodeSeekActions: true, topicDetail: nodeSeekTopic });
 
     const blocks = view.getAllByTestId(/^(topic-html-block-deferred|topic-poll-nodeseek)$/);
     expect(blocks.map((block) => block.props.testID)).toEqual([
@@ -5875,7 +5503,7 @@ describe('Topic reply filters', () => {
 
   it('shows the V2EX topic vote count without exposing a vote action', async () => {
     const v2exTopic: TopicDetail = { ...topic, contentHtml: '<p>正文</p>', upvoteCount: 336 };
-    const view = await render(<TopicFilterHarness topicDetail={v2exTopic} />);
+    const view = await renderTopic({ topicDetail: v2exTopic });
 
     expect(view.getByTestId('readonly-stat-UP 票').props.children).toBe('UP 票 336');
     expect(view.queryByTestId('topic-poll-v2ex')).toBeNull();
@@ -5883,7 +5511,7 @@ describe('Topic reply filters', () => {
 
   it.each([0, 6])('keeps a title-only V2EX topic with %s votes compact above its replies', async (upvoteCount) => {
     const titleOnly: TopicDetail = { ...topic, contentHtml: '', upvoteCount };
-    const view = await render(<TopicFilterHarness selectedTopic={titleOnly} topicDetail={null} />);
+    const view = await renderTopic({ selectedTopic: titleOnly, topicDetail: null });
     const heading = () => view.getByRole('header', { name: topic.title });
     const titleStyle = StyleSheet.flatten(heading().props.style);
     const lineWrapping = heading().props.textBreakStrategy;
@@ -5931,7 +5559,7 @@ describe('Topic reply filters', () => {
       id: 'nodeseek-actions',
       url: 'https://www.nodeseek.com/post-2-1'
     };
-    const view = await render(<TopicFilterHarness canUseNodeSeekActions topicDetail={nodeSeekTopic} />);
+    const view = await renderTopic({ canUseNodeSeekActions: true, topicDetail: nodeSeekTopic });
 
     expect(view.getByText('收藏')).toBeTruthy();
 
@@ -5947,9 +5575,7 @@ describe('Topic reply filters', () => {
 
   it('keeps V2EX read-only and exposes reply composition only for an authorized writable source', async () => {
     const onReplyComposerOpenChange = jest.fn<(open: boolean) => void>();
-    const view = await render(
-      <TopicFilterHarness canUseNodeSeekActions onReplyComposerOpenChange={onReplyComposerOpenChange} />
-    );
+    const view = await renderTopic({ canUseNodeSeekActions: true, onReplyComposerOpenChange });
 
     expect(view.queryByLabelText('写回复')).toBeNull();
 
@@ -5980,9 +5606,7 @@ describe('Topic reply filters', () => {
     jest.mocked(nativeHostMocks.view.measureInWindow).mockImplementation((callback) => callback(16, 650, 112, 56));
     const writableTopic = writableLinuxDoTopic();
     const onLocateReply = jest.fn(async (_target: ReplyLocationTarget) => 'completed');
-    const view = await render(
-      <TopicFilterHarness canUseLinuxDoActions onLocateReply={onLocateReply} topicDetail={writableTopic} />
-    );
+    const view = await renderTopic({ canUseLinuxDoActions: true, onLocateReply, topicDetail: writableTopic });
     const button = view.getByLabelText('跳到楼层');
     const reply = view.getByLabelText('写回复');
     const footer = view.getByTestId('topic-reply-actions');
@@ -6021,7 +5645,7 @@ describe('Topic reply filters', () => {
     try {
       jest.mocked(nativeHostMocks.view.measureInWindow).mockImplementation((callback) => callback(16, 650, 112, 56));
       const largeTopic: TopicDetail = { ...topic, source: 'linuxdo', replyWatermark: 90_000 };
-      const view = await render(<TopicFilterHarness topicDetail={largeTopic} />);
+      const view = await renderTopic({ topicDetail: largeTopic });
       await fireEvent.press(view.getByLabelText('跳到楼层'));
       const width = StyleSheet.flatten(view.getByTestId('topic-reply-floor-menu').props.style).width;
       expect(width).toBeGreaterThanOrEqual(24 + 28 * (2 + 5 / 2));
@@ -6111,19 +5735,18 @@ describe('Topic reply filters', () => {
     expect(view.queryByTestId('topic-reply-floor-menu')).toBeNull();
     expect(view.getByLabelText('跳到楼层')).toBeEnabled();
     expect(view.getByLabelText('写回复')).toBeEnabled();
-    await act(() => lastFlashListProps.onScrollBeginDrag(replyListScrollEvent(third * 100)));
-    await act(() => lastFlashListProps.onScroll(replyListScrollEvent(third * 100)));
-    await act(() => lastFlashListProps.onScroll(replyListScrollEvent(third * 100 + 20)));
+    await beginReplyDrag(third * 100);
+    await scrollReplies(third * 100);
+    await scrollReplies(third * 100 + 20);
     expect(view.queryByLabelText('跳到楼层')).toBeNull();
-    await act(() => lastFlashListProps.onScroll(replyListScrollEvent(third * 100)));
+    await scrollReplies(third * 100);
     expect(view.getByLabelText('跳到楼层')).toBeEnabled();
   });
 
   it('reports the lowest on-screen reply in descending order even when its floor number is smaller', async () => {
     mockMeasuredReplyRows();
-    const view = await render(<TopicFilterHarness />);
-    await fireEvent.press(view.getByLabelText('回复排序，当前正序'));
-    await fireEvent.press(view.getByLabelText('倒序'));
+    const view = await renderTopic();
+    await showNewestRepliesFirst(view);
     await view.rerender(<TopicFilterHarness topicReplies={sourceReplies.toReversed()} />);
     const rows: TopicListItem[] = lastFlashListProps.data;
     const higher = rows.findIndex((row) => 'reply' in row && row.reply.floor === 3);
@@ -6148,7 +5771,7 @@ describe('Topic reply filters', () => {
   });
 
   it('offers the floor jump for a readable V2EX topic without a reply composer', async () => {
-    const view = await render(<TopicFilterHarness />);
+    const view = await renderTopic();
     expect(view.getByLabelText('跳到楼层')).toBeEnabled();
     expect(view.queryByLabelText('写回复')).toBeNull();
   });
@@ -6164,7 +5787,7 @@ describe('Topic reply filters', () => {
     });
     const detail: TopicDetail = { ...topic, source: 'linuxdo' };
     mockMeasuredReplyRows();
-    const view = await render(<TopicFilterHarness topicDetail={detail} readingRuntime={reading} />);
+    const view = await renderTopic({ topicDetail: detail, readingRuntime: reading });
     const rows: TopicListItem[] = lastFlashListProps.data;
     const first = rows.findIndex((row) => topicListReadingFloor(row) === 2);
     const next = rows.findIndex((row) => topicListReadingFloor(row) === 3);
@@ -6201,8 +5824,7 @@ describe('Topic reply filters', () => {
     expect(view.getByLabelText('写回复')).toBeEnabled();
     const readingListProps = lastFlashListProps;
     await scroll(16);
-    expect(view.queryByLabelText('写回复')).toBeNull();
-    expect(view.queryByLabelText('跳到楼层')).toBeNull();
+    expectNoLabels(view, '写回复', '跳到楼层');
     expect(view.getByLabelText('写回复', { includeHiddenElements: true })).toBeDisabled();
     expect(StyleSheet.flatten(lastFlashListProps.contentContainerStyle).paddingBottom).toBe(bottomPadding);
     expect(lastFlashListProps === readingListProps).toBe(true);
@@ -6245,7 +5867,7 @@ describe('Topic reply filters', () => {
     const entry = view.getByLabelText('写回复');
     const bar = entry.parent;
     if (!bar) throw new Error('reply action container missing');
-    await fireEvent(bar, 'layout', { nativeEvent: { layout: { x: 0, y: 0, width: 120, height: 120 } } });
+    await fireEvent(bar, 'layout', layoutEvent(120, 120));
     const bottomPadding = StyleSheet.flatten(lastFlashListProps.contentContainerStyle).paddingBottom;
     expect(bottomPadding).toBeGreaterThanOrEqual(152);
     await fireEvent.press(entry);
@@ -6282,7 +5904,7 @@ describe('Topic reply filters', () => {
   });
 
   it('distinguishes unmatched replies from an empty topic and keeps refresh recovery in one place', async () => {
-    const view = await render(<TopicFilterHarness />);
+    const view = await renderTopic();
     await fireEvent.changeText(view.getByLabelText('评论内查找'), 'no-matching-local-reply');
     await waitFor(() => expect(view.getByText('已加载的回复中没有匹配项')).toBeVisible());
     expect(view.queryByText('暂无回复')).toBeNull();
@@ -6297,7 +5919,7 @@ describe('Topic reply filters', () => {
   });
 
   it('shows a single detail loading state before the selected topic is available', async () => {
-    const view = await render(<TopicFilterHarness topicDetail={null} topicBusy />);
+    const view = await renderTopic({ topicDetail: null, topicBusy: true });
 
     expect(await view.findByLabelText('正在加载正文')).toBeVisible();
     expect(view.getAllByLabelText('正在加载正文')).toHaveLength(1);
@@ -6309,7 +5931,7 @@ describe('Topic reply filters', () => {
     mockFlashListLayoutReady = false;
     const detail = { ...topic, contentHtml: '<p>首帧正文</p>' };
     try {
-      const view = await render(<TopicFilterHarness topicDetail={null} topicBusy />);
+      const view = await renderTopic({ topicDetail: null, topicBusy: true });
       expect(view.getByRole('header', { name: topic.title })).toBeVisible();
       expect(view.getByLabelText('正在加载正文')).toBeVisible();
       await view.rerender(<TopicFilterHarness selectedTopic={topic} topicDetail={detail} />);
@@ -6331,7 +5953,7 @@ describe('Topic reply filters', () => {
   it.each(['刷新全文', '刷新评论'])('shows progress for %s and keeps the current content usable', async (label) => {
     const result = Promise.withResolvers<void>();
     const refresh = jest.fn(() => result.promise);
-    const view = await render(<TopicFilterHarness onRefreshWholeTopic={refresh} onRefreshReplies={refresh} />);
+    const view = await renderTopic({ onRefreshWholeTopic: refresh, onRefreshReplies: refresh });
     await fireEvent.press(view.getByLabelText('更多操作'));
     await fireEvent.press(view.getByLabelText(label));
     const progress = label === '刷新全文' ? '正在刷新全文' : '正在刷新评论';
@@ -6349,14 +5971,12 @@ describe('Topic reply filters', () => {
   it('keeps the current topic refresh visible when the previous topic finishes', async () => {
     const first = Promise.withResolvers<void>();
     const second = Promise.withResolvers<void>();
-    const view = await render(<TopicFilterHarness onRefreshWholeTopic={() => first.promise} />);
-    await fireEvent.press(view.getByLabelText('更多操作'));
-    await fireEvent.press(view.getByLabelText('刷新全文'));
+    const view = await renderTopic({ onRefreshWholeTopic: () => first.promise });
+    await pressLabels(view, '更多操作', '刷新全文');
     const nextTopic = { ...topic, id: 'another-topic', title: '正在读的主题' };
     await view.rerender(<TopicFilterHarness topicDetail={nextTopic} onRefreshWholeTopic={() => second.promise} />);
     expect(view.queryByLabelText('正在刷新全文')).toBeNull();
-    await fireEvent.press(view.getByLabelText('更多操作'));
-    await fireEvent.press(view.getByLabelText('刷新全文'));
+    await pressLabels(view, '更多操作', '刷新全文');
     await act(() => first.resolve());
     expect(view.getByLabelText('正在刷新全文')).toBeVisible();
     await act(() => second.resolve());
@@ -6372,32 +5992,28 @@ describe('Topic reply filters', () => {
       id: 'nodeseek-topic-1',
       url: 'https://www.nodeseek.com/post-1-1'
     };
-    const view = await render(
-      <TopicFilterHarness
-        selectedTopic={selectedTopic}
-        topicDetail={null}
-        topicError={{
-          kind: 'verification-required',
-          message: 'NodeSeek 需要完成验证后继续。',
-          retryable: true,
-          verificationRequired: true
-        }}
-        onRefreshWholeTopic={onRefreshWholeTopic}
-        onVerifyNodeSeek={onVerifyNodeSeek}
-      />
-    );
+    const view = await renderTopic({
+      selectedTopic,
+      topicDetail: null,
+      topicError: {
+        kind: 'verification-required',
+        message: 'NodeSeek 需要完成验证后继续。',
+        retryable: true,
+        verificationRequired: true
+      },
+      onRefreshWholeTopic,
+      onVerifyNodeSeek
+    });
 
     expect(view.getByText('NodeSeek 需要完成验证后继续。')).toBeTruthy();
     expect(view.queryByText('加载中')).toBeNull();
-    await fireEvent.press(view.getByLabelText('去验证'));
-    await fireEvent.press(view.getByLabelText('重试'));
-    expect(onVerifyNodeSeek).toHaveBeenCalledTimes(1);
-    expect(onRefreshWholeTopic).toHaveBeenCalledTimes(1);
+    await pressLabels(view, '去验证', '重试');
+    expectCalledOnce({ onVerifyNodeSeek, onRefreshWholeTopic });
   });
 
   it('disables reply pagination while the next page is loading', async () => {
     const onLoadMoreReplies = jest.fn<() => void>();
-    const view = await render(<TopicFilterHarness replyHasMore onLoadMoreReplies={onLoadMoreReplies} />);
+    const view = await renderTopic({ replyHasMore: true, onLoadMoreReplies });
 
     await fireEvent.press(view.getByLabelText('加载更多回复'));
     expect(onLoadMoreReplies).toHaveBeenCalledTimes(1);
@@ -6411,7 +6027,7 @@ describe('Topic reply filters', () => {
 
   it('confirms the ordered reply boundary immediately after the final window', async () => {
     const onLoadMoreReplies = jest.fn<() => void>();
-    const view = await render(<TopicFilterHarness replyHasMore onLoadMoreReplies={onLoadMoreReplies} />);
+    const view = await renderTopic({ replyHasMore: true, onLoadMoreReplies });
 
     await fireEvent.press(view.getByLabelText('加载更多回复'));
     expect(onLoadMoreReplies).toHaveBeenCalledTimes(1);
@@ -6433,8 +6049,7 @@ describe('Topic reply filters', () => {
     });
     expect(onLoadMoreReplies).toHaveBeenCalledTimes(1);
 
-    await fireEvent.press(view.getByLabelText('回复排序，当前正序'));
-    await fireEvent.press(view.getByLabelText('倒序'));
+    await showNewestRepliesFirst(view);
     expect(view.getByText('已到最早回复')).toBeTruthy();
   });
 
@@ -6447,14 +6062,11 @@ describe('Topic reply filters', () => {
       replyHasMore: true,
       replyNextPage: null
     };
-    const view = await render(<TopicFilterHarness replyRowsPartial topicDetail={partialTopic} />);
+    const view = await renderTopic({ replyRowsPartial: true, topicDetail: partialTopic });
 
-    expect(view.getByText('部分评论未能读取，已显示 3 条')).toBeTruthy();
-    expect(view.getByText('3 条')).toBeTruthy();
+    expectTexts(view, '部分评论未能读取，已显示 3 条', '3 条');
     expect(view.queryByText(/评论正在同步/)).toBeNull();
-    expect(view.getByLabelText('评论内查找')).toBeTruthy();
-    expect(view.getByLabelText('只看楼主')).toBeTruthy();
-    expect(view.getByLabelText('回复排序，当前正序')).toBeTruthy();
+    expectLabels(view, '评论内查找', '只看楼主', '回复排序，当前正序');
     expect(view.queryByLabelText('已到最新回复')).toBeNull();
 
     const unknownCountTopic = { ...partialTopic, replyCount: undefined };
@@ -6469,10 +6081,8 @@ describe('Topic reply filters', () => {
       />
     );
     expect(view.getAllByText(/^reply-/)).toHaveLength(3);
-    expect(view.getByText('回复总数仍未同步')).toBeTruthy();
-    expect(view.getByText('重试评论')).toBeTruthy();
-    await fireEvent.press(view.getByLabelText('回复排序，当前正序'));
-    await fireEvent.press(view.getByLabelText('倒序'));
+    expectTexts(view, '回复总数仍未同步', '重试评论');
+    await showNewestRepliesFirst(view);
     expect(view.getByLabelText('回复排序，当前倒序')).toBeTruthy();
     expect(view.queryByLabelText('已到最新回复')).toBeNull();
   });
@@ -6488,12 +6098,9 @@ describe('Topic reply filters', () => {
       replyHasMore: false,
       replyNextPage: null
     };
-    const view = await render(
-      <TopicFilterHarness replyRowsPartial topicDetail={partialTopic} topicReplies={sourceReplies} />
-    );
+    const view = await renderTopic({ replyRowsPartial: true, topicDetail: partialTopic, topicReplies: sourceReplies });
 
-    expect(view.getByText('部分评论未能读取，已显示 3 条')).toBeTruthy();
-    expect(view.getByText('3 条')).toBeTruthy();
+    expectTexts(view, '部分评论未能读取，已显示 3 条', '3 条');
     expect(view.getByLabelText('回复排序，当前正序')).toBeTruthy();
     expect(view.queryByLabelText('已到最新回复')).toBeNull();
   });
@@ -6507,14 +6114,12 @@ describe('Topic reply filters', () => {
       replyNextPage: null
     };
     mockScrollToIndex.mockClear();
-    const view = await render(
-      <TopicFilterHarness
-        replyRowsPartial
-        targetReply={{ floor: 2 }}
-        topicDetail={syncingTopic}
-        topicReplies={prefix}
-      />
-    );
+    const view = await renderTopic({
+      replyRowsPartial: true,
+      targetReply: { floor: 2 },
+      topicDetail: syncingTopic,
+      topicReplies: prefix
+    });
 
     expect(mockScrollToIndex).not.toHaveBeenCalled();
 
@@ -6532,7 +6137,7 @@ describe('Topic reply filters', () => {
     async (side) => {
       const measurements: Parameters<ViewInstance['measureInWindow']>[0][] = [];
       jest.mocked(nativeHostMocks.view.measureInWindow).mockImplementation((callback) => measurements.push(callback));
-      const view = await render(<TopicFilterHarness />);
+      const view = await renderTopic();
       const { height, width } = Dimensions.get('window');
       const y = side === 'above' ? height - 100 : 200;
 
@@ -6544,8 +6149,7 @@ describe('Topic reply filters', () => {
         ...(side === 'above' ? { bottom: 104 } : { top: 240 })
       });
 
-      await fireEvent.press(view.getByLabelText('关闭回复排序菜单'));
-      await fireEvent.press(view.getByLabelText('回复排序，当前正序'));
+      await pressLabels(view, '关闭回复排序菜单', '回复排序，当前正序');
       await view.rerender(<TopicFilterHarness active={false} />);
       await act(() => measurements[1](220, y, 80, 36));
       await view.rerender(<TopicFilterHarness />);
@@ -6595,17 +6199,12 @@ describe('Topic reply filters', () => {
         selectedTopic: windowTopic,
         topicDetail: windowTopic
       };
-      const view = await render(
-        <TopicFilterHarness
-          {...harnessProps}
-          replyPreviousCursor={{ kind: 'cursor', page: 3, offset: 60 }}
-          topicReplies={windowReplies}
-        />
-      );
-      if (order === 'newest') {
-        await fireEvent.press(view.getByLabelText('回复排序，当前正序'));
-        await fireEvent.press(view.getByLabelText('倒序'));
-      }
+      const view = await renderTopic({
+        ...harnessProps,
+        replyPreviousCursor: { kind: 'cursor', page: 3, offset: 60 },
+        topicReplies: windowReplies
+      });
+      if (order === 'newest') await showNewestRepliesFirst(view);
       const boundaryIndex = lastFlashListItemTypes.indexOf('replyWindowStart');
       const boundaryY = (boundaryIndex + 1) * 200;
       mockGetLayout.mockImplementation((index: number) => ({ x: 0, y: (index + 1) * 200, width: 320, height: 200 }));
@@ -6669,10 +6268,7 @@ describe('Topic reply filters', () => {
         />
       );
       const view = await render(tree(true));
-      if (order === 'newest') {
-        await fireEvent.press(view.getByLabelText('回复排序，当前正序'));
-        await fireEvent.press(view.getByLabelText('倒序'));
-      }
+      if (order === 'newest') await showNewestRepliesFirst(view);
       expect(lastFlashListItemTypes).not.toContain('topicHeader');
       expect(lastFlashListItemTypes.some((type) => type.startsWith('topicContent') || type === 'topicPostlude')).toBe(
         false
@@ -6700,21 +6296,16 @@ describe('Topic reply filters', () => {
         floor: order === 'oldest' ? index + 11 : 13 - index
       }));
       const windowTopic: TopicDetail = { ...topic, id: '101', source, url, replies: windowReplies, replyCount: 30 };
-      const view = await render(
-        <TopicFilterHarness
-          replyHasMore
-          replyHasPrevious
-          replyPreviousCursor={{ kind: 'cursor', page: 2, offset: 30 }}
-          onLoadMoreReplies={onLoadMoreReplies}
-          onLoadPreviousReplies={onLoadPreviousReplies}
-          topicDetail={windowTopic}
-          topicReplies={windowReplies}
-        />
-      );
-      if (order === 'newest') {
-        await fireEvent.press(view.getByLabelText('回复排序，当前正序'));
-        await fireEvent.press(view.getByLabelText('倒序'));
-      }
+      const view = await renderTopic({
+        replyHasMore: true,
+        replyHasPrevious: true,
+        replyPreviousCursor: { kind: 'cursor', page: 2, offset: 30 },
+        onLoadMoreReplies,
+        onLoadPreviousReplies,
+        topicDetail: windowTopic,
+        topicReplies: windowReplies
+      });
+      if (order === 'newest') await showNewestRepliesFirst(view);
 
       expect(lastFlashListItemTypes).toContain('replyWindowStart');
       expect(lastFlashListProps.maintainVisibleContentPosition?.disabled).not.toBe(true);
@@ -6752,26 +6343,24 @@ describe('Topic reply filters', () => {
     const onLoadPreviousReplies = jest.fn(() => pending.promise);
     const onLoadMoreReplies = jest.fn<() => void>();
     const harnessProps = { replyHasPrevious: true, replyHasMore: true, onLoadPreviousReplies, onLoadMoreReplies };
-    const view = await render(
-      <TopicFilterHarness {...harnessProps} replyPreviousCursor={{ kind: 'cursor', page: 3, offset: 60 }} />
-    );
+    const view = await renderTopic({ ...harnessProps, replyPreviousCursor: { kind: 'cursor', page: 3, offset: 60 } });
     const boundaryY = lastFlashListItemTypes.indexOf('replyWindowStart') * 200;
     mockGetLayout.mockImplementation((index: number) => ({ x: 0, y: index * 200, width: 320, height: 200 }));
     try {
-      await act(() => lastFlashListProps.onScrollBeginDrag(replyListScrollEvent(boundaryY + 400)));
-      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(boundaryY + 350)));
+      await beginReplyDrag(boundaryY + 400);
+      await scrollReplies(boundaryY + 350);
       expect(onLoadPreviousReplies).toHaveBeenCalledTimes(1);
 
       await view.rerender(
         <TopicFilterHarness {...harnessProps} replyPreviousCursor={{ kind: 'cursor', page: 2, offset: 30 }} />
       );
-      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(boundaryY + 340)));
-      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(9000)));
+      await scrollReplies(boundaryY + 340);
+      await scrollReplies(9000);
       expect(onLoadPreviousReplies).toHaveBeenCalledTimes(1);
       expect(onLoadMoreReplies).not.toHaveBeenCalled();
 
       await act(async () => pending.resolve());
-      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(9100)));
+      await scrollReplies(9100);
       expect(onLoadMoreReplies).toHaveBeenCalledTimes(1);
     } finally {
       await act(async () => pending.resolve());
@@ -6783,22 +6372,20 @@ describe('Topic reply filters', () => {
     const pixelRatio = jest.spyOn(PixelRatio, 'get').mockReturnValue(density);
     try {
       const onLoadPreviousReplies = jest.fn<() => void>();
-      await render(
-        <TopicFilterHarness
-          replyHasPrevious
-          onLoadPreviousReplies={onLoadPreviousReplies}
-          replyPreviousCursor={{ kind: 'cursor', page: 3, offset: 60 }}
-        />
-      );
+      await renderTopic({
+        replyHasPrevious: true,
+        onLoadPreviousReplies,
+        replyPreviousCursor: { kind: 'cursor', page: 3, offset: 60 }
+      });
       mockGetLayout.mockImplementation((index: number) => ({ x: 0, y: index * 300, width: 320, height: 300 }));
       const correction = correctionPixels / density;
       const correctedOffset = (1000 * density + correctionPixels) / density;
       expect(correctedOffset - 1000 - correction).toBeLessThan(0);
-      await act(() => lastFlashListProps.onScrollBeginDrag(replyListScrollEvent(1000)));
-      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(correctedOffset, correction)));
+      await beginReplyDrag(1000);
+      await scrollReplies(correctedOffset, correction);
       expect(onLoadPreviousReplies).not.toHaveBeenCalled();
 
-      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(correctedOffset - 1 / density, correction)));
+      await scrollReplies(correctedOffset - 1 / density, correction);
       expect(onLoadPreviousReplies).toHaveBeenCalledTimes(1);
     } finally {
       pixelRatio.mockRestore();
@@ -6807,8 +6394,8 @@ describe('Topic reply filters', () => {
 
   it.each(['new cycle', 'clamped layout correction'])('loads on the first real drag after a %s', async (change) => {
     const onLoadMoreReplies = jest.fn<() => void>();
-    await render(<TopicFilterHarness replyHasMore onLoadMoreReplies={onLoadMoreReplies} />);
-    await act(() => lastFlashListProps.onScrollBeginDrag(replyListScrollEvent(9000, 0, 1)));
+    await renderTopic({ replyHasMore: true, onLoadMoreReplies });
+    await beginReplyDrag(9000, 0, 1);
     if (change === 'new cycle') {
       await act(() =>
         lastFlashListProps.onScrollPositionSync({
@@ -6822,32 +6409,32 @@ describe('Topic reply filters', () => {
         })
       );
       expect(onLoadMoreReplies).not.toHaveBeenCalled();
-      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(8912, 0, 2)));
+      await scrollReplies(8912, 0, 2);
     } else {
-      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(9012, 12, 1)));
+      await scrollReplies(9012, 12, 1);
       expect(onLoadMoreReplies).not.toHaveBeenCalled();
-      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(9024, 12, 1)));
+      await scrollReplies(9024, 12, 1);
     }
     expect(onLoadMoreReplies).toHaveBeenCalledTimes(1);
   });
 
   it('keeps a new drag active when the previous momentum end arrives late', async () => {
     const onLoadPreviousReplies = jest.fn<() => void>();
-    await render(<TopicFilterHarness replyHasPrevious onLoadPreviousReplies={onLoadPreviousReplies} />);
+    await renderTopic({ replyHasPrevious: true, onLoadPreviousReplies });
     const boundaryY = lastFlashListItemTypes.indexOf('replyWindowStart') * 200;
     mockGetLayout.mockImplementation((index: number) => ({ x: 0, y: index * 200, width: 320, height: 200 }));
     const oldEnd = replyListScrollEvent(boundaryY + 300);
-    await act(() => lastFlashListProps.onScrollBeginDrag(replyListScrollEvent(boundaryY + 600)));
+    await beginReplyDrag(boundaryY + 600);
     await act(() =>
       lastFlashListProps.onScrollEndDrag({
         nativeEvent: { ...replyListScrollEvent(boundaryY + 600).nativeEvent, velocity: { x: 0, y: -1 } }
       })
     );
     await act(() => lastFlashListProps.onMomentumScrollBegin());
-    await act(() => lastFlashListProps.onScrollBeginDrag(replyListScrollEvent(boundaryY + 500)));
+    await beginReplyDrag(boundaryY + 500);
     await act(() => lastFlashListProps.onMomentumScrollEnd(oldEnd));
     expect(onLoadPreviousReplies).not.toHaveBeenCalled();
-    await act(() => lastFlashListProps.onScroll(replyListScrollEvent(boundaryY + 490)));
+    await scrollReplies(boundaryY + 490);
     expect(onLoadPreviousReplies).toHaveBeenCalledTimes(1);
   });
 
@@ -6863,7 +6450,7 @@ describe('Topic reply filters', () => {
     const view = await render(tree('linuxdo:first'));
     const boundaryY = lastFlashListItemTypes.indexOf('replyWindowStart') * 200;
     mockGetLayout.mockImplementation((index: number) => ({ x: 0, y: index * 200, width: 320, height: 200 }));
-    await act(() => lastFlashListProps.onScrollBeginDrag(replyListScrollEvent(boundaryY + 600)));
+    await beginReplyDrag(boundaryY + 600);
     await view.rerender(tree('linuxdo:second'));
     await act(() => {
       lastFlashListProps.onScrollEndDrag({
@@ -6882,23 +6469,21 @@ describe('Topic reply filters', () => {
 
   it.each([0, -1])('admits momentum continuation only after a drag ends with velocity %s', async (velocity) => {
     const onLoadPreviousReplies = jest.fn<() => void>();
-    const view = await render(
-      <TopicFilterHarness
-        replyHasPrevious
-        onLoadPreviousReplies={onLoadPreviousReplies}
-        replyPreviousCursor={{ kind: 'cursor', page: 3, offset: 60 }}
-      />
-    );
+    const view = await renderTopic({
+      replyHasPrevious: true,
+      onLoadPreviousReplies,
+      replyPreviousCursor: { kind: 'cursor', page: 3, offset: 60 }
+    });
     const boundaryY = lastFlashListItemTypes.indexOf('replyWindowStart') * 200;
     mockGetLayout.mockImplementation((index: number) => ({ x: 0, y: index * 200, width: 320, height: 200 }));
-    await act(() => lastFlashListProps.onScrollBeginDrag(replyListScrollEvent(boundaryY + 600)));
+    await beginReplyDrag(boundaryY + 600);
     await act(() =>
       lastFlashListProps.onScrollEndDrag({
         nativeEvent: { ...replyListScrollEvent(boundaryY + 600).nativeEvent, velocity: { x: 0, y: velocity } }
       })
     );
     await act(() => lastFlashListProps.onMomentumScrollBegin());
-    await act(() => lastFlashListProps.onScroll(replyListScrollEvent(boundaryY + 590)));
+    await scrollReplies(boundaryY + 590);
     const expectedRequests = velocity ? 1 : 0;
     expect(onLoadPreviousReplies).toHaveBeenCalledTimes(expectedRequests);
 
@@ -6910,30 +6495,29 @@ describe('Topic reply filters', () => {
       />
     );
     await act(() => lastFlashListProps.onMomentumScrollEnd(replyListScrollEvent(boundaryY + 580)));
-    await act(() => lastFlashListProps.onScroll(replyListScrollEvent(boundaryY + 570)));
+    await scrollReplies(boundaryY + 570);
     expect(onLoadPreviousReplies).toHaveBeenCalledTimes(expectedRequests);
   });
 
   it('prefetches within three viewports while moving upward below a long opening', async () => {
     const onLoadPreviousReplies = jest.fn<() => void>();
-    await render(<TopicFilterHarness replyHasPrevious onLoadPreviousReplies={onLoadPreviousReplies} />);
+    await renderTopic({ replyHasPrevious: true, onLoadPreviousReplies });
     const boundaryY = lastFlashListItemTypes.indexOf('replyWindowStart') * 3000;
     mockGetLayout.mockImplementation((index: number) => ({ x: 0, y: index * 3000, width: 320, height: 3000 }));
-    await act(() => lastFlashListProps.onScrollBeginDrag(replyListScrollEvent(boundaryY - 1200)));
-    await act(() => lastFlashListProps.onScroll(replyListScrollEvent(boundaryY - 1300)));
+    await beginReplyDrag(boundaryY - 1200);
+    await scrollReplies(boundaryY - 1300);
     expect(onLoadPreviousReplies).not.toHaveBeenCalled();
-    await act(() => lastFlashListProps.onScrollBeginDrag(replyListScrollEvent(boundaryY + 2600)));
-    await act(() => lastFlashListProps.onScroll(replyListScrollEvent(boundaryY + 2500)));
+    await beginReplyDrag(boundaryY + 2600);
+    await scrollReplies(boundaryY + 2500);
     expect(onLoadPreviousReplies).not.toHaveBeenCalled();
-    await act(() => lastFlashListProps.onScroll(replyListScrollEvent(boundaryY + 2390)));
+    await scrollReplies(boundaryY + 2390);
     expect(onLoadPreviousReplies).toHaveBeenCalledTimes(1);
   });
 
   it('labels the previous newest window as newer replies', async () => {
-    const view = await render(<TopicFilterHarness replyHasPrevious />);
+    const view = await renderTopic({ replyHasPrevious: true });
 
-    await fireEvent.press(view.getByLabelText('回复排序，当前正序'));
-    await fireEvent.press(view.getByLabelText('倒序'));
+    await showNewestRepliesFirst(view);
 
     expect(view.getByLabelText('加载更新回复')).toBeTruthy();
     expect(view.queryByLabelText('加载更早回复')).toBeNull();
@@ -6944,23 +6528,18 @@ describe('Topic reply filters', () => {
     async ({ source, url, order }) => {
       const loadMore = jest.fn<() => void>();
       const windowTopic: TopicDetail = { ...topic, source, url, replies: sourceReplies, replyCount: 30 };
-      const view = await render(
-        <TopicFilterHarness replyHasMore onLoadMoreReplies={loadMore} topicDetail={windowTopic} />
-      );
-      if (order === 'newest') {
-        await fireEvent.press(view.getByLabelText('回复排序，当前正序'));
-        await fireEvent.press(view.getByLabelText('倒序'));
-      }
-      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(9000)));
+      const view = await renderTopic({ replyHasMore: true, onLoadMoreReplies: loadMore, topicDetail: windowTopic });
+      if (order === 'newest') await showNewestRepliesFirst(view);
+      await scrollReplies(9000);
       expect(loadMore).not.toHaveBeenCalled();
-      await act(() => lastFlashListProps.onScrollBeginDrag(replyListScrollEvent(1200)));
-      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(1250)));
+      await beginReplyDrag(1200);
+      await scrollReplies(1250);
       expect(loadMore).not.toHaveBeenCalled();
-      await act(() => lastFlashListProps.onScrollBeginDrag(replyListScrollEvent(8900)));
+      await beginReplyDrag(8900);
       expect(loadMore).not.toHaveBeenCalled();
-      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(9000)));
+      await scrollReplies(9000);
       expect(loadMore).toHaveBeenCalledTimes(1);
-      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(9100)));
+      await scrollReplies(9100);
       expect(loadMore).toHaveBeenCalledTimes(1);
     }
   );
@@ -6985,17 +6564,12 @@ describe('Topic reply filters', () => {
         selectedTopic: windowTopic,
         topicDetail: windowTopic
       };
-      const view = await render(
-        <TopicFilterHarness
-          {...harnessProps}
-          replyPreviousCursor={{ kind: 'cursor', page: 3, offset: 60 }}
-          topicReplies={windowReplies}
-        />
-      );
-      if (order === 'newest') {
-        await fireEvent.press(view.getByLabelText('回复排序，当前正序'));
-        await fireEvent.press(view.getByLabelText('倒序'));
-      }
+      const view = await renderTopic({
+        ...harnessProps,
+        replyPreviousCursor: { kind: 'cursor', page: 3, offset: 60 },
+        topicReplies: windowReplies
+      });
+      if (order === 'newest') await showNewestRepliesFirst(view);
 
       const data = lastFlashListProps.data as { type: string; reply?: Reply }[];
       const visibleReplies = data.filter(
@@ -7018,8 +6592,8 @@ describe('Topic reply filters', () => {
         });
       });
       expect(onLoadPreviousReplies).not.toHaveBeenCalled();
-      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(boundaryY + 500)));
-      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(boundaryY + 490)));
+      await scrollReplies(boundaryY + 500);
+      await scrollReplies(boundaryY + 490);
       expect(onLoadPreviousReplies).toHaveBeenCalledTimes(1);
 
       const prependedReplies = Array.from({ length: 15 }, (_, index) =>
@@ -7052,7 +6626,7 @@ describe('Topic reply filters', () => {
         });
       });
       expect(onLoadPreviousReplies).toHaveBeenCalledTimes(1);
-      await act(() => lastFlashListProps.onScroll(replyListScrollEvent(boundaryY + 500, 600)));
+      await scrollReplies(boundaryY + 500, 600);
       expect(onLoadPreviousReplies).toHaveBeenCalledTimes(2);
     }
   );
@@ -7100,22 +6674,12 @@ describe('Topic reply filters', () => {
       }
     });
     const manager = new RecyclerViewManager(props());
-    manager.updateLayoutParams({ width: 320, height: 800 }, 0);
-    manager.processDataUpdate();
-    const measure = () =>
-      manager.modifyChildrenLayout(
-        [...manager.getRenderStack().values()].map(({ index }) => ({
-          index,
-          dimensions: { width: 320, height: data[index]!.height }
-        })),
-        data.length
-      );
-    for (let pass = 0; pass < 12 && !manager.getIsFirstLayoutComplete(); pass++) measure();
-    expect(manager.getIsFirstLayoutComplete()).toBe(true);
-    manager.isFirstPaintOnUiComplete = true;
-    let nativeOffset = manager.getLayout(prefix.length + 3).y + 16;
-    manager.updateScrollOffset(nativeOffset);
-    measure();
+    const { scroll, mount } = prepareReplyRecycler(
+      manager,
+      () => data,
+      (row) => row.height,
+      prefix.length + 3
+    );
     const visible = manager
       .computeVisibleIndices()
       .toArray()
@@ -7134,20 +6698,7 @@ describe('Topic reply filters', () => {
         })
       });
     };
-    const scroller = React.createRef<ScrollViewInstance>();
-    const nativeView = await render(<ScrollView ref={scroller} />);
-    const mountedScroller = scroller.current;
-    if (!mountedScroller) throw new Error('Expected the recycler fixture scroll view to mount.');
-    const nativeScroll = jest.spyOn(mountedScroller, 'scrollTo').mockImplementation((options) => {
-      if (typeof options === 'object') nativeOffset = options.y ?? nativeOffset;
-    });
-    const nativeAnchor = createNativeScrollAnchor((delta) => {
-      nativeOffset += delta;
-    });
-    const hook = await renderHook(() =>
-      useRecyclerViewController(manager, null, { current: mountedScroller }, nativeAnchor.ref)
-    );
-    nativeAnchor.connect(hook.result.current);
+    const { hook, nativeScroll, nativeAnchor, settle, unmount } = await mount();
     try {
       if (change !== 'no-anchor') await act(() => hook.result.current.computeFirstVisibleIndexForOffsetCorrection());
       if (delayedViewability) manager.computeItemViewability();
@@ -7217,48 +6768,29 @@ describe('Topic reply filters', () => {
       const movement = change === 'prepend-with-reader-movement' ? -10 : 0;
       if (movement || change === 'prepend-with-new-drag') {
         await act(() => {
-          expect(hook.result.current.beginScrollInteraction('drag', 1, nativeOffset, nativeAnchor.stamp(0))).toBe(true);
-          nativeOffset += movement;
-          expect(
-            hook.result.current.acceptScrollOffset(nativeOffset, 1, manager.getMaxScrollOffset(), nativeAnchor.stamp(0))
-          ).toBe(true);
-          manager.updateScrollOffset(nativeOffset);
-          hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
-        });
-        expect(manager.getAbsoluteLastScrollOffset()).toBe(nativeOffset);
-        capture('reader-before-correction');
-      }
-      for (let pass = 1; pass <= 6; pass++) {
-        let needsLayout = false;
-        await act(() => {
-          needsLayout = measure();
-        });
-        capture(`measure-${pass}`);
-        if (needsLayout) continue;
-        await act(() => hook.result.current.applyOffsetCorrection());
-        capture(`correction-${pass}`);
-        await act(() => {
+          expect(hook.result.current.beginScrollInteraction('drag', 1, scroll.offset, nativeAnchor.stamp(0))).toBe(
+            true
+          );
+          scroll.offset += movement;
           expect(
             hook.result.current.acceptScrollOffset(
-              nativeOffset,
-              pass,
+              scroll.offset,
+              1,
               manager.getMaxScrollOffset(),
-              nativeAnchor.stamp()
+              nativeAnchor.stamp(0)
             )
           ).toBe(true);
-          manager.updateScrollOffset(nativeOffset);
+          manager.updateScrollOffset(scroll.offset);
           hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
         });
-        capture(`native-ack-${pass}`);
-        break;
+        expect(manager.getAbsoluteLastScrollOffset()).toBe(scroll.offset);
+        capture('reader-before-correction');
       }
-      expect(manager.pendingDataUpdate).toBeUndefined();
+      await settle(capture);
       const newAnchorIndex = data.indexOf(replies[3]!);
-      if (requireRetainedKeys) expect(manager.getLayout(newAnchorIndex).y - nativeOffset).toBe(-16 - movement);
+      if (requireRetainedKeys) expect(manager.getLayout(newAnchorIndex).y - scroll.offset).toBe(-16 - movement);
       if (delayedViewability) {
-        await act(async () => {
-          await jest.advanceTimersByTimeAsync(60);
-        });
+        await actAndWait(() => jest.advanceTimersByTimeAsync(60));
         expect(viewability).toHaveBeenCalledTimes(1);
         expect(viewability.mock.calls[0]![0].viewableItems.map(({ key }) => key)).toEqual(
           visible.map(({ key }) => key)
@@ -7268,8 +6800,7 @@ describe('Topic reply filters', () => {
         expect(data[metadata.index]!.key).toBe(metadata.stableId);
       expect(snapshots).toEqual(snapshots.map(({ stage }) => ({ stage, retained: visible.map(() => true) })));
     } finally {
-      await hook.unmount();
-      await nativeView.unmount();
+      await unmount();
       manager.dispose();
       if (delayedViewability) jest.useRealTimers();
     }
@@ -7326,7 +6857,7 @@ describe('Topic reply filters', () => {
       />
     );
     const projectionView = await render(tree(true, oldReplies));
-    let data = lastFlashListProps.data as TopicListItem[];
+    let data = currentRows();
     expect(data.slice(0, 2).map((item) => item.type)).toEqual(['replyControls', 'replyWindowStart']);
     expect(data.some((item) => item.type === 'topicHeader')).toBe(false);
     const heightFor = (item: TopicListItem) =>
@@ -7353,22 +6884,7 @@ describe('Topic reply filters', () => {
             }
     });
     const manager = new RecyclerViewManager(props());
-    manager.updateLayoutParams({ width: 320, height: 800 }, 0);
-    manager.processDataUpdate();
-    const measure = () =>
-      manager.modifyChildrenLayout(
-        [...manager.getRenderStack().values()].map(({ index }) => ({
-          index,
-          dimensions: { width: 320, height: heightFor(data[index]!) }
-        })),
-        data.length
-      );
-    for (let pass = 0; pass < 12 && !manager.getIsFirstLayoutComplete(); pass++) measure();
-    expect(manager.getIsFirstLayoutComplete()).toBe(true);
-    manager.isFirstPaintOnUiComplete = true;
-    let nativeOffset = manager.getLayout(5).y + 16;
-    manager.updateScrollOffset(nativeOffset);
-    measure();
+    const { scroll, measure, mount } = prepareReplyRecycler(manager, () => data, heightFor, 5);
     const visible = manager
       .computeVisibleIndices()
       .toArray()
@@ -7380,7 +6896,7 @@ describe('Topic reply filters', () => {
     const originalKeys = new Map([...manager.getRenderStack()].map(([key, metadata]) => [metadata.stableId, key]));
     expect(originalKeys.has('reply-window-start')).toBe(true);
     const anchor = visible[0]!;
-    const anchorScreenY = manager.getLayout(data.indexOf(anchor)).y - nativeOffset;
+    const anchorScreenY = manager.getLayout(data.indexOf(anchor)).y - scroll.offset;
     const snapshots: {
       stage: string;
       retained: boolean[];
@@ -7403,24 +6919,11 @@ describe('Topic reply filters', () => {
       for (const metadata of manager.getRenderStack().values())
         expect(data[metadata.index]?.key).toBe(metadata.stableId);
     };
-    const scroller = React.createRef<ScrollViewInstance>();
-    const nativeView = await render(<ScrollView ref={scroller} />);
-    const mountedScroller = scroller.current;
-    if (!mountedScroller) throw new Error('Expected the recycler fixture scroll view to mount.');
-    const nativeScroll = jest.spyOn(mountedScroller, 'scrollTo').mockImplementation((options) => {
-      if (typeof options === 'object') nativeOffset = options.y ?? nativeOffset;
-    });
-    const nativeAnchor = createNativeScrollAnchor((delta) => {
-      nativeOffset += delta;
-    });
-    const hook = await renderHook(() =>
-      useRecyclerViewController(manager, null, { current: mountedScroller }, nativeAnchor.ref)
-    );
-    nativeAnchor.connect(hook.result.current);
+    const { hook, settle, unmount } = await mount();
     try {
       await act(() => hook.result.current.computeFirstVisibleIndexForOffsetCorrection());
       await projectionView.rerender(tree(false, finalReplies));
-      data = lastFlashListProps.data as TopicListItem[];
+      data = currentRows();
       const openingItems = data.filter((item) => item.type === 'topicContent');
       expect(openingItems.length).toBeGreaterThan(0);
       expect(data[0]?.type).toBe('topicHeader');
@@ -7438,36 +6941,12 @@ describe('Topic reply filters', () => {
         return;
       }
       capture('data-before-measure-or-correction');
-      for (let pass = 1; pass <= 6; pass++) {
-        let needsLayout = false;
-        await act(() => {
-          needsLayout = measure();
-        });
-        capture(`measure-${pass}`);
-        if (needsLayout) continue;
-        await act(() => hook.result.current.applyOffsetCorrection());
-        capture(`correction-${pass}`);
-        await act(() => {
-          expect(
-            hook.result.current.acceptScrollOffset(
-              nativeOffset,
-              pass,
-              manager.getMaxScrollOffset(),
-              nativeAnchor.stamp()
-            )
-          ).toBe(true);
-          manager.updateScrollOffset(nativeOffset);
-          hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
-        });
-        capture(`native-ack-${pass}`);
-        break;
-      }
-      expect(manager.pendingDataUpdate).toBeUndefined();
+      await settle(capture);
       const anchorIndex = data.findIndex((item) => item.key === anchor.key);
-      const settledAnchorScreenY = manager.getLayout(anchorIndex).y - nativeOffset;
+      const settledAnchorScreenY = manager.getLayout(anchorIndex).y - scroll.offset;
       await act(() => {
         hook.result.current.handlerMethods.scrollToOffset({ offset: 0, animated: false });
-        manager.updateScrollOffset(nativeOffset);
+        manager.updateScrollOffset(scroll.offset);
         for (let pass = 0; pass < 6; pass++) {
           if (!measure()) break;
         }
@@ -7486,9 +6965,7 @@ describe('Topic reply filters', () => {
       );
       expect(settledAnchorScreenY).toBe(anchorScreenY);
     } finally {
-      await hook.unmount();
-      nativeScroll.mockRestore();
-      await nativeView.unmount();
+      await unmount();
       await projectionView.unmount();
       manager.dispose();
     }
@@ -7505,23 +6982,11 @@ describe('Topic reply filters', () => {
     async ({ change, movement }) => {
       let data = Array.from({ length: 40 }, (_, index) => ({ key: `reply-${index}`, height: 64 }));
       if (change === 'replace-control') data.splice(31, 0, { key: 'previous-control', height: 64 });
-      const props = () => ({
-        data,
-        keyExtractor: (item: (typeof data)[number]) => item.key,
-        renderItem: () => null,
-        maintainVisibleContentPosition: {
-          shouldAnchorItem: (item: (typeof data)[number]) => item.key !== 'previous-control'
-        }
-      });
-      const manager = new RecyclerViewManager(props());
-      manager.updateLayoutParams({ width: 320, height: 160 }, 0);
-      manager.processDataUpdate();
-      const measure = () =>
-        manager.modifyChildrenLayout(
-          data.map((item, index) => ({ index, dimensions: { width: 320, height: item.height } })),
-          data.length
-        );
-      measure();
+      const { manager, measure, updateRows, mount } = measuredReplyList(
+        () => data,
+        (item) => item.key !== 'previous-control',
+        160
+      );
       expect(manager.getIsFirstLayoutComplete()).toBe(true);
       manager.isFirstPaintOnUiComplete = true;
       let screenOffset = 2016;
@@ -7533,16 +6998,7 @@ describe('Topic reply filters', () => {
       const scrollBy = jest.fn((delta: number) => {
         screenOffset += delta;
       });
-      const nativeAnchor = createNativeScrollAnchor(scrollBy);
-      const hook = await renderHook(() =>
-        useRecyclerViewController(
-          manager,
-          null,
-          { current: null } as unknown as Parameters<typeof useRecyclerViewController>[2],
-          nativeAnchor.ref
-        )
-      );
-      nativeAnchor.connect(hook.result.current);
+      const { hook, nativeAnchor } = await mount(scrollBy);
       try {
         await act(() => hook.result.current.computeFirstVisibleIndexForOffsetCorrection());
         await act(() => {
@@ -7552,8 +7008,7 @@ describe('Topic reply filters', () => {
               : change === 'append'
                 ? [...data, ...Array.from({ length: 3 }, (_, index) => ({ key: `appended-${index}`, height: 64 }))]
                 : data.map((item) => (item.key === 'previous-control' ? { ...item, key: 'new-window-row' } : item));
-          manager.updateProps(props());
-          manager.processDataUpdate();
+          updateRows();
           measure();
           screenOffset += movement;
           expect(
@@ -7608,42 +7063,21 @@ describe('Topic reply filters', () => {
           height: index === 0 ? 1000 : 64
         }))
       ];
-      const props = () => ({
-        data,
-        keyExtractor: (item: (typeof data)[number]) => item.key,
-        renderItem: () => null,
-        maintainVisibleContentPosition: {
-          shouldAnchorItem: (item: (typeof data)[number]) => item.key !== 'controls' && item.key !== 'window-start'
-        }
-      });
-      const manager = new RecyclerViewManager(props());
-      manager.updateLayoutParams({ width: 320, height: 800 }, firstItemOffset);
-      manager.processDataUpdate();
-      const measure = () =>
-        manager.modifyChildrenLayout(
-          data.map((item, index) => ({ index, dimensions: { width: 320, height: item.height } })),
-          data.length
-        );
-      measure();
+      const { manager, measure, updateRows, mount } = measuredReplyList(
+        () => data,
+        (item) => item.key !== 'controls' && item.key !== 'window-start',
+        800,
+        firstItemOffset
+      );
       manager.isFirstPaintOnUiComplete = true;
       let screenOffset = 3400 + firstItemOffset;
       manager.updateScrollOffset(screenOffset);
       const screenY = () =>
         manager.getLayout(data.findIndex((item) => item.key === 'reply-465')).y + firstItemOffset - screenOffset;
       const before = screenY();
-      const scrollBy = jest.fn((delta: number) => {
+      const { hook } = await mount((delta) => {
         screenOffset += delta;
       });
-      const nativeAnchor = createNativeScrollAnchor(scrollBy);
-      const hook = await renderHook(() =>
-        useRecyclerViewController(
-          manager,
-          null,
-          { current: null } as unknown as Parameters<typeof useRecyclerViewController>[2],
-          nativeAnchor.ref
-        )
-      );
-      nativeAnchor.connect(hook.result.current);
       try {
         await act(() => hook.result.current.computeFirstVisibleIndexForOffsetCorrection());
         await act(() => {
@@ -7652,8 +7086,7 @@ describe('Topic reply filters', () => {
             ...Array.from({ length: 30 }, (_, index) => ({ key: `reply-${index + 435}`, height: 64 })),
             ...data.slice(4)
           ];
-          manager.updateProps(props());
-          manager.processDataUpdate();
+          updateRows();
           hook.result.current.applyOffsetCorrection();
         });
         await act(() => {
@@ -7706,21 +7139,16 @@ describe('Topic reply filters', () => {
       contentHtml:
         firstVisibleType === 'topicContent' ? `<p>${'opening '.repeat(700)}</p><p>tail</p>` : topic.contentHtml
     };
-    const earlierReply: Reply = {
-      author: 'earlier',
+    const earlierReply: Reply = createTestReply(0, 'earlier', '<p>earlier</p>', {
       commentId: 999,
-      contentHtml: '<p>earlier</p>',
-      createdAt: '2026-08-05T00:00:00.000Z',
-      floor: 0
-    };
-    const view = await render(
-      <TopicFilterHarness
-        location={{ kind: 'opening' }}
-        replyHasPrevious
-        selectedTopic={topic}
-        topicDetail={anchorTopic}
-      />
-    );
+      createdAt: '2026-08-05T00:00:00.000Z'
+    });
+    const view = await renderTopic({
+      location: { kind: 'opening' },
+      replyHasPrevious: true,
+      selectedTopic: topic,
+      topicDetail: anchorTopic
+    });
     let prefixExpansion = 0;
     let earlierExpansion = 0;
     const measureRows = () => {
@@ -7799,29 +7227,51 @@ describe('Topic reply filters', () => {
       animationOptimizationsEnabled: false,
       setOffsetProjectionEnabled: () => undefined
     };
-    const nativeAnchor = createNativeScrollAnchor(scrollBy);
-    const hook = await renderHook(() =>
-      useRecyclerViewController(
-        manager as unknown as Parameters<typeof useRecyclerViewController>[0],
-        null,
-        {
-          current: {
-            scrollTo: ({ y, animated }: { y: number; animated?: boolean }) => {
-              if (!animated) screenOffset = y;
-            }
-          }
-        } as unknown as Parameters<typeof useRecyclerViewController>[2],
-        nativeAnchor.ref
-      )
+    const { hook, nativeAnchor } = await mountReplyScroller(
+      manager,
+      {
+        scrollTo: ({ y, animated }) => {
+          if (!animated) screenOffset = y;
+        }
+      },
+      scrollBy
     );
-    nativeAnchor.connect(hook.result.current);
-    hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
+    const renderRows = (topicReplies: Reply[], replyHasPrevious = retainsWindowStart) =>
+      view.rerender(
+        <TopicFilterHarness
+          location={{ kind: 'opening' }}
+          replyHasPrevious={replyHasPrevious}
+          selectedTopic={topic}
+          topicDetail={anchorTopic}
+          topicReplies={topicReplies}
+        />
+      );
+    const rememberAnchor = () => hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
+    const applyCorrection = () => hook.result.current.applyOffsetCorrection();
+    const acceptOffset = (value: number, time: number, stamp = nativeAnchor.stamp()) =>
+      hook.result.current.acceptScrollOffset(value, time, manager.getMaxScrollOffset(), stamp);
+    function moveToEarlierReply() {
+      anchorKey = 'comment:999';
+      offset = screenOffset = layouts[lastFlashListItemKeys.indexOf(anchorKey)].y + 16;
+      initialScreenY = -16;
+    }
+    function acknowledgeCorrection(time: number, stamp = nativeAnchor.stamp()) {
+      expect(acceptOffset(screenOffset, time, stamp)).toBe(true);
+      offset = screenOffset;
+      rememberAnchor();
+    }
+    function rejectStaleLayout(distance: number, time: number) {
+      const stale = nativeAnchor.stamp(0);
+      expect(acceptOffset(offset - distance, time, stale)).toBe(false);
+      expect(acceptOffset(offset + 0.001, time + 10, stale)).toBe(false);
+    }
+    rememberAnchor();
     expect(shouldAnchorItem.mock.calls.length).toBeLessThanOrEqual(3);
     if (firstVisibleType === 'controls-only') {
       offset = screenOffset = layouts[lastFlashListItemTypes.indexOf('replyControls')].y;
       viewportHeight = 63;
       shouldAnchorItem.mockClear();
-      hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
+      rememberAnchor();
       expect(shouldAnchorItem).toHaveBeenCalledTimes(1);
     }
     if (firstVisibleType === 'begin-drag-native-offset') {
@@ -7851,7 +7301,7 @@ describe('Topic reply filters', () => {
     }
     const settleCorrection = () => {
       layouts = measureRows();
-      hook.result.current.applyOffsetCorrection();
+      applyCorrection();
       screenOffset = Math.max(
         0,
         Math.min(manager.getMaxScrollOffset() + footerHeight, screenOffset + nativeScrollDelta)
@@ -7867,58 +7317,34 @@ describe('Topic reply filters', () => {
       }
       if (firstVisibleType === 'footer-padding') expect(offset).toBe(screenOffset);
       offset = screenOffset;
-      hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
+      rememberAnchor();
       if (firstVisibleType !== 'controls-only') expect(anchorScreenY()).toBe(initialScreenY);
     };
-    await view.rerender(
-      <TopicFilterHarness
-        location={{ kind: 'opening' }}
-        replyHasPrevious={retainsWindowStart}
-        selectedTopic={topic}
-        topicDetail={anchorTopic}
-        topicReplies={[earlierReply, ...sourceReplies]}
-      />
-    );
-    if (firstVisibleType.startsWith('prepend-before-') || firstVisibleType === 'append-zero-diff-settlement') {
+    await renderRows([earlierReply, ...sourceReplies]);
+    if (retainsWindowStart) {
       if (firstVisibleType !== 'prepend-before-layout-old-offset') layouts = measureRows();
       if (firstVisibleType === 'prepend-before-apply-command') {
         hook.result.current.handlerMethods.scrollToOffset({ offset: 0, animated: false });
-        hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
-        hook.result.current.applyOffsetCorrection();
+        rememberAnchor();
+        applyCorrection();
         expect(scrollBy).not.toHaveBeenCalled();
         expect(offset).toBe(0);
         expect(screenOffset).toBe(0);
         return;
       }
       if (firstVisibleType === 'prepend-before-apply-correction-ack') {
-        hook.result.current.applyOffsetCorrection();
+        applyCorrection();
         expect(nativeScrollDelta).toBe(264);
         screenOffset += nativeScrollDelta - 10;
         nativeScrollDelta = 0;
         initialScreenY += 10;
-        await view.rerender(
-          <TopicFilterHarness
-            location={{ kind: 'opening' }}
-            replyHasPrevious
-            selectedTopic={topic}
-            topicDetail={anchorTopic}
-            topicReplies={[{ ...earlierReply, commentId: 998, floor: -1 }, earlierReply, ...sourceReplies]}
-          />
-        );
+        await renderRows([{ ...earlierReply, commentId: 998, floor: -1 }, earlierReply, ...sourceReplies], true);
         layouts = measureRows();
-        expect(
-          hook.result.current.acceptScrollOffset(screenOffset, 1, manager.getMaxScrollOffset(), nativeAnchor.stamp())
-        ).toBe(true);
-        offset = screenOffset;
-        hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
-        hook.result.current.applyOffsetCorrection();
+        acknowledgeCorrection(1);
+        applyCorrection();
         screenOffset += nativeScrollDelta;
         nativeScrollDelta = 0;
-        expect(
-          hook.result.current.acceptScrollOffset(screenOffset, 2, manager.getMaxScrollOffset(), nativeAnchor.stamp())
-        ).toBe(true);
-        offset = screenOffset;
-        hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
+        acknowledgeCorrection(2);
         expect(anchorScreenY()).toBe(initialScreenY);
         expect(scrollBy.mock.calls).toEqual([[264], [64]]);
         return;
@@ -7933,41 +7359,35 @@ describe('Topic reply filters', () => {
       if (firstVisibleType === 'prepend-before-apply-new-drag') {
         expect(hook.result.current.beginScrollInteraction('drag', 1, screenOffset, nativeAnchor.stamp(0))).toBe(true);
       } else {
-        expect(
-          hook.result.current.acceptScrollOffset(screenOffset, 1, manager.getMaxScrollOffset(), nativeAnchor.stamp(0))
-        ).toBe(true);
-        offset = screenOffset;
-        hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
+        acknowledgeCorrection(1, nativeAnchor.stamp(0));
       }
     }
-    if (delayedInteraction) {
+    function checkDelayedInteraction() {
       let nativeCorrectionOffset = 0;
       let mountedRequestId = 0;
       let timestamp = 3;
+      function mountCorrection() {
+        screenOffset += nativeScrollDelta;
+        nativeCorrectionOffset += nativeScrollDelta;
+        mountedRequestId = nativeAnchor.requestId;
+        nativeScrollDelta = 0;
+      }
       const nativeScroll = (value: number, timestamp: number, requestId = mountedRequestId) => {
-        const accepted = hook.result.current.acceptScrollOffset(
-          value,
-          timestamp,
-          manager.getMaxScrollOffset(),
-          nativeAnchor.stamp(requestId)
-        );
+        const accepted = acceptOffset(value, timestamp, nativeAnchor.stamp(requestId));
         if (accepted) {
           manager.updateScrollOffset(value);
-          hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
+          rememberAnchor();
         }
         return accepted;
       };
       layouts = measureRows();
-      hook.result.current.applyOffsetCorrection();
+      applyCorrection();
       expect(nativeScrollDelta).toBe(200);
       screenOffset -= 10;
       initialScreenY += 10;
       const oldNativeOffset = screenOffset;
       if (firstVisibleType.endsWith('-ack')) {
-        screenOffset += nativeScrollDelta;
-        nativeCorrectionOffset += nativeScrollDelta;
-        mountedRequestId = nativeAnchor.requestId;
-        nativeScrollDelta = 0;
+        mountCorrection();
       }
       if (firstVisibleType.endsWith('-takeover')) {
         expect(hook.result.current.beginScrollInteraction('drag', 2, screenOffset, nativeAnchor.stamp(0))).toBe(true);
@@ -7976,11 +7396,8 @@ describe('Topic reply filters', () => {
 
       earlierExpansion = 60;
       layouts = measureRows();
-      hook.result.current.applyOffsetCorrection();
-      screenOffset += nativeScrollDelta;
-      nativeCorrectionOffset += nativeScrollDelta;
-      mountedRequestId = nativeAnchor.requestId;
-      nativeScrollDelta = 0;
+      applyCorrection();
+      mountCorrection();
       expect(nativeScroll(screenOffset, timestamp++)).toBe(true);
       expect(anchorScreenY()).toBe(initialScreenY);
       expect(nativeCorrectionOffset).toBe(260);
@@ -7988,12 +7405,9 @@ describe('Topic reply filters', () => {
       for (const expansion of [100, -40]) {
         earlierExpansion = expansion;
         layouts = measureRows();
-        hook.result.current.applyOffsetCorrection();
+        applyCorrection();
         expect(nativeScroll(screenOffset, timestamp++)).toBe(false);
-        screenOffset += nativeScrollDelta;
-        nativeCorrectionOffset += nativeScrollDelta;
-        mountedRequestId = nativeAnchor.requestId;
-        nativeScrollDelta = 0;
+        mountCorrection();
         expect(nativeScroll(screenOffset, timestamp++)).toBe(true);
         expect(hook.result.current.getPendingScroll()).toBeUndefined();
         expect(anchorScreenY()).toBe(initialScreenY);
@@ -8006,7 +7420,7 @@ describe('Topic reply filters', () => {
       initialScreenY = anchorScreenY();
       earlierExpansion = 100;
       layouts = measureRows();
-      hook.result.current.applyOffsetCorrection();
+      applyCorrection();
       expect(nativeScrollDelta).toBe(0);
       expect(anchorScreenY()).toBe(initialScreenY);
 
@@ -8025,34 +7439,24 @@ describe('Topic reply filters', () => {
       initialScreenY = anchorScreenY();
       prefixExpansion = 60;
       layouts = measureRows();
-      hook.result.current.applyOffsetCorrection();
+      applyCorrection();
       screenOffset += nativeScrollDelta;
       mountedRequestId = nativeAnchor.requestId;
       nativeScrollDelta = 0;
       expect(nativeScroll(screenOffset, timestamp++)).toBe(true);
       expect(anchorScreenY()).toBe(initialScreenY);
       expect(hook.result.current.endScrollInteraction('drag', timestamp)).toBe('sync');
-      return;
     }
+    if (delayedInteraction) return checkDelayedInteraction();
     settleCorrection();
     if (firstVisibleType === 'append-zero-diff-settlement') {
-      await view.rerender(
-        <TopicFilterHarness
-          location={{ kind: 'opening' }}
-          replyHasPrevious
-          selectedTopic={topic}
-          topicDetail={anchorTopic}
-          topicReplies={[earlierReply, ...sourceReplies, { ...earlierReply, commentId: 1000, floor: 4 }]}
-        />
-      );
+      await renderRows([earlierReply, ...sourceReplies, { ...earlierReply, commentId: 1000, floor: 4 }], true);
       layouts = measureRows();
-      hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
-      hook.result.current.applyOffsetCorrection();
+      rememberAnchor();
+      applyCorrection();
       expect(nativeScrollDelta).toBe(0);
-      anchorKey = 'comment:999';
-      offset = screenOffset = layouts[lastFlashListItemKeys.indexOf(anchorKey)].y + 16;
-      initialScreenY = -16;
-      hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
+      moveToEarlierReply();
+      rememberAnchor();
       earlierExpansion = 60;
       settleCorrection();
       expect(scrollBy.mock.calls).toEqual([[264]]);
@@ -8063,30 +7467,26 @@ describe('Topic reply filters', () => {
         offset: 0,
         animated: firstVisibleType === 'animated-offset'
       });
-      hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
+      rememberAnchor();
       prefixExpansion = 60;
       layouts = measureRows();
       scrollBy.mockClear();
-      hook.result.current.applyOffsetCorrection();
+      applyCorrection();
       expect(scrollBy).not.toHaveBeenCalled();
       if (firstVisibleType === 'imperative-offset') {
         expect(screenOffset).toBe(0);
         expect(offset).toBe(0);
       } else {
-        expect(
-          hook.result.current.acceptScrollOffset(100, 401, manager.getMaxScrollOffset(), nativeAnchor.stamp())
-        ).toBe(true);
+        expect(acceptOffset(100, 401)).toBe(true);
         offset = screenOffset = 100;
-        hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
+        rememberAnchor();
         prefixExpansion = 100;
         layouts = measureRows();
-        hook.result.current.applyOffsetCorrection();
+        applyCorrection();
         expect(scrollBy).not.toHaveBeenCalled();
-        expect(hook.result.current.acceptScrollOffset(0, 402, manager.getMaxScrollOffset(), nativeAnchor.stamp())).toBe(
-          true
-        );
+        expect(acceptOffset(0, 402)).toBe(true);
         offset = screenOffset = 0;
-        hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
+        rememberAnchor();
       }
       return;
     }
@@ -8095,73 +7495,47 @@ describe('Topic reply filters', () => {
         true
       );
       expect(hook.result.current.beginScrollInteraction('drag', 300, screenOffset, nativeAnchor.stamp())).toBe(true);
-      hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
+      rememberAnchor();
       // Android cancels the old fling after BeginDrag and emits its End with a newer timestamp.
       expect(hook.result.current.endScrollInteraction('momentum', 301)).toBe('ignore');
       expect(hook.result.current.endScrollInteraction('drag', 299)).toBe('ignore');
       expect(hook.result.current.beginScrollInteraction('momentum', 302)).toBe(false);
       prefixExpansion = 60;
       settleCorrection();
-      expect(
-        hook.result.current.acceptScrollOffset(offset + 32, 303, manager.getMaxScrollOffset(), nativeAnchor.stamp())
-      ).toBe(true);
+      expect(acceptOffset(offset + 32, 303)).toBe(true);
       expect(hook.result.current.endScrollInteraction('drag', 304)).toBe('sync');
       return;
     }
     if (firstVisibleType === 'zero-distance') {
       hook.result.current.acceptScrollOffset(offset, 100, manager.getMaxScrollOffset());
       hook.result.current.handlerMethods.scrollToOffset({ offset, animated: true });
-      hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
+      rememberAnchor();
     }
     if (
       ['prepended-content-resize', 'native-offset-rounding', 'reader-scroll', 'native-ack-order'].includes(
         firstVisibleType
       )
     ) {
-      if (firstVisibleType === 'native-ack-order') {
-        const oldLayout = nativeAnchor.stamp(0);
-        expect(hook.result.current.acceptScrollOffset(offset - 200, 10, manager.getMaxScrollOffset(), oldLayout)).toBe(
-          false
-        );
-        expect(
-          hook.result.current.acceptScrollOffset(offset + 0.001, 20, manager.getMaxScrollOffset(), oldLayout)
-        ).toBe(false);
-      }
+      if (firstVisibleType === 'native-ack-order') rejectStaleLayout(200, 10);
       if (firstVisibleType === 'native-offset-rounding') {
         offset += 0.001;
-        hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
+        rememberAnchor();
       }
       if (firstVisibleType === 'reader-scroll') {
-        anchorKey = 'comment:999';
-        offset = screenOffset = layouts[lastFlashListItemKeys.indexOf(anchorKey)].y + 16;
-        initialScreenY = -16;
+        moveToEarlierReply();
       }
       earlierExpansion = 60;
       settleCorrection();
-      if (firstVisibleType === 'native-ack-order') {
-        const oldLayout = nativeAnchor.stamp(0);
-        expect(hook.result.current.acceptScrollOffset(offset - 60, 170, manager.getMaxScrollOffset(), oldLayout)).toBe(
-          false
-        );
-        expect(
-          hook.result.current.acceptScrollOffset(offset + 0.001, 180, manager.getMaxScrollOffset(), oldLayout)
-        ).toBe(false);
-      }
+      if (firstVisibleType === 'native-ack-order') rejectStaleLayout(60, 170);
       earlierExpansion = -40;
       settleCorrection();
       if (firstVisibleType === 'native-ack-order') {
         const currentLayout = nativeAnchor.stamp();
         hook.result.current.beginScrollInteraction('drag', 300, screenOffset, currentLayout);
-        expect(
-          hook.result.current.acceptScrollOffset(offset - 100, 299, manager.getMaxScrollOffset(), currentLayout)
-        ).toBe(false);
-        anchorKey = 'comment:999';
-        offset = screenOffset = layouts[lastFlashListItemKeys.indexOf(anchorKey)].y + 16;
-        initialScreenY = -16;
-        expect(hook.result.current.acceptScrollOffset(offset, 301, manager.getMaxScrollOffset(), currentLayout)).toBe(
-          true
-        );
-        hook.result.current.computeFirstVisibleIndexForOffsetCorrection();
+        expect(acceptOffset(offset - 100, 299, currentLayout)).toBe(false);
+        moveToEarlierReply();
+        expect(acceptOffset(offset, 301, currentLayout)).toBe(true);
+        rememberAnchor();
         expect(hook.result.current.endScrollInteraction('drag', 299)).toBe('ignore');
         expect(hook.result.current.beginScrollInteraction('drag', 298)).toBe(false);
         expect(hook.result.current.endScrollInteraction('drag', 302)).toBe('sync');
@@ -8170,15 +7544,7 @@ describe('Topic reply filters', () => {
       }
       return;
     }
-    await view.rerender(
-      <TopicFilterHarness
-        location={{ kind: 'opening' }}
-        replyHasPrevious={retainsWindowStart}
-        selectedTopic={topic}
-        topicDetail={anchorTopic}
-        topicReplies={[earlierReply, ...sourceReplies]}
-      />
-    );
+    await renderRows([earlierReply, ...sourceReplies]);
     prefixExpansion = 60;
     settleCorrection();
     prefixExpansion = 100;
@@ -8195,7 +7561,7 @@ describe('Topic reply filters', () => {
 
   it('toggles the local favorite for the current topic and reflects the updated state', async () => {
     const onToggleFavorite = jest.fn<() => void>();
-    const view = await render(<TopicFilterHarness onToggleFavorite={onToggleFavorite} />);
+    const view = await renderTopic({ onToggleFavorite });
 
     await fireEvent.press(view.getByLabelText('收藏到本机'));
     expect(onToggleFavorite).toHaveBeenCalledTimes(1);
@@ -8214,9 +7580,7 @@ describe('Topic reply filters', () => {
       bookmarked: true,
       bookmarkId: 987
     };
-    const view = await render(
-      <TopicFilterHarness canUseYaohuoActions onYaohuoFavorite={onYaohuoFavorite} topicDetail={yaohuoTopic} />
-    );
+    const view = await renderTopic({ canUseYaohuoActions: true, onYaohuoFavorite, topicDetail: yaohuoTopic });
 
     const cancelButton = view.getByLabelText('取消收藏');
     expect(cancelButton.props.accessibilityState.selected).toBe(true);
@@ -8248,9 +7612,7 @@ describe('Topic reply filters', () => {
       id: '123',
       url: 'https://www.yaohuo.me/bbs-123.html'
     };
-    const view = await render(
-      <TopicFilterHarness canUseYaohuoActions onYaohuoFavorite={onYaohuoFavorite} topicDetail={yaohuoTopic} />
-    );
+    const view = await renderTopic({ canUseYaohuoActions: true, onYaohuoFavorite, topicDetail: yaohuoTopic });
 
     const unknownButton = view.getByLabelText('收藏状态未加载');
     expect(unknownButton.props.accessibilityState.disabled).toBe(true);
@@ -8268,14 +7630,12 @@ describe('Topic reply filters', () => {
       url: 'https://www.yaohuo.me/bbs-123.html',
       bookmarked: false
     };
-    const view = await render(
-      <TopicFilterHarness
-        canUseYaohuoActions
-        onYaohuoFavorite={onYaohuoFavorite}
-        topicDetail={unfavoritedTopic}
-        yaohuoVisualBookmarked={false}
-      />
-    );
+    const view = await renderTopic({
+      canUseYaohuoActions: true,
+      onYaohuoFavorite,
+      topicDetail: unfavoritedTopic,
+      yaohuoVisualBookmarked: false
+    });
 
     await fireEvent.press(view.getByLabelText('收藏'));
     expect(onYaohuoFavorite).toHaveBeenCalledTimes(1);
@@ -8335,7 +7695,7 @@ describe('Topic reply filters', () => {
   });
 
   it('exposes independent reply ordering without reversing the rendered array locally', async () => {
-    const view = await render(<TopicFilterHarness />);
+    const view = await renderTopic();
 
     expect(view.getByLabelText('回复排序，当前正序')).toBeTruthy();
     expect(view.queryByLabelText('倒序')).toBeNull();
@@ -8355,10 +7715,9 @@ describe('Topic reply filters', () => {
     ['topic actions', '更多操作', '关闭更多操作'],
     ['reply ordering', '回复排序，当前倒序', '关闭回复排序菜单']
   ])('dismisses %s on route inactivity without changing retained reading state', async (_menu, trigger, dismiss) => {
-    const view = await render(<TopicFilterHarness />);
+    const view = await renderTopic();
     await fireEvent.press(view.getByLabelText('只看楼主'));
-    await fireEvent.press(view.getByLabelText('回复排序，当前正序'));
-    await fireEvent.press(view.getByLabelText('倒序'));
+    await showNewestRepliesFirst(view);
     await fireEvent.press(view.getByLabelText(trigger));
     expect(view.getByLabelText(dismiss)).toBeTruthy();
     const scrollCalls = [mockScrollToIndex.mock.calls.length, mockScrollToOffset.mock.calls.length];
@@ -8367,8 +7726,7 @@ describe('Topic reply filters', () => {
     await view.rerender(<TopicFilterHarness />);
 
     expect(view.queryByLabelText(dismiss)).toBeNull();
-    expect(view.getByLabelText('只看楼主，已选择')).toBeTruthy();
-    expect(view.getByLabelText('回复排序，当前倒序')).toBeTruthy();
+    expectLabels(view, '只看楼主，已选择', '回复排序，当前倒序');
     expect(view.getByTestId('active-filter').props.children).toBe('author');
     expect(view.getByTestId('active-order').props.children).toBe('newest');
     expect([mockScrollToIndex.mock.calls.length, mockScrollToOffset.mock.calls.length]).toEqual(scrollCalls);
@@ -8378,10 +7736,9 @@ describe('Topic reply filters', () => {
 
   it('shows newest-tail loading and a reply-level retry without stale replies', async () => {
     const onRetryReplies = jest.fn();
-    const view = await render(<TopicFilterHarness onRetryReplies={onRetryReplies} repliesLoading topicReplies={[]} />);
+    const view = await renderTopic({ onRetryReplies, repliesLoading: true, topicReplies: [] });
 
-    await fireEvent.press(view.getByLabelText('回复排序，当前正序'));
-    await fireEvent.press(view.getByLabelText('倒序'));
+    await showNewestRepliesFirst(view);
     expect(view.getByTestId('topic-detail-loaded')).toBeVisible();
     expect(view.getByTestId('content-loading-placeholder')).toHaveProp('accessibilityLabel', '正在读取最新回复');
     expect(view.queryByText('正在读取最新回复')).toBeNull();
@@ -8401,12 +7758,10 @@ describe('Topic reply filters', () => {
 
   it('keeps a full-window refresh error visible above trusted replies', async () => {
     const onRetryReplies = jest.fn();
-    const view = await render(
-      <TopicFilterHarness
-        onRetryReplies={onRetryReplies}
-        repliesError={{ kind: 'ordinary', message: '回复总数已变化，请重试', retryable: true }}
-      />
-    );
+    const view = await renderTopic({
+      onRetryReplies,
+      repliesError: { kind: 'ordinary', message: '回复总数已变化，请重试', retryable: true }
+    });
 
     expect(view.getAllByText(/^reply-/)).toHaveLength(3);
     expect(view.getByText('回复总数已变化，请重试')).toBeTruthy();
@@ -8426,16 +7781,14 @@ describe('Topic reply filters', () => {
     const onRetryReplies = jest.fn();
     const startError = { kind: 'ordinary' as const, message: '无法确认更早回复窗口', retryable: true };
     const endError = { kind: 'ordinary' as const, message: '无法确认更多回复窗口', retryable: true };
-    const view = await render(
-      <TopicFilterHarness
-        onLoadMoreReplies={onLoadMoreReplies}
-        onLoadPreviousReplies={onLoadPreviousReplies}
-        onRetryReplies={onRetryReplies}
-        replyHasMore
-        replyHasPrevious
-        replyStartError={startError}
-      />
-    );
+    const view = await renderTopic({
+      onLoadMoreReplies,
+      onLoadPreviousReplies,
+      onRetryReplies,
+      replyHasMore: true,
+      replyHasPrevious: true,
+      replyStartError: startError
+    });
 
     expect(view.getByText('无法确认更早回复窗口')).toBeTruthy();
     expect(view.queryByLabelText('加载更早回复')).toBeNull();
@@ -8492,9 +7845,7 @@ describe('Topic reply filters', () => {
   it('keeps independent root and edge failures reachable when their text matches', async () => {
     const onRetryReplies = jest.fn();
     const error = { kind: 'ordinary' as const, message: 'offline', retryable: true };
-    const view = await render(
-      <TopicFilterHarness onRetryReplies={onRetryReplies} repliesError={error} replyEndError={error} replyHasMore />
-    );
+    const view = await renderTopic({ onRetryReplies, repliesError: error, replyEndError: error, replyHasMore: true });
 
     expect(view.getAllByText('offline')).toHaveLength(2);
     const retries = view.getAllByText('重试评论');
@@ -8504,7 +7855,7 @@ describe('Topic reply filters', () => {
   });
 
   it('updates visible replies for every filter and comment query', async () => {
-    const view = await render(<TopicFilterHarness />);
+    const view = await renderTopic();
 
     expect(view.getByText('3 条')).toBeTruthy();
     expect(view.getAllByText(/^reply-/).map((node) => node.props.children)).toEqual([
@@ -8514,17 +7865,14 @@ describe('Topic reply filters', () => {
     ]);
 
     await fireEvent.press(view.getByLabelText('只看楼主'));
-    await fireEvent.press(view.getByLabelText('回复排序，当前正序'));
-    await fireEvent.press(view.getByLabelText('倒序'));
-    expect(view.getByLabelText('只看楼主，已选择')).toBeTruthy();
-    expect(view.getByLabelText('回复排序，当前倒序')).toBeTruthy();
+    await showNewestRepliesFirst(view);
+    expectLabels(view, '只看楼主，已选择', '回复排序，当前倒序');
     expect(view.getAllByText(/^reply-/).map((node) => node.props.children)).toEqual(['reply-1-alice', 'reply-3-alice']);
     expect(view.getByText('2 条')).toBeTruthy();
 
     await fireEvent.press(view.getByLabelText('只看带图'));
     expect(view.getByLabelText('只看带图，已选择')).toBeTruthy();
-    expect(view.getByText('reply-2-bob')).toBeTruthy();
-    expect(view.getByText('1 条')).toBeTruthy();
+    expectTexts(view, 'reply-2-bob', '1 条');
 
     await fireEvent.press(view.getByLabelText('全部'));
     await fireEvent.changeText(view.getByLabelText('评论内查找'), 'needle');
@@ -8536,7 +7884,7 @@ describe('Topic reply filters', () => {
   });
 
   it('keeps the count aligned with the debounced result while a cleared query settles', async () => {
-    const view = await render(<TopicFilterHarness filteredCommentQuery="needle" />);
+    const view = await renderTopic({ filteredCommentQuery: 'needle' });
 
     expect(view.getAllByText(/^reply-/)).toHaveLength(2);
     expect(view.getByText('2 条')).toBeTruthy();
@@ -8556,16 +7904,13 @@ describe('Topic reply filters', () => {
       bookmarked: true,
       bookmarkId: undefined
     };
-    const view = await render(
-      <TopicFilterHarness
-        canUseLinuxDoActions
-        topicDetail={incompleteTopic}
-        onDiscourseBookmark={onDiscourseBookmark}
-        decisionForOverride={(request) =>
-          request.action === 'bookmark' ? { allowed: true, reason: 'verify' } : { allowed: true, reason: 'allowed' }
-        }
-      />
-    );
+    const view = await renderTopic({
+      canUseLinuxDoActions: true,
+      topicDetail: incompleteTopic,
+      onDiscourseBookmark,
+      decisionForOverride: (request) =>
+        request.action === 'bookmark' ? { allowed: true, reason: 'verify' } : { allowed: true, reason: 'allowed' }
+    });
     expect(view.getByText('收藏待核对')).toBeTruthy();
     expect(view.queryByText('收藏')).toBeNull();
     const verifyButton = view.getByLabelText('核对收藏状态');

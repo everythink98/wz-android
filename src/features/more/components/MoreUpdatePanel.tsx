@@ -169,7 +169,7 @@ function UpdateDownloadButton({
   const progress = updateProgress(artifact, liveProgress);
   const { label, icon: ActionIcon, run } = action;
   const mainDisabled = phase !== 'idle' && phase !== 'downloading';
-  const actionColor = progress ? theme.ink : theme.dark ? theme.primary : theme.primaryStrong;
+  const actionColor = progress ? theme.ink : theme.accent;
 
   return (
     <Pressable

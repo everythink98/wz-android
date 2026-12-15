@@ -1,15 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import { migrateLegacyCookieSnapshots } from './legacyCookieSnapshotMigration';
 import { LINUXDO_USER_AGENT_STORAGE_KEY } from '@/platform/android/userAgent';
+import { expectNoCalls } from '../../../tests/unit/checks';
 
 vi.mock('react-native', () => ({
   NativeModules: {}
 }));
-vi.mock('expo-secure-store', () => ({
-  deleteItemAsync: vi.fn(),
-  getItemAsync: vi.fn(),
-  setItemAsync: vi.fn()
-}));
+vi.mock('expo-secure-store', async () => (await import('../../../tests/helpers/storageMocks')).emptySecureStore());
 
 function secureStore(entries: Record<string, string | null> = {}) {
   return {
@@ -41,8 +38,7 @@ describe('legacy Cookie snapshot migration', () => {
 
     await migrateLegacyCookieSnapshots({ ...migrationOptions(store), readManagedCookieHeader });
 
-    expect(readManagedCookieHeader).not.toHaveBeenCalled();
-    expect(store.deleteItemAsync).not.toHaveBeenCalled();
+    expectNoCalls({ readManagedCookieHeader, deleteItemAsync: store.deleteItemAsync });
   });
   it('deletes only App snapshots after every exact native read succeeds', async () => {
     const store = secureStore({
@@ -204,8 +200,7 @@ describe('legacy Cookie snapshot migration', () => {
     nativeRead.resolve({ status: 'ok', header: 'current' });
 
     await expect(migration).resolves.toMatchObject({ linuxdo: 'cancelled' });
-    expect(restoreUserAgent).not.toHaveBeenCalled();
-    expect(store.deleteItemAsync).not.toHaveBeenCalled();
+    expectNoCalls({ restoreUserAgent, deleteItemAsync: store.deleteItemAsync });
     expect(await store.getItemAsync('linuxdo-clearance')).toBe(snapshot);
   });
 

@@ -2,7 +2,6 @@ import { openDatabaseAsync } from 'expo-sqlite';
 import { useTopicComposerController } from '@/features/topic-composer/useTopicComposerController';
 import type { TopicComposerRouteRuntimeValue } from '@/features/topic-composer/TopicComposerRouteRuntime';
 import { draftFromTopicEdit, type TopicSubmissionAttempt } from '@/domain/forum/topicComposer';
-import { createSiteSessionStates } from '@/domain/session/siteSessionState';
 import {
   beginTopicSubmissionAttempt,
   loadTopicDraft,
@@ -12,7 +11,11 @@ import {
 } from '@/platform/persistence/topicDrafts';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { editYaohuoTopic, loadYaohuoTopicEditContext } from '@/sources/yaohuo/topicEditing';
-import { projectTestAccountSessions, testAccountUser } from '../../tests/helpers/accountSessions';
+import {
+  projectTestAccountSessions,
+  testAccountUser,
+  createSiteSessionStates
+} from '../../tests/helpers/accountSessions';
 import { createTopicEditTransport } from '../../tests/helpers/topicEditingTransport';
 import { check } from '../proofCheck';
 

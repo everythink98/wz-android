@@ -209,24 +209,22 @@ export function findKnowledgeContractErrors(
     .filter((file) => existsSync(path.join(root, file)))
     .map((file) => ({ file: file.replaceAll('\\', '/'), text: readFileSync(path.join(root, file), 'utf8') }));
 
-  const knownCapabilities = new Set(capabilityIds);
-  for (const capabilityId of knownCapabilities) {
-    if (capabilityIds.filter((value) => value === capabilityId).length > 1) {
-      errors.push(`tests/contracts/capabilities.mjs：${capabilityId} 重复定义`);
+  function checkDuplicateIds(ids, file) {
+    const counts = new Map();
+    for (const id of ids) counts.set(id, (counts.get(id) ?? 0) + 1);
+    for (const [id, count] of counts) {
+      if (count > 1) errors.push(`${file}：${id} 重复定义`);
     }
+    return counts;
   }
+  const knownCapabilities = checkDuplicateIds(capabilityIds, 'tests/contracts/capabilities.mjs');
 
   const productMapEntry = checkedMarkdown.find(({ file }) => file === 'docs/product-map.md');
   if (productMapEntry) {
     const capabilitySection =
       productMapEntry.text.match(/## 能力清单([\s\S]*?)(?=\r?\n## (?:四|五)站能力矩阵)/)?.[1] ?? '';
     const declaredIds = [...capabilitySection.matchAll(/^\|\s*`([A-Z]+-\d+)`\s*\|/gm)].map((match) => match[1]);
-    const uniqueDeclaredIds = new Set(declaredIds);
-    for (const capabilityId of uniqueDeclaredIds) {
-      if (declaredIds.filter((value) => value === capabilityId).length > 1) {
-        errors.push(`docs/product-map.md：${capabilityId} 重复定义`);
-      }
-    }
+    checkDuplicateIds(declaredIds, 'docs/product-map.md');
   }
 
   if (capabilityIds.length) {

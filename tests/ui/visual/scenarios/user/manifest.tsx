@@ -3,6 +3,13 @@ import type { TopicListItemStateIndex } from '@/domain/forum/topicListItemState'
 import { UserScreen } from '@/features/user/UserScreen';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { AppButton } from '@/ui/controls/ButtonControls';
+import {
+  createRenderedVisualScenario,
+  createVisualTopic,
+  noop,
+  noStyles,
+  VISUAL_FIXED_TIME as FIXED_TIME
+} from '../../scenarioFixtures';
 import type { VisualScenarioDefinition } from '../../types';
 
 type UserScenarioState =
@@ -18,14 +25,10 @@ type UserScenarioState =
   | 'refresh-error'
   | 'refresh-cycle';
 
-const FIXED_TIME = '2026-08-29T08:00:00.000Z';
-const noop = () => undefined;
-
 function userTopic(index: number, source: UserProfile['source']): Topic {
-  return {
+  return createVisualTopic({
     author: '示例用户',
     category: '开发调优',
-    createdAt: FIXED_TIME,
     displayTimeText: '2026-08-29',
     excerpt: '用户主页中的固定主题摘要。',
     id: `user-topic-${index}`,
@@ -34,7 +37,7 @@ function userTopic(index: number, source: UserProfile['source']): Topic {
     tags: ['Android', '体验'],
     title: `用户发布的主题 ${index}`,
     url: `https://visual.invalid/linuxdo/user-topic-${index}`
-  };
+  });
 }
 
 function profile(empty: boolean, source: UserProfile['source']): UserProfile {
@@ -73,7 +76,7 @@ function profile(empty: boolean, source: UserProfile['source']): UserProfile {
 }
 
 function UserScenario({ state, source }: { state: UserScenarioState; source: UserProfile['source'] }) {
-  const { settings } = useReaderThemeStyles(() => null);
+  const { settings } = useReaderThemeStyles(noStyles);
   const [refreshing, setRefreshing] = useState(false);
   const unresolvedUser: UserReference = {
     displayName: '待解析用户',
@@ -135,14 +138,9 @@ function scenario(
   tags: readonly string[],
   source: UserProfile['source'] = 'linuxdo'
 ): VisualScenarioDefinition {
-  return {
-    capabilityIds,
-    id,
-    kind: 'rendered',
-    tags: ['user', ...tags],
-    title,
-    render: () => <UserScenario state={state} source={source} />
-  };
+  return createRenderedVisualScenario('user', id, title, capabilityIds, tags, () => (
+    <UserScenario state={state} source={source} />
+  ));
 }
 
 export const userVisualScenarios: readonly VisualScenarioDefinition[] = [

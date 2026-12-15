@@ -7,8 +7,6 @@ import {
 } from '@/features/topic/media/TopicBodyMediaCoordinator';
 import { act, render } from '../render';
 
-jest.mock('expo-video', () => ({ createVideoPlayer: jest.fn() }));
-
 type Lease = ReturnType<typeof useTopicBodyMediaLease>;
 
 function Probe({ id, slot, observe }: { id: number; slot: number; observe: (slot: number, lease: Lease) => void }) {

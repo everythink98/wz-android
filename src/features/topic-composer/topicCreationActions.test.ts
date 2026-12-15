@@ -1,36 +1,9 @@
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 const nativeFiles = vi.hoisted(() => new Map<string, { size: number; header: Uint8Array }>());
-vi.mock('expo-secure-store', () => ({
-  getItemAsync: vi.fn(async () => null),
-  setItemAsync: vi.fn(),
-  deleteItemAsync: vi.fn()
-}));
-vi.mock('expo-file-system', () => ({
-  File: class {
-    constructor(readonly uri: string) {}
-    get exists() {
-      return nativeFiles.has(this.uri);
-    }
-    get size() {
-      return nativeFiles.get(this.uri)?.size ?? 0;
-    }
-    open() {
-      const bytes = nativeFiles.get(this.uri)!.header;
-      return {
-        offset: 0,
-        readBytesSync(length: number) {
-          const part = bytes.subarray(this.offset, this.offset + length);
-          this.offset += part.length;
-          return part;
-        },
-        close: () => undefined
-      };
-    }
-    delete() {
-      nativeFiles.delete(this.uri);
-    }
-  }
-}));
+vi.mock('expo-secure-store', async () => (await import('../../../tests/helpers/storageMocks')).emptySecureStore());
+vi.mock('expo-file-system', async () =>
+  (await import('../../../tests/helpers/expoFileSystemMock')).createHeaderExpoFileSystemMock(nativeFiles)
+);
 import type { TopicCreationContext, TopicDraftAttachment } from '@/domain/forum/topicComposer';
 import { prepareLinuxDoUploadImage } from '@/sources/linuxdo/imageUpload';
 import { uploadTopicAttachment, validateTopicAttachment } from './topicCreationActions';

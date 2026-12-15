@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { withHtmlDecodedInputBudget } from '../../../tests/helpers/htmlWorkBudget';
 import { parseHtml } from './html';
 import { sanitizeContentHtml } from './contentSanitizer';
+import { expectExcludes, expectIncludes } from '../../../tests/unit/checks';
 
 describe('picture sources in forum posts', () => {
   it('decodes only caption candidates and respects word boundaries across nested metadata', () => {
@@ -331,10 +332,8 @@ describe('forum content sanitizer media referrer policy', () => {
       'https://www.yaohuo.me/bbs-1540797.html'
     );
 
-    expect(html).toContain('visible before');
-    expect(html).toContain('visible after');
-    expect(html).not.toContain('hidden attribute content');
-    expect(html).not.toContain('hidden display content');
+    expectIncludes(html, 'visible before', 'visible after');
+    expectExcludes(html, 'hidden attribute content', 'hidden display content');
   });
 
   it('keeps long gaps and mixed-case CSS priority suffixes consistent for display, alignment and colors', () => {
@@ -355,9 +354,7 @@ describe('forum content sanitizer media referrer policy', () => {
     );
 
     expect(html).toContain('<th style="text-align: center">A</th>');
-    expect(html).not.toContain('position');
-    expect(html).not.toContain('justify');
-    expect(html).not.toContain('width');
+    expectExcludes(html, 'position', 'justify', 'width');
   });
 
   it('preserves semantic siblings around a pre inside a magic-tab terminal container', () => {

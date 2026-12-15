@@ -2,6 +2,12 @@
 
 面向 Android（无 iOS 目标）。色板、圆角与控件以 `src/ui/theme/tokens.ts`、`src/ui/controls/` 与 `src/ui/navigation/` 为准。
 
+## 样式放在哪里
+
+- 原生视图的固定样式放在模块内的样式文件中，例如 `src/features/topic/styles.ts` 和 `src/features/account/loginStyles.ts`。组件负责选择状态样式，传入测量值、动画值等运行时数据。
+- 主题色、圆角和排版从 `src/ui/theme/tokens.ts` 取值。通用布局和分隔线复用 `src/ui/theme/layout.ts`，底部弹层复用 `src/ui/sheets/styles.ts`。正文和界面各自按用户设置缩放。
+- 编辑器 CSS 写在 `src/ui/composer/editorRuntime.less`，其他 WebView 的 CSS 写在 `src/platform/web/`。用 `_` 开头的 Less 文件存放共享规则，页面按需导入。修改后运行 `npm run build:composer` 生成编辑器文档和网页样式，原生 SVG 预览还需重新构建 Android 应用。
+
 ## 核心原则
 
 - 内容优先：保主题蓝与 Radix 中性色阶，正文/列表用连续实底；禁营销渐变、装饰玻璃卡与多余标语（层级不清改布局而非补文案）。

@@ -1,6 +1,7 @@
 import { authenticatedReadPlan } from '../../helpers/accountSessions';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook, waitFor } from '@testing-library/react-native';
+import { actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 import { focusManager, onlineManager, type InfiniteData } from '@tanstack/react-query';
 import { createQueryTestWrapper } from '../QueryTestWrapper';
 import type {
@@ -16,6 +17,7 @@ import { summarizeCredits } from '@/features/more/nodeSeekCredits';
 import { createAppQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import type { ReadGateway } from '@/sources/readGateway';
 import { fireEvent, render } from '../render';
+import { expectCalledOnce, expectNoCalls } from '../checks';
 
 afterEach(() => {
   focusManager.setFocused(undefined);
@@ -258,8 +260,7 @@ describe('NodeSeek chicken-leg ledger', () => {
     expect(hook.result.current.summary.today.net).toBe(3);
     await hook.rerender({ active: true, userId: '42', sessionEpoch: 0, currency: 'stardust' });
     expect(hook.result.current.summary.today.net).toBe(7);
-    expect(getCoin).toHaveBeenCalledTimes(1);
-    expect(getStar).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ getCoin, getStar });
     expect(hook.getAttendance).not.toHaveBeenCalled();
     getStar.mockResolvedValue({
       source: 'nodeseek',
@@ -485,13 +486,9 @@ describe('NodeSeek chicken-leg ledger', () => {
         hook.result.current.loadMore();
       });
       await waitFor(() => expect(cancellationCompleted).toBe(true));
-      expect(cancel).toHaveBeenCalledTimes(1);
-      expect(getCredits).toHaveBeenCalledTimes(1);
+      expectCalledOnce({ cancel, getCredits });
       expect(hook.result.current.refreshing).toBe(true);
-      await act(async () => {
-        completion.resolve();
-        await Promise.all(refreshes);
-      });
+      await actResolveAndWait(completion, () => Promise.all(refreshes));
       expect(getCredits.mock.calls.map(([options]) => options.page)).toEqual([1, 1]);
       expect(hook.result.current.refreshing).toBe(false);
       await act(async () => hook.result.current.refresh());
@@ -500,9 +497,7 @@ describe('NodeSeek chicken-leg ledger', () => {
       completion.resolve();
       cancel.mockRestore();
       try {
-        await act(async () => {
-          await Promise.allSettled(refreshes);
-        });
+        await actAndWait(() => Promise.allSettled(refreshes));
       } finally {
         try {
           await hook.unmount();
@@ -552,10 +547,7 @@ describe('NodeSeek chicken-leg ledger', () => {
       await hook.rerender({ active: true, userId: '43', sessionEpoch: 1 });
       await waitFor(() => expect(hook.result.current.summary.today.income).toBe(7));
       expect(hook.result.current.refreshing).toBe(true);
-      await act(async () => {
-        completion.resolve();
-        await Promise.all(refreshes);
-      });
+      await actResolveAndWait(completion, () => Promise.all(refreshes));
       expect(hook.result.current.refreshing).toBe(false);
       expect(hook.result.current.summary.today.income).toBe(7);
       expect(
@@ -570,9 +562,7 @@ describe('NodeSeek chicken-leg ledger', () => {
       completion.resolve();
       cancel.mockRestore();
       try {
-        await act(async () => {
-          await Promise.allSettled(refreshes);
-        });
+        await actAndWait(() => Promise.allSettled(refreshes));
       } finally {
         try {
           await hook.unmount();
@@ -597,8 +587,7 @@ describe('NodeSeek chicken-leg ledger', () => {
       return Promise.resolve(page(1, [entry(7)], false, userId));
     });
     const hook = await controller(getCredits, false);
-    expect(getCredits).not.toHaveBeenCalled();
-    expect(hook.getAttendance).not.toHaveBeenCalled();
+    expectNoCalls({ getCredits, getAttendance: hook.getAttendance });
     await hook.rerender({ active: true, userId: '42', sessionEpoch: 0 });
     await waitFor(() => expect(getCredits).toHaveBeenCalledTimes(1));
     await hook.rerender({ active: true, userId: '43', sessionEpoch: 1 });
@@ -654,8 +643,7 @@ describe('NodeSeek stardust ledger', () => {
     await waitFor(() => expect(hook.result.current.summary.today.complete).toBe(true));
     expect(getStar.mock.calls.map(([options]) => options.beforeId)).toEqual([undefined, 100]);
     expect(hook.result.current.summary.today).toMatchObject({ income: 1, expense: 2, net: -1 });
-    expect(getCoin).not.toHaveBeenCalled();
-    expect(hook.getAttendance).not.toHaveBeenCalled();
+    expectNoCalls({ getCoin, getAttendance: hook.getAttendance });
     const view = await render(<NodeSeekCreditsScreen {...hook.result.current} />);
     expect(view.getByText('转账')).toBeTruthy();
     expect(view.queryByText(/签到/)).toBeNull();

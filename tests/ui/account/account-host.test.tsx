@@ -12,19 +12,19 @@ let nodeImageWebViewProps: Partial<WebViewProps> = {};
 let nodeImageWebViewMounts = 0;
 let nodeImageModalProps: Record<string, unknown> = {};
 
-jest.mock('react-native-webview', () => {
-  const React = require('react');
-  const ReactNative = require('react-native');
-  return {
-    WebView: React.forwardRef(function MockWebView(props: WebViewProps, _ref: unknown) {
-      React.useEffect(() => {
-        nodeImageWebViewMounts += 1;
-      }, []);
+jest.mock('react-native-webview', () =>
+  require('../webViewMock').createWebViewMock({
+    forwardProps: false,
+    handle: false,
+    onMount: () => {
+      nodeImageWebViewMounts += 1;
+    },
+    onRender: (props: Partial<WebViewProps>) => {
       nodeImageWebViewProps = props;
-      return React.createElement(ReactNative.View, { testID: 'nodeimage-webview' });
-    })
-  };
-});
+    },
+    testID: 'nodeimage-webview'
+  })
+);
 jest.mock('@/ui/navigation/LoginWebViewModal', () => {
   const React = require('react');
   const ReactNative = require('react-native');
@@ -73,7 +73,6 @@ it('probes a NodeSeek login form already loaded before fill mode changes', async
   expect(injectJavaScript).toHaveBeenCalledTimes(1);
   await view.rerender(<NodeSeekLoginHost {...props} credentialAttempt={1} loginFormMode />);
   expect(injectJavaScript).toHaveBeenCalledTimes(1);
-  await view.unmount();
 });
 
 describe('NodeImage authorization boundary', () => {
@@ -197,7 +196,7 @@ describe('NodeImage authorization boundary', () => {
   it('does not invoke failure callback on onMainFrameLoadStart and forwards real load/renderer errors (#9)', async () => {
     const props = modalProps();
     const { fail: failNodeImageAuth, setLoading: setLoadingNodeImageAuthPage } = props.panel;
-    const view = await render(<NodeImageAuthModal {...props} />);
+    await render(<NodeImageAuthModal {...props} />);
 
     const onMainFrameLoadStart = nodeImageWebViewProps.onMainFrameLoadStart as (event: {
       nativeEvent: { url: string; loading: boolean };
@@ -216,6 +215,5 @@ describe('NodeImage authorization boundary', () => {
 
     await act(() => onRenderProcessGone());
     expect(failNodeImageAuth).toHaveBeenCalledWith('NodeImage 授权页面已停止，请关闭后重试。');
-    await view.unmount();
   });
 });

@@ -16,6 +16,7 @@ import { MAX_BACKUP_JSON_BYTES } from '@/domain/reader/readerBackup';
 import type { ReaderPageRequest } from '@/domain/reader/readerRecordState';
 import { sortNotifications } from '@/features/notifications/notificationPresentation';
 import { advanceNotificationDelivery } from '@/platform/notifications/notificationStore';
+import { informationNotification } from '../../helpers/notificationFixtures';
 
 // The production store, SQL, transactions and serialization run unchanged; only the Expo bridge is replaced.
 const harness = vi.hoisted(() => ({ directory: '', connections: [] as { close(): void }[], calls: 0 }));
@@ -343,16 +344,14 @@ describe('production data stress (host SQLite timings, not Android frame or brid
     async (count) => {
       const items: ForumNotification[] = Array.from({ length: count }, (_, position) => {
         const index = (position * 7919) % count;
-        return {
+        return informationNotification({
           source: 'nodeseek',
           id: String(index),
-          kind: 'reply',
           actor: { name: 'reader' },
           title: `消息 ${index}`,
           createdAt: index % 17 ? date(index % 97) : null,
-          unread: true,
-          target: { type: 'information' }
-        };
+          unread: true
+        });
       });
       const sorted = await measure(`notifications.sort.${count}`, () => sortNotifications(items));
       expect(new Set(sorted.map((item) => item.id)).size).toBe(count);

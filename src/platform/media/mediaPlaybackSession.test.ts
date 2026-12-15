@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { VideoPlayer } from 'expo-video';
 import { MediaPlaybackSession } from './mediaPlaybackSession';
+import { expectCalledOnce, expectNoCalls } from '../../../tests/unit/checks';
 
 vi.mock('./mediaPlaybackDiagnostics', () => ({ recordMediaBudgetTimeout: vi.fn() }));
 
@@ -189,8 +190,7 @@ describe('route media playback', () => {
     const cancel = session.prepare('canceled', 'audio', canceled);
     session.prepare('remaining', 'video', completed);
     vi.advanceTimersByTime(60_000);
-    expect(canceled).not.toHaveBeenCalled();
-    expect(completed).not.toHaveBeenCalled();
+    expectNoCalls({ canceled, completed });
     session.updateGate(true);
     vi.advanceTimersByTime(29_000);
     cancel();
@@ -231,8 +231,7 @@ describe('route media playback', () => {
     session.attach(second.player, 'second', 'audio', { onTimeout: vi.fn() }).afterDispose(secondDone);
     session.dispose();
     session.dispose();
-    expect(firstDone).toHaveBeenCalledTimes(1);
-    expect(secondDone).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ firstDone, secondDone });
     expect([...first.listeners.values()].every((listeners) => !listeners.size)).toBe(true);
     expect(vi.getTimerCount()).toBe(0);
   });

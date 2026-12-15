@@ -7,6 +7,7 @@ import { buildDiscourseLevelProfileFromSummary } from '@/sources/discourse/level
 import { linuxDoConnectHtml } from '../../../tests/fixtures/linuxDoConnectEvidence';
 import { createLinuxDoWebViewFallbackFetcher } from './browserFallback';
 import { getLinuxDoLevelProfile } from './level';
+import { expectNoCalls } from '../../../tests/unit/checks';
 
 const { memoryAsyncStorage } = await vi.hoisted(() => import('../../../tests/helpers/storageMocks'));
 vi.mock('@react-native-async-storage/async-storage', memoryAsyncStorage);
@@ -83,8 +84,7 @@ describe('linux.do level profile', () => {
       CONNECT_HOME,
       expect.objectContaining({ method: 'GET', credentials: 'include', redirect: 'manual' })
     );
-    expect(AsyncStorage.getItem).not.toHaveBeenCalled();
-    expect(AsyncStorage.setItem).not.toHaveBeenCalled();
+    expectNoCalls({ getItem: AsyncStorage.getItem, setItem: AsyncStorage.setItem });
     expect(asyncStorage.__store.get(key)).toBe(stored);
   });
 
@@ -199,8 +199,7 @@ describe('linux.do level profile', () => {
       connectError: expect.stringContaining('请重试等级')
     });
     expect(fetcher).toHaveBeenCalledTimes(2);
-    expect(AsyncStorage.getItem).not.toHaveBeenCalled();
-    expect(AsyncStorage.setItem).not.toHaveBeenCalled();
+    expectNoCalls({ getItem: AsyncStorage.getItem, setItem: AsyncStorage.setItem });
     expect(asyncStorage.__store.get(key)).toBe(stored);
   });
 
@@ -285,8 +284,7 @@ describe('linux.do level profile', () => {
     body.resolve(linuxDoConnectHtml);
 
     await result;
-    expect(AsyncStorage.getItem).not.toHaveBeenCalled();
-    expect(AsyncStorage.setItem).not.toHaveBeenCalled();
+    expectNoCalls({ getItem: AsyncStorage.getItem, setItem: AsyncStorage.setItem });
   });
 
   it.each(['Alice', 'bob'])(
@@ -483,8 +481,7 @@ describe('linux.do level profile', () => {
       'https://linux.do/session/current.json'
     ]);
     if (target === null) {
-      expect(AsyncStorage.getItem).not.toHaveBeenCalled();
-      expect(AsyncStorage.setItem).not.toHaveBeenCalled();
+      expectNoCalls({ getItem: AsyncStorage.getItem, setItem: AsyncStorage.setItem });
       expect(asyncStorage.__store.get('linuxdo-level-snapshot:Alice')).toBe(stored);
     }
   });
@@ -573,8 +570,7 @@ describe('linux.do level profile', () => {
         : Response.json({ user_summary: { trust_level: 1, days_visited: 4 } })
     );
     await getLinuxDoLevelProfile({ fetcher });
-    expect(AsyncStorage.getItem).not.toHaveBeenCalled();
-    expect(AsyncStorage.setItem).not.toHaveBeenCalled();
+    expectNoCalls({ getItem: AsyncStorage.getItem, setItem: AsyncStorage.setItem });
   });
 
   it('rejects an unrelated summary response before creating a zero-progress snapshot', async () => {

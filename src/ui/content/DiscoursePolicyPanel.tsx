@@ -1,20 +1,8 @@
-import { StyleSheet, Text, View } from 'react-native';
+import { Text, View } from 'react-native';
 import type { DiscoursePostPolicy } from '@/domain/forum/discoursePolicy';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { createUiTypography, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
-
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const ui = createUiTypography(settings);
-  return StyleSheet.create({
-    section: { gap: 10, borderTopColor: theme.line, borderTopWidth: StyleSheet.hairlineWidth, paddingVertical: 16 },
-    title: { ...ui.text(theme.ink, 15, 22), fontWeight: '600' },
-    text: ui.text(theme.muted, 13, 20),
-    confirmed: { ...ui.text(theme.primary, 14, 21), fontWeight: '600' },
-    error: ui.text(theme.danger, 13, 20),
-    actions: { alignItems: 'flex-start' }
-  });
-}
+import { createDiscoursePolicyPanelStyles } from './styles';
 
 export function DiscoursePolicyPanel({
   policy,
@@ -31,7 +19,7 @@ export function DiscoursePolicyPanel({
   status?: string;
   onSetAcceptance: (accepted: boolean) => void;
 }) {
-  const { styles } = useReaderThemeStyles(createStyles);
+  const { styles } = useReaderThemeStyles(createDiscoursePolicyPanelStyles);
   return (
     <View style={styles.section} testID={`discourse-policy-${policy.postId}`}>
       <Text style={styles.title} accessibilityRole="header">

@@ -11,10 +11,14 @@ androidComponents.onVariants(androidComponents.selector().all()) { it.compileCon
 
 android {
   namespace = 'com.wz.reader.platform'
+  buildFeatures { buildConfig = true }
   defaultConfig {
     versionCode = 1
     versionName = '1.0.0'
     consumerProguardFiles('consumer-rules.pro')
+    def css = new groovy.json.JsonSlurper().parse(file('../../../src/platform/web/styles.generated.json')).svgPoster
+    if (!css) throw new GradleException('Run npm run build:composer to generate SVG poster styles')
+    buildConfigField 'String', 'SVG_POSTER_CSS', groovy.json.JsonOutput.toJson(css)
   }
   testOptions {
     unitTests.returnDefaultValues = true

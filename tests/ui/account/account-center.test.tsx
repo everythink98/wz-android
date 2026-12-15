@@ -1,4 +1,10 @@
-import { projectTestAccountSessions, testAccountUser } from '../../helpers/accountSessions';
+import {
+  createTestSiteSession,
+  createLoggedInSession,
+  projectTestAccountSessions,
+  testAccountUser,
+  createSiteSessionStates
+} from '../../helpers/accountSessions';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { act, fireEvent, render, waitFor, within } from '../render';
 import { Alert, DeviceEventEmitter, Platform, StyleSheet, Text } from 'react-native';
@@ -7,22 +13,10 @@ import { CredentialVaultError, emptyCredentialSummaries } from '@/platform/stora
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { AccountCenterPanel } from '@/features/more/components/AccountCenterPanel';
 import type { AccountCenterCommand } from '@/domain/session/accountCenter';
-import { createSiteSessionStates } from '@/domain/session/siteSessionState';
 import { createTheme, resolveReaderStyleSettings } from '@/ui/theme/tokens';
 import { createMoreScreenStyles } from '@/features/more/styles';
-
-jest.mock('lucide-react-native', () => ({
-  ChevronDown: () => null,
-  ChevronRight: () => null,
-  ChevronUp: () => null,
-  KeyRound: () => null,
-  LogIn: () => null,
-  LogOut: () => null,
-  RefreshCw: () => null,
-  Settings2: () => null,
-  X: () => null,
-  User: () => null
-}));
+import { expectNoTexts, expectTexts } from '../checks';
+import { testForumUser } from '../../helpers/topicFixtures';
 
 const readerData = createEmptyReaderData();
 const theme = createTheme(readerData.settings);
@@ -78,14 +72,10 @@ describe('Account center user authentication', () => {
         await fireEvent.press(view.getByLabelText('保存'));
         await waitFor(() => expect(onCommand).toHaveBeenCalledTimes(index + 1));
       }
-      await act(async () => {
-        previous.resolve();
-      });
+      await act(async () => previous.resolve());
       expect(view.getByLabelText('保存中').props.accessibilityState.disabled).toBe(true);
       expect(view.getByLabelText('NodeSeek 登录账号').props.value).toBe('new-account');
-      await act(async () => {
-        current.resolve();
-      });
+      await act(async () => current.resolve());
       expect(view.queryByLabelText('NodeSeek 登录账号')).toBeNull();
     } finally {
       previous.resolve();
@@ -101,24 +91,20 @@ describe('Account center user authentication', () => {
       .mockResolvedValue(undefined);
     const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
     const view = await render(<AccountCenterPanel {...panelProps(onCommand)} />);
-    try {
-      await fireEvent.press(view.getByLabelText('站点设置'));
-      await fireEvent.press(view.getByText('设置'));
-      await fireEvent.changeText(view.getByLabelText('NodeSeek 登录账号'), 'local-account');
-      await fireEvent.changeText(view.getByLabelText('NodeSeek 登录密码'), 'local-password');
-      await fireEvent.press(view.getByLabelText('保存'));
-      await waitFor(() => expect(alert).toHaveBeenCalled());
-      const proceed = alert.mock.calls.at(-1)?.[2]?.find((button) => button.text === '继续保存')?.onPress;
-      expect(proceed).toBeDefined();
-      await fireEvent.press(view.getByLabelText('取消'));
-      await act(async () => {
-        proceed?.();
-        await new Promise<void>((resolve) => setTimeout(resolve, 20));
-      });
-      expect(onCommand).toHaveBeenCalledTimes(1);
-    } finally {
-      await view.unmount();
-    }
+    await fireEvent.press(view.getByLabelText('站点设置'));
+    await fireEvent.press(view.getByText('设置'));
+    await fireEvent.changeText(view.getByLabelText('NodeSeek 登录账号'), 'local-account');
+    await fireEvent.changeText(view.getByLabelText('NodeSeek 登录密码'), 'local-password');
+    await fireEvent.press(view.getByLabelText('保存'));
+    await waitFor(() => expect(alert).toHaveBeenCalled());
+    const proceed = alert.mock.calls.at(-1)?.[2]?.find((button) => button.text === '继续保存')?.onPress;
+    expect(proceed).toBeDefined();
+    await fireEvent.press(view.getByLabelText('取消'));
+    await act(async () => {
+      proceed?.();
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    });
+    expect(onCommand).toHaveBeenCalledTimes(1);
   });
 
   it.each(['success', 'failure'] as const)(
@@ -260,13 +246,7 @@ describe('Account center user authentication', () => {
     const accountSessions = (id: string) =>
       projectTestAccountSessions(
         createSiteSessionStates({
-          nodeseek: {
-            site: 'nodeseek',
-            status: 'logged-in',
-            cookieSummary: [],
-            isVerifying: false,
-            currentUser: { ...testAccountUser('nodeseek'), id }
-          }
+          nodeseek: createLoggedInSession('nodeseek', { currentUser: { ...testAccountUser('nodeseek'), id } })
         })
       );
     const panel = (id: string, selectedSite: (typeof allSessionSources)[number] = 'nodeseek') => (
@@ -417,8 +397,7 @@ describe('Account center user authentication', () => {
     const onCommand = jest.fn(async (_command: AccountCenterCommand) => undefined);
     const view = await render(<AccountCenterPanel {...panelProps(onCommand)} enabledSessionSources={[]} />);
 
-    expect(view.getByText('尚未启用账号站点')).toBeTruthy();
-    expect(view.getByText('请在“内容源”面板启用支持账号的站点。')).toBeTruthy();
+    expectTexts(view, '尚未启用账号站点', '请在“内容源”面板启用支持账号的站点。');
     expect(view.queryAllByRole('tab')).toHaveLength(0);
     expect(view.queryByLabelText('刷新账号')).toBeNull();
     expect(onCommand).not.toHaveBeenCalled();
@@ -426,36 +405,16 @@ describe('Account center user authentication', () => {
 
   it('routes each site status to the matching account action', async () => {
     const currentUser = {
-      source: 'nodeseek' as const,
-      id: '42',
-      username: 'alice',
+      ...testForumUser('nodeseek', '42', 'alice'),
       displayName: 'Alice',
       levelLabel: 'Lv2',
-      url: 'https://www.nodeseek.com/space/42',
       topics: []
     };
     const mixedSessions = projectTestAccountSessions(
       createSiteSessionStates({
-        nodeseek: {
-          site: 'nodeseek',
-          status: 'logged-in',
-          cookieSummary: ['session'],
-          currentUser,
-          isVerifying: false
-        },
-        linuxdo: {
-          site: 'linuxdo',
-          status: 'verification-required',
-          cookieSummary: [],
-          isVerifying: false,
-          lastError: '需要完成验证'
-        },
-        yaohuo: {
-          site: 'yaohuo',
-          status: 'expired',
-          cookieSummary: ['sid'],
-          isVerifying: false
-        }
+        nodeseek: createLoggedInSession('nodeseek', { cookieSummary: ['session'], currentUser }),
+        linuxdo: createTestSiteSession('linuxdo', { status: 'verification-required', lastError: '需要完成验证' }),
+        yaohuo: createTestSiteSession('yaohuo', { status: 'expired', cookieSummary: ['sid'] })
       })
     );
     const credentials = emptyCredentialSummaries();
@@ -473,8 +432,7 @@ describe('Account center user authentication', () => {
     expect(view.getByText('待处理 2 · 已登录 1/3')).toBeTruthy();
     expect(view.getAllByText('Alice')).toHaveLength(1);
     expect(view.getByText('已登录 · Lv2')).toBeTruthy();
-    expect(view.queryByText('站点')).toBeNull();
-    expect(view.queryByText('刷新账号')).toBeNull();
+    expectNoTexts(view, '站点', '刷新账号');
     expect(view.getByLabelText('刷新账号')).toBeTruthy();
     const identityStyle = StyleSheet.flatten(view.getByLabelText('查看主页').props.style);
     expect(identityStyle.paddingTop).toBe(identityStyle.paddingBottom);
@@ -508,13 +466,7 @@ describe('Account center user authentication', () => {
   it('keeps account checks, manual login, explicit fill and pending logout distinct inside site settings', async () => {
     const signedIn = projectTestAccountSessions(
       createSiteSessionStates({
-        linuxdo: {
-          site: 'linuxdo',
-          status: 'logged-in',
-          currentUser: testAccountUser('linuxdo'),
-          cookieSummary: [],
-          isVerifying: false
-        }
+        linuxdo: createLoggedInSession('linuxdo')
       })
     );
     const credentials = emptyCredentialSummaries();
@@ -582,13 +534,13 @@ describe('Account center user authentication', () => {
     await fireEvent.changeText(view.getByLabelText('NodeSeek 登录密码'), 'local-password');
     await fireEvent.press(view.getByLabelText('保存'));
 
-    await waitFor(() => {
+    await waitFor(() =>
       expect(alert).toHaveBeenCalledWith(
         '无法使用用户身份认证',
         '继续后将使用 Android 本机加密保存，但填入时不会再次进行用户身份认证。',
         expect.any(Array)
-      );
-    });
+      )
+    );
 
     const buttons = alert.mock.calls[0]?.[2];
     buttons?.find((button) => button.text === '取消')?.onPress?.();
@@ -598,15 +550,15 @@ describe('Account center user authentication', () => {
       buttons?.find((button) => button.text === '继续保存')?.onPress?.();
       await new Promise((resolve) => setTimeout(resolve, 20));
     });
-    await waitFor(() => {
+    await waitFor(() =>
       expect(onCommand).toHaveBeenCalledWith({
         type: 'save-credential',
         site: 'nodeseek',
         account: 'local-account',
         password: 'local-password',
         allowUnprotected: true
-      });
-    });
+      })
+    );
   });
 
   it('disables account refresh while a status refresh is already running', async () => {
@@ -647,8 +599,6 @@ describe('Account center user authentication', () => {
       buttons?.find((button) => button.text === '删除')?.onPress?.();
       await Promise.resolve();
     });
-    await waitFor(() => {
-      expect(onCommand).toHaveBeenCalledWith({ type: 'delete-credential', site: 'nodeseek' });
-    });
+    await waitFor(() => expect(onCommand).toHaveBeenCalledWith({ type: 'delete-credential', site: 'nodeseek' }));
   });
 });

@@ -141,6 +141,47 @@ export class TopicMerge {
   }
 }
 
+// Query pages are immutable. Replacing or prepending any page invalidates the ordered index.
+export function createTopicPageProjection(retainFirstPage = false) {
+  let previous: readonly (readonly Topic[])[] = [];
+  let merged: TopicMerge | undefined;
+  return (pages: readonly (readonly Topic[])[]) => {
+    if (!merged || !previous.length || !previous.every((page, i) => page === pages[i])) {
+      merged = new TopicMerge(retainFirstPage ? pages[0] : undefined, pages);
+    } else {
+      for (let i = previous.length; i < pages.length; i++) merged.append(pages[i]!);
+    }
+    previous = pages;
+    // Never expose the mutable index array to a previously committed render.
+    return merged.items.slice();
+  };
+}
+
+export function createUniquePageProjection<Item>(key: (item: Item) => number | string) {
+  let previous: readonly (readonly Item[])[] = [];
+  let items: Item[] = [];
+  const seen = new Set<string | number>();
+  return (pages: readonly (readonly Item[])[]) => {
+    if (!previous.every((page, i) => page === pages[i])) {
+      previous = [];
+      items = [];
+      seen.clear();
+    }
+    const result = items.slice();
+    for (let i = previous.length; i < pages.length; i++) {
+      for (const item of pages[i]!) {
+        const id = key(item);
+        if (seen.has(id)) continue;
+        seen.add(id);
+        result.push(item);
+      }
+    }
+    previous = pages;
+    items = result;
+    return result;
+  };
+}
+
 export function mergeTopics(current: readonly Topic[], incoming: readonly Topic[]) {
   return new TopicMerge(current, [incoming]).items;
 }

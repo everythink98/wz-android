@@ -14,19 +14,14 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
-import com.facebook.react.bridge.BridgeReactContext
 import expo.modules.documentpicker.DocumentPickerCopyLimits
 import expo.modules.documentpicker.DocumentPickerFileSizeOverride
 import expo.modules.documentpicker.DocumentPickerModule
 import expo.modules.documentpicker.DocumentPickerOptions
 import expo.modules.documentpicker.DocumentPickerResult
-import expo.modules.kotlin.AppContext
-import expo.modules.kotlin.ModuleHolder
-import expo.modules.kotlin.ModulesProvider
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.events.EventName
 import expo.modules.kotlin.events.OnActivityResultPayload
-import expo.modules.kotlin.modules.Module
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
@@ -53,7 +48,6 @@ import org.robolectric.annotation.LooperMode
 import org.robolectric.shadows.ShadowContentResolver
 import java.io.File
 import java.io.IOException
-import java.lang.ref.WeakReference
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -62,31 +56,19 @@ import java.util.concurrent.TimeUnit
 @Config(sdk = [35], manifest = Config.NONE)
 @LooperMode(LooperMode.Mode.PAUSED)
 class DocumentPickerThreadingTest {
-    private lateinit var appContext: AppContext
-    private lateinit var holder: ModuleHolder<DocumentPickerModule>
+    private lateinit var harness: ExpoModuleTestHarness<DocumentPickerModule>
     private lateinit var provider: PickerDocumentProvider
     private lateinit var activity: Activity
-    private lateinit var reactContext: BridgeReactContext
     private var lastCode = 0
     private lateinit var lastIntent: Intent
+    private val appContext get() = harness.appContext
+    private val holder get() = harness.holder
+    private val reactContext get() = harness.reactContext
 
     @Before
     fun setUp() {
         activity = Robolectric.buildActivity(Activity::class.java).setup().get()
-        reactContext = object : BridgeReactContext(RuntimeEnvironment.getApplication()) {
-            override fun getCurrentActivity(): Activity = activity
-        }
-        appContext = AppContext(
-            object : ModulesProvider {
-                override fun getModulesMap(): Map<Class<out Module>, String?> = emptyMap()
-            },
-            expo.modules.core.ModuleRegistry(emptyList(), emptyList()),
-            WeakReference(reactContext)
-        )
-        val module = DocumentPickerModule()
-        appContext.registry.register(module, null)
-        holder = requireNotNull(appContext.registry.getModuleHolder(module))
-        appContext.onCreate()
+        harness = ExpoModuleTestHarness(DocumentPickerModule()) { activity }
         provider = PickerDocumentProvider().apply {
             attachInfo(RuntimeEnvironment.getApplication(), ProviderInfo().apply { authority = AUTHORITY })
         }
@@ -96,14 +78,8 @@ class DocumentPickerThreadingTest {
     @After
     fun tearDown() {
         if (::provider.isInitialized) provider.release.countDown()
-        if (::appContext.isInitialized) {
-            // Expo's Kotlin-internal lifecycle entry is name-mangled between build variants.
-            AppContext::class.java.declaredMethods.single {
-                it.name.startsWith("onDestroy") && it.parameterCount == 0
-            }.apply { isAccessible = true }.invoke(appContext)
-        }
-        shadowOf(Looper.getMainLooper()).idle()
-        if (::activity.isInitialized) activity.finish()
+        if (::harness.isInitialized) harness.tearDown()
+        else if (::activity.isInitialized) activity.finish()
     }
 
     @Test
@@ -467,7 +443,7 @@ class DocumentPickerThreadingTest {
     }
 
     private fun result(intent: Intent?, code: Int = Activity.RESULT_OK, requestCode: Int = lastCode) {
-        holder.post(EventName.ON_ACTIVITY_RESULT, activity, OnActivityResultPayload(requestCode, code, intent))
+        harness.deliverActivityResult(requestCode, code, intent)
     }
 
     private fun awaitSettlement(promise: RecordingPromise) {

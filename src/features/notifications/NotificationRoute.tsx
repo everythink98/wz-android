@@ -31,11 +31,10 @@ import { resumeExactQuery } from '@/platform/query/useFirstPageInfiniteQuery';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import { useNotificationMarkAll } from './useNotificationMarkAll';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
-import { sortNotifications } from './notificationPresentation';
+import { createNotificationPageProjection } from './notificationPresentation';
 import {
   commitNotificationSourceRetry,
   findNotificationSourceRetryTarget,
-  notificationItemKey,
   notificationPageFeedback,
   previousAggregateSourcePage,
   resolveNotificationNextPage,
@@ -572,13 +571,8 @@ export function NotificationsRoute({
     if (!isFocused) cancelInactiveQueries();
   }, [cancelInactiveQueries, isFocused]);
   useEffect(() => cancelInactiveQueries, [cancelInactiveQueries]);
-  const items = useMemo(() => {
-    const unique = new Map<string, ForumNotification>();
-    listQuery.data?.pages.forEach((page) => {
-      page.items.forEach((item) => unique.set(notificationItemKey(item), item));
-    });
-    return sortNotifications(unique.values());
-  }, [listQuery.data]);
+  const [projectPages] = useState(createNotificationPageProjection);
+  const items = useMemo(() => projectPages(listQuery.data?.pages ?? []), [listQuery.data?.pages, projectPages]);
   const fetchNextPage = listQuery.fetchNextPage;
   const hasNextPage = listQuery.hasNextPage;
   const isFetchingNextPage = listQuery.isFetchingNextPage;

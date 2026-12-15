@@ -11,15 +11,13 @@ import {
   cancelRequestTimeoutForFallback,
   fetchWithTimeout,
   RequestCanceledError,
-  RequestTimeoutError
-} from './request';
-import {
-  sendUploadViaXhr,
+  RequestTimeoutError,
   UPLOAD_SINGLE_SHOT_HEADER,
   uploadTransportFromInit,
   withUploadTransport,
   type UploadProgressEvent
-} from './uploadTransport';
+} from './request';
+import { sendUploadViaXhr } from './uploadTransport';
 
 describe('upload transport XHR state machine', () => {
   beforeEach(() => {

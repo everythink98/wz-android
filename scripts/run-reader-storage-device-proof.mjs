@@ -1,12 +1,12 @@
-import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
+import { projectRootFromScript } from './adb-runtime.mjs';
 import { installDeviceApk } from './device-apk-install.mjs';
 import { buildDeviceProof } from './device-proof-build.mjs';
+import { pollDeviceProofReceipt, readAndroidSdkVersion } from './device-proof-runtime.mjs';
 import { proofDeviceForSerial } from './review-proof-checkpoint.mjs';
 import { resolveNewScratchOutput } from './scratch-output.mjs';
 
@@ -23,7 +23,7 @@ const { values } = parseArgs({
 });
 const { serial } = values;
 if (!serial || !values.output) throw new Error('--serial and --output are required');
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const root = projectRootFromScript(import.meta.url);
 const output = resolveNewScratchOutput(
   path.join(root, '.codex-tmp'),
   values.output,
@@ -34,13 +34,7 @@ if ([values['journal-only'], values['sidecar-only'], values['seed-only']].filter
   throw new Error('Choose --journal-only, --sidecar-only or --seed-only');
 if (values['seed-only'] && !['ordinary', 'supported', 'large', 'overbytes'].includes(values['seed-only']))
   throw new Error('Unsupported fixture profile');
-const api = Number(
-  execFileSync('adb', ['-s', serial, 'shell', 'getprop', 'ro.build.version.sdk'], {
-    encoding: 'utf8',
-    timeout: 60000,
-    stdio: ['ignore', 'pipe', 'pipe']
-  }).trim()
-);
+const api = readAndroidSdkVersion(serial, { timeout: 60000 });
 const device = proofDeviceForSerial(serial, api);
 const { adb, package: pkg } = device;
 const before = device.identity();
@@ -96,15 +90,17 @@ async function launch(mode, profile, checkpoint = 'passed') {
     '-d',
     `wzreaderproofv2://${mode}/${profile}/${token}`
   );
-  const deadline = Date.now() + 180000;
   const pid = await initialReaderPid();
   if (!/^[1-9]\d*$/u.test(pid)) throw new Error(`Expected one live Reader process for ${mode}/${profile}`);
-  while (Date.now() < deadline) {
-    let receipt;
-    try {
-      receipt = JSON.parse(adb('shell', 'run-as', pkg, 'cat', 'cache/reader-storage-proof.json'));
-    } catch {}
-    if (receipt?.token === token) {
+  return pollDeviceProofReceipt(
+    adb,
+    pkg,
+    'cache/reader-storage-proof.json',
+    token,
+    180000,
+    receiptPollMs,
+    `Proof ${mode}/${profile} timed out`,
+    (receipt) => {
       if (receipt.mode !== mode || receipt.profile !== profile)
         throw new Error(`Receipt does not belong to ${mode}/${profile}`);
       if (!/^[a-f0-9]{32}$/u.test(receipt.buildId) || (expectedBuildId && receipt.buildId !== expectedBuildId))
@@ -142,9 +138,7 @@ async function launch(mode, profile, checkpoint = 'passed') {
       console.log(`${context.api} ${mode}/${profile}: ${checkpoint} (${Math.round(receipt.elapsedMs)} ms), PID ${pid}`);
       return receipt;
     }
-    await delay(receiptPollMs);
-  }
-  throw new Error(`Proof ${mode}/${profile} timed out`);
+  );
 }
 if (values['journal-only']) {
   await launch('poll-journal-exercise', 'ordinary');

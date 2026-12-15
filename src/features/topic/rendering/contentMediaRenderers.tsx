@@ -1,13 +1,13 @@
 import { ActivityIndicator } from 'react-native-paper';
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
+import { Pressable, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 import { WebView } from 'react-native-webview';
 import type { CustomBlockRenderer } from 'react-native-render-html';
 import type { ReaderSettings } from '@/domain/reader/readerData';
 import { imageRequestHeadersForUrl } from '@/platform/media/imageRequestSource';
 import { inlineForumImageDisplaySize } from '@/platform/media/inlineMedia';
 import { nsEmbedFromUrl, shouldAllowBilibiliWebViewNavigation } from '@/domain/forum/videoEmbeds';
-import { readerRadii, type ReaderTheme } from '@/ui/theme/tokens';
+import { type ReaderTheme } from '@/ui/theme/tokens';
 import type { HtmlRenderers } from './types';
 import {
   videoStickerBrowserHtml,
@@ -30,6 +30,7 @@ import {
   type MediaReferrerContext,
   type MediaReferrerPolicy
 } from '@/domain/forum/mediaReferrer';
+import { embedStyles } from './mediaStyles';
 
 function isVideoStickerUrl(url: string) {
   return /\.(?:webm|mp4|mov)(?:[?#].*)?$/i.test(url);
@@ -207,7 +208,7 @@ function ForumVideoStickerBrowser({
           nodeSeekMediaUserAgent={nodeSeekUserAgent}
           referrerPolicy={referrerPolicy}
           src={fallbackSrc}
-          style={embedStyles.stickerVideoFallback}
+          style={embedStyles.stickerVideoFill}
         />
       ) : null}
       {document ? (
@@ -221,95 +222,6 @@ function ForumVideoStickerBrowser({
     </View>
   );
 }
-
-const embedStyles = StyleSheet.create({
-  stickerVideoFrame: {
-    overflow: 'hidden'
-  },
-  inlineVideoSticker: {
-    backgroundColor: 'transparent',
-    marginHorizontal: 2
-  },
-  stickerVideoFill: {
-    ...StyleSheet.absoluteFill
-  },
-  stickerVideoFallback: {
-    ...StyleSheet.absoluteFill
-  },
-  stickerVideoLoading: {
-    ...StyleSheet.absoluteFill,
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  transparentWebView: {
-    backgroundColor: 'transparent'
-  },
-  linkCard: {
-    alignSelf: 'stretch',
-    borderRadius: readerRadii.content,
-    borderWidth: StyleSheet.hairlineWidth,
-    marginBottom: 12,
-    marginTop: 8,
-    overflow: 'hidden',
-    padding: 10
-  },
-  linkCardHeader: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    marginBottom: 8
-  },
-  linkCardIcon: {
-    height: 18,
-    marginRight: 7,
-    width: 18
-  },
-  linkCardSite: {
-    flex: 1,
-    fontSize: 13,
-    fontWeight: '600'
-  },
-  linkCardBody: {
-    flexDirection: 'row'
-  },
-  linkCardThumbnail: {
-    borderRadius: readerRadii.badge,
-    height: 58,
-    marginRight: 10,
-    width: 92
-  },
-  linkCardText: {
-    flex: 1,
-    minWidth: 0
-  },
-  linkCardTitle: {
-    fontSize: 16,
-    fontWeight: '700',
-    lineHeight: 22
-  },
-  linkCardDescription: {
-    fontSize: 14,
-    lineHeight: 21,
-    marginTop: 6
-  },
-  videoFrame: {
-    alignSelf: 'stretch',
-    aspectRatio: 16 / 9,
-    borderRadius: readerRadii.content,
-    borderWidth: StyleSheet.hairlineWidth,
-    marginBottom: 12,
-    marginTop: 8,
-    overflow: 'hidden'
-  },
-  webView: {
-    flex: 1
-  },
-  blockedWebView: {
-    alignItems: 'center',
-    flex: 1,
-    justifyContent: 'center',
-    padding: 12
-  }
-});
 
 export function createIframeRenderer({
   htmlRendererStyles,

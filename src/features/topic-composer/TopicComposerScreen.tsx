@@ -1,3 +1,4 @@
+import { actionTarget } from '@/ui/theme/layout';
 import {
   useComposerKeyboardSource,
   type KeyboardSource,
@@ -649,7 +650,7 @@ export function TopicComposerScreen({
                 backdrop={<NavigationGlass accent={!submitDisabled || c.busy} sampleBackdrop={false} />}
                 minWidth={c.editing ? 84 : 68}
                 label={c.editing ? '保存修改' : '发布'}
-                style={{ minHeight: 48, justifyContent: 'center' }}
+                style={actionTarget}
                 loading={c.busy}
                 variant="primary"
                 disabled={submitDisabled}
@@ -714,7 +715,7 @@ export function TopicComposerScreen({
                   >
                     <ScrollView
                       overScrollMode="never"
-                      style={[styles.metaViewport, metadataCollapsed && { maxHeight: 0 }]}
+                      style={[styles.metaViewport, metadataCollapsed && styles.metaCollapsed]}
                       accessibilityElementsHidden={metadataCollapsed}
                       importantForAccessibility={metadataCollapsed ? 'no-hide-descendants' : 'auto'}
                       contentContainerStyle={[styles.meta, draft.source === 'yaohuo' && styles.yaohuoMeta]}

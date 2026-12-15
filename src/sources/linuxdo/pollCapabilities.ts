@@ -3,10 +3,10 @@ import { isRecord } from '@/domain/forum/html';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import { withBrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import { fetchWithTimeout, type Fetcher } from '@/platform/network/request';
-import { isCloudflareChallengeResponse, LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { acceptForumReadResponse, rejectForumReadResponse } from '@/sources/forumSourceReadAttempt';
-import { linuxDoPreloadedData, parseLinuxDoRecord } from './preloadedData';
-import { LINUXDO_BASE_URL, linuxDoRequestError } from './protocol';
+import { parseLinuxDoRecord } from './preloadedData';
+import { parseLinuxDoBootSettingsResponse } from './interactionConfig';
+import { LINUXDO_BASE_URL } from './protocol';
 import { runLinuxDoAction } from './actionClient';
 
 export function linuxDoUploadExtensions(value: unknown) {
@@ -134,24 +134,12 @@ export async function loadLinuxDoComposerRules(
       { fetcher, signal }
     );
     assertLinuxDoRuleResponseOrigin(response, { allowEmpty: true });
-    const html = await response.text();
-    const preload = linuxDoPreloadedData(html);
-    const settings = parseLinuxDoRecord(preload.siteSettings ?? preload.site_settings);
-    if (
-      isCloudflareChallengeResponse(response) ||
-      (!Object.keys(settings).length &&
-        isCloudflareChallengeResponse({
-          status: response.status,
-          headers: response.headers,
-          bodyText: html
-        }))
-    ) {
+    let settings: Record<string, unknown>;
+    try {
+      settings = await parseLinuxDoBootSettingsResponse(response, 'linux.do 发帖规则读取失败');
+    } catch (error) {
       rejectForumReadResponse(response);
-      throw new LinuxDoCloudflareError(response);
-    }
-    if (!response.ok) {
-      rejectForumReadResponse(response);
-      throw linuxDoRequestError(`linux.do 发帖规则读取失败：HTTP ${response.status}`, response.status);
+      throw error;
     }
     assertLinuxDoRuleResponseOrigin(response, { allowEmpty: false });
     return {

@@ -19,6 +19,7 @@ const FORUM_USER_MENTION_CLASS = 'forum-user-mention';
 const USER_MENTION_PATTERN = new RegExp(`\\b${FORUM_USER_MENTION_CLASS}\\b`);
 const REPLY_MENTION_CLASS = 'forum-mention-link';
 const REPLY_FLOOR_CLASS = 'forum-floor-link';
+const V2EX_REPLY_REFERENCE_PATTERN = /(?:@([A-Za-z0-9_-]{1,32})(\s+))?(#\s*(\d+))(?![\w]|\.\d)/g;
 
 function withMentionClass(attributes: string) {
   if (USER_MENTION_PATTERN.test(attributes)) return attributes;
@@ -137,9 +138,8 @@ export function markV2exReplyReferenceNodes(root: HTMLElement, topicId?: string)
         continue;
       }
       const firstContentIndex = previousMention ? text.search(/\S/) : -1;
-      const pattern = /(?:@([A-Za-z0-9_-]{1,32})(\s+))?(#\s*(\d+))(?![\w]|\.\d)/g;
       let offset = 0;
-      for (const match of text.matchAll(pattern)) {
+      for (const match of text.matchAll(V2EX_REPLY_REFERENCE_PATTERN)) {
         const index = match.index!;
         const username = match[1] || (index === firstContentIndex ? previousMention : undefined);
         const floor = Number(match[4]);

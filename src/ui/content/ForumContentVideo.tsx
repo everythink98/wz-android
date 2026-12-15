@@ -22,13 +22,13 @@ import {
   useReadNetworkRuntimeSnapshot,
   type ReadNetworkRuntimeSnapshot
 } from '@/platform/network/readNetworkRuntime';
-import { readerRadii, type ReaderTheme } from '@/ui/theme/tokens';
+import { type ReaderTheme } from '@/ui/theme/tokens';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { DEFAULT_VIDEO_ASPECT_RATIO, videoStyles as styles } from './styles';
 
 const VIDEO_TIME_UPDATE_INTERVAL_SECONDS = 1;
 const VIDEO_BUTTON_OPTIONS = { showSettings: true, showBottomBar: true };
 const VIDEO_FULLSCREEN_OPTIONS = { enable: true };
-const DEFAULT_VIDEO_ASPECT_RATIO = 16 / 9;
 const MIN_VIDEO_ASPECT_RATIO = 1 / 2;
 
 function videoAspectRatio(size: { height?: number; width?: number } | null | undefined) {
@@ -514,23 +514,3 @@ function BoundVideoPlayer({
     />
   );
 }
-
-const styles = StyleSheet.create({
-  frame: {
-    alignSelf: 'stretch',
-    aspectRatio: DEFAULT_VIDEO_ASPECT_RATIO,
-    borderRadius: readerRadii.content,
-    borderWidth: StyleSheet.hairlineWidth,
-    marginBottom: 12,
-    marginTop: 8,
-    overflow: 'hidden'
-  },
-  video: {
-    flex: 1
-  },
-  videoState: {
-    ...StyleSheet.absoluteFill,
-    alignItems: 'center',
-    justifyContent: 'center'
-  }
-});

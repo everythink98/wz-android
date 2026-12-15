@@ -48,7 +48,7 @@ export function ReaderStyleProvider({ children, value }: { children: ReactNode; 
       fonts,
       colors: {
         ...base.colors,
-        primary: theme.dark ? theme.primary : theme.primaryStrong,
+        primary: theme.accent,
         onPrimary: theme.onPrimary,
         secondaryContainer: theme.primarySoft,
         onSecondaryContainer: theme.ink,

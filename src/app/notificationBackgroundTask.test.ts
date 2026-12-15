@@ -10,9 +10,9 @@ import {
   clearNotificationSourceForContentDisable,
   defaultNotificationState,
   loadNotificationState,
-  NOTIFICATION_STORAGE_KEY,
-  saveNotificationState
+  NOTIFICATION_STORAGE_KEY
 } from '@/platform/notifications/notificationStore';
+import { saveNotificationState } from '../../tests/helpers/notificationState';
 import type {
   NotificationWorkerDependencies,
   runNotificationBackgroundWorker
@@ -35,14 +35,9 @@ const mocks = vi.hoisted(() => ({
   runWorker: vi.fn<typeof runNotificationBackgroundWorker>()
 }));
 
-vi.mock('@react-native-async-storage/async-storage', () => ({
-  default: {
-    getItem: vi.fn(async (key: string) => mocks.storage.get(key) ?? null),
-    setItem: vi.fn(async (key: string, value: string) => {
-      mocks.storage.set(key, value);
-    })
-  }
-}));
+vi.mock('@react-native-async-storage/async-storage', async () =>
+  (await import('../../tests/helpers/storageMocks')).createMemoryAsyncStorage(mocks.storage)
+);
 vi.mock('expo-background-task', () => ({
   BackgroundTaskResult: { Failed: 'failed', Success: 'success' }
 }));
@@ -85,6 +80,9 @@ vi.mock('@/platform/storage/readerDataStore', () => ({
 }));
 
 import './notificationBackgroundTask';
+import { informationNotification, completeNotificationPage } from '../../tests/helpers/notificationFixtures';
+import { expectNoCalls } from '../../tests/unit/checks';
+import { testAccountSnapshot } from '../../tests/helpers/accountSessions';
 
 beforeEach(() => {
   mocks.storage.clear();
@@ -175,8 +173,7 @@ describe('notification background task content-source allowlist', () => {
       await task;
       vi.useRealTimers();
     }
-    expect(mocks.listPage).not.toHaveBeenCalled();
-    expect(mocks.presentDigest).not.toHaveBeenCalled();
+    expectNoCalls({ listPage: mocks.listPage, presentDigest: mocks.presentDigest });
   });
 
   it('records task-entry failure before the worker starts', async () => {
@@ -254,23 +251,17 @@ async function prepareBackgroundDelivery(source: NotificationSource) {
   };
   await saveNotificationState(state);
   mocks.probeAccess.mockResolvedValue({ identityKey: `${source}:7`, userId: '7' });
-  mocks.listPage.mockResolvedValue({
-    quality: 'complete',
-    hasMore: false,
-    cursor: null,
-    items: [
-      {
+  mocks.listPage.mockResolvedValue(
+    completeNotificationPage([
+      informationNotification({
         source,
         id: 'new-reply',
-        kind: 'reply',
         actor: { name: 'fixture-actor' },
         title: 'fixture-reply',
-        createdAt: null,
-        unread: true,
-        target: { type: 'information' }
-      }
-    ]
-  });
+        unread: true
+      })
+    ])
+  );
   return snapshot;
 }
 
@@ -285,8 +276,7 @@ describe('notification background task account handoff', () => {
     });
     try {
       await expect(mocks.task?.()).resolves.toBe('success');
-      expect(mocks.probeAccess).not.toHaveBeenCalled();
-      expect(mocks.listPage).not.toHaveBeenCalled();
+      expectNoCalls({ probeAccess: mocks.probeAccess, listPage: mocks.listPage });
       expect((await loadNotificationState()).sources.nodeseek.deliveredIds).toEqual(['previous']);
     } finally {
       release.resolve();
@@ -327,8 +317,7 @@ describe('notification background task account handoff', () => {
         return { identityKey: `${source}:7`, userId: '7' };
       });
       await expect(mocks.task?.()).resolves.toBe('success');
-      expect(mocks.listPage).not.toHaveBeenCalled();
-      expect(mocks.presentDigest).not.toHaveBeenCalled();
+      expectNoCalls({ listPage: mocks.listPage, presentDigest: mocks.presentDigest });
       expect((await loadNotificationState()).sources[source]).toEqual(previous);
 
       await saveAccountSessionSnapshot(snapshot, () => true);
@@ -348,13 +337,7 @@ describe('notification background task account handoff', () => {
       const accountKey = `account-session.v1.${source}`;
       if (state === 'missing') mocks.storage.delete(accountKey);
       if (state === 'anonymous') {
-        await saveAccountSessionSnapshot({
-          site: source,
-          status: 'anonymous',
-          cookieSummary: [],
-          isVerifying: false,
-          identityTrust: 'none'
-        });
+        await saveAccountSessionSnapshot(testAccountSnapshot(source, 'none'));
       }
       if (state === 'mismatched') {
         await saveAccountSessionSnapshot({ ...snapshot, currentUser: { ...snapshot.currentUser!, id: '8' } });

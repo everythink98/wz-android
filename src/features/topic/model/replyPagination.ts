@@ -1,7 +1,7 @@
 import type { InfiniteData } from '@tanstack/react-query';
 import type { RepliesResponse, Reply, ReplyOrder, ReplyWindowPosition, TopicDetail } from '@/domain/forum/models';
 import { isDiscourseSource } from '@/domain/forum/sourceCatalog';
-import { replyKey } from '@/domain/forum/feed';
+import { replyKey, createUniquePageProjection } from '@/domain/forum/feed';
 
 export const REPLY_PAGE_SIZE = 30;
 
@@ -63,18 +63,14 @@ export function cachedReplyPageAt(data: InfiniteData<ReplyPage, ReplyPageParam> 
   return undefined;
 }
 
+export function createReplyPageProjection() {
+  const project = createUniquePageProjection<Reply>((reply) => reply.commentId ?? replyKey(reply));
+  return (data: InfiniteData<ReplyPage, ReplyPageParam> | undefined) =>
+    project(data?.pages.map((page) => page.items) ?? []);
+}
+
 export function mergedReplyPages(data: InfiniteData<ReplyPage, ReplyPageParam> | undefined) {
-  const seen = new Set<number | string>();
-  const replies: Reply[] = [];
-  for (const page of data?.pages ?? []) {
-    for (const reply of page.items) {
-      const key = reply.commentId ?? replyKey(reply);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      replies.push(reply);
-    }
-  }
-  return replies;
+  return createReplyPageProjection()(data);
 }
 
 type ReplyRequest = Pick<ReplyPage, 'requestedPage' | 'requestedOffset'>;

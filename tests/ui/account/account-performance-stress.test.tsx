@@ -7,6 +7,7 @@ import { accountQueryKeys, appQueryClient } from '@/platform/query/serverState';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import type { Fetcher } from '@/platform/network/request';
 import { QueryTestWrapper } from '../QueryTestWrapper';
+import { testForumUser } from '../../helpers/topicFixtures';
 
 jest.mock('@/platform/network/managedCookies', () => ({
   ...jest.requireActual<typeof import('@/platform/network/managedCookies')>('@/platform/network/managedCookies'),
@@ -30,7 +31,7 @@ describe('account identity reconciliation pressure', () => {
       accountSessionSnapshotFromEvent(createAccountSessionSnapshot('linuxdo'), {
         type: 'session-updated',
         loggedIn: true,
-        currentUser: { source: 'linuxdo', id: 'initial', username: 'initial', url: 'https://linux.do/u/initial' }
+        currentUser: testForumUser('linuxdo', 'initial', 'initial')
       })
     );
     let pending = Promise.withResolvers<Response>();

@@ -2,6 +2,7 @@ import { sourceCatalog } from '@/domain/forum/sourceCatalog';
 import { formatDateTime } from '@/domain/forum/presentation';
 import type { ForumNotification } from '@/domain/notifications/models';
 import type { SourceErrorInfo } from '@/domain/forum/models';
+import { notificationItemKey, type NotificationListPage } from './notificationPagination';
 import { notificationReadAction } from './notificationReadBlocks';
 
 const actionLabels = { verify: '去验证', login: '去登录', retry: '重试' } as const;
@@ -10,15 +11,81 @@ export function notificationErrorAction(error?: SourceErrorInfo) {
   return actionLabels[notificationReadAction(error)];
 }
 
-export function sortNotifications(items: Iterable<ForumNotification>) {
+function orderNotifications(items: Iterable<ForumNotification>) {
   const known: { item: ForumNotification; time: number }[] = [];
   const unknown: ForumNotification[] = [];
+  let validTimes = true;
   for (const item of items) {
     if (item.createdAt === null) unknown.push(item);
-    else known.push({ item, time: Date.parse(item.createdAt) });
+    else {
+      const time = Date.parse(item.createdAt);
+      if (!Number.isFinite(time)) validTimes = false;
+      known.push({ item, time });
+    }
   }
   known.sort((left, right) => right.time - left.time);
+  return { known, unknown, validTimes };
+}
+
+export function sortNotifications(items: Iterable<ForumNotification>) {
+  const { known, unknown } = orderNotifications(items);
   return known.map(({ item }) => item).concat(unknown);
+}
+
+export function createNotificationPageProjection() {
+  let pages: readonly NotificationListPage[] = [];
+  const unique = new Map<string, ForumNotification>();
+  let sorted = orderNotifications([]);
+  return (next: readonly NotificationListPage[]) => {
+    if (!pages.every((page, i) => page === next[i])) {
+      pages = [];
+      unique.clear();
+      sorted = orderNotifications([]);
+    }
+    const added: ForumNotification[] = [];
+    let replaced = false;
+    for (let i = pages.length; i < next.length; i++) {
+      for (const item of next[i]!.items) {
+        const key = notificationItemKey(item);
+        if (unique.has(key)) replaced = true;
+        unique.set(key, item);
+        added.push(item);
+      }
+    }
+    pages = next;
+    // Map replacement keeps the first position but can change the date and all other fields.
+    if (replaced || !sorted.validTimes) {
+      sorted = orderNotifications(unique.values());
+    } else {
+      const incoming = orderNotifications(added);
+      if (!incoming.validTimes) {
+        sorted = orderNotifications(unique.values());
+      } else if (
+        !sorted.known.length ||
+        !incoming.known.length ||
+        sorted.known.at(-1)!.time >= incoming.known[0]!.time
+      ) {
+        sorted = {
+          known: sorted.known.concat(incoming.known),
+          unknown: sorted.unknown.concat(incoming.unknown),
+          validTimes: true
+        };
+      } else {
+        let j = 0;
+        const known = [];
+        for (const entry of sorted.known) {
+          while (j < incoming.known.length && incoming.known[j]!.time > entry.time) known.push(incoming.known[j++]!);
+          known.push(entry);
+        }
+        sorted = {
+          known: known.concat(incoming.known.slice(j)),
+          unknown: sorted.unknown.concat(incoming.unknown),
+          validTimes: true
+        };
+      }
+    }
+    return sorted.known.map(({ item }) => item).concat(sorted.unknown);
+  };
 }
 
 export function notificationAccessibilityLabel(item: ForumNotification, title = notificationTitleText(item)) {

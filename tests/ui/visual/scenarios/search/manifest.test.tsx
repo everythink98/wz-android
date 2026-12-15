@@ -1,11 +1,10 @@
-jest.mock('@shopify/flash-list', () => {
-  const React = require('react') as typeof import('react');
-  return {
-    FlashList: () => null,
-    useMappingHelper: () => ({ getMappingKey: (value: string) => value }),
-    useRecyclingState: (initialValue: unknown) => React.useState(initialValue)
-  };
-});
+jest.mock('@shopify/flash-list', () =>
+  require('../../../flashListMock').createFlashListMock({
+    hooks: 'state',
+    includeMappingHelper: (value: string) => value,
+    renderList: () => null
+  })
+);
 
 import { QueryTestWrapper } from '../../../QueryTestWrapper';
 import { fireEvent, render } from '../../../render';

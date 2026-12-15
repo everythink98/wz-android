@@ -1,5 +1,6 @@
 import type { SourceErrorInfo } from '@/domain/forum/models';
 import type { NotificationSource } from '@/domain/forum/sourceCatalog';
+import { createListenerSet } from '@/domain/shared/listenerSet';
 
 type ReadBlock = { epoch: number; error: SourceErrorInfo; verifiedAt?: string };
 
@@ -11,17 +12,14 @@ export function notificationReadAction(error?: SourceErrorInfo) {
 
 export function createNotificationReadBlocks() {
   let blocks: ReadonlyMap<NotificationSource, ReadBlock> = new Map();
-  const listeners = new Set<() => void>();
+  const listeners = createListenerSet();
   const publish = (next: Map<NotificationSource, ReadBlock>) => {
     blocks = next;
-    listeners.forEach((listener) => listener());
+    listeners.notify();
   };
   return {
     getSnapshot: () => blocks,
-    subscribe(listener: () => void) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
+    subscribe: listeners.subscribe,
     block(source: NotificationSource, next: ReadBlock) {
       const previous = blocks.get(source);
       if (

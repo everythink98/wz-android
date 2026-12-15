@@ -14,6 +14,7 @@ import {
   type NodeImageAuthFlow,
   type NodeImageAuthOpeningState
 } from './nodeImageAuthorization';
+import { expectCalledOnce, expectNoCalls } from '../../tests/unit/checks';
 
 function createFlow(state: NodeImageAuthState = { phase: 'nodeimage-session' }): NodeImageAuthFlow {
   return {
@@ -46,8 +47,7 @@ describe('NodeImage authorization flow', () => {
     expect(getRandomValues).toHaveBeenCalledTimes(1);
     expect(getRandomValues.mock.calls[0]?.[0]).toBeInstanceOf(Uint8Array);
     expect(getRandomValues.mock.calls[0]?.[0]).toHaveLength(16);
-    expect(nativeRandomHex).not.toHaveBeenCalled();
-    expect(mathRandom).not.toHaveBeenCalled();
+    expectNoCalls({ nativeRandomHex, mathRandom });
   });
 
   it('uses the existing native SecureRandom provider when Hermes has no Web Crypto', async () => {
@@ -258,9 +258,7 @@ describe('NodeImage authorization flow', () => {
     }
 
     expect(flow.state).toEqual({ phase: 'nodeseek-cauth', connect: 'awaiting-ready' });
-    expect(connectTarget.postMessage).not.toHaveBeenCalled();
-    expect(effects.mark).not.toHaveBeenCalled();
-    expect(effects.fail).not.toHaveBeenCalled();
+    expectNoCalls({ postMessage: connectTarget.postMessage, mark: effects.mark, fail: effects.fail });
   });
 
   it('completes an existing NodeImage session without Connect and settles once', async () => {
@@ -370,8 +368,7 @@ describe('NodeImage authorization flow', () => {
       };
       const first = processNodeImageAuthMessage(flow, message, runtime, 7, effects);
       await processNodeImageAuthMessage(flow, message, runtime, 7, effects);
-      expect(effects.complete).not.toHaveBeenCalled();
-      expect(effects.mountCurrentPhase).not.toHaveBeenCalled();
+      expectNoCalls({ complete: effects.complete, mountCurrentPhase: effects.mountCurrentPhase });
       expect(effects.requestReconnect).toHaveBeenCalledTimes(1);
       consent.resolve(nodeSeekUserId === undefined);
       await first;
@@ -551,8 +548,7 @@ describe('NodeImage authorization flow', () => {
       sessionEffects
     );
     expect(sessionEffects.complete).not.toHaveBeenCalled();
-    expect(sessionEffects.requestReconnect).toHaveBeenCalledTimes(1);
-    expect(sessionEffects.fail).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ requestReconnect: sessionEffects.requestReconnect, fail: sessionEffects.fail });
 
     const verifyFlow: NodeImageAuthFlow = {
       ...createFlow({ phase: 'nodeimage-verify', payload: { data: 'd', sign: 's', wtf: 'w' } }),

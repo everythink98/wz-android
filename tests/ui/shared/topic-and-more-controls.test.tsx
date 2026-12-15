@@ -24,6 +24,7 @@ import {
   prepareLocalReaderFont,
   type ReaderFontDownloadProgress
 } from '@/platform/storage/readerFonts';
+import { expectCalledOnce } from '../checks';
 
 jest.mock('@/platform/storage/readerFonts', () => ({
   ...jest.requireActual<typeof import('@/platform/storage/readerFonts')>('@/platform/storage/readerFonts'),
@@ -33,28 +34,6 @@ jest.mock('@/platform/storage/readerFonts', () => ({
   prepareLocalReaderFont: jest.fn()
 }));
 
-jest.mock('lucide-react-native', () => {
-  const Icon = () => null;
-  return {
-    Check: Icon,
-    CheckCircle: Icon,
-    ChevronDown: Icon,
-    Download: Icon,
-    ExternalLink: Icon,
-    FilePlus2: Icon,
-    Image: Icon,
-    Minus: Icon,
-    Plus: Icon,
-    RefreshCw: Icon,
-    Settings: Icon,
-    Share2: Icon
-  };
-});
-jest.mock('react-native-webview', () => {
-  const ReactModule = require('react') as typeof React;
-  const { View: NativeView } = require('react-native') as typeof import('react-native');
-  return { WebView: ReactModule.forwardRef(() => ReactModule.createElement(NativeView)) };
-});
 jest.mock('@react-native-community/slider', () => {
   const ReactModule = require('react') as typeof React;
   const { View } = require('react-native') as typeof import('react-native');
@@ -323,10 +302,7 @@ describe('Topic and More controls', () => {
     await fireEvent.press(view.getByLabelText('关闭更多操作'));
 
     expect(runTopicMenuAction).toHaveBeenCalledTimes(5);
-    expect(onShareTopic).toHaveBeenCalledTimes(1);
-    expect(onRefreshTopic).toHaveBeenCalledTimes(1);
-    expect(onRefreshWholeTopic).toHaveBeenCalledTimes(1);
-    expect(onOpenReadingSettings).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ onShareTopic, onRefreshTopic, onRefreshWholeTopic, onOpenReadingSettings });
     expect(onOpenOriginal).toHaveBeenCalledWith(topicUrl);
     expect(onRequestClose).toHaveBeenCalledTimes(1);
   });

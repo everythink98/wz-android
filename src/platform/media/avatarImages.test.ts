@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { getDefaultAndroidWebViewUserAgent } from '@/platform/android/androidWebViewUserAgent';
 import { loadRemoteAvatarSvgText, setDefaultAvatarFetcher } from './avatarImages';
 import * as svgPosterRenderer from './svgPosterRenderer';
+import { textFetcher } from '../../../tests/helpers/textFetcher';
 
 const nodeSeekMediaContext = {
   contentSource: 'nodeseek',
@@ -195,12 +196,9 @@ describe('Android remote avatar images', () => {
   );
 
   it('keeps regular bitmap avatars on the native Image path', async () => {
-    const fetcher = vi.fn(
-      async () =>
-        new Response(null, {
-          headers: { 'content-type': 'image/png' }
-        })
-    );
+    const fetcher = textFetcher(null, {
+      headers: { 'content-type': 'image/png' }
+    });
 
     await expect(
       loadRemoteAvatarSvgText('https://www.nodeseek.com/avatar/55849.png', fetcher, {
@@ -229,12 +227,9 @@ describe('Android remote avatar images', () => {
   });
 
   it('caches bitmap avatar checks as null results', async () => {
-    const fetcher = vi.fn(
-      async () =>
-        new Response(null, {
-          headers: { 'content-type': 'image/png' }
-        })
-    );
+    const fetcher = textFetcher(null, {
+      headers: { 'content-type': 'image/png' }
+    });
 
     await expect(
       loadRemoteAvatarSvgText('https://www.nodeseek.com/avatar/62002.png', fetcher, {
@@ -366,7 +361,7 @@ describe('Android remote avatar images', () => {
       expect(cancelBody).toHaveBeenCalled();
       await expect(Promise.all([first, joined])).resolves.toEqual([null, null]);
       expect(fetcher).toHaveBeenCalledTimes(2);
-      const retry = vi.fn(async () => new Response(null, { headers: { 'content-type': 'image/png' } }));
+      const retry = textFetcher(null, { headers: { 'content-type': 'image/png' } });
       await loadRemoteAvatarSvgText(uri, retry, options);
       expect(retry).toHaveBeenCalledOnce();
     } finally {

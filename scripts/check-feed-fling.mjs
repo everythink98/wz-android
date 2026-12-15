@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { setTimeout } from 'node:timers/promises';
 import { captureDeviceScreenshot } from './device-screenshot.mjs';
-
 import { prepareDeviceEvidence, runAgentDevice } from './agent-device-runtime.mjs';
+import { adbForSerial, selectFeedSourceAtTop } from './feed-gesture-helpers.mjs';
 
 // Feed open, static list rows, no loading overlay. Screenshots stay in ignored evidence storage.
 const serial = process.env.ANDROID_SERIAL;
@@ -11,10 +10,8 @@ const evidence = process.argv[2];
 assert(serial && evidence, 'Set ANDROID_SERIAL and pass an ignored evidence directory.');
 prepareDeviceEvidence(evidence);
 const device = (...args) => runAgentDevice([...args, '--platform', 'android', '--serial', serial]);
-const adb = (...args) => execFileSync('adb', ['-s', serial, ...args]);
-device('press', 'id="feed-source-all"');
-device('press', 'id="feed-source-v2ex"');
-device('wait', 'id="feed-topic-first"', '60000');
+const adb = adbForSerial(serial);
+selectFeedSourceAtTop(device, 'v2ex');
 await setTimeout(1000);
 
 function capture(name) {

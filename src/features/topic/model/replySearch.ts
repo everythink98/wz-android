@@ -10,6 +10,7 @@ type SearchAccess = 'single' | 'scan';
 export function createReplySearchCache() {
   const entries = new Map<Reply, SearchEntry>();
   let units = 0;
+  let overflow: { terms: string[]; misses: WeakMap<Reply, string> } | undefined;
   function remove(reply: Reply, entry: SearchEntry) {
     units -= entry.html.length + entry.text.length;
     entries.delete(reply);
@@ -39,6 +40,24 @@ export function createReplySearchCache() {
 
   return {
     text,
+    scan(replies: Reply[], terms: string[]) {
+      // Reuse only negative answers for a refinement. Never retain normalized text beyond the budget.
+      const previous =
+        overflow && overflow.terms.every((old, index) => terms[index]?.includes(old)) ? overflow.misses : undefined;
+      let misses: WeakMap<Reply, string> | undefined;
+      const result = replies.filter((reply) => {
+        const html = reply.contentHtml;
+        if (!previous || previous.get(reply) !== html) {
+          const body = text(reply, 'scan');
+          if (terms.every((term) => body.includes(term))) return true;
+          if (entries.has(reply)) return false;
+        }
+        (misses ??= new WeakMap()).set(reply, html);
+        return false;
+      });
+      overflow = misses ? { terms, misses } : undefined;
+      return result;
+    },
     retain(replies: Reply[]) {
       const sparse = entries.size < replies.length;
       let index = 0;
@@ -51,6 +70,7 @@ export function createReplySearchCache() {
       }
     },
     clear() {
+      overflow = undefined;
       entries.clear();
       units = 0;
     }
@@ -64,9 +84,9 @@ export function filterRepliesByQuery(
 ) {
   const terms = searchTerms(query).map((term) => term.toLowerCase());
   if (terms.length === 0) return replies;
-  const access = replies.length === 1 ? 'single' : 'scan';
+  if (cache && replies.length > 1) return cache.scan(replies, terms);
   return replies.filter((reply) => {
-    const text = cache ? cache.text(reply, access) : stripHtml(reply.contentHtml).toLowerCase();
+    const text = cache ? cache.text(reply) : stripHtml(reply.contentHtml).toLowerCase();
     return terms.every((term) => text.includes(term));
   });
 }

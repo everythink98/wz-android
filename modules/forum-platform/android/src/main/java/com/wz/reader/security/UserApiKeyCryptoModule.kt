@@ -122,21 +122,11 @@ private class AndroidKeyStoreUserApiKeyBackend : UserApiKeyBackend {
     return entryDate?.takeIf { it > 0L }
   }
 
-  override fun listAliases(): List<String> {
-    val keyStore = loadKeyStore()
-    val aliases = ArrayList<String>()
-    val enumeration = keyStore.aliases()
-    while (enumeration.hasMoreElements()) {
-      aliases.add(enumeration.nextElement())
-    }
-    return aliases
-  }
+  override fun listAliases(): List<String> = loadKeyStore().aliases().toList()
 
   override fun deleteAlias(alias: String) {
     val keyStore = loadKeyStore()
-    if (keyStore.containsAlias(alias)) {
-      keyStore.deleteEntry(alias)
-    }
+    if (keyStore.containsAlias(alias)) keyStore.deleteEntry(alias)
   }
 }
 
@@ -154,13 +144,14 @@ internal fun encodePublicKeyToPem(publicKey: PublicKey): String {
 }
 
 internal fun decodeEncryptedBase64(raw: String): ByteArray {
-  val cleaned = raw
-    .replace("\r", "")
-    .replace("\n", "")
-    .replace("\t", "")
-    .replace(' ', '+')
-    .replace('-', '+')
-    .replace('_', '/')
+  val cleaned = buildString(raw.length) {
+    for (ch in raw) when (ch) {
+      '\r', '\n', '\t' -> Unit
+      ' ', '-' -> append('+')
+      '_' -> append('/')
+      else -> append(ch)
+    }
+  }
   require(cleaned.isNotEmpty() && cleaned.length <= MAX_ENCRYPTED_BASE64_LENGTH) {
     "Encrypted parameter is empty or exceeds maximum length."
   }

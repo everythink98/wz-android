@@ -1,118 +1,34 @@
+import { invisible } from '@/ui/theme/layout';
 import { recordUserInteraction } from '@/platform/network/userPresence';
 import type { ReactNode } from 'react';
 import { StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 import { ActivityIndicator, IconButton as PaperIconButton, TouchableRipple } from 'react-native-paper';
 import type { LucideIcon } from 'lucide-react-native';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import {
-  createUiFontSizer,
-  type ReaderStyleSettings,
-  alphaColor,
-  fontFamilyValue,
-  readerRadii,
-  type ReaderTheme
-} from '@/ui/theme/tokens';
 import { COMPACT_BUTTON_HIT_SLOP, TOUCH_HIT_SLOP } from './touchTarget';
-
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const fontSize = createUiFontSizer(settings);
-  return StyleSheet.create({
-    floating: {
-      width: 52,
-      height: 52,
-      margin: 0,
-      borderRadius: readerRadii.pill,
-      backgroundColor: theme.dark ? theme.primary : theme.primaryStrong,
-      borderColor: alphaColor(theme.ink, theme.dark ? 0.16 : 0.1),
-      borderWidth: StyleSheet.hairlineWidth,
-      elevation: 2,
-      shadowColor: theme.primaryStrong,
-      shadowOffset: { width: 0, height: 3 },
-      shadowOpacity: 0.12,
-      shadowRadius: 8
-    },
-    button: {
-      minWidth: 36,
-      flexShrink: 1,
-      borderRadius: readerRadii.control,
-      borderWidth: StyleSheet.hairlineWidth,
-      borderColor: alphaColor(theme.ink, theme.dark ? 0.16 : 0.1),
-      backgroundColor: theme.surface2
-    },
-    content: {
-      minHeight: 36,
-      paddingHorizontal: 15,
-      paddingVertical: 5,
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'center',
-      gap: 6
-    },
-    largeContent: { minHeight: 42, paddingHorizontal: 18 },
-    compactContent: { minHeight: 32, paddingHorizontal: 13 },
-    trailingIconContent: { flexDirection: 'row-reverse' },
-    iconOnly: { width: 48, height: 48, margin: 0, borderRadius: 0, backgroundColor: 'transparent' },
-    tiny: { alignSelf: 'flex-start', backgroundColor: theme.mist, borderColor: 'transparent' },
-    ghost: { backgroundColor: 'transparent', borderColor: 'transparent' },
-    danger: {
-      backgroundColor: alphaColor(theme.danger, theme.dark ? 0.16 : 0.09),
-      borderColor: 'transparent'
-    },
-    primary: {
-      backgroundColor: alphaColor(theme.primary, theme.dark ? 0.16 : 0.1),
-      borderColor: 'transparent'
-    },
-    solid: {
-      backgroundColor: theme.dark ? theme.primary : theme.primaryStrong,
-      borderColor: 'transparent'
-    },
-    active: { backgroundColor: theme.mist, borderColor: 'transparent' },
-    disabled: { opacity: 0.5 },
-    disabledNeutral: { backgroundColor: theme.surface2 },
-    text: {
-      fontFamily: fontFamilyValue(settings.uiFontFamily),
-      fontSize: fontSize(13),
-      fontWeight: '500',
-      lineHeight: fontSize(18),
-      includeFontPadding: false,
-      letterSpacing: 0,
-      flexShrink: 1,
-      textAlign: 'center'
-    },
-    textEmphasis: { fontWeight: '600' },
-    textLarge: { fontSize: fontSize(14), lineHeight: fontSize(20), fontWeight: '600' },
-    textCompact: { fontSize: fontSize(12), lineHeight: fontSize(16), marginVertical: 0 },
-    iconSlot: { alignItems: 'center', justifyContent: 'center' },
-    backdrop: { borderRadius: readerRadii.control, overflow: 'hidden' },
-    floatingBackdrop: { width: 52, height: 52, borderRadius: readerRadii.pill, overflow: 'hidden' },
-    transparent: { backgroundColor: 'transparent' }
-  });
-}
+import { createButtonControlsStyles } from './styles';
 
 export function FloatingIconButton({
   backdrop,
   disabled = false,
   icon: Icon,
   label,
-  loading = false,
   onPress
 }: {
   backdrop?: ReactNode;
   disabled?: boolean;
   icon: LucideIcon;
   label: string;
-  loading?: boolean;
   onPress: () => void;
 }) {
-  const { styles, theme } = useReaderThemeStyles(createStyles);
-  const color = backdrop ? (theme.dark ? theme.primary : theme.primaryStrong) : theme.onPrimary;
+  const { styles, theme } = useReaderThemeStyles(createButtonControlsStyles);
+  const color = backdrop ? theme.accent : theme.onPrimary;
   const button = (
     <PaperIconButton
       collapsableChildren={false}
       accessibilityLabel={label}
-      accessibilityState={{ disabled: disabled || loading, busy: loading }}
-      disabled={disabled || loading}
-      loading={loading}
+      accessibilityState={{ disabled }}
+      disabled={disabled}
       icon={({ size, color }) => <Icon size={size} color={color} strokeWidth={1.8} accessible={false} />}
       iconColor={color}
       size={22}
@@ -136,7 +52,6 @@ export function FloatingIconButton({
 export function IconButton({
   active = false,
   activeColor,
-  compact = false,
   disabled = false,
   ghost = false,
   iconOnly = false,
@@ -145,12 +60,10 @@ export function IconButton({
   label,
   loading = false,
   testID,
-  tiny = false,
   onPress
 }: {
   active?: boolean;
   activeColor?: string;
-  compact?: boolean;
   disabled?: boolean;
   ghost?: boolean;
   iconOnly?: boolean;
@@ -159,12 +72,11 @@ export function IconButton({
   label: string;
   loading?: boolean;
   testID?: string;
-  tiny?: boolean;
   onPress: () => void;
 }) {
-  const { styles, theme } = useReaderThemeStyles(createStyles);
-  const color = active ? activeColor || (theme.dark ? theme.primary : theme.primaryStrong) : theme.ink;
-  const size = iconSize ?? (tiny ? 16 : iconOnly ? 20 : 18);
+  const { styles, theme } = useReaderThemeStyles(createButtonControlsStyles);
+  const color = active ? activeColor || theme.accent : theme.ink;
+  const size = iconSize ?? (iconOnly ? 20 : 18);
   const press = () => {
     recordUserInteraction();
     onPress();
@@ -199,8 +111,6 @@ export function IconButton({
       selected={active}
       disabled={disabled}
       loading={loading}
-      compact={compact}
-      tiny={tiny}
       variant={ghost ? 'ghost' : 'default'}
       onPress={onPress}
     />
@@ -252,11 +162,10 @@ function TextButton({
   variant = 'default',
   onPress
 }: AppButtonProps & { activeColor?: string; iconSize?: number }) {
-  const { styles, theme } = useReaderThemeStyles(createStyles);
+  const { styles, theme } = useReaderThemeStyles(createButtonControlsStyles);
   const busy = loading === true;
   const isDisabled = disabled || busy;
   const mutedDisabled = disabled && !busy;
-  const accent = theme.dark ? theme.primary : theme.primaryStrong;
   const color =
     mutedDisabled || (tiny && variant === 'default' && !selected)
       ? theme.muted
@@ -265,7 +174,7 @@ function TextButton({
         : variant === 'danger'
           ? theme.danger
           : variant === 'primary' || selected
-            ? accent
+            ? theme.accent
             : theme.ink;
   const glyphSize = iconSize ?? (compact || tiny ? 14 : size === 'lg' ? 17 : 15);
   const glyphColor = selected && activeColor && !mutedDisabled ? activeColor : color;
@@ -325,7 +234,7 @@ function TextButton({
         <Text
           style={[
             styles.text,
-            busy && !Icon && { opacity: 0 },
+            busy && !Icon && invisible,
             (variant === 'solid' || variant === 'primary') && styles.textEmphasis,
             size === 'lg' && styles.textLarge,
             (compact || tiny) && styles.textCompact,

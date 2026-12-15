@@ -148,6 +148,20 @@ describe('composer DOM and bridge pressure', () => {
       expect(richSerializations).toBeLessThanOrEqual(1);
       expect(sourceSerializations).toBeLessThanOrEqual(1);
       const bridgeBytes = outgoing.reduce((sum, raw) => sum + Buffer.byteLength(raw), 0);
+      outgoing.length = 0;
+      await act(async () => {
+        for (let index = 0; index < 100; index++) {
+          send({
+            type: 'REQUEST_SNAPSHOT',
+            payload: { requestId: `ack-${index}`, ...(index && { markdownFrom: `ack-${index - 1}` }) }
+          });
+        }
+      });
+      const acknowledgedBytes = outgoing.reduce((sum, raw) => sum + Buffer.byteLength(raw), 0);
+      const acknowledged = outgoing.map((raw) => JSON.parse(raw));
+      expect(acknowledged[0].payload.snapshot.markdown).toBe(snapshots[0].payload.snapshot.markdown);
+      expect(acknowledged.slice(1).filter(({ type }) => type === 'SNAPSHOT_METADATA')).toHaveLength(99);
+      expect(acknowledgedBytes).toBeLessThan(bridgeBytes / 10);
       let sourceToRichMs: number | undefined;
       if (mode === 'source') {
         const start = performance.now();
@@ -175,7 +189,8 @@ describe('composer DOM and bridge pressure', () => {
           snapshotTotalMs: Number(durations.reduce((sum, duration) => sum + duration, 0).toFixed(2)),
           richSerializations,
           sourceSerializations,
-          bridgeBytes
+          bridgeBytes,
+          acknowledgedBytes
         })
       );
     },

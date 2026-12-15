@@ -366,11 +366,11 @@ export async function readReaderCategories(
   request: Pick<ReaderPageRequest, 'collection' | 'sources'>
 ): Promise<Category[]> {
   if (request.collection === 'followedUsers' || !request.sources.length) return [];
-  // Read all keys from the covering index. For a subset, unary + keeps the value
-  // but lets SQLite filter with the source index before deduplicating.
+  // Group once by key so the common case can seek the latest timestamp and scan ordinal backwards.
+  // For a subset, unary + keeps the value but lets SQLite filter with the source index first.
   const keys = sourceValues.every((source) => request.sources.includes(source))
-    ? 'SELECT DISTINCT categoryKey FROM records'
-    : 'SELECT DISTINCT +categoryKey FROM enabled';
+    ? 'SELECT categoryKey, MAX(time) FROM records GROUP BY categoryKey'
+    : 'SELECT +categoryKey, MAX(time) FROM enabled GROUP BY +categoryKey';
   const rows = await sql.getAllAsync<{
     source: Category['source'];
     categoryKey: string;
@@ -380,11 +380,15 @@ export async function readReaderCategories(
        SELECT rowid AS id, source, categoryKey, categoryLabel, time, ordinal FROM reader_records WHERE kind = ?
      ), enabled AS NOT MATERIALIZED (
        SELECT * FROM records WHERE source IN (${request.sources.map(() => '?').join(',')}) AND categoryKey <> (source || ':')
-     ), categories(k) AS (${keys})
+     ), categories(k, latest) AS (${keys})
      SELECT source, categoryKey, categoryLabel FROM categories CROSS JOIN reader_records
      WHERE rowid = COALESCE(
-       (SELECT id FROM enabled WHERE categoryKey = k AND categoryLabel <> '' ORDER BY time DESC, ordinal DESC LIMIT 1),
-       (SELECT id FROM enabled WHERE categoryKey = k ORDER BY time DESC, ordinal DESC LIMIT 1)
+       (SELECT id FROM enabled WHERE categoryKey = k AND categoryLabel <> ''
+         AND time = latest ORDER BY ordinal DESC LIMIT 1),
+       (SELECT id FROM enabled WHERE categoryKey = k AND categoryLabel <> ''
+         AND time < latest ORDER BY time DESC, ordinal DESC LIMIT 1),
+       (SELECT id FROM enabled WHERE categoryKey = k AND time = latest
+         ORDER BY ordinal DESC LIMIT 1)
      ) ORDER BY source, categoryKey`,
     [request.collection, ...request.sources]
   );
@@ -395,20 +399,28 @@ export async function readReaderCategories(
 }
 
 export function readerPageQuery(request: ReaderPageRequest) {
-  const sources = request.source === 'all' ? request.sources : request.sources.filter((s) => s === request.source);
+  const sources = [...new Set(request.sources)].filter(
+    (source) => request.source === 'all' || source === request.source
+  );
   if (!sources.length) return null;
   const params: Record<string, string | number> = { $kind: request.collection };
   let select = 'SELECT value, time, ordinal, key FROM reader_records WHERE kind = $kind';
+  let branches = [select];
   if (!sourceValues.every((source) => sources.includes(source))) {
     const names = sources.map((source, index) => {
       const name = `$source${index}`;
       params[name] = source;
       return name;
     });
-    select += ` AND source IN (${names.join(',')})`;
+    // Merge ordered per-source seeks when disabled sources occupy most of the global time index.
+    if (request.category === 'all' && names.length > 1) {
+      branches = names.map((name) => `${select} AND source = ${name}`);
+    } else {
+      select += ` AND source IN (${names.join(',')})`;
+      branches = [select];
+    }
   }
   // Seek each index separately. A legacy label can also match the category key of the same row.
-  let branches = [select];
   if (request.collection !== 'followedUsers' && request.category !== 'all') {
     params.$category = request.category;
     branches = [
@@ -752,15 +764,23 @@ export class ReaderTransaction {
     const conflict = prior.size || removed.length ? 'restore-order' : 'reject';
     let params: (string | number)[] = [];
     let collectionBytes = Math.max(0, keys.length - 1);
+    // Unchanged rows need an exact aggregate byte count, not individual encoder allocations.
+    let unchanged = '';
     for (let index = 0; index < keys.length; index++) {
       const key = keys[index]!;
       const value = values[key]!;
       const old = prior.get(key);
       const ordinal = ordinals[index] ?? this.meta.nextOrdinal++;
       const json = JSON.stringify(value);
-      const bytes = readerRowBytes(key, json);
-      collectionBytes += bytes;
-      if (old?.ordinal !== ordinal || old.value !== json) {
+      if (old?.ordinal === ordinal && old.value === json) {
+        unchanged += `${JSON.stringify(key)}:${json}`;
+        if (unchanged.length >= 32 * 1024) {
+          collectionBytes += utf8ByteLength(unchanged);
+          unchanged = '';
+        }
+      } else {
+        const bytes = readerRowBytes(key, json);
+        collectionBytes += bytes;
         params.push(kind, key, json);
         if (typeof value === 'string') {
           params.push(Date.parse(value), ordinal, bytes);
@@ -778,7 +798,7 @@ export class ReaderTransaction {
       this.counts[kind][column] = keys.length;
       this.dirtyCounts.add(kind);
     }
-    return collectionBytes;
+    return collectionBytes + (unchanged ? utf8ByteLength(unchanged) : 0);
   }
 
   async finish(previousBytes = this.original.bytes) {

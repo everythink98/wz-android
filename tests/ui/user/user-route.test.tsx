@@ -13,6 +13,7 @@ import { UserRouteRuntimeProvider, type UserRouteRuntimeValue } from '@/features
 import { UserScreen } from '@/features/user/UserScreen';
 import { useUserController } from '@/features/user/useUserController';
 import { act, fireEvent, render } from '../render';
+import { createTestTopic } from '../../helpers/topicFixtures';
 
 jest.mock('@/features/user/useUserController');
 let mockUseRealUserScreen = false;
@@ -146,14 +147,11 @@ describe('NodeSeek profile private conversation', () => {
       const label = action === 'disabled-manage' ? '管理内容源' : '返回';
       const click = disabled ? view.getByLabelText(label).props.onClick : undefined;
       const actions = disabled ? undefined : screenProps();
-      const topic: Topic = {
-        source: 'nodeseek',
-        id: '42',
+      const topic: Topic = createTestTopic('nodeseek', '42', {
         title: 'Reply target',
         author: 'writer',
-        createdAt: '2026-10-24T00:00:00Z',
-        url: 'https://www.nodeseek.com/post-42-1'
-      };
+        createdAt: '2026-10-24T00:00:00Z'
+      });
 
       await act(() => navigationRef.navigate('Topic', { topic }));
       const topicKey = navigationRef.getCurrentRoute()?.key;
@@ -185,7 +183,7 @@ describe('NodeSeek profile private conversation', () => {
     'ignores queued %s navigation after leaving the profile and permits revisiting after return',
     async (destination) => {
       const navigationRef = createNavigationContainerRef<RootStackParamList>();
-      const view = await render(
+      await render(
         <UserRouteRuntimeProvider value={runtime()}>
           <NavigationContainer ref={navigationRef}>
             <Stack.Navigator initialRouteName="User">
@@ -197,14 +195,11 @@ describe('NodeSeek profile private conversation', () => {
         </UserRouteRuntimeProvider>
       );
       const props = screenProps();
-      const topic: Topic = {
-        source: 'nodeseek',
-        id: '42',
+      const topic: Topic = createTestTopic('nodeseek', '42', {
         title: 'Reply target',
         author: 'writer',
-        createdAt: '2026-10-24T00:00:00Z',
-        url: 'https://www.nodeseek.com/post-42-1'
-      };
+        createdAt: '2026-10-24T00:00:00Z'
+      });
       const open = destination === 'topic' ? () => props.onOpenTopic(topic) : props.onPrivateMessage!;
       const expectedRoute = destination === 'topic' ? 'Topic' : 'NotificationDetail';
       await act(() => {
@@ -216,7 +211,6 @@ describe('NodeSeek profile private conversation', () => {
       await act(() => navigationRef.goBack());
       await act(() => open());
       expect(navigationRef.getRootState()?.routes.map((route) => route.name)).toEqual(['User', expectedRoute]);
-      await view.unmount();
     }
   );
 
@@ -237,7 +231,7 @@ describe('NodeSeek profile private conversation', () => {
   it('does not open a login surface from a captured private-message action after losing focus', async () => {
     const value = runtime('', false);
     let focused = true;
-    const view = await render(
+    await render(
       <UserRouteRuntimeProvider value={value}>
         <NavigationContainer>
           <UserRoute
@@ -255,7 +249,6 @@ describe('NodeSeek profile private conversation', () => {
     open();
     expect(value.account.openLogin).toHaveBeenCalledWith('nodeseek', '登录 NodeSeek 后可发送私信');
     expect(value.account.requestNodeSeekVerification).not.toHaveBeenCalled();
-    await view.unmount();
   });
 
   it('opens a transient conversation with the resolved UID and latest account, preserving the profile stack', async () => {

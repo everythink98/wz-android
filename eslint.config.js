@@ -8,6 +8,8 @@ module.exports = defineConfig([
     'android/**',
     'dev/android-baseline-profile/build/**',
     'modules/*/android/build/**',
+    '.codex-attachments/**',
+    '.codex-remote-attachments/**',
     '.codex-tmp/**',
     '.expo/**',
     'coverage/**',
@@ -20,6 +22,11 @@ module.exports = defineConfig([
   ]),
   ...expo,
   {
+    settings: {
+      // TypeScript checks external package exports via .d.ts; avoid AST-parsing large node_modules bundles
+      // (such as 9MB typescript.js) inside every ESLint worker while keeping all project-internal import checks active.
+      'import/ignore': ['node_modules[\\\\/]']
+    },
     rules: {
       'no-unreachable-loop': 'error',
       'no-useless-assignment': 'error',

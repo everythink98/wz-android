@@ -26,6 +26,7 @@ import {
   STAGE2_STRICT_CSP,
   validateSameOriginRedirectUrl
 } from './customLoginScripts';
+import { expectExcludes, expectIncludes } from '../../../tests/unit/checks';
 
 function extractInlineScript(html: string) {
   const match = html.match(/<script>([\s\S]*?)<\/script>/i);
@@ -358,8 +359,7 @@ describe('Stage 1 & Stage 2 CSP and subframe security contracts (Section 8.2 #3)
       const csp = extractCspMeta(html);
       expect(csp).toBe(getStage1ContentSecurityPolicy(provider));
       expect(csp).toContain(`frame-src ${expectedFrameSrc};`);
-      expect(csp).toContain("form-action 'none'");
-      expect(csp).toContain("frame-ancestors 'none'");
+      expectIncludes(csp, "form-action 'none'", "frame-ancestors 'none'");
       expect(getStage1AllowedSubframeOrigins(provider)).toEqual(expectedOrigins);
       expect(html).not.toMatch(/<form\b/i);
       expect(html).not.toMatch(/<iframe\b/i);
@@ -371,12 +371,15 @@ describe('Stage 1 & Stage 2 CSP and subframe security contracts (Section 8.2 #3)
       const html = buildStage2ShellHtml(site, 'attempt_001');
       const csp = extractCspMeta(html);
       expect(csp).toBe(STAGE2_STRICT_CSP);
-      expect(csp).toContain("default-src 'none'");
-      expect(csp).toContain("script-src 'unsafe-inline'");
-      expect(csp).toContain("connect-src 'self'");
-      expect(csp).toContain("frame-src 'none'");
-      expect(csp).toContain("form-action 'none'");
-      expect(csp).toContain("frame-ancestors 'none'");
+      expectIncludes(
+        csp,
+        "default-src 'none'",
+        "script-src 'unsafe-inline'",
+        "connect-src 'self'",
+        "frame-src 'none'",
+        "form-action 'none'",
+        "frame-ancestors 'none'"
+      );
       expect(html).not.toMatch(/<script[^>]+src=/i);
       expect(html).not.toMatch(/<iframe\b/i);
       expect(html).not.toMatch(/<form\b/i);
@@ -646,8 +649,7 @@ describe('Stage 1 captcha HTML execution (Section 8.2 #4)', () => {
       containerWidth: 360,
       theme: 'dark'
     });
-    expect(html).not.toContain('captchaVerifyCallback');
-    expect(html).not.toContain('invert(');
+    expectExcludes(html, 'captchaVerifyCallback', 'invert(');
     document.body.innerHTML =
       '<div id="aliyun-captcha-element"></div><button type="button" id="aliyun-captcha-btn"></button>';
 
@@ -761,8 +763,7 @@ describe('Stage 2 clean submission scripts execution', () => {
 
     expect(sandbox.fetchMock.mock.calls.map((c) => c[0])).toEqual(['/session/csrf', '/session.json']);
     const body = String((sandbox.fetchMock.mock.calls[1][1] as { body: string }).body);
-    expect(body).toContain('second_factor_token=123456');
-    expect(body).toContain('second_factor_method=1');
+    expectIncludes(body, 'second_factor_token=123456', 'second_factor_method=1');
   });
 
   it('runs linux.do OTP redemption with manual redirect, X-CSRF-Token, opaqueredirect => otp-redirected, and zero auto-retry', async () => {
@@ -1163,8 +1164,7 @@ describe('Stage 2 clean submission scripts execution', () => {
 
     // NodeSeek Turnstile default sitekey without action
     const nsHtml = buildStage1CaptchaHtml({ site: 'nodeseek', provider: 'turnstile', nonce: 'nonce_ns_1' });
-    expect(nsHtml).not.toContain('/api/account/signIn');
-    expect(nsHtml).not.toContain('type="password"');
+    expectExcludes(nsHtml, '/api/account/signIn', 'type="password"');
     document.body.innerHTML = '<div id="turnstile-wrap"><div id="turnstile-slot"></div></div>';
     let nsOpts: Record<string, unknown> | undefined;
     const nsSandbox = createBrowserSandbox(getCustomLoginSiteOrigin('nodeseek'), {

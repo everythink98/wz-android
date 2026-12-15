@@ -1,8 +1,10 @@
+import webStyles from '@/platform/web/styles.generated.json';
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
+import { View, type StyleProp, type ViewStyle } from 'react-native';
 import { WebView } from 'react-native-webview';
 import type { CompatibleSvgArtifact } from '@/platform/media/compatibleImageSources';
 import { escapeHtmlAttribute } from '@/domain/forum/html';
+import { svgStyles as componentStyles } from './styles';
 
 type CompatibleSvgDocumentViewProps = Readonly<{
   artifact: CompatibleSvgArtifact;
@@ -172,11 +174,7 @@ function compatibleSvgDocumentHtml(documentDataUri: string, readyMessage: string
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; connect-src 'none'; font-src 'none'; form-action 'none'; frame-src 'none'; media-src 'none'; object-src 'none'; script-src 'nonce-wz-svg-ready'; worker-src 'none'">
-<style>
-html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: transparent; }
-body { display: flex; align-items: center; justify-content: center; }
-img { display: block; width: 100%; height: 100%; object-fit: contain; background: transparent; }
-</style>
+<style>${webStyles.svgDocument}</style>
 </head>
 <body>
 <img alt="" src="${escapeHtmlAttribute(documentDataUri)}">
@@ -211,14 +209,3 @@ function isLocalBootstrapDocumentUrl(value: string) {
   const url = String(value || '').trim();
   return /^about:blank$/i.test(url);
 }
-
-const componentStyles = StyleSheet.create({
-  container: {
-    flex: 1,
-    overflow: 'hidden'
-  },
-  webView: {
-    backgroundColor: 'transparent',
-    flex: 1
-  }
-});

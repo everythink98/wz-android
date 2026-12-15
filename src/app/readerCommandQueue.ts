@@ -47,9 +47,12 @@ export function createReaderCommandQueue() {
     preferences: ReaderState['settings']['contentSources'];
     disableCounts: Partial<Record<Source, number>>;
   } = { preferences: committed.settings.contentSources, disableCounts: {} };
-  let pending: Operation[] = [];
+  const pending: Operation[] = [];
   let projection = committed;
-  const currentSnapshot = () => ({ data: projection, status, committedContentSources }) as const;
+  // Between reads, a burst of commands can share the same unpublished collection copies.
+  let published = projection;
+  const expose = () => (published = projection);
+  const currentSnapshot = () => ({ data: expose(), status, committedContentSources }) as const;
   let snapshot = currentSnapshot();
   const acceptCommitted = (next: ReaderState) => {
     committed = next;
@@ -73,10 +76,11 @@ export function createReaderCommandQueue() {
   };
   const project = () => {
     projection = projectReaderQueue(committed, pending);
+    published = projection;
   };
   const dataRef = {
     get current() {
-      return projection;
+      return expose();
     }
   };
   return {
@@ -117,7 +121,7 @@ export function createReaderCommandQueue() {
       if (lifetime.signal.aborted || status !== 'ready') return null;
       const operation: Operation = { command, owner: lifetime.signal };
       pending.push(operation);
-      projection = projectReaderCommand(projection, command);
+      projection = projectReaderCommand(projection, command, published);
       return operation;
     },
     requireRestart() {
@@ -127,9 +131,11 @@ export function createReaderCommandQueue() {
       const previous = projection;
       const previousContentSources = committedContentSources;
       const matches = change && pending[0] === operation && confirmsProjection(committed, operation.command, change);
-      pending = pending.filter((item) => item !== operation);
+      const index = pending.indexOf(operation);
+      if (index >= 0) pending.splice(index, 1);
       if (change) acceptCommitted(matches && !pending.length ? projection : applyReaderChange(committed, change));
       if (!matches) project();
+      else if (!pending.length) published = projection;
       return projection !== previous || committedContentSources !== previousContentSources;
     }
   };

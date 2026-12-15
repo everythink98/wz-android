@@ -1,4 +1,4 @@
-import { Fragment, useState, type Dispatch, type SetStateAction } from 'react';
+import { Fragment, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react';
 import { Image, Pressable, Text, View } from 'react-native';
 import { ActivityIndicator } from 'react-native-paper';
 import {
@@ -362,6 +362,18 @@ export function TopicAttachmentPanel({
     context?.source === 'linuxdo' &&
     context.canUploadAttachments &&
     context.allowedExtensions.some((extension) => !IMAGE_EXTENSIONS.has(extension));
+  const actionButton = (label: string, disabled: boolean, onPress: () => void, icon: ReactNode, expanded?: boolean) => (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={expanded === undefined ? { disabled } : { disabled, expanded }}
+      style={[styles.attachmentAction, disabled && styles.disabled]}
+      disabled={disabled}
+      onPress={onPress}
+    >
+      {icon}
+    </Pressable>
+  );
   return (
     <>
       {c.errors.attachments ? <Text style={styles.error}>{c.errors.attachments}</Text> : null}
@@ -443,61 +455,44 @@ export function TopicAttachmentPanel({
               ) : null}
             </View>
             <View style={styles.attachmentActions}>
-              {file.kind === 'yaohuo-file' ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`${descriptionFileUri === file.uri ? '收起说明' : file.description ? '编辑说明' : '添加说明'} ${file.name}`}
-                  accessibilityState={{ disabled: c.busy, expanded: descriptionFileUri === file.uri }}
-                  style={[styles.attachmentAction, c.busy && styles.disabled]}
-                  disabled={c.busy}
-                  onPress={panelAction(() =>
-                    setDescriptionFileUri((current) => (current === file.uri ? null : file.uri))
-                  )}
-                >
-                  <Pencil size={20} color={theme.muted} />
-                </Pressable>
-              ) : null}
+              {file.kind === 'yaohuo-file'
+                ? actionButton(
+                    `${descriptionFileUri === file.uri ? '收起说明' : file.description ? '编辑说明' : '添加说明'} ${file.name}`,
+                    c.busy,
+                    panelAction(() => setDescriptionFileUri((current) => (current === file.uri ? null : file.uri))),
+                    <Pencil size={20} color={theme.muted} />,
+                    descriptionFileUri === file.uri
+                  )
+                : null}
               {file.kind !== 'yaohuo-file' &&
               file.error !== UNKNOWN_UPLOAD_FILE_MISSING &&
               file.status !== 'uploaded' &&
-              file.status !== 'uploading' ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`${file.status === 'failed' ? '重试上传' : file.status === 'unknown' ? '核对后重传' : '上传并插入'} ${file.name}`}
-                  accessibilityState={{ disabled: uploadDisabled }}
-                  style={[styles.attachmentAction, uploadDisabled && styles.disabled]}
-                  disabled={uploadDisabled}
-                  onPress={panelAction(() => c.uploadFiles([file]))}
-                >
-                  {file.status === 'queued' ? (
-                    <Upload size={20} color={theme.primary} />
-                  ) : (
-                    <RotateCw size={20} color={theme.primary} />
-                  )}
-                </Pressable>
-              ) : null}
-              {file.markup ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`插入正文 ${file.name}`}
-                  accessibilityState={{ disabled: insertDisabled }}
-                  style={[styles.attachmentAction, insertDisabled && styles.disabled]}
-                  disabled={insertDisabled}
-                  onPress={() => void insertMarkup(file.markup!)}
-                >
-                  <CornerDownLeft size={20} color={theme.primary} />
-                </Pressable>
-              ) : null}
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={`移出草稿 ${file.name}`}
-                accessibilityState={{ disabled: removeDisabled }}
-                style={[styles.attachmentAction, removeDisabled && styles.disabled]}
-                disabled={removeDisabled}
-                onPress={panelAction(() => c.removeAttachment(file))}
-              >
+              file.status !== 'uploading'
+                ? actionButton(
+                    `${file.status === 'failed' ? '重试上传' : file.status === 'unknown' ? '核对后重传' : '上传并插入'} ${file.name}`,
+                    uploadDisabled,
+                    panelAction(() => c.uploadFiles([file])),
+                    file.status === 'queued' ? (
+                      <Upload size={20} color={theme.primary} />
+                    ) : (
+                      <RotateCw size={20} color={theme.primary} />
+                    )
+                  )
+                : null}
+              {file.markup
+                ? actionButton(
+                    `插入正文 ${file.name}`,
+                    insertDisabled,
+                    () => void insertMarkup(file.markup!),
+                    <CornerDownLeft size={20} color={theme.primary} />
+                  )
+                : null}
+              {actionButton(
+                `移出草稿 ${file.name}`,
+                removeDisabled,
+                panelAction(() => c.removeAttachment(file)),
                 <X size={20} color={theme.muted} />
-              </Pressable>
+              )}
             </View>
           </View>
           {file.error ? <Text style={styles.error}>{file.error}</Text> : null}

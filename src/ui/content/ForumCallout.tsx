@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { Pressable, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
+import { Pressable, View, type StyleProp, type ViewStyle } from 'react-native';
 import {
   Bug,
   Check,
@@ -21,8 +21,9 @@ import {
   type DiscourseCalloutTone,
   type DiscourseCalloutType
 } from '@/domain/forum/callouts';
-import { readerRadii, alphaColor, type ReaderTheme } from '@/ui/theme/tokens';
+import { alphaColor, type ReaderTheme } from '@/ui/theme/tokens';
 import { DisclosureChevron } from '@/ui/controls/ExpandableControls';
+import { calloutStyles } from './styles';
 
 const CALLOUT_ICONS = {
   note: SquarePen,
@@ -114,36 +115,3 @@ export function ForumCallout({
     </View>
   );
 }
-
-const calloutStyles = StyleSheet.create({
-  callout: {
-    alignSelf: 'stretch',
-    borderRadius: readerRadii.content,
-    borderWidth: StyleSheet.hairlineWidth,
-    marginBottom: 12,
-    marginTop: 8,
-    overflow: 'hidden',
-    paddingBottom: 12,
-    paddingLeft: 12,
-    paddingRight: 12,
-    paddingTop: 4
-  },
-  header: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    gap: 8
-  },
-  foldableHeader: {
-    minHeight: 48
-  },
-  icon: {
-    alignItems: 'center',
-    height: 20,
-    justifyContent: 'center',
-    width: 20
-  },
-  title: {
-    flex: 1,
-    minWidth: 0
-  }
-});

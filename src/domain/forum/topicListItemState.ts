@@ -1,5 +1,6 @@
 import type { ReaderMembership } from '@/domain/reader/readerRecordState';
 import { topicKey, type ReaderSettings } from '@/domain/reader/readerData';
+import { createListenerSet } from '@/domain/shared/listenerSet';
 import type { Topic } from './models';
 import type { DiscourseVisitedState } from './discourseReading';
 
@@ -49,7 +50,7 @@ type TopicListItemSelection = {
 
 export function createTopicListItemStateStore(initial: TopicListItemStateIndex) {
   let index = initial;
-  const listeners = new Set<() => void>();
+  const listeners = createListenerSet();
   return {
     select(topic: Topic): TopicListItemSelection {
       let currentIndex = index;
@@ -72,21 +73,17 @@ export function createTopicListItemStateStore(initial: TopicListItemStateIndex) 
       return {
         getSnapshot,
         subscribe(listener) {
-          const onIndexChange = () => {
+          return listeners.subscribe(() => {
             const previous = snapshot;
             if (getSnapshot() !== previous) listener();
-          };
-          listeners.add(onIndexChange);
-          return () => {
-            listeners.delete(onIndexChange);
-          };
+          });
         }
       };
     },
     setIndex(next: TopicListItemStateIndex) {
       if (next === index) return;
       index = next;
-      listeners.forEach((listener) => listener());
+      listeners.notify();
     }
   };
 }

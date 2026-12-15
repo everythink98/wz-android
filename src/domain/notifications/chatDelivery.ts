@@ -445,17 +445,62 @@ function candidateRule(
   return scoped && !inChannel ? 'unverified' : undefined;
 }
 
+type HistoryOrder = readonly (number | ChatHistoryMessage)[];
+
+// A decision may classify many candidates against the same channel or thread.
+// Keep first positions and the last surviving anchor local to this observation.
+function createHistoryLookup() {
+  const anchors = new Map<HistoryAnchor, Set<number>>();
+  const idsFor = (anchor: HistoryAnchor) => {
+    let ids = anchors.get(anchor);
+    if (!ids) {
+      ids = new Set(anchor.orderedIds);
+      anchors.set(anchor, ids);
+    }
+    return ids;
+  };
+  const positions = new Map<HistoryOrder, Map<number, number>>();
+  const tails = new Map<HistoryAnchor, { order: HistoryOrder; threadId?: string; index: number }>();
+  function position(order: HistoryOrder, id: number) {
+    let indices = positions.get(order);
+    if (!indices) {
+      indices = new Map();
+      for (const [index, entry] of order.entries()) {
+        const key = typeof entry === 'number' ? entry : entry.id;
+        if (!indices.has(key)) indices.set(key, index);
+      }
+      positions.set(order, indices);
+    }
+    return indices.get(id) ?? -1;
+  }
+  function lastAnchor(order: HistoryOrder, anchor: HistoryAnchor, threadId?: string) {
+    const cached = tails.get(anchor);
+    if (cached?.order === order && cached.threadId === threadId) return cached.index;
+    const ids = idsFor(anchor);
+    let index = order.length - 1;
+    for (; index >= 0; index--) {
+      const entry = order[index]!;
+      if (threadId !== undefined && typeof entry !== 'number' && entry.threadId !== threadId) continue;
+      if (ids.has(typeof entry === 'number' ? entry : entry.id)) break;
+    }
+    tails.set(anchor, { order, threadId, index });
+    return index;
+  }
+  return { idsFor, position, lastAnchor };
+}
+
 function classifyByEvidence(
   rule: ConfirmationRule,
   target: ChatTarget,
   createdAtMs: number | undefined,
   history: ChatChannelHistory | undefined,
+  lookup: ReturnType<typeof createHistoryLookup>,
   confirmedOrder?: readonly number[]
 ) {
   if (rule.kind !== 'after-baseline') return 'new';
   const { messageId } = target;
   const { anchor, cutoffSecond } = rule;
-  if (anchor?.orderedIds.includes(messageId)) return 'old';
+  if (anchor && lookup.idsFor(anchor).has(messageId)) return 'old';
   if (cutoffSecond !== undefined && createdAtMs !== undefined && second(createdAtMs) <= cutoffSecond) return 'old';
   if (!anchor) return cutoffSecond !== undefined && createdAtMs !== undefined ? 'new' : 'unknown';
   const previousTime = anchor.latestCreatedAtMs;
@@ -463,18 +508,14 @@ function classifyByEvidence(
   const newer = previousTime !== undefined && createdAtMs !== undefined && createdAtMs > previousTime;
   const threadId = target.kind === 'thread' && !usesChannelHistory(target, rule) ? target.threadId : undefined;
   const order = threadId !== undefined && confirmedOrder ? confirmedOrder : history?.messages;
-  const index = order?.findIndex((entry) => (typeof entry === 'number' ? entry : entry.id) === messageId) ?? -1;
+  const index = order ? lookup.position(order, messageId) : -1;
   // The last surviving anchor wins. A later anchor overrides a newer timestamp, but an earlier one
   // cannot satisfy a required cutoff without a timestamp.
   const earlierCanProveNew = !newer && (cutoffSecond === undefined || createdAtMs !== undefined);
   const start = earlierCanProveNew ? 0 : index + 1;
   if (order && index >= 0 && start < order.length && anchor.orderedIds.length) {
-    const anchorIds = new Set(anchor.orderedIds);
-    for (let i = order.length - 1; i >= start; i--) {
-      const entry = order[i]!;
-      if (threadId !== undefined && typeof entry !== 'number' && entry.threadId !== threadId) continue;
-      if (anchorIds.has(typeof entry === 'number' ? entry : entry.id)) return i > index ? 'old' : 'new';
-    }
+    const last = lookup.lastAnchor(order, anchor, threadId);
+    if (last >= start) return last > index ? 'old' : 'new';
   }
   return newer ? 'new' : 'unknown';
 }
@@ -515,6 +556,8 @@ export function decideChatDelivery(
       : undefined);
   if (!state) return { state, settled, rows, work, toConfirm, overflow: false };
 
+  const lookup = createHistoryLookup();
+  const { idsFor } = lookup;
   const scan = 'observedMessages' in observation ? observation : prepareChatDelivery(observation);
   const { observedMessages, retained, channelDirectory, notices, unlocated } = scan;
   const updated = updateChatBaseline(state, scan, initializing);
@@ -598,9 +641,9 @@ export function decideChatDelivery(
     // A saved rule owns the baseline for this retry even if a later tail scan moved the boundary.
     const seenAtBaseline =
       !savedRule &&
-      (oldChannelAnchor?.orderedIds.includes(messageId) ||
-        previousThread?.anchor?.orderedIds.includes(messageId) ||
-        thread?.anchor?.orderedIds.includes(messageId));
+      ((oldChannelAnchor && idsFor(oldChannelAnchor).has(messageId)) ||
+        (previousThread?.anchor && idsFor(previousThread.anchor).has(messageId)) ||
+        (thread?.anchor && idsFor(thread.anchor).has(messageId)));
     if (seenAtBaseline || (target.kind === 'channel' && filtered)) {
       completeSilently();
       continue;
@@ -631,7 +674,9 @@ export function decideChatDelivery(
     const rule = criterion ?? { kind: !observedUnread && canUseNotice ? 'unread-notice' : 'confirm-message' };
     const verified = observedUnread || (rule.kind === 'unread-notice' && canUseNotice);
     const createdAtMs = confirmation?.createdAtMs ?? actual?.createdAtMs;
-    const result = verified ? classifyByEvidence(rule, target, createdAtMs, history, confirmation?.order) : 'unknown';
+    const result = verified
+      ? classifyByEvidence(rule, target, createdAtMs, history, lookup, confirmation?.order)
+      : 'unknown';
     if (result === 'old') {
       completeSilently();
       continue;

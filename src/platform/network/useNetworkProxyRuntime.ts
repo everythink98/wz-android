@@ -22,7 +22,11 @@ import {
   markDiagnosticStage,
   withNativeDiagnosticRequest
 } from '@/platform/diagnostics/diagnostics';
-import { normalizeDiagnosticReason, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
+import {
+  normalizeDiagnosticReason,
+  type DiagnosticFields,
+  type DiagnosticTrace
+} from '@/platform/diagnostics/diagnosticPolicy';
 import {
   activeNetworkProxyProfile,
   enabledNetworkProxyProfile,
@@ -110,6 +114,18 @@ function networkProxyApplyKey(state: NetworkProxyState) {
   return buildProxyApplyFingerprint(enabledNetworkProxyProfile(state));
 }
 
+function buildProxyStatus(current: NetworkProxyState, apply: ProxyApplyState): CurrentNetworkProxyStatus {
+  const mode = networkMode(current);
+  const applyKind = apply.kind;
+  const blockMessage = networkProxyWebViewBlockMessage({
+    applyError: apply.kind === 'failed' ? apply.error : '',
+    applyStatus: applyKind,
+    enabled: mode !== 'system',
+    loaded: applyKind !== 'loading'
+  });
+  return { mode, applyKind, blockMessage };
+}
+
 export function useNetworkProxyRuntime({
   notify,
   baseFetcher = fetch,
@@ -156,6 +172,10 @@ export function useNetworkProxyRuntime({
       const trace = parentTrace || beginDiagnosticTrace('proxy', 'apply', diagnosticProxyState(state));
       const ownsTrace = !parentTrace;
       markDiagnosticStage(trace, 'apply', { channel: 'native', state: 'start' });
+      const isCurrentApply = () => {
+        const current = applyStateRef.current;
+        return !operation.owner.signal.aborted && current.kind === 'applying' && current.operation === operation;
+      };
       const task = proxyApplyQueueRef.current
         .then(() => {
           requireNetworkProxyOwner(operation.owner);
@@ -163,36 +183,20 @@ export function useNetworkProxyRuntime({
         })
         .then(() => {
           const status: SettledApplyStatus = profile ? 'applied' : 'disabled';
-          const current = applyStateRef.current;
-          if (!operation.owner.signal.aborted && current.kind === 'applying' && current.operation === operation) {
-            setApplyState({ kind: status }, state);
-          }
+          if (isCurrentApply()) setApplyState({ kind: status }, state);
           markDiagnosticStage(trace, 'apply', { channel: 'native', state: status });
-          if (ownsTrace) {
-            finishDiagnosticTrace(trace, 'success', { state: status });
-          }
+          if (ownsTrace) finishDiagnosticTrace(trace, 'success', { state: status });
           return status;
         })
         .catch((error) => {
           const message = errorMessage(error);
-          const current = applyStateRef.current;
-          if (!operation.owner.signal.aborted && current.kind === 'applying' && current.operation === operation) {
+          if (isCurrentApply()) {
             setApplyState({ kind: 'failed', cause: 'apply', error: message });
-            if (notifyOnFailure) {
-              notifyRef.current(message);
-            }
+            if (notifyOnFailure) notifyRef.current(message);
           }
-          markDiagnosticStage(trace, 'apply', {
-            channel: 'native',
-            state: 'failed',
-            reason: normalizeDiagnosticReason(error)
-          });
-          if (ownsTrace) {
-            finishDiagnosticTrace(trace, 'failure', {
-              state: 'failed',
-              reason: normalizeDiagnosticReason(error)
-            });
-          }
+          const reason = normalizeDiagnosticReason(error);
+          markDiagnosticStage(trace, 'apply', { channel: 'native', state: 'failed', reason });
+          if (ownsTrace) finishDiagnosticTrace(trace, 'failure', { state: 'failed', reason });
           throw error;
         });
       const operation: ProxyApplyOperation = {
@@ -378,84 +382,81 @@ export function useNetworkProxyRuntime({
     [applyPersistedProxyState, networkModeQueue, replaceProxyState]
   );
 
-  const upsertProxyProfile = useCallback(
-    async (input: Partial<NetworkProxyProfile>) => {
+  const mutateAndApplyProxyState = useCallback(
+    async (
+      update: (current: NetworkProxyState) => NetworkProxyState,
+      options?: { resetInvalid?: boolean; retryActiveId?: string }
+    ) => {
       const owner = requireNetworkProxyOwner(ownerRef.current);
-      const profile = createNetworkProxyProfile(input);
-      const errors = validateNetworkProxyProfile(profile);
-      if (Object.keys(errors).length) {
-        throw new Error(Object.values(errors)[0] || '代理配置不正确');
-      }
-      const result = await replaceProxyState((latest) => {
-        const exists = latest.profiles.some((item) => item.id === profile.id);
-        const existing = latest.profiles.find((item) => item.id === profile.id);
-        const activeId = latest.activeId || profile.id;
-        if (existing && sameNetworkProxyProfile(existing, profile) && activeId === latest.activeId) {
-          return latest;
-        }
-        const profiles = exists
-          ? latest.profiles.map((item) => (item.id === profile.id ? profile : item))
-          : [...latest.profiles, profile];
-        if (!exists && profiles.length > MAX_NETWORK_PROXY_PROFILES) {
-          throw new Error('最多保存 10 个代理。');
-        }
-        return {
-          ...latest,
-          activeId,
-          profiles
-        };
-      });
+      const result = await replaceProxyState(update, undefined, options);
       requireNetworkProxyOwner(owner);
       if (result.requiresApply) {
         await applyPersistedProxyState(result.state);
       }
     },
     [applyPersistedProxyState, replaceProxyState]
+  );
+
+  const upsertProxyProfile = useCallback(
+    (input: Partial<NetworkProxyProfile>) => {
+      try {
+        requireNetworkProxyOwner(ownerRef.current);
+        const profile = createNetworkProxyProfile(input);
+        const errors = validateNetworkProxyProfile(profile);
+        if (Object.keys(errors).length) {
+          throw new Error(Object.values(errors)[0] || '代理配置不正确');
+        }
+        return mutateAndApplyProxyState((latest) => {
+          const existing = latest.profiles.find((item) => item.id === profile.id);
+          const activeId = latest.activeId || profile.id;
+          if (existing && sameNetworkProxyProfile(existing, profile) && activeId === latest.activeId) {
+            return latest;
+          }
+          const profiles = existing
+            ? latest.profiles.map((item) => (item.id === profile.id ? profile : item))
+            : [...latest.profiles, profile];
+          if (!existing && profiles.length > MAX_NETWORK_PROXY_PROFILES) {
+            throw new Error('最多保存 10 个代理。');
+          }
+          return { ...latest, activeId, profiles };
+        });
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    },
+    [mutateAndApplyProxyState]
   );
 
   const deleteProxyProfile = useCallback(
-    async (id: string) => {
-      const owner = requireNetworkProxyOwner(ownerRef.current);
-      const result = await replaceProxyState((current) => {
-        if (!current.profiles.some((profile) => profile.id === id)) {
-          return current;
-        }
-        return removeNetworkProxyProfile(current, id);
-      });
-      requireNetworkProxyOwner(owner);
-      if (result.requiresApply) {
-        await applyPersistedProxyState(result.state);
-      }
-    },
-    [applyPersistedProxyState, replaceProxyState]
+    (id: string) =>
+      mutateAndApplyProxyState((current) =>
+        current.profiles.some((profile) => profile.id === id) ? removeNetworkProxyProfile(current, id) : current
+      ),
+    [mutateAndApplyProxyState]
   );
 
   const selectProxyProfile = useCallback(
-    async (id: string) => {
-      const owner = requireNetworkProxyOwner(ownerRef.current);
-      const result = await replaceProxyState(
-        (latest) => {
-          if (!latest.profiles.some((profile) => profile.id === id) || latest.activeId === id) {
-            return latest;
-          }
-          return {
-            ...latest,
-            activeId: id
-          };
-        },
-        undefined,
+    (id: string) =>
+      mutateAndApplyProxyState(
+        (latest) =>
+          !latest.profiles.some((profile) => profile.id === id) || latest.activeId === id
+            ? latest
+            : { ...latest, activeId: id },
         { retryActiveId: id }
-      );
-      requireNetworkProxyOwner(owner);
-      if (result.requiresApply) {
-        await applyPersistedProxyState(result.state);
-      }
-    },
-    [applyPersistedProxyState, replaceProxyState]
+      ),
+    [mutateAndApplyProxyState]
   );
 
   const ensureNetworkProxyReady = useCallback(async () => {
     const owner = requireNetworkProxyOwner(ownerRef.current);
+    const blockGuard = (
+      fields: DiagnosticFields,
+      reason: 'network_error' | 'missing_credential' | 'not_ready',
+      message: string
+    ): never => {
+      finishDiagnosticTrace(beginDiagnosticTrace('proxy', 'guard', fields), 'blocked', { reason });
+      throw new Error(message);
+    };
     await withAbortableTimeout(
       async () => {
         requireNetworkProxyOwner(owner);
@@ -468,32 +469,18 @@ export function useNetworkProxyRuntime({
         const current = proxyStateRef.current;
         const apply = applyStateRef.current;
         if (apply.kind === 'failed') {
-          const trace = beginDiagnosticTrace('proxy', 'guard', {
-            isEnabled: current.enabled,
-            hasProxy: Boolean(activeNetworkProxyProfile(current)),
-            state: 'failed'
-          });
-          finishDiagnosticTrace(trace, 'blocked', { reason: 'network_error' });
-          throw new Error(apply.error || '代理状态不确定，请重新应用代理设置。');
+          blockGuard(
+            { isEnabled: current.enabled, hasProxy: Boolean(activeNetworkProxyProfile(current)), state: 'failed' },
+            'network_error',
+            apply.error || '代理状态不确定，请重新应用代理设置。'
+          );
         }
-        if (networkMode(current) === 'system') {
-          return;
-        }
+        if (networkMode(current) === 'system') return;
         if (!enabledNetworkProxyProfile(current)) {
-          const trace = beginDiagnosticTrace('proxy', 'guard', { isEnabled: true, hasProxy: false });
-          finishDiagnosticTrace(trace, 'blocked', { reason: 'missing_credential' });
-          throw new Error('代理未选择。');
+          blockGuard({ isEnabled: true, hasProxy: false }, 'missing_credential', '代理未选择。');
         }
         if (apply.kind !== 'applied') {
-          const trace = beginDiagnosticTrace('proxy', 'guard', {
-            isEnabled: true,
-            hasProxy: true,
-            state: apply.kind
-          });
-          finishDiagnosticTrace(trace, 'blocked', {
-            reason: 'not_ready'
-          });
-          throw new Error('代理未生效。');
+          blockGuard({ isEnabled: true, hasProxy: true, state: apply.kind }, 'not_ready', '代理未生效。');
         }
       },
       { signal: owner.signal, canceledError: () => new Error(NETWORK_PROXY_RUNTIME_ENDED_MESSAGE) }
@@ -535,26 +522,12 @@ export function useNetworkProxyRuntime({
   useLayoutEffect(() => registerAppNetworkProxy(ensureNetworkProxyReady), [ensureNetworkProxyReady]);
   useEffect(() => setDefaultAvatarFetcher(networkProxyFetcher), [networkProxyFetcher]);
 
-  const readCurrentNetworkProxyStatus = useCallback((): CurrentNetworkProxyStatus => {
-    const current = proxyStateRef.current;
-    const apply = applyStateRef.current;
-    const mode = networkMode(current);
-    const applyKind = apply.kind;
-    const blockMessage = networkProxyWebViewBlockMessage({
-      applyError: apply.kind === 'failed' ? apply.error : '',
-      applyStatus: applyKind,
-      enabled: mode !== 'system',
-      loaded: applyKind !== 'loading'
-    });
-    return { mode, applyKind, blockMessage };
-  }, []);
+  const readCurrentNetworkProxyStatus = useCallback(
+    (): CurrentNetworkProxyStatus => buildProxyStatus(proxyStateRef.current, applyStateRef.current),
+    []
+  );
 
-  const webViewBlockMessage = networkProxyWebViewBlockMessage({
-    applyError,
-    applyStatus,
-    enabled: networkMode(proxyState) !== 'system',
-    loaded
-  });
+  const webViewBlockMessage = buildProxyStatus(proxyState, applyState).blockMessage;
 
   return {
     activeProfile,

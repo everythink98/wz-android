@@ -14,7 +14,6 @@ const MAX_LOG_BYTES = 1024 * 1024;
 const CURRENT_LOG_NAME = 'forum-reader-diagnostic-current.jsonl';
 const PREVIOUS_LOG_NAME = 'forum-reader-diagnostic-previous.jsonl';
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
 const MAX_PENDING_BYTES = 128 * 1024;
 
 type DiagnosticSessionStatus =
@@ -48,7 +47,7 @@ export type DiagnosticExportMetadata = {
 let writerInstalled = false;
 type NativeDiagnosticBatch = { readonly lines: string; readonly byteLength: number; watchdog: 'armed' | 'expired' };
 type DiagnosticFlushState = {
-  pending: { phase: 'empty' } | { phase: 'waiting' | 'scheduled'; chunks: Uint8Array[]; byteLength: number };
+  pending: { phase: 'empty' } | { phase: 'waiting' | 'scheduled'; lines: string[]; byteLength: number };
   native: { phase: 'idle' } | { phase: 'occupied'; batch: NativeDiagnosticBatch };
   tail: Promise<void>;
   queuedNativeBytes: number;
@@ -121,13 +120,25 @@ function joinedBytes(chunks: Uint8Array[], byteLength: number) {
   return joined;
 }
 
+function utf8ByteLength(text: string) {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length && (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+      bytes += 4;
+      i += 1;
+    } else bytes += 3;
+  }
+  return bytes;
+}
+
 function bufferedDiagnosticLines() {
   const pending = diagnosticFlush.pending;
   return (
     (diagnosticFlush.native.phase === 'occupied' ? diagnosticFlush.native.batch.lines : '') +
-    decoder.decode(
-      joinedBytes(pending.phase === 'empty' ? [] : pending.chunks, pending.phase === 'empty' ? 0 : pending.byteLength)
-    )
+    (pending.phase === 'empty' ? '' : pending.lines.join(''))
   );
 }
 
@@ -156,11 +167,11 @@ async function beforeDiagnosticDeadline<T>(read: () => Promise<T>, deadline: num
 function flushPendingDiagnosticLines() {
   if (diagnosticFlush.pending.phase === 'scheduled') diagnosticFlush.pending.phase = 'waiting';
   if (diagnosticFlush.native.phase === 'occupied' || diagnosticFlush.pending.phase === 'empty') return;
-  const { chunks: pending, byteLength } = diagnosticFlush.pending;
+  const { lines: pending, byteLength } = diagnosticFlush.pending;
   diagnosticFlush.pending = { phase: 'empty' };
   const native = nativeDiagnosticJournal();
   if (native?.appendBatch) {
-    const lines = decoder.decode(joinedBytes(pending, byteLength));
+    const lines = pending.join('');
     const batch: NativeDiagnosticBatch = { lines, byteLength, watchdog: 'armed' };
     diagnosticFlush.queuedNativeBytes += byteLength;
     diagnosticFlush.native = { phase: 'occupied', batch };
@@ -194,7 +205,8 @@ function flushPendingDiagnosticLines() {
       batch = [];
       batchBytes = 0;
     };
-    for (const bytes of pending) {
+    for (const line of pending) {
+      const bytes = encoder.encode(line);
       if (bytes.byteLength > MAX_LOG_BYTES) {
         continue;
       }
@@ -246,22 +258,19 @@ export function appendDiagnosticEvent(event: DiagnosticEvent) {
 
 function enqueueDiagnosticLine(line: string) {
   try {
-    const bytes = encoder.encode(line);
+    const lineBytes = utf8ByteLength(line);
     // Keep the JS->Native queue bounded even while native storage is unavailable.
     const limit = nativeDiagnosticJournal()?.appendBatch ? MAX_PENDING_BYTES : 3 * MAX_LOG_BYTES;
     const pending = diagnosticFlush.pending;
-    if (
-      bytes.byteLength + (pending.phase === 'empty' ? 0 : pending.byteLength) + diagnosticFlush.queuedNativeBytes >
-      limit
-    ) {
+    if (lineBytes + (pending.phase === 'empty' ? 0 : pending.byteLength) + diagnosticFlush.queuedNativeBytes > limit) {
       droppedCount += 1;
       return;
     }
     if (pending.phase === 'empty') {
-      diagnosticFlush.pending = { phase: 'waiting', chunks: [bytes], byteLength: bytes.byteLength };
+      diagnosticFlush.pending = { phase: 'waiting', lines: [line], byteLength: lineBytes };
     } else {
-      pending.chunks.push(bytes);
-      pending.byteLength += bytes.byteLength;
+      pending.lines.push(line);
+      pending.byteLength += lineBytes;
     }
     scheduleDiagnosticFlush();
   } catch {
@@ -389,6 +398,15 @@ function indexDiagnosticLine(timeline: DiagnosticTimeline, line: string, parsed?
   return entry;
 }
 
+function sourceCoverage(source: Set<DiagnosticLine>, status: string, damagedLineCount: number) {
+  return {
+    status: damagedLineCount && status === 'available' ? 'partial' : status,
+    eventCount: source.size,
+    damagedLineCount,
+    ...timeRange(source)
+  };
+}
+
 function addDiagnosticSource(timeline: DiagnosticTimeline, content: string, status: string) {
   const source = new Set<DiagnosticLine>();
   let damagedLineCount = 0;
@@ -400,12 +418,7 @@ function addDiagnosticSource(timeline: DiagnosticTimeline, content: string, stat
       damagedLineCount++;
     }
   }
-  return {
-    status: damagedLineCount && status === 'available' ? 'partial' : status,
-    eventCount: source.size,
-    damagedLineCount,
-    ...timeRange(source)
-  };
+  return sourceCoverage(source, status, damagedLineCount);
 }
 
 function addNativeSource(timeline: DiagnosticTimeline, content: string, status: string) {
@@ -428,12 +441,7 @@ function addNativeSource(timeline: DiagnosticTimeline, content: string, status: 
   return {
     damaged,
     rejected: network.length - normalized.length,
-    coverage: {
-      status: damaged ? 'partial' : status,
-      eventCount: source.size,
-      damagedLineCount: 0,
-      ...timeRange(source)
-    }
+    coverage: sourceCoverage(source, damaged ? 'partial' : status, 0)
   };
 }
 

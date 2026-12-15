@@ -3,17 +3,7 @@ import { recordUserInteraction } from '@/platform/network/userPresence';
 import type { MoreScreenStyles } from '../styles';
 import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { NavigationContext } from '@react-navigation/native';
-import {
-  Alert,
-  BackHandler,
-  Keyboard,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Text,
-  useWindowDimensions,
-  View
-} from 'react-native';
+import { Alert, BackHandler, Keyboard, Pressable, ScrollView, Text, useWindowDimensions, View } from 'react-native';
 import { ArrowLeft, Check, Pencil, Plus, Trash2, X } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { SettingsFormActions } from './SettingsControls';
@@ -22,7 +12,7 @@ import { EmptyText } from '@/ui/controls/FeedbackStates';
 import { SettingRail } from '@/ui/controls/SelectionControls';
 import { KeyboardEvents, useKeyboardState } from 'react-native-keyboard-controller';
 import { ModalSheetFrame, ModalSheetHeader } from '@/ui/controls/ModalSheetFrame';
-import { alphaColor, readerRadii, type ReaderTheme } from '@/ui/theme/tokens';
+import { alphaColor, type ReaderTheme } from '@/ui/theme/tokens';
 import {
   createNetworkProxyProfile,
   validateNetworkProxyProfile,
@@ -31,6 +21,7 @@ import {
   type NetworkProxyState
 } from '@/platform/network/networkProxy';
 import { errorMessage } from '@/platform/network/errors';
+import { proxyStyles } from '../networkStyles';
 
 type ProxyOpeningState = { phase: 'closed' } | { phase: 'ready' | 'running'; opening: object };
 
@@ -129,7 +120,7 @@ export function NetworkProxyScreen({
   const selecting = selectedIds.length > 0;
   const applying = applyStatus === 'applying';
   const shownState = applying ? (confirmedState ?? proxyState) : proxyState;
-  const accentColor = theme.dark ? theme.primary : theme.primaryStrong;
+  const accentColor = theme.accent;
   const accentSoftColor = alphaColor(theme.primary, theme.dark ? 0.14 : 0.06);
   const accentBorderColor = alphaColor(theme.primary, theme.dark ? 0.28 : 0.16);
   const cardColor = theme.surface;
@@ -249,48 +240,65 @@ export function NetworkProxyScreen({
     }
   };
 
-  const deleteProfiles = (ids: readonly string[]) => {
-    return executeProxyTask(async () => {
-      for (const id of ids) {
-        await onDeleteProfile(id);
-      }
-    });
-  };
-
-  const deleteSelectedProfiles = () => {
-    Alert.alert('删除代理', `确定删除选中的 ${selectedIds.length} 个代理？`, [
+  const confirmDeleteProfiles = (ids: readonly string[], message: string, onDeleted: () => void) => {
+    Alert.alert('删除代理', message, [
       { text: '取消', style: 'cancel' },
       {
         text: '删除',
         style: 'destructive',
         onPress: async () => {
-          const result = await deleteProfiles(selectedIds);
-          if (result) {
-            setSelectedIds([]);
-          }
+          const result = await executeProxyTask(async () => {
+            for (const id of ids) await onDeleteProfile(id);
+          });
+          if (result) onDeleted();
         }
       }
     ]);
   };
+
+  const deleteSelectedProfiles = () =>
+    confirmDeleteProfiles(selectedIds, `确定删除选中的 ${selectedIds.length} 个代理？`, () => setSelectedIds([]));
 
   const deleteDraftProfile = () => {
     if (draftState.mode !== 'edit' || !draftState.draft.id) return;
-    const targetId = draftState.draft.id;
-    const targetName = draftState.draft.name;
-    Alert.alert('删除代理', `确定删除代理「${targetName}」？`, [
-      { text: '取消', style: 'cancel' },
-      {
-        text: '删除',
-        style: 'destructive',
-        onPress: async () => {
-          const result = await deleteProfiles([targetId]);
-          if (result) {
-            Keyboard.dismiss();
-            setDraftState({ mode: 'closed' });
-          }
-        }
-      }
-    ]);
+    confirmDeleteProfiles([draftState.draft.id], `确定删除代理「${draftState.draft.name}」？`, () => {
+      Keyboard.dismiss();
+      setDraftState({ mode: 'closed' });
+    });
+  };
+
+  const renderProxyField = (
+    field: Exclude<keyof Draft, 'id' | 'protocol'>,
+    label: string,
+    extra: {
+      autoCapitalize?: 'none';
+      keyboardType?: 'number-pad';
+      placeholder?: string;
+      secureTextEntry?: boolean;
+      style?: object;
+    } = {}
+  ) => {
+    const error = visibleErrors[field];
+    return (
+      <View style={[styles.stack, extra.style]}>
+        <TextInput
+          accessibilityLabel={label}
+          autoCapitalize={extra.autoCapitalize}
+          autoComplete={extra.secureTextEntry ? 'off' : undefined}
+          importantForAutofill={extra.secureTextEntry ? 'no' : undefined}
+          autoCorrect={false}
+          keyboardType={extra.keyboardType}
+          placeholder={extra.placeholder || label}
+          placeholderTextColor={theme.muted}
+          secureTextEntry={extra.secureTextEntry}
+          style={styles.input}
+          value={draft[field]}
+          onChange={recordUserInteraction}
+          onChangeText={(value) => updateDraft({ [field]: value })}
+        />
+        {error ? <Text style={styles.errorText}>{error}</Text> : null}
+      </View>
+    );
   };
 
   return (
@@ -430,8 +438,8 @@ export function NetworkProxyScreen({
             accessibilityState={{ disabled: busy }}
             style={({ pressed }) => [
               proxyStyles.addRow,
-              (busy || pressed) && { opacity: 0.6 },
-              proxyState.profiles.length ? { borderTopColor: theme.line, marginTop: 6 } : { borderTopWidth: 0 }
+              (busy || pressed) && proxyStyles.addRowMuted,
+              proxyState.profiles.length ? { borderTopColor: theme.line, marginTop: 6 } : proxyStyles.addRowFirst
             ]}
             onPress={openCreate}
           >
@@ -468,60 +476,23 @@ export function NetworkProxyScreen({
             value={draft.protocol}
             onChange={(value) => updateDraft({ protocol: value as NetworkProxyProtocol })}
           />
-          <ProxyInput
-            label="名称"
-            value={draft.name}
-            error={visibleErrors.name}
-            styles={styles}
-            theme={theme}
-            onChangeText={(name) => updateDraft({ name })}
-          />
+          {renderProxyField('name', '名称')}
           <View style={proxyStyles.fieldRow}>
-            <ProxyInput
-              label="服务器"
-              value={draft.host}
-              error={visibleErrors.host}
-              styles={styles}
-              theme={theme}
-              autoCapitalize="none"
-              style={proxyStyles.fieldMain}
-              onChangeText={(host) => updateDraft({ host })}
-            />
-            <ProxyInput
-              label="端口"
-              value={draft.port}
-              error={visibleErrors.port}
-              styles={styles}
-              theme={theme}
-              keyboardType="number-pad"
-              style={proxyStyles.portField}
-              onChangeText={(port) => updateDraft({ port })}
-            />
+            {renderProxyField('host', '服务器', { autoCapitalize: 'none', style: proxyStyles.fieldMain })}
+            {renderProxyField('port', '端口', { keyboardType: 'number-pad', style: proxyStyles.portField })}
           </View>
           <View style={proxyStyles.fieldRow}>
-            <ProxyInput
-              label="用户名"
-              value={draft.username}
-              error={visibleErrors.username}
-              styles={styles}
-              theme={theme}
-              autoCapitalize="none"
-              placeholder="可空"
-              style={proxyStyles.fieldMain}
-              onChangeText={(username) => updateDraft({ username })}
-            />
-            <ProxyInput
-              label="密码"
-              value={draft.password}
-              error={visibleErrors.password}
-              styles={styles}
-              theme={theme}
-              autoCapitalize="none"
-              placeholder="可空"
-              secureTextEntry
-              style={proxyStyles.fieldMain}
-              onChangeText={(password) => updateDraft({ password })}
-            />
+            {renderProxyField('username', '用户名', {
+              autoCapitalize: 'none',
+              placeholder: '可空',
+              style: proxyStyles.fieldMain
+            })}
+            {renderProxyField('password', '密码', {
+              autoCapitalize: 'none',
+              placeholder: '可空',
+              secureTextEntry: true,
+              style: proxyStyles.fieldMain
+            })}
           </View>
         </ScrollView>
         <SettingsFormActions
@@ -535,146 +506,3 @@ export function NetworkProxyScreen({
     </View>
   );
 }
-
-function ProxyInput({
-  autoCapitalize,
-  error,
-  keyboardType,
-  label,
-  placeholder,
-  secureTextEntry,
-  style,
-  styles,
-  theme,
-  value,
-  onChangeText
-}: {
-  autoCapitalize?: 'none';
-  error?: string;
-  keyboardType?: 'number-pad';
-  label: string;
-  placeholder?: string;
-  secureTextEntry?: boolean;
-  style?: object;
-  styles: MoreScreenStyles;
-  theme: ReaderTheme;
-  value: string;
-  onChangeText: (value: string) => void;
-}) {
-  return (
-    <View style={[styles.stack, style]}>
-      <TextInput
-        accessibilityLabel={label}
-        autoCapitalize={autoCapitalize}
-        autoComplete={secureTextEntry ? 'off' : undefined}
-        importantForAutofill={secureTextEntry ? 'no' : undefined}
-        autoCorrect={false}
-        keyboardType={keyboardType}
-        placeholder={placeholder || label}
-        placeholderTextColor={theme.muted}
-        secureTextEntry={secureTextEntry}
-        style={styles.input}
-        value={value}
-        onChange={recordUserInteraction}
-        onChangeText={onChangeText}
-      />
-      {error ? <Text style={styles.errorText}>{error}</Text> : null}
-    </View>
-  );
-}
-
-const proxyStyles = StyleSheet.create({
-  content: {
-    paddingHorizontal: 20,
-    paddingVertical: 8
-  },
-  errorBanner: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    gap: 12,
-    marginHorizontal: 16,
-    marginTop: 4
-  },
-  header: {
-    borderBottomWidth: 0,
-    minHeight: 52
-  },
-  headerIcon: {
-    alignItems: 'center',
-    height: 48,
-    justifyContent: 'center',
-    width: 48
-  },
-  headerTitle: {
-    flex: 1,
-    marginHorizontal: 8
-  },
-  card: {
-    paddingVertical: 4
-  },
-  proxyRow: {
-    alignItems: 'center',
-    borderRadius: readerRadii.control,
-    flexDirection: 'row',
-    gap: 8,
-    marginHorizontal: -10,
-    minHeight: 58,
-    paddingLeft: 10,
-    paddingRight: 2,
-    paddingVertical: 6
-  },
-  checkCircle: {
-    alignItems: 'center',
-    borderRadius: readerRadii.pill,
-    borderWidth: 1.5,
-    height: 28,
-    justifyContent: 'center',
-    width: 28
-  },
-  proxyAddress: {
-    flexShrink: 1,
-    fontWeight: '600'
-  },
-  proxyDetails: { flexWrap: 'wrap', rowGap: 0 },
-  proxyHost: { maxWidth: '100%' },
-  proxyStatus: { flexShrink: 1 },
-  addressLine: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    gap: 8,
-    minWidth: 0
-  },
-  currentBadge: {
-    borderRadius: readerRadii.badge,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: 6,
-    paddingVertical: 2
-  },
-  rowActions: {
-    alignItems: 'center',
-    flexDirection: 'row'
-  },
-  addRow: {
-    alignItems: 'center',
-    borderTopWidth: StyleSheet.hairlineWidth,
-    flexDirection: 'row',
-    gap: 8,
-    minHeight: 48,
-    paddingHorizontal: 0,
-    paddingVertical: 10
-  },
-  sheetBody: {
-    gap: 12
-  },
-  fieldRow: {
-    flexDirection: 'row',
-    gap: 10
-  },
-  fieldMain: {
-    flex: 1,
-    minWidth: 0
-  },
-  portField: {
-    width: 112
-  }
-});

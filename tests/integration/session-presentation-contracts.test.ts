@@ -1,20 +1,19 @@
-import { emptyCredentialSummaries, projectTestAccountSessions, testAccountUser } from '../helpers/accountSessions';
+import {
+  createTestSiteSession,
+  createLoggedInSession,
+  emptyCredentialSummaries,
+  projectTestAccountSessions,
+  createSiteSessionStates
+} from '../helpers/accountSessions';
 import { describe, expect, it } from 'vitest';
 import { createSiteAccountViews } from '@/features/more/accountCenter';
 import { authNoticeForSource, authNoticeForSourceError } from '@/domain/session/siteSessionPrompts';
-import { createSiteSessionStates } from '@/domain/session/siteSessionState';
 
 describe('site session prompts', () => {
   it('keeps a confirmed identity available while its account check is running', () => {
     const sessions = projectTestAccountSessions(
       createSiteSessionStates({
-        nodeseek: {
-          currentUser: testAccountUser('nodeseek'),
-          site: 'nodeseek',
-          status: 'logged-in',
-          cookieSummary: ['session'],
-          isVerifying: true
-        }
+        nodeseek: createLoggedInSession('nodeseek', { cookieSummary: ['session'], isVerifying: true })
       })
     );
 
@@ -38,20 +37,8 @@ describe('site session prompts', () => {
   it('presents terminal unknown as retryable without losing public lanes', () => {
     const confirmed = projectTestAccountSessions(
       createSiteSessionStates({
-        nodeseek: {
-          currentUser: testAccountUser('nodeseek'),
-          site: 'nodeseek',
-          status: 'logged-in',
-          cookieSummary: ['session'],
-          isVerifying: false
-        },
-        yaohuo: {
-          currentUser: testAccountUser('yaohuo'),
-          site: 'yaohuo',
-          status: 'logged-in',
-          cookieSummary: ['sid'],
-          isVerifying: false
-        }
+        nodeseek: createLoggedInSession('nodeseek', { cookieSummary: ['session'] }),
+        yaohuo: createLoggedInSession('yaohuo', { cookieSummary: ['sid'] })
       })
     );
     const sessions = {
@@ -96,26 +83,9 @@ describe('site session prompts', () => {
   it('projects one expired NodeSeek session consistently into More, Search, and Topic permissions', () => {
     const sessions = projectTestAccountSessions(
       createSiteSessionStates({
-        nodeseek: {
-          site: 'nodeseek',
-          status: 'expired',
-          cookieSummary: ['cf_clearance'],
-          isVerifying: false
-        },
-        linuxdo: {
-          currentUser: testAccountUser('linuxdo'),
-          site: 'linuxdo',
-          status: 'logged-in',
-          cookieSummary: ['_t'],
-          isVerifying: false
-        },
-        yaohuo: {
-          currentUser: testAccountUser('yaohuo'),
-          site: 'yaohuo',
-          status: 'logged-in',
-          cookieSummary: ['sid'],
-          isVerifying: false
-        }
+        nodeseek: createTestSiteSession('nodeseek', { status: 'expired', cookieSummary: ['cf_clearance'] }),
+        linuxdo: createLoggedInSession('linuxdo', { cookieSummary: ['_t'] }),
+        yaohuo: createLoggedInSession('yaohuo', { cookieSummary: ['sid'] })
       })
     );
     const nodeSeekAccount = createSiteAccountViews(sessions, emptyCredentialSummaries()).find(
@@ -136,24 +106,9 @@ describe('site session prompts', () => {
   it('uses site-specific search hints instead of one generic login prompt', () => {
     const sessions = projectTestAccountSessions(
       createSiteSessionStates({
-        nodeseek: {
-          site: 'nodeseek',
-          status: 'verified',
-          cookieSummary: ['cf_clearance'],
-          isVerifying: false
-        },
-        linuxdo: {
-          site: 'linuxdo',
-          status: 'anonymous',
-          cookieSummary: [],
-          isVerifying: false
-        },
-        yaohuo: {
-          site: 'yaohuo',
-          status: 'expired',
-          cookieSummary: ['sidyaohuo'],
-          isVerifying: false
-        }
+        nodeseek: createTestSiteSession('nodeseek', { status: 'verified', cookieSummary: ['cf_clearance'] }),
+        linuxdo: createTestSiteSession('linuxdo'),
+        yaohuo: createTestSiteSession('yaohuo', { status: 'expired', cookieSummary: ['sidyaohuo'] })
       })
     );
 
@@ -189,12 +144,7 @@ describe('site session prompts', () => {
   it('uses read messages that keep V2EX out of login-specific copy', () => {
     const sessions = projectTestAccountSessions(
       createSiteSessionStates({
-        yaohuo: {
-          site: 'yaohuo',
-          status: 'anonymous',
-          cookieSummary: [],
-          isVerifying: false
-        }
+        yaohuo: createTestSiteSession('yaohuo')
       })
     );
 

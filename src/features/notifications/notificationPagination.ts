@@ -48,13 +48,18 @@ export function previousAggregateSourcePage(
 ) {
   if (!previous?.pages.length) return undefined;
   if (!requested.allCursors) return previous.pages[0];
-  const requestKey = JSON.stringify(requested);
-  const exactIndex = previous.pageParams.findIndex((param) => JSON.stringify(param) === requestKey);
-  if (exactIndex >= 0) return previous.pages[exactIndex];
   const cursor = requested.allCursors[source];
-  if (cursor == null) return undefined;
-  const sourceIndex = previous.pageParams.findIndex((param) => param.allCursors?.[source] === cursor);
-  return sourceIndex < 0 ? undefined : previous.pages[sourceIndex];
+  let fallback: NotificationListPage | undefined;
+  for (const [index, param] of previous.pageParams.entries()) {
+    if (!param.allCursors || param.allCursors[source] !== cursor) continue;
+    if (
+      param.sourceCursor === requested.sourceCursor &&
+      notificationSources.every((site) => param.allCursors![site] === requested.allCursors![site])
+    )
+      return previous.pages[index];
+    if (cursor != null) fallback ??= previous.pages[index];
+  }
+  return fallback;
 }
 
 function retainUnmatchedNotifications(

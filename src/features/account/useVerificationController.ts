@@ -117,13 +117,27 @@ function parseLinuxDoDocumentKey(documentKey: unknown, nativeUrl: string) {
   };
 }
 
-function revocationReasonForCheckpoint(reason: NonNullable<DiagnosticFields['egressCheckpoint']>): AutoCheckReason {
-  if (reason === 'close' || reason === 'unmount') return 'revoked-close';
-  if (reason === 'refresh') return 'revoked-refresh';
-  if (reason === 'background') return 'revoked-background';
-  if (reason === 'webview-error') return 'revoked-error';
-  if (reason === 'check') return 'revoked-manual';
-  return 'revoked-navigation';
+const CHECKPOINT_REVOCATION_REASONS: Record<NonNullable<DiagnosticFields['egressCheckpoint']>, AutoCheckReason> = {
+  close: 'revoked-close',
+  unmount: 'revoked-close',
+  refresh: 'revoked-refresh',
+  background: 'revoked-background',
+  'webview-error': 'revoked-error',
+  check: 'revoked-manual',
+  navigation: 'revoked-navigation'
+};
+
+function isPendingRecoveryTarget(target: RecoveryTarget) {
+  return target.outcome === 'pending' || target.outcome === 'verification-required';
+}
+
+function recoveryTargetId(recovery: LinuxDoVerificationRecovery) {
+  return 'kind' in recovery ? 'reading:' + recovery.batchId : hashKey(recovery.queryKey);
+}
+
+function retireDocumentInstances(doc: LinuxDoDocumentState) {
+  if (doc.page) doc.retiredDocumentInstances.add(doc.page.documentInstance);
+  if (doc.probe.phase !== 'empty') doc.retiredDocumentInstances.add(doc.probe.documentInstance);
 }
 
 type LinuxDoVerificationPhase = 'idle' | 'preparing' | 'awaiting-clearance' | 'checking-clearance';
@@ -477,7 +491,7 @@ export function useVerificationController({
     ) => {
       const current = linuxDoDocumentRef.current.probe;
       if (automaticHandling === 'revoke') {
-        revokeAutomatic(revokeReason ?? revocationReasonForCheckpoint(reason));
+        revokeAutomatic(revokeReason ?? CHECKPOINT_REVOCATION_REASONS[reason]);
       }
       const trace = linuxDoVerificationTraceRef.current;
       const snapshot = current.phase === 'empty' ? undefined : current.probe.snapshot();
@@ -553,14 +567,26 @@ export function useVerificationController({
     [checkingRequestIdRef, setChecking]
   );
 
+  const cancelPendingTargets = useCallback(
+    (session: RecoverySession | null, cancel: (target: RecoveryTarget) => void = cancelRecoveryTarget) => {
+      session?.targets.filter((target) => target.outcome !== 'completed').forEach(cancel);
+    },
+    [cancelRecoveryTarget]
+  );
+
+  const clearTimerRef = (ref: Ref<ReturnType<typeof setTimeout> | null>) => {
+    if (ref.current) {
+      clearTimeout(ref.current);
+      ref.current = null;
+    }
+  };
+
   useEffect(
     () => () => {
       cancelLinuxDoEgressProbe('unmount');
       ++linuxDoVerificationGenerationRef.current;
       invalidateLinuxDoCheck('unmount');
-      recoverySessionRef.current?.targets
-        .filter((target) => target.outcome !== 'completed')
-        .forEach(cancelRecoveryTarget);
+      cancelPendingTargets(recoverySessionRef.current);
       recoverySessionRef.current = null;
       cancelQueuedVerification(linuxDoCloseRef.current.request, cancelRecoveryTarget, 'canceled');
       linuxDoCloseRef.current.request = { phase: 'empty' };
@@ -571,16 +597,22 @@ export function useVerificationController({
         });
         linuxDoVerificationTraceRef.current = null;
       }
-      if (linuxDoWebViewMountTimerRef.current) clearTimeout(linuxDoWebViewMountTimerRef.current);
+      clearTimerRef(linuxDoWebViewMountTimerRef);
       if (linuxDoCloseRef.current.timer) clearTimeout(linuxDoCloseRef.current.timer);
     },
-    [cancelLinuxDoEgressProbe, cancelRecoveryTarget, invalidateLinuxDoCheck, linuxDoWebViewMountTimerRef]
+    [
+      cancelLinuxDoEgressProbe,
+      cancelPendingTargets,
+      cancelRecoveryTarget,
+      invalidateLinuxDoCheck,
+      linuxDoWebViewMountTimerRef
+    ]
   );
 
   const validateRecoveryTargets = useCallback(
     (session: RecoverySession, anonymousOnly = false) => {
       for (const target of session.targets) {
-        if (target.outcome !== 'pending' && target.outcome !== 'verification-required') continue;
+        if (!isPendingRecoveryTarget(target)) continue;
         const recovery = target.recovery;
         const anonymousDisallowed = anonymousOnly && !linuxDoRecoveryAllowsAnonymousAccess(recovery);
         if (
@@ -600,22 +632,27 @@ export function useVerificationController({
           cancelRecoveryTarget(target);
         }
       }
-      return session.targets.some(
-        (target) => target.outcome === 'pending' || target.outcome === 'verification-required'
-      );
+      return session.targets.some(isPendingRecoveryTarget);
     },
     [cancelRecoveryTarget, getRecoveryScope]
   );
 
   const finishLinuxDoVerificationTrace = useCallback(
     (trace: DiagnosticTrace, outcome: DiagnosticOutcome, fields: DiagnosticFields = {}) => {
-      if (linuxDoVerificationTraceRef.current !== trace) {
-        return;
-      }
+      if (linuxDoVerificationTraceRef.current !== trace) return;
       finishDiagnosticTrace(trace, outcome, { source: 'linuxdo', ...fields });
       linuxDoVerificationTraceRef.current = null;
     },
     []
+  );
+
+  const finishActiveTrace = useCallback(
+    (outcome: DiagnosticOutcome, fields: DiagnosticFields = {}) => {
+      if (linuxDoVerificationTraceRef.current) {
+        finishLinuxDoVerificationTrace(linuxDoVerificationTraceRef.current, outcome, fields);
+      }
+    },
+    [finishLinuxDoVerificationTrace]
   );
 
   const startLinuxDoVerificationTrace = useCallback((mode: 'open' | 'manual') => {
@@ -648,86 +685,53 @@ export function useVerificationController({
     const page = linuxDoDocumentRef.current.page;
     const probe = linuxDoDocumentRef.current.probe;
     if (automatic.phase !== 'armed' || !page) return;
-    if (automatic.scope !== getRecoveryScope()) {
-      revokeAutomatic('revoked-scope');
-      return;
-    }
-    const entryStillValid =
-      automatic.webViewKey === linuxDoWebViewSessionRef.current &&
-      automatic.generation === linuxDoVerificationGenerationRef.current &&
+    if (automatic.scope !== getRecoveryScope()) return revokeAutomatic('revoked-scope');
+    const isEntryValid = (webViewKey: number, generation: number) =>
+      webViewKey === linuxDoWebViewSessionRef.current &&
+      generation === linuxDoVerificationGenerationRef.current &&
       isLinuxDoSurfaceVisible() &&
       canOpenLinuxDoPanel() &&
       linuxDoActiveCheckRef.current === null &&
       (!recoverySessionRef.current || recoverySessionRef.current.phase === 'web');
-    if (!entryStillValid) {
-      revokeAutomatic('skipped-stale-callback');
-      return;
-    }
+    if (!isEntryValid(automatic.webViewKey, automatic.generation)) return revokeAutomatic('skipped-stale-callback');
     if (page.pageStatus === 'unknown' || page.hasChallengeMarker !== false) return;
-    if (!recoveryRouteFocused()) {
-      recordAutoCheckReason('skipped-unfocused', automatic.webViewKey);
-      return;
-    }
-    if (probe.phase === 'stopped') {
-      recordAutoCheckReason('skipped-probe-stopped', automatic.webViewKey);
-      return;
-    }
+    if (!recoveryRouteFocused()) return recordAutoCheckReason('skipped-unfocused', automatic.webViewKey);
+    if (probe.phase === 'stopped') return recordAutoCheckReason('skipped-probe-stopped', automatic.webViewKey);
     if (probe.phase === 'active' && probe.documentInstance !== page.documentInstance) return;
     const waitToken = ++postChallengeWaitTokenRef.current;
     const expectedProbe = probe.phase === 'active' ? probe.probe : null;
     const expectedDocumentInstance = page.documentInstance;
-    const expectedWebViewKey = automatic.webViewKey;
-    const expectedGeneration = automatic.generation;
-    const expectedScope = automatic.scope;
+    const { webViewKey: expectedWebViewKey, generation: expectedGeneration, scope: expectedScope } = automatic;
     automatic.waitToken = waitToken;
     automatic.phase = 'waiting';
     if (expectedProbe) recordAutoCheckReason('waiting-probe', expectedWebViewKey);
     // A diagnostic failure or timeout is still a completion, never a business verdict.
     void (expectedProbe?.settled || Promise.resolve()).then(() => {
-      const scopeMatches = expectedScope === getRecoveryScope();
       const currentDoc = linuxDoDocumentRef.current;
       const currentProbe = currentDoc.probe;
       const currentPage = currentDoc.page;
-      const focused = recoveryRouteFocused();
-      const sameWait =
-        currentDoc.automatic === automatic && automatic.phase === 'waiting' && automatic.waitToken === waitToken;
-      if (!sameWait) {
-        recordAutoCheckReason('skipped-stale-callback', expectedWebViewKey);
-        return;
+      if (currentDoc.automatic !== automatic || automatic.phase !== 'waiting' || automatic.waitToken !== waitToken) {
+        return recordAutoCheckReason('skipped-stale-callback', expectedWebViewKey);
       }
-      if (!scopeMatches) {
-        revokeAutomatic('revoked-scope');
-        return;
-      }
+      if (expectedScope !== getRecoveryScope()) return revokeAutomatic('revoked-scope');
       const probeValid =
         expectedProbe === null
           ? currentProbe.phase === 'empty'
           : currentProbe.phase === 'active' &&
             currentProbe.probe === expectedProbe &&
             currentProbe.documentInstance === expectedDocumentInstance;
-      const recoveryStillValid =
-        expectedWebViewKey === linuxDoWebViewSessionRef.current &&
-        expectedGeneration === linuxDoVerificationGenerationRef.current &&
-        isLinuxDoSurfaceVisible() &&
-        canOpenLinuxDoPanel() &&
-        linuxDoActiveCheckRef.current === null &&
-        (!recoverySessionRef.current || recoverySessionRef.current.phase === 'web') &&
-        probeValid &&
-        currentPage !== null &&
-        currentPage.documentInstance === expectedDocumentInstance;
-      if (!recoveryStillValid) {
-        revokeAutomatic('skipped-stale-callback');
-        return;
+      if (
+        !isEntryValid(expectedWebViewKey, expectedGeneration) ||
+        !probeValid ||
+        currentPage?.documentInstance !== expectedDocumentInstance
+      ) {
+        return revokeAutomatic('skipped-stale-callback');
       }
-      if (!focused) {
+      const focused = recoveryRouteFocused();
+      if (!focused || currentPage.pageStatus === 'unknown' || currentPage.hasChallengeMarker !== false) {
         automatic.phase = 'armed';
         automatic.waitToken = ++postChallengeWaitTokenRef.current;
-        recordAutoCheckReason('skipped-unfocused', expectedWebViewKey);
-        return;
-      }
-      if (currentPage.pageStatus === 'unknown' || currentPage.hasChallengeMarker !== false) {
-        automatic.phase = 'armed';
-        automatic.waitToken = ++postChallengeWaitTokenRef.current;
+        if (!focused) recordAutoCheckReason('skipped-unfocused', expectedWebViewKey);
         return;
       }
       automatic.phase = 'consumed';
@@ -821,8 +825,7 @@ export function useVerificationController({
   );
 
   const unmountLinuxDoWebView = useCallback(() => {
-    if (linuxDoWebViewMountTimerRef.current) clearTimeout(linuxDoWebViewMountTimerRef.current);
-    linuxDoWebViewMountTimerRef.current = null;
+    clearTimerRef(linuxDoWebViewMountTimerRef);
     linuxDoWebViewRef.current?.stopLoading();
     setMountLinuxDoWebView(false);
     setLoadingLinuxDoPage(false);
@@ -868,16 +871,13 @@ export function useVerificationController({
       } else {
         cancelLinuxDoEgressProbe('navigation', false, 'revoke', 'revoked-navigation');
       }
-      const priorPage = doc.page;
-      if (priorPage) doc.retiredDocumentInstances.add(priorPage.documentInstance);
-      if (doc.probe.phase !== 'empty') doc.retiredDocumentInstances.add(doc.probe.documentInstance);
-      linuxDoDocumentRef.current.page = null;
+      retireDocumentInstances(doc);
+      doc.page = null;
       linuxDoInitializationConfirmedRef.current = false;
       if (linuxDoActiveCheckRef.current !== null) {
         invalidateLinuxDoCheck();
         linuxDoVerificationPhaseRef.current = 'awaiting-clearance';
-        const trace = linuxDoVerificationTraceRef.current;
-        if (trace) finishLinuxDoVerificationTrace(trace, 'canceled', { reason: 'stale' });
+        finishActiveTrace('canceled', { reason: 'stale' });
       }
     },
     [
@@ -885,7 +885,7 @@ export function useVerificationController({
       cancelLinuxDoEgressProbe,
       canOpenLinuxDoPanel,
       continueAfterChallenge,
-      finishLinuxDoVerificationTrace,
+      finishActiveTrace,
       invalidateLinuxDoCheck,
       isLinuxDoSurfaceVisible,
       linuxDoWebViewSessionRef
@@ -970,10 +970,7 @@ export function useVerificationController({
       });
     }
     const nextSession = nextLinuxDoWebViewSession('refresh');
-    if (linuxDoWebViewMountTimerRef.current) {
-      clearTimeout(linuxDoWebViewMountTimerRef.current);
-      linuxDoWebViewMountTimerRef.current = null;
-    }
+    clearTimerRef(linuxDoWebViewMountTimerRef);
     linuxDoWebViewRef.current?.stopLoading();
     setMountLinuxDoWebView(false);
     setLoadingLinuxDoPageForSession(true, nextSession);
@@ -1048,7 +1045,7 @@ export function useVerificationController({
         reason = 'initialization-incomplete';
       cancelLinuxDoEgressProbe('close');
       if (session && cancelCurrentRecovery) {
-        session.targets.filter((target) => target.outcome !== 'completed').forEach(cancelOnClose);
+        cancelPendingTargets(session, cancelOnClose);
         if (session.targets.some((target) => 'kind' in target.recovery && target.outcome !== 'completed'))
           notify('本次阅读同步已停止，未确认的请求不会重发。');
       }
@@ -1088,10 +1085,7 @@ export function useVerificationController({
       const wasVisible = isLinuxDoSurfaceVisible();
       const nextSession = nextLinuxDoWebViewSession('close');
       linuxDoCloseRef.current.closing = { phase: 'closing', session: nextSession };
-      if (linuxDoWebViewMountTimerRef.current) {
-        clearTimeout(linuxDoWebViewMountTimerRef.current);
-        linuxDoWebViewMountTimerRef.current = null;
-      }
+      clearTimerRef(linuxDoWebViewMountTimerRef);
       if (linuxDoCloseRef.current.timer) {
         clearTimeout(linuxDoCloseRef.current.timer);
         linuxDoCloseRef.current.timer = null;
@@ -1179,6 +1173,7 @@ export function useVerificationController({
     },
     [
       cancelLinuxDoEgressProbe,
+      cancelPendingTargets,
       cancelRecoveryTarget,
       canRecheckPreviousAccount,
       publishRecovery,
@@ -1243,8 +1238,7 @@ export function useVerificationController({
         const takingOverDedicatedRecovery =
           linuxDoVerificationPhaseRef.current !== 'preparing' && recoverySessionRef.current?.dedicated === true;
         if (linuxDoVerificationPhaseRef.current !== 'preparing') {
-          const session = recoverySessionRef.current;
-          session?.targets.filter((target) => target.outcome !== 'completed').forEach(cancelRecoveryTarget);
+          cancelPendingTargets(recoverySessionRef.current);
           recoverySessionRef.current = null;
           standaloneVerification.current = startAtChallenge;
           publishRecovery(startAtChallenge);
@@ -1263,6 +1257,7 @@ export function useVerificationController({
       return true;
     },
     [
+      cancelPendingTargets,
       cancelRecoveryTarget,
       publishRecovery,
       closeLinuxDoPanel,
@@ -1305,7 +1300,7 @@ export function useVerificationController({
           notify('待同步阅读记录已过期或失效，本次未补发。');
           return false;
         }
-        const id = 'kind' in recovery ? 'reading:' + recovery.batchId : hashKey(recovery.queryKey);
+        const id = recoveryTargetId(recovery);
         if (!('kind' in recovery) && recovery.dismissalGroup) {
           if (recovery.explicit) cancellations.current.dismissedGroups.delete(recovery.dismissalGroup);
           else if (cancellations.current.dismissedGroups.has(recovery.dismissalGroup)) return false;
@@ -1371,13 +1366,7 @@ export function useVerificationController({
           phase: 'web',
           dedicated: !isLinuxDoSurfaceVisible(),
           routeKey: isLinuxDoSurfaceVisible() ? undefined : routeKey,
-          targets: [
-            {
-              id: 'kind' in recovery ? 'reading:' + recovery.batchId : hashKey(recovery.queryKey),
-              recovery,
-              outcome: 'pending'
-            }
-          ]
+          targets: [{ id: recoveryTargetId(recovery), recovery, outcome: 'pending' }]
         };
         publishRecovery();
         ++linuxDoVerificationGenerationRef.current;
@@ -1513,9 +1502,7 @@ export function useVerificationController({
             const isDocumentChange =
               (priorPage !== null && !sameObservedDocument) || (currentProbe.phase === 'active' && !sameActiveProbe);
             if (isDocumentChange) {
-              if (priorPage) currentDoc.retiredDocumentInstances.add(priorPage.documentInstance);
-              if (currentProbe.phase !== 'empty')
-                currentDoc.retiredDocumentInstances.add(currentProbe.documentInstance);
+              retireDocumentInstances(currentDoc);
               if (canContinueAfterChallenge(webViewKey, parsedDocument.pathname)) {
                 continueAfterChallenge(parsedDocument.pathname);
                 if (currentDoc.automatic.phase !== 'unarmed') currentDoc.automatic.expectedPathname = undefined;
@@ -1668,7 +1655,7 @@ export function useVerificationController({
           if (result.status === 'unknown') {
             if (result.errorInfo?.reason !== 'account_handoff_storage') throw new Error(result.error);
             for (const target of session.targets) {
-              if (target.outcome !== 'pending' && target.outcome !== 'verification-required') continue;
+              if (!isPendingRecoveryTarget(target)) continue;
               target.outcome = 'verification-required';
               target.error = result.error;
             }
@@ -1709,7 +1696,7 @@ export function useVerificationController({
         for (const target of [...session.targets]) {
           if (!current()) return;
           validateRecoveryTargets(session, anonymousOnly);
-          if (target.outcome !== 'pending' && target.outcome !== 'verification-required') continue;
+          if (!isPendingRecoveryTarget(target)) continue;
           markReadingRecovery(trace, target.recovery, 'resuming');
           try {
             const recovery = target.recovery;
@@ -1765,7 +1752,7 @@ export function useVerificationController({
           return;
         }
         for (const target of session.targets) {
-          if (target.outcome !== 'pending' && target.outcome !== 'verification-required') continue;
+          if (!isPendingRecoveryTarget(target)) continue;
           target.outcome = 'failed';
           markReadingRecovery(trace, target.recovery, 'failed');
           target.error = `会话交接失败：${errorMessage(error)}`;
@@ -1847,12 +1834,17 @@ export function useVerificationController({
       // before releasing the Account business barrier, even though the page is already gone.
       await handoffLinuxDoCookies(trace.traceId);
       if (!isCurrentLinuxDoCheck()) return;
-      if (result.status === 'unknown') {
-        const message = `${websiteOnly ? 'linux.do 主站访问暂时无法确认' : 'linux.do 登录状态暂时无法确认'}：${result.error}`;
+      const blockCheck = (message: string, reason: 'identity_pending' | 'login_required') => {
         setLinuxDoWebViewError(message);
         notify(message);
         linuxDoVerificationPhaseRef.current = 'awaiting-clearance';
-        finishLinuxDoVerificationTrace(trace, 'blocked', { reason: 'identity_pending' });
+        finishLinuxDoVerificationTrace(trace, 'blocked', { reason });
+      };
+      if (result.status === 'unknown') {
+        blockCheck(
+          `${websiteOnly ? 'linux.do 主站访问暂时无法确认' : 'linux.do 登录状态暂时无法确认'}：${result.error}`,
+          'identity_pending'
+        );
         return;
       }
       const loginConfirmed = result.session.status === 'logged-in' && Boolean(result.session.currentUser?.id);
@@ -1872,11 +1864,7 @@ export function useVerificationController({
           finishLinuxDoVerificationTrace(trace, 'success', { isLoggedIn: false });
           return;
         }
-        const message = 'linux.do 当前为未登录状态，请刷新页面登录后再检测。';
-        setLinuxDoWebViewError(message);
-        notify(message);
-        linuxDoVerificationPhaseRef.current = 'awaiting-clearance';
-        finishLinuxDoVerificationTrace(trace, 'blocked', { reason: 'login_required' });
+        blockCheck('linux.do 当前为未登录状态，请刷新页面登录后再检测。', 'login_required');
         return;
       }
       setLinuxDoWebViewError('');
@@ -1937,8 +1925,7 @@ export function useVerificationController({
         state: 'background'
       });
       linuxDoCloseRef.current.request = { phase: 'empty' };
-      const trace = linuxDoVerificationTraceRef.current;
-      if (trace) finishLinuxDoVerificationTrace(trace, 'canceled', { reason: 'canceled' });
+      finishActiveTrace('canceled', { reason: 'canceled' });
       onQueuedLinuxDoLoginCanceledRef.current();
     }
     cancelLinuxDoEgressProbe('background');
@@ -1952,34 +1939,22 @@ export function useVerificationController({
         targets: session.targets.map((target) =>
           target.outcome === 'completed'
             ? target
-            : {
-                ...target,
-                outcome: 'failed',
-                error: '检测因切到后台而中断；未确认的阅读请求不会重发。'
-              }
+            : { ...target, outcome: 'failed', error: '检测因切到后台而中断；未确认的阅读请求不会重发。' }
         )
       };
-      recoverySessionRef.current.targets
-        .filter((target) => target.outcome !== 'completed')
-        .forEach(cancelRecoveryTarget);
+      cancelPendingTargets(recoverySessionRef.current);
       if (isLinuxDoSurfaceVisible()) onLinuxDoSurfaceClosed(interruptedRecoveryClose(session));
       publishRecovery();
-      const trace = linuxDoVerificationTraceRef.current;
-      if (trace) finishLinuxDoVerificationTrace(trace, 'canceled', { reason: 'canceled' });
+      finishActiveTrace('canceled', { reason: 'canceled' });
     }
-    if (!isLinuxDoSurfaceVisible() || linuxDoActiveCheckRef.current === null) {
-      return;
-    }
+    if (!isLinuxDoSurfaceVisible() || linuxDoActiveCheckRef.current === null) return;
     invalidateLinuxDoCheck();
     linuxDoVerificationPhaseRef.current = 'awaiting-clearance';
-    const trace = linuxDoVerificationTraceRef.current;
-    if (trace) {
-      finishLinuxDoVerificationTrace(trace, 'canceled', { reason: 'canceled' });
-    }
+    finishActiveTrace('canceled', { reason: 'canceled' });
   }, [
     cancelLinuxDoEgressProbe,
-    cancelRecoveryTarget,
-    finishLinuxDoVerificationTrace,
+    cancelPendingTargets,
+    finishActiveTrace,
     invalidateLinuxDoCheck,
     isLinuxDoSurfaceVisible,
     onLinuxDoSurfaceClosed,

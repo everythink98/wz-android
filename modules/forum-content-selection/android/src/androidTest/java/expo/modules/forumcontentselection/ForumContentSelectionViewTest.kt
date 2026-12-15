@@ -2165,14 +2165,8 @@ class ForumContentSelectionViewTest {
     fun horizontalSelectionTarget(): Pair<Float, Float> =
       pointInText(codeText, utf16Offset = DRAW_CODE_TEXT.indexOf("mark") + 2)
 
-    fun send(action: Int, x: Float, y: Float, downTime: Long) {
-      val event = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, x, y, 0)
-      try {
-        surface.dispatchTouchEvent(event)
-      } finally {
-        event.recycle()
-      }
-    }
+    fun send(action: Int, x: Float, y: Float, downTime: Long) =
+      surface.dispatchSyntheticTouch(action, x, y, downTime)
 
     fun handlePixelProbes(): Pair<HandlePixelProbe, HandlePixelProbe> {
       val (start, end) = surface.overlayHandlesForTest()
@@ -2379,11 +2373,7 @@ class ForumContentSelectionViewTest {
       )
     }
 
-    fun close() {
-      surface.destroy()
-      reactContext.destroy()
-      activity.finish()
-    }
+    fun close() = closeSelectionFixture(surface, reactContext, activity)
 
     private fun addAbsoluteRow(nativeId: String, top: Int, child: View): FrameLayout {
       val height = (150f * density).roundToInt()
@@ -2444,22 +2434,8 @@ class ForumContentSelectionViewTest {
       )
     }
 
-    private fun pointInText(textView: TextView, utf16Offset: Int): Pair<Float, Float> {
-      val layout = requireNotNull(textView.layout)
-      val viewLocation = IntArray(2)
-      val surfaceLocation = IntArray(2)
-      textView.getLocationOnScreen(viewLocation)
-      surface.getLocationOnScreen(surfaceLocation)
-      val offset = utf16Offset.coerceIn(0, layout.text.length)
-      val line = layout.getLineForOffset(offset)
-      return (
-        viewLocation[0] - surfaceLocation[0] + textView.totalPaddingLeft - textView.scrollX +
-          layout.getPrimaryHorizontal(offset)
-        ) to (
-        viewLocation[1] - surfaceLocation[1] + textView.totalPaddingTop - textView.scrollY +
-          layout.getLineBottom(line) / 2f
-        )
-    }
+    private fun pointInText(textView: TextView, utf16Offset: Int): Pair<Float, Float> =
+      surface.pointInTextView(textView, utf16Offset, includeScroll = true, useMidLine = false)
 
     private fun selectedInteriorBounds(selection: ForumSelectionRange): Rect {
       check(selection.start.rowKey == "plain" && selection.end.rowKey == "plain")
@@ -2926,21 +2902,8 @@ class ForumContentSelectionViewTest {
       mountedWindow.addView(secondCell.root)
     }
 
-    fun pointInText(textView: TextView, utf16Offset: Int): Pair<Float, Float> {
-      val layout = requireNotNull(textView.layout)
-      val viewLocation = IntArray(2)
-      val surfaceLocation = IntArray(2)
-      textView.getLocationOnScreen(viewLocation)
-      surface.getLocationOnScreen(surfaceLocation)
-      val offset = utf16Offset.coerceIn(0, layout.text.length)
-      val line = layout.getLineForOffset(offset)
-      return (
-        viewLocation[0] - surfaceLocation[0] + textView.totalPaddingLeft + layout.getPrimaryHorizontal(offset)
-        ) to (
-        viewLocation[1] - surfaceLocation[1] + textView.totalPaddingTop +
-          (layout.getLineTop(line) + layout.getLineBottom(line)) / 2f
-        )
-    }
+    fun pointInText(textView: TextView, utf16Offset: Int): Pair<Float, Float> =
+      surface.pointInTextView(textView, utf16Offset, includeScroll = false, useMidLine = true)
 
     fun pointInLayout(textView: TextView, layoutOffset: Int, xNudge: Float = 0f): Pair<Float, Float> {
       val point = pointInText(textView, layoutOffset)
@@ -2988,14 +2951,8 @@ class ForumContentSelectionViewTest {
       )
     }
 
-    fun send(action: Int, x: Float, y: Float, downTime: Long) {
-      val event = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, x, y, 0)
-      try {
-        surface.dispatchTouchEvent(event)
-      } finally {
-        event.recycle()
-      }
-    }
+    fun send(action: Int, x: Float, y: Float, downTime: Long) =
+      surface.dispatchSyntheticTouch(action, x, y, downTime)
 
     fun send(action: Int, downTime: Long, vararg pointers: Pair<Int, PointF>) {
       val properties = pointers.map { (pointerId, _) ->
@@ -3131,11 +3088,7 @@ class ForumContentSelectionViewTest {
       return countPixelDifferences(first, second, Rect(0, top, first.width, bottom))
     }
 
-    fun close() {
-      surface.destroy()
-      reactContext.destroy()
-      activity.finish()
-    }
+    fun close() = closeSelectionFixture(surface, reactContext, activity)
 
     private fun textCell(nativeId: String, value: CharSequence): Cell {
       val text = TextView(reactContext).apply {

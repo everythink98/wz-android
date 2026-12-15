@@ -265,6 +265,9 @@ function TopicMediaFlashList({ onViewableItemsChanged, ...props }: ComponentProp
   return <FlashList {...props} onViewableItemsChanged={onViewable} />;
 }
 
+const SELECTABLE_TEXT_PROPS = { selectable: true } as const;
+const NON_SELECTABLE_TEXT_PROPS = { selectable: false } as const;
+
 function TopicSelectionRenderHtmlConfig({
   actions,
   children,
@@ -278,13 +281,12 @@ function TopicSelectionRenderHtmlConfig({
 }) {
   const rowActive = useTopicSelectionRowActive();
   const textSelectable = selectable ?? !rowActive;
-  const defaultTextProps = useMemo(() => ({ selectable: textSelectable }), [textSelectable]);
   if (!actions && selectable === false) return children;
   const content = (
     <RenderHTMLConfigProvider
       renderers={renderers}
       renderersProps={renderersProps}
-      defaultTextProps={defaultTextProps}
+      defaultTextProps={textSelectable ? SELECTABLE_TEXT_PROPS : NON_SELECTABLE_TEXT_PROPS}
       enableExperimentalBRCollapsing
       enableExperimentalGhostLinesPrevention
       enableExperimentalMarginCollapsing
@@ -402,13 +404,13 @@ function ReplySkeletonRows({ styles }: { styles: TopicStyles }) {
       <View style={styles.replyHead}>
         <SkeletonBlock style={styles.placeholderReplyAvatar} />
         <View style={[styles.replyAuthorBlock, styles.placeholderAuthor]}>
-          <SkeletonBlock style={[styles.placeholderLine, { width: '35%' }]} />
-          <SkeletonBlock style={[styles.placeholderMeta, { width: '23%' }]} />
+          <SkeletonBlock style={[styles.placeholderLine, styles.placeholderName]} />
+          <SkeletonBlock style={[styles.placeholderMeta, styles.placeholderTime]} />
         </View>
-        <SkeletonBlock style={[styles.placeholderMeta, { width: 24 }]} />
+        <SkeletonBlock style={[styles.placeholderMeta, styles.placeholderFloor]} />
       </View>
       <View style={styles.placeholderParagraph}>
-        <SkeletonBlock style={[styles.placeholderLine, { width: '96%' }]} />
+        <SkeletonBlock style={[styles.placeholderLine, styles.placeholderFirstLine]} />
         <SkeletonBlock style={[styles.placeholderLine, { width }]} />
       </View>
     </View>
@@ -1484,14 +1486,15 @@ export const TopicContentList = memo(function TopicContentList({
   const readingDisplayedRows = useRef<ReadonlySet<string> | null>(null);
   const currentRows = useCommittedRef(topicListItems);
   const rowContentInViewport = useCallback(
-    (item: TopicListItem, index?: number | null) => {
+    (item: TopicListItem, index?: number | null, firstItemOffset?: number) => {
       if (typeof index !== 'number') return true;
       if (currentRows.current[index]?.key !== item.key) return false;
       const list = topicScrollRef.current;
       const viewport = nativeViewportRef.current;
       const layout = list?.getLayout?.(index);
       if (!layout?.isHeightMeasured || viewport.height <= 0) return true;
-      const top = viewport.offset - (list?.getFirstItemOffset?.() || 0);
+      const resolvedFirstItemOffset = firstItemOffset ?? (list?.getFirstItemOffset?.() || 0);
+      const top = viewport.offset - resolvedFirstItemOffset;
       const bottom = layout.y + layout.height - topicSeparatorHeight(item, currentRows.current[index + 1]);
       const visibleHeight = Math.min(bottom, top + viewport.height) - Math.max(layout.y, top);
       return PixelRatio.roundToNearestPixel(visibleHeight) > 0;
@@ -1500,11 +1503,12 @@ export const TopicContentList = memo(function TopicContentList({
   );
   const reportReadingVisible = useCallback(() => {
     if (!readingSessionRef.current || readingVisibleRef.current.topicKey !== detailTopicStateKey) return;
+    const firstItemOffset = topicScrollRef.current?.getFirstItemOffset?.() || 0;
     const floors: number[] = [];
     let first: VisibleTopicRows['rows'][number] | undefined;
     for (const row of readingVisibleRef.current.rows) {
       const { item, index } = row;
-      if (!rowContentInViewport(item, index)) continue;
+      if (!rowContentInViewport(item, index, firstItemOffset)) continue;
       if (topicListReadingNeedsDisplayedMedia(item) && !readingDisplayedRows.current?.has(item.key)) continue;
       const floor = topicListReadingFloor(item, topic?.acceptedAnswerFloor);
       if (!floor) continue;
@@ -1521,12 +1525,7 @@ export const TopicContentList = memo(function TopicContentList({
             floor: floors[0],
             rowKey: first.item.key,
             revision: topicListReadingRevision(first.item),
-            offset: layout
-              ? Math.max(
-                  0,
-                  nativeViewportRef.current.offset - (topicScrollRef.current?.getFirstItemOffset?.() || 0) - layout.y
-                )
-              : 0
+            offset: layout ? Math.max(0, nativeViewportRef.current.offset - firstItemOffset - layout.y) : 0
           }
         : undefined
     );
@@ -1556,12 +1555,13 @@ export const TopicContentList = memo(function TopicContentList({
   const reportViewportFloor = useCallback(() => {
     if (!active || !listVisible || !canShowReplies || topicShowsAccessNotice || !onViewportFloorChange) return;
     if (readingVisibleRef.current.topicKey !== detailTopicStateKey) return;
+    const firstItemOffset = topicScrollRef.current?.getFirstItemOffset?.() || 0;
     const visible = readingVisibleRef.current.rows;
     // Viewability is sorted by list position. The jump button follows the bottom of the viewport.
     for (let position = visible.length - 1; position >= 0; position -= 1) {
       const { item, index } = visible[position];
       const floor = topicListViewportFloor(item);
-      if (floor === undefined || !rowContentInViewport(item, index)) continue;
+      if (floor === undefined || !rowContentInViewport(item, index, firstItemOffset)) continue;
       if (reportedFloor.current?.key !== detailTopicStateKey || reportedFloor.current.floor !== floor) {
         reportedFloor.current = { key: detailTopicStateKey, floor };
         onViewportFloorChange(detailTopicStateKey, floor);
@@ -1575,6 +1575,7 @@ export const TopicContentList = memo(function TopicContentList({
     listVisible,
     onViewportFloorChange,
     rowContentInViewport,
+    topicScrollRef,
     topicShowsAccessNotice
   ]);
   useLayoutEffect(() => {
@@ -1863,20 +1864,28 @@ export const TopicContentList = memo(function TopicContentList({
             />
           );
         }
+        const block = (
+          <MemoizedTopicContentBlock
+            contentWidth={context === 'topic' ? contentWidth : Math.max(220, contentWidth - 24)}
+            query={context === 'topic' ? '' : replyHighlightQuery}
+            row={contentItem.row}
+            selectable={context === 'accepted' ? false : undefined}
+          />
+        );
+        const needsHtmlConfig =
+          context !== 'accepted' &&
+          contentItem.row.type !== 'codeBlock' &&
+          contentItem.row.type !== 'imageGallery' &&
+          contentItem.row.type !== 'terminalReportHeader';
         return wrapContent(
           <TopicSplitDisclosureScope scopeKey={options?.scopeKey || 'opening'}>
-            <TopicSelectionRenderHtmlConfig
-              renderers={genericHtmlRenderers}
-              renderersProps={htmlRenderersProps}
-              selectable={context === 'accepted' ? false : undefined}
-            >
-              <MemoizedTopicContentBlock
-                contentWidth={context === 'topic' ? contentWidth : Math.max(220, contentWidth - 24)}
-                query={context === 'topic' ? '' : replyHighlightQuery}
-                row={contentItem.row}
-                selectable={context === 'accepted' ? false : undefined}
-              />
-            </TopicSelectionRenderHtmlConfig>
+            {needsHtmlConfig ? (
+              <TopicSelectionRenderHtmlConfig renderers={genericHtmlRenderers} renderersProps={htmlRenderersProps}>
+                {block}
+              </TopicSelectionRenderHtmlConfig>
+            ) : (
+              block
+            )}
           </TopicSplitDisclosureScope>
         );
       }
@@ -2566,6 +2575,151 @@ export const TopicContentList = memo(function TopicContentList({
     ]
   );
 
+  const directStartOffset = directStart?.offset;
+  const initialScrollIndexParams = useMemo(
+    () => (directStartOffset ? { viewOffset: directStartOffset } : undefined),
+    [directStartOffset]
+  );
+  const listStyle = useMemo(
+    () => [styles.content, styles.topicContent, showEntryCover && { opacity: 0 }],
+    [showEntryCover, styles.content, styles.topicContent]
+  );
+  const listContentContainerStyle = useMemo(
+    () => [
+      styles.topicContentInner,
+      { paddingBottom: Math.max(styles.topicContentInner.paddingBottom, bottomContentInset) }
+    ],
+    [bottomContentInset, styles.topicContentInner]
+  );
+  const handleListContentSizeChange = useCallback(() => {
+    confirmTargetPosition();
+    revealCommentSearch();
+  }, [confirmTargetPosition, revealCommentSearch]);
+  const handleListTouchStart = useCallback(({ nativeEvent }: NativeSyntheticEvent<NativeTouchEvent>) => {
+    // Exempt the same bubbling touch from the search field and its controls.
+    if (commentSearchTouchRef.current !== nativeEvent) commentSearchRef.current?.blur();
+    commentSearchTouchRef.current = null;
+  }, []);
+  const handleListScrollPositionSync = useCallback<
+    NonNullable<ComponentProps<typeof FlashList<TopicListItem>>['onScrollPositionSync']>
+  >(
+    (sample) => {
+      synchronizeReplyScroll(sample);
+      reportScrollPositionSync('topic', sample);
+      nativeViewportRef.current = {
+        topicKey: detailTopicStateKey,
+        offset: sample.offset,
+        height: sample.viewportLength
+      };
+      confirmTargetPosition();
+    },
+    [confirmTargetPosition, detailTopicStateKey, synchronizeReplyScroll]
+  );
+  const handleListScroll = useCallback(
+    (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const positioning = !listVisible || targetOwnsScroll();
+      const previousViewport = nativeViewportRef.current;
+      if (
+        previousViewport.topicKey === detailTopicStateKey &&
+        event.nativeEvent.layoutMeasurement.height > 0 &&
+        previousViewport.offset > event.nativeEvent.layoutMeasurement.height &&
+        event.nativeEvent.contentOffset.y <= 24
+      ) {
+        const nativeEvent: NativeScrollEvent & { contentOffsetCorrection?: { y: number } } = event.nativeEvent;
+        const fields = {
+          source: item.source,
+          topicRef: detailTopicDiagnosticRef,
+          previousOffset: previousViewport.offset,
+          offset: nativeEvent.contentOffset.y,
+          contentHeight: nativeEvent.contentSize.height,
+          viewportHeight: nativeEvent.layoutMeasurement.height,
+          correction: nativeEvent.contentOffsetCorrection?.y || 0,
+          scrollPhase: replyScrollPhase()
+        };
+        const trace = beginDiagnosticTrace('topic', 'scroll-position', fields);
+        finishDiagnosticTrace(trace, 'success', fields);
+      }
+      nativeViewportRef.current = {
+        topicKey: detailTopicStateKey,
+        offset: event.nativeEvent.contentOffset.y,
+        height: event.nativeEvent.layoutMeasurement.height
+      };
+      confirmTargetPosition();
+      revealCommentSearch();
+      onScrollProgress?.(event, positioning);
+      readingSessionRef.current?.interact();
+      reportReadingVisible();
+      reportViewportFloor();
+      advanceReplyScroll(event.nativeEvent);
+    },
+    [
+      advanceReplyScroll,
+      confirmTargetPosition,
+      detailTopicDiagnosticRef,
+      detailTopicStateKey,
+      item.source,
+      listVisible,
+      onScrollProgress,
+      replyScrollPhase,
+      reportReadingVisible,
+      reportViewportFloor,
+      revealCommentSearch,
+      targetOwnsScroll
+    ]
+  );
+  const handleListMomentumScrollEnd = useCallback(() => {
+    endTargetScroll();
+    endEdgeMomentum();
+  }, [endEdgeMomentum, endTargetScroll]);
+  const handleListScrollEndDrag = useCallback(
+    (event: NativeSyntheticEvent<NativeScrollEvent>) => endEdgeDrag(event.nativeEvent),
+    [endEdgeDrag]
+  );
+  const listFooter = useMemo(
+    () =>
+      canShowReplies && replyEndError ? (
+        <View style={styles.topicListItemFrame}>
+          <View style={[styles.topicFooter, topicColumnStyle]}>{renderReplyErrorState(replyEndError, 'end')}</View>
+        </View>
+      ) : canShowReplies && replyHasMore ? (
+        <View style={styles.topicListItemFrame}>
+          <View style={[styles.topicFooter, topicColumnStyle]}>
+            <AppButton
+              compact
+              variant="ghost"
+              loading={loadingMoreReplies}
+              label="加载更多回复"
+              onPress={requestWindowEndLoad}
+            />
+          </View>
+        </View>
+      ) : replyBoundaryConfirmed ? (
+        <View style={styles.topicListItemFrame}>
+          <Text
+            accessible
+            accessibilityLabel={replyOrder === 'newest' ? '已到最早回复' : '已到最新回复'}
+            style={[styles.replyEndMarker, topicColumnStyle]}
+          >
+            {replyOrder === 'newest' ? '已到最早回复' : '已到最新回复'}
+          </Text>
+        </View>
+      ) : null,
+    [
+      canShowReplies,
+      loadingMoreReplies,
+      renderReplyErrorState,
+      replyBoundaryConfirmed,
+      replyEndError,
+      replyHasMore,
+      replyOrder,
+      requestWindowEndLoad,
+      styles.replyEndMarker,
+      styles.topicFooter,
+      styles.topicListItemFrame,
+      topicColumnStyle
+    ]
+  );
+
   return (
     <TRenderEngineProvider
       {...forumHtmlFonts}
@@ -2608,124 +2762,36 @@ export const TopicContentList = memo(function TopicContentList({
                     ref={topicScrollRef}
                     onLoad={onListLoad}
                     initialScrollIndex={directStart && directStart.index >= 0 ? directStart.index : undefined}
-                    initialScrollIndexParams={directStart?.offset ? { viewOffset: directStart.offset } : undefined}
+                    initialScrollIndexParams={initialScrollIndexParams}
                     onCommitLayoutEffect={confirmTargetPosition}
                     onLayout={onListViewportLayout}
-                    onContentSizeChange={() => {
-                      confirmTargetPosition();
-                      revealCommentSearch();
-                    }}
+                    onContentSizeChange={handleListContentSizeChange}
                     accessibilityLabel="主题详情，已加载"
                     testID="topic-detail-loaded"
-                    style={[styles.content, styles.topicContent, showEntryCover && { opacity: 0 }]}
+                    style={listStyle}
                     pointerEvents={listVisible ? 'auto' : 'none'}
                     accessibilityElementsHidden={!listVisible}
                     importantForAccessibility={listVisible ? 'auto' : 'no-hide-descendants'}
-                    contentContainerStyle={[
-                      styles.topicContentInner,
-                      { paddingBottom: Math.max(styles.topicContentInner.paddingBottom, bottomContentInset) }
-                    ]}
+                    contentContainerStyle={listContentContainerStyle}
                     data={topicListItems}
                     keyExtractor={topicListItemKey}
                     getItemType={topicListItemType}
                     ItemSeparatorComponent={TopicListItemSeparator}
                     keyboardShouldPersistTaps="handled"
                     keyboardDismissMode="on-drag"
-                    onTouchStart={({ nativeEvent }) => {
-                      // Exempt the same bubbling touch from the search field and its controls.
-                      if (commentSearchTouchRef.current !== nativeEvent) commentSearchRef.current?.blur();
-                      commentSearchTouchRef.current = null;
-                    }}
-                    onScrollPositionSync={(sample) => {
-                      synchronizeReplyScroll(sample);
-                      reportScrollPositionSync('topic', sample);
-                      nativeViewportRef.current = {
-                        topicKey: detailTopicStateKey,
-                        offset: sample.offset,
-                        height: sample.viewportLength
-                      };
-                      confirmTargetPosition();
-                    }}
-                    onScroll={(event) => {
-                      const positioning = !listVisible || targetOwnsScroll();
-                      const previousViewport = nativeViewportRef.current;
-                      if (
-                        previousViewport.topicKey === detailTopicStateKey &&
-                        event.nativeEvent.layoutMeasurement.height > 0 &&
-                        previousViewport.offset > event.nativeEvent.layoutMeasurement.height &&
-                        event.nativeEvent.contentOffset.y <= 24
-                      ) {
-                        const nativeEvent: NativeScrollEvent & { contentOffsetCorrection?: { y: number } } =
-                          event.nativeEvent;
-                        const fields = {
-                          source: item.source,
-                          topicRef: detailTopicDiagnosticRef,
-                          previousOffset: previousViewport.offset,
-                          offset: nativeEvent.contentOffset.y,
-                          contentHeight: nativeEvent.contentSize.height,
-                          viewportHeight: nativeEvent.layoutMeasurement.height,
-                          correction: nativeEvent.contentOffsetCorrection?.y || 0,
-                          scrollPhase: replyScrollPhase()
-                        };
-                        const trace = beginDiagnosticTrace('topic', 'scroll-position', fields);
-                        finishDiagnosticTrace(trace, 'success', fields);
-                      }
-                      nativeViewportRef.current = {
-                        topicKey: detailTopicStateKey,
-                        offset: event.nativeEvent.contentOffset.y,
-                        height: event.nativeEvent.layoutMeasurement.height
-                      };
-                      confirmTargetPosition();
-                      revealCommentSearch();
-                      onScrollProgress?.(event, positioning);
-                      readingSessionRef.current?.interact();
-                      reportReadingVisible();
-                      reportViewportFloor();
-                      advanceReplyScroll(event.nativeEvent);
-                    }}
+                    onTouchStart={handleListTouchStart}
+                    onScrollPositionSync={handleListScrollPositionSync}
+                    onScroll={handleListScroll}
                     scrollEventThrottle={16}
                     onMomentumScrollBegin={beginEdgeMomentum}
-                    onMomentumScrollEnd={() => {
-                      endTargetScroll();
-                      endEdgeMomentum();
-                    }}
-                    onScrollEndDrag={(event) => endEdgeDrag(event.nativeEvent)}
+                    onMomentumScrollEnd={handleListMomentumScrollEnd}
+                    onScrollEndDrag={handleListScrollEndDrag}
                     onScrollBeginDrag={beginReplyScroll}
                     onViewableItemsChanged={handleViewableItemsChanged}
                     extraData={listExtraData}
                     {...TOPIC_DETAIL_LIST_PERFORMANCE_PROPS}
                     maintainVisibleContentPosition={TOPIC_VISIBLE_CONTENT_POSITION}
-                    ListFooterComponent={
-                      canShowReplies && replyEndError ? (
-                        <View style={styles.topicListItemFrame}>
-                          <View style={[styles.topicFooter, topicColumnStyle]}>
-                            {renderReplyErrorState(replyEndError, 'end')}
-                          </View>
-                        </View>
-                      ) : canShowReplies && replyHasMore ? (
-                        <View style={styles.topicListItemFrame}>
-                          <View style={[styles.topicFooter, topicColumnStyle]}>
-                            <AppButton
-                              compact
-                              variant="ghost"
-                              loading={loadingMoreReplies}
-                              label="加载更多回复"
-                              onPress={requestWindowEndLoad}
-                            />
-                          </View>
-                        </View>
-                      ) : replyBoundaryConfirmed ? (
-                        <View style={styles.topicListItemFrame}>
-                          <Text
-                            accessible
-                            accessibilityLabel={replyOrder === 'newest' ? '已到最早回复' : '已到最新回复'}
-                            style={[styles.replyEndMarker, topicColumnStyle]}
-                          >
-                            {replyOrder === 'newest' ? '已到最早回复' : '已到最新回复'}
-                          </Text>
-                        </View>
-                      ) : null
-                    }
+                    ListFooterComponent={listFooter}
                     renderItem={renderReplyItem}
                   />
                 ) : null}

@@ -1,37 +1,40 @@
 import { StyleSheet } from 'react-native';
 import {
-  createUiTypography,
-  readerRadii,
+  actionTarget,
+  bodyColumn,
+  bottomDivider,
+  centered,
+  centeredSquare,
+  fillSpace,
+  flexBody,
+  row,
+  screenSurface,
+  topDivider,
+  wrappedRow
+} from '@/ui/theme/layout';
+import {
   type ReaderStyleSettings,
-  fontFamilyValue,
   type ReaderTheme,
+  createUiTypography,
+  fontFamilyValue,
+  readerRadii,
   textSizeStyle
 } from '@/ui/theme/tokens';
 
 export function createTopicComposerStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
   const font = fontFamilyValue(settings.fontFamily);
   const ui = createUiTypography(settings);
+  const hairlineBottom = bottomDivider(theme);
+  const borderedControl = {
+    borderRadius: readerRadii.control,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: theme.line
+  };
+  const thumbnail = { width: 56, height: 56, borderRadius: readerRadii.content, backgroundColor: theme.surface2 };
   return StyleSheet.create({
-    root: { flex: 1, backgroundColor: theme.surface },
-    header: {
-      zIndex: 1,
-      minHeight: 56,
-      paddingHorizontal: 8,
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 8,
-      borderBottomWidth: StyleSheet.hairlineWidth,
-      borderBottomColor: theme.line
-    },
-    siteButton: {
-      flex: 1,
-      minWidth: 0,
-      minHeight: 48,
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'center',
-      gap: 6
-    },
+    root: screenSurface(theme),
+    header: { ...row(8), ...hairlineBottom, zIndex: 1, minHeight: 56, paddingHorizontal: 8 },
+    siteButton: { ...row(6), ...flexBody, ...actionTarget },
     siteIdentity: {
       flexDirection: 'column',
       alignItems: 'center',
@@ -40,56 +43,32 @@ export function createTopicComposerStyles(theme: ReaderTheme, settings: ReaderSt
       paddingVertical: 4,
       gap: 0
     },
-    siteName: { flexDirection: 'row', alignItems: 'center', gap: 5, flexShrink: 0 },
-    heading: {
-      ...ui.weightedText('600', theme.ink, 16, 22),
-      flexShrink: 1
-    },
-    text: {
-      ...ui.text(theme.ink, 14, 20),
-      flexShrink: 1
-    },
-    muted: {
-      ...ui.text(theme.muted, 12, 18),
-      flexShrink: 1
-    },
+    siteName: { ...row(5), flexShrink: 0 },
+    heading: { ...ui.weightedText('600', theme.ink, 16, 22), flexShrink: 1 },
+    text: { ...ui.text(theme.ink, 14, 20), flexShrink: 1 },
+    muted: { ...ui.text(theme.muted, 12, 18), flexShrink: 1 },
     error: ui.text(theme.danger, 13),
     meta: { paddingHorizontal: 16, paddingTop: 8, paddingBottom: 4, gap: 4 },
     yaohuoMeta: { paddingTop: 12, paddingBottom: 8, gap: 8 },
+    metaCollapsed: { maxHeight: 0 },
     metaViewport: { maxHeight: '42%', flexGrow: 0, flexShrink: 1 },
-    metadataRow: { flexDirection: 'row', alignItems: 'center', gap: 4 },
-    metadataBar: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      paddingHorizontal: 12,
-      paddingVertical: 6,
-      gap: 8,
-      borderBottomWidth: StyleSheet.hairlineWidth,
-      borderBottomColor: theme.line
-    },
+    metadataRow: row(4),
+    metadataBar: { ...row(8), ...hairlineBottom, paddingHorizontal: 12, paddingVertical: 6 },
     settingsControl: {
-      flex: 1,
-      minWidth: 0,
+      ...row(6),
+      ...borderedControl,
+      ...flexBody,
       minHeight: 44,
       paddingHorizontal: 10,
       paddingVertical: 4,
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 6,
-      borderRadius: readerRadii.control,
-      backgroundColor: theme.surface2,
-      borderColor: theme.line,
-      borderWidth: StyleSheet.hairlineWidth
+      backgroundColor: theme.surface2
     },
-    settingsControlCompact: {
-      flex: 0,
-      flexShrink: 1
-    },
-    settingsLabel: { flexShrink: 1, fontWeight: '500', fontSize: Math.round(13 * settings.uiFontScale) },
-    attachmentLabelRow: { flexDirection: 'row', flexShrink: 1, alignItems: 'center', gap: 6 },
+    settingsControlCompact: { flex: 0, flexShrink: 1 },
+    settingsLabel: { flexShrink: 1, fontWeight: '500', fontSize: ui.size(13) },
+    attachmentLabelRow: { ...row(6), flexShrink: 1 },
     attachmentCount: ui.weightedText('600', theme.primary, 12),
-    row: { flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
-    spread: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' },
+    row: wrappedRow(8),
+    spread: wrappedRow(8, 'space-between'),
     title: {
       color: theme.ink,
       fontFamily: font,
@@ -102,109 +81,89 @@ export function createTopicComposerStyles(theme: ReaderTheme, settings: ReaderSt
       textAlignVertical: 'top'
     },
     yaohuoTitle: {
+      ...hairlineBottom,
       fontSize: Math.round(20 * settings.fontScale),
       lineHeight: Math.round(28 * settings.fontScale),
-      paddingVertical: 10,
-      borderBottomWidth: StyleSheet.hairlineWidth,
-      borderBottomColor: theme.line
+      paddingVertical: 10
     },
-    input: {
-      minHeight: 48
-    },
+    input: { minHeight: 48 },
     label: ui.weightedText('500', theme.ink, 13),
     field: { gap: 6, marginBottom: 12 },
     editor: { flex: 1, minHeight: 120 },
     metadataSummary: {
+      ...row(4, 'flex-start'),
       flex: 1,
       minWidth: 80,
       minHeight: 44,
       paddingHorizontal: 8,
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'flex-start',
-      borderRadius: readerRadii.control,
-      gap: 4
+      borderRadius: readerRadii.control
     },
-    banner: {
-      paddingHorizontal: 16,
-      paddingVertical: 8,
-      gap: 6,
-      borderBottomWidth: StyleSheet.hairlineWidth,
-      borderBottomColor: theme.line
-    },
-    center: { flex: 1, padding: 24, justifyContent: 'center', alignItems: 'center', gap: 16 },
+    banner: { ...hairlineBottom, paddingHorizontal: 16, paddingVertical: 8, gap: 6 },
+    center: { flex: 1, padding: 24, ...centered, gap: 16 },
     metadataControl: {
+      ...row(4),
+      ...borderedControl,
       minHeight: 38,
       paddingHorizontal: 10,
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 4,
       maxWidth: 240,
-      backgroundColor: theme.surface2,
-      borderColor: theme.line,
-      borderRadius: readerRadii.control,
-      borderWidth: StyleSheet.hairlineWidth
+      backgroundColor: theme.surface2
     },
-    tools: { flexDirection: 'row', alignItems: 'center', gap: 4 },
-    saveLine: { minHeight: 24, flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
-    thumbnail: { width: 56, height: 56, borderRadius: readerRadii.content, backgroundColor: theme.surface2 },
-    fileIcon: {
-      width: 56,
-      height: 56,
-      borderRadius: readerRadii.content,
-      backgroundColor: theme.surface2,
-      alignItems: 'center',
-      justifyContent: 'center'
-    },
-    attachmentIdentity: { flexDirection: 'row', alignItems: 'center', gap: 12 },
-    attachmentInfo: { flex: 1, minWidth: 0, gap: 4 },
-    attachmentActions: { flexDirection: 'row', alignItems: 'center', gap: 0 },
-    attachmentAction: { width: 48, minHeight: 48, alignItems: 'center', justifyContent: 'center' },
-    mediaPickers: { flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap', paddingBottom: 8 },
-    mediaPicker: {
-      minHeight: 48,
-      flexGrow: 1,
-      flexBasis: 120,
-      justifyContent: 'center'
-    },
+    tools: row(4),
+    saveLine: { ...wrappedRow(6), minHeight: 24 },
+    thumbnail,
+    fileIcon: { ...thumbnail, ...centered },
+    attachmentIdentity: row(12),
+    attachmentInfo: bodyColumn(4),
+    attachmentActions: row(0),
+    attachmentAction: { width: 48, minHeight: 48, ...centered },
+    mediaPickers: { ...wrappedRow(8), paddingBottom: 8 },
+    mediaPicker: { ...actionTarget, flexGrow: 1, flexBasis: 120 },
     attachmentDescription: { paddingLeft: 68, gap: 4 },
     emptyMedia: { paddingVertical: 20, alignItems: 'center', gap: 6 },
-    option: {
-      minHeight: 48,
-      paddingVertical: 12,
-      paddingHorizontal: 12,
-      borderRadius: readerRadii.control,
-      marginVertical: 2,
-      justifyContent: 'center',
-      gap: 4
-    },
-    optionRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-start', gap: 12 },
+    option: { ...actionTarget, padding: 12, borderRadius: readerRadii.control, marginVertical: 2, gap: 4 },
+    optionRow: row(12, 'flex-start'),
     optionText: { flex: 1, gap: 4 },
     selected: { backgroundColor: theme.primarySoft },
     selectedText: { color: theme.primary, fontWeight: '600' },
     sectionLabel: { marginTop: 8, marginBottom: 6 },
-    choiceIndicator: { width: 24, alignItems: 'center', justifyContent: 'center' },
-    switchRow: { minHeight: 56, flexDirection: 'row', alignItems: 'center', gap: 12 },
-    section: {
-      gap: 8,
-      paddingVertical: 12,
-      borderBottomColor: theme.line,
-      borderBottomWidth: StyleSheet.hairlineWidth
-    },
+    choiceIndicator: { width: 24, ...centered },
+    switchRow: { ...row(12), minHeight: 56 },
+    section: { ...hairlineBottom, gap: 8, paddingVertical: 12 },
     sheetBody: { gap: 4 },
-    chip: {
-      minHeight: 48,
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 8,
-      paddingHorizontal: 10,
-      paddingVertical: 8,
-      borderRadius: readerRadii.control,
-      borderWidth: StyleSheet.hairlineWidth,
-      borderColor: theme.line
-    },
+    chip: { ...row(8), ...borderedControl, minHeight: 48, paddingHorizontal: 10, paddingVertical: 8 },
     selectedChip: { borderColor: theme.primary, backgroundColor: theme.primarySoft },
     disabled: { opacity: 0.5 },
-    flex: { flex: 1 }
+    flex: fillSpace
+  });
+}
+
+export function createTopicSelectionPanelStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
+  const ui = createUiTypography(settings);
+  return StyleSheet.create({
+    root: { flexShrink: 1, gap: 8 },
+    search: { backgroundColor: theme.surface2, borderRadius: readerRadii.control },
+    input: {
+      minHeight: 48,
+      ...textSizeStyle(14 * settings.uiFontScale),
+      fontFamily: ui.fontFamily,
+      textAlignVertical: 'center'
+    },
+    text: ui.text(theme.ink, 14, 20),
+    muted: ui.text(theme.muted, 12, 18),
+    error: { color: theme.danger, ...textSizeStyle(13 * settings.uiFontScale), fontFamily: ui.fontFamily },
+    list: fillSpace,
+    row: { paddingVertical: 0, paddingRight: 16, marginBottom: 4, borderRadius: readerRadii.control },
+    rowContainer: { minHeight: 48, marginVertical: 0, paddingVertical: 8, alignItems: 'center' },
+    selected: { backgroundColor: theme.primarySoft },
+    selectedText: { color: theme.primary, fontWeight: '600' },
+    disabledText: { color: theme.muted },
+    check: { width: 24, alignItems: 'center', alignSelf: 'center' },
+    chips: { flexGrow: 0, flexShrink: 0 },
+    chipRow: row(6),
+    chip: { ...actionTarget, backgroundColor: theme.primarySoft, borderRadius: readerRadii.control },
+    chipText: { marginRight: 56 },
+    chipClose: centeredSquare(48),
+    empty: { paddingVertical: 24, textAlign: 'center' },
+    footer: { ...topDivider(theme), paddingTop: 12 }
   });
 }

@@ -1,6 +1,5 @@
 import type { ComponentProps } from 'react';
 import {
-  StyleSheet,
   Switch,
   TextInput as NativeTextInput,
   View,
@@ -10,26 +9,7 @@ import {
 } from 'react-native';
 import { TextInput } from 'react-native-paper';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import {
-  fontFamilyValue,
-  readerRadii,
-  type ReaderStyleSettings,
-  type ReaderTheme,
-  textSizeStyle
-} from '@/ui/theme/tokens';
-
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  return StyleSheet.create({
-    container: { backgroundColor: theme.surface, borderRadius: readerRadii.control },
-    field: {
-      color: theme.ink,
-      fontFamily: fontFamilyValue(settings.uiFontFamily),
-      ...textSizeStyle(Math.round(14 * settings.uiFontScale)),
-      borderRadius: readerRadii.control
-    },
-    label: { fontSize: 16 * settings.uiFontScale }
-  });
-}
+import { createInputControlsStyles } from './styles';
 
 export function AppTextInput({
   style,
@@ -44,7 +24,7 @@ export function AppTextInput({
   style?: StyleProp<ViewStyle>;
   inputStyle?: StyleProp<TextStyle>;
 }) {
-  const { styles, theme } = useReaderThemeStyles(createStyles);
+  const { styles, theme } = useReaderThemeStyles(createInputControlsStyles);
   return (
     <View style={[styles.container, style]}>
       <TextInput
@@ -73,8 +53,8 @@ export function AppSwitch({
   onValueChange,
   disabled,
   ...props
-}: Omit<ComponentProps<typeof Switch>, 'trackColor' | 'thumbColor' | 'ios_backgroundColor'>) {
-  const { theme } = useReaderThemeStyles(createStyles);
+}: Omit<ComponentProps<typeof Switch>, 'trackColor' | 'thumbColor'>) {
+  const { theme } = useReaderThemeStyles(createInputControlsStyles);
   return (
     <Switch
       {...props}
@@ -82,7 +62,6 @@ export function AppSwitch({
       onValueChange={onValueChange}
       trackColor={{ false: theme.lineStrong, true: theme.primary }}
       thumbColor={theme.dark ? theme.ink : theme.surface}
-      ios_backgroundColor={theme.lineStrong}
     />
   );
 }

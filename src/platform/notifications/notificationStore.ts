@@ -155,10 +155,6 @@ async function persistNotificationState(state: NotificationState, previousRaw?: 
   return normalized;
 }
 
-export function saveNotificationState(state: NotificationState) {
-  return persistNotificationState(state);
-}
-
 let mutationQueue = Promise.resolve<unknown>(undefined);
 
 function updateNotificationState(update: (state: NotificationState) => NotificationState | Promise<NotificationState>) {

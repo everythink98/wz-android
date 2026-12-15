@@ -4,16 +4,28 @@ import type { Topic } from '@/domain/forum/models';
 import { createReaderCommandQueue } from './readerCommandQueue';
 vi.mock('@/platform/storage/readerDataStore', () => ({ loadReaderState: vi.fn() }));
 import { loadInitialReaderData } from './useReaderRuntime';
-const topic: Topic = {
-  source: 'nodeseek',
-  id: '1',
-  title: 'Topic',
-  author: 'alice',
-  url: 'https://www.nodeseek.com/post-1-1',
-  createdAt: '2026-01-01T00:00:00Z'
-};
+import { createTestTopic } from '../../tests/helpers/topicFixtures';
+const topic: Topic = createTestTopic('nodeseek', '1', { title: 'Topic', createdAt: '2026-01-01T00:00:00Z' });
 
 describe('reader runtime state projection', () => {
+  it('keeps snapshots and direct reads immutable across bursts of visits', () => {
+    const queue = createReaderCommandQueue();
+    const base = createEmptyReaderState();
+    queue.restored(base, 'ready');
+    const visit = (id: string) => queue.enqueue({ type: 'visit', topic: { ...topic, id }, at: topic.createdAt });
+    visit('1');
+    visit('2');
+    const first = queue.dataRef.current;
+    visit('3');
+    const second = queue.snapshot.data;
+    visit('4');
+    visit('5');
+    expect(Object.keys(base.history)).toEqual([]);
+    expect(Object.keys(first.history)).toEqual(['nodeseek:1', 'nodeseek:2']);
+    expect(Object.keys(second.history)).toEqual(['nodeseek:1', 'nodeseek:2', 'nodeseek:3']);
+    expect(queue.snapshot.data.counts.history).toBe(5);
+  });
+
   it('keeps borrowed history snapshots intact when a restored queue rolls back a clear and retries a visit', () => {
     const queue = createReaderCommandQueue();
     const lifetime = queue.attached();

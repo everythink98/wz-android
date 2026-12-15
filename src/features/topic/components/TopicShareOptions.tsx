@@ -1,20 +1,13 @@
 import { ActivityIndicator } from 'react-native-paper';
 import { useEffect, useRef, useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Pressable, ScrollView, Text, View } from 'react-native';
 import { Copy, Image, Share2, ChevronRight } from 'lucide-react-native';
 import type { Topic } from '@/domain/forum/models';
 import { sourceLabel } from '@/domain/forum/presentation';
 import { errorMessage } from '@/platform/network/errors';
 import { ModalSheetFrame, ModalSheetHeader } from '@/ui/controls/ModalSheetFrame';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import {
-  createUiFontSizer,
-  fontFamilyValue,
-  readerRadii,
-  type ReaderStyleSettings,
-  type ReaderTheme,
-  textSizeStyle
-} from '@/ui/theme/tokens';
+import { createTopicShareOptionsStyles } from '../shareStyles';
 
 type ShareActivity =
   { phase: 'idle' } | { phase: 'acquiring-controller' } | { phase: 'in-flight'; controller: AbortController };
@@ -37,23 +30,22 @@ export function TopicShareOptions({
   onCopyLink: () => Promise<TopicShareCopyResult> | TopicShareCopyResult;
   onShareImage?: () => void;
 }) {
-  const { styles, theme } = useReaderThemeStyles(createStyles);
+  const { styles, theme } = useReaderThemeStyles(createTopicShareOptionsStyles);
   const owner = useRef<ShareOwner>({ lifetime: 'current', activity: { phase: 'idle' } });
   const [busy, setBusy] = useState<'idle' | 'link' | 'copy'>('idle');
   const [feedback, setFeedback] = useState<ShareFeedback>(null);
   const showBusy = busy !== 'idle' && (busy !== 'copy' || feedback !== 'copied');
+  const retire = () => {
+    owner.current = { ...owner.current, lifetime: 'retired' };
+    const { activity } = owner.current;
+    if (activity.phase === 'in-flight') activity.controller.abort();
+  };
   useEffect(() => {
     owner.current = { ...owner.current, lifetime: 'current' };
-    return () => {
-      owner.current = { ...owner.current, lifetime: 'retired' };
-      const activity = owner.current.activity;
-      if (activity.phase === 'in-flight') activity.controller.abort();
-    };
+    return retire;
   }, []);
   const close = () => {
-    owner.current = { ...owner.current, lifetime: 'retired' };
-    const activity = owner.current.activity;
-    if (activity.phase === 'in-flight') activity.controller.abort();
+    retire();
     onClose();
   };
   const run = async (action: 'link' | 'copy') => {
@@ -153,44 +145,4 @@ export function TopicShareOptions({
       </ScrollView>
     </ModalSheetFrame>
   );
-}
-
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const font = createUiFontSizer(settings);
-  const fontFamily = fontFamilyValue(settings.uiFontFamily);
-  return StyleSheet.create({
-    content: { flexShrink: 1 },
-    topic: {
-      paddingBottom: 14,
-      marginBottom: 4,
-      borderBottomWidth: StyleSheet.hairlineWidth,
-      borderColor: theme.line,
-      gap: 6
-    },
-    title: { fontFamily, ...textSizeStyle(font(15), font(22)), color: theme.ink, fontWeight: '500' },
-    source: { fontFamily, ...textSizeStyle(font(12)), color: theme.muted },
-    action: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 12,
-      paddingVertical: 10,
-      paddingHorizontal: 2,
-      minHeight: 56,
-      borderRadius: readerRadii.control
-    },
-    disabled: { opacity: 0.45 },
-    icon: {
-      width: 38,
-      height: 38,
-      borderRadius: readerRadii.control,
-      backgroundColor: theme.primarySoft,
-      alignItems: 'center',
-      justifyContent: 'center'
-    },
-    labelGroup: { flex: 1, gap: 3 },
-    label: { fontFamily, ...textSizeStyle(font(15)), fontWeight: '600', color: theme.ink },
-    description: { fontFamily, ...textSizeStyle(font(12), font(18)), color: theme.muted },
-    feedback: { fontFamily, color: theme.success, ...textSizeStyle(font(13)), paddingVertical: 8 },
-    error: { fontFamily, color: theme.danger, ...textSizeStyle(font(13)), paddingVertical: 8 }
-  });
 }

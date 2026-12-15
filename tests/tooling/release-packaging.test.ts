@@ -5,6 +5,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { XMLParser } from 'fast-xml-parser';
 import { parse as parseYaml } from 'yaml';
+import { VERIFY_GATE_COMMANDS } from '../../scripts/run-verify.mjs';
 
 const rootDir = path.resolve(__dirname, '../..');
 
@@ -46,7 +47,10 @@ describe('Android release packaging guards', () => {
   it('keeps the complete verification entrypoint in CI', () => {
     const pkg = JSON.parse(readProjectFile('package.json'));
     const ciWorkflow = parseYaml(readProjectFile('.github', 'workflows', 'ci.yml'));
-    const verifySteps = String(pkg.scripts.verify).split(/\s*&&\s*/);
+    const verifySteps =
+      pkg.scripts.verify === 'node scripts/run-verify.mjs'
+        ? [...VERIFY_GATE_COMMANDS]
+        : String(pkg.scripts.verify).split(/\s*&&\s*/);
 
     expect(verifySteps).toEqual(
       expect.arrayContaining([
@@ -65,9 +69,18 @@ describe('Android release packaging guards', () => {
     expect(pkg.scripts['check:unused']).toBeUndefined();
     expect(pkg.scripts['check:react']).toBeUndefined();
     expect(pkg.scripts['pretest:ui']).toBe('npm run build:composer');
-    expect(pkg.scripts.typecheck).toBe(
-      'tsc --noEmit --noUnusedLocals --noUnusedParameters --allowUnreachableCode false --allowUnusedLabels false'
-    );
+    expect(pkg.scripts.typecheck).toMatch(/^tsc\b/);
+    for (const flag of [
+      '--noEmit',
+      '--noUnusedLocals',
+      '--noUnusedParameters',
+      '--allowUnreachableCode false',
+      '--allowUnusedLabels false'
+    ]) {
+      expect(pkg.scripts.typecheck).toContain(flag);
+    }
+    expect(pkg.scripts.lint).toContain('--max-warnings=0');
+    expect(pkg.scripts.lint).not.toContain('--cache');
     expect(pkg.scripts.test).toMatch(/^vitest run\b/);
     expect(pkg.scripts.test).toContain('--sequence.shuffle');
     expect(pkg.scripts['test:ui']).toMatch(/^jest\b/);

@@ -1,69 +1,13 @@
 import { useMemo } from 'react';
-import { FlatList, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { FlatList, ScrollView, Text, useWindowDimensions, View } from 'react-native';
 import { Chip, List, Searchbar } from 'react-native-paper';
 import { CheckCircle2, CheckSquare2, Circle, Plus, Search, Square, X } from 'lucide-react-native';
 import { sameTopicTag, type TopicDraft, type TopicTag } from '@/domain/forum/topicComposer';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import {
-  readerRadii,
-  type ReaderStyleSettings,
-  fontFamilyValue,
-  type ReaderTheme,
-  textSizeStyle
-} from '@/ui/theme/tokens';
 import type { useTopicComposerController } from './useTopicComposerController';
 import type { useTopicTagSearch } from './useTopicTagSearch';
-
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const fontFamily = fontFamilyValue(settings.uiFontFamily);
-  return StyleSheet.create({
-    root: { flexShrink: 1, gap: 8 },
-    search: { backgroundColor: theme.surface2, borderRadius: readerRadii.control },
-    input: {
-      minHeight: 48,
-      ...textSizeStyle(14 * settings.uiFontScale),
-      fontFamily,
-      textAlignVertical: 'center'
-    },
-    text: {
-      color: theme.ink,
-      fontSize: 14 * settings.uiFontScale,
-      lineHeight: 20 * settings.uiFontScale,
-      fontFamily,
-      letterSpacing: 0,
-      includeFontPadding: false
-    },
-    muted: {
-      color: theme.muted,
-      fontSize: 12 * settings.uiFontScale,
-      lineHeight: 18 * settings.uiFontScale,
-      fontFamily,
-      letterSpacing: 0,
-      includeFontPadding: false
-    },
-    error: { color: theme.danger, ...textSizeStyle(13 * settings.uiFontScale), fontFamily },
-    list: { flex: 1 },
-    row: { paddingVertical: 0, paddingRight: 16, marginBottom: 4, borderRadius: readerRadii.control },
-    rowContainer: { minHeight: 48, marginVertical: 0, paddingVertical: 8, alignItems: 'center' },
-    selected: { backgroundColor: theme.primarySoft },
-    selectedText: { color: theme.primary, fontWeight: '600' },
-    disabledText: { color: theme.muted },
-    check: { width: 24, alignItems: 'center', alignSelf: 'center' },
-    chips: { flexGrow: 0, flexShrink: 0 },
-    chipRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-    chip: {
-      minHeight: 48,
-      justifyContent: 'center',
-      backgroundColor: theme.primarySoft,
-      borderRadius: readerRadii.control
-    },
-    chipText: { marginRight: 56 },
-    chipClose: { width: 48, height: 48, alignItems: 'center', justifyContent: 'center' },
-    empty: { paddingVertical: 24, textAlign: 'center' },
-    footer: { borderTopColor: theme.line, borderTopWidth: StyleSheet.hairlineWidth, paddingTop: 12 }
-  });
-}
+import { createTopicSelectionPanelStyles } from './topicComposerStyles';
 
 export function TopicSelectionPanel({
   mode,
@@ -92,7 +36,7 @@ export function TopicSelectionPanel({
   onSelectCategory: () => void;
   onClose: () => void;
 }) {
-  const { styles, theme } = useReaderThemeStyles(createStyles);
+  const { styles, theme } = useReaderThemeStyles(createTopicSelectionPanelStyles);
   const { height } = useWindowDimensions();
   const { draft, context } = c;
   const { result: tagResult, rulesCurrent: tagRulesCurrent, error: tagSearchError } = tagSearch;

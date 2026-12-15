@@ -2,15 +2,14 @@ import { describe, expect, it, jest } from '@jest/globals';
 import type { Topic } from '@/domain/forum/models';
 import { TopicShareOptions, type TopicShareCopyResult } from '@/features/topic/components/TopicShareOptions';
 import { act, fireEvent, render } from '../render';
+import { actResolveAndWait } from '../../helpers/actAndWait';
+import { createTestTopic } from '../../helpers/topicFixtures';
 
-const topic: Topic = {
-  source: 'v2ex',
-  id: 'share-options',
+const topic: Topic = createTestTopic('v2ex', 'share-options', {
   title: '选择分享方式',
   author: '作者',
-  createdAt: '2026-10-02T04:00:00Z',
-  url: 'https://www.v2ex.com/t/share-options'
-};
+  createdAt: '2026-10-02T04:00:00Z'
+});
 
 function callbacks() {
   return {
@@ -158,10 +157,7 @@ describe('Topic share options', () => {
 
     const newActions = callbacks();
     const view = await render(<TopicShareOptions topic={{ ...topic, id: 'new-topic' }} {...newActions} />);
-    await act(async () => {
-      pending.resolve('copied');
-      await pending.promise;
-    });
+    await actResolveAndWait(pending, () => pending.promise, 'copied');
     expect(view.queryByText('链接已复制')).toBeNull();
     expect(view.queryByRole('alert')).toBeNull();
     expect(oldActions.onClose).not.toHaveBeenCalled();

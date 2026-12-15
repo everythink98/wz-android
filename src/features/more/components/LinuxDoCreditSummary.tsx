@@ -1,39 +1,12 @@
 import { linuxDoCreditPresentation } from '../linuxDoCreditPresentation';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, Text, View } from 'react-native';
 import { ChevronRight } from 'lucide-react-native';
 import { formatLinuxDoCreditAmount, type LinuxDoCreditAccount } from '@/domain/forum/linuxDoCredit';
 import { errorMessage } from '@/platform/network/errors';
 import { recordUserInteraction } from '@/platform/network/userPresence';
 import { SettingsAction } from './SettingsControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { createUiTypography, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
-
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const ui = createUiTypography(settings);
-  return StyleSheet.create({
-    section: { paddingHorizontal: 20, gap: 8 },
-    row: { flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 },
-    balance: {
-      minHeight: 64,
-      gap: 4,
-      justifyContent: 'center',
-      paddingVertical: 12,
-      borderTopWidth: StyleSheet.hairlineWidth,
-      borderTopColor: theme.line
-    },
-    title: ui.text(theme.ink, 14, 21),
-    value: {
-      ...ui.weightedText('600', theme.ink, 20),
-      fontVariant: ['tabular-nums'],
-      maxWidth: '100%'
-    },
-    meta: ui.text(theme.muted, 12, 18),
-    link: { flexDirection: 'row', alignItems: 'center', gap: 2, marginLeft: 'auto' },
-    linkText: ui.text(theme.dark ? theme.primary : theme.primaryStrong, 13, 18),
-    error: ui.text(theme.danger, 13, 20),
-    actions: { alignItems: 'flex-start' }
-  });
-}
+import { createLinuxDoCreditSummaryStyles } from '../accountStyles';
 
 export function LinuxDoCreditSummary({
   account,
@@ -52,7 +25,7 @@ export function LinuxDoCreditSummary({
   onConnect: () => void;
   onRefresh: () => void;
 }) {
-  const { styles, theme } = useReaderThemeStyles(createStyles);
+  const { styles, theme } = useReaderThemeStyles(createLinuxDoCreditSummaryStyles);
   const { visibleAccount, webAction, connectLabel } = linuxDoCreditPresentation(
     account,
     error,

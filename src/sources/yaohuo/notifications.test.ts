@@ -11,6 +11,28 @@ function html(value: string) {
   });
 }
 
+function inboxItem(
+  id: string,
+  title: string,
+  actor: { name: string; id?: string },
+  { unread = false, kind = 'private-message' }: { unread?: boolean; kind?: 'private-message' | 'system' } = {}
+) {
+  return {
+    source: 'yaohuo' as const,
+    id,
+    kind,
+    actor,
+    title,
+    createdAt: null,
+    unread,
+    target: {
+      type: 'message-detail' as const,
+      messageId: id,
+      url: 'https://www.yaohuo.me/bbs/messagelist_view.aspx?id=' + id
+    }
+  };
+}
+
 function messageListRow({
   id = '41',
   title = '消息',
@@ -539,20 +561,7 @@ describe('Yaohuo notifications', () => {
   });
 
   it('does not use a profile link in message content as the sender identity', async () => {
-    const item = {
-      source: 'yaohuo' as const,
-      id: '41',
-      kind: 'private-message' as const,
-      actor: { name: '张三' },
-      title: '回复内容',
-      createdAt: null,
-      unread: false,
-      target: {
-        type: 'message-detail' as const,
-        messageId: '41',
-        url: 'https://www.yaohuo.me/bbs/messagelist_view.aspx?id=41'
-      }
-    };
+    const item = inboxItem('41', '回复内容', { name: '张三' });
     const detail = await yaohuoNotificationAdapter.loadDetail(item, {
       identityKey: 'yaohuo:7',
       userId: '7',
@@ -689,20 +698,7 @@ describe('Yaohuo notifications', () => {
         </div>
       `)
     );
-    const item = {
-      source: 'yaohuo' as const,
-      id: '42',
-      kind: 'system' as const,
-      actor: { name: '系统通知' },
-      title: '维护公告',
-      createdAt: null,
-      unread: false,
-      target: {
-        type: 'message-detail' as const,
-        messageId: '42',
-        url: 'https://www.yaohuo.me/bbs/messagelist_view.aspx?id=42'
-      }
-    };
+    const item = inboxItem('42', '维护公告', { name: '系统通知' }, { kind: 'system' });
 
     const detail = await yaohuoNotificationAdapter.loadDetail(item, {
       fetcher,
@@ -743,20 +739,7 @@ describe('Yaohuo notifications', () => {
             </form>
           `)
     );
-    const item = {
-      source: 'yaohuo' as const,
-      id: '41',
-      kind: 'private-message' as const,
-      actor: { name: '张三', id: '9' },
-      title: '回复内容',
-      createdAt: null,
-      unread: false,
-      target: {
-        type: 'message-detail' as const,
-        messageId: '41',
-        url: 'https://www.yaohuo.me/bbs/messagelist_view.aspx?id=41'
-      }
-    };
+    const item = inboxItem('41', '回复内容', { name: '张三', id: '9' });
 
     await expect(
       yaohuoNotificationAdapter.replyToConversation(item, '  收到\n谢谢  ', {
@@ -786,20 +769,7 @@ describe('Yaohuo notifications', () => {
   });
 
   it('selects the conversation reply control after an ordinary message mentions another compose link', async () => {
-    const item = {
-      source: 'yaohuo' as const,
-      id: '41',
-      kind: 'private-message' as const,
-      actor: { name: '张三', id: '9' },
-      title: '消息',
-      createdAt: null,
-      unread: false,
-      target: {
-        type: 'message-detail' as const,
-        messageId: '41',
-        url: 'https://www.yaohuo.me/bbs/messagelist_view.aspx?id=41'
-      }
-    };
+    const item = inboxItem('41', '消息', { name: '张三', id: '9' });
     const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
       const path = new URL(url);
       if (init?.method === 'POST') return html('<div class="tip">发送信息成功！</div>');
@@ -824,20 +794,7 @@ describe('Yaohuo notifications', () => {
         <div class="content"><b>错误页</b><br/>登录状态已失效</div>
       `)
     );
-    const item = {
-      source: 'yaohuo' as const,
-      id: '41',
-      kind: 'private-message' as const,
-      actor: { name: '张三' },
-      title: '回复内容',
-      createdAt: null,
-      unread: true,
-      target: {
-        type: 'message-detail' as const,
-        messageId: '41',
-        url: 'https://www.yaohuo.me/bbs/messagelist_view.aspx?id=41'
-      }
-    };
+    const item = inboxItem('41', '回复内容', { name: '张三' }, { unread: true });
 
     await expect(
       yaohuoNotificationAdapter.loadDetail(item, {
@@ -1107,20 +1064,7 @@ describe('Yaohuo unread snapshot scan', () => {
   );
 
   it('harvests visible text touseridlist on live messagelist_add.aspx, submits full-page POST with g, and rejects >2000 chars', async () => {
-    const item = {
-      source: 'yaohuo' as const,
-      id: '41',
-      kind: 'private-message' as const,
-      actor: { name: '张三', id: '9' },
-      title: '消息',
-      createdAt: null,
-      unread: false,
-      target: {
-        type: 'message-detail' as const,
-        messageId: '41',
-        url: 'https://www.yaohuo.me/bbs/messagelist_view.aspx?id=41'
-      }
-    };
+    const item = inboxItem('41', '消息', { name: '张三', id: '9' });
     const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
       const path = new URL(url);
       if (init?.method === 'POST') return html('<div class="tip">发送信息成功！</div>');

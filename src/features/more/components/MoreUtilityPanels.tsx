@@ -87,7 +87,7 @@ export function MoreUtilityPanels({
             style={({ pressed }) => [styles.libraryShortcut, pressed && styles.shortcutPressed]}
             onPress={() => runtime.library.open(tab)}
           >
-            <Icon size={19} color={theme.dark ? theme.primary : theme.primaryStrong} strokeWidth={1.8} />
+            <Icon size={19} color={theme.accent} strokeWidth={1.8} />
             <Text style={styles.libraryShortcutLabel}>{label}</Text>
           </Pressable>
         ))}

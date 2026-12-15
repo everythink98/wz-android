@@ -22,7 +22,7 @@ import { loadLinuxDoTopicEditContext } from '@/sources/linuxdo/topicEditing';
 import { loadNodeSeekTopicEditContext } from '@/sources/nodeseek/topicEditing';
 import { loadYaohuoTopicEditContext } from '@/sources/yaohuo/topicEditing';
 import { persistTopicDraftAttachment } from '@/platform/media/topicDraftAttachments';
-import { createSiteSessionStates, siteSessionIdentityKey } from '@/domain/session/siteSessionState';
+import { siteSessionIdentityKey } from '@/domain/session/siteSessionState';
 import {
   ensureWritableSessionTicket,
   validateWritableSessionTicket,
@@ -31,7 +31,7 @@ import {
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { loadTopicDraft, readTopicSubmissionAttempt, saveTopicDraft } from '@/platform/persistence/topicDrafts';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
-import { projectTestAccountSessions } from '../helpers/accountSessions';
+import { projectTestAccountSessions, createSiteSessionStates } from '../helpers/accountSessions';
 import {
   TOPIC_PROOF_SOURCES,
   topicProofBody,
@@ -251,7 +251,7 @@ export function TopicCreationFixture({
       }),
       getLinuxDoTopicCreationContext: ({ signal }) =>
         loadLinuxDoTopicCreationContext({ fetcher: transport.fetcher, userAgent: 'isolated-topic-proof', signal }),
-      checkAccount: jest.fn(),
+      checkAccount: () => {},
       openAccount: () => {
         throw new Error('Original account UI is unavailable in isolated proof');
       },

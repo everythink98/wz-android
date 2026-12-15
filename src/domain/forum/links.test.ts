@@ -137,16 +137,13 @@ describe('forum links', () => {
   });
 
   it('hardens Yaohuo user links against id=0, conflicting params, and supports /userinfo/<id> (#28)', () => {
-    expect(parseForumUserLink('https://www.yaohuo.me/userinfo/30878')).toMatchObject({
-      source: 'yaohuo',
-      id: '30878',
-      url: 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=30878'
-    });
-    expect(parseForumUserLink('https://yaohuo.me/bbs/userinfo/30878')).toMatchObject({
-      source: 'yaohuo',
-      id: '30878',
-      url: 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=30878'
-    });
+    for (const url of ['https://www.yaohuo.me/userinfo/30878', 'https://yaohuo.me/bbs/userinfo/30878']) {
+      expect(parseForumUserLink(url)).toMatchObject({
+        source: 'yaohuo',
+        id: '30878',
+        url: 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=30878'
+      });
+    }
     expect(parseForumUserLink('https://www.yaohuo.me/bbs/userinfo.aspx?touserid=30878&userid=30878')).toMatchObject({
       source: 'yaohuo',
       id: '30878'
@@ -160,37 +157,26 @@ describe('forum links', () => {
   });
 
   it('recognizes Discourse /users and activity sub-routes plus V2EX member topics/replies links (P3-VX-4)', () => {
-    expect(parseForumUserLink('https://linux.do/users/alice')).toMatchObject({
-      source: 'linuxdo',
-      id: 'alice',
-      url: 'https://linux.do/u/alice'
-    });
-    expect(parseForumUserLink('https://linux.do/users/alice/summary')).toMatchObject({
-      source: 'linuxdo',
-      id: 'alice',
-      url: 'https://linux.do/u/alice'
-    });
-    expect(parseForumUserLink('https://linux.do/u/alice/activity/topics')).toMatchObject({
-      source: 'linuxdo',
-      id: 'alice',
-      url: 'https://linux.do/u/alice'
-    });
-    expect(parseForumUserLink('https://linux.do/users/alice/activity/replies')).toMatchObject({
-      source: 'linuxdo',
-      id: 'alice',
-      url: 'https://linux.do/u/alice'
-    });
+    for (const path of [
+      'users/alice',
+      'users/alice/summary',
+      'u/alice/activity/topics',
+      'users/alice/activity/replies'
+    ]) {
+      expect(parseForumUserLink(`https://linux.do/${path}`)).toMatchObject({
+        source: 'linuxdo',
+        id: 'alice',
+        url: 'https://linux.do/u/alice'
+      });
+    }
     expect(parseForumUserLink('https://linux.do/users/alice/preferences')).toBeNull();
-    expect(parseForumUserLink('https://www.v2ex.com/member/danbai/topics')).toMatchObject({
-      source: 'v2ex',
-      id: 'danbai',
-      url: 'https://www.v2ex.com/member/danbai'
-    });
-    expect(parseForumUserLink('https://www.v2ex.com/member/danbai/replies')).toMatchObject({
-      source: 'v2ex',
-      id: 'danbai',
-      url: 'https://www.v2ex.com/member/danbai'
-    });
+    for (const activity of ['topics', 'replies']) {
+      expect(parseForumUserLink(`https://www.v2ex.com/member/danbai/${activity}`)).toMatchObject({
+        source: 'v2ex',
+        id: 'danbai',
+        url: 'https://www.v2ex.com/member/danbai'
+      });
+    }
     expect(parseForumUserLink('https://www.v2ex.com/member/danbai/unknown')).toBeNull();
   });
 });

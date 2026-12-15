@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
 import { RELEASE_REQUIRED_TRACKED_INPUTS, RELEASE_SIGNING_ENV_NAMES } from '../../scripts/release-environment.mjs';
 import { nativeTestTasks } from '../../scripts/native-test-plan.mjs';
+import { expectExcludes, expectIncludes } from '../unit/checks';
 
 const root = path.resolve(__dirname, '../..');
 const signer = 'a'.repeat(64);
@@ -286,8 +287,7 @@ describe('release entry execution', () => {
   it.each(['24.22.1', '26.12.1'])('runs the release workflow and records Node %s provenance', (nodeVersion) => {
     const result = release({ nodeVersion });
     expect(result.exitCode).toBe(0);
-    expect(result.events).toContain('verify');
-    expect(result.events).toContain('manifest');
+    expectIncludes(result.events, 'verify', 'manifest');
     expect(result.manifest).toMatchObject({ nodeVersion });
   });
 
@@ -409,8 +409,7 @@ describe('release entry execution', () => {
     const result = release({ args: ['--skip-verify', '--replay-directory', 'fixture-replays'] });
     expect(result.exitCode).toBe(0);
     expect(result.events).not.toContain('verify');
-    expect(result.events).toContain('patch-verify');
-    expect(result.events).toContain('build-composer');
+    expectIncludes(result.events, 'patch-verify', 'build-composer');
     expect(result.events.indexOf('patch-verify')).toBeLessThan(result.events.indexOf('build-composer'));
     expect(result.events.indexOf('build-composer')).toBeLessThan(result.events.indexOf('prebuild'));
     const tracked = result.commands.find((command) => command.command === 'git' && command.args[0] === 'ls-files');
@@ -434,8 +433,7 @@ describe('release entry execution', () => {
       const result = release({ args, failure: 'untracked-patch' });
       expect(result.exitCode).toBe(1);
       expect(result.output.join('\n')).toContain(nestedPatch);
-      expect(result.events).not.toContain('prebuild');
-      expect(result.events).not.toContain('assemble');
+      expectExcludes(result.events, 'prebuild', 'assemble');
     }
   );
 
@@ -445,8 +443,7 @@ describe('release entry execution', () => {
       const result = release({ args: ['--skip-verify'], failure });
       expect(result.exitCode).toBe(1);
       expect(result.events.at(-1)).toBe(failure);
-      expect(result.events).not.toContain('prebuild');
-      expect(result.events).not.toContain('assemble');
+      expectExcludes(result.events, 'prebuild', 'assemble');
     }
   );
 });

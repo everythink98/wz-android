@@ -1,9 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-vi.mock('expo-secure-store', () => ({
-  getItemAsync: vi.fn(async () => null),
-  setItemAsync: vi.fn(),
-  deleteItemAsync: vi.fn()
-}));
+vi.mock('expo-secure-store', async () => (await import('../../../tests/helpers/storageMocks')).emptySecureStore());
 import { emptyTopicDraft, type CreateTopicInput } from '@/domain/forum/topicComposer';
 import { createLinuxDoTopic, loadLinuxDoTopicCreationContext, searchLinuxDoTopicTags } from './topicCreation';
 import { withResponseUrl } from '../../../tests/helpers/linuxDoComposerResponses';

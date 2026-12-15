@@ -1,6 +1,8 @@
+import { casePairs } from '../../helpers/casePairs';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, fireEvent, render, renderHook, waitFor } from '@testing-library/react-native';
+import { actStart, actAndWait } from '../../helpers/actAndWait';
 import React, { createRef } from 'react';
 import { createRoot } from 'test-renderer';
 import { NativeModules } from 'react-native';
@@ -8,7 +10,11 @@ import type { WebView } from 'react-native-webview';
 import * as SecureStore from 'expo-secure-store';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { accountQueryKeys, appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
-import { createAccountSessionSnapshot } from '@/domain/session/siteSessionState';
+import {
+  createAccountSessionSnapshot,
+  type SessionSite,
+  type ScopedSiteSessionEvent
+} from '@/domain/session/siteSessionState';
 import { testAccountUser } from '../../helpers/accountSessions';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { useSessionController } from '@/features/account/useSessionController';
@@ -16,7 +22,6 @@ import { HiddenBrowserHost } from '@/features/account/HiddenBrowserHost';
 import { getCurrentUserIdentity, getTopic } from '@/sources/sourceRead';
 import { isLinuxDoCloudflareError } from '@/sources/errors';
 import { useHiddenBrowserFetchController } from '@/features/account/useHiddenBrowserFetchController';
-import type { ScopedSiteSessionEvent } from '@/domain/session/siteSessionState';
 import {
   getReadNetworkRuntimeSnapshot,
   publishReadNetworkRuntimeRotation
@@ -25,26 +30,11 @@ import { proveForumReadResponse, runForumSourceReadAttempt } from '@/sources/for
 import { withBrowserFetchIntent, type BrowserFetchPriority } from '@/platform/network/browserFetchIntent';
 import type { ManagedCookieNativeModule } from '@/platform/network/managedCookies';
 import { prepareRequestToSend, withRequestBeforeSend } from '@/platform/network/request';
+import { webViewMessage } from '../../helpers/nativeEvents';
 
-jest.mock('react-native-webview', () => {
-  const ReactModule = require('react') as typeof React;
-  const Native = require('react-native') as typeof import('react-native');
-  return {
-    WebView: ReactModule.forwardRef(function MockWebView(props: Record<string, unknown>, ref) {
-      ReactModule.useImperativeHandle(ref, () => ({
-        injectJavaScript: jest.fn(),
-        stopLoading: jest.fn()
-      }));
-      return ReactModule.createElement(Native.View, { ...props, testID: 'hidden-browser' });
-    })
-  };
-});
+jest.mock('react-native-webview', () => require('../webViewMock').createWebViewMock({ testID: 'hidden-browser' }));
 
-jest.mock('expo-secure-store', () => ({
-  deleteItemAsync: jest.fn(async () => undefined),
-  getItemAsync: jest.fn(async () => null),
-  setItemAsync: jest.fn(async () => undefined)
-}));
+jest.mock('expo-secure-store', () => require('../storageMock').createEmptySecureStoreMock());
 
 const mockRecoverReadNetworkRuntime =
   jest.fn<(source: unknown, expectedGeneration: unknown, options: unknown) => Promise<unknown>>();
@@ -149,9 +139,7 @@ describe('session controller browser flow', () => {
 
         expect(settled).toEqual(['请求已取消', '请求已取消']);
       } finally {
-        await act(async () => {
-          await jest.runAllTimersAsync();
-        });
+        await actAndWait(() => jest.runAllTimersAsync());
         await Promise.allSettled(requests);
         jest.useRealTimers();
       }
@@ -182,15 +170,11 @@ describe('session controller browser flow', () => {
             settled = error.message;
           }
         );
-        await act(async () => {
-          await Promise.resolve();
-        });
+        await actAndWait(() => Promise.resolve());
 
         expect(settled).toBe('请求已取消');
       } finally {
-        await act(async () => {
-          await jest.runAllTimersAsync();
-        });
+        await actAndWait(() => jest.runAllTimersAsync());
         await request;
         jest.useRealTimers();
       }
@@ -285,9 +269,7 @@ describe('session controller browser flow', () => {
           }
         }
       } finally {
-        await act(async () => {
-          await jest.runAllTimersAsync();
-        });
+        await actAndWait(() => jest.runAllTimersAsync());
         await Promise.allSettled(requests);
         timer.mockRestore();
         clearTimer.mockRestore();
@@ -381,12 +363,7 @@ describe('session controller browser flow', () => {
     }
   );
 
-  it.each<['nodeseek' | 'linuxdo', 'private-access-stale' | 'source-disabled']>([
-    ['nodeseek', 'private-access-stale'],
-    ['nodeseek', 'source-disabled'],
-    ['linuxdo', 'private-access-stale'],
-    ['linuxdo', 'source-disabled']
-  ])(
+  it.each(casePairs(['nodeseek', 'linuxdo'], ['private-access-stale', 'source-disabled']))(
     'rejects a private %s read revoked by %s before handing a native challenge to its browser',
     async (site, reason) => {
       const direct = Promise.withResolvers<Response>();
@@ -440,84 +417,78 @@ describe('session controller browser flow', () => {
     }
   );
 
-  it.each<['nodeseek' | 'linuxdo', 'identity' | 'abort' | 'disabled']>([
-    ['nodeseek', 'identity'],
-    ['nodeseek', 'abort'],
-    ['nodeseek', 'disabled'],
-    ['linuxdo', 'identity'],
-    ['linuxdo', 'abort'],
-    ['linuxdo', 'disabled']
-  ])('skips a queued %s private read after %s and continues with the next allowed read', async (site, change) => {
-    const defaultFetcher = jest.fn<typeof fetch>(async (_url, init) => {
-      prepareRequestToSend(init);
-      return new Response('challenge', { status: 403, headers: { 'cf-mitigated': 'challenge' } });
-    });
-    const hook = await renderSessionController(defaultFetcher);
-    const controllers = Array.from({ length: 3 }, () => new AbortController());
-    const urls = ['held', 'private', 'allowed'].map((part) =>
-      site === 'linuxdo'
-        ? `https://linux.do/notifications.json?fixture=${part}`
-        : `https://www.nodeseek.com/api/notification/${part}`
-    );
-    const browser = site === 'linuxdo' ? 'linuxDo' : 'nodeSeek';
-    const siteFetcher =
-      site === 'linuxdo'
-        ? hook.result.current.forumFetchWithWebViewFallback
-        : hook.result.current.nodeSeekFetchWithWebViewFallback;
-    const complete = async (body: string) => {
-      const active = hook.result.current.hiddenBrowserFetchRequests[browser]!;
-      if (site === 'linuxdo') await hook.result.current.completeLinuxDoBrowserFetch({ ...active, body });
-      else await hook.result.current.completeNodeSeekBrowserFetch({ ...active, html: body });
-    };
-    const stale = Object.assign(new Error(change === 'disabled' ? '内容源已停用' : '账号状态已变化'), {
-      reason: change === 'disabled' ? 'source-disabled' : 'private-access-stale',
-      source: site
-    });
-    let current = true;
-    const protectedFetcher = withRequestBeforeSend(siteFetcher, () => {
-      if (!current) throw stale;
-    });
-    const requests: Promise<Response | Error>[] = [];
-    const start = (index: number) =>
-      (index === 1 ? protectedFetcher : siteFetcher)(
-        urls[index]!,
-        withBrowserFetchIntent({ signal: controllers[index]!.signal }, { owner: 'account', priority: 'background' })
-      ).catch((error: Error) => error);
-    try {
-      await act(async () => {
-        requests.push(start(0));
+  it.each(casePairs(['nodeseek', 'linuxdo'], ['identity', 'abort', 'disabled']))(
+    'skips a queued %s private read after %s and continues with the next allowed read',
+    async (site, change) => {
+      const defaultFetcher = jest.fn<typeof fetch>(async (_url, init) => {
+        prepareRequestToSend(init);
+        return new Response('challenge', { status: 403, headers: { 'cf-mitigated': 'challenge' } });
       });
-      await waitFor(() => expect(hook.result.current.hiddenBrowserFetchRequests[browser]?.url).toBe(urls[0]));
-      await act(async () => {
-        requests.push(start(1), start(2));
+      const hook = await renderSessionController(defaultFetcher);
+      const controllers = Array.from({ length: 3 }, () => new AbortController());
+      const urls = ['held', 'private', 'allowed'].map((part) =>
+        site === 'linuxdo'
+          ? `https://linux.do/notifications.json?fixture=${part}`
+          : `https://www.nodeseek.com/api/notification/${part}`
+      );
+      const browser = site === 'linuxdo' ? 'linuxDo' : 'nodeSeek';
+      const siteFetcher =
+        site === 'linuxdo'
+          ? hook.result.current.forumFetchWithWebViewFallback
+          : hook.result.current.nodeSeekFetchWithWebViewFallback;
+      const complete = async (body: string) => {
+        const active = hook.result.current.hiddenBrowserFetchRequests[browser]!;
+        if (site === 'linuxdo') await hook.result.current.completeLinuxDoBrowserFetch({ ...active, body });
+        else await hook.result.current.completeNodeSeekBrowserFetch({ ...active, html: body });
+      };
+      const stale = Object.assign(new Error(change === 'disabled' ? '内容源已停用' : '账号状态已变化'), {
+        reason: change === 'disabled' ? 'source-disabled' : 'private-access-stale',
+        source: site
       });
-      expect(defaultFetcher).toHaveBeenCalledTimes(3);
-      expect(hook.result.current.hiddenBrowserFetchRequests[browser]?.url).toBe(urls[0]);
-      await act(async () => {
-        if (change === 'abort') controllers[1]!.abort();
-        else current = false;
-        await complete('{"held":true}');
+      let current = true;
+      const protectedFetcher = withRequestBeforeSend(siteFetcher, () => {
+        if (!current) throw stale;
       });
+      const requests: Promise<Response | Error>[] = [];
+      const start = (index: number) =>
+        (index === 1 ? protectedFetcher : siteFetcher)(
+          urls[index]!,
+          withBrowserFetchIntent({ signal: controllers[index]!.signal }, { owner: 'account', priority: 'background' })
+        ).catch((error: Error) => error);
+      try {
+        await act(async () => {
+          requests.push(start(0));
+        });
+        await waitFor(() => expect(hook.result.current.hiddenBrowserFetchRequests[browser]?.url).toBe(urls[0]));
+        await act(async () => {
+          requests.push(start(1), start(2));
+        });
+        expect(defaultFetcher).toHaveBeenCalledTimes(3);
+        expect(hook.result.current.hiddenBrowserFetchRequests[browser]?.url).toBe(urls[0]);
+        await act(async () => {
+          if (change === 'abort') controllers[1]!.abort();
+          else current = false;
+          await complete('{"held":true}');
+        });
 
-      expect(hook.result.current.hiddenBrowserFetchRequests[browser]?.url).toBe(urls[2]);
-      await expect(requests[1]).resolves.toEqual(change === 'abort' ? new Error('请求已取消') : stale);
-      if (change !== 'abort') await expect(requests[1]).resolves.toBe(stale);
-      await act(async () => {
-        await complete('{"allowed":true}');
-      });
-      await expect(
-        requests[0]!.then((response) => (response instanceof Response ? response.json() : response))
-      ).resolves.toEqual({ held: true });
-      await expect(
-        requests[2]!.then((response) => (response instanceof Response ? response.json() : response))
-      ).resolves.toEqual({ allowed: true });
-      expect(hook.result.current.hiddenBrowserFetchRequests[browser]).toBeNull();
-    } finally {
-      await act(async () => controllers.forEach((controller) => controller.abort()));
-      await Promise.all(requests);
-      await hook.unmount();
+        expect(hook.result.current.hiddenBrowserFetchRequests[browser]?.url).toBe(urls[2]);
+        await expect(requests[1]).resolves.toEqual(change === 'abort' ? new Error('请求已取消') : stale);
+        if (change !== 'abort') await expect(requests[1]).resolves.toBe(stale);
+        await actAndWait(() => complete('{"allowed":true}'));
+        await expect(
+          requests[0]!.then((response) => (response instanceof Response ? response.json() : response))
+        ).resolves.toEqual({ held: true });
+        await expect(
+          requests[2]!.then((response) => (response instanceof Response ? response.json() : response))
+        ).resolves.toEqual({ allowed: true });
+        expect(hook.result.current.hiddenBrowserFetchRequests[browser]).toBeNull();
+      } finally {
+        await act(async () => controllers.forEach((controller) => controller.abort()));
+        await Promise.all(requests);
+        await hook.unmount();
+      }
     }
-  });
+  );
 
   it('recognizes a proven empty 404 for the current LinuxDo account without waiting for a browser body', async () => {
     jest.useFakeTimers();
@@ -653,16 +624,15 @@ describe('session controller browser flow', () => {
       );
       const urls = ['https://www.nodeseek.com/post-11-1', 'https://www.nodeseek.com/post-12-1'];
       const controllers = urls.map(() => new AbortController());
-      let responses!: Promise<Response>[];
-      await act(async () => {
-        responses = urls.map((url, index) => {
+      const { pending: responses } = await actStart(() =>
+        urls.map((url, index) => {
           const response = hook.result.current.forumFetchWithWebViewFallback(url, {
             signal: controllers[index]!.signal
           });
           void response.catch(() => undefined);
           return response;
-        });
-      });
+        })
+      );
       await waitFor(() => expect(hook.result.current.hiddenBrowserFetchRequests.nodeSeek?.url).toBe(urls[0]));
       const view = await render(host());
       const firstDocument = view.getByTestId('hidden-browser');
@@ -670,12 +640,11 @@ describe('session controller browser flow', () => {
       const oldHttpError = firstDocument.props.onHttpError;
       const postDocument = async (html: string) => {
         const request = hook.result.current.hiddenBrowserFetchRequests.nodeSeek!;
-        await fireEvent(view.getByTestId('hidden-browser'), 'message', {
-          nativeEvent: {
-            url: request.url,
-            data: JSON.stringify({ type: 'nodeseek-browser-fetch', id: request.id, url: request.url, html })
-          }
-        });
+        await fireEvent(
+          view.getByTestId('hidden-browser'),
+          'message',
+          webViewMessage({ type: 'nodeseek-browser-fetch', id: request.id, url: request.url, html }, request.url)
+        );
       };
       try {
         await fireEvent(firstDocument, 'mainFrameLoadStart', { nativeEvent: { url: urls[0] } });
@@ -829,12 +798,11 @@ describe('session controller browser flow', () => {
       onSiteSessionEvent
     );
     const epoch = hook.result.current.forumSessionEpochs.linuxdo;
-    let requests!: Promise<Response | Error>[];
-    await act(async () => {
-      requests = [0, 1].map(() =>
+    const { pending: requests } = await actStart(() =>
+      [0, 1].map(() =>
         hook.result.current.forumFetchWithWebViewFallback('https://linux.do/latest.json').catch((error: Error) => error)
-      );
-    });
+      )
+    );
     await waitFor(() => expect(hook.result.current.hiddenBrowserFetchRequests.linuxDo).not.toBeNull());
     const oldId = hook.result.current.hiddenBrowserFetchRequests.linuxDo!.id;
     await act(async () => {
@@ -893,8 +861,8 @@ describe('session controller browser flow', () => {
     );
     publishReadNetworkRuntimeRotation(requestStartGeneration + 1, 'linuxdo');
 
-    await act(async () => {
-      await hook.result.current.completeNodeSeekBrowserFetch({
+    await actAndWait(() =>
+      hook.result.current.completeNodeSeekBrowserFetch({
         id: hook.result.current.hiddenBrowserFetchRequests.nodeSeek?.id,
         url: 'https://www.nodeseek.com/?sortBy=postTime',
         html: `
@@ -905,8 +873,8 @@ describe('session controller browser flow', () => {
               </li>
             </ul>
           `
-      });
-    });
+      })
+    );
 
     await expect(responsePromise).resolves.toContain('captured before WebView');
     expect(mockRecoverReadNetworkRuntime).toHaveBeenCalledWith(
@@ -915,6 +883,31 @@ describe('session controller browser flow', () => {
       expect.objectContaining({ trace: expect.objectContaining({ traceId: expect.any(String) }) })
     );
   });
+
+  async function renderClearSession(
+    source: SessionSite,
+    clearManagedLoginCookies: NonNullable<ManagedCookieNativeModule['clearManagedLoginCookies']>
+  ) {
+    NativeModules.NetworkProxyModule = { ...NativeModules.NetworkProxyModule, clearManagedLoginCookies };
+    const onSiteSessionEvent = jest.fn<(event: ScopedSiteSessionEvent) => void>();
+    const hook = await renderSessionController(
+      jest.fn(async () => new Response('{}')),
+      onSiteSessionEvent
+    );
+    return { hook, onSiteSessionEvent, clear: () => hook.result.current.clearManagedLoginState(source) };
+  }
+
+  async function startLegacyCleanup(source: SessionSite) {
+    const cleanup = Promise.withResolvers<void>();
+    jest.mocked(SecureStore.deleteItemAsync).mockImplementationOnce(() => cleanup.promise);
+    const session = await renderClearSession(
+      source,
+      jest.fn(async () => true)
+    );
+    const { pending: clearing } = await actStart(session.clear);
+    await waitFor(() => expect(SecureStore.deleteItemAsync).toHaveBeenCalled());
+    return { ...session, cleanup, clearing };
+  }
 
   it.each([
     { source: 'nodeseek', legacyFailure: false },
@@ -927,18 +920,10 @@ describe('session controller browser flow', () => {
       const clearManagedLoginCookies = jest.fn<NonNullable<ManagedCookieNativeModule['clearManagedLoginCookies']>>(
         async () => true
       );
-      NativeModules.NetworkProxyModule = { ...NativeModules.NetworkProxyModule, clearManagedLoginCookies };
       if (legacyFailure)
         jest.mocked(SecureStore.deleteItemAsync).mockRejectedValueOnce(new Error('legacy cleanup failed'));
-      const onSiteSessionEvent = jest.fn<(event: ScopedSiteSessionEvent) => void>();
-      const hook = await renderSessionController(
-        jest.fn(async () => new Response('{}')),
-        onSiteSessionEvent
-      );
-
-      await act(async () => {
-        await expect(hook.result.current.clearManagedLoginState(source)).resolves.toBe(true);
-      });
+      const { hook, onSiteSessionEvent, clear } = await renderClearSession(source, clearManagedLoginCookies);
+      await actAndWait(() => expect(clear()).resolves.toBe(true));
 
       expect(clearManagedLoginCookies).toHaveBeenCalledWith(source, {
         appSessionId: expect.stringMatching(/^session-/),
@@ -959,21 +944,13 @@ describe('session controller browser flow', () => {
   );
 
   it.each(['nodeseek', 'linuxdo', 'yaohuo'] as const)('keeps a failed %s clear non-terminal', async (source) => {
-    NativeModules.NetworkProxyModule = {
-      ...NativeModules.NetworkProxyModule,
-      clearManagedLoginCookies: jest.fn(async () => {
+    const { onSiteSessionEvent, clear } = await renderClearSession(
+      source,
+      jest.fn(async () => {
         throw new Error('native clear failed');
       })
-    };
-    const onSiteSessionEvent = jest.fn<(event: ScopedSiteSessionEvent) => void>();
-    const hook = await renderSessionController(
-      jest.fn(async () => new Response('{}')),
-      onSiteSessionEvent
     );
-
-    await act(async () => {
-      await expect(hook.result.current.clearManagedLoginState(source)).rejects.toThrow('native clear failed');
-    });
+    await actAndWait(() => expect(clear()).rejects.toThrow('native clear failed'));
 
     expect(onSiteSessionEvent).toHaveBeenCalledWith(expect.objectContaining({ site: source, type: 'check-failed' }));
     expect(onSiteSessionEvent).not.toHaveBeenCalledWith(
@@ -994,19 +971,16 @@ describe('session controller browser flow', () => {
       events
     );
     const url = 'https://www.nodeseek.com/';
-    let read!: Promise<Response | Error>;
     try {
-      await act(async () => {
-        read = hook.result.current.nodeSeekFetchWithWebViewFallback(url).catch((error: Error) => error);
-      });
+      const { pending: read } = await actStart(() =>
+        hook.result.current.nodeSeekFetchWithWebViewFallback(url).catch((error: Error) => error)
+      );
       await waitFor(() => expect(hook.result.current.hiddenBrowserFetchRequests.nodeSeek?.url).toBe(url));
       const documentId = hook.result.current.hiddenBrowserFetchRequests.nodeSeek!.id;
-      await act(async () => {
-        await hook.result.current.clearManagedLoginState('nodeseek');
-      });
-      await act(async () => {
-        await hook.result.current.completeNodeSeekBrowserFetch({ id: documentId, url, html: '<main>fixture</main>' });
-      });
+      await actAndWait(() => hook.result.current.clearManagedLoginState('nodeseek'));
+      await actAndWait(() =>
+        hook.result.current.completeNodeSeekBrowserFetch({ id: documentId, url, html: '<main>fixture</main>' })
+      );
       expect(await read).toBeInstanceOf(Error);
       expect(events.mock.calls.map(([event]) => event.type)).toEqual(['cleared']);
     } finally {
@@ -1020,22 +994,15 @@ describe('session controller browser flow', () => {
       .fn<() => Promise<boolean>>()
       .mockImplementationOnce(async () => firstNativeClear.promise)
       .mockResolvedValueOnce(true);
-    NativeModules.NetworkProxyModule = { ...NativeModules.NetworkProxyModule, clearManagedLoginCookies };
-    const onSiteSessionEvent = jest.fn<(event: ScopedSiteSessionEvent) => void>();
-    const hook = await renderSessionController(
-      jest.fn(async () => new Response('{}')),
-      onSiteSessionEvent
-    );
-    let stale!: ReturnType<typeof hook.result.current.clearManagedLoginState>;
-    let current!: ReturnType<typeof hook.result.current.clearManagedLoginState>;
-
+    const { onSiteSessionEvent, clear } = await renderClearSession('nodeseek', clearManagedLoginCookies);
+    let stale!: ReturnType<typeof clear>;
     await act(async () => {
-      stale = hook.result.current.clearManagedLoginState('nodeseek');
+      stale = clear();
       await Promise.resolve();
     });
     await waitFor(() => expect(clearManagedLoginCookies).toHaveBeenCalledTimes(1));
     await act(async () => {
-      current = hook.result.current.clearManagedLoginState('nodeseek');
+      const current = clear();
       firstNativeClear.resolve(true);
       await expect(stale).resolves.toBe(false);
       await expect(current).resolves.toBe(true);
@@ -1049,23 +1016,7 @@ describe('session controller browser flow', () => {
   it.each(['nodeseek', 'linuxdo', 'yaohuo'] as const)(
     'does not publish a %s clear after identity changes during legacy cleanup',
     async (source) => {
-      NativeModules.NetworkProxyModule = {
-        ...NativeModules.NetworkProxyModule,
-        clearManagedLoginCookies: jest.fn(async () => true)
-      };
-      const cleanup = Promise.withResolvers<void>();
-      jest.mocked(SecureStore.deleteItemAsync).mockImplementationOnce(() => cleanup.promise);
-      const onSiteSessionEvent = jest.fn<(event: ScopedSiteSessionEvent) => void>();
-      const hook = await renderSessionController(
-        jest.fn(async () => new Response('{}')),
-        onSiteSessionEvent
-      );
-      const clear = () => hook.result.current.clearManagedLoginState(source);
-      let clearing: Promise<boolean> = Promise.resolve(false);
-      await act(async () => {
-        clearing = clear();
-      });
-      await waitFor(() => expect(SecureStore.deleteItemAsync).toHaveBeenCalled());
+      const { hook, cleanup, clearing, onSiteSessionEvent } = await startLegacyCleanup(source);
       await act(async () => {
         hook.result.current.commitAccountStatusChange(source);
         cleanup.resolve();
@@ -1080,17 +1031,8 @@ describe('session controller browser flow', () => {
     async (source) => {
       const native = Promise.withResolvers<boolean>();
       const nativeClear = jest.fn(() => native.promise);
-      NativeModules.NetworkProxyModule = { ...NativeModules.NetworkProxyModule, clearManagedLoginCookies: nativeClear };
-      const onSiteSessionEvent = jest.fn<(event: ScopedSiteSessionEvent) => void>();
-      const hook = await renderSessionController(
-        jest.fn(async () => new Response('{}')),
-        onSiteSessionEvent
-      );
-      const clear = () => hook.result.current.clearManagedLoginState(source);
-      let clearing: Promise<boolean | Error> = Promise.resolve(false);
-      await act(async () => {
-        clearing = clear().catch((error: Error) => error);
-      });
+      const { hook, clear, onSiteSessionEvent } = await renderClearSession(source, nativeClear);
+      const { pending: clearing } = await actStart(() => clear().catch((error: Error) => error));
       await waitFor(() => expect(nativeClear).toHaveBeenCalledTimes(1));
       await act(async () => {
         hook.result.current.commitAccountStatusChange(source);
@@ -1104,23 +1046,7 @@ describe('session controller browser flow', () => {
   it.each(['nodeseek', 'linuxdo', 'yaohuo'] as const)(
     'lets only the latest %s clear publish while the earlier legacy cleanup finishes',
     async (source) => {
-      NativeModules.NetworkProxyModule = {
-        ...NativeModules.NetworkProxyModule,
-        clearManagedLoginCookies: jest.fn(async () => true)
-      };
-      const cleanup = Promise.withResolvers<void>();
-      jest.mocked(SecureStore.deleteItemAsync).mockImplementationOnce(() => cleanup.promise);
-      const onSiteSessionEvent = jest.fn<(event: ScopedSiteSessionEvent) => void>();
-      const hook = await renderSessionController(
-        jest.fn(async () => new Response('{}')),
-        onSiteSessionEvent
-      );
-      const clear = () => hook.result.current.clearManagedLoginState(source);
-      let clearing: Promise<boolean> = Promise.resolve(false);
-      await act(async () => {
-        clearing = clear();
-      });
-      await waitFor(() => expect(SecureStore.deleteItemAsync).toHaveBeenCalled());
+      const { clear, cleanup, clearing, onSiteSessionEvent } = await startLegacyCleanup(source);
       await act(async () => {
         await expect(clear()).resolves.toBe(true);
         cleanup.resolve();

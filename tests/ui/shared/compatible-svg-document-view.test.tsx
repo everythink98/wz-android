@@ -4,23 +4,13 @@ import React from 'react';
 import { StyleSheet } from 'react-native';
 import { runInNewContext } from 'node:vm';
 import { CompatibleSvgDocumentView } from '@/ui/content/CompatibleSvgDocumentView';
+import { expectCalledOnce, expectIncludes, expectNoCalls } from '../checks';
 
 let mockWebViewNextToken = 0;
 
-jest.mock('react-native-webview', () => {
-  const ReactModule = require('react') as typeof React;
-  const { View } = require('react-native') as typeof import('react-native');
-  const WebViewMock = View as React.ComponentType<Record<string, unknown>>;
-  return {
-    WebView: (props: Record<string, unknown>) => {
-      const token = ReactModule.useRef(0);
-      if (token.current === 0) {
-        token.current = ++mockWebViewNextToken;
-      }
-      return ReactModule.createElement(WebViewMock, { ...props, mockWebViewToken: token.current });
-    }
-  };
-});
+jest.mock('react-native-webview', () =>
+  require('../webViewMock').createWebViewMock({ assignToken: () => ++mockWebViewNextToken })
+);
 
 function artifact(documentDataUri = 'data:image/svg+xml;base64,PHN2Zy8+', requestIdentity?: string) {
   return { documentDataUri, ...(requestIdentity === undefined ? {} : { requestIdentity }) } as never;
@@ -114,16 +104,19 @@ describe('CompatibleSvgDocumentView', () => {
     const messages = postedMessagesFromHtml(html);
 
     expect(source.baseUrl).toBe('about:blank');
-    expect(html).toContain("default-src 'none'");
-    expect(html).toContain('img-src data:');
-    expect(html).toContain("script-src 'nonce-wz-svg-ready'");
-    expect(html).toContain("style-src 'unsafe-inline'");
-    expect(html).toContain('object-fit: contain');
-    expect(html).toContain('background: transparent');
-    expect(html).toContain('<img');
-    expect(html).toContain('src="data:image/svg+xml;base64,PHN2Zy8+"');
-    expect(html).toContain('<script nonce="wz-svg-ready">');
-    expect(html).toContain('ReactNativeWebView.postMessage(message)');
+    expectIncludes(
+      html,
+      "default-src 'none'",
+      'img-src data:',
+      "script-src 'nonce-wz-svg-ready'",
+      "style-src 'unsafe-inline'",
+      'object-fit: contain',
+      'background: transparent',
+      '<img',
+      'src="data:image/svg+xml;base64,PHN2Zy8+"',
+      '<script nonce="wz-svg-ready">',
+      'ReactNativeWebView.postMessage(message)'
+    );
     expect(messages.ready).toMatch(/^wz-svg-ready:\d+$/);
     expect(messages.error).toMatch(/^wz-svg-error:\d+$/);
     expect(html).toContain(`post('${messages.ready}')`);
@@ -223,9 +216,7 @@ describe('CompatibleSvgDocumentView', () => {
     staleLoad({ nativeEvent: { data: firstMessages.ready } });
     staleError();
     expect(firstLoad).toHaveBeenCalledTimes(1);
-    expect(firstError).not.toHaveBeenCalled();
-    expect(nextLoad).not.toHaveBeenCalled();
-    expect(nextError).not.toHaveBeenCalled();
+    expectNoCalls({ firstError, nextLoad, nextError });
 
     const nextView = view.getByTestId('compatible-svg-document-view');
     const nextMessages = postedMessagesFromHtml(String(nextView.props.source.html));
@@ -271,12 +262,7 @@ describe('CompatibleSvgDocumentView', () => {
     staleFirstAMessage({ nativeEvent: { data: firstAMessages.ready } });
     staleFirstAError();
 
-    expect(secondALoad).not.toHaveBeenCalled();
-    expect(secondAError).not.toHaveBeenCalled();
-    expect(firstALoad).not.toHaveBeenCalled();
-    expect(firstAError).not.toHaveBeenCalled();
-    expect(bLoad).not.toHaveBeenCalled();
-    expect(bError).not.toHaveBeenCalled();
+    expectNoCalls({ secondALoad, secondAError, firstALoad, firstAError, bLoad, bError });
     expect(bToken).not.toBe(firstAToken);
     expect(secondAToken).not.toBe(firstAToken);
     expect(secondAToken).not.toBe(bToken);
@@ -340,8 +326,7 @@ describe('CompatibleSvgDocumentView', () => {
     await fireEvent(webView, 'error');
     await fireEvent(webView, 'httpError');
     expect(onLoad).toHaveBeenCalledTimes(1);
-    expect(onError).not.toHaveBeenCalled();
-    expect(onRenderProcessGone).not.toHaveBeenCalled();
+    expectNoCalls({ onError, onRenderProcessGone });
 
     await fireEvent(webView, 'renderProcessGone', { nativeEvent: { didCrash: true } });
     expect(onRenderProcessGone).toHaveBeenCalledTimes(1);
@@ -368,8 +353,7 @@ describe('CompatibleSvgDocumentView', () => {
     const fallbackMessages = postedMessagesFromHtml(String(fallbackWebView.props.source.html));
     await fireEvent(fallbackWebView, 'message', { nativeEvent: { data: fallbackMessages.ready } });
     await fireEvent(fallbackWebView, 'contentProcessDidTerminate');
-    expect(fallbackLoad).toHaveBeenCalledTimes(1);
-    expect(fallbackError).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ fallbackLoad, fallbackError });
     expect(fallbackView.queryByTestId('compatible-svg-document-view')).toBeNull();
   });
 
@@ -414,10 +398,7 @@ describe('CompatibleSvgDocumentView', () => {
     await fireEvent(secondAView, 'message', { nativeEvent: { data: firstAMessages.ready } });
 
     expect(secondAToken).not.toBe(firstAToken);
-    expect(firstAExit).not.toHaveBeenCalled();
-    expect(bExit).not.toHaveBeenCalled();
-    expect(secondALoad).not.toHaveBeenCalled();
-    expect(secondAExit).not.toHaveBeenCalled();
+    expectNoCalls({ firstAExit, bExit, secondALoad, secondAExit });
     expect(view.getByTestId('compatible-svg-document-view').props.mockWebViewToken).toBe(secondAToken);
 
     await fireEvent(secondAView, 'message', { nativeEvent: { data: secondAMessages.ready } });

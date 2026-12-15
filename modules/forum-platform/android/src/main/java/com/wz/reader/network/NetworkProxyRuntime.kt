@@ -73,12 +73,11 @@ internal fun forumReadChannelHostSuffix(source: String): String = when (source) 
   else -> throw IllegalArgumentException("不支持的论坛读取通道")
 }
 
+internal val READ_NETWORK_TRACE_ID_PATTERN = Regex("^(?:trace-[1-9][0-9]{0,9}|[0-9a-f]{1,16})$")
+
 internal fun requireReadNetworkTraceIdentity(value: String): String {
   val normalized = value.trim()
-  require(
-    value == normalized &&
-      Regex("^(?:trace-[1-9][0-9]{0,9}|[0-9a-f]{1,16})$").matches(normalized)
-  ) {
+  require(value == normalized && READ_NETWORK_TRACE_ID_PATTERN.matches(normalized)) {
     "读取网络 traceId 不正确"
   }
   return normalized
@@ -195,18 +194,18 @@ object NetworkProxyRuntime {
         imageCalls.remove(current.call)?.also { it.releaseExternalLease() }?.let { it to current.call }
       } ?: return
       val (runtime, call) = released
-      ReadNetworkDiagnostics.record(buildMap {
+      ReadNetworkDiagnostics.record(LinkedHashMap<String, Any>(10).apply {
         put("operation", "request"); put("phase", "image-lease-released")
         put("generation", runtime.generation); put("callId", opaqueNetworkIdentity(call))
         put("dispatcherId", opaqueNetworkIdentity(runtime.dispatcher))
-        call.request().tag(ImageDiagnosticTag::class.java)?.let { putAll(it.fields()) }
+        call.request().tag(ImageDiagnosticTag::class.java)?.putFields(this)
       })
       if (retiredGenerations[runtime.generation] === runtime) scheduleDrain(runtime)
     }
 
     private fun failed(error: Throwable) {
       if (!failureRecorded.compareAndSet(false, true)) return
-      ReadNetworkDiagnostics.record(buildMap {
+      ReadNetworkDiagnostics.record(LinkedHashMap<String, Any>(10).apply {
         put("operation", "request"); put("phase", "image-call-failed"); put("outcome", "failure")
         put("imageFailure", imageNetworkFailure(error, isCanceled()))
         when (val current = execution.get()) {
@@ -216,7 +215,7 @@ object NetworkProxyRuntime {
           is Execution.Released -> put("generation", current.generation)
         }
         put("callId", opaqueNetworkIdentity(delegate ?: this@RuntimeImageCall))
-        delegate?.request()?.tag(ImageDiagnosticTag::class.java)?.let { putAll(it.fields()) }
+        delegate?.request()?.tag(ImageDiagnosticTag::class.java)?.putFields(this)
       })
       release()
     }
@@ -313,14 +312,20 @@ object NetworkProxyRuntime {
       retired = generations.mapNotNull { generation -> generation.resetCronetMediaTransport() }
     }
     retired.forEach { transport -> transport.retire() }
+    val calls = synchronized(lock) { imageCalls.keys.toList() }
+    calls.forEach(Call::cancel)
     generations.forEach { generation ->
-      synchronized(lock) { imageCalls.filterValues { it === generation }.keys.toList() }
-        .forEach { it.cancel() }
       generation.dispatcher.cancelAll()
       generation.forumConnectionPool.evictAll()
       generation.mediaConnectionPool.evictAll()
     }
     Log.i(NETWORK_PROXY_LOG_TAG, "blocked app requests while proxy switches")
+  }
+
+  private fun imageCallsFor(generation: ReadNetworkRuntimeGeneration): List<Call> = synchronized(lock) {
+    buildList {
+      for ((call, owner) in imageCalls) if (owner === generation) add(call)
+    }
   }
 
   internal fun configureManagedClient(builder: OkHttpClient.Builder): OkHttpClient.Builder =
@@ -370,46 +375,31 @@ object NetworkProxyRuntime {
     traceIdentity: String = java.lang.Integer.toHexString(System.identityHashCode(Any()))
   ): ForumReadChannelRecovery = synchronized(rotationLock) {
     requireReadNetworkTraceIdentity(traceIdentity)
-    val supportedSource = try {
-      forumReadChannelHostSuffix(source)
-      true
-    } catch (_: IllegalArgumentException) {
-      false
-    }
+    val supportedSource = runCatching { forumReadChannelHostSuffix(source) }.isSuccess
     val diagnosticSource = source.takeIf { supportedSource }
     var terminalRecorded = false
     fun recordTerminal(outcome: String, generation: Long, error: Throwable? = null) {
       if (terminalRecorded) return
       terminalRecorded = true
+      val errorSuffix = error?.let { " type=${it.javaClass.simpleName}" }.orEmpty()
       Log.i(
         NETWORK_PROXY_LOG_TAG,
-        "rotate-read-runtime phase=finish source=" + (diagnosticSource ?: "unsupported") +
-          " generation=" + generation + " outcome=" + outcome +
-          (error?.let { failure -> " type=" + failure.javaClass.simpleName } ?: "")
+        "rotate-read-runtime phase=finish source=${diagnosticSource ?: "unsupported"} generation=$generation outcome=$outcome$errorSuffix"
       )
-      ReadNetworkDiagnostics.record(
-        linkedMapOf<String, Any>(
-          "operation" to "rotate-read-runtime",
-          "phase" to "finish",
-          "traceIdentity" to traceIdentity,
-          "generation" to generation,
-          "outcome" to outcome
-        ).apply {
-          if (diagnosticSource != null) put("source", diagnosticSource)
-          if (error != null) put("errorType", error.javaClass.simpleName)
-        }
-      )
+      ReadNetworkDiagnostics.record(linkedMapOf<String, Any>(
+        "operation" to "rotate-read-runtime", "phase" to "finish",
+        "traceIdentity" to traceIdentity, "generation" to generation, "outcome" to outcome
+      ).apply {
+        diagnosticSource?.let { put("source", it) }
+        error?.let { put("errorType", it.javaClass.simpleName) }
+      })
     }
 
-    ReadNetworkDiagnostics.record(
-      linkedMapOf<String, Any>(
-        "operation" to "rotate-read-runtime",
-        "phase" to "intent",
-        "traceIdentity" to traceIdentity,
-        "previousGeneration" to expectedGeneration,
-        "generation" to currentGeneration.generation
-      ).apply { if (diagnosticSource != null) put("source", diagnosticSource) }
-    )
+    ReadNetworkDiagnostics.record(linkedMapOf<String, Any>(
+      "operation" to "rotate-read-runtime", "phase" to "intent",
+      "traceIdentity" to traceIdentity, "previousGeneration" to expectedGeneration,
+      "generation" to currentGeneration.generation
+    ).apply { diagnosticSource?.let { put("source", it) } })
     if (!supportedSource) {
       val error = IllegalArgumentException("不支持的论坛读取通道")
       recordTerminal("failure", currentGeneration.generation, error)
@@ -418,23 +408,12 @@ object NetworkProxyRuntime {
     try {
       val rotation = synchronized(lock) {
         val previous = currentGeneration
-        if (expectedGeneration != previous.generation) {
-          null
-        } else {
-          val next = ReadNetworkRuntimeGeneration(
-            nextGenerationNumber++,
-            baseClientTemplate,
-            ManagedForumCookies.jar,
-            selector
-          )
+        if (expectedGeneration != previous.generation) null else {
+          val next = ReadNetworkRuntimeGeneration(nextGenerationNumber++, baseClientTemplate, ManagedForumCookies.jar, selector)
           previous.markRetiring(traceIdentity, source)
           retiredGenerations[previous.generation] = previous
           pendingRotationFinishes[traceIdentity] = PendingReadRuntimeFinish(
-            traceIdentity,
-            source,
-            previous.generation,
-            next.generation,
-            applied = !traceIdentity.startsWith("trace-")
+            traceIdentity, source, previous.generation, next.generation, applied = !traceIdentity.startsWith("trace-")
           )
           currentGeneration = next
           previous to next
@@ -442,66 +421,38 @@ object NetworkProxyRuntime {
       }
       if (rotation == null) {
         val current = currentGeneration.generation
-        if (!traceIdentity.startsWith("trace-")) {
-          recordTerminal("noop", current)
-        }
-        return@synchronized ForumReadChannelRecovery(
-          false,
-          expectedGeneration,
-          current,
-          0,
-          0
-        )
+        if (!traceIdentity.startsWith("trace-")) recordTerminal("noop", current)
+        return@synchronized ForumReadChannelRecovery(false, expectedGeneration, current, 0, 0)
       }
       val (previous, next) = rotation
       Log.i(
         NETWORK_PROXY_LOG_TAG,
-        "rotate-read-runtime phase=publish source=" + source +
-          " previousGeneration=" + previous.generation + " " + runtimeIdentityFields(next)
+        "rotate-read-runtime phase=publish source=$source previousGeneration=${previous.generation} ${runtimeIdentityFields(next)}"
       )
-      ReadNetworkDiagnostics.record(
-        linkedMapOf<String, Any>(
-          "operation" to "rotate-read-runtime",
-          "phase" to "publish",
-          "traceIdentity" to traceIdentity,
-          "source" to source,
-          "previousGeneration" to previous.generation
-        ).apply { putAll(runtimeIdentityDiagnosticFields(next)) }
-      )
+      ReadNetworkDiagnostics.record(linkedMapOf<String, Any>(
+        "operation" to "rotate-read-runtime", "phase" to "publish",
+        "traceIdentity" to traceIdentity, "source" to source, "previousGeneration" to previous.generation
+      ).apply { putAll(runtimeIdentityDiagnosticFields(next)) })
       val queued = previous.dispatcher.queuedCalls()
         .filter { previous.cancelsOnRetirement(it.request()) }
-      val registered = synchronized(lock) { imageCalls.filterValues { it === previous }.keys.toList() }
+      val registered = imageCallsFor(previous)
       val running = (previous.dispatcher.runningCalls() + registered).distinct().filterNot { it in queued }
         .filter { previous.cancelsOnRetirement(it.request()) }
-      queued.forEach { call -> call.cancel() }
-      running.forEach { call -> call.cancel() }
+      queued.forEach(Call::cancel)
+      running.forEach(Call::cancel)
       Log.i(
         NETWORK_PROXY_LOG_TAG,
-        "rotate-read-runtime phase=cancel source=" + source +
-          " previousGeneration=" + previous.generation +
-          " generation=" + next.generation +
-          " queued=" + queued.size + " running=" + running.size
+        "rotate-read-runtime phase=cancel source=$source previousGeneration=${previous.generation} " +
+          "generation=${next.generation} queued=${queued.size} running=${running.size}"
       )
-      ReadNetworkDiagnostics.record(
-        mapOf(
-          "operation" to "rotate-read-runtime",
-          "phase" to "cancel",
-          "traceIdentity" to traceIdentity,
-          "source" to source,
-          "previousGeneration" to previous.generation,
-          "generation" to next.generation,
-          "queuedCount" to queued.size,
-          "runningCount" to running.size
-        )
-      )
+      ReadNetworkDiagnostics.record(mapOf(
+        "operation" to "rotate-read-runtime", "phase" to "cancel",
+        "traceIdentity" to traceIdentity, "source" to source,
+        "previousGeneration" to previous.generation, "generation" to next.generation,
+        "queuedCount" to queued.size, "runningCount" to running.size
+      ))
       scheduleDrain(previous)
-      ForumReadChannelRecovery(
-        true,
-        previous.generation,
-        next.generation,
-        queued.size,
-        running.size
-      )
+      ForumReadChannelRecovery(true, previous.generation, next.generation, queued.size, running.size)
     } catch (error: Throwable) {
       if (!terminalRecorded) {
         synchronized(lock) { pendingRotationFinishes.remove(traceIdentity) }
@@ -593,21 +544,13 @@ object NetworkProxyRuntime {
     if (diagnosticsEnabled && generation.shouldRecordDrainState(queued, running, leases, cronetActive)) {
       Log.i(
         NETWORK_PROXY_LOG_TAG,
-        "rotate-read-runtime phase=drain generation=" + generation.generation +
-          " queued=" + queued + " running=" + running + " leases=" + leases + " cronetActive=" + cronetActive
+        "rotate-read-runtime phase=drain generation=${generation.generation} queued=$queued running=$running leases=$leases cronetActive=$cronetActive"
       )
-      ReadNetworkDiagnostics.record(
-        linkedMapOf<String, Any>(
-          "operation" to "rotate-read-runtime",
-          "phase" to "drain",
-          "traceIdentity" to traceIdentity,
-          "generation" to generation.generation,
-          "queuedCount" to queued,
-          "runningCount" to running,
-          "leaseCount" to leases,
-          "cronetActiveCount" to cronetActive
-        ).apply { if (source != null) put("source", source) }
-      )
+      ReadNetworkDiagnostics.record(linkedMapOf<String, Any>(
+        "operation" to "rotate-read-runtime", "phase" to "drain", "traceIdentity" to traceIdentity,
+        "generation" to generation.generation, "queuedCount" to queued, "runningCount" to running,
+        "leaseCount" to leases, "cronetActiveCount" to cronetActive
+      ).apply { source?.let { put("source", it) } })
     }
     val shouldFinish = synchronized(lock) {
       if (retiredGenerations[generation.generation] !== generation) return
@@ -644,31 +587,19 @@ object NetworkProxyRuntime {
   }
 
   private fun recordReadNetworkRuntimeFinish(pending: PendingReadRuntimeFinish) {
-    Log.i(
-      NETWORK_PROXY_LOG_TAG,
-      "rotate-read-runtime phase=finish generation=" + pending.retiredGeneration + " outcome=retired"
-    )
-    ReadNetworkDiagnostics.record(
-      mapOf(
-        "operation" to "rotate-read-runtime",
-        "phase" to "finish",
-        "traceIdentity" to pending.traceIdentity,
-        "source" to pending.source,
-        "generation" to pending.retiredGeneration,
-        "outcome" to "retired"
-      )
-    )
+    Log.i(NETWORK_PROXY_LOG_TAG, "rotate-read-runtime phase=finish generation=${pending.retiredGeneration} outcome=retired")
+    ReadNetworkDiagnostics.record(mapOf(
+      "operation" to "rotate-read-runtime", "phase" to "finish",
+      "traceIdentity" to pending.traceIdentity, "source" to pending.source,
+      "generation" to pending.retiredGeneration, "outcome" to "retired"
+    ))
   }
 
   private fun runtimeIdentityFields(generation: ReadNetworkRuntimeGeneration): String =
-    "generation=" + generation.generation +
-      " dispatcherId=" + opaqueNetworkIdentity(generation.dispatcher) +
-      " forumPoolId=" + opaqueNetworkIdentity(generation.forumConnectionPool) +
-      " mediaPoolId=" + opaqueNetworkIdentity(generation.mediaConnectionPool) +
-      " imageClientId=" + opaqueNetworkIdentity(generation.imageClient)
+    runtimeIdentityDiagnosticFields(generation).entries.joinToString(" ") { (k, v) -> "$k=$v" }
 
   private fun runtimeIdentityDiagnosticFields(generation: ReadNetworkRuntimeGeneration): Map<String, Any> =
-    mapOf(
+    linkedMapOf(
       "generation" to generation.generation,
       "dispatcherId" to opaqueNetworkIdentity(generation.dispatcher),
       "forumPoolId" to opaqueNetworkIdentity(generation.forumConnectionPool),

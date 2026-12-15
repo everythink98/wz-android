@@ -4,6 +4,23 @@ import { appQueryClient } from '@/platform/query/serverState';
 
 jest.mock('react-native-keyboard-controller', () => require('./keyboardControllerMock').default);
 
+jest.mock('lucide-react-native', () => require('../helpers/lucideMock').createNullLucideIcons());
+
+jest.mock('react-native-safe-area-context', () => {
+  const React = require('react') as typeof import('react');
+  const actual = jest.requireActual<typeof import('react-native-safe-area-context')>('react-native-safe-area-context');
+  return {
+    ...actual,
+    useSafeAreaInsets: () => React.useContext(actual.SafeAreaInsetsContext) ?? { top: 0, bottom: 0, left: 0, right: 0 }
+  };
+});
+
+jest.mock('expo-video', () => ({
+  createVideoPlayer: jest.fn(),
+  VideoView: () => null,
+  useVideoPlayer: () => ({ pause: jest.fn(), play: jest.fn(), playing: false })
+}));
+
 jest.mock('@react-native-async-storage/async-storage', () => require('@react-native-async-storage/async-storage/jest'));
 
 jest.mock('react-native/Libraries/Components/Switch/AndroidSwitchNativeComponent', () => {
@@ -33,24 +50,9 @@ NativeModules.NetworkProxyModule = {
   getDefaultWebViewUserAgent: jest.fn(async () => 'native-provider-user-agent')
 };
 
-jest.mock('react-native-webview', () => {
-  const React = require('react');
-  const { View } = require('react-native');
-  const WebView = React.forwardRef(function MockWebView(props: Record<string, unknown>, ref: unknown) {
-    const postMessage = React.useMemo(() => jest.fn(), []);
-    const requestFocus = React.useMemo(() => jest.fn(), []);
-    const reload = React.useMemo(() => jest.fn(), []);
-    React.useImperativeHandle(ref, () => ({ postMessage, reload, requestFocus }), [postMessage, reload, requestFocus]);
-    return React.createElement(View, {
-      ...props,
-      testID: props.testID || 'mock-webview',
-      postMessageMock: postMessage,
-      requestFocusMock: requestFocus,
-      reloadMock: reload
-    });
-  });
-  return { WebView };
-});
+jest.mock('react-native-webview', () =>
+  require('./webViewMock').createWebViewMock({ defaultTestID: 'mock-webview', exposeMethodProps: true })
+);
 
 const defaultOptions = appQueryClient.getDefaultOptions();
 appQueryClient.setDefaultOptions({

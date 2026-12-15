@@ -36,7 +36,12 @@ import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { act, fireEvent, render, waitFor } from '../render';
+import { actStart, actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 import { mockUploadReceipt } from '../../helpers/uploadReceipt';
+import { jsonTextResponse } from '../../helpers/jsonResponse';
+import { webViewMessage } from '../../helpers/nativeEvents';
+import { createTestTopic, testForumUser } from '../../helpers/topicFixtures';
+import { privateConversationMessage } from '../../helpers/notificationFixtures';
 
 let mockStallHiddenRead = false;
 const mockTopicScreenMount = jest.fn();
@@ -101,32 +106,20 @@ jest.mock('@/platform/media/imageSave', () => ({
   saveLocalImageFileToLibrary: jest.fn(async () => undefined)
 }));
 jest.mock('expo-media-library', () => ({ requestPermissionsAsync: jest.fn(), saveToLibraryAsync: jest.fn() }));
-jest.mock('expo-video', () => ({ VideoView: () => null, useVideoPlayer: jest.fn(), createVideoPlayer: jest.fn() }));
 jest.mock('react-native-safe-area-context', () => require('react-native-safe-area-context/jest/mock').default);
-jest.mock('react-native-webview', () => {
-  const React = require('react');
-  const { View } = require('react-native');
-  return {
-    WebView: React.forwardRef(function WebView(
-      props: {
-        source?: { uri?: string };
-        onError?: (event: { nativeEvent: { description: string } }) => void;
-      },
-      ref: unknown
-    ) {
-      React.useImperativeHandle(
-        ref,
-        () => ({ stopLoading: jest.fn(), injectJavaScript: mockVerificationInjectJavaScript }),
-        []
-      );
-      React.useEffect(() => {
-        if (!mockStallHiddenRead && /\/t\/42(?:\/\d+)?\.json/.test(props.source?.uri ?? ''))
-          props.onError?.({ nativeEvent: { description: 'Fixture hidden browser unavailable' } });
-      }, []);
-      return React.createElement(View, { ...props, testID: 'verification-webview' });
-    })
-  };
-});
+jest.mock('react-native-webview', () =>
+  require('../webViewMock').createWebViewMock({
+    handle: () => ({ stopLoading: jest.fn(), injectJavaScript: mockVerificationInjectJavaScript }),
+    onMount: (props: {
+      onError?: (event: { nativeEvent: { description: string } }) => void;
+      source?: { uri?: string };
+    }) => {
+      if (!mockStallHiddenRead && /\/t\/42(?:\/\d+)?\.json/.test(props.source?.uri ?? ''))
+        props.onError?.({ nativeEvent: { description: 'Fixture hidden browser unavailable' } });
+    },
+    testID: 'verification-webview'
+  })
+);
 jest.mock('@/platform/network/managedCookies', () => ({
   ...jest.requireActual('@/platform/network/managedCookies'),
   setLinuxDoCookieResponseBarrier: jest.fn(async () => undefined),
@@ -134,14 +127,7 @@ jest.mock('@/platform/network/managedCookies', () => ({
 }));
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
-const topic = {
-  source: 'linuxdo' as const,
-  id: '42',
-  title: 'Fixture topic',
-  author: 'alice',
-  createdAt: '2026-05-20T00:00:00.000Z',
-  url: 'https://linux.do/t/42'
-};
+const topic = createTestTopic('linuxdo', '42', { title: 'Fixture topic', createdAt: '2026-05-20T00:00:00.000Z' });
 // Existing discourse.test.ts response shape; challenge is explicit fault injection.
 const body = {
   id: 42,
@@ -201,7 +187,7 @@ async function mount(
             status: 403,
             headers: { 'content-type': 'text/html', 'cf-mitigated': 'challenge' }
           })
-        : new Response(JSON.stringify(body));
+        : jsonTextResponse(body);
     throw new Error(`Unexpected fixture request ${url}`);
   };
   const data = createEmptyReaderState();
@@ -370,9 +356,7 @@ it('manually verifies the NodeSeek Topic and refreshes its original authenticate
 
   handoff = 'resuming';
   const previous = getTopic.mock.calls.length;
-  await act(async () => {
-    await expect(ticket.resume(new AbortController().signal)).resolves.toBe('completed');
-  });
+  await actAndWait(() => expect(ticket.resume(new AbortController().signal)).resolves.toBe('completed'));
   expect(getTopic.mock.calls.slice(previous).map(([, request]) => request?.plan?.cacheScope)).toEqual([
     'authenticated:0'
   ]);
@@ -395,18 +379,16 @@ it('closes reply reads and writes after the saved opening is denied, then restor
     }))
   ];
   const { view, navigationRef, account, requests } = await mount(async (url) => {
-    if (restricted) return new Response(JSON.stringify({ errors: ['当前用户组不可查看该主题'] }), { status: 403 });
-    if (url.includes('/posts.json')) return new Response(JSON.stringify({ post_stream: { posts: [posts.at(-1)] } }));
-    return new Response(
-      JSON.stringify(
-        recovered
-          ? {
-              ...body,
-              posts_count: posts.length,
-              post_stream: { posts: posts.slice(0, 31), stream: posts.map(({ id }) => id) }
-            }
-          : body
-      )
+    if (restricted) return jsonTextResponse({ errors: ['当前用户组不可查看该主题'] }, { status: 403 });
+    if (url.includes('/posts.json')) return jsonTextResponse({ post_stream: { posts: [posts.at(-1)] } });
+    return jsonTextResponse(
+      recovered
+        ? {
+            ...body,
+            posts_count: posts.length,
+            post_stream: { posts: posts.slice(0, 31), stream: posts.map(({ id }) => id) }
+          }
+        : body
     );
   });
   await waitFor(() => expect(view.getByText('Recovered topic')).toBeTruthy());
@@ -530,10 +512,7 @@ it('opens security verification for like configuration and token challenges with
   const epoch = account().read.forumSessionEpochs.linuxdo;
   const key = forumQueryKeys.interactionConfig(epoch);
 
-  let pending!: Promise<boolean>;
-  await act(async () => {
-    pending = mockTopicScreenProps!.actions.reactToPost(100);
-  });
+  const { pending } = await actStart(() => mockTopicScreenProps!.actions.reactToPost(100));
   const hidden = await view.findByTestId('verification-webview', { includeHiddenElements: true });
   expect(hidden.props.source.uri).toBe(configUrl);
   mockVerificationInjectJavaScript.mockClear();
@@ -542,15 +521,12 @@ it('opens security verification for like configuration and token challenges with
   const id = Number(/const requestId = (\d+);/.exec(script)?.[1]);
   expect(Number.isFinite(id)).toBe(true);
   await fireEvent(hidden, 'httpError', { nativeEvent: { url: configUrl, statusCode: 403 } });
-  await fireEvent(hidden, 'message', {
-    nativeEvent: {
-      url: configUrl,
-      data: JSON.stringify({ type: 'linuxdo-browser-fetch', id, url: configUrl, challenge: true })
-    }
-  });
-  await act(async () => {
-    await expect(pending).resolves.toBe(false);
-  });
+  await fireEvent(
+    hidden,
+    'message',
+    webViewMessage({ type: 'linuxdo-browser-fetch', id, url: configUrl, challenge: true }, configUrl)
+  );
+  await actAndWait(() => expect(pending).resolves.toBe(false));
 
   expect(await view.findByText('linux.do 安全验证')).toBeTruthy();
   expect((await view.findByTestId('verification-webview')).props.source.uri).toBe('https://cdk.linux.do/');
@@ -567,9 +543,7 @@ it('opens security verification for like configuration and token challenges with
   await waitFor(() => expect(view.queryByTestId('verification-webview')).toBeNull());
 
   const beforeToken = requests.length;
-  await act(async () => {
-    await expect(mockTopicScreenProps!.actions.reactToPost(100)).resolves.toBe(false);
-  });
+  await actAndWait(() => expect(mockTopicScreenProps!.actions.reactToPost(100)).resolves.toBe(false));
   expect(await view.findByText('linux.do 安全验证')).toBeTruthy();
   expect((await view.findByTestId('verification-webview')).props.source.uri).toBe('https://cdk.linux.do/');
   expect(
@@ -628,23 +602,20 @@ it('cancels a long-image export when opening login revokes private topic reads a
 it.each(['author', 'topic', 'settings', 'edit'])(
   'ignores queued %s navigation after leaving the topic and permits revisiting after return',
   async (destination) => {
-    const { view, navigationRef } = await mount(
-      async (url) =>
-        new Response(
-          JSON.stringify(
-            url.includes('/t/43.json')
-              ? { ...body, id: 43, title: 'Related topic' }
-              : destination === 'edit'
-                ? { ...body, details: { can_edit: true } }
-                : body
-          )
-        )
+    const { view, navigationRef } = await mount(async (url) =>
+      jsonTextResponse(
+        url.includes('/t/43.json')
+          ? { ...body, id: 43, title: 'Related topic' }
+          : destination === 'edit'
+            ? { ...body, details: { can_edit: true } }
+            : body
+      )
     );
     await waitFor(() => expect(view.getByText('Recovered topic')).toBeTruthy());
     const chrome = mockTopicScreenProps?.chrome;
     if (!chrome) throw new Error('Expected the mounted Topic route navigation actions');
     if (destination === 'edit' && !chrome.editTopic) throw new Error('Expected the editable topic action');
-    const author: UserReference = { source: 'linuxdo', id: '7', username: 'author', url: 'https://linux.do/u/author' };
+    const author: UserReference = testForumUser('linuxdo', '7', 'author');
     const openDestination =
       destination === 'author'
         ? () => chrome.openUser(author)
@@ -678,7 +649,7 @@ it.each(['author', 'topic', 'settings', 'edit'])(
 );
 
 it('keeps a queued favorite tap from a covered topic from changing local data', async () => {
-  const { view, navigationRef, readerCommit } = await mount(async () => new Response(JSON.stringify(body)));
+  const { view, navigationRef, readerCommit } = await mount(async () => jsonTextResponse(body));
   await waitFor(() => expect(view.getByText('Recovered topic')).toBeTruthy());
   const chrome = mockTopicScreenProps!.chrome;
   await act(() => {
@@ -780,16 +751,14 @@ it.each([
     const privateTopic = opening === 'private_message';
     const preview = privateTopic
       ? await notificationAdapters.linuxdo.loadDetail(
-          {
+          privateConversationMessage('42', {
             source: 'linuxdo',
             id: 'pm:42',
-            kind: 'private-message',
             actor: { name: 'alice' },
             title: 'Private fixture',
             unread: false,
-            createdAt: topic.createdAt,
-            target: { type: 'private-conversation', conversationId: '42' }
-          },
+            createdAt: topic.createdAt
+          }),
           {
             identityKey: 'linuxdo:alice',
             userId: 'alice',
@@ -850,9 +819,7 @@ it.each([
       canceled: false,
       assets: [{ uri: 'file:///edit.png', name: 'edit.png', mimeType: 'image/png', lastModified: 0 }]
     });
-    await act(async () => {
-      await mockTopicScreenProps!.actions.uploadReplyImageMarkup();
-    });
+    await actAndWait(() => mockTopicScreenProps!.actions.uploadReplyImageMarkup());
     await act(async () => mockTopicScreenProps!.actions.submitReply());
     expect(dispatched).toEqual(writes ? ['POST /uploads.json', 'PUT /posts/101.json'] : []);
     if (!writes) expect(mockTopicScreenProps?.session.state.replyContent).toBe('Revised text');
@@ -860,7 +827,7 @@ it.each([
 );
 
 it('keeps a covered topic from opening the browser through either of its existing link actions', async () => {
-  const { view, navigationRef } = await mount(async () => new Response(JSON.stringify(body)));
+  const { view, navigationRef } = await mount(async () => jsonTextResponse(body));
   await waitFor(() => expect(view.getByText('Recovered topic')).toBeTruthy());
   const openOriginal = jest.spyOn(Linking, 'openURL').mockResolvedValue(undefined);
   const openBrowser = jest.spyOn(WebBrowser, 'openBrowserAsync').mockRejectedValue(new Error('test browser'));
@@ -905,7 +872,7 @@ it('retains the real route detail transport when the app backgrounds and display
   await waitFor(() => expect(transport).toHaveBeenCalledTimes(1));
   await view.rerender(<Harness active={false} />);
   expect(signal?.aborted).toBe(false);
-  await act(async () => response.resolve(new Response(JSON.stringify(body))));
+  await act(async () => response.resolve(jsonTextResponse(body)));
   await view.rerender(<Harness />);
   await waitFor(() => expect(view.getByText('Recovered topic')).toBeTruthy());
   expect(transport).toHaveBeenCalledTimes(1);
@@ -1020,7 +987,7 @@ it('resumes the first cold linux.do read after navigation cancels it and returns
         });
       });
     })
-    .mockResolvedValueOnce(new Response(JSON.stringify(body)));
+    .mockResolvedValueOnce(jsonTextResponse(body));
   const mountsBefore = mockTopicScreenMount.mock.calls.length;
   const { view } = await mount(transport);
   await waitFor(() => expect(transport).toHaveBeenCalledTimes(1));
@@ -1112,9 +1079,7 @@ it.each(['background', 'identity', 'source', 'route'] as const)(
     const { view, Harness, requests, allow, account } = await mount();
     await waitFor(() => expect(view.getByText('topic-error')).toBeTruthy());
     await fireEvent.press(view.getByText('取消验证'));
-    await act(async () => {
-      await fireEvent.press(view.getByText('去验证'));
-    });
+    await actAndWait(() => fireEvent.press(view.getByText('去验证')));
     expect(account().hosts.linuxDoVerificationVisible).toBe(true);
     await waitFor(() => expect(view.getByText('检测并继续')).toBeTruthy());
     const completeInitialization = await returnToForum(view);
@@ -1134,10 +1099,7 @@ it.each(['background', 'identity', 'source', 'route'] as const)(
       });
     } else if (exit === 'route') await fireEvent.press(view.getByText('离开详情'));
     else await view.rerender(<Harness active={exit !== 'background'} enabled={exit !== 'source'} />);
-    await act(async () => {
-      handoff.resolve();
-      await jest.advanceTimersByTimeAsync(0);
-    });
+    await actResolveAndWait(handoff, () => jest.advanceTimersByTimeAsync(0));
     expect(requests).toHaveLength(before);
     expect(view.queryByText('Recovered topic')).toBeNull();
   }

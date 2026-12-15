@@ -96,6 +96,19 @@ async function readStoredSite(source: StatusSource, signal: AbortSignal) {
   }
 }
 
+function readCachedSnapshot(source: StatusSource) {
+  return appQueryClient.getQueryData<AccountSessionSnapshot>(accountQueryKeys.snapshot(source));
+}
+
+function abortRunningProbe(
+  source: StatusSource,
+  probe: Extract<AccountProbeState, { kind: 'running' }>,
+  reason: DiagnosticFields['reason'] = 'superseded'
+) {
+  probe.controller.abort();
+  finishDiagnosticTrace(probe.trace, 'stale', { source, reason });
+}
+
 function commitAccountSnapshot(source: StatusSource, update: SnapshotUpdater) {
   // setQueryData runs the updater synchronously. Keep both snapshots before structural sharing.
   let change!: { previous: AccountSessionSnapshot; next: AccountSessionSnapshot };
@@ -243,14 +256,20 @@ export function useAccountStatusController({
   // React receives records and ready; synchronous admission stays with the owned restore.
   const [restoreState, setRestoreState] = useState<AccountRestoreState>(() => ({ kind: 'reading', records: null }));
   const restoreRef = useRef(restoreState);
+  const commitRestoreState = useCallback((next: AccountRestoreState) => {
+    restoreRef.current = next;
+    setRestoreState(next);
+  }, []);
+  const isOwnerCurrent = useCallback(
+    (owner: AbortSignal) => !owner.aborted && lifetimeRef.current.signal === owner,
+    []
+  );
   const [restoreAttempt, setRestoreAttempt] = useState(0);
   const retryStoredAccounts = useCallback(() => {
     if (restoreRef.current.kind !== 'failed') return;
-    const reading: AccountRestoreState = { kind: 'reading', records: null };
-    restoreRef.current = reading;
-    setRestoreState(reading);
+    commitRestoreState({ kind: 'reading', records: null });
     setRestoreAttempt((attempt) => attempt + 1);
-  }, []);
+  }, [commitRestoreState]);
   const hydrated = restoreState.kind === 'ready' || restoreState.kind === 'resuming';
   const settleAccountSessionHandoff = useCallback((source: StatusSource, error?: string) => {
     if (lifetimeRef.current.signal.aborted) return;
@@ -288,11 +307,9 @@ export function useAccountStatusController({
       const stored = restore.records.stored.map((entry) =>
         entry[0] === source ? ([source, recovered] as const) : entry
       );
-      const updated = { ...restore, records: { ...restore.records, stored } };
-      restoreRef.current = updated;
-      setRestoreState(updated);
+      commitRestoreState({ ...restore, records: { ...restore.records, stored } });
     },
-    [notify]
+    [commitRestoreState, notify]
   );
   const [persistenceFailures] = useState(() => new WeakSet<AccountReconcileResult>());
 
@@ -306,9 +323,7 @@ export function useAccountStatusController({
   const supersedeProbe = useCallback((source: StatusSource, reason: DiagnosticFields['reason'] = 'superseded') => {
     const activeProbe = probesRef.current[source];
     probesRef.current[source] = { kind: 'idle', generation: activeProbe.generation + 1 };
-    if (activeProbe.kind === 'idle') return;
-    activeProbe.controller.abort();
-    finishDiagnosticTrace(activeProbe.trace, 'stale', { source, reason });
+    if (activeProbe.kind === 'running') abortRunningProbe(source, activeProbe, reason);
   }, []);
 
   useEffect(() => {
@@ -339,12 +354,11 @@ export function useAccountStatusController({
       if (wasProbing) commitAccountSnapshot(source, stopVerifying);
       const generation = probesRef.current[source].generation;
       return () =>
-        !owner.aborted &&
-        lifetimeRef.current.signal === owner &&
+        isOwnerCurrent(owner) &&
         probesRef.current[source].generation === generation &&
         enabledSourcesRef.current.includes(source);
     },
-    [supersedeProbe]
+    [isOwnerCurrent, supersedeProbe]
   );
 
   const applyAccountSessionEvent = useCallback(
@@ -353,7 +367,7 @@ export function useAccountStatusController({
       if (
         owner.aborted ||
         !enabledSourcesRef.current.includes(event.site) ||
-        appQueryClient.getQueryData<AccountSessionSnapshot>(accountQueryKeys.snapshot(event.site))?.restoreFailed
+        readCachedSnapshot(event.site)?.restoreFailed
       )
         return false;
       const terminalEvent = eventConfirmsTerminalIdentity(event);
@@ -368,8 +382,7 @@ export function useAccountStatusController({
         const generation = probesRef.current[event.site].generation;
         void saveAccountSessionSnapshot(next).catch(() => {
           if (
-            owner.aborted ||
-            lifetimeRef.current.signal !== owner ||
+            !isOwnerCurrent(owner) ||
             probesRef.current[event.site].generation !== generation ||
             !enabledSourcesRef.current.includes(event.site)
           )
@@ -382,7 +395,7 @@ export function useAccountStatusController({
       }
       return true;
     },
-    [onAccountStatusChanged, supersedeProbe]
+    [isOwnerCurrent, onAccountStatusChanged, supersedeProbe]
   );
 
   const beginAccountIdentityCheck = useCallback((source: StatusSource, surfaceGeneration?: number) => {
@@ -392,8 +405,7 @@ export function useAccountStatusController({
       const generation = Math.max(activeProbe.generation + 1, surfaceGeneration);
       if (activeProbe.kind === 'running' && activeProbe.surfaceGeneration < surfaceGeneration) {
         probesRef.current[source] = { kind: 'idle', generation };
-        activeProbe.controller.abort();
-        finishDiagnosticTrace(activeProbe.trace, 'stale', { source, reason: 'superseded' });
+        abortRunningProbe(source, activeProbe);
       } else {
         probesRef.current[source] = { ...activeProbe, generation };
       }
@@ -422,11 +434,7 @@ export function useAccountStatusController({
       } = {}
     ): Promise<AccountReconcileResult> => {
       const owner = lifetimeRef.current.signal;
-      if (
-        owner.aborted ||
-        appQueryClient.getQueryData<AccountSessionSnapshot>(accountQueryKeys.snapshot(source))?.restoreFailed
-      )
-        return Promise.resolve({ status: 'stale' });
+      if (owner.aborted || readCachedSnapshot(source)?.restoreFailed) return Promise.resolve({ status: 'stale' });
       if (!enabledSourcesRef.current.includes(source)) {
         const trace = beginDiagnosticTrace('session', 'account-reconcile', { source });
         finishDiagnosticTrace(trace, 'stale', { source, reason: 'source_disabled' });
@@ -460,10 +468,7 @@ export function useAccountStatusController({
         });
         return activeProbe.promise;
       }
-      if (activeProbe.kind === 'running') {
-        activeProbe.controller.abort();
-        finishDiagnosticTrace(activeProbe.trace, 'stale', { source, reason: 'superseded' });
-      }
+      if (activeProbe.kind === 'running') abortRunningProbe(source, activeProbe);
       beginAccountIdentityCheck(source);
       const generation =
         options.surfaceGeneration === undefined
@@ -495,8 +500,7 @@ export function useAccountStatusController({
         clearingLogout: false
       };
       const isCurrent = () =>
-        !owner.aborted &&
-        lifetimeRef.current.signal === owner &&
+        isOwnerCurrent(owner) &&
         probesRef.current[source].generation === generation &&
         enabledSourcesRef.current.includes(source) &&
         !controller.signal.aborted;
@@ -675,6 +679,7 @@ export function useAccountStatusController({
       fetcher,
       getLinuxDoUserAgent,
       getNodeSeekUserAgent,
+      isOwnerCurrent,
       onAccountStatusChanged,
       onNodeSeekHomepage,
       persistenceFailures,
@@ -697,23 +702,19 @@ export function useAccountStatusController({
       Promise.all(sessionSources.map(async (source) => [source, await readStoredSite(source, owner)] as const))
     ])
       .then(([pendingMigrations, stored]) => {
-        if (owner.aborted || lifetimeRef.current.signal !== owner) return;
+        if (!isOwnerCurrent(owner)) return;
         recordStartupPhase('sessions-read');
-        const loaded: AccountRestoreState = { kind: 'loaded', records: { owner, pendingMigrations, stored, trace } };
-        restoreRef.current = loaded;
-        setRestoreState(loaded);
+        commitRestoreState({ kind: 'loaded', records: { owner, pendingMigrations, stored, trace } });
       })
       .catch(() => {
-        if (owner.aborted || lifetimeRef.current.signal !== owner) return;
+        if (!isOwnerCurrent(owner)) return;
         finishDiagnosticTrace(trace, 'failure', { reason: 'storage_error' });
-        const failed: AccountRestoreState = { kind: 'failed', records: null };
-        restoreRef.current = failed;
-        setRestoreState(failed);
+        commitRestoreState({ kind: 'failed', records: null });
       });
     return () => {
       finishDiagnosticTrace(trace, 'canceled', { reason: 'canceled' });
     };
-  }, [restoreAttempt]);
+  }, [commitRestoreState, isOwnerCurrent, restoreAttempt]);
 
   useEffect(() => {
     const restore = restoreRef.current;
@@ -861,16 +862,15 @@ export function useAccountStatusController({
     restoreRef.current = { kind: initial ? 'restoring' : 'resuming', records, run };
     void run.promise.then(() => {
       if (!isCurrent()) return;
-      const ready: AccountRestoreState = {
+      commitRestoreState({
         kind: 'ready',
         records: { ...(restoreRef.current.records ?? records), pendingMigrations: deferred },
         run
-      };
-      restoreRef.current = ready;
-      setRestoreState(ready);
+      });
       if (initial) recordStartupPhase('sessions-ready');
     });
   }, [
+    commitRestoreState,
     enabledSourcesReady,
     enabledInCatalogOrder,
     enabledSourcesRef,

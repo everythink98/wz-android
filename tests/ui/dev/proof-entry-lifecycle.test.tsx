@@ -9,6 +9,8 @@ import * as readerStore from '@/platform/storage/readerDataStore';
 import { AcceptanceProof } from '../../../dev/review-remediation-proof/acceptance';
 import { appQueryClient } from '@/platform/query/serverState';
 import { act, fireEvent, render } from '../render';
+import { actRejectAndWait, actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
+import { expectCalledOnce } from '../checks';
 
 const mockEntries = new Map<string, ComponentType>();
 const mockFiles = new Map<string, string>();
@@ -22,7 +24,6 @@ const originalFetch = globalThis.fetch;
 jest.mock('../../../dev/reader-storage-proof/bindings', () => ({ assertProofStorageBindings: jest.fn() }));
 
 jest.mock('expo-dev-client', () => ({}));
-jest.mock('expo-video', () => ({ createVideoPlayer: jest.fn(), VideoView: () => null }));
 jest.mock('../../../.codex-tmp/media-pressure-assets/video.mp4', () => 1, { virtual: true });
 jest.mock('../../../.codex-tmp/media-pressure-assets/audio-0.wav', () => 2, { virtual: true });
 jest.mock('../../../.codex-tmp/media-pressure-assets/audio-1.wav', () => 3, { virtual: true });
@@ -47,56 +48,18 @@ jest.mock('expo-sqlite', () => ({
 }));
 jest.mock('@/app/AppComposition', () => ({ AppComposition: () => null }));
 jest.mock('expo-file-system', () => {
-  const uri = (parts: (string | { uri: string })[]) =>
-    parts.map((part) => (typeof part === 'string' ? part : part.uri)).join('/');
-  class Directory {
-    uri: string;
-    constructor(...parts: (string | { uri: string })[]) {
-      this.uri = uri(parts);
+  const lazyFiles = new Proxy(new Map<string, string>(), {
+    get: (_target, prop) => {
+      const value = Reflect.get(mockFiles, prop, mockFiles);
+      return typeof value === 'function' ? value.bind(mockFiles) : value;
     }
-    create() {}
-    get exists() {
-      return true;
-    }
-  }
-  class File {
-    uri: string;
-    constructor(...parts: (string | { uri: string })[]) {
-      this.uri = uri(parts);
-    }
-    get exists() {
-      return mockFiles.has(this.uri);
-    }
-    get size() {
-      if (this.uri.endsWith('/fixture.part') && mockSizeFailure) throw mockSizeFailure;
-      return mockFiles.get(this.uri)?.length ?? 0;
-    }
-    textSync() {
-      return mockFiles.get(this.uri) ?? '';
-    }
-    create() {}
-    async write(value: string) {
-      this.writeSync(value);
-    }
-    writeSync(value: string) {
-      mockFiles.set(this.uri, value);
-      mockWrites.push(this.uri);
-    }
-    delete() {
-      mockFiles.delete(this.uri);
-    }
-    move(target: File) {
-      mockFiles.set(target.uri, this.textSync());
-      mockFiles.delete(this.uri);
-      this.uri = target.uri;
-    }
-  }
-  return {
-    Directory,
-    File,
-    Paths: { document: 'document', cache: 'cache' },
-    DownloadTask: { fromSavable: (...args: unknown[]) => mockResumeFactory(...args) }
-  };
+  });
+  return require('../../helpers/expoFileSystemMock').createMemoryTextExpoFileSystemMock({
+    files: lazyFiles,
+    getSizeError: (uri: string) => (uri.endsWith('/fixture.part') ? mockSizeFailure : undefined),
+    onWrite: (uri: string) => mockWrites.push(uri),
+    extra: { DownloadTask: { fromSavable: (...args: unknown[]) => mockResumeFactory(...args) } }
+  });
 });
 jest.mock('@/platform/update/appUpdate', () => ({
   verifyDownloadedApk: (...args: unknown[]) => mockVerify(...args),
@@ -175,10 +138,7 @@ it('keeps a late diagnostic snapshot from writing after full-entry unmount', asy
   const view = await render(<App />);
   expect(mockSnapshot).toHaveBeenCalledTimes(1);
   await view.unmount();
-  await act(async () => {
-    snapshot.resolve({});
-    await snapshot.promise;
-  });
+  await actResolveAndWait(snapshot, () => snapshot.promise, {});
   expect(mockWrites.length).toBe(0);
 });
 
@@ -211,10 +171,7 @@ it('restores the transport when recovery unmounts during opt-in storage and igno
   const notifications = optIn.mock.calls[0]![1];
   reads.mockResolvedValue(notifications);
   await view.unmount();
-  await act(async () => {
-    pending.resolve();
-    await pending.promise;
-  });
+  await actResolveAndWait(pending, () => pending.promise);
   expect(globalThis.fetch).toBe(originalTransport);
   expect(reads).toHaveBeenCalledTimes(1);
   expect(mockWrites).toEqual([]);
@@ -234,10 +191,7 @@ it('keeps a retired media run from downloading assets or publishing receipts whe
   const view = await render(<App />);
   expect(proxy).toHaveBeenCalledTimes(1);
   await view.unmount();
-  await act(async () => {
-    pending.resolve();
-    await pending.promise;
-  });
+  await actResolveAndWait(pending, () => pending.promise);
   expect(asset).not.toHaveBeenCalled();
   expect(mockWrites).toEqual([]);
 });
@@ -259,10 +213,7 @@ it('keeps a newer media link selected when the initial URL arrives late', async 
       await initial.promise;
     });
     expect(proxy).toHaveBeenCalledTimes(1);
-    await act(async () => {
-      pending.reject(new Error('Proxy unavailable'));
-      await pending.promise.catch(() => undefined);
-    });
+    await actRejectAndWait(pending, () => pending.promise.catch(() => undefined), new Error('Proxy unavailable'));
     expect(JSON.parse(mockFiles.get('cache/media-pressure-proof.json')!)).toMatchObject({
       token: 'freshmedia',
       phase: 'failed',
@@ -270,10 +221,7 @@ it('keeps a newer media link selected when the initial URL arrives late', async 
     });
   } finally {
     await view.unmount();
-    await act(async () => {
-      pending.resolve({ ok: true });
-      await pending.promise.catch(() => undefined);
-    });
+    await actResolveAndWait(pending, () => pending.promise.catch(() => undefined), { ok: true });
   }
 });
 
@@ -313,9 +261,7 @@ it('unlocks the full update entry after final disk-size observation fails', asyn
   expect(disabled).toBe(false);
   mockSizeFailure = undefined;
   await fireEvent.press(view.getByRole('button', { name: '载入测试 APK' }));
-  await act(async () => {
-    await Promise.resolve();
-  });
+  await actAndWait(() => Promise.resolve());
   expect(globalThis.fetch).toHaveBeenCalledTimes(2);
 });
 
@@ -324,14 +270,10 @@ it('keeps the original live diagnostic ready receipt', async () => {
   mockSnapshot.mockReturnValue(snapshot.promise);
   jest.spyOn(Linking, 'getInitialURL').mockResolvedValue(`wzdiag://export/${'e'.repeat(32)}`);
   const App = entry('DiagnosticProofApp');
-  const view = await render(<App />);
-  await act(async () => {
-    snapshot.resolve({});
-    await snapshot.promise;
-  });
+  await render(<App />);
+  await actResolveAndWait(snapshot, () => snapshot.promise, {});
   expect(mockWrites).toEqual(['cache/diagnostic-proof.json']);
   expect(JSON.parse(mockFiles.get(mockWrites[0]!)!)).toMatchObject({ checkpoint: 'ready', proofToken: 'e'.repeat(32) });
-  await view.unmount();
 });
 
 it('reuses the restored complete update file without fetching an APK', async () => {
@@ -351,7 +293,6 @@ it('reuses the restored complete update file without fetching an APK', async () 
   expect(mockOpenInstaller).toHaveBeenCalledWith(undefined, 'document/wz-update-proof/fixture.apk');
   expect(globalThis.fetch).not.toHaveBeenCalled();
   expect(mockFiles.get('document/wz-update-proof/fixture.apk')).toBe('fullapk');
-  await view.unmount();
 });
 
 it('pauses and resumes from the retained real entry disk offset before completing', async () => {
@@ -380,27 +321,20 @@ it('pauses and resumes from the retained real entry disk offset before completin
   const view = await render(<App />);
   await fireEvent.press(view.getByRole('button', { name: /下载\/续传 APK/i }));
   await fireEvent.press(view.getByRole('button', { name: '暂停' }));
-  await act(async () => {
-    await pending.promise;
-  });
-  expect(first.pauseAsync).toHaveBeenCalledTimes(1);
-  expect(first.release).toHaveBeenCalledTimes(1);
+  await actAndWait(() => pending.promise);
+  expectCalledOnce({ pauseAsync: first.pauseAsync, release: first.release });
   expect(mockVerify).not.toHaveBeenCalled();
   expect(mockFiles.get('document/wz-update-proof/fixture.part')).toBe('123');
   await fireEvent.press(view.getByRole('button', { name: /下载\/续传 APK/i }));
-  await act(async () => {
-    await Promise.resolve();
-  });
+  await actAndWait(() => Promise.resolve());
   expect(mockResumeFactory.mock.calls.map(([value]) => value)).toEqual([
     expect.objectContaining({ resumeData: '3', fileUri: 'document/wz-update-proof/fixture.part' }),
     expect.objectContaining({ resumeData: '3', fileUri: 'document/wz-update-proof/fixture.part' })
   ]);
-  expect(second.release).toHaveBeenCalledTimes(1);
-  expect(mockVerify).toHaveBeenCalledTimes(1);
+  expectCalledOnce({ release: second.release, mockVerify });
   expect(mockFiles.get('document/wz-update-proof/fixture.apk')).toBe('fullapk');
   expect(mockFiles.has('document/wz-update-proof/fixture.part')).toBe(false);
   expect(globalThis.fetch).not.toHaveBeenCalled();
-  await view.unmount();
 });
 
 it('preserves the primary update feedback and disk observation failure while unlocking', async () => {

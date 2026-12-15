@@ -38,9 +38,7 @@ export function renderQuoteToggle({ expanded, loading, onToggle, styles, theme }
 }
 
 export function TopicBodyQuoteCard({
-  completeContent,
   completeContentMountedExternally,
-  completeTestID,
   expanded,
   header,
   loading,
@@ -52,9 +50,7 @@ export function TopicBodyQuoteCard({
   theme,
   title
 }: QuoteToggleProps & {
-  completeContent?: ReactNode;
   completeContentMountedExternally?: boolean;
-  completeTestID?: string;
   header: ReactNode;
   preview?: ReactNode;
   previewTestID?: string;
@@ -68,14 +64,9 @@ export function TopicBodyQuoteCard({
         {renderQuoteToggle({ expanded, loading, onToggle, styles, theme })}
       </View>
       {title}
-      {preview && !completeContent && !completeContentMountedExternally ? (
+      {preview && !completeContentMountedExternally ? (
         <View style={[styles.quoteBody, styles.quotePanelBody]} testID={previewTestID}>
           {preview}
-        </View>
-      ) : null}
-      {completeContent ? (
-        <View style={[styles.quoteBody, styles.quotePanelBody]} testID={completeTestID}>
-          {completeContent}
         </View>
       ) : null}
     </View>

@@ -1,6 +1,11 @@
 android/
+.codex-attachments/
+.codex-remote-attachments/
+.codex-tmp/
 .expo/
 coverage/
+dev/android-baseline-profile/build/
+modules/*/android/build/
 node_modules/
 tmp/
 tmp-*
@@ -15,3 +20,4 @@ package-lock.json
 *.sqlite*
 *.xml
 src/ui/composer/generated/
+src/platform/web/styles.generated.json

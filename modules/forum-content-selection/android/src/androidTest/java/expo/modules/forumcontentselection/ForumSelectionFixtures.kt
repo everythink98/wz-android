@@ -1,9 +1,13 @@
 package expo.modules.forumcontentselection
 
+import android.app.Activity
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.os.SystemClock
 import android.text.style.ReplacementSpan
+import android.view.MotionEvent
+import android.widget.TextView
 import com.facebook.react.bridge.Callback
 import com.facebook.react.bridge.JavaScriptContextHolder
 import com.facebook.react.bridge.JavaScriptModule
@@ -116,3 +120,55 @@ internal fun selectionTestAppContext(reactContext: ReactApplicationContext) = Ap
   ModuleRegistry(emptyList(), emptyList()),
   WeakReference(reactContext)
 )
+
+internal fun ForumContentSelectionView.dispatchSyntheticTouch(
+  action: Int,
+  x: Float,
+  y: Float,
+  downTime: Long
+) {
+  val event = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, x, y, 0)
+  try {
+    dispatchTouchEvent(event)
+  } finally {
+    event.recycle()
+  }
+}
+
+internal fun ForumContentSelectionView.pointInTextView(
+  textView: TextView,
+  utf16Offset: Int,
+  includeScroll: Boolean = true,
+  useMidLine: Boolean = false
+): Pair<Float, Float> {
+  val layout = requireNotNull(textView.layout)
+  val viewLocation = IntArray(2)
+  val surfaceLocation = IntArray(2)
+  textView.getLocationOnScreen(viewLocation)
+  getLocationOnScreen(surfaceLocation)
+  val offset = utf16Offset.coerceIn(0, layout.text.length)
+  val line = layout.getLineForOffset(offset)
+  val scrollX = if (includeScroll) textView.scrollX else 0
+  val scrollY = if (includeScroll) textView.scrollY else 0
+  val lineY = if (useMidLine) {
+    (layout.getLineTop(line) + layout.getLineBottom(line)) / 2f
+  } else {
+    layout.getLineBottom(line) / 2f
+  }
+  return (
+    viewLocation[0] - surfaceLocation[0] + textView.totalPaddingLeft - scrollX +
+      layout.getPrimaryHorizontal(offset)
+    ) to (
+    viewLocation[1] - surfaceLocation[1] + textView.totalPaddingTop - scrollY + lineY
+    )
+}
+
+internal fun closeSelectionFixture(
+  surface: ForumContentSelectionView,
+  reactContext: SelectionTestReactContext,
+  activity: Activity
+) {
+  surface.destroy()
+  reactContext.destroy()
+  activity.finish()
+}

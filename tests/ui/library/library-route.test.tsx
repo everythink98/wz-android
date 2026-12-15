@@ -2,7 +2,8 @@ import { nativeHostMocks } from '../nativeHostMocks';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { focusManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Alert } from 'react-native';
-import { act, fireEvent, render, waitFor } from '../render';
+import { pressTestIds, act, fireEvent, render, waitFor } from '../render';
+import { actAndWait } from '../../helpers/actAndWait';
 import React from 'react';
 import type { ComponentProps } from 'react';
 import { LibraryRoute } from '@/features/library/LibraryRoute';
@@ -15,6 +16,7 @@ import { createEmptyReaderState } from '@/domain/reader/readerRecordState';
 import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
 import type { Source } from '@/domain/forum/sourceCatalog';
 import type { LibraryTab } from '@/domain/forum/feed';
+import { createTestTopic, testForumUser } from '../../helpers/topicFixtures';
 
 let mockScreen: ComponentProps<typeof LibraryScreen>;
 let mockFocused = true;
@@ -26,33 +28,17 @@ jest.mock('react-native-gesture-handler', () => ({
   ...jest.requireActual<typeof import('react-native-gesture-handler')>('react-native-gesture-handler'),
   ScrollView: (require('react-native') as typeof import('react-native')).ScrollView
 }));
-jest.mock('@shopify/flash-list', () => {
-  const ReactModule = require('react') as typeof React;
-  const { View } = require('react-native') as typeof import('react-native');
-  return {
-    FlashList: ReactModule.forwardRef(function List(
-      props: {
-        testID?: string;
-        data: unknown[];
-        onEndReached?: () => void;
-        ListHeaderComponent?: React.ReactNode;
-        ListEmptyComponent?: React.ReactNode;
-        ListFooterComponent?: React.ReactNode;
-      },
-      ref
-    ) {
+jest.mock('@shopify/flash-list', () =>
+  require('../flashListMock').createFlashListMock({
+    containerProps: (props: { testID?: string }) => ({ testID: props.testID }),
+    getHandle: () => ({ scrollToOffset: () => undefined }),
+    includeMappingHelper: false,
+    onRender: (props: { data: unknown[]; onEndReached?: () => void; testID?: string }) => {
       mockListFrames.push(props);
-      ReactModule.useImperativeHandle(ref, () => ({ scrollToOffset: () => undefined }));
-      return ReactModule.createElement(
-        View,
-        { testID: props.testID },
-        props.ListHeaderComponent,
-        !props.data.length && props.ListEmptyComponent,
-        props.ListFooterComponent
-      );
-    })
-  };
-});
+    },
+    renderItems: false
+  })
+);
 jest.mock('@/features/library/LibraryScreen', () => ({
   LibraryScreen: (props: typeof mockScreen) => {
     mockScreen = props;
@@ -92,14 +78,7 @@ const localCategories = [
 const page = (id: string, next?: ReaderPage['next']): ReaderPage => ({
   records: [
     {
-      topic: {
-        source: 'nodeseek',
-        id,
-        title: id,
-        author: 'fixture',
-        createdAt: '2026-09-10T00:00:00Z',
-        url: `https://www.nodeseek.com/post-${id}-1`
-      },
+      topic: createTestTopic('nodeseek', id, { title: id, author: 'fixture', createdAt: '2026-09-10T00:00:00Z' }),
       savedAt: '2026-09-10T00:00:00Z'
     }
   ],
@@ -312,8 +291,7 @@ describe('Library route database query lifecycle', () => {
     const view = await mount(['nodeseek', 'v2ex']);
     try {
       await waitFor(() => expect(view.getByTestId('library-favorites-ready')).toBeTruthy());
-      await fireEvent.press(view.getByTestId('library-source-nodeseek'));
-      await fireEvent.press(view.getByTestId('library-category-menu-button'));
+      await pressTestIds(view, 'library-source-nodeseek', 'library-category-menu-button');
       await fireEvent.press(view.getByRole('menuitem', { name: '日常' }));
       await waitFor(() => expect(mockScreen.categoryFilter).toBe('nodeseek:daily'));
       await view.rerender(
@@ -351,11 +329,11 @@ describe('Library route database query lifecycle', () => {
 
       mockCategoryFrames.length = 0;
       categoryQuery.mockResolvedValue(localCategories.filter(({ source }) => source === 'v2ex'));
-      await act(async () => {
-        await view.client.invalidateQueries({
+      await actAndWait(() =>
+        view.client.invalidateQueries({
           queryKey: readerLibraryQueryKeys.categories('favorites', ['nodeseek', 'v2ex'])
-        });
-      });
+        })
+      );
       await waitFor(() => expect(view.getByLabelText('分类：全部')).toBeTruthy());
       const updated = mockCategoryFrames.filter(({ options }) => !options.includes('nodeseek:daily'));
       expect(updated.length).toBeGreaterThan(0);
@@ -424,8 +402,7 @@ describe('Library route database query lifecycle', () => {
     const view = await mount();
     try {
       await waitFor(() => expect(view.getByTestId('library-favorites-ready')).toBeTruthy());
-      await fireEvent.press(view.getByTestId('library-source-nodeseek'));
-      await fireEvent.press(view.getByTestId('library-category-menu-button'));
+      await pressTestIds(view, 'library-source-nodeseek', 'library-category-menu-button');
       await fireEvent.press(view.getByRole('menuitem', { name: '旧记录分类' }));
       await waitFor(() =>
         expect(query).toHaveBeenLastCalledWith(expect.objectContaining({ category: 'nodeseek:archive' }))
@@ -443,8 +420,7 @@ describe('Library route database query lifecycle', () => {
     const view = await mount(['nodeseek', 'v2ex']);
     try {
       await waitFor(() => expect(view.getByTestId('library-favorites-ready')).toBeTruthy());
-      await fireEvent.press(view.getByTestId('library-source-v2ex'));
-      await fireEvent.press(view.getByTestId('library-category-menu-button'));
+      await pressTestIds(view, 'library-source-v2ex', 'library-category-menu-button');
       await fireEvent.press(view.getByRole('menuitem', { name: '分享创造' }));
       await waitFor(() =>
         expect(query).toHaveBeenLastCalledWith({
@@ -471,8 +447,7 @@ describe('Library route database query lifecycle', () => {
       await waitFor(() => expect(view.getByTestId('library-history-ready')).toBeTruthy());
       expect(view.getByTestId('library-source-all').props.accessibilityState.selected).toBe(true);
       expect(view.getByLabelText('分类：全部')).toBeTruthy();
-      await fireEvent.press(view.getByTestId('library-source-v2ex'));
-      await fireEvent.press(view.getByTestId('library-category-menu-button'));
+      await pressTestIds(view, 'library-source-v2ex', 'library-category-menu-button');
       await fireEvent.press(view.getByRole('menuitem', { name: '分享创造' }));
       await waitFor(() =>
         expect(query).toHaveBeenLastCalledWith(
@@ -499,8 +474,7 @@ describe('Library route database query lifecycle', () => {
     const view = await mount(['nodeseek', 'v2ex']);
     try {
       await waitFor(() => expect(view.getByTestId('library-favorites-ready')).toBeTruthy());
-      await fireEvent.press(view.getByTestId('library-source-nodeseek'));
-      await fireEvent.press(view.getByTestId('library-category-menu-button'));
+      await pressTestIds(view, 'library-source-nodeseek', 'library-category-menu-button');
       await fireEvent.press(view.getByRole('menuitem', { name: '日常' }));
       await waitFor(() =>
         expect(query).toHaveBeenLastCalledWith(
@@ -532,8 +506,7 @@ describe('Library route database query lifecycle', () => {
     const view = await mount(['nodeseek', 'v2ex']);
     try {
       await waitFor(() => expect(view.getByTestId('library-favorites-ready')).toBeTruthy());
-      await fireEvent.press(view.getByTestId('library-source-nodeseek'));
-      await fireEvent.press(view.getByTestId('library-category-menu-button'));
+      await pressTestIds(view, 'library-source-nodeseek', 'library-category-menu-button');
       await fireEvent.press(view.getByRole('menuitem', { name: '日常' }));
       await waitFor(() =>
         expect(query).toHaveBeenLastCalledWith(
@@ -587,13 +560,7 @@ describe('Library route database query lifecycle', () => {
         ? {
             records: [
               {
-                user: {
-                  source: 'nodeseek',
-                  id: '7',
-                  username: 'fixture',
-                  url: 'https://www.nodeseek.com/space/7',
-                  topics: []
-                },
+                user: { ...testForumUser('nodeseek', '7', 'fixture'), topics: [] },
                 followedAt: '2026-09-10T00:00:00Z'
               }
             ]
@@ -664,13 +631,9 @@ describe('Library route database query lifecycle', () => {
     await waitFor(() => expect(mockScreen.favoriteRecords[0]?.topic.id).toBe('current'));
     await act(async () => resolveOld(page('stale')));
     expect(mockScreen.favoriteRecords[0].topic.id).toBe('current');
-    await act(async () => {
-      await view.client.invalidateQueries({ queryKey: ['reader-library', 'history'] });
-    });
+    await actAndWait(() => view.client.invalidateQueries({ queryKey: ['reader-library', 'history'] }));
     expect(query).toHaveBeenCalledTimes(2);
-    await act(async () => {
-      await view.client.invalidateQueries({ queryKey: ['reader-library', 'favorites'] });
-    });
+    await actAndWait(() => view.client.invalidateQueries({ queryKey: ['reader-library', 'favorites'] }));
     expect(query).toHaveBeenCalledTimes(3);
     await view.unmount();
     view.client.clear();

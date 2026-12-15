@@ -39,6 +39,7 @@ import {
   sensitiveReplayErrorCode,
   sensitiveReplayPlan
 } from '../../scripts/sensitive-replay.mjs';
+import { expectExcludes, expectIncludes } from '../unit/checks';
 
 const rootDir = path.resolve(__dirname, '../..');
 const loggedOutNodeSeekTerminal =
@@ -617,13 +618,14 @@ describe('Android release evidence guards', () => {
     expect(bootIndex).toBeGreaterThan(0);
     expect(sanityIndex).toBeGreaterThan(bootIndex);
     expect(smokeScript).not.toContain('resolveAndroidDevice');
-    expect(smokeScript).toContain('device: smokeDevice');
-    expect(smokeScript).toContain("['logs', 'clear', '--restart'");
-    expect(smokeScript).toContain(
-      "['open', appPackage, '--session', smokeSession, '--platform', 'android', '--relaunch']"
+    expectIncludes(
+      smokeScript,
+      'device: smokeDevice',
+      "['logs', 'clear', '--restart'",
+      "['open', appPackage, '--session', smokeSession, '--platform', 'android', '--relaunch']",
+      'waitFor(\'id="main-tab-feed"\', 60_000, runAgentDeviceCommand);',
+      "console.log('APK_SANITY');"
     );
-    expect(smokeScript).toContain('waitFor(\'id="main-tab-feed"\', 60_000, runAgentDeviceCommand);');
-    expect(smokeScript).toContain("console.log('APK_SANITY');");
     expect(smokeScript).not.toContain('device-logged-out');
     expect(smokeScript).not.toMatch(/runAgentDevice\(\[['"](?:press|click|fill|type|back)['"]/);
     expect(smokeScript).not.toMatch(/\[['"](?:uninstall|reinstall)['"]\s*,/);
@@ -963,9 +965,7 @@ describe('Android release evidence guards', () => {
       path.join(loggedOutDeviceDir, 'logged-out-readonly.ad')
     ]) {
       const replay = readFileSync(replayPath, 'utf8');
-      expect(replay).toContain('context platform=android');
-      expect(replay).toContain('context retries=0');
-      expect(replay).toContain('open ${APP_ID} --relaunch');
+      expectIncludes(replay, 'context platform=android', 'context retries=0', 'open ${APP_ID} --relaunch');
       expect(replay).not.toMatch(/^close\s*$/m);
       expect(replay).not.toMatch(/@[a-z]\d+/i);
       expect(replay).not.toMatch(/\b(?:press|click|swipe|longpress)\s+\d+\s+\d+/);
@@ -996,8 +996,7 @@ describe('Android release evidence guards', () => {
     );
     expect(loggedOutReplay).toContain('wait "id=\\"account-site-yaohuo\\" label=\\"妖火，未登录，已选择\\"" 60000');
     expect(loggedOutReplay).not.toContain('测试工具');
-    expect(loggedOutReplay).toContain('press id="search-source-all"');
-    expect(loggedOutReplay).toContain('fill id="search-query" codex');
+    expectIncludes(loggedOutReplay, 'press id="search-source-all"', 'fill id="search-query" codex');
     expect(loggedOutReplay.match(/press id="search-submit"/g)).toHaveLength(2);
     expect(loggedOutReplay).toContain('wait id="search-external-linuxdo" 10000');
     expect(loggedOutReplay).toContain('wait id="search-external-nodeseek" 10000');
@@ -1008,8 +1007,7 @@ describe('Android release evidence guards', () => {
     expect(loggedOutReplay).not.toContain('back --system');
     expect(loggedOutReplay).toContain('press id="main-tab-feed"');
     expect(loggedOutReplay.match(/press id="main-tab-feed"/g)).toHaveLength(1);
-    expect(loggedOutReplay).not.toContain('wait label="检测登录"');
-    expect(loggedOutReplay).not.toContain('wait label="刷新页面"');
+    expectExcludes(loggedOutReplay, 'wait label="检测登录"', 'wait label="刷新页面"');
 
     const feedSourceReplay = readFileSync(path.join(deviceDir, 'feed-source-controls.ad'), 'utf8').replace(
       /\r\n/g,
@@ -1025,8 +1023,7 @@ describe('Android release evidence guards', () => {
 
     const multiSourceSearchReplay = readFileSync(path.join(deviceDir, 'search-multi-source.ad'), 'utf8');
     expect(multiSourceSearchReplay).not.toContain('search-page-loaded-');
-    expect(multiSourceSearchReplay).toContain('press label="清空搜索关键词"');
-    expect(multiSourceSearchReplay).toContain('wait "label=\\"搜索最近记录 AI\\"" 10000');
+    expectIncludes(multiSourceSearchReplay, 'press label="清空搜索关键词"', 'wait "label=\\"搜索最近记录 AI\\"" 10000');
     expect(multiSourceSearchReplay).not.toContain('press "label=\\"搜索最近记录 AI\\""');
     expect(multiSourceSearchReplay.match(/press id="search-submit"/g)).toHaveLength(1);
     expect(multiSourceSearchReplay).not.toMatch(
@@ -1174,11 +1171,14 @@ describe('Android release evidence guards', () => {
     const feedReplay = readProjectFile('tests', 'device', 'feed-source-controls.ad');
     const loggedOutReplay = readProjectFile('tests', 'device-logged-out', 'logged-out-readonly.ad');
     for (const replay of [feedReplay, loggedOutReplay]) {
-      expect(replay).toContain('feed-outcome-data-all-default');
-      expect(replay).toContain('feed-outcome-empty-all-default');
-      expect(replay).toContain('feed-outcome-partial-all-default');
-      expect(replay).toContain('feed-outcome-error-all-default');
-      expect(replay).toContain('feed-outcome-auth-all-default');
+      expectIncludes(
+        replay,
+        'feed-outcome-data-all-default',
+        'feed-outcome-empty-all-default',
+        'feed-outcome-partial-all-default',
+        'feed-outcome-error-all-default',
+        'feed-outcome-auth-all-default'
+      );
     }
   });
 
@@ -1526,74 +1526,95 @@ describe('Android release evidence guards', () => {
   ] as const)(
     'rechecks the covered assertion in %s at step %i after the panel closes itself',
     async (journey, step) => {
-      const file = `tests/device/${journey}.ad`;
-      const { steps } = sensitiveReplayPlan(readProjectFile(file), 'com.wz.reader');
-      const target = steps[step - 1][1];
-      let waits = 0;
-      let visiblePolls = 0;
-      const executedInputs: string[][] = [];
-      const res = await runSens(file, (args) => {
-        if (args[0] === 'is' && args[1] === 'visible') {
-          return ok({ pass: args[2] === 'id="login-webview-content"' ? visiblePolls-- > 0 : true });
-        }
-        if (args[0] === 'wait' && args[1] === target && ++waits === 1) {
-          visiblePolls = 2;
-          return errOut('COMMAND_FAILED', 'covered', {
-            reason: target === 'stable' ? 'wait_stable_timeout' : 'wait_deadline_exceeded'
-          });
-        }
-        if (['press', 'gesture'].includes(args[0])) executedInputs.push(args.slice(0, args.indexOf('--session')));
-        return ok({ pass: true });
-      });
-      expect(res.tuple).toEqual([undefined, 'none', 'passed']);
-      expect(res.summary.steps[step - 1].panelState).toBe('linuxdo-read-recovery-cleared');
-      expect(res.junit).toContain('failures="0" skipped="0"');
-      expect(waits).toBe(steps.filter(([command, selector]) => command === 'wait' && selector === target).length + 1);
-      expect(executedInputs).toEqual(steps.filter(([command]) => ['press', 'gesture'].includes(command)));
+      vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+      try {
+        const file = `tests/device/${journey}.ad`;
+        const { steps } = sensitiveReplayPlan(readProjectFile(file), 'com.wz.reader');
+        const target = steps[step - 1][1];
+        let waits = 0;
+        let visiblePolls = 0;
+        const executedInputs: string[][] = [];
+        const replay = runSens(file, (args) => {
+          if (args[0] === 'is' && args[1] === 'visible') {
+            return ok({ pass: args[2] === 'id="login-webview-content"' ? visiblePolls-- > 0 : true });
+          }
+          if (args[0] === 'wait' && args[1] === target && ++waits === 1) {
+            visiblePolls = 2;
+            return errOut('COMMAND_FAILED', 'covered', {
+              reason: target === 'stable' ? 'wait_stable_timeout' : 'wait_deadline_exceeded'
+            });
+          }
+          if (['press', 'gesture'].includes(args[0])) executedInputs.push(args.slice(0, args.indexOf('--session')));
+          return ok({ pass: true });
+        });
+        await vi.runAllTimersAsync();
+        const res = await replay;
+        expect(res.tuple).toEqual([undefined, 'none', 'passed']);
+        expect(res.summary.steps[step - 1].panelState).toBe('linuxdo-read-recovery-cleared');
+        expect(res.junit).toContain('failures="0" skipped="0"');
+        expect(waits).toBe(steps.filter(([command, selector]) => command === 'wait' && selector === target).length + 1);
+        expect(executedInputs).toEqual(steps.filter(([command]) => ['press', 'gesture'].includes(command)));
+      } finally {
+        vi.useRealTimers();
+      }
     }
   );
 
   it('executes the original gesture once when a panel seen before dispatch closes itself', async () => {
-    const file = 'tests/device/feed-gesture-priority.ad';
-    const { steps } = sensitiveReplayPlan(readProjectFile(file), 'com.wz.reader');
-    let panelReads = 0;
-    let panelVisible = false;
-    const gestures: string[][] = [];
-    const res = await runSens(file, (args) => {
-      if (args[0] === 'is' && args[1] === 'visible') {
-        if (args[2] === 'id="login-webview-content"') panelVisible = panelReads-- > 0;
-        return ok({ pass: panelVisible });
-      }
-      if (args[0] === 'wait' && args[1] === 'id="feed-outcome-data-v2ex-all"') panelReads = 1;
-      if (args[0] === 'gesture') {
-        expect(panelVisible).toBe(false);
-        gestures.push(args.slice(0, args.indexOf('--session')));
-      }
-      return ok({ pass: true });
-    });
-    expect(res.r.error).toBeUndefined();
-    expect(gestures).toEqual(steps.filter(([command]) => command === 'gesture'));
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    try {
+      const file = 'tests/device/feed-gesture-priority.ad';
+      const { steps } = sensitiveReplayPlan(readProjectFile(file), 'com.wz.reader');
+      let panelReads = 0;
+      let panelVisible = false;
+      const gestures: string[][] = [];
+      const replay = runSens(file, (args) => {
+        if (args[0] === 'is' && args[1] === 'visible') {
+          if (args[2] === 'id="login-webview-content"') panelVisible = panelReads-- > 0;
+          return ok({ pass: panelVisible });
+        }
+        if (args[0] === 'wait' && args[1] === 'id="feed-outcome-data-v2ex-all"') panelReads = 1;
+        if (args[0] === 'gesture') {
+          expect(panelVisible).toBe(false);
+          gestures.push(args.slice(0, args.indexOf('--session')));
+        }
+        return ok({ pass: true });
+      });
+      await vi.runAllTimersAsync();
+      const res = await replay;
+      expect(res.r.error).toBeUndefined();
+      expect(gestures).toEqual(steps.filter(([command]) => command === 'gesture'));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('fails the original assertion if it is still false after the panel closes', async () => {
-    let checks = 0;
-    let panelVisible = false;
-    const result = await runSens('tests/device/search-multi-source.ad', ([command, predicate, selector]) => {
-      if (command === 'is' && predicate === 'text') {
-        panelVisible = ++checks === 1;
-        return ok({ pass: false });
-      }
-      if (command === 'is' && predicate === 'visible') {
-        if (selector === 'id="linuxdo-read-recovery-close"') {
-          panelVisible = false;
-          return ok({ pass: true });
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    try {
+      let checks = 0;
+      let panelVisible = false;
+      const replay = runSens('tests/device/search-multi-source.ad', ([command, predicate, selector]) => {
+        if (command === 'is' && predicate === 'text') {
+          panelVisible = ++checks === 1;
+          return ok({ pass: false });
         }
-        return ok({ pass: panelVisible });
-      }
-      return ok();
-    });
-    expect(checks).toBe(2);
-    expect(result.tuple).toEqual(['COMMAND_FAILED', 'linuxdo-read-recovery-cleared', '步骤未验完']);
+        if (command === 'is' && predicate === 'visible') {
+          if (selector === 'id="linuxdo-read-recovery-close"') {
+            panelVisible = false;
+            return ok({ pass: true });
+          }
+          return ok({ pass: panelVisible });
+        }
+        return ok();
+      });
+      await vi.runAllTimersAsync();
+      const result = await replay;
+      expect(checks).toBe(2);
+      expect(result.tuple).toEqual(['COMMAND_FAILED', 'linuxdo-read-recovery-cleared', '步骤未验完']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it.each([
@@ -2236,12 +2257,15 @@ describe('Android release evidence guards', () => {
     const replayScript = readProjectFile('scripts', 'run-device-replay.mjs');
 
     expect(packageJson.scripts['test:device']).toBe('node scripts/run-device-replay.mjs');
-    expect(replayScript).toContain('WZ_ANDROID_TEST_APK');
-    expect(replayScript).toContain("['-s', deviceId, 'shell', 'pm', 'path', appPackage]");
-    expect(replayScript).toContain("['-s', deviceId, 'pull', installedApkPath, localInstalledApk]");
-    expect(replayScript).toContain('expectedSha256 !== installedSha256');
-    expect(replayScript).toContain("path.join(rootDir, 'tmp', 'agent-device')");
-    expect(replayScript).toContain('for (const replayFile of replayFiles)');
+    expectIncludes(
+      replayScript,
+      'WZ_ANDROID_TEST_APK',
+      "['-s', deviceId, 'shell', 'pm', 'path', appPackage]",
+      "['-s', deviceId, 'pull', installedApkPath, localInstalledApk]",
+      'expectedSha256 !== installedSha256',
+      "path.join(rootDir, 'tmp', 'agent-device')",
+      'for (const replayFile of replayFiles)'
+    );
     expect(replayScript).toMatch(/'test',\s*replayFile/);
     expect(replayScript).toMatch(/'--retries',\s*'0'/);
     expect(replayScript).toMatch(/'--reporter',\s*`junit:\$\{junitPath\}`/);

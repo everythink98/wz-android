@@ -11,7 +11,7 @@ import Reanimated, {
   withTiming
 } from 'react-native-reanimated';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { readerRadii, type ReaderTheme } from '@/ui/theme/tokens';
+import { createContentLoadingPlaceholderStyles } from './styles';
 
 const REVEAL_MS = 160;
 
@@ -75,7 +75,7 @@ export function ContentLoadingPlaceholder({
   label: string;
   style?: StyleProp<ViewStyle>;
 }) {
-  const { theme } = useReaderThemeStyles(createStyles);
+  const { theme } = useReaderThemeStyles(createContentLoadingPlaceholderStyles);
   const reduceMotion = useReducedMotion();
 
   return (
@@ -128,10 +128,6 @@ function SkeletonHighlight({ children, color }: { children: ReactNode; color: st
 }
 
 export function SkeletonBlock({ style }: { style: StyleProp<ViewStyle> }) {
-  const { styles } = useReaderThemeStyles(createStyles);
+  const { styles } = useReaderThemeStyles(createContentLoadingPlaceholderStyles);
   return <View style={[styles.block, style]} />;
-}
-
-function createStyles(theme: ReaderTheme) {
-  return StyleSheet.create({ block: { borderRadius: readerRadii.badge, backgroundColor: theme.line } });
 }

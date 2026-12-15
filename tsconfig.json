@@ -8,5 +8,25 @@
     "strict": true
   },
   "include": ["**/*.ts", "**/*.tsx", "**/*.mts"],
-  "exclude": ["node_modules", "android", "ios", "babel.config.js", "metro.config.js", "jest.config.js", "tmp"]
+  "exclude": [
+    "node_modules",
+    "android",
+    "android/**",
+    "ios",
+    "babel.config.js",
+    "metro.config.js",
+    "jest.config.js",
+    "tmp",
+    "tmp/**",
+    ".codex-tmp",
+    ".codex-tmp/**",
+    ".codex-attachments/**",
+    ".codex-remote-attachments/**",
+    ".expo/**",
+    ".git/**",
+    "coverage/**",
+    "dogfood-output/**",
+    "dev/android-baseline-profile/build/**",
+    "modules/*/android/build/**"
+  ]
 }

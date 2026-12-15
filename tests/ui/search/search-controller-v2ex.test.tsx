@@ -1,42 +1,29 @@
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
-import { act, renderHook, waitFor } from '@testing-library/react-native';
+import { renderHook, waitFor } from '@testing-library/react-native';
+import { actAndWait } from '../../helpers/actAndWait';
 import { useSearchController } from '@/features/search/useSearchController';
 import type { Source } from '@/domain/forum/models';
 import { isSessionSource, type SessionSource } from '@/domain/forum/sourceCatalog';
 import { projectContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
 import { resolveForumReadPlan, type ForumReadOperation } from '@/domain/forum/readPlan';
-import { createSiteSessionStates } from '@/domain/session/siteSessionState';
 import { appQueryClient } from '@/platform/query/serverState';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import type { ReadGateway } from '@/sources/readGateway';
-import { projectTestAccountSessions, testAccountUser } from '../../helpers/accountSessions';
+import {
+  confirmedSessionSnapshot,
+  createLoggedInSession,
+  projectTestAccountSessions,
+  createSiteSessionStates
+} from '../../helpers/accountSessions';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 
-jest.mock('@react-native-async-storage/async-storage', () => ({
-  __esModule: true,
-  default: {
-    getItem: jest.fn(async () => null),
-    setItem: jest.fn(async () => undefined)
-  }
-}));
+jest.mock('@react-native-async-storage/async-storage', () => require('../storageMock').createEmptyAsyncStorageMock());
 
 const defaultSearchSources = projectContentSourcePreferences(undefined).enabledSources;
 const sessions = projectTestAccountSessions(
   createSiteSessionStates({
-    linuxdo: {
-      currentUser: testAccountUser('linuxdo'),
-      site: 'linuxdo',
-      status: 'logged-in',
-      cookieSummary: ['session-present'],
-      isVerifying: false
-    },
-    nodeseek: {
-      currentUser: testAccountUser('nodeseek'),
-      site: 'nodeseek',
-      status: 'logged-in',
-      cookieSummary: ['session-present'],
-      isVerifying: false
-    }
+    linuxdo: createLoggedInSession('linuxdo', { cookieSummary: ['session-present'] }),
+    nodeseek: createLoggedInSession('nodeseek', { cookieSummary: ['session-present'] })
   })
 );
 
@@ -47,17 +34,7 @@ function createGateway(searchTopics: ReadGateway['searchTopics']) {
         source,
         operation,
         true,
-        isSessionSource(source)
-          ? {
-              source,
-              authenticated: true,
-              authSurfaceOpen: false,
-              identityKey: `${source}:test`,
-              identityTrust: 'confirmed',
-              sessionEpoch: 0,
-              sourceEnabled: true
-            }
-          : undefined
+        isSessionSource(source) ? confirmedSessionSnapshot(source, `${source}:test`, 0) : undefined
       ),
     searchSemanticTopics: jest.fn(async () => ({ items: [], errors: {}, hasMore: false, nextPage: null })),
     searchTagOptions: jest.fn(async () => []),
@@ -89,13 +66,7 @@ describe('useSearchController V2EX/SOV2EX query & error handling (#33)', () => {
           readGateway,
           reconcileIdentityStatus: jest.fn(async (source: SessionSource) => ({
             status: 'same' as const,
-            session: {
-              currentUser: testAccountUser(source),
-              site: source,
-              status: 'logged-in' as const,
-              cookieSummary: ['session-present'],
-              isVerifying: false
-            }
+            session: createLoggedInSession(source, { cookieSummary: ['session-present'] })
           })),
           sessionEpochs: initialForumSessionEpochs,
           sessionViewModels: sessions,
@@ -106,16 +77,12 @@ describe('useSearchController V2EX/SOV2EX query & error handling (#33)', () => {
       { wrapper: QueryTestWrapper }
     );
 
-    await act(async () => {
-      await result.current.runSearch({ source: 'v2ex', query: '-excludeonly' });
-    });
+    await actAndWait(() => result.current.runSearch({ source: 'v2ex', query: '-excludeonly' }));
 
     expect(notify).toHaveBeenCalledWith('请输入至少一个搜索关键词');
     expect(searchTopics).not.toHaveBeenCalled();
 
-    await act(async () => {
-      await result.current.runSearch({ source: 'v2ex', query: 'android' });
-    });
+    await actAndWait(() => result.current.runSearch({ source: 'v2ex', query: 'android' }));
 
     await waitFor(() => {
       const group = result.current.searchGroups.find((item) => item.source === 'v2ex');

@@ -1,0 +1,17 @@
+@import '_challenge';
+
+body {
+  .centerChallenge(flex-start);
+}
+#turnstile-wrap {
+  width: 100%;
+  display: flex;
+  justify-content: center;
+  transform: scale(var(--captcha-scale));
+  transform-origin: top center;
+}
+#turnstile-slot {
+  min-width: 300px;
+  min-height: 65px;
+  .centerChallenge();
+}

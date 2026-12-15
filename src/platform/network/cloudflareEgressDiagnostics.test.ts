@@ -6,6 +6,7 @@ import { diagnosticRequestContext, setDiagnosticWriter } from '@/platform/diagno
 import { startCloudflareEgressProbe } from './cloudflareEgressDiagnostics';
 import type { Fetcher } from './request';
 import { URL as ExpoURL } from 'whatwg-url-minimum';
+import { expectCalledOnce, expectNoCalls } from '../../../tests/unit/checks';
 
 const TRACE_URL = 'https://linux.do/cdn-cgi/trace';
 const DOCUMENT_KEY = 'https://linux.do/:123';
@@ -124,8 +125,7 @@ describe('Cloudflare verification egress diagnostics', () => {
     const test = setup({ native });
     runInContext(test.scripts[0], test.context);
     await vi.advanceTimersByTimeAsync(0);
-    expect(test.native).toHaveBeenCalledTimes(1);
-    expect(test.browser).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ native: test.native, browser: test.browser });
     expect(test.native).toHaveBeenCalledWith(
       TRACE_URL,
       expect.objectContaining({
@@ -224,8 +224,7 @@ describe('Cloudflare verification egress diagnostics', () => {
       probeNativeProtocol: 'unknown'
     });
     expect(test.finishes()[0]).not.toHaveProperty('isSameEgress');
-    expect(test.native).toHaveBeenCalledTimes(1);
-    expect(test.browser).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ native: test.native, browser: test.browser });
     expect(JSON.stringify(test.events)).not.toMatch(/PRIVATE|198\.51\.100/);
   });
 
@@ -353,8 +352,7 @@ describe('Cloudflare verification egress diagnostics', () => {
     const test = setup();
     test.probe.cancel();
     await vi.advanceTimersByTimeAsync(0);
-    expect(test.native).not.toHaveBeenCalled();
-    expect(test.browser).not.toHaveBeenCalled();
+    expectNoCalls({ native: test.native, browser: test.browser });
     expect(test.finishes()).toEqual([
       expect.objectContaining({ probeNativeResult: 'canceled', probeWebViewResult: 'canceled' })
     ]);

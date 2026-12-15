@@ -1,5 +1,5 @@
 import { QueryClient } from '@tanstack/react-query';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { accountQueryKeys, forumWriteReceiptKeys } from '@/platform/query/serverState';
 import {
@@ -8,6 +8,7 @@ import {
   removeUnconfirmedForumSourceQueries,
   resetForumSourceQueries
 } from './sessionQueryOwnership';
+import { createQueryScope } from '../../../tests/helpers/pendingQueries';
 
 describe('session query ownership', () => {
   it('increments only the changed source epoch', () => {
@@ -21,35 +22,16 @@ describe('session query ownership', () => {
   });
 
   it('cancels dirty-source and aggregate reads without evicting their last trusted data', async () => {
-    const client = new QueryClient({
-      defaultOptions: { queries: { retry: false } }
-    });
+    const { client, start } = createQueryScope();
     const sourceKey = ['forum', 'nodeseek', 'topic', { topicId: '1' }] as const;
     const aggregateKey = ['forum', 'all', 'feed', { page: 1 }] as const;
     const otherKey = ['forum', 'linuxdo', 'topic', { topicId: '2' }] as const;
-    const sourceAbort = vi.fn();
-    const aggregateAbort = vi.fn();
-    const otherAbort = vi.fn();
-    const pendingRead =
-      (onAbort: () => void) =>
-      ({ signal }: { signal: AbortSignal }) =>
-        new Promise<string>((_resolve, reject) => {
-          signal.addEventListener(
-            'abort',
-            () => {
-              onAbort();
-              reject(new Error('aborted'));
-            },
-            { once: true }
-          );
-        });
-
     client.setQueryData(sourceKey, 'trusted NodeSeek topic');
     client.setQueryData(aggregateKey, 'trusted aggregate');
     client.setQueryData(otherKey, 'trusted linux.do topic');
-    void client.query({ queryKey: sourceKey, queryFn: pendingRead(sourceAbort), staleTime: 0 });
-    void client.query({ queryKey: aggregateKey, queryFn: pendingRead(aggregateAbort), staleTime: 0 });
-    void client.query({ queryKey: otherKey, queryFn: pendingRead(otherAbort), staleTime: 0 });
+    const sourceAbort = start(sourceKey, 0);
+    const aggregateAbort = start(aggregateKey, 0);
+    const otherAbort = start(otherKey, 0);
     await Promise.resolve();
 
     await cancelForumSourceQueries('nodeseek', client);
@@ -60,32 +42,19 @@ describe('session query ownership', () => {
     expect(client.getQueryData(sourceKey)).toBe('trusted NodeSeek topic');
     expect(client.getQueryData(aggregateKey)).toBe('trusted aggregate');
     expect(client.getQueryData(otherKey)).toBe('trusted linux.do topic');
-    await client.cancelQueries();
   });
   it('cancels only the disabled source when aggregate ownership has already changed', async () => {
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { client, start } = createQueryScope();
     const sourceKey = ['forum', 'nodeseek', 'feed'] as const;
     const aggregateKey = ['forum', 'all', 'feed'] as const;
-    const sourceAbort = vi.fn();
-    const aggregateAbort = vi.fn();
-    const pendingRead =
-      (onAbort: () => void) =>
-      ({ signal }: { signal: AbortSignal }) =>
-        new Promise<string>((_resolve, reject) => {
-          signal.addEventListener('abort', () => {
-            onAbort();
-            reject(new Error('aborted'));
-          });
-        });
-    void client.query({ queryKey: sourceKey, queryFn: pendingRead(sourceAbort) }).catch(() => undefined);
-    void client.query({ queryKey: aggregateKey, queryFn: pendingRead(aggregateAbort) }).catch(() => undefined);
+    const sourceAbort = start(sourceKey);
+    const aggregateAbort = start(aggregateKey);
     await Promise.resolve();
 
     await cancelForumSourceQueries('nodeseek', client, false);
 
     expect(sourceAbort).toHaveBeenCalledOnce();
     expect(aggregateAbort).not.toHaveBeenCalled();
-    await client.cancelQueries();
   });
   it('removes unconfirmed source data while keeping account, aggregate, and write receipt queries', () => {
     const client = new QueryClient();

@@ -9,7 +9,7 @@ import { TopicComposerRoute } from '@/features/topic-composer/TopicComposerRoute
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { QueryTestWrapper } from '../QueryTestWrapper';
-import { act, fireEvent, render, waitFor } from '../render';
+import { pressTexts, act, fireEvent, render, waitFor } from '../render';
 
 const mockRuntime = {
   sessionEpochs: { linuxdo: 0, nodeseek: 0, yaohuo: 0 },
@@ -208,9 +208,7 @@ it.each([false, true])('保存后返回保留的主题；旧 epoch 的迟到回�
   let finish!: (value: unknown) => void;
   mockRuntime.getTopic.mockImplementation(() => new Promise((resolve) => (finish = resolve)));
   const view = await renderEditableTopic();
-  await fireEvent.press(view.getByText('保留阅读位置'));
-  await fireEvent.press(view.getByText('编辑主帖'));
-  await fireEvent.press(view.getByText('完成模拟保存'));
+  await pressTexts(view, '保留阅读位置', '编辑主帖', '完成模拟保存');
   await waitFor(() => expect(mockRuntime.getTopic).toHaveBeenCalledTimes(1));
   expect(view.getByText('第 3 页 · 只看楼主')).toBeTruthy();
   expect(mockRuntime.getTopic).toHaveBeenCalledWith(expect.objectContaining({ trackVisit: false, id: '123' }), {

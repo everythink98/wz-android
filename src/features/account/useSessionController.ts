@@ -40,6 +40,7 @@ import {
 import { normalizeDiagnosticReason, type DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
 import { appQueryClient } from '@/platform/query/serverState';
 import type { ForumSessionEpochs } from '@/platform/query/sessionEpochs';
+import { sourceCatalog } from '@/domain/forum/sourceCatalog';
 import type { ScopedSiteSessionEvent, SessionSite, SiteSessionEvent } from '@/domain/session/siteSessionState';
 import {
   createBrowserFetchQueue,
@@ -300,11 +301,16 @@ export function useSessionController({
   );
 
   const nodeSeekFetchWithWebView: Fetcher = useCallback(
-    async (input, init) => {
+    (input, init) => {
       const url = String(input);
       if (!isNodeSeekRequestUrl(url)) return defaultFetcher(input, init);
-      const userAgent = requestHeaderValue(init?.headers, 'User-Agent');
-      return enqueueBrowserFetch('nodeseek', ++browserFetchIds.current.nodeseek, url, userAgent, init);
+      return enqueueBrowserFetch(
+        'nodeseek',
+        ++browserFetchIds.current.nodeseek,
+        url,
+        requestHeaderValue(init?.headers, 'User-Agent'),
+        init
+      );
     },
     [defaultFetcher, enqueueBrowserFetch]
   );
@@ -320,18 +326,17 @@ export function useSessionController({
         const userAgent = sanitizeWebViewUserAgent(data.userAgent);
         if (userAgent) commitNodeSeekWebViewUserAgent(userAgent);
         const challenge = Boolean(data.challenge);
-        const status = challenge ? 403 : data.httpErrorStatus || current.httpErrorStatus || 200;
+        const httpErrorStatus = data.httpErrorStatus || current.httpErrorStatus;
+        const html = data.html || '';
         finishBrowserFetchSuccess(
           current.diagnosticTrace,
           current.diagnosticOwnsTrace,
           'nodeseek',
-          status,
-          (data.html || '').length,
+          challenge ? 403 : httpErrorStatus || 200,
+          html.length,
           challenge
         );
-        current.resolve(
-          forumBrowserResponse(data.html || '', challenge, data.httpErrorStatus || current.httpErrorStatus, data.url)
-        );
+        current.resolve(forumBrowserResponse(html, challenge, httpErrorStatus, data.url));
       });
     },
     [browserSessionRef, commitNodeSeekWebViewUserAgent, credentialGates]
@@ -365,11 +370,16 @@ export function useSessionController({
   }, [browserSessionRef, credentialGates]);
 
   const linuxDoFetchWithWebView: Fetcher = useCallback(
-    async (input, init) => {
+    (input, init) => {
       const url = String(input);
       if (!isLinuxDoRequestUrl(url)) return defaultFetcher(input, init);
-      const id = ++browserFetchIds.current.linuxdo;
-      return enqueueBrowserFetch('linuxdo', id, url, requestHeaderValue(init?.headers, 'User-Agent'), init);
+      return enqueueBrowserFetch(
+        'linuxdo',
+        ++browserFetchIds.current.linuxdo,
+        url,
+        requestHeaderValue(init?.headers, 'User-Agent'),
+        init
+      );
     },
     [defaultFetcher, enqueueBrowserFetch]
   );
@@ -415,17 +425,17 @@ export function useSessionController({
         const userAgent = sanitizeWebViewUserAgent(data.userAgent);
         if (isLinuxDoRequestUrl(data.url) && userAgent) commitLinuxDoWebViewUserAgent(userAgent);
         const challenge = Boolean(data.challenge);
-        const status = current.httpErrorStatus || (challenge ? 403 : 200);
+        const body = data.body || '';
         finishBrowserFetchSuccess(
           current.diagnosticTrace,
           current.diagnosticOwnsTrace,
           'linuxdo',
-          status,
-          (data.body || '').length,
+          current.httpErrorStatus || (challenge ? 403 : 200),
+          body.length,
           challenge
         );
         if (challenge) current.reject(new LinuxDoCloudflareError());
-        else current.resolve(forumBrowserResponse(data.body || '', false, current.httpErrorStatus, data.url));
+        else current.resolve(forumBrowserResponse(body, false, current.httpErrorStatus, data.url));
       });
     },
     [browserSessionRef, commitLinuxDoWebViewUserAgent, credentialGates]
@@ -472,29 +482,24 @@ export function useSessionController({
         isCredentialWriteCurrent(gate, generation) &&
         forumSessionEpochsRef.current[source] === sessionEpoch &&
         isAccountCurrent();
+      const finishStale = () => {
+        finishDiagnosticTrace(trace, 'stale', { source, reason: 'stale' });
+        return false;
+      };
       try {
-        if (!isAccountCurrent()) {
-          finishDiagnosticTrace(trace, 'stale', { source, reason: 'stale' });
-          return false;
-        }
+        if (!isAccountCurrent()) return finishStale();
         const cleared = await replaceCredentialWrite(gate, async () => {
           if (!isCurrent()) return false;
           await clearManagedLoginCookies(source, undefined, trace);
           return isCurrent();
         });
-        if (!cleared || !isCurrent()) {
-          finishDiagnosticTrace(trace, 'stale', { source, reason: 'stale' });
-          return false;
-        }
+        if (!cleared || !isCurrent()) return finishStale();
         const legacyKeys = legacyCookieSnapshotKeys(source);
         const [cleanup] = await Promise.all([
           Promise.allSettled(legacyKeys.map((key) => SecureStore.deleteItemAsync(key))),
           refreshAnonymousUserAgent?.(source, isCurrent)
         ]);
-        if (!isCurrent()) {
-          finishDiagnosticTrace(trace, 'stale', { source, reason: 'stale' });
-          return false;
-        }
+        if (!isCurrent()) return finishStale();
         const legacyCleanupFailed = cleanup.some((result) => result.status === 'rejected');
         dispatchSiteSessionEvent({ type: 'cleared', site: source });
         finishDiagnosticTrace(trace, legacyCleanupFailed ? 'partial' : 'success', {
@@ -506,11 +511,8 @@ export function useSessionController({
         }
         return true;
       } catch (error) {
-        if (!isCurrent()) {
-          finishDiagnosticTrace(trace, 'stale', { source, reason: 'stale' });
-          return false;
-        }
-        const message = `${source === 'nodeseek' ? 'NodeSeek' : source === 'linuxdo' ? 'linux.do' : '妖火'} 登录清理未完成，请重试。`;
+        if (!isCurrent()) return finishStale();
+        const message = `${sourceCatalog[source].label} 登录清理未完成，请重试。`;
         dispatchSiteSessionEvent({ type: 'check-failed', message, site: source });
         finishDiagnosticTrace(trace, 'failure', {
           source,

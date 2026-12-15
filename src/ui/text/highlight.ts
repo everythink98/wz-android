@@ -6,28 +6,77 @@ const MAX_HIGHLIGHTED_HTML_CHARS = 16_384;
 const MAX_HIGHLIGHTED_DOM_NODES = 80;
 const HIGHLIGHT_MARKUP_CHARS = '<mark></mark>'.length;
 const MAX_DOM_NODE_GROWTH_PER_HIGHLIGHT = 3;
+const MAX_COMPILED_QUERY_CACHE = 8;
+const MAX_DOM_NODE_COUNT_CACHE = 256;
 
 interface HighlightPart {
   text: string;
   highlighted: boolean;
 }
 
+interface CompiledHighlightQuery {
+  htmlPattern: RegExp;
+  normalized: ReadonlySet<string>;
+  splitPattern: RegExp;
+}
+
+const compiledQueryCache = new Map<string, CompiledHighlightQuery | null>();
+const domNodeCountCache = new Map<string, number>();
+
+function compiledHighlightQuery(query: string): CompiledHighlightQuery | null {
+  const cached = compiledQueryCache.get(query);
+  if (cached !== undefined) return cached;
+  const terms = searchTerms(query);
+  let compiled: CompiledHighlightQuery | null = null;
+  if (terms.length) {
+    const joined = terms.map(escapeSearchTerm).join('|');
+    compiled = {
+      htmlPattern: new RegExp(joined, 'gi'),
+      normalized: new Set(terms.map((term) => term.toLowerCase())),
+      splitPattern: new RegExp(`(${joined})`, 'gi')
+    };
+  }
+  if (compiledQueryCache.size >= MAX_COMPILED_QUERY_CACHE) {
+    const oldest = compiledQueryCache.keys().next().value;
+    if (oldest !== undefined) compiledQueryCache.delete(oldest);
+  }
+  compiledQueryCache.set(query, compiled);
+  return compiled;
+}
+
 function htmlDomNodeCount(html: string) {
   if (!html.includes('<')) return 1;
+  const cached = domNodeCountCache.get(html);
+  if (cached !== undefined) return cached;
+  let result: number;
   try {
-    const body = parseForumContentHtml(`<body>${html}</body>`).querySelector('body');
+    const root = parseForumContentHtml(`<body>${html}</body>`);
+    const first = root.childNodes[0];
+    const body =
+      first && 'rawTagName' in first && String(first.rawTagName).toLowerCase() === 'body'
+        ? first
+        : root.querySelector('body');
     const pending = [...(body?.childNodes || [])];
     let count = 0;
     while (pending.length) {
-      if (count + pending.length >= MAX_HIGHLIGHTED_DOM_NODES) return MAX_HIGHLIGHTED_DOM_NODES;
+      if (count + pending.length >= MAX_HIGHLIGHTED_DOM_NODES) {
+        count = MAX_HIGHLIGHTED_DOM_NODES;
+        break;
+      }
       const current = pending.pop()!;
       count += 1;
-      pending.push(...(current.childNodes || []));
+      if (current.childNodes?.length) pending.push(...current.childNodes);
     }
-    return count;
+    result = count;
   } catch {
-    return MAX_HIGHLIGHTED_DOM_NODES;
+    result = MAX_HIGHLIGHTED_DOM_NODES;
   }
+  if (domNodeCountCache.size >= MAX_DOM_NODE_COUNT_CACHE) {
+    const oldest = domNodeCountCache.keys().next().value;
+    if (oldest !== undefined) domNodeCountCache.delete(oldest);
+  }
+  domNodeCountCache.set(html, result);
+  return result;
 }
 
 function isInsideSurrogatePair(text: string, offset: number) {
@@ -75,12 +124,13 @@ function decodeForHighlight(source: string) {
 }
 
 export function highlightTextParts(text: string, query: string): HighlightPart[] {
-  const terms = searchTerms(query);
-  if (!text || !terms.length) return [{ text, highlighted: false }];
-  const pattern = new RegExp(`(${terms.map(escapeSearchTerm).join('|')})`, 'gi');
-  const normalized = new Set(terms.map((term) => term.toLowerCase()));
+  if (!text || !query) return [{ text, highlighted: false }];
+  const compiled = compiledHighlightQuery(query);
+  if (!compiled) return [{ text, highlighted: false }];
+  const { normalized, splitPattern } = compiled;
+  splitPattern.lastIndex = 0;
   const parts: HighlightPart[] = [];
-  for (const part of text.split(pattern)) {
+  for (const part of text.split(splitPattern)) {
     if (part) parts.push({ text: part, highlighted: normalized.has(part.toLowerCase()) });
   }
   return parts;
@@ -90,10 +140,11 @@ export function highlightHtml(html: string, query: string) {
   if (!html || !query) return html;
   let remainingChars = MAX_HIGHLIGHTED_HTML_CHARS - html.length;
   if (remainingChars < HIGHLIGHT_MARKUP_CHARS) return html;
-  const terms = searchTerms(query);
-  if (!terms.length) return html;
+  const compiled = compiledHighlightQuery(query);
+  if (!compiled) return html;
 
-  const pattern = new RegExp(terms.map(escapeSearchTerm).join('|'), 'gi');
+  const pattern = compiled.htmlPattern;
+  pattern.lastIndex = 0;
   // Without entities every visible match is also a literal match in the source.
   if (!html.includes('&') && !pattern.test(html)) return html;
   let remainingHighlights: number | undefined;

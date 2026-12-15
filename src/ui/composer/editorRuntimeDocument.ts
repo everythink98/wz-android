@@ -22,15 +22,22 @@ export function editorRuntimeDocumentSite(document: EditorRuntimeDocumentState):
 export function createEditorRuntimeDocument(initialSite?: Site, send?: (request: ComposerHostActionRequest) => void) {
   let document: EditorRuntimeDocumentState = { kind: 'empty', site: initialSite };
   let generation = 0;
+  let lastText: { id: string; markdown: string } | undefined;
   const pendingPolls = new Map<string, PendingNodeSeekPoll>();
   const requests = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
   function retireRequests() {
     generation += 1;
+    lastText = undefined;
     for (const request of requests.values()) request.reject(new Error('编辑文档已关闭'));
     requests.clear();
   }
   return {
     pendingPolls,
+    rememberSnapshot(id: string, markdown: string, markdownFrom?: string) {
+      const reuse = lastText?.id === markdownFrom && lastText?.markdown === markdown;
+      lastText = { id, markdown };
+      return reuse;
+    },
     get config() {
       return document.kind === 'empty' ? null : document.config;
     },

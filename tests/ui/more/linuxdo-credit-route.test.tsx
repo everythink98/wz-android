@@ -6,14 +6,20 @@ import { act, cleanup } from '@testing-library/react-native';
 import { Text } from 'react-native';
 import type { AccountCenterCommand } from '@/domain/session/accountCenter';
 import { LinuxDoCreditError } from '@/domain/forum/linuxDoCredit';
-import { createSiteSessionStates, type SessionSite } from '@/domain/session/siteSessionState';
+import { type SessionSite } from '@/domain/session/siteSessionState';
 import { LinuxDoCreditRoute } from '@/features/more/LinuxDoCreditRoute';
 import type { LinuxDoCreditGateway } from '@/features/more/useLinuxDoCredit';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 import { createAppQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
-import { authenticatedReadPlan, projectTestAccountSessions, testAccountUser } from '../../helpers/accountSessions';
+import {
+  createLoggedInSession,
+  authenticatedReadPlan,
+  projectTestAccountSessions,
+  testAccountUser,
+  createSiteSessionStates
+} from '../../helpers/accountSessions';
 import { fireEvent, render, waitFor } from '../render';
 
 jest.mock('@/features/more/MoreRouteRuntime', () => ({
@@ -53,13 +59,9 @@ function createRuntime(userId = '42', enabledSessionSources: SessionSite[] = ['l
         sessionEpochs: initialForumSessionEpochs,
         sessions: projectTestAccountSessions(
           createSiteSessionStates({
-            linuxdo: {
-              site: 'linuxdo',
-              status: 'logged-in',
-              cookieSummary: [],
-              isVerifying: false,
+            linuxdo: createLoggedInSession('linuxdo', {
               currentUser: { ...testAccountUser('linuxdo'), id: userId, username: 'reader' }
-            }
+            })
           })
         )
       },

@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-require-imports -- Defer user-account module evaluation across Metro, Jest, and Vitest. */
 import {
   getNodeSeekCurrentUserIdentity,
   getNodeSeekReplies,
@@ -8,17 +9,9 @@ import {
   type NodeSeekOptions,
   type NodeSeekTopicReplyPage
 } from '@/sources/nodeseek/reader';
-import { getYaohuoUserDetails, getYaohuoUserTopics, getYaohuoUserReplies } from '@/sources/yaohuo/user';
 import { getV2exReplies, getV2exTopic } from '@/sources/v2ex/reader';
-import { getV2exUserDetails, getV2exUserTopics, getV2exUserReplies } from '@/sources/v2ex/account';
 import { checkYaohuoLoginDirect, getYaohuoTopicDirect, getYaohuoRepliesDirect } from '@/sources/yaohuo/reader';
 import { getLinuxDoReplies, getLinuxDoReply, getLinuxDoTopic, type LinuxDoReadAuth } from '@/sources/linuxdo/reader';
-import {
-  getLinuxDoCurrentUserIdentity,
-  getLinuxDoUserDetails,
-  getLinuxDoUserTopics,
-  getLinuxDoUserReplies
-} from '@/sources/linuxdo/account';
 import { isDiscourseSource } from '@/domain/forum/sourceCatalog';
 import type {
   Reply,
@@ -34,7 +27,7 @@ import type {
 import { type RequestOptions } from '@/platform/network/request';
 import type { BrowserFetchIntent } from '@/platform/network/browserFetchIntent';
 import type { DiagnosticTrace } from '@/platform/diagnostics/diagnosticPolicy';
-import { unsupportedSourceRead } from './readAggregation';
+import { lazyModule, unsupportedSourceRead } from './readAggregation';
 
 type ReadOptions = RequestOptions & {
   source: Source;
@@ -183,35 +176,53 @@ type UserActivityReadOptions = UserAccess & {
   cursor?: string | null;
 };
 
-export function getUserDetails(options: UserReadOptions): Promise<UserDetails> {
+const loadLinuxDoAccount = lazyModule(
+  () => require('@/sources/linuxdo/account'),
+  () => import('@/sources/linuxdo/account')
+);
+const loadV2exAccount = lazyModule(
+  () => require('@/sources/v2ex/account'),
+  () => import('@/sources/v2ex/account')
+);
+const loadYaohuoUser = lazyModule(
+  () => require('@/sources/yaohuo/user'),
+  () => import('@/sources/yaohuo/user')
+);
+
+export async function getUserDetails(options: UserReadOptions): Promise<UserDetails> {
   const { source, id, username, discourseAuth, nodeSeekAuthenticated, ...request } = options;
   if (source === 'linuxdo')
-    return getLinuxDoUserDetails(id, username || id, { ...request, linuxDoAccess: discourseAuth });
+    return (await loadLinuxDoAccount()).getLinuxDoUserDetails(id, username || id, {
+      ...request,
+      linuxDoAccess: discourseAuth
+    });
   if (source === 'nodeseek') return getNodeSeekUserDetails(id, { ...request, authenticated: nodeSeekAuthenticated });
-  if (source === 'v2ex') return getV2exUserDetails(id, username || id, request);
-  if (source === 'yaohuo') return getYaohuoUserDetails(id, username, request);
+  if (source === 'v2ex') return (await loadV2exAccount()).getV2exUserDetails(id, username || id, request);
+  if (source === 'yaohuo') return (await loadYaohuoUser()).getYaohuoUserDetails(id, username, request);
   return unsupportedSourceRead(source);
 }
 
-export function getUserTopics(options: UserActivityReadOptions) {
+export async function getUserTopics(options: UserActivityReadOptions) {
   const { source, profile, discourseAuth, nodeSeekAuthenticated, ...request } = options;
   if (profile.source !== source) throw new Error('用户活动来源不匹配');
-  if (source === 'linuxdo') return getLinuxDoUserTopics(profile, { ...request, linuxDoAccess: discourseAuth });
+  if (source === 'linuxdo')
+    return (await loadLinuxDoAccount()).getLinuxDoUserTopics(profile, { ...request, linuxDoAccess: discourseAuth });
   if (source === 'nodeseek')
     return getNodeSeekUserTopics(profile, { ...request, authenticated: nodeSeekAuthenticated });
-  if (source === 'v2ex') return getV2exUserTopics(profile, request);
-  if (source === 'yaohuo') return getYaohuoUserTopics(profile, request);
+  if (source === 'v2ex') return (await loadV2exAccount()).getV2exUserTopics(profile, request);
+  if (source === 'yaohuo') return (await loadYaohuoUser()).getYaohuoUserTopics(profile, request);
   return unsupportedSourceRead(source);
 }
 
-export function getUserReplies(options: UserActivityReadOptions) {
+export async function getUserReplies(options: UserActivityReadOptions) {
   const { source, profile, discourseAuth, nodeSeekAuthenticated, ...request } = options;
   if (profile.source !== source) throw new Error('用户活动来源不匹配');
-  if (source === 'linuxdo') return getLinuxDoUserReplies(profile, { ...request, linuxDoAccess: discourseAuth });
+  if (source === 'linuxdo')
+    return (await loadLinuxDoAccount()).getLinuxDoUserReplies(profile, { ...request, linuxDoAccess: discourseAuth });
   if (source === 'nodeseek')
     return getNodeSeekUserReplies(profile, { ...request, authenticated: nodeSeekAuthenticated });
-  if (source === 'v2ex') return getV2exUserReplies(profile, request);
-  if (source === 'yaohuo') return getYaohuoUserReplies(profile, request);
+  if (source === 'v2ex') return (await loadV2exAccount()).getV2exUserReplies(profile, request);
+  if (source === 'yaohuo') return (await loadYaohuoUser()).getYaohuoUserReplies(profile, request);
   return unsupportedSourceRead(source);
 }
 
@@ -223,13 +234,15 @@ export function getCurrentUserIdentity(
 ): Promise<UserIdentity> {
   const { source, browserFetchIntent, fetcher, signal, timeoutMs } = input;
   if (isDiscourseSource(source)) {
-    return getLinuxDoCurrentUserIdentity({
-      browserFetchIntent,
-      linuxDoUserAgent: input.discourseAuth?.userAgent,
-      fetcher,
-      signal,
-      timeoutMs
-    });
+    return loadLinuxDoAccount().then(({ getLinuxDoCurrentUserIdentity }) =>
+      getLinuxDoCurrentUserIdentity({
+        browserFetchIntent,
+        linuxDoUserAgent: input.discourseAuth?.userAgent,
+        fetcher,
+        signal,
+        timeoutMs
+      })
+    );
   }
   if (source === 'nodeseek')
     return getNodeSeekCurrentUserIdentity({

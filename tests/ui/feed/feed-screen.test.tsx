@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { cleanup } from '@testing-library/react-native';
-import { act, fireEvent, render, within, waitFor } from '../render';
+import { pressLabels, pressTexts, act, fireEvent, render, within, waitFor } from '../render';
 import React, { useState } from 'react';
 import { Animated, Platform, StyleSheet, View } from 'react-native';
 import { BottomTabBarHeightContext } from '@react-navigation/bottom-tabs';
@@ -22,8 +22,11 @@ import * as loadingPlaceholder from '@/ui/controls/ContentLoadingPlaceholder';
 import type { ReadingFilter } from '@/domain/forum/feed';
 import type { Category, FeedFilterState, FeedSource, Source, SourceFeedFilter, Topic } from '@/domain/forum/models';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
+import { layoutEvent } from '../../helpers/nativeEvents';
+import { expectLabels, expectNoCalls, expectNoLabels, expectNoTexts, expectTexts } from '../checks';
+import { createTestTopic } from '../../helpers/topicFixtures';
 
-let mockTabViewProps: {
+type MockTabViewProps = {
   initialLayout?: { width: number };
   lazy?: boolean;
   lazyPreloadDistance?: number;
@@ -38,7 +41,9 @@ let mockTabViewProps: {
   }) => React.ReactNode;
   renderLazyPlaceholder?: (input: { route: { key: string } }) => React.ReactNode;
   renderScene: (input: { route: { key: string } }) => React.ReactNode;
-} | null = null;
+};
+
+let mockTabViewProps: MockTabViewProps | null = null;
 let mockPagerPosition: Animated.Value;
 let mockFlashListMountCount = 0;
 let mockFeedPagerRenders = 0;
@@ -78,53 +83,12 @@ afterEach(() => {
 jest.mock('@shopify/flash-list', () => {
   const ReactModule = require('react') as typeof React;
   const { ScrollView: NativeScrollView, View: NativeView } = require('react-native') as typeof import('react-native');
-  return {
-    useMappingHelper: () => ({ getMappingKey: (_item: unknown, index: number) => String(index) }),
-    FlashList: ReactModule.forwardRef(function FlashList(
-      {
-        accessibilityElementsHidden,
-        contentContainerStyle,
-        data,
-        importantForAccessibility,
-        keyExtractor,
-        ListEmptyComponent,
-        ListFooterComponent,
-        ListHeaderComponent,
-        nestedScrollEnabled,
-        onCommitLayoutEffect,
-        onLoad,
-        onScroll,
-        onScrollBeginDrag,
-        pointerEvents,
-        refreshControl,
-        renderScrollComponent: ScrollComponent = NativeScrollView,
-        renderItem,
-        testID
-      }: {
-        accessibilityElementsHidden?: boolean;
-        contentContainerStyle?: React.ComponentProps<typeof NativeScrollView>['contentContainerStyle'];
-        data: Topic[];
-        importantForAccessibility?: React.ComponentProps<typeof NativeScrollView>['importantForAccessibility'];
-        keyExtractor?: (item: Topic, index: number) => string;
-        ListEmptyComponent?: React.ReactNode;
-        ListFooterComponent?: React.ReactNode;
-        ListHeaderComponent?: React.ReactNode;
-        nestedScrollEnabled?: boolean;
-        onCommitLayoutEffect?: () => void;
-        onLoad?: () => void;
-        onScroll?: React.ComponentProps<typeof NativeScrollView>['onScroll'];
-        onScrollBeginDrag?: () => void;
-        pointerEvents?: React.ComponentProps<typeof NativeScrollView>['pointerEvents'];
-        refreshControl?: React.ReactElement<React.ComponentProps<typeof import('react-native').RefreshControl>>;
-        renderScrollComponent?: React.ComponentType<React.ComponentProps<typeof NativeScrollView>>;
-        renderItem?: (info: { item: Topic; index: number }) => React.ReactNode;
-        testID?: string;
-      },
-      ref: React.ForwardedRef<{ scrollToOffset: (options: { animated: boolean; offset: number }) => void }>
-    ) {
-      if (data[0]) {
-        mockFlashListRenderItemByTopicId.set(data[0].id, renderItem);
-      }
+  return require('../flashListMock').createFlashListMock({
+    includeMappingHelper: (_item: unknown, index: number) => String(index),
+    containerComponent: (props: Record<string, any>) => props.renderScrollComponent ?? NativeScrollView,
+    onRender: (props: Record<string, any>) => {
+      const data: Topic[] = props.data ?? [];
+      if (data[0]) mockFlashListRenderItemByTopicId.set(data[0].id, props.renderItem);
       const [offsetY, setOffsetY] = ReactModule.useState(0);
       ReactModule.useState(() => {
         mockFlashListMountCount += 1;
@@ -134,53 +98,42 @@ jest.mock('@shopify/flash-list', () => {
       const didLoad = ReactModule.useRef(false);
       ReactModule.useEffect(() => {
         if (!data.length || !cellsReady) return;
-        if (didLoad.current) onCommitLayoutEffect?.();
+        if (didLoad.current) props.onCommitLayoutEffect?.();
         else {
           didLoad.current = true;
-          onLoad?.();
+          props.onLoad?.();
         }
-      }, [data, cellsReady, onCommitLayoutEffect, onLoad]);
-      ReactModule.useImperativeHandle(ref, () => ({
-        getLayout: () => (data.length && cellsReady ? { isHeightMeasured: true } : undefined),
-        scrollToOffset: (options: { animated: boolean; offset: number }) => {
-          mockFlashListScrollToOffset(options);
-          setOffsetY(options.offset);
-        }
-      }));
-      const handleScroll: React.ComponentProps<typeof NativeScrollView>['onScroll'] = (event) => {
-        setOffsetY(event.nativeEvent.contentOffset.y);
-        onScroll?.(event);
-      };
-      return ReactModule.createElement(
-        ScrollComponent,
-        {
-          accessibilityLabel: refreshControl ? '列表，支持下拉刷新' : '列表，无下拉刷新',
-          accessibilityElementsHidden,
-          contentContainerStyle,
-          importantForAccessibility,
-          nestedScrollEnabled,
-          onScroll: handleScroll,
-          onScrollBeginDrag,
-          pointerEvents,
-          refreshControl,
-          testID
+      }, [data, cellsReady, props.onCommitLayoutEffect, props.onLoad]);
+      return {
+        beforeItems:
+          data.length > 0 && offsetY === 0
+            ? ReactModule.createElement(NativeView, { testID: 'mock-feed-first-visible' })
+            : null,
+        containerProps: {
+          accessibilityLabel: props.refreshControl ? '列表，支持下拉刷新' : '列表，无下拉刷新',
+          accessibilityElementsHidden: props.accessibilityElementsHidden,
+          contentContainerStyle: props.contentContainerStyle,
+          importantForAccessibility: props.importantForAccessibility,
+          nestedScrollEnabled: props.nestedScrollEnabled,
+          onScroll: (event: { nativeEvent: { contentOffset: { y: number } } }) => {
+            setOffsetY(event.nativeEvent.contentOffset.y);
+            props.onScroll?.(event);
+          },
+          onScrollBeginDrag: props.onScrollBeginDrag,
+          pointerEvents: props.pointerEvents,
+          refreshControl: props.refreshControl,
+          testID: props.testID
         },
-        ListHeaderComponent,
-        data.length > 0 && offsetY === 0
-          ? ReactModule.createElement(NativeView, { testID: 'mock-feed-first-visible' })
-          : null,
-        ...data.map((item, index) =>
-          ReactModule.createElement(
-            NativeView,
-            { key: keyExtractor?.(item, index) ?? index },
-            renderItem?.({ item, index })
-          )
-        ),
-        data.length === 0 ? ListEmptyComponent : null,
-        ListFooterComponent
-      );
-    })
-  };
+        handle: {
+          getLayout: () => (data.length && cellsReady ? { isHeightMeasured: true } : undefined),
+          scrollToOffset: (options: { animated: boolean; offset: number }) => {
+            mockFlashListScrollToOffset(options);
+            setOffsetY(options.offset);
+          }
+        }
+      };
+    }
+  });
 });
 
 jest.mock('react-native-tab-view', () => {
@@ -188,21 +141,7 @@ jest.mock('react-native-tab-view', () => {
   const { View: NativeView } = require('react-native') as typeof import('react-native');
   return {
     TabBar: jest.requireActual<typeof import('react-native-tab-view')>('react-native-tab-view').TabBar,
-    TabView: (props: {
-      initialLayout?: { width: number };
-      lazy?: boolean;
-      lazyPreloadDistance?: number;
-      animationEnabled?: boolean;
-      navigationState: { index: number; routes: { key: string }[] };
-      onIndexChange: (index: number) => void;
-      renderTabBar?: (input: {
-        navigationState: { index: number; routes: { key: string }[] };
-        position: Animated.Value;
-        jumpTo: (key: string) => void;
-      }) => React.ReactNode;
-      renderLazyPlaceholder?: (input: { route: { key: string } }) => React.ReactNode;
-      renderScene: (input: { route: { key: string } }) => React.ReactNode;
-    }) => {
+    TabView: (props: MockTabViewProps) => {
       mockTabViewProps = props;
       mockFeedPagerRenders++;
       const jumpTo = (key: string) => {
@@ -243,15 +182,12 @@ const readerData = createEmptyReaderData();
 const defaultEnabledFeedSources = projectContentSourcePreferences(readerData.settings.contentSources).enabledSources;
 const theme = createTheme(readerData.settings);
 const topicStateIndex = createTopicListItemStateIndex(readerData);
-const topic: Topic = {
-  source: 'v2ex',
-  id: '1',
+const topic: Topic = createTestTopic('v2ex', '1', {
   title: 'topic',
   author: 'author',
-  url: 'https://www.v2ex.com/t/1',
   createdAt: '2026-07-14T00:00:00.000Z',
   replyCount: 0
-};
+});
 const categories: Category[] = [
   { source: 'v2ex', id: 'qna', name: '问与答' },
   { source: 'linuxdo', id: '4', name: '开发调优', slug: 'dev' },
@@ -299,6 +235,56 @@ function renderFeed(
 }
 
 const defaultControllerSources: Source[] = ['linuxdo'];
+
+function createTestFeedGateway(
+  fetcher: Parameters<typeof createReadGateway>[0]['fetcher'],
+  options: {
+    enabledSources?: Source[];
+    authenticated?: boolean;
+    identityTrust?: 'confirmed' | 'unknown' | 'none';
+    userAgent?: string;
+    includeLinuxDoUserAgent?: boolean;
+  } = {}
+) {
+  const enabledSources = options.enabledSources ?? defaultControllerSources;
+  const authenticated = options.authenticated ?? false;
+  const userAgent = options.userAgent ?? 'saved';
+  return createReadGateway({
+    fetcher,
+    anonymousFetcher: fetcher,
+    getEnabledSources: () => enabledSources,
+    ...(options.includeLinuxDoUserAgent === false ? {} : { linuxDoUserAgent: () => userAgent }),
+    nodeSeekUserAgent: () => userAgent,
+    readSessionRuntimeSnapshot: (source) => ({
+      source,
+      sourceEnabled: enabledSources.includes(source),
+      authenticated,
+      authSurfaceOpen: false,
+      identityKey: authenticated ? `${source}:7` : `${source}:anonymous`,
+      identityTrust: options.identityTrust ?? (authenticated ? 'confirmed' : 'unknown'),
+      sessionEpoch: 0
+    })
+  });
+}
+
+function renderControllerFeed(props: React.ComponentProps<typeof ControllerFeed>) {
+  return render(
+    <QueryTestWrapper>
+      <ControllerFeed {...props} />
+    </QueryTestWrapper>
+  );
+}
+
+function captureAnimationFrames() {
+  const callbacks: FrameRequestCallback[] = [];
+  jest.spyOn(global, 'requestAnimationFrame').mockImplementation((callback) => callbacks.push(callback));
+  return {
+    flushAll: () => act(async () => callbacks.splice(0).forEach((callback) => callback(0))),
+    drain: async () => {
+      while (callbacks.length > 0) await act(async () => callbacks.shift()?.(16));
+    }
+  };
+}
 
 function ControllerFeed({
   catalogCategories = categories,
@@ -387,8 +373,7 @@ describe('feed initial content readiness', () => {
       );
       expect(view.getByLabelText('列表，支持下拉刷新').props.refreshControl.props.refreshing).toBe(true);
       expect(view.getByText(topic.title)).toBeTruthy();
-      expect(view.queryByText('加载其他来源')).toBeNull();
-      expect(view.queryByText('已经到底了')).toBeNull();
+      expectNoTexts(view, '加载其他来源', '已经到底了');
       await view.rerender(renderFeed(false, [topic], { feedOutcomeKind: 'data', onInitialContentReady }));
       expect(phases.at(-1)).toBe('feed-terminal');
       expect(phases.filter((phase) => phase === 'feed-terminal')).toHaveLength(1);
@@ -414,29 +399,10 @@ describe('feed initial content readiness', () => {
     );
     const fetcher = jest.fn(async () => new Response('{}'));
     const gateway = {
-      ...createReadGateway({
-        fetcher,
-        anonymousFetcher: fetcher,
-        getEnabledSources: () => enabledSources,
-        linuxDoUserAgent: () => 'saved',
-        nodeSeekUserAgent: () => 'saved',
-        readSessionRuntimeSnapshot: (source) => ({
-          source,
-          sourceEnabled: enabledSources.includes(source),
-          authenticated: false,
-          authSurfaceOpen: false,
-          identityKey: `${source}:anonymous`,
-          identityTrust: 'unknown',
-          sessionEpoch: 0
-        })
-      }),
+      ...createTestFeedGateway(fetcher, { enabledSources }),
       getFeed
     };
-    const view = await render(
-      <QueryTestWrapper>
-        <ControllerFeed enabledSources={enabledSources} gateway={gateway} />
-      </QueryTestWrapper>
-    );
+    const view = await renderControllerFeed({ enabledSources, gateway });
     await waitFor(() => expect(view.getByText(available.title)).toBeTruthy());
     await fireEvent.press(view.getByRole('button', { name: '前往 linux.do 重试' }));
     await waitFor(() => expect(view.getByText(recovered.title)).toBeTruthy());
@@ -467,8 +433,7 @@ describe('feed initial content readiness', () => {
     const plan = { state: 'ready', lane: 'public', transport: 'native-no-cookie', cacheScope: 'public:omit' };
     const getReadPlan = (source: Source, operation: string) => ({ source, operation, ...plan });
     const gw = { getFeed, getReadPlan } as unknown as ReadGateway;
-    const ui = <ControllerFeed enabledSources={sources} gateway={gw} showLinuxDoVerification={show} />;
-    const view = await render(<QueryTestWrapper>{ui}</QueryTestWrapper>);
+    const view = await renderControllerFeed({ enabledSources: sources, gateway: gw, showLinuxDoVerification: show });
     const { getByRole, getByTestId, getByText, queryByTestId, queryByText } = view;
     try {
       await waitFor(() => expect(getByText(p1.title)).toBeTruthy());
@@ -545,32 +510,12 @@ describe('feed initial content readiness', () => {
         });
       });
       const showLinuxDoVerification = jest.fn<Parameters<typeof useFeedController>[0]['showLinuxDoVerification']>();
-      const gateway = createReadGateway({
-        fetcher,
-        anonymousFetcher: fetcher,
-        getEnabledSources: () => ['linuxdo'],
-        linuxDoUserAgent: () => 'saved',
-        nodeSeekUserAgent: () => 'saved',
-        readSessionRuntimeSnapshot: (source) => ({
-          source,
-          sourceEnabled: true,
-          authenticated: true,
-          authSurfaceOpen: false,
-          identityKey: `${source}:7`,
-          identityTrust: 'confirmed',
-          sessionEpoch: 0
-        })
-      });
-      const view = await render(
-        <QueryTestWrapper>
-          <ControllerFeed gateway={gateway} showLinuxDoVerification={showLinuxDoVerification} />
-        </QueryTestWrapper>
-      );
+      const gateway = createTestFeedGateway(fetcher, { authenticated: true });
+      const view = await renderControllerFeed({ gateway, showLinuxDoVerification });
       const message = failure === 'verification' ? '需要登录或验证，请完成后重试。' : '主题读取失败，请重试。';
       try {
         await waitFor(() => expect(view.getByText(message)).toBeTruthy());
-        expect(view.queryByText('暂无主题')).toBeNull();
-        expect(view.queryByText('当前筛选没有匹配主题')).toBeNull();
+        expectNoTexts(view, '暂无主题', '当前筛选没有匹配主题');
         if (failure === 'verification') expect(showLinuxDoVerification).toHaveBeenCalled();
         else expect(showLinuxDoVerification).not.toHaveBeenCalled();
         const initialRequests = fetcher.mock.calls.length;
@@ -610,26 +555,12 @@ describe('feed initial content readiness', () => {
         urls.push(url);
         return url.includes('/new.json') ? pending.promise : response('真实初始主题');
       };
-      const gateway = createReadGateway({
-        fetcher,
-        anonymousFetcher: fetcher,
-        getEnabledSources: () => ['linuxdo'],
-        nodeSeekUserAgent: () => 'test',
-        readSessionRuntimeSnapshot: (source) => ({
-          source,
-          sourceEnabled: true,
-          authenticated: true,
-          authSurfaceOpen: false,
-          identityKey: `${source}:7`,
-          identityTrust: 'confirmed',
-          sessionEpoch: 0
-        })
+      const gateway = createTestFeedGateway(fetcher, {
+        authenticated: true,
+        userAgent: 'test',
+        includeLinuxDoUserAgent: false
       });
-      const view = await render(
-        <QueryTestWrapper>
-          <ControllerFeed gateway={gateway} />
-        </QueryTestWrapper>
-      );
+      const view = await renderControllerFeed({ gateway });
       await waitFor(() => expect(view.getByText('真实初始主题')).toBeTruthy());
       await fireEvent.press(view.getByTestId('feed-source-linuxdo'));
       await waitFor(() => expect(view.getByText('真实初始主题')).toBeTruthy());
@@ -745,38 +676,22 @@ function FeedFilterHarness() {
     }
   };
 
-  return (
-    <FeedScreen
-      busy={false}
-      categories={categories}
-      categoryFilter={categoryFilter}
-      feedFilters={feedFilters}
-      feedFilter={
-        feedSource === 'v2ex' || feedSource === 'linuxdo' || feedSource === 'nodeseek'
-          ? feedFilters[feedSource]
-          : undefined
-      }
-      feedOutcomeKind="data"
-      feedHasMore={false}
-      feedItems={[topic]}
-      feedPage={1}
-      feedSource={feedSource}
-      enabledFeedSources={defaultEnabledFeedSources}
-      loadMoreFailureSignal={0}
-      loadingMore={false}
-      topicStateIndex={topicStateIndex}
-      readingFilter={readingFilter}
-      refreshing={false}
-      onCategoryChange={(value) => setFeedSelection((current) => ({ ...current, categoryFilter: value }))}
-      onFeedFilterChange={changeFeedFilter}
-      onFeedSourceChange={changeSource}
-      onManageContentSources={jest.fn()}
-      onLoadMore={jest.fn<() => void>()}
-      onOpenTopic={jest.fn()}
-      onReadingFilterChange={setReadingFilter}
-      onRefresh={jest.fn()}
-    />
-  );
+  return renderFeed(false, [topic], {
+    categories,
+    categoryFilter,
+    feedFilters,
+    feedFilter:
+      feedSource === 'v2ex' || feedSource === 'linuxdo' || feedSource === 'nodeseek'
+        ? feedFilters[feedSource]
+        : undefined,
+    feedOutcomeKind: 'data',
+    feedSource,
+    readingFilter,
+    onCategoryChange: (value) => setFeedSelection((current) => ({ ...current, categoryFilter: value })),
+    onFeedFilterChange: changeFeedFilter,
+    onFeedSourceChange: changeSource,
+    onReadingFilterChange: setReadingFilter
+  });
 }
 
 function FeedSortHarness({ onFilterChange }: { onFilterChange: (filter: SourceFeedFilter) => void }) {
@@ -808,12 +723,8 @@ describe('Feed loading', () => {
     const view = await render(
       <BottomTabBarHeightContext.Provider value={100}>{renderFeed(true, [])}</BottomTabBarHeightContext.Provider>
     );
-    await fireEvent(view.getByTestId('feed-primary-header'), 'layout', {
-      nativeEvent: { layout: { x: 0, y: 0, width: 400, height: 110 } }
-    });
-    await fireEvent(view.getByTestId('feed-secondary-all'), 'layout', {
-      nativeEvent: { layout: { x: 0, y: 110, width: 400, height: 62 } }
-    });
+    await fireEvent(view.getByTestId('feed-primary-header'), 'layout', layoutEvent(400, 110));
+    await fireEvent(view.getByTestId('feed-secondary-all'), 'layout', layoutEvent(400, 62, 110));
 
     expect(
       StyleSheet.flatten(within(view.getByTestId('mock-feed-scene-all')).getByTestId('feed-loading-scene').props.style)
@@ -981,8 +892,7 @@ describe('Feed loading', () => {
     expect(incoming.queryByText('开发调优', { includeHiddenElements: true })).toBeNull();
     await fireEvent.press(incoming.getByLabelText('问与答', { includeHiddenElements: true }));
     await fireEvent.press(incoming.getByLabelText('列表筛选', { includeHiddenElements: true }));
-    expect(onCategoryChange).not.toHaveBeenCalled();
-    expect(onFeedFilterChange).not.toHaveBeenCalled();
+    expectNoCalls({ onCategoryChange, onFeedFilterChange });
     expect(view.queryByLabelText('所有')).toBeNull();
 
     await fireEvent.press(view.getByLabelText('列表筛选'));
@@ -1141,23 +1051,11 @@ describe('Feed loading', () => {
     );
     const activeScene = within(view.getByTestId('mock-feed-scene-all'));
 
-    expect(activeScene.getByText('linux.do')).toBeTruthy();
-    expect(activeScene.getByText('置顶')).toBeTruthy();
-    expect(activeScene.getByText('开发调优')).toBeTruthy();
-    expect(activeScene.getByText('需 Lv2')).toBeTruthy();
-    expect(activeScene.getByText('Android')).toBeTruthy();
-    expect(activeScene.getByText('测试')).toBeTruthy();
-    expect(activeScene.getByText('回归')).toBeTruthy();
+    expectTexts(activeScene, 'linux.do', '置顶', '开发调优', '需 Lv2', 'Android', '测试', '回归');
     expect(activeScene.queryByText('第四个标签')).toBeNull();
-    expect(activeScene.getByText('+1')).toBeTruthy();
-    expect(activeScene.getByText('Q · LV 2 · 已收藏')).toBeTruthy();
-    expect(activeScene.getByText('同链：V2EX、NodeSeek')).toBeTruthy();
-    expect(activeScene.getByLabelText('avatar source linuxdo')).toBeTruthy();
-    expect(activeScene.getByLabelText('回复统计图标')).toBeTruthy();
-    expect(activeScene.getByLabelText('浏览统计图标')).toBeTruthy();
-    expect(activeScene.getByText('23')).toBeTruthy();
-    expect(activeScene.getByText('456')).toBeTruthy();
-    expect(activeScene.getByText('宽松密度下显示的主题摘要')).toBeTruthy();
+    expectTexts(activeScene, '+1', 'Q · LV 2 · 已收藏', '同链：V2EX、NodeSeek');
+    expectLabels(activeScene, 'avatar source linuxdo', '回复统计图标', '浏览统计图标');
+    expectTexts(activeScene, '23', '456', '宽松密度下显示的主题摘要');
     const card = activeScene.getByRole('button', { name: /^完整列表样式/ });
     expect(StyleSheet.flatten(card.props.style).opacity).toBeUndefined();
     expect(card.props.nativeBackgroundAndroid).toBeUndefined();
@@ -1192,30 +1090,16 @@ describe('Feed loading', () => {
         { headers: { 'Content-Type': 'text/html' } }
       );
     };
-    const gateway = createReadGateway({
-      fetcher,
-      anonymousFetcher: fetcher,
-      getEnabledSources: () => enabledSources,
-      nodeSeekUserAgent: () => 'test',
-      readSessionRuntimeSnapshot: (source) => ({
-        source,
-        sourceEnabled: true,
-        authenticated: false,
-        authSurfaceOpen: false,
-        identityKey: `${source}:anonymous`,
-        identityTrust: 'unknown',
-        sessionEpoch: 0
-      })
+    const gateway = createTestFeedGateway(fetcher, {
+      enabledSources,
+      userAgent: 'test',
+      includeLinuxDoUserAgent: false
     });
-    const view = await render(
-      <QueryTestWrapper>
-        <ControllerFeed
-          catalogCategories={[...categories, { source: 'nodeseek', id: 'tech', name: '技术' }]}
-          enabledSources={enabledSources}
-          gateway={gateway}
-        />
-      </QueryTestWrapper>
-    );
+    const view = await renderControllerFeed({
+      catalogCategories: [...categories, { source: 'nodeseek', id: 'tech', name: '技术' }],
+      enabledSources,
+      gateway
+    });
     await fireEvent.press(view.getByText('未读'));
     expect(view.getByLabelText('未读，已选择')).toBeTruthy();
     await fireEvent.press(view.getByTestId('feed-source-nodeseek'));
@@ -1250,12 +1134,9 @@ describe('Feed loading', () => {
     const view = await render(renderFeed(false, [regular], props));
     const carousel = view.getByTestId('feed-topic-carousel');
     const size = StyleSheet.flatten(carousel.props.style);
-    await fireEvent(carousel, 'layout', {
-      nativeEvent: { layout: { x: 0, y: 0, width: size.width, height: size.height } }
-    });
+    await fireEvent(carousel, 'layout', layoutEvent(size.width, size.height));
     const dots = view.getByLabelText('轮播帖，第 1 条，共 2 条');
-    expect(view.queryByLabelText('上一条轮播帖')).toBeNull();
-    expect(view.queryByLabelText('下一条轮播帖')).toBeNull();
+    expectNoLabels(view, '上一条轮播帖', '下一条轮播帖');
     const pinnedCard = view.getByRole('button', { name: new RegExp(first.title) });
     expect(within(pinnedCard).queryByText('NodeSeek')).toBeNull();
     expect(within(pinnedCard).getByText('轮播标签')).toBeTruthy();
@@ -1415,11 +1296,10 @@ describe('Feed loading', () => {
     const createHandler = jest.spyOn(NativeProxy, 'createGestureHandler');
     const configureHandler = jest.spyOn(NativeProxy, 'setGestureHandlerConfig');
     const configureRelations = jest.spyOn(NativeProxy, 'configureRelations');
-    const frames: FrameRequestCallback[] = [];
-    jest.mocked(requestAnimationFrame).mockImplementation((callback) => frames.push(callback));
+    const frames = captureAnimationFrames();
 
     const view = await render(renderFeed(false, [topic]));
-    await act(async () => frames.splice(0).forEach((callback) => callback(0)));
+    await frames.flushAll();
 
     expect(view.getByTestId('feed-outcome-data-all-default').props.nestedScrollEnabled).toBe(false);
 
@@ -1447,6 +1327,28 @@ describe('Feed loading', () => {
       await view.rerender(screen(height));
       const action = StyleSheet.flatten(view.getByTestId('feed-create-topic-action').props.style);
       expect(action.bottom).toBeGreaterThanOrEqual(height + 16);
+    }
+  });
+
+  it('keeps the bottom bar sampling the active Feed scene when switching between mounted sources', async () => {
+    const screen = (feedSource: FeedSource) => (
+      <NavigationBackdropProvider>
+        {renderFeed(false, [topic], { feedSource })}
+        <NavigationGlass variant="control" />
+      </NavigationBackdropProvider>
+    );
+    const view = await render(screen('all'));
+    const backdrop = () => view.getByTestId('navigation-glass-control').props.blurTarget?.current;
+    const initial = backdrop();
+    expect(initial).toBeTruthy();
+    for (const source of ['v2ex', 'linuxdo', 'nodeseek', 'yaohuo', 'all'] as const) {
+      await view.rerender(screen(source));
+      expect(Object.is(backdrop(), initial)).toBe(true);
+      const action = view.queryByTestId('feed-create-topic-action', { includeHiddenElements: true });
+      if (action) {
+        const glass = within(action).getByTestId('navigation-glass', { includeHiddenElements: true });
+        expect(Object.is(glass.props.blurTarget?.current, initial)).toBe(true);
+      }
     }
   });
 
@@ -1618,11 +1520,7 @@ describe('Feed loading', () => {
   });
 
   it('resets the stable list before and after changing the Feed filter', async () => {
-    const frameCallbacks: ((time: number) => void)[] = [];
-    jest.spyOn(global, 'requestAnimationFrame').mockImplementation((callback) => {
-      frameCallbacks.push(callback);
-      return frameCallbacks.length;
-    });
+    const frames = captureAnimationFrames();
     const onFilterChange = jest.fn<(filter: SourceFeedFilter) => void>();
     mockFlashListMountCount = 0;
     const view = await render(<FeedSortHarness onFilterChange={onFilterChange} />);
@@ -1645,17 +1543,13 @@ describe('Feed loading', () => {
     expect(view.getByTestId('mock-feed-first-visible')).toBeTruthy();
     expect(mockFlashListMountCount).toBe(mountsBeforeFilterChange);
 
-    await act(async () => frameCallbacks.splice(0).forEach((callback) => callback(0)));
+    await frames.flushAll();
 
     expect(mockFlashListScrollToOffset).toHaveBeenCalledTimes(2);
   });
 
   it('resets stable lists for reading and category selections', async () => {
-    const frameCallbacks: ((time: number) => void)[] = [];
-    jest.spyOn(global, 'requestAnimationFrame').mockImplementation((callback) => {
-      frameCallbacks.push(callback);
-      return frameCallbacks.length;
-    });
+    const frames = captureAnimationFrames();
     mockFlashListMountCount = 0;
     const view = await render(<FeedFilterHarness />);
     const scrollAway = async (testID: string) => {
@@ -1664,34 +1558,24 @@ describe('Feed loading', () => {
       });
       expect(view.queryByTestId('mock-feed-first-visible')).toBeNull();
     };
+    const expectStableReset = async (trigger: () => Promise<unknown>) => {
+      const mountsBeforeSelection = mockFlashListMountCount;
+      mockFlashListScrollToOffset.mockClear();
+      await trigger();
+      expect(mockFlashListScrollToOffset).toHaveBeenCalledTimes(1);
+      expect(mockFlashListMountCount).toBe(mountsBeforeSelection);
+      expect(view.getByTestId('mock-feed-first-visible')).toBeTruthy();
+      await frames.flushAll();
+      expect(mockFlashListScrollToOffset).toHaveBeenCalledTimes(2);
+    };
 
     await scrollAway('feed-outcome-data-all-default');
-    let mountsBeforeSelection = mockFlashListMountCount;
-    mockFlashListScrollToOffset.mockClear();
-
-    await fireEvent.press(view.getByText('未读'));
-
-    expect(mockFlashListScrollToOffset).toHaveBeenCalledTimes(1);
-    expect(mockFlashListMountCount).toBe(mountsBeforeSelection);
-    expect(view.getByTestId('mock-feed-first-visible')).toBeTruthy();
-    await act(async () => frameCallbacks.splice(0).forEach((callback) => callback(0)));
-    expect(mockFlashListScrollToOffset).toHaveBeenCalledTimes(2);
+    await expectStableReset(() => fireEvent.press(view.getByText('未读')));
 
     await fireEvent.press(view.getByTestId('feed-source-v2ex'));
-    while (frameCallbacks.length > 0) {
-      await act(async () => frameCallbacks.shift()?.(16));
-    }
+    await frames.drain();
     await scrollAway('feed-outcome-data-v2ex-all');
-    mountsBeforeSelection = mockFlashListMountCount;
-    mockFlashListScrollToOffset.mockClear();
-
-    await fireEvent.press(view.getByLabelText('问与答'));
-
-    expect(mockFlashListScrollToOffset).toHaveBeenCalledTimes(1);
-    expect(mockFlashListMountCount).toBe(mountsBeforeSelection);
-    expect(view.getByTestId('mock-feed-first-visible')).toBeTruthy();
-    await act(async () => frameCallbacks.splice(0).forEach((callback) => callback(0)));
-    expect(mockFlashListScrollToOffset).toHaveBeenCalledTimes(2);
+    await expectStableReset(() => fireEvent.press(view.getByLabelText('问与答')));
   });
 
   it('requests each next page once and unlocks only after the page advances', async () => {
@@ -1708,8 +1592,7 @@ describe('Feed loading', () => {
       })
     );
 
-    await fireEvent.press(view.getByText('加载第 2 页'));
-    await fireEvent.press(view.getByText('加载第 2 页'));
+    await pressTexts(view, '加载第 2 页', '加载第 2 页');
     expect(onLoadMore).toHaveBeenCalledTimes(1);
 
     await view.rerender(
@@ -1743,20 +1626,10 @@ describe('Feed loading', () => {
     async (outcome) => {
       appQueryClient.clear();
       const fetcher = jest.fn(async () => Response.json({ topic_list: { topics: [] } }));
-      const gateway = createReadGateway({
-        fetcher,
-        anonymousFetcher: fetcher,
-        getEnabledSources: () => ['linuxdo'],
-        nodeSeekUserAgent: () => 'test',
-        readSessionRuntimeSnapshot: (source) => ({
-          source,
-          sourceEnabled: true,
-          authenticated: true,
-          authSurfaceOpen: false,
-          identityKey: `${source}:7`,
-          identityTrust: 'confirmed',
-          sessionEpoch: 0
-        })
+      const gateway = createTestFeedGateway(fetcher, {
+        authenticated: true,
+        userAgent: 'test',
+        includeLinuxDoUserAgent: false
       });
       const page = Promise.withResolvers<Awaited<ReturnType<ReadGateway['getFeed']>>>();
       const secondPage = {
@@ -1775,11 +1648,7 @@ describe('Feed loading', () => {
           hasMore: false,
           nextPage: null
         });
-      const view = await render(
-        <QueryTestWrapper>
-          <ControllerFeed gateway={gateway} />
-        </QueryTestWrapper>
-      );
+      const view = await renderControllerFeed({ gateway });
       const notifications: (() => void)[] = [];
       const nearEndEvent = scrollEvent(900, 1800);
       try {
@@ -1918,26 +1787,20 @@ describe('Feed loading', () => {
     await fireEvent.press(view.getByTestId('feed-source-linuxdo'));
     await fireEvent.press(view.getByLabelText('列表筛选'));
     expect(view.getByText('新')).toBeTruthy();
-    expect(view.getByLabelText('所有')).toBeTruthy();
-    expect(view.getByLabelText('话题')).toBeTruthy();
-    expect(view.getByLabelText('回复')).toBeTruthy();
+    expectLabels(view, '所有', '话题', '回复');
     await fireEvent.press(view.getByLabelText('所有'));
     expect(view.getByText('新·所有')).toBeTruthy();
-    await fireEvent.press(view.getByLabelText('列表筛选'));
-    await fireEvent.press(view.getByLabelText('热门'));
-    await fireEvent.press(view.getByLabelText('开发调优'));
+    await pressLabels(view, '列表筛选', '热门', '开发调优');
     expect(view.getByLabelText('列表筛选')).toBeTruthy();
     expect(view.getByText('热门')).toBeTruthy();
 
     await fireEvent.press(view.getByTestId('feed-source-nodeseek'));
-    await fireEvent.press(view.getByLabelText('列表筛选'));
-    await fireEvent.press(view.getByLabelText('新评论'));
+    await pressLabels(view, '列表筛选', '新评论');
     expect(view.getByText('新评论')).toBeTruthy();
     await fireEvent.press(view.getByLabelText('日常'));
     expect(view.getByLabelText('列表筛选')).toBeTruthy();
     expect(view.getByText('新评论')).toBeTruthy();
-    await fireEvent.press(view.getByLabelText('列表筛选'));
-    await fireEvent.press(view.getByLabelText('新帖子'));
+    await pressLabels(view, '列表筛选', '新帖子');
     expect(view.getByText('新帖子')).toBeTruthy();
 
     await fireEvent.press(view.getByTestId('feed-source-yaohuo'));
@@ -1994,27 +1857,8 @@ describe('Feed loading', () => {
         }
       });
     });
-    const gateway = createReadGateway({
-      fetcher,
-      anonymousFetcher: fetcher,
-      getEnabledSources: () => ['linuxdo'],
-      linuxDoUserAgent: () => 'saved',
-      nodeSeekUserAgent: () => 'saved',
-      readSessionRuntimeSnapshot: (source) => ({
-        source,
-        sourceEnabled: true,
-        authenticated: false,
-        authSurfaceOpen: false,
-        identityKey: `${source}:anonymous`,
-        identityTrust: 'none',
-        sessionEpoch: 0
-      })
-    });
-    const view = await render(
-      <QueryTestWrapper>
-        <ControllerFeed gateway={gateway} />
-      </QueryTestWrapper>
-    );
+    const gateway = createTestFeedGateway(fetcher, { identityTrust: 'none' });
+    const view = await renderControllerFeed({ gateway });
     try {
       await waitFor(() => expect(view.getByText('主题 1')).toBeTruthy());
       await fireEvent.press(view.getByTestId('feed-source-linuxdo'));
@@ -2072,27 +1916,8 @@ describe('Feed loading', () => {
       }
       return new Response(makeListHtml(`全部(${sort})`, 1));
     });
-    const gateway = createReadGateway({
-      fetcher,
-      anonymousFetcher: fetcher,
-      getEnabledSources: () => ['nodeseek'],
-      linuxDoUserAgent: () => 'saved',
-      nodeSeekUserAgent: () => 'saved',
-      readSessionRuntimeSnapshot: (source) => ({
-        source,
-        sourceEnabled: true,
-        authenticated: false,
-        authSurfaceOpen: false,
-        identityKey: `${source}:anonymous`,
-        identityTrust: 'none',
-        sessionEpoch: 0
-      })
-    });
-    const view = await render(
-      <QueryTestWrapper>
-        <ControllerFeed enabledSources={['nodeseek']} gateway={gateway} />
-      </QueryTestWrapper>
-    );
+    const gateway = createTestFeedGateway(fetcher, { enabledSources: ['nodeseek'], identityTrust: 'none' });
+    const view = await renderControllerFeed({ enabledSources: ['nodeseek'], gateway });
     try {
       await waitFor(() => expect(view.getByText('全部(postTime) 第1页')).toBeTruthy());
       await fireEvent.press(view.getByTestId('feed-source-nodeseek'));
@@ -2105,8 +1930,7 @@ describe('Feed loading', () => {
       expect(view.getByText('新评论')).toBeTruthy();
 
       requestedUrls.length = 0;
-      await fireEvent.press(view.getByLabelText('列表筛选'));
-      await fireEvent.press(view.getByLabelText('新帖子'));
+      await pressLabels(view, '列表筛选', '新帖子');
       await waitFor(() => expect(view.getByText('日常(postTime) 第1页')).toBeTruthy());
       expect(requestedUrls).toEqual(['https://www.nodeseek.com/categories/daily?sortBy=postTime']);
       expect(view.getByText('新帖子')).toBeTruthy();

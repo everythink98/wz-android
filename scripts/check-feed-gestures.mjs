@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { androidGestureCommands, prepareDeviceEvidence } from './agent-device-runtime.mjs';
+import {
+  adbForSerial,
+  feedSecondaryRectForSource,
+  selectFeedSourceAtTop,
+  selectedFeedSourceNode
+} from './feed-gesture-helpers.mjs';
 import { compileTouchTrace, touchTraceTimes } from './touch-trace.mjs';
 
 const serial = process.env.ANDROID_SERIAL;
@@ -13,25 +18,19 @@ const source = process.argv[3] || 'v2ex';
 assert(serial && sdk && evidence, 'Set ANDROID_SERIAL, ANDROID_HOME and pass an ignored evidence directory.');
 assert(['v2ex', 'yaohuo', 'nodeseek', 'linuxdo'].includes(source), 'Select a supported, readable source.');
 prepareDeviceEvidence(evidence);
-const adb = (...args) => execFileSync('adb', ['-s', serial, ...args]);
+const adb = adbForSerial(serial);
 const { run: device, snapshot } = androidGestureCommands(serial);
-const selected = (nodes) =>
-  nodes.find((node) => node.identifier?.startsWith('feed-source-') && node.label?.includes('已选择'));
+const selected = selectedFeedSourceNode;
 const bounds = (nodes) => {
   const tab = selected(nodes);
   assert(tab, 'Feed must stay visible; a verification page is not a gesture verdict.');
-  return nodes.find((node) => node.identifier === tab.identifier.replace('feed-source-', 'feed-secondary-'))?.rect;
+  return feedSecondaryRectForSource(nodes, tab.identifier);
 };
 compileTouchTrace(sdk, evidence);
 const remote = `/data/local/tmp/wz-feed-gestures-${Date.now()}.jar`;
 adb('push', path.join(evidence, 'touch.jar'), remote);
 const results = [];
-function selectSourceAtTop() {
-  // Switching through All resets the list position without using the floating action.
-  device('press', 'id="feed-source-all"');
-  device('press', `id="feed-source-${source}"`);
-  device('wait', 'id="feed-topic-first"', '60000');
-}
+const selectSourceAtTop = () => selectFeedSourceAtTop(device, source);
 
 try {
   selectSourceAtTop();

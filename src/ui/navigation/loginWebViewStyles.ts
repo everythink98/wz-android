@@ -1,97 +1,63 @@
 import { StyleSheet } from 'react-native';
+import { bottomDivider, fillSpace, row, topDivider } from '@/ui/theme/layout';
 import {
-  alphaColor,
-  readerRadii,
   type ReaderStyleSettings,
   type ReaderTheme,
-  createUiTypography
+  alphaColor,
+  createUiTypography,
+  readerRadii
 } from '@/ui/theme/tokens';
+
+export const hiddenWebView = { display: 'none' } as const;
 
 export function createLoginWebViewStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
   const ui = createUiTypography(settings);
+  const surface = { backgroundColor: theme.surface };
+  const callout = { borderRadius: readerRadii.control, borderWidth: StyleSheet.hairlineWidth };
   return StyleSheet.create({
-    loginWebViewModal: {
-      flex: 1,
-      backgroundColor: theme.surface
-    },
-    loginWebViewChrome: {
-      zIndex: 1,
-      backgroundColor: theme.surface,
-      borderBottomColor: theme.line,
-      borderBottomWidth: StyleSheet.hairlineWidth
-    },
+    loginWebViewModal: { ...surface, flex: 1 },
+    loginWebViewChrome: { ...surface, zIndex: 1, ...bottomDivider(theme) },
     loginWebViewHeader: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      gap: 8,
-      justifyContent: 'space-between',
+      ...surface,
+      ...row(8, 'space-between'),
       minHeight: 64,
       paddingLeft: 20,
       paddingRight: 8,
-      paddingVertical: 8,
-      backgroundColor: theme.surface
+      paddingVertical: 8
     },
-    loginWebViewHeaderWithBack: {
-      paddingLeft: 8
-    },
+    loginWebViewHeaderWithBack: { paddingLeft: 8 },
     loginWebViewTitle: ui.weightedText('600', theme.ink, 17),
-    loginWebViewTitleBlock: {
-      flex: 1,
-      gap: 3,
-      paddingVertical: 2
-    },
+    loginWebViewTitleBlock: { flex: 1, gap: 3, paddingVertical: 2 },
     loginWebViewSubtitle: ui.text(theme.muted, 12, 18),
-    loginWebViewToolbar: {
-      flexGrow: 0,
-      flexShrink: 0,
-      backgroundColor: theme.surface
-    },
-    toolbarContent: {
-      paddingHorizontal: 14,
-      paddingBottom: 8
-    },
-    loginWebViewBody: {
-      flex: 1,
-      backgroundColor: theme.surface
-    },
+    loginWebViewToolbar: { ...surface, flexGrow: 0, flexShrink: 0 },
+    toolbarContent: { paddingHorizontal: 14, paddingBottom: 8 },
+    loginWebViewBody: { ...surface, flex: 1 },
     loginWebViewFooter: {
+      ...surface,
       flexShrink: 0,
       paddingHorizontal: 20,
       paddingVertical: 12,
       gap: 12,
-      borderTopColor: theme.line,
-      borderTopWidth: StyleSheet.hairlineWidth,
-      backgroundColor: theme.surface
+      ...topDivider(theme)
     },
-    footerActions: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 12
-    },
-    primaryAction: {
-      flex: 1
-    },
+    footerActions: row(12),
+    primaryAction: fillSpace,
     loading: {
+      ...surface,
+      ...row(8),
+      ...callout,
       position: 'absolute',
       zIndex: 1,
       top: 12,
       left: 20,
       right: 20,
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 8,
-      backgroundColor: theme.surface,
       borderColor: alphaColor(theme.primary, 0.18),
-      borderRadius: readerRadii.control,
-      borderWidth: StyleSheet.hairlineWidth,
       paddingHorizontal: 12,
       paddingVertical: 10
     },
-    loadingText: {
-      ...ui.text(theme.dark ? theme.primary : theme.primaryStrong, 12, 18),
-      flexShrink: 1
-    },
+    loadingText: { ...ui.text(theme.accent, 12, 18), flexShrink: 1 },
     errorBox: {
+      ...callout,
       flexDirection: 'row',
       alignItems: 'flex-start',
       gap: 8,
@@ -99,19 +65,9 @@ export function createLoginWebViewStyles(theme: ReaderTheme, settings: ReaderSty
       marginBottom: 12,
       backgroundColor: alphaColor(theme.danger, theme.dark ? 0.08 : 0.035),
       borderColor: alphaColor(theme.danger, 0.12),
-      borderRadius: readerRadii.control,
-      borderWidth: StyleSheet.hairlineWidth,
       padding: 12
     },
-    errorText: {
-      ...ui.text(theme.danger, 13, 19),
-      flex: 1
-    },
-    actions: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      flexWrap: 'nowrap',
-      gap: 12
-    }
+    errorText: { ...ui.text(theme.danger, 13, 19), flex: 1 },
+    actions: { ...row(12), flexWrap: 'nowrap' }
   });
 }

@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { ScrollView, StyleSheet, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import type { WebView } from 'react-native-webview';
-import { projectTestAccountSessions } from '../../../../helpers/accountSessions';
+import { projectTestAccountSessions, createSiteSessionStates } from '../../../../helpers/accountSessions';
 import { linuxDoConnectHtml } from '../../../../fixtures/linuxDoConnectEvidence';
 import { sourceCatalog } from '@/domain/forum/sourceCatalog';
 import {
@@ -11,7 +11,6 @@ import {
   reduceCustomLoginState
 } from '@/domain/session/customLoginMachine';
 import type { SessionSite, SiteSessionViewModels } from '@/domain/session/siteSessionState';
-import { createSiteSessionStates } from '@/domain/session/siteSessionState';
 import { createAccountHostStyles } from '@/features/account/accountHostStyles';
 import { CustomLoginFormView } from '@/features/account/components/CustomLoginFormView';
 import { LinuxDoVerifyModal } from '@/features/account/components/LinuxDoVerifyModal';

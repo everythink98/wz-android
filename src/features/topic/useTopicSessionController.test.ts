@@ -5,6 +5,7 @@ import type { Reply, TopicDetail } from '@/domain/forum/models';
 import { prepareReplyContent } from '@/domain/forum/topicContentSplit';
 import type { ReplyEditTarget, ReplyTarget } from './model/types';
 import { filterTopicSessionReplies, transitionReplyComposer } from './useTopicSessionController';
+import { createTestReply } from '../../../tests/helpers/topicFixtures';
 
 const topic: TopicDetail = {
   source: 'linuxdo',
@@ -141,6 +142,19 @@ describe('route-local reply search reuse', () => {
     expect(normalize).toHaveBeenCalledTimes(6);
   });
 
+  it('skips unchanged overflow misses only while narrowing a search', () => {
+    const normalize = vi.spyOn(forumText, 'stripHtml');
+    const cache = createReplySearchCache();
+    const tail = reply('unmatched');
+    const replies = [...Array.from({ length: 4096 }, () => reply('needle')), tail];
+    expect(filterRepliesByQuery(replies, 'miss', cache)).toEqual([]);
+    expect(filterRepliesByQuery(replies, 'missing', cache)).toEqual([]);
+    expect(normalize).toHaveBeenCalledTimes(replies.length);
+    tail.contentHtml = 'missing';
+    expect(filterRepliesByQuery(replies, 'missing', cache)).toEqual([tail]);
+    expect(filterRepliesByQuery(replies, 'needle', cache)).toHaveLength(4096);
+  });
+
   it('evicts the oldest of 4096 entries without promoting cache hits', () => {
     const cache = createReplySearchCache();
     const normalize = vi.spyOn(forumText, 'stripHtml');
@@ -211,9 +225,9 @@ describe('topic local session helpers', () => {
 
   it('filters replies by author, images, and text', () => {
     const replies: Reply[] = [
-      { author: 'alice', contentHtml: '<p>first</p>', createdAt: '', floor: 1 },
-      { author: 'bob', contentHtml: '<p>needle</p><img src="https://img/2.png">', createdAt: '', floor: 2 },
-      { author: 'alice', contentHtml: '<p>third needle</p>', createdAt: '', floor: 3 }
+      createTestReply(1, 'alice', '<p>first</p>'),
+      createTestReply(2, 'bob', '<p>needle</p><img src="https://img/2.png">'),
+      createTestReply(3, 'alice', '<p>third needle</p>')
     ].map((reply) => prepareReplyContent({ ...reply, authorId: reply.author }, 'linuxdo'));
     const filter = (replyFilter: 'all' | 'author' | 'images', commentQuery = '') =>
       filterTopicSessionReplies({

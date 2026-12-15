@@ -4,14 +4,15 @@ import { renderHook } from '@testing-library/react-native';
 import { useLayoutEffect } from 'react';
 import { AppState, NativeModules, StyleSheet } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { act, fireEvent, render, waitFor } from '../render';
-import { actResolveAndWait } from '../../helpers/actAndWait';
+import { pressLabels, act, fireEvent, render, waitFor } from '../render';
+import { actStart, actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 import appConfig from '../../../app.json';
 import { useAppUpdateRuntime } from '@/platform/update/useAppUpdateRuntime';
 import { MoreUpdatePanel } from '@/features/more/components/MoreUpdatePanel';
 import { type ApkInstaller, type AppUpdateInfo, UPDATE_APK_NAME } from '@/platform/update/appUpdate';
 import { Directory, File, type DownloadProgress, type DownloadTaskOptions } from 'expo-file-system';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
+import { expectCalledOnce, expectNoCalls } from '../checks';
 afterEach(() => setDiagnosticWriter(null));
 
 const mockFiles = new Map<string, number>();
@@ -28,15 +29,9 @@ const mockPlans: Transfer[] = [];
 const mockPause = jest.fn<() => Promise<void>>();
 let mockLastProgress: ((data: DownloadProgress) => void) | undefined;
 
-jest.mock('@react-native-async-storage/async-storage', () => ({
-  getItem: jest.fn(async (key: string) => mockStore.get(key) ?? null),
-  setItem: jest.fn(async (key: string, value: string) => {
-    mockStore.set(key, value);
-  }),
-  removeItem: jest.fn(async (key: string) => {
-    mockStore.delete(key);
-  })
-}));
+jest.mock('@react-native-async-storage/async-storage', () =>
+  require('../storageMock').createMemoryAsyncStorageMock(() => mockStore)
+);
 
 jest.mock('@/platform/update/appUpdate', () => ({
   ...jest.requireActual<typeof import('@/platform/update/appUpdate')>('@/platform/update/appUpdate'),
@@ -212,13 +207,8 @@ describe('recoverable app updates', () => {
       return runtime;
     });
     await waitFor(() => expect(hook.result.current.phase).toBe('idle'));
-    await act(async () => {
-      await hook.result.current.checkAppUpdate();
-    });
-    let download: Promise<void> | undefined;
-    await act(async () => {
-      download = hook.result.current.startAppUpdateDownload();
-    });
+    await actAndWait(() => hook.result.current.checkAppUpdate());
+    const { pending: download } = await actStart(() => hook.result.current.startAppUpdateDownload());
     await waitFor(() => expect(mockLastProgress).toBeDefined());
     try {
       rootCommit.mockClear();
@@ -279,10 +269,7 @@ describe('recoverable app updates', () => {
         hook = await readyHook();
         expect(hook.result.current.artifact).toMatchObject({ kind: 'partial', downloadedBytes: round + 1 });
       } finally {
-        await act(async () => {
-          pending.resolve(null);
-          await Promise.all(downloads);
-        });
+        await actResolveAndWait(pending, () => Promise.all(downloads), null);
       }
     }
     await act(() => hook.result.current.resumeAppUpdateDownload());
@@ -337,8 +324,7 @@ describe('recoverable app updates', () => {
     mockNetwork.mockRejectedValue(new Error('offline'));
     const hook = await readyHook();
     await act(() => hook.result.current.installAppUpdate());
-    expect(mockCheck).not.toHaveBeenCalled();
-    expect(mockNetwork).not.toHaveBeenCalled();
+    expectNoCalls({ mockCheck, mockNetwork });
     expect(mockReceivedOffsets).toEqual([]);
     expect(mockOpen).toHaveBeenCalledTimes(1);
   });
@@ -383,8 +369,7 @@ describe('recoverable app updates', () => {
     await waitFor(() => expect(view.getByLabelText('下载并安装').props.accessibilityState.disabled).toBe(false));
     expect(view.queryByLabelText('安装')).toBeNull();
     expect(mockFiles.has(apk)).toBe(false);
-    expect(mockOpen).not.toHaveBeenCalled();
-    expect(mockNetwork).not.toHaveBeenCalled();
+    expectNoCalls({ mockOpen, mockNetwork });
   });
 
   it('recovers a finished partial file even if the process ended before rename', async () => {
@@ -430,14 +415,11 @@ describe('recoverable app updates', () => {
       expect(mockReceivedOffsets).toEqual([]);
       await actResolveAndWait(prepared, () => download);
       expect(mockReceivedOffsets).toEqual([]);
-      expect(mockTaskFactory).not.toHaveBeenCalled();
-      expect(mockPause).not.toHaveBeenCalled();
-      expect(mockOpen).not.toHaveBeenCalled();
+      expectNoCalls({ mockTaskFactory, mockPause, mockOpen });
       expect(hook.result.current.artifact).toMatchObject({ kind: 'partial', downloadedBytes: 0 });
       await act(() => hook.result.current.resumeAppUpdateDownload());
       expect(mockReceivedOffsets).toEqual([0]);
-      expect(mockTaskFactory).toHaveBeenCalledTimes(1);
-      expect(mockOpen).toHaveBeenCalledTimes(1);
+      expectCalledOnce({ mockTaskFactory, mockOpen });
     } finally {
       await actResolveAndWait(prepared, () => download);
       await hook.unmount();
@@ -457,10 +439,7 @@ describe('recoverable app updates', () => {
     });
     const hook = await readyHook();
     await act(() => hook.result.current.checkAppUpdate());
-    let download!: Promise<void>;
-    await act(async () => {
-      download = hook.result.current.startAppUpdateDownload();
-    });
+    const { pending: download } = await actStart(() => hook.result.current.startAppUpdateDownload());
     await waitFor(() => expect(mockReceivedOffsets).toEqual([0]));
     const oldProgress = mockLastProgress!;
     await act(() => hook.result.current.pauseAppUpdateDownload());
@@ -590,25 +569,21 @@ describe('recoverable app updates', () => {
       mockFiles.set(oldFile, 100);
       mockCheck.mockResolvedValue(update(2));
       const hook = await readyHook();
-      try {
-        await act(() => hook.result.current.checkAppUpdate());
-        if (stage === 'inspection') {
-          mockFiles.set(target(update(2), true), 100);
-          jest.mocked(NativeModules.ApkInstallerModule.inspectApk).mockRejectedValueOnce(new Error('磁盘读取失败'));
-        } else {
-          jest.mocked(AsyncStorage.setItem).mockRejectedValueOnce(new Error('无法保存更新记录'));
-        }
-        await act(() => hook.result.current.startAppUpdateDownload());
-        expect(hook.result.current.artifact).toMatchObject({ kind: 'verified', update: update() });
-        expect(mockFiles.has(oldFile)).toBe(true);
-        expect(JSON.parse(mockStore.get('app-update-download')!)).toMatchObject({ update: update() });
-        expect(hook.result.current.appUpdateMessage).toContain('安装包已保留');
-        expect(mockTaskFactory).not.toHaveBeenCalled();
-        await act(() => hook.result.current.installAppUpdate());
-        expect(mockOpen).toHaveBeenCalledWith(oldFile);
-      } finally {
-        await hook.unmount();
+      await act(() => hook.result.current.checkAppUpdate());
+      if (stage === 'inspection') {
+        mockFiles.set(target(update(2), true), 100);
+        jest.mocked(NativeModules.ApkInstallerModule.inspectApk).mockRejectedValueOnce(new Error('磁盘读取失败'));
+      } else {
+        jest.mocked(AsyncStorage.setItem).mockRejectedValueOnce(new Error('无法保存更新记录'));
       }
+      await act(() => hook.result.current.startAppUpdateDownload());
+      expect(hook.result.current.artifact).toMatchObject({ kind: 'verified', update: update() });
+      expect(mockFiles.has(oldFile)).toBe(true);
+      expect(JSON.parse(mockStore.get('app-update-download')!)).toMatchObject({ update: update() });
+      expect(hook.result.current.appUpdateMessage).toContain('安装包已保留');
+      expect(mockTaskFactory).not.toHaveBeenCalled();
+      await act(() => hook.result.current.installAppUpdate());
+      expect(mockOpen).toHaveBeenCalledWith(oldFile);
     }
   );
 
@@ -639,10 +614,7 @@ describe('recoverable app updates', () => {
       });
       await waitFor(() => expect(inspect).toHaveBeenCalledWith(target(update(), true)));
       AppState.currentState = 'background';
-      await act(async () => {
-        inspected.resolve(update());
-        await download;
-      });
+      await actResolveAndWait(inspected, () => download, update());
       expect(mockOpen).not.toHaveBeenCalled();
       expect(hook.result.current.artifact).toMatchObject({ kind: 'verified', bytes: 100 });
       AppState.currentState = 'active';
@@ -792,10 +764,7 @@ describe('recoverable app updates', () => {
     });
     const first = await readyHook();
     await act(() => first.result.current.checkAppUpdate());
-    let download!: Promise<void>;
-    await act(async () => {
-      download = first.result.current.startAppUpdateDownload();
-    });
+    const { pending: download } = await actStart(() => first.result.current.startAppUpdateDownload());
     await waitFor(() => expect(mockReceivedOffsets).toEqual([0]));
     await first.unmount();
     const next = await renderHook(() => useAppUpdateRuntime(options));
@@ -886,10 +855,7 @@ describe('recoverable app updates', () => {
       sha256: '0'.repeat(64)
     });
     const hook = await readyHook();
-    let transfer!: Promise<void>;
-    await act(async () => {
-      transfer = hook.result.current.resumeAppUpdateDownload();
-    });
+    const { pending: transfer } = await actStart(() => hook.result.current.resumeAppUpdateDownload());
     await waitFor(() => expect(mockReceivedOffsets).toEqual([40]));
     await act(() => hook.result.current.pauseAppUpdateDownload());
     await actResolveAndWait(completed, () => transfer, {});
@@ -979,13 +945,10 @@ describe('recoverable app updates', () => {
       await hook.result.current.startAppUpdateDownload();
     });
     expect(mockReceivedOffsets).toEqual([]);
-    await act(async () => {
-      check.resolve(update());
-      await activeCheck;
-    });
-    await act(async () => {
-      await Promise.all([hook.result.current.startAppUpdateDownload(), hook.result.current.startAppUpdateDownload()]);
-    });
+    await actResolveAndWait(check, () => activeCheck, update());
+    await actAndWait(() =>
+      Promise.all([hook.result.current.startAppUpdateDownload(), hook.result.current.startAppUpdateDownload()])
+    );
     expect(mockReceivedOffsets).toEqual([0]);
   });
 
@@ -1101,8 +1064,7 @@ describe('recoverable app updates', () => {
     });
     const view = await render(<RuntimePanel />);
     await waitFor(() => expect(view.getByLabelText('检查更新')).toBeEnabled());
-    await fireEvent.press(view.getByLabelText('检查更新'));
-    await fireEvent.press(view.getByLabelText('下载并安装'));
+    await pressLabels(view, '检查更新', '下载并安装');
     await waitFor(() => expect(view.getByText(/HTTP 404/)).toBeTruthy());
     const replacement = { ...update(), sha256: 'c'.repeat(64) };
     mockCheck.mockResolvedValueOnce(replacement);
@@ -1144,8 +1106,7 @@ describe('recoverable app updates', () => {
     });
     const view = await render(<RuntimePanel />);
     await waitFor(() => expect(view.getByLabelText('检查更新').props.accessibilityState.disabled).toBe(false));
-    await fireEvent.press(view.getByLabelText('检查更新'));
-    await fireEvent.press(view.getByLabelText('下载并安装'));
+    await pressLabels(view, '检查更新', '下载并安装');
     await waitFor(() => expect(view.getByText('40%')).toBeTruthy());
     await view.rerender(<RuntimePanel visible={false} />);
     expect(mockPause).not.toHaveBeenCalled();
@@ -1196,8 +1157,7 @@ describe('recoverable app updates', () => {
     });
     const view = await render(<RuntimePanel />);
     await waitFor(() => expect(view.getByLabelText('检查更新').props.accessibilityState.disabled).toBe(false));
-    await fireEvent.press(view.getByLabelText('检查更新'));
-    await fireEvent.press(view.getByLabelText('下载并安装'));
+    await pressLabels(view, '检查更新', '下载并安装');
     await waitFor(() => expect(view.getByRole('button', { name: '暂停下载' })).toBeTruthy());
     try {
       const pause = view.getByRole('button', { name: '暂停下载' });

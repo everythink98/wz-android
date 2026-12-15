@@ -30,6 +30,7 @@ vi.mock('@/platform/storage/credentialVault', () => ({
 import { LOGIN_FORM_ADAPTERS } from '@/domain/session/loginFormAdapters';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { useAccountCredentialController } from './useAccountCredentialController';
+import { webViewMessage } from '../../../tests/helpers/nativeEvents';
 
 function createController(overrides: Partial<Parameters<typeof useAccountCredentialController>[0]> = {}) {
   const notify = vi.fn();
@@ -94,18 +95,16 @@ describe('account credential controller ownership', () => {
 
     controller.finishCredentialFillForLoginFailure('nodeseek', 1, 'timeout');
     const handled = controller.handleCredentialLoginFormMessage(
-      {
-        nativeEvent: {
-          data: JSON.stringify({
-            type: 'login-form-probe',
-            site: 'nodeseek',
-            attempt: 1,
-            ok: true,
-            url: LOGIN_FORM_ADAPTERS.nodeseek.loginUrl
-          }),
+      webViewMessage(
+        {
+          type: 'login-form-probe',
+          site: 'nodeseek',
+          attempt: 1,
+          ok: true,
           url: LOGIN_FORM_ADAPTERS.nodeseek.loginUrl
-        }
-      } as never,
+        },
+        LOGIN_FORM_ADAPTERS.nodeseek.loginUrl
+      ) as never,
       () => ({ injectJavaScript: vi.fn() })
     );
     await Promise.resolve();
@@ -138,18 +137,16 @@ describe('account credential controller ownership', () => {
     controller.openAccountLogin('nodeseek', true);
 
     controller.handleCredentialLoginFormMessage(
-      {
-        nativeEvent: {
-          data: JSON.stringify({
-            type: 'login-form-probe',
-            site: 'nodeseek',
-            attempt: 1,
-            ok: true,
-            url: LOGIN_FORM_ADAPTERS.nodeseek.loginUrl
-          }),
+      webViewMessage(
+        {
+          type: 'login-form-probe',
+          site: 'nodeseek',
+          attempt: 1,
+          ok: true,
           url: LOGIN_FORM_ADAPTERS.nodeseek.loginUrl
-        }
-      } as never,
+        },
+        LOGIN_FORM_ADAPTERS.nodeseek.loginUrl
+      ) as never,
       () => ({ injectJavaScript: vi.fn() })
     );
     await Promise.resolve();

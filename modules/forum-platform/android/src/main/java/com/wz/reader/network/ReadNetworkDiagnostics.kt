@@ -49,7 +49,10 @@ internal object ReadNetworkDiagnostics {
     }
     Log.i(
       NETWORK_PROXY_LOG_TAG,
-      "read-network " + fields.entries.joinToString(" ") { entry -> entry.key + "=" + entry.value }
+      buildString(128) {
+        append("read-network")
+        for ((key, value) in fields) append(' ').append(key).append('=').append(value)
+      }
     )
   }
 
@@ -63,9 +66,15 @@ internal enum class ImageRequestPurpose { SVG_PROBE, IMAGE_SAVE }
 
 internal data class RequestDiagnosticTag(val appSessionId: String, val traceId: String, val requestId: String) {
   fun fields(): Map<String, Any> = mapOf("appSessionId" to appSessionId, "traceId" to traceId, "requestId" to requestId)
+
+  fun putFields(target: MutableMap<String, Any>) {
+    target["appSessionId"] = appSessionId
+    target["traceId"] = traceId
+    target["requestId"] = requestId
+  }
 }
 
-private object DiagnosticIds {
+internal object DiagnosticIds {
   val session = Regex("session-[a-z0-9]{1,16}-[a-z0-9]{1,16}")
   val trace = Regex("trace-[1-9][0-9]{0,9}")
   val request = Regex("request-[1-9][0-9]{0,9}")
@@ -87,14 +96,23 @@ internal class RequestDiagnosticInterceptor : Interceptor {
     val source = readNetworkDiagnosticSource(request)
     val imageTag = request.tag(ImageDiagnosticTag::class.java)
     if (source != null || requestTag != null || imageTag != null) {
-      ReadNetworkDiagnostics.record(linkedMapOf<String, Any>(
-        "operation" to "request", "phase" to "request-config",
-        "source" to (source ?: "anonymous"), "callId" to opaqueNetworkIdentity(chain.call()),
-        "connectTimeoutMs" to chain.connectTimeoutMillis(), "readTimeoutMs" to chain.readTimeoutMillis(),
-        "writeTimeoutMs" to chain.writeTimeoutMillis(),
-        "callTimeoutMs" to TimeUnit.NANOSECONDS.toMillis(chain.call().timeout().timeoutNanos())
-      ).apply { requestTag?.let { putAll(it.fields()) }; imageTag?.let { putAll(it.fields()) } })
+      val fields = LinkedHashMap<String, Any>(16).apply {
+        put("operation", "request"); put("phase", "request-config")
+        put("source", source ?: "anonymous"); put("callId", opaqueNetworkIdentity(chain.call()))
+        put("connectTimeoutMs", chain.connectTimeoutMillis()); put("readTimeoutMs", chain.readTimeoutMillis())
+        put("writeTimeoutMs", chain.writeTimeoutMillis())
+        put("callTimeoutMs", TimeUnit.NANOSECONDS.toMillis(chain.call().timeout().timeoutNanos()))
+        requestTag?.putFields(this)
+        imageTag?.putFields(this)
+      }
+      ReadNetworkDiagnostics.record(fields)
     }
+    if (
+      requestTag == null &&
+      request.header("X-WZ-Diagnostic-Session") == null &&
+      request.header("X-WZ-Diagnostic-Trace") == null &&
+      request.header("X-WZ-Diagnostic-Request") == null
+    ) return chain.proceed(request)
     return chain.proceed(request.newBuilder()
       .removeHeader("X-WZ-Diagnostic-Session")
       .removeHeader("X-WZ-Diagnostic-Trace")
@@ -104,21 +122,49 @@ internal class RequestDiagnosticInterceptor : Interceptor {
   }
 }
 
-private fun socketFailureFields(error: IOException): Map<String, Any> {
-  val causes = generateSequence<Throwable>(error) { it.cause }.take(8).toList()
-  val errno = causes.filterIsInstance<ErrnoException>().firstOrNull()?.let { cause ->
-    when (cause.errno) {
-      OsConstants.ECONNRESET -> "ECONNRESET"
-      OsConstants.ECONNABORTED -> "ECONNABORTED"
-      OsConstants.EBADF -> "EBADF"
-      OsConstants.ENOTCONN -> "ENOTCONN"
-      OsConstants.ECONNREFUSED -> "ECONNREFUSED"
-      OsConstants.ENETUNREACH -> "ENETUNREACH"
-      OsConstants.EHOSTUNREACH -> "EHOSTUNREACH"
-      OsConstants.ETIMEDOUT -> "ETIMEDOUT"
-      OsConstants.EPIPE -> "EPIPE"
-      else -> "other"
+private fun putSocketFailureFields(error: IOException, target: MutableMap<String, Any>) {
+  var errno: String? = null
+  var fallbackFailure: String? = null
+  var cause: Throwable? = error
+  var depth = 0
+  while (cause != null && depth < 8) {
+    if (errno == null && cause is ErrnoException) {
+      errno = when (cause.errno) {
+        OsConstants.ECONNRESET -> "ECONNRESET"
+        OsConstants.ECONNABORTED -> "ECONNABORTED"
+        OsConstants.EBADF -> "EBADF"
+        OsConstants.ENOTCONN -> "ENOTCONN"
+        OsConstants.ECONNREFUSED -> "ECONNREFUSED"
+        OsConstants.ENETUNREACH -> "ENETUNREACH"
+        OsConstants.EHOSTUNREACH -> "EHOSTUNREACH"
+        OsConstants.ETIMEDOUT -> "ETIMEDOUT"
+        OsConstants.EPIPE -> "EPIPE"
+        else -> "other"
+      }
+      break
     }
+    if (fallbackFailure == null) {
+      fallbackFailure = when (cause) {
+        is SocketTimeoutException -> "timeout"
+        is SocketException -> {
+          // Inspect only fixed system phrases; never retain an exception's free text.
+          val message = cause.message.orEmpty().lowercase(Locale.US)
+          when {
+            message.contains("connection reset") || message.contains("econnreset") -> "reset"
+            message.contains("connection abort") || message.contains("econnaborted") -> "aborted"
+            message.contains("socket closed") || message.contains("socket is closed") || message.contains("ebadf") || message.contains("enotconn") -> "closed"
+            message.contains("connection refused") || message.contains("econnrefused") -> "refused"
+            message.contains("network is unreachable") || message.contains("no route to host") || message.contains("enetunreach") || message.contains("ehostunreach") -> "unreachable"
+            message.contains("timed out") || message.contains("etimedout") -> "timeout"
+            message.contains("broken pipe") || message.contains("epipe") -> "broken_pipe"
+            else -> null
+          }
+        }
+        else -> null
+      }
+    }
+    cause = cause.cause
+    depth += 1
   }
   val failure = when (errno) {
     "ECONNRESET" -> "reset"
@@ -129,35 +175,22 @@ private fun socketFailureFields(error: IOException): Map<String, Any> {
     "ETIMEDOUT" -> "timeout"
     "EPIPE" -> "broken_pipe"
     "other" -> "other"
-    else -> causes.firstNotNullOfOrNull { cause ->
-      if (cause is SocketTimeoutException) "timeout"
-      else if (cause is SocketException) {
-        // Inspect only fixed system phrases; never retain an exception's free text.
-        val message = cause.message.orEmpty().lowercase(Locale.US)
-        when {
-          message.contains("connection reset") || message.contains("econnreset") -> "reset"
-          message.contains("connection abort") || message.contains("econnaborted") -> "aborted"
-          message.contains("socket closed") || message.contains("socket is closed") || message.contains("ebadf") || message.contains("enotconn") -> "closed"
-          message.contains("connection refused") || message.contains("econnrefused") -> "refused"
-          message.contains("network is unreachable") || message.contains("no route to host") || message.contains("enetunreach") || message.contains("ehostunreach") -> "unreachable"
-          message.contains("timed out") || message.contains("etimedout") -> "timeout"
-          message.contains("broken pipe") || message.contains("epipe") -> "broken_pipe"
-          else -> null
-        }
-      } else null
-    } ?: "other"
+    else -> fallbackFailure ?: "other"
   }
-  return buildMap { put("socketFailure", failure); errno?.let { put("socketErrno", it) } }
+  target["socketFailure"] = failure
+  if (errno != null) target["socketErrno"] = errno
 }
 
 internal data class ImageDiagnosticTag(
   val traceId: String?, val mediaRef: String?, val sessionId: String?, val consumer: String
 ) {
-  fun fields(): Map<String, Any> = buildMap {
-    put("imageConsumer", consumer)
-    traceId?.let { put("imageTraceId", it) }
-    mediaRef?.let { put("mediaRef", it) }
-    sessionId?.let { put("imageSessionId", it) }
+  fun fields(): Map<String, Any> = LinkedHashMap<String, Any>(4).also(::putFields)
+
+  fun putFields(target: MutableMap<String, Any>) {
+    target["imageConsumer"] = consumer
+    traceId?.let { target["imageTraceId"] = it }
+    mediaRef?.let { target["mediaRef"] = it }
+    sessionId?.let { target["imageSessionId"] = it }
   }
 }
 
@@ -198,17 +231,9 @@ internal fun imageNetworkFailure(error: Throwable, canceled: Boolean = false): S
 private fun readNetworkDiagnosticSource(request: Request): String? {
   val tagged = request.header(FORUM_MEDIA_SOURCE_HEADER)
     ?: request.tag(ForumMediaRequestTag::class.java)?.source
-  if (tagged == "nodeseek" || tagged == "linuxdo" || tagged == "yaohuo" || tagged == "v2ex") {
-    return tagged
-  }
+  if (tagged == "nodeseek" || tagged == "linuxdo" || tagged == "yaohuo" || tagged == "v2ex") return tagged
   val host = request.url.host.lowercase(Locale.US)
-  return when {
-    host == "nodeseek.com" || host.endsWith(".nodeseek.com") -> "nodeseek"
-    host == "linux.do" || host.endsWith(".linux.do") -> "linuxdo"
-    host == "yaohuo.me" || host.endsWith(".yaohuo.me") -> "yaohuo"
-    host == "v2ex.com" || host.endsWith(".v2ex.com") -> "v2ex"
-    else -> null
-  }
+  return managedCookieSourceForHost(host) ?: if (host == "v2ex.com" || host.endsWith(".v2ex.com")) "v2ex" else null
 }
 
 private fun readNetworkAddressFamily(address: InetAddress?): String = when (address) {
@@ -217,205 +242,154 @@ private fun readNetworkAddressFamily(address: InetAddress?): String = when (addr
   else -> "unknown"
 }
 
-private fun readNetworkAddressFamilies(addresses: List<InetAddress>): String =
-  addresses.map(::readNetworkAddressFamily).distinct().sorted().joinToString(",").ifEmpty { "unknown" }
-
-private open class ForwardingReadNetworkEventListener(
-  private val delegate: EventListener
-) : EventListener() {
-  override fun callStart(call: Call) = delegate.callStart(call)
-  override fun proxySelectStart(call: Call, url: HttpUrl) = delegate.proxySelectStart(call, url)
-  override fun proxySelectEnd(call: Call, url: HttpUrl, proxies: List<Proxy>) =
-    delegate.proxySelectEnd(call, url, proxies)
-  override fun dnsStart(call: Call, domainName: String) = delegate.dnsStart(call, domainName)
-  override fun dnsEnd(call: Call, domainName: String, inetAddressList: List<InetAddress>) =
-    delegate.dnsEnd(call, domainName, inetAddressList)
-  override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) =
-    delegate.connectStart(call, inetSocketAddress, proxy)
-  override fun secureConnectStart(call: Call) = delegate.secureConnectStart(call)
-  override fun secureConnectEnd(call: Call, handshake: Handshake?) = delegate.secureConnectEnd(call, handshake)
-  override fun connectEnd(
-    call: Call,
-    inetSocketAddress: InetSocketAddress,
-    proxy: Proxy,
-    protocol: Protocol?
-  ) = delegate.connectEnd(call, inetSocketAddress, proxy, protocol)
-  override fun connectFailed(
-    call: Call,
-    inetSocketAddress: InetSocketAddress,
-    proxy: Proxy,
-    protocol: Protocol?,
-    ioe: IOException
-  ) = delegate.connectFailed(call, inetSocketAddress, proxy, protocol, ioe)
-  override fun connectionAcquired(call: Call, connection: Connection) = delegate.connectionAcquired(call, connection)
-  override fun connectionReleased(call: Call, connection: Connection) = delegate.connectionReleased(call, connection)
-  override fun requestHeadersStart(call: Call) = delegate.requestHeadersStart(call)
-  override fun requestHeadersEnd(call: Call, request: Request) = delegate.requestHeadersEnd(call, request)
-  override fun requestBodyStart(call: Call) = delegate.requestBodyStart(call)
-  override fun requestBodyEnd(call: Call, byteCount: Long) = delegate.requestBodyEnd(call, byteCount)
-  override fun requestFailed(call: Call, ioe: IOException) = delegate.requestFailed(call, ioe)
-  override fun responseHeadersStart(call: Call) = delegate.responseHeadersStart(call)
-  override fun responseHeadersEnd(call: Call, response: Response) = delegate.responseHeadersEnd(call, response)
-  override fun responseBodyStart(call: Call) = delegate.responseBodyStart(call)
-  override fun responseBodyEnd(call: Call, byteCount: Long) = delegate.responseBodyEnd(call, byteCount)
-  override fun responseFailed(call: Call, ioe: IOException) = delegate.responseFailed(call, ioe)
-  override fun callEnd(call: Call) = delegate.callEnd(call)
-  override fun callFailed(call: Call, ioe: IOException) = delegate.callFailed(call, ioe)
-  override fun canceled(call: Call) = delegate.canceled(call)
-  override fun satisfactionFailure(call: Call, response: Response) = delegate.satisfactionFailure(call, response)
-  override fun cacheHit(call: Call, response: Response) = delegate.cacheHit(call, response)
-  override fun cacheMiss(call: Call) = delegate.cacheMiss(call)
-  override fun cacheConditionalHit(call: Call, cachedResponse: Response) =
-    delegate.cacheConditionalHit(call, cachedResponse)
+private fun readNetworkAddressFamilies(addresses: List<InetAddress>): String {
+  var mask = 0
+  for (address in addresses) {
+    mask = mask or when (address) {
+      is Inet4Address -> 1
+      is Inet6Address -> 2
+      else -> 4
+    }
+  }
+  return when (mask) {
+    1 -> "ipv4"
+    2 -> "ipv6"
+    3 -> "ipv4,ipv6"
+    5 -> "ipv4,unknown"
+    6 -> "ipv6,unknown"
+    7 -> "ipv4,ipv6,unknown"
+    else -> "unknown"
+  }
 }
 
 private class ReadNetworkEventListener(
-  delegate: EventListener,
+  private val delegate: EventListener,
   private val generation: Long,
   private val lane: String,
-  private val clientIdentity: Any,
-  private val connectionPool: ConnectionPool,
+  private val clientId: String,
+  private val poolId: String,
+  private val dispatcherId: String,
   private val dispatcher: Dispatcher,
   private val call: Call,
   private val mediaHealth: MediaConnectionHealth?
-) : ForwardingReadNetworkEventListener(delegate) {
+) : EventListener() {
   private val startedAt = SystemClock.elapsedRealtime()
+  private val callId = opaqueNetworkIdentity(call)
+  private val method = call.request().method
   private val source = readNetworkDiagnosticSource(call.request())
   private val requestTag = requestDiagnosticTag(call.request())
   private var acquiredConnection: Connection? = null
   private var headerWriteTimeout: okio.AsyncTimeout? = null
 
-  private fun record(phase: String, extra: Map<String, Any> = emptyMap()) {
+  private inline fun record(phase: String, populate: MutableMap<String, Any>.() -> Unit = {}) {
     val imageTag = call.request().tag(ImageDiagnosticTag::class.java)
     val safeSource = source
     if (safeSource == null && imageTag == null && requestTag == null) return
-    ReadNetworkDiagnostics.record(
-      linkedMapOf<String, Any>(
-        "operation" to "request",
-        "phase" to phase,
-        "generation" to generation,
-        "source" to (safeSource ?: "anonymous"),
-        "lane" to lane,
-        "method" to call.request().method,
-        "callId" to opaqueNetworkIdentity(call),
-        "clientId" to opaqueNetworkIdentity(clientIdentity),
-        "poolId" to opaqueNetworkIdentity(connectionPool),
-        "dispatcherId" to opaqueNetworkIdentity(dispatcher),
-        "elapsedMs" to (SystemClock.elapsedRealtime() - startedAt),
-        "queuedCount" to dispatcher.queuedCallsCount(),
-        "runningCount" to dispatcher.runningCallsCount()
-      ).apply {
-        requestTag?.let { putAll(it.fields()) }
-        imageTag?.let { putAll(it.fields()) }
-        putAll(extra)
-        if (phase.endsWith("-failed") && call.isCanceled()) put("outcome", "canceled")
-      }
-    )
+    val fields = LinkedHashMap<String, Any>(20).apply {
+      put("operation", "request"); put("phase", phase); put("generation", generation)
+      put("source", safeSource ?: "anonymous"); put("lane", lane); put("method", method)
+      put("callId", callId); put("clientId", clientId); put("poolId", poolId); put("dispatcherId", dispatcherId)
+      put("elapsedMs", SystemClock.elapsedRealtime() - startedAt)
+      put("queuedCount", dispatcher.queuedCallsCount()); put("runningCount", dispatcher.runningCallsCount())
+      requestTag?.putFields(this)
+      imageTag?.putFields(this)
+      populate()
+      if (phase.endsWith("-failed") && call.isCanceled()) put("outcome", "canceled")
+    }
+    ReadNetworkDiagnostics.record(fields)
   }
 
+  override fun proxySelectStart(call: Call, url: HttpUrl) = delegate.proxySelectStart(call, url)
+  override fun proxySelectEnd(call: Call, url: HttpUrl, proxies: List<Proxy>) = delegate.proxySelectEnd(call, url, proxies)
+  override fun requestBodyStart(call: Call) = delegate.requestBodyStart(call)
+  override fun requestBodyEnd(call: Call, byteCount: Long) = delegate.requestBodyEnd(call, byteCount)
+  override fun responseBodyStart(call: Call) = delegate.responseBodyStart(call)
+  override fun satisfactionFailure(call: Call, response: Response) = delegate.satisfactionFailure(call, response)
+  override fun cacheHit(call: Call, response: Response) = delegate.cacheHit(call, response)
+  override fun cacheMiss(call: Call) = delegate.cacheMiss(call)
+  override fun cacheConditionalHit(call: Call, cachedResponse: Response) = delegate.cacheConditionalHit(call, cachedResponse)
+
   override fun callStart(call: Call) {
-    super.callStart(call)
-    record("call-start", mapOf("callTimeoutMs" to TimeUnit.NANOSECONDS.toMillis(call.timeout().timeoutNanos())))
+    delegate.callStart(call)
+    record("call-start") { put("callTimeoutMs", TimeUnit.NANOSECONDS.toMillis(call.timeout().timeoutNanos())) }
   }
 
   override fun dnsStart(call: Call, domainName: String) {
-    super.dnsStart(call, domainName)
+    delegate.dnsStart(call, domainName)
     record("dns-start")
   }
 
   override fun dnsEnd(call: Call, domainName: String, inetAddressList: List<InetAddress>) {
-    super.dnsEnd(call, domainName, inetAddressList)
-    record("dns-end", mapOf("addressFamily" to readNetworkAddressFamilies(inetAddressList)))
+    delegate.dnsEnd(call, domainName, inetAddressList)
+    record("dns-end") { put("addressFamily", readNetworkAddressFamilies(inetAddressList)) }
   }
 
   override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
-    super.connectStart(call, inetSocketAddress, proxy)
-    record(
-      "connect-start",
-      mapOf(
-        "addressFamily" to readNetworkAddressFamily(inetSocketAddress.address),
-        "proxyType" to proxy.type().name.lowercase(Locale.US)
-      )
-    )
+    delegate.connectStart(call, inetSocketAddress, proxy)
+    record("connect-start") {
+      put("addressFamily", readNetworkAddressFamily(inetSocketAddress.address))
+      put("proxyType", proxy.type().name.lowercase(Locale.US))
+    }
   }
 
   override fun secureConnectStart(call: Call) {
-    super.secureConnectStart(call)
+    delegate.secureConnectStart(call)
     record("tls-start")
   }
 
   override fun secureConnectEnd(call: Call, handshake: Handshake?) {
-    super.secureConnectEnd(call, handshake)
-    record("tls-end", mapOf("tlsVersion" to (handshake?.tlsVersion?.javaName ?: "unknown")))
+    delegate.secureConnectEnd(call, handshake)
+    record("tls-end") { put("tlsVersion", handshake?.tlsVersion?.javaName ?: "unknown") }
   }
 
-  override fun connectEnd(
-    call: Call,
-    inetSocketAddress: InetSocketAddress,
-    proxy: Proxy,
-    protocol: Protocol?
-  ) {
-    super.connectEnd(call, inetSocketAddress, proxy, protocol)
-    record(
-      "connect-end",
-      mapOf(
-        "addressFamily" to readNetworkAddressFamily(inetSocketAddress.address),
-        "protocol" to (protocol?.toString() ?: "unknown")
-      )
-    )
+  override fun connectEnd(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?) {
+    delegate.connectEnd(call, inetSocketAddress, proxy, protocol)
+    record("connect-end") {
+      put("addressFamily", readNetworkAddressFamily(inetSocketAddress.address))
+      put("protocol", protocol?.toString() ?: "unknown")
+    }
   }
 
-  override fun connectFailed(
-    call: Call,
-    inetSocketAddress: InetSocketAddress,
-    proxy: Proxy,
-    protocol: Protocol?,
-    ioe: IOException
-  ) {
-    super.connectFailed(call, inetSocketAddress, proxy, protocol, ioe)
-    record(
-      "connect-failed",
-      mapOf(
-        "addressFamily" to readNetworkAddressFamily(inetSocketAddress.address),
-        "protocol" to (protocol?.toString() ?: "unknown"),
-        "errorType" to ioe.javaClass.simpleName
-      ) + socketFailureFields(ioe)
-    )
+  override fun connectFailed(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?, ioe: IOException) {
+    delegate.connectFailed(call, inetSocketAddress, proxy, protocol, ioe)
+    record("connect-failed") {
+      put("addressFamily", readNetworkAddressFamily(inetSocketAddress.address))
+      put("protocol", protocol?.toString() ?: "unknown")
+      put("errorType", ioe.javaClass.simpleName)
+      putSocketFailureFields(ioe, this)
+    }
   }
 
   override fun connectionAcquired(call: Call, connection: Connection) {
-    super.connectionAcquired(call, connection)
+    delegate.connectionAcquired(call, connection)
     acquiredConnection = connection
-    record(
-      "connection-acquired",
-      buildMap {
-        put("connectionId", opaqueNetworkIdentity(connection))
-        put("addressFamily", readNetworkAddressFamily(connection.route().socketAddress.address))
-        put("protocol", connection.protocol().toString())
-        connection.socket().localPort.takeIf { it in 1..65535 }?.let { put("socketLocalPort", it) }
-      }
-    )
+    record("connection-acquired") {
+      put("connectionId", opaqueNetworkIdentity(connection))
+      put("addressFamily", readNetworkAddressFamily(connection.route().socketAddress.address))
+      put("protocol", connection.protocol().toString())
+      connection.socket().localPort.takeIf { it in 1..65535 }?.let { put("socketLocalPort", it) }
+    }
   }
 
   override fun connectionReleased(call: Call, connection: Connection) {
-    super.connectionReleased(call, connection)
+    delegate.connectionReleased(call, connection)
     headerWriteTimeout?.exit()
     headerWriteTimeout = null
     acquiredConnection = null
-    record("connection-released", mapOf("connectionId" to opaqueNetworkIdentity(connection)))
+    record("connection-released") { put("connectionId", opaqueNetworkIdentity(connection)) }
   }
 
   override fun responseHeadersStart(call: Call) {
-    super.responseHeadersStart(call)
+    delegate.responseHeadersStart(call)
     record("response-start")
   }
 
   override fun requestHeadersStart(call: Call) {
-    super.requestHeadersStart(call)
+    delegate.requestHeadersStart(call)
     record("request-headers-start")
     acquiredConnection?.let { connection ->
       headerWriteTimeout = mediaHealth?.startHeaders(connection) {
-        record("connection-write-stalled", mapOf("connectionId" to opaqueNetworkIdentity(connection)))
+        record("connection-write-stalled") { put("connectionId", opaqueNetworkIdentity(connection)) }
       }
     }
   }
@@ -423,62 +397,76 @@ private class ReadNetworkEventListener(
   override fun requestHeadersEnd(call: Call, request: Request) {
     headerWriteTimeout?.exit()
     headerWriteTimeout = null
-    super.requestHeadersEnd(call, request)
-    record("request-headers-end", if (request.url.scheme == "https" && request.url.host == "linux.do" &&
-      request.url.port == 443 && request.header("X-Requested-With") == "XMLHttpRequest")
-      mapOf("hasDiscoursePresent" to (request.header("Discourse-Present") == "true")) else emptyMap())
+    delegate.requestHeadersEnd(call, request)
+    record("request-headers-end") {
+      if (
+        request.url.scheme == "https" && request.url.host == "linux.do" &&
+        request.url.port == 443 && request.header("X-Requested-With") == "XMLHttpRequest"
+      ) put("hasDiscoursePresent", request.header("Discourse-Present") == "true")
+    }
   }
 
   override fun requestFailed(call: Call, ioe: IOException) {
     headerWriteTimeout?.exit()
     headerWriteTimeout = null
-    super.requestFailed(call, ioe)
-    record("request-failed", mapOf("errorType" to ioe.javaClass.simpleName) + socketFailureFields(ioe))
+    delegate.requestFailed(call, ioe)
+    record("request-failed") {
+      put("errorType", ioe.javaClass.simpleName)
+      putSocketFailureFields(ioe, this)
+    }
   }
 
   override fun responseHeadersEnd(call: Call, response: Response) {
-    super.responseHeadersEnd(call, response)
-    val mime = response.header("Content-Type")?.substringBefore(';')?.lowercase(Locale.US)
-    val contentType = when {
-      mime == "image/svg+xml" -> "svg"
-      mime?.startsWith("image/") == true -> "image"
-      mime == "text/html" -> "html"
-      mime == null -> "unknown"
-      else -> "other"
+    delegate.responseHeadersEnd(call, response)
+    record("response-headers") {
+      val mime = response.header("Content-Type")?.substringBefore(';')?.lowercase(Locale.US)
+      val contentType = when {
+        mime == "image/svg+xml" -> "svg"
+        mime?.startsWith("image/") == true -> "image"
+        mime == "text/html" -> "html"
+        mime == null -> "unknown"
+        else -> "other"
+      }
+      put("protocol", response.protocol.toString())
+      put("status", response.code)
+      put("imageContentType", contentType)
     }
-    record("response-headers", mapOf("protocol" to response.protocol.toString(), "status" to response.code, "imageContentType" to contentType))
   }
 
   override fun responseBodyEnd(call: Call, byteCount: Long) {
-    super.responseBodyEnd(call, byteCount)
-    if (call.request().tag(ImageDiagnosticTag::class.java) != null) record("response-body-end", mapOf("byteCount" to byteCount))
+    delegate.responseBodyEnd(call, byteCount)
+    if (call.request().tag(ImageDiagnosticTag::class.java) != null) {
+      record("response-body-end") { put("byteCount", byteCount) }
+    }
   }
 
   override fun responseFailed(call: Call, ioe: IOException) {
-    super.responseFailed(call, ioe)
-    record("response-failed", mapOf("outcome" to "failure", "imageFailure" to "read_error") + socketFailureFields(ioe))
+    delegate.responseFailed(call, ioe)
+    record("response-failed") {
+      put("outcome", "failure")
+      put("imageFailure", "read_error")
+      putSocketFailureFields(ioe, this)
+    }
   }
 
   override fun callEnd(call: Call) {
-    super.callEnd(call)
-    record("call-end", mapOf("outcome" to "success"))
+    delegate.callEnd(call)
+    record("call-end") { put("outcome", "success") }
   }
 
   override fun callFailed(call: Call, ioe: IOException) {
-    super.callFailed(call, ioe)
-    record(
-      "call-failed",
-      mapOf(
-        "outcome" to if (call.isCanceled()) "canceled" else "failure",
-        "imageFailure" to imageNetworkFailure(ioe, call.isCanceled()),
-        "errorType" to ioe.javaClass.simpleName
-      ) + socketFailureFields(ioe)
-    )
+    delegate.callFailed(call, ioe)
+    record("call-failed") {
+      put("outcome", if (call.isCanceled()) "canceled" else "failure")
+      put("imageFailure", imageNetworkFailure(ioe, call.isCanceled()))
+      put("errorType", ioe.javaClass.simpleName)
+      putSocketFailureFields(ioe, this)
+    }
   }
 
   override fun canceled(call: Call) {
-    super.canceled(call)
-    record("call-canceled", mapOf("outcome" to "canceled"))
+    delegate.canceled(call)
+    record("call-canceled") { put("outcome", "canceled") }
   }
 }
 
@@ -486,19 +474,16 @@ internal class ReadNetworkEventListenerFactory(
   private val delegate: EventListener.Factory,
   private val generation: Long,
   private val lane: String,
-  private val clientIdentity: Any,
-  private val connectionPool: ConnectionPool,
+  clientIdentity: Any,
+  connectionPool: ConnectionPool,
   private val dispatcher: Dispatcher,
   private val mediaHealth: MediaConnectionHealth?
 ) : EventListener.Factory {
+  private val clientId = opaqueNetworkIdentity(clientIdentity)
+  private val poolId = opaqueNetworkIdentity(connectionPool)
+  private val dispatcherId = opaqueNetworkIdentity(dispatcher)
+
   override fun create(call: Call): EventListener = ReadNetworkEventListener(
-    delegate.create(call),
-    generation,
-    lane,
-    clientIdentity,
-    connectionPool,
-    dispatcher,
-    call,
-    mediaHealth
+    delegate.create(call), generation, lane, clientId, poolId, dispatcherId, dispatcher, call, mediaHealth
   )
 }

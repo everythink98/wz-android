@@ -9,6 +9,7 @@ import {
   topicHasCompleteReplies,
   type ReplyPage
 } from './replyPagination';
+import { createTestTopic, createTestReply } from '../../../../tests/helpers/topicFixtures';
 
 describe('topic query pagination', () => {
   it('keeps distinct floorless replies that share an author, timestamp and long prefix', () => {
@@ -77,15 +78,13 @@ describe('topic query pagination', () => {
 
   it('requires explicit completeness before enabling full-collection behavior', () => {
     const detail: TopicDetail = {
-      source: 'v2ex',
-      id: '1',
-      title: 'Partial replies',
-      author: 'alice',
-      url: 'https://www.v2ex.com/t/1',
-      createdAt: '2026-08-10T00:00:00.000Z',
+      ...createTestTopic('v2ex', '1', {
+        title: 'Partial replies',
+        createdAt: '2026-08-10T00:00:00.000Z',
+        replyCount: 1
+      }),
       contentHtml: '<p>body</p>',
-      replies: [{ author: 'bob', floor: 1, commentId: 101, contentHtml: '<p>reply</p>', createdAt: '' }],
-      replyCount: 1,
+      replies: [createTestReply(1, 'bob', '<p>reply</p>', { commentId: 101 })],
       replyHasMore: false
     };
 
@@ -102,18 +101,12 @@ describe('topic query pagination', () => {
   });
 
   it('preserves every adapter-approved row when pages share a generic reply key', () => {
-    const first: Reply = {
-      author: 'first-source-row',
-      floor: 7,
-      contentHtml: '<p>first</p>',
+    const first: Reply = createTestReply(7, 'first-source-row', '<p>first</p>', {
       createdAt: '2026-08-10T00:00:00.000Z'
-    };
-    const second: Reply = {
-      author: 'second-source-row',
-      floor: 7,
-      contentHtml: '<p>second</p>',
+    });
+    const second: Reply = createTestReply(7, 'second-source-row', '<p>second</p>', {
       createdAt: '2026-08-10T00:01:00.000Z'
-    };
+    });
     const page = (items: Reply[], requestedPage: number): ReplyPage => ({
       items,
       completeness: 'partial',

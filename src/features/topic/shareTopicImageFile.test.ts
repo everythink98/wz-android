@@ -1,4 +1,3 @@
-import type { FileUriPart } from '../../../tests/helpers/expoFileUri';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   existsSync,
@@ -40,63 +39,15 @@ vi.mock('expo-sharing', () => ({
   shareAsync: boundary.share
 }));
 vi.mock('expo-file-system', async () => {
-  const fs = await import('node:fs');
-  const { copyFile } = await import('node:fs/promises');
-  const { fileURLToPath, pathToFileURL } = await import('node:url');
-  const { fileUriFor } = await import('../../../tests/helpers/expoFileUri');
-  class File {
-    uri: string;
-    constructor(...parts: FileUriPart[]) {
-      this.uri = fileUriFor(parts);
-    }
-    get name() {
-      return this.uri.split('/').at(-1);
-    }
-    get exists() {
-      return fs.existsSync(fileURLToPath(this.uri));
-    }
-    get size() {
-      return fs.statSync(fileURLToPath(this.uri)).size;
-    }
-    async copy(target: File) {
-      await boundary.beforeCopy();
-      if (boundary.failCopy) {
-        fs.writeFileSync(fileURLToPath(target.uri), 'partial');
-        throw new Error('disk full');
-      }
-      await copyFile(fileURLToPath(this.uri), fileURLToPath(target.uri));
-      boundary.onCopied();
-    }
-    delete() {
-      fs.unlinkSync(fileURLToPath(this.uri));
-    }
-  }
-  class Directory {
-    uri: string;
-    constructor(...parts: FileUriPart[]) {
-      this.uri = fileUriFor(parts);
-    }
-    create() {
-      fs.mkdirSync(fileURLToPath(this.uri), { recursive: true });
-    }
-    get exists() {
-      return fs.existsSync(fileURLToPath(this.uri));
-    }
-    list() {
-      return fs
-        .readdirSync(fileURLToPath(this.uri), { withFileTypes: true })
-        .map((entry) => (entry.isDirectory() ? new Directory(this, entry.name) : new File(this, entry.name)));
-    }
-  }
-  return {
-    Directory,
-    File,
-    Paths: {
-      get cache() {
-        return pathToFileURL(boundary.directory).href;
-      }
-    }
-  };
+  const { createNodeExpoFileSystemMock } = await import('../../../tests/helpers/expoFileSystemMock');
+  return createNodeExpoFileSystemMock({
+    getDirectory: () => boundary.directory,
+    rootKey: 'cache',
+    asyncCopy: true,
+    beforeCopy: () => boundary.beforeCopy(),
+    shouldFailCopy: () => boundary.failCopy,
+    onCopied: () => boundary.onCopied()
+  });
 });
 
 const now = Date.parse('2026-10-02T04:00:00Z');

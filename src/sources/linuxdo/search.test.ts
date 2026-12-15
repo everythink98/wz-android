@@ -74,18 +74,23 @@ describe('linux.do search', () => {
   it.each([
     [25, 25, 25, 25],
     [25, 50, 10, 30]
-  ])('continues through origin pages %j without overlapping or reloading them', async (...lengths) => {
-    const source = pagedSearch(new Set(), lengths);
-    const first = await source.read(1, 50);
-    const second = await source.read(2, 50, first.continuation);
-    const responses = second.hasMore ? [first, second, await source.read(3, 50, second.continuation)] : [first, second];
-    const count = lengths.reduce((sum, length) => sum + length, 0);
-    expect(responses.flatMap((part) => part.items.map((item) => Number(item.id)))).toEqual(
-      Array.from({ length: count }, (_, index) => index + 1)
-    );
-    expect(responses.at(-1)).toMatchObject({ hasMore: false, nextPage: null });
-    expect(source.requests).toEqual([1, 2, 3, 4]);
-  });
+  ])(
+    'continues through origin pages of lengths %i, %i, %i, %i without overlapping or reloading them',
+    async (...lengths) => {
+      const source = pagedSearch(new Set(), lengths);
+      const first = await source.read(1, 50);
+      const second = await source.read(2, 50, first.continuation);
+      const responses = second.hasMore
+        ? [first, second, await source.read(3, 50, second.continuation)]
+        : [first, second];
+      const count = lengths.reduce((sum, length) => sum + length, 0);
+      expect(responses.flatMap((part) => part.items.map((item) => Number(item.id)))).toEqual(
+        Array.from({ length: count }, (_, index) => index + 1)
+      );
+      expect(responses.at(-1)).toMatchObject({ hasMore: false, nextPage: null });
+      expect(source.requests).toEqual([1, 2, 3, 4]);
+    }
+  );
   it('propagates rate limiting during the optional CSRF read and stops an empty server page', async () => {
     const limited = vi.fn(async (url: string) =>
       url.endsWith('/session/csrf.json') ? new Response('', { status: 429 }) : Response.json({ topics: [] })

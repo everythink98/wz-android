@@ -183,21 +183,8 @@ class ForumSelectionRecyclerViewProofTest {
       )
     }
 
-    fun pointInRow(position: Int, utf16Offset: Int): Pair<Float, Float> {
-      val text = textAt(position)
-      val layout = requireNotNull(text.layout)
-      val textLocation = IntArray(2)
-      val surfaceLocation = IntArray(2)
-      text.getLocationOnScreen(textLocation)
-      surface.getLocationOnScreen(surfaceLocation)
-      val offset = utf16Offset.coerceIn(0, layout.text.length)
-      val line = layout.getLineForOffset(offset)
-      return (
-        textLocation[0] - surfaceLocation[0] + text.totalPaddingLeft + layout.getPrimaryHorizontal(offset)
-        ) to (
-        textLocation[1] - surfaceLocation[1] + text.totalPaddingTop + layout.getLineBottom(line) / 2f
-        )
-    }
+    fun pointInRow(position: Int, utf16Offset: Int): Pair<Float, Float> =
+      surface.pointInTextView(textAt(position), utf16Offset, includeScroll = false, useMidLine = false)
 
     fun visibleGeometry(): Map<Int, TextGeometry> {
       val first = layoutManager.findFirstVisibleItemPosition()
@@ -241,20 +228,10 @@ class ForumSelectionRecyclerViewProofTest {
 
     fun rowIndex(rowKey: String): Int = rowKey.removePrefix("row-").toInt()
 
-    fun send(action: Int, x: Float, y: Float, downTime: Long) {
-      val event = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, x, y, 0)
-      try {
-        surface.dispatchTouchEvent(event)
-      } finally {
-        event.recycle()
-      }
-    }
+    fun send(action: Int, x: Float, y: Float, downTime: Long) =
+      surface.dispatchSyntheticTouch(action, x, y, downTime)
 
-    fun close() {
-      surface.destroy()
-      reactContext.destroy()
-      activity.finish()
-    }
+    fun close() = closeSelectionFixture(surface, reactContext, activity)
 
     private fun textAt(position: Int): TextView {
       val holder = requireNotNull(recycler.findViewHolderForAdapterPosition(position)) as RowHolder

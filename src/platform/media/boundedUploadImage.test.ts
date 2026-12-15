@@ -12,33 +12,10 @@ const native = vi.hoisted(() => ({
   release: vi.fn()
 }));
 
-vi.mock('expo-file-system', () => ({
-  File: class {
-    constructor(readonly uri: string) {}
-    get exists() {
-      return native.files.has(this.uri);
-    }
-    get size() {
-      return native.files.get(this.uri)?.size ?? 0;
-    }
-    open() {
-      const bytes = native.files.get(this.uri)!.header;
-      return {
-        offset: 0,
-        readBytesSync(length: number) {
-          const part = bytes.subarray(this.offset, this.offset + length);
-          this.offset += part.length;
-          return part;
-        },
-        close: () => undefined
-      };
-    }
-    delete() {
-      native.delete(this.uri);
-      native.files.delete(this.uri);
-    }
-  }
-}));
+vi.mock('expo-file-system', async () => {
+  const { createHeaderExpoFileSystemMock } = await import('../../../tests/helpers/expoFileSystemMock');
+  return createHeaderExpoFileSystemMock(native.files, { onDelete: (uri) => native.delete(uri) });
+});
 vi.mock('react-native', () => ({ Image: { getSize: native.getSize } }));
 vi.mock('expo-image-manipulator', () => ({
   SaveFormat: { WEBP: 'webp', PNG: 'png', JPEG: 'jpeg' },
@@ -235,20 +212,32 @@ describe('bounded upload image', () => {
   });
 
   it.each([
-    ['avif', 'image/avif', '\x00\x00\x00\x18ftypmif10000miafavif'],
-    ['svg', 'image/svg+xml', '<?xml version="1.0"?><!-- exported -->\n<!DOCTYPE svg PUBLIC "id" "source"><svg/>'],
-    ['svg', 'image/svg+xml', '<!--JXL --><svg/>'],
-    ['jxl', 'image/jxl', '\xff\x0a\x00\x00'],
-    ['jxl', 'image/jxl', '\x00\x00\x00\x0cJXL \r\n\x87\n']
-  ])('recognizes a valid %s preamble and preserves the original file', async (extension, mimeType, header) => {
-    const input = { ...asset, name: 'input.' + extension, mimeType };
-    native.files.set(input.uri, {
-      size: header.length,
-      header: Uint8Array.from(header, (value) => value.charCodeAt(0))
-    });
-    const result = await prepareBoundedUploadImage(input, { allowedExtensions: [extension], maxImageBytes: mib }, mib);
-    expect(result.file).toMatchObject({ uri: input.uri, mimeType });
-  });
+    ['avif', 'compatible brands', 'image/avif', '\x00\x00\x00\x18ftypmif10000miafavif'],
+    [
+      'svg',
+      'XML and doctype',
+      'image/svg+xml',
+      '<?xml version="1.0"?><!-- exported -->\n<!DOCTYPE svg PUBLIC "id" "source"><svg/>'
+    ],
+    ['svg', 'leading comment', 'image/svg+xml', '<!--JXL --><svg/>'],
+    ['jxl', 'codestream', 'image/jxl', '\xff\x0a\x00\x00'],
+    ['jxl', 'container', 'image/jxl', '\x00\x00\x00\x0cJXL \r\n\x87\n']
+  ])(
+    'recognizes a valid %s preamble (%s) and preserves the original file',
+    async (extension, _format, mimeType, header) => {
+      const input = { ...asset, name: 'input.' + extension, mimeType };
+      native.files.set(input.uri, {
+        size: header.length,
+        header: Uint8Array.from(header, (value) => value.charCodeAt(0))
+      });
+      const result = await prepareBoundedUploadImage(
+        input,
+        { allowedExtensions: [extension], maxImageBytes: mib },
+        mib
+      );
+      expect(result.file).toMatchObject({ uri: input.uri, mimeType });
+    }
+  );
 
   it.each([
     ['heic', 'image/heic', '\x00\x00\x00\x18ftypmiaf\x00\x00\x00\x00mif1heic'],

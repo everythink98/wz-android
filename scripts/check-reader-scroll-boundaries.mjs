@@ -44,7 +44,7 @@ try {
     const anchor = (items) => button(items, anchorLabel)[horizontal ? 'x' : 'y'];
     const rect = horizontal
       ? nodes.find((node) => node.type === 'android.widget.HorizontalScrollView')?.rect
-      : nodes.filter((node) => node.type === 'android.widget.ScrollView' && node.rect.height < 2400)[0]?.rect;
+      : nodes.find((node) => node.identifier === 'more-scroll' && node.type === 'android.widget.ScrollView')?.rect;
     assert(rect?.width > 0 && rect.height > 0, 'Expected the active reading surface.');
     const x = Math.round(horizontal ? rect.x + rect.width * 0.4 : rect.x + rect.width - 35);
     const y = Math.round(horizontal ? rect.y + rect.height / 2 : rect.y + rect.height * 0.35);
@@ -52,9 +52,9 @@ try {
       device(
         'gesture',
         'pan',
-        String(horizontal && direction > 0 ? rect.x + 60 : x),
+        String(horizontal && direction > 0 ? Math.round(rect.x + rect.width * 0.15) : x),
         String(y),
-        String(horizontal ? (direction > 0 ? rect.width - 120 : -100) : 0),
+        String(horizontal ? (direction > 0 ? Math.round(rect.width * 0.7) : -100) : 0),
         String(horizontal ? 0 : direction * 400),
         '700'
       );

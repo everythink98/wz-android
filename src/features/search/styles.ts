@@ -1,107 +1,64 @@
+import { StatusBar as NativeStatusBar, StyleSheet } from 'react-native';
+import {
+  actionTarget,
+  bottomDivider,
+  centered,
+  centeredRow,
+  centeredSquare,
+  fillSpace,
+  flexBody,
+  outlinedSurface,
+  row,
+  screenSurface,
+  topDivider,
+  wrappedRow
+} from '@/ui/theme/layout';
 import { inlineErrorStyles } from '@/ui/theme/noticeStyles';
-import { StyleSheet, StatusBar as NativeStatusBar } from 'react-native';
-import { createUiTypography, readerRadii, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
+import { type ReaderStyleSettings, type ReaderTheme, createUiTypography, readerRadii } from '@/ui/theme/tokens';
 
 export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
   const ui = createUiTypography(settings);
   const filterLabelWidth = Math.round(92 * settings.uiFontScale);
+  const hairlineBottom = bottomDivider(theme);
   return StyleSheet.create({
     button: {
       minHeight: 40,
-      alignItems: 'center',
-      justifyContent: 'center',
+      ...centered,
       flexDirection: 'row',
       gap: 6,
-      backgroundColor: theme.surface,
-      borderColor: theme.line,
-      borderRadius: readerRadii.control,
-      borderWidth: StyleSheet.hairlineWidth,
+      ...outlinedSurface(theme, 'control'),
       paddingHorizontal: 12,
       paddingVertical: 5
     },
-    buttonDisabled: {
-      opacity: 0.45
-    },
-    buttonGhost: {
-      backgroundColor: 'transparent',
-      borderColor: 'transparent'
-    },
+    buttonDisabled: { opacity: 0.45 },
+    buttonGhost: { backgroundColor: 'transparent', borderColor: 'transparent' },
     buttonText: ui.weightedText('600', theme.ink, 13),
-    content: {
-      flex: 1,
-      backgroundColor: theme.surface
-    },
+    content: screenSurface(theme),
     ...inlineErrorStyles(theme, ui),
-    flex: {
-      flex: 1
-    },
+    flex: fillSpace,
     meta: ui.text(theme.muted, 12, 17),
-    searchFilterActions: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      justifyContent: 'space-between',
-      gap: 8,
-      borderTopColor: theme.line,
-      borderTopWidth: StyleSheet.hairlineWidth,
-      paddingTop: 5
-    },
-    searchFilterBody: {
-      flexGrow: 0,
-      flexShrink: 1
-    },
-    searchFilterHeader: {
-      minHeight: 48,
-      flexDirection: 'row',
-      alignItems: 'center'
-    },
-    searchFilterHeading: {
-      flex: 1,
-      flexDirection: 'row',
-      flexWrap: 'wrap',
-      alignItems: 'baseline',
-      columnGap: 10
-    },
+    searchFilterActions: { ...row(8, 'space-between'), ...topDivider(theme), paddingTop: 5 },
+    searchFilterBody: { flexGrow: 0, flexShrink: 1 },
+    searchFilterHeader: { minHeight: 48, ...centeredRow },
+    searchFilterHeading: { flex: 1, flexDirection: 'row', flexWrap: 'wrap', alignItems: 'baseline', columnGap: 10 },
     searchFilterTitle: ui.weightedText('700', theme.ink, 19, 25),
     searchFilterSite: ui.text(theme.muted, 13, 18),
-    sectionHeader: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      justifyContent: 'space-between',
-      gap: 10
-    },
+    sectionHeader: row(10, 'space-between'),
 
-    stack: {
-      gap: 10,
-      width: '100%'
-    },
-    contentInner: {
-      padding: 16,
-      paddingTop: (NativeStatusBar.currentHeight ?? 0) + 10,
-      paddingBottom: 96
-    },
-    listHeader: {
-      marginBottom: 10
-    },
-    listSeparator: {
-      height: 10
-    },
-    searchTopicRow: {
-      marginHorizontal: -16
-    },
+    stack: { gap: 10, width: '100%' },
+    contentInner: { padding: 16, paddingTop: (NativeStatusBar.currentHeight ?? 0) + 10, paddingBottom: 96 },
+    listHeader: { marginBottom: 10 },
+    listSeparator: { height: 10 },
+    searchTopicRow: { marginHorizontal: -16 },
     searchInputShell: {
       minWidth: 0,
       minHeight: 48,
-      alignItems: 'center',
-      flexDirection: 'row',
-      backgroundColor: theme.background,
-      borderColor: theme.line,
-      borderRadius: readerRadii.control,
-      borderWidth: StyleSheet.hairlineWidth,
+      ...centeredRow,
+      ...outlinedSurface(theme, 'control', 'background'),
       paddingRight: 4
     },
     searchInput: {
-      flex: 1,
-      minWidth: 0,
+      ...flexBody,
       minHeight: 48,
       color: theme.ink,
       fontFamily: ui.fontFamily,
@@ -112,201 +69,81 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
       paddingHorizontal: 0,
       paddingVertical: 0
     },
-    searchInputActions: { flexDirection: 'row', alignItems: 'center' },
-    searchSubmitSlot: {
-      minHeight: 48,
-      justifyContent: 'center',
-      borderLeftColor: theme.line,
-      borderLeftWidth: StyleSheet.hairlineWidth
-    },
-    searchScopeBar: {
-      borderBottomColor: theme.line,
-      borderBottomWidth: StyleSheet.hairlineWidth
-    },
-    searchFilterTrigger: {
-      minHeight: 48,
-      alignItems: 'center',
-      flexDirection: 'row',
-      gap: 8,
-      paddingHorizontal: 8
-    },
-    searchFilterTriggerActive: {
-      backgroundColor: theme.mist,
-      borderRadius: readerRadii.control
-    },
+    searchInputActions: centeredRow,
+    searchSubmitSlot: { ...actionTarget, borderLeftColor: theme.line, borderLeftWidth: StyleSheet.hairlineWidth },
+    searchScopeBar: hairlineBottom,
+    searchFilterTrigger: { minHeight: 48, ...row(8), paddingHorizontal: 8 },
+    searchFilterTriggerActive: { backgroundColor: theme.mist, borderRadius: readerRadii.control },
     searchFilterEntry: {
       minHeight: 48,
-      alignItems: 'center',
-      flexDirection: 'row',
-      gap: 8,
-      backgroundColor: theme.surface,
-      borderColor: theme.line,
-      borderRadius: readerRadii.control,
-      borderWidth: StyleSheet.hairlineWidth,
+      ...row(8),
+      ...outlinedSurface(theme, 'control'),
       paddingHorizontal: 10,
       paddingVertical: 6
     },
-    searchFilterEntryIcon: {
-      width: 22,
-      height: 22,
-      alignItems: 'center',
-      justifyContent: 'center',
-      borderRadius: readerRadii.badge,
-      backgroundColor: 'transparent'
-    },
+    searchFilterEntryIcon: { ...centeredSquare(22), borderRadius: readerRadii.badge, backgroundColor: 'transparent' },
     searchFilterEntryText: ui.weightedText('600', theme.ink, 13, 18),
-    searchFilterEntrySummary: {
-      flex: 1,
-      ...ui.weightedText('500', theme.muted, 12, 17)
-    },
-    searchFilterEntrySummaryActive: {
-      color: theme.dark ? theme.primary : theme.primaryStrong,
-      fontWeight: '600'
-    },
+    searchFilterEntrySummary: { flex: 1, ...ui.weightedText('500', theme.muted, 12, 17) },
+    searchFilterEntrySummaryActive: { color: theme.accent, fontWeight: '600' },
     searchFilterLabel: ui.weightedText('600', theme.ink, 14, 20),
-    searchFilterRow: {
-      minHeight: 48,
-      alignItems: 'center',
-      flexDirection: 'row',
-      borderBottomColor: theme.line,
-      borderBottomWidth: StyleSheet.hairlineWidth
-    },
+    searchFilterRow: { minHeight: 48, ...centeredRow, ...hairlineBottom },
     searchFilterRowInvalid: { borderBottomColor: theme.danger },
-    searchFilterFieldError: {
-      ...ui.text(theme.danger, 12, 17),
-      marginLeft: filterLabelWidth,
-      paddingVertical: 6
-    },
-    searchFilterRowMain: {
-      flex: 1,
-      minWidth: 0,
-      minHeight: 48,
-      alignItems: 'center',
-      flexDirection: 'row'
-    },
-    searchFilterLabelColumn: {
-      width: filterLabelWidth,
-      paddingRight: 8
-    },
-    searchFilterInputLabel: {
-      justifyContent: 'center',
-      minHeight: 48
-    },
+    searchFilterFieldError: { ...ui.text(theme.danger, 12, 17), marginLeft: filterLabelWidth, paddingVertical: 6 },
+    searchFilterRowMain: { ...flexBody, minHeight: 48, ...centeredRow },
+    searchFilterLabelColumn: { width: filterLabelWidth, paddingRight: 8 },
+    searchFilterInputLabel: actionTarget,
     searchFilterTextInput: {
-      flex: 1,
-      minWidth: 0,
+      ...flexBody,
       minHeight: 48,
       ...ui.text(theme.ink, 14, 20),
       paddingHorizontal: 0,
       paddingVertical: 0
     },
-    searchFilterTrailing: {
-      width: 48,
-      minHeight: 48,
-      alignItems: 'center',
-      justifyContent: 'center'
-    },
-    searchFilterValue: {
-      flex: 1,
-      minWidth: 0,
-      ...ui.text(theme.muted, 14, 20),
-      paddingVertical: 9
-    },
+    searchFilterTrailing: { width: 48, minHeight: 48, ...centered },
+    searchFilterValue: { ...flexBody, ...ui.text(theme.muted, 14, 20), paddingVertical: 9 },
     searchFilterSegments: {
-      backgroundColor: theme.surface2,
-      borderRadius: readerRadii.control,
-      borderColor: theme.line,
-      borderWidth: StyleSheet.hairlineWidth,
+      ...outlinedSurface(theme, 'control', 'surface2'),
       overflow: 'hidden',
-      flex: 1,
-      minWidth: 0,
+      ...flexBody,
       flexDirection: 'row',
       marginVertical: 6
     },
     searchFilterSegment: {
-      flex: 1,
-      minWidth: 0,
+      ...flexBody,
       minHeight: 48,
-      alignItems: 'center',
-      flexDirection: 'row',
+      ...centeredRow,
       columnGap: 5,
       paddingHorizontal: 8,
       paddingVertical: 6
     },
-    searchFilterSegmentDivider: {
-      borderLeftWidth: StyleSheet.hairlineWidth,
-      borderLeftColor: theme.line
-    },
+    searchFilterSegmentDivider: { borderLeftWidth: StyleSheet.hairlineWidth, borderLeftColor: theme.line },
     searchFilterSegmentSelected: { backgroundColor: theme.primarySoft },
-    searchFilterSegmentMark: {
-      width: 14
-    },
-    searchFilterSegmentText: {
-      flex: 1,
-      ...ui.weightedText('600', theme.ink, 13, 18)
-    },
-    searchFilterOptionCopy: { flex: 1, minWidth: 0, rowGap: 3, paddingVertical: 9 },
-    searchFilterCheckbox: {
-      width: 16,
-      height: 16,
-      borderRadius: 3,
-      borderWidth: 1,
-      borderColor: theme.muted,
-      alignItems: 'center',
-      justifyContent: 'center'
-    },
-    searchFilterActiveText: {
-      color: theme.dark ? theme.primary : theme.primaryStrong
-    },
+    searchFilterSegmentMark: { width: 14 },
+    searchFilterSegmentText: { flex: 1, ...ui.weightedText('600', theme.ink, 13, 18) },
+    searchFilterOptionCopy: { ...flexBody, rowGap: 3, paddingVertical: 9 },
+    searchFilterCheckbox: { ...centeredSquare(16), borderRadius: 3, borderWidth: 1, borderColor: theme.muted },
+    searchFilterActiveText: { color: theme.accent },
     searchFilterCandidateInput: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      gap: 8,
+      ...row(8),
       paddingLeft: 12,
       paddingRight: 2,
-      backgroundColor: theme.background,
-      borderColor: theme.line,
-      borderRadius: readerRadii.control,
-      borderWidth: StyleSheet.hairlineWidth
+      ...outlinedSurface(theme, 'control', 'background')
     },
     searchFilterDetail: ui.text(theme.muted, 12, 17),
     searchGroupHeader: {
       minHeight: 48,
-      alignItems: 'center',
-      flexDirection: 'row',
-      justifyContent: 'space-between',
-      gap: 10,
-      borderBottomColor: theme.line,
-      borderBottomWidth: StyleSheet.hairlineWidth,
+      ...row(10, 'space-between'),
+      ...hairlineBottom,
       paddingTop: 12,
       paddingBottom: 7
     },
-    searchGroupTitleRow: {
-      flex: 1,
-      minWidth: 0,
-      alignItems: 'center',
-      flexDirection: 'row',
-      flexWrap: 'wrap',
-      gap: 10
-    },
+    searchGroupTitleRow: { ...flexBody, ...wrappedRow(10) },
     searchGroupTitleText: ui.weightedText('700', theme.ink, 16, 18),
     searchGroupMetaText: ui.weightedText('500', theme.muted, 12, 17),
-    searchGroupAction: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      gap: 2
-    },
+    searchGroupAction: row(2),
     searchGroupActionText: ui.weightedText('600', theme.primary, 12, 17),
-    searchGroupChevron: {
-      opacity: 0.78
-    },
-    searchPaginationStatus: {
-      alignItems: 'center',
-      minHeight: 36,
-      justifyContent: 'center',
-      paddingHorizontal: 12,
-      paddingVertical: 8
-    },
+    searchGroupChevron: { opacity: 0.78 },
+    searchPaginationStatus: { ...centered, minHeight: 36, paddingHorizontal: 12, paddingVertical: 8 },
     recentSearchItem: {
       overflow: 'hidden',
       backgroundColor: theme.surface,
@@ -319,9 +156,7 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
       borderTopRightRadius: readerRadii.surface,
       borderTopWidth: StyleSheet.hairlineWidth
     },
-    recentSearchItemJoined: {
-      borderTopWidth: StyleSheet.hairlineWidth
-    },
+    recentSearchItemJoined: { borderTopWidth: StyleSheet.hairlineWidth },
     recentSearchItemLast: {
       borderBottomLeftRadius: readerRadii.surface,
       borderBottomRightRadius: readerRadii.surface,
@@ -329,42 +164,15 @@ export function createSearchStyles(theme: ReaderTheme, settings: ReaderStyleSett
     },
     recentSearchUnclipped: { overflow: 'visible' },
     // On Android the native decoration paints the frame. Keep its insets in the row layout.
-    recentSearchNativeFrame: {
-      paddingHorizontal: StyleSheet.hairlineWidth,
-      paddingTop: StyleSheet.hairlineWidth
-    },
-    recentSearchNativeFrameLast: {
-      paddingBottom: StyleSheet.hairlineWidth
-    },
-    removableChip: {
-      alignItems: 'center',
-      flex: 1,
-      flexDirection: 'row',
-      gap: 10,
-      minHeight: 48,
-      paddingHorizontal: 12,
-      paddingVertical: 8
-    },
-    removableChipIcon: {
-      flexShrink: 0
-    },
-    removableChipText: {
-      flex: 1,
-      ...ui.weightedText('500', theme.ink, 14, 20),
-      minWidth: 0
-    },
-    removableChipShell: {
-      alignItems: 'stretch',
-      flexDirection: 'row',
-      minHeight: 48
-    },
-    removableChipClose: {
-      alignSelf: 'stretch',
-      alignItems: 'center',
-      justifyContent: 'center',
-      width: 48,
-      minHeight: 48
-    }
+    recentSearchNativeFrame: { paddingHorizontal: StyleSheet.hairlineWidth, paddingTop: StyleSheet.hairlineWidth },
+    recentSearchNativeFrameLast: { paddingBottom: StyleSheet.hairlineWidth },
+    removableChip: { ...row(10), flex: 1, minHeight: 48, paddingHorizontal: 12, paddingVertical: 8 },
+    historyIcon: { width: 17, height: 17, flexShrink: 0 },
+    closeIcon: { width: 16, height: 16 },
+    removableChipIcon: { flexShrink: 0 },
+    removableChipText: { ...flexBody, ...ui.weightedText('500', theme.ink, 14, 20) },
+    removableChipShell: { alignItems: 'stretch', flexDirection: 'row', minHeight: 48 },
+    removableChipClose: { alignSelf: 'stretch', ...centered, width: 48, minHeight: 48 }
   });
 }
 

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook } from '@testing-library/react-native';
+import { actAndWait } from '../../helpers/actAndWait';
 import { AppState, type AppStateStatus, type NativeEventSubscription } from 'react-native';
 import { useLayoutEffect } from 'react';
 import { useAppLifecycleRuntime } from '@/app/useAppLifecycleRuntime';
@@ -104,9 +105,7 @@ describe('App lifecycle request timeout', () => {
     const runtime = await renderHook(() => useAppLifecycleRuntime());
 
     try {
-      await act(async () => {
-        await Promise.resolve();
-      });
+      await actAndWait(() => Promise.resolve());
       expect(requestSignal?.aborted).toBe(false);
 
       await act(async () => onAppStateChange?.('background'));
@@ -141,9 +140,7 @@ describe('App lifecycle request timeout', () => {
     const request = fetchWithTimeout('https://example.com/completes-in-background', {}, { fetcher, timeoutMs: 1_000 });
 
     try {
-      await act(async () => {
-        await Promise.resolve();
-      });
+      await actAndWait(() => Promise.resolve());
       await act(async () => onAppStateChange?.('background'));
       await act(async () => {
         jest.advanceTimersByTime(500);

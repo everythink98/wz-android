@@ -328,12 +328,7 @@ export const UserScreen = memo(function UserScreen({
           {!isNodeSeek ? actions : null}
         </View>
         {profile?.bio ? (
-          <UserBio
-            key={userIdentity}
-            bio={profile.bio}
-            styles={styles}
-            themeColor={theme.dark ? theme.primary : theme.primaryStrong}
-          />
+          <UserBio key={userIdentity} bio={profile.bio} styles={styles} themeColor={theme.accent} />
         ) : null}
         {profileDetails ? <Text style={styles.meta}>{profileDetails}</Text> : null}
         {isNodeSeek ? (

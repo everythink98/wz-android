@@ -404,6 +404,76 @@ class ForumSelectionDocumentTest {
     assertTrue(document.select(before, before))
     assertEquals("", document.copySelection())
   }
+
+  @Test
+  fun `canonical empty tokens and org json edge cases preserve parsing and fail-closed rules`() {
+    val document = ForumSelectionDocument()
+    val canonicalEmpty = ForumSelectionRowDefinition(
+      documentId = "reply:42",
+      rowKey = "empty-canonical",
+      nativeId = "empty-canonical-native",
+      selectionToken = """{"owners":[],"prefix":[],"version":1}"""
+    )
+    val versionFirstEmpty = ForumSelectionRowDefinition(
+      documentId = "reply:42",
+      rowKey = "empty-version-first",
+      nativeId = "empty-version-first-native",
+      selectionToken = """{"version":1,"prefix":[],"owners":[]}"""
+    )
+    val jsOrdered = ForumSelectionRowDefinition(
+      documentId = "reply:42",
+      rowKey = "js-order",
+      nativeId = "js-order-native",
+      selectionToken = """{"owners":[{"tape":[{"text":"[\uD83D\uDE00]","at":1}],"text":"A\"B","trailing":[{"id":"m1","kind":"media","text":"[img]"},{"kind":"separator","text":"\n"}]}],"prefix":[{"id":"p1","kind":"media","text":"[pre]"}],"version":1}"""
+    )
+    assertEquals(
+      ForumSelectionUpdate.Applied,
+      document.replace("r1", listOf(canonicalEmpty, versionFirstEmpty, jsOrdered))
+    )
+    assertTrue(document.selectAll("reply:42"))
+    assertEquals("[pre]A[\uD83D\uDE00]\"B[img]\n", document.copySelection())
+
+    val invalidTokens = listOf(
+      """{"owners":[{"tape":[{"at":5,"text":"x"}],"text":"AB","trailing":[]}],"prefix":[],"version":1}""",
+      """{"owners":[{"tape":[{"at":2,"text":"b"},{"at":1,"text":"a"}],"text":"AB","trailing":[]}],"prefix":[],"version":1}""",
+      """{"owners":[{"tape":[],"text":123,"trailing":[]}],"prefix":[],"version":1}""",
+      """{"owners":[{"tape":[],"text":"bad\escape","trailing":[]}],"prefix":[],"version":1}""",
+      """{"owners":[{"tape":[],"text":"ok","trailing":[{"kind":"bogus","text":"x"}]}],"prefix":[],"version":1}"""
+    )
+    invalidTokens.forEachIndexed { index, badToken ->
+      assertEquals(
+        "token #$index must fail closed",
+        ForumSelectionUpdate.Invalid(ForumSelectionFailure.InvalidSelectionToken),
+        document.replace("bad-$index", listOf(ForumSelectionRowDefinition("reply:42", "row", "native", badToken)))
+      )
+      assertFalse(document.isEnabled)
+    }
+  }
+
+  @Test
+  fun `compareOwnerOrder matches document row and owner ordering without anchor allocation`() {
+    val document = ForumSelectionDocument()
+    assertNull(document.compareOwnerOrder("doc:1", "r1", 0, "r2", 0))
+    val twoOwners = """{"version":1,"prefix":[],"owners":[{"text":"first","tape":[],"trailing":[]},{"text":"second","tape":[],"trailing":[]}]}"""
+    val oneOwner = """{"version":1,"prefix":[],"owners":[{"text":"third","tape":[],"trailing":[]}]}"""
+    assertEquals(
+      ForumSelectionUpdate.Applied,
+      document.replace(
+        "rev-order",
+        listOf(
+          ForumSelectionRowDefinition("doc:1", "r1", "n1", twoOwners),
+          ForumSelectionRowDefinition("doc:1", "r2", "n2", oneOwner),
+          ForumSelectionRowDefinition("doc:2", "r3", "n3", oneOwner)
+        )
+      )
+    )
+    assertTrue(document.compareOwnerOrder("doc:1", "r1", 0, "r1", 1)!! < 0)
+    assertTrue(document.compareOwnerOrder("doc:1", "r1", 1, "r2", 0)!! < 0)
+    assertTrue(document.compareOwnerOrder("doc:1", "r2", 0, "r1", 0)!! > 0)
+    assertEquals(0, document.compareOwnerOrder("doc:1", "r1", 1, "r1", 1))
+    assertNull(document.compareOwnerOrder("doc:1", "r1", 0, "r3", 0))
+    assertNull(document.compareOwnerOrder("doc:1", "missing", 0, "r1", 0))
+  }
 }
 
 private fun String.quoteJson(): String = org.json.JSONObject.quote(this)

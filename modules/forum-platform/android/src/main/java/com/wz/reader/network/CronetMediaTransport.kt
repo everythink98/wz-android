@@ -201,15 +201,13 @@ internal class CronetMediaTransport(
   }
 
   private fun shutdownIfIdle() {
-    val shouldShutdown = synchronized(lock) {
-      retired && activeCalls.isEmpty() && !shutdownStarted
+    val claimed = synchronized(lock) {
+      if (shutdownStarted || !retired || activeCalls.isNotEmpty()) false else {
+        lifetime = Lifetime.SHUTDOWN_CLAIMED
+        true
+      }
     }
-    if (!shouldShutdown) return
-    synchronized(lock) {
-      if (shutdownStarted || !retired || activeCalls.isNotEmpty()) return
-      lifetime = Lifetime.SHUTDOWN_CLAIMED
-    }
-    lifecycleExecutor.execute { closeTransport() }
+    if (claimed) lifecycleExecutor.execute(closeTransport)
   }
 }
 

@@ -46,6 +46,9 @@ export function useNodeSeekLoginWebView({
   const [page, setPage] = useState<LoginPage>({ error: '', key: 0, stage: 'unsettled' });
   const current = useCommittedRef({ visible: visible && !webViewBlockMessage, key: page.key });
   const documentStateRef = useRef<{ phase: AutomaticCheckPhase; url: string }>({ phase: 'available', url: '' });
+  const transitionCheck = (action: 'consume' | 'fail' | 'clearFailure') => {
+    documentStateRef.current.phase = AUTOMATIC_CHECK_TRANSITIONS[documentStateRef.current.phase][action];
+  };
   const isCurrent = () => current.current.visible && current.current.key === page.key;
   useEffect(
     () => () => {
@@ -56,34 +59,28 @@ export function useNodeSeekLoginWebView({
   useEffect(() => {
     if (visible && !webViewBlockMessage) return;
     documentStateRef.current.url = '';
-    documentStateRef.current.phase = visible
-      ? AUTOMATIC_CHECK_TRANSITIONS[documentStateRef.current.phase].clearFailure
-      : 'available';
+    if (visible) transitionCheck('clearFailure');
+    else documentStateRef.current.phase = 'available';
     setPage((current) => ({ key: current.key + 1, error: '', stage: 'unsettled' }));
   }, [visible, webViewBlockMessage]);
   useEffect(() => {
     if (!visible) return;
     const subscription = AppState.addEventListener('change', (state) => {
-      if (state !== 'active')
-        documentStateRef.current.phase = AUTOMATIC_CHECK_TRANSITIONS[documentStateRef.current.phase].consume;
+      if (state !== 'active') transitionCheck('consume');
     });
     return () => subscription.remove();
   }, [visible]);
+  const failForRemount = (state: LoginWebViewDiagnosticState, error: string) => {
+    transitionCheck('fail');
+    onWebViewState(state, credentialAttempt);
+    onSetLoading(false);
+    setPage((current) => ({ ...current, key: current.key + 1, stage: 'remount-required', error }));
+  };
   const updateDeadline = useWebViewLoadDeadline({
     enabled: visible && !webViewBlockMessage && page.stage !== 'remount-required',
     loading,
     webViewKey: page.key,
-    onTimeout: () => {
-      documentStateRef.current.phase = AUTOMATIC_CHECK_TRANSITIONS[documentStateRef.current.phase].fail;
-      setPage((current) => ({
-        ...current,
-        key: current.key + 1,
-        stage: 'remount-required',
-        error: 'NodeSeek 页面打开超时：请检查网络后重新打开。'
-      }));
-      onWebViewState('timeout', credentialAttempt);
-      onSetLoading(false);
-    }
+    onTimeout: () => failForRemount('timeout', 'NodeSeek 页面打开超时：请检查网络后重新打开。')
   });
   return {
     error: page.error,
@@ -93,7 +90,7 @@ export function useNodeSeekLoginWebView({
     isCurrent,
     check: () => {
       if (!isCurrent() || checking) return;
-      documentStateRef.current.phase = AUTOMATIC_CHECK_TRANSITIONS[documentStateRef.current.phase].consume;
+      transitionCheck('consume');
       onCheck();
     },
     message: (event: WebViewMessageEvent) => {
@@ -135,7 +132,7 @@ export function useNodeSeekLoginWebView({
           (data.status !== 'logged-in' && data.status !== 'logged-out')
         )
           return;
-        documentStateRef.current.phase = AUTOMATIC_CHECK_TRANSITIONS[documentStateRef.current.phase].consume;
+        transitionCheck('consume');
         onWebViewState('auto-check', credentialAttempt);
         onCheck();
       } catch {
@@ -159,8 +156,7 @@ export function useNodeSeekLoginWebView({
     start: (url = '', loading = true) => {
       if (!isCurrent()) return;
       updateDeadline(page.key, loading);
-      if (url !== documentStateRef.current.url || loading)
-        documentStateRef.current.phase = AUTOMATIC_CHECK_TRANSITIONS[documentStateRef.current.phase].clearFailure;
+      if (url !== documentStateRef.current.url || loading) transitionCheck('clearFailure');
       documentStateRef.current.url = url;
       onWebViewState('start', credentialAttempt);
       setPage((current) => ({ ...current, error: '', stage: 'unsettled' }));
@@ -181,7 +177,7 @@ export function useNodeSeekLoginWebView({
     fail: (description: string) => {
       if (!isCurrent()) return;
       updateDeadline(page.key, false);
-      documentStateRef.current.phase = AUTOMATIC_CHECK_TRANSITIONS[documentStateRef.current.phase].fail;
+      transitionCheck('fail');
       onWebViewState('error', credentialAttempt);
       onSetLoading(false);
       setPage((current) => ({
@@ -193,15 +189,7 @@ export function useNodeSeekLoginWebView({
     rendererGone: () => {
       if (!isCurrent()) return;
       updateDeadline(page.key, false);
-      documentStateRef.current.phase = AUTOMATIC_CHECK_TRANSITIONS[documentStateRef.current.phase].fail;
-      onWebViewState('renderer-gone', credentialAttempt);
-      onSetLoading(false);
-      setPage((current) => ({
-        ...current,
-        key: current.key + 1,
-        stage: 'remount-required',
-        error: 'NodeSeek 登录页面已停止，请刷新页面重试。'
-      }));
+      failForRemount('renderer-gone', 'NodeSeek 登录页面已停止，请刷新页面重试。');
     }
   };
 }

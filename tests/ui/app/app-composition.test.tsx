@@ -22,6 +22,7 @@ import type { ComponentProps, ReactNode } from 'react';
 import type { ReadGateway } from '@/sources/readGateway';
 import { pruneDiagnosticExports } from '@/platform/diagnostics/diagnosticExportFiles';
 import { RecoverableEmptyState } from '@/ui/controls/FeedbackStates';
+import { expectCalledOnce, expectNoCalls, expectNoTexts } from '../checks';
 
 const publicMediaReadLanes = { linuxdo: 'public', nodeseek: 'public', yaohuo: 'public' } as const;
 
@@ -183,8 +184,7 @@ describe('App composition bootstrap', () => {
     await act(async () => hook.result.current.onLayout('background-route'));
     expect(globalThis.requestIdleCallback).not.toHaveBeenCalled();
     await act(async () => hook.result.current.onLayout('feed'));
-    expect(SplashScreen.hide).toHaveBeenCalledTimes(1);
-    expect(globalThis.requestIdleCallback).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ hide: SplashScreen.hide, requestIdleCallback: globalThis.requestIdleCallback });
     expect(pruneDiagnosticExports).not.toHaveBeenCalled();
     expect(read).not.toHaveBeenCalledWith('reader-search-history');
     expect(idleCallback).toBeDefined();
@@ -289,8 +289,7 @@ describe('App composition bootstrap', () => {
 
     const view = await render(<AppComposition />);
 
-    expect(view.queryByText('阅坛')).toBeNull();
-    expect(view.queryByText('正在启动')).toBeNull();
+    expectNoTexts(view, '阅坛', '正在启动');
     expect(view.getByRole('status').props).toMatchObject({
       accessibilityLabel: '阅坛正在启动',
       accessibilityLiveRegion: 'polite',
@@ -300,8 +299,7 @@ describe('App composition bootstrap', () => {
     const [icon] = view.root?.queryAll((instance) => instance.type === 'Image') || [];
     expect(icon.props.source).toEqual({ uri: 'reader_app_icon' });
     expect(view.root?.queryAll((instance) => instance.type === 'ActivityIndicator')).toHaveLength(0);
-    expect(SplashScreen.hide).not.toHaveBeenCalled();
-    expect(onInteraction).not.toHaveBeenCalled();
+    expectNoCalls({ hide: SplashScreen.hide, onInteraction });
     await fireEvent(view.getByText('账号 WebView 已阻止'), 'touchStart');
     await fireEvent(view.getByText('账号 WebView 已阻止'), 'touchMove');
     expect(onInteraction).toHaveBeenCalledTimes(2);
@@ -323,8 +321,7 @@ describe('App composition bootstrap', () => {
         if (order === 'navigation-first') hook.result.current.onLayout('feed');
         else hook.result.current.onReady();
       });
-      expect(navigationReady).toHaveBeenCalledTimes(1);
-      expect(SplashScreen.hide).toHaveBeenCalledTimes(1);
+      expectCalledOnce({ navigationReady, hide: SplashScreen.hide });
       await act(async () => hook.result.current.onLayout('feed'));
       await act(async () => hook.result.current.onReady());
       expect(SplashScreen.hide).toHaveBeenCalledTimes(1);

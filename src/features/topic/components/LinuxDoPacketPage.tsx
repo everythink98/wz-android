@@ -1,3 +1,5 @@
+import { packetFailure } from '../postStyles';
+import { transparentBackground } from '@/ui/theme/layout';
 import {
   useCallback,
   useEffect,
@@ -232,14 +234,14 @@ export function LinuxDoPacketPage({
       }
     >
       {!blockMessage && state === 'failed' ? (
-        <View style={{ flex: 1, justifyContent: 'center' }}>
+        <View style={packetFailure}>
           <RecoverableEmptyState message={failure} actionLabel="重新加载" onAction={() => setState('checking')} />
         </View>
       ) : null}
       {!blockMessage && (checking || state === 'opening' || state === 'open' || state === 'connecting') ? (
         <WebView<unknown>
           userAgent={getUserAgent?.() || undefined}
-          style={{ backgroundColor: 'transparent' }}
+          style={transparentBackground}
           containerStyle={{ backgroundColor: 'transparent', opacity: loading ? 0 : 1 }}
           importantForAccessibility={loading ? 'no-hide-descendants' : 'auto'}
           testID={checking ? 'linuxdo-packet-session' : 'linuxdo-packet-page'}

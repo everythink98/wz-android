@@ -1,3 +1,4 @@
+import { fillSpace } from '@/ui/theme/layout';
 import { requireNativeViewManager } from 'expo-modules-core';
 import {
   createContext,
@@ -13,7 +14,7 @@ import {
   useRef,
   useState
 } from 'react';
-import { type NativeSyntheticEvent, Platform, StyleSheet, View, type ViewProps, type ViewInstance } from 'react-native';
+import { type NativeSyntheticEvent, Platform, View, type ViewProps, type ViewInstance } from 'react-native';
 import Animated, { cancelAnimation, type SharedValue, useEvent, useSharedValue } from 'react-native-reanimated';
 import { useTopicSelectionBackReport } from '../useTopicRouteBeforeRemove';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
@@ -319,7 +320,7 @@ export function TopicSelectionSurface({
         revision={revision}
         rows={snapshot.valid ? snapshot.rows : []}
         horizontalTargets={horizontalTargetIds}
-        style={styles.fill}
+        style={fillSpace}
         testID="topic-selection-surface"
         onAutoScroll={onAutoScroll}
         onSelectionDragChange={onSelectionDragChange}
@@ -327,7 +328,7 @@ export function TopicSelectionSurface({
         onSelectionChange={onSelectionChange}
         onSelectionError={onSelectionError}
       >
-        <View accessible={false} style={styles.fill} testID="topic-selection-content">
+        <View accessible={false} style={fillSpace} testID="topic-selection-content">
           {children}
         </View>
       </NativeForumSelection>
@@ -368,5 +369,3 @@ export function TopicSelectionRowProvider({ active, children }: { active: boolea
 export function useTopicSelectionRowActive() {
   return useContext(TopicSelectionRowContext);
 }
-
-const styles = StyleSheet.create({ fill: { flex: 1 } });

@@ -6,6 +6,7 @@ import { normalizeNodeSeekStardustMarkers } from './stardustMarkup';
 import { prepareNodeSeekForumContent } from './topicParser';
 import { parseForumContentHtml, parseHtml } from '@/domain/forum/html';
 import { browserFetchIntentFromInit } from '@/platform/network/browserFetchIntent';
+import { expectIncludes } from '../../../tests/unit/checks';
 
 describe('NodeSeek composer write protocols', () => {
   const receipt = { receiverMemberId: '42', amount: 5, refId: 1001, description: '', oneTime: false };
@@ -234,8 +235,7 @@ describe('NodeSeek composer write protocols', () => {
     const root = parseHtml(`<p>前 ${valid} 后</p><pre><code>${valid}</code></pre><p>${invalid}</p>`);
     normalizeNodeSeekStardustMarkers(root);
     const html = root.toString();
-    expect(html).toContain(`前 <forum-nodeseek-stardust member-id="42"`);
-    expect(html).toContain('</forum-nodeseek-stardust> 后');
+    expectIncludes(html, `前 <forum-nodeseek-stardust member-id="42"`, '</forum-nodeseek-stardust> 后');
     expect(html.match(/<forum-nodeseek-stardust/g)).toHaveLength(1);
     expect(html).toContain(`<code>${valid}</code>`);
     expect(html).toContain(invalid);
@@ -276,8 +276,7 @@ describe('NodeSeek composer write protocols', () => {
       }
     );
 
-    expect(prepared.contentHtml).toContain('<forum-nodeseek-stardust');
-    expect(prepared.contentHtml).toContain('data-one-time="true"');
+    expectIncludes(prepared.contentHtml, '<forum-nodeseek-stardust', 'data-one-time="true"');
     expect(prepared.contentPlan.rows.map((row) => row.type)).toEqual(['richText', 'poll']);
   });
 

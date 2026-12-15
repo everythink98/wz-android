@@ -227,6 +227,56 @@ export function requestBodyCleanup(init: RequestInit | undefined) {
   return (init as RequestInitWithTimeout | undefined)?.[REQUEST_BODY_CLEANUP];
 }
 
+function createRequestTimeoutRace(
+  signals: readonly AbortSignal[],
+  timeoutMs: number,
+  canceledError: () => Error = () => new RequestCanceledError(),
+  timeoutError: () => Error = () => new RequestTimeoutError()
+) {
+  const controller = new AbortController();
+  let timedOut = false;
+  let cancelTimer: (() => void) | undefined;
+  const abortFromParent = () => controller.abort();
+  for (const item of signals) {
+    if (item.aborted) {
+      controller.abort();
+      break;
+    }
+    item.addEventListener('abort', abortFromParent, { once: true });
+  }
+  const { promise: abortPromise, reject: rejectAbort } = Promise.withResolvers<never>();
+  const rejectAborted = () => rejectAbort(timedOut ? timeoutError() : canceledError());
+  if (controller.signal.aborted) rejectAborted();
+  else controller.signal.addEventListener('abort', rejectAborted, { once: true });
+  const timeoutPromise =
+    timeoutMs > 0
+      ? new Promise<never>((_resolve, reject) => {
+          cancelTimer = scheduleRequestTimeout(() => {
+            timedOut = true;
+            controller.abort();
+            reject(timeoutError());
+          }, timeoutMs);
+        })
+      : undefined;
+  const cancelTimeout = () => {
+    cancelTimer?.();
+    cancelTimer = undefined;
+  };
+  return {
+    controller,
+    abortPromise,
+    isTimedOut: () => timedOut,
+    cancelTimeout,
+    detachParents: () => signals.forEach((item) => item.removeEventListener('abort', abortFromParent)),
+    race: <T>(operation: Promise<T>) =>
+      Promise.race<T>(timeoutPromise ? [operation, abortPromise, timeoutPromise] : [operation, abortPromise]),
+    dispose: () => {
+      cancelTimeout();
+      controller.signal.removeEventListener('abort', rejectAborted);
+    }
+  };
+}
+
 export async function withAbortableTimeout<T>(
   task: Promise<T> | ((signal: AbortSignal) => Promise<T>),
   {
@@ -243,44 +293,21 @@ export async function withAbortableTimeout<T>(
     deferAbortCleanup?: (cleanup: () => void) => void;
   } = {}
 ): Promise<T> {
-  const controller = new AbortController();
-  let timedOut = false;
-  let cancelTimeout: (() => void) | undefined;
-  const abortFromParent = () => controller.abort();
-  if (signal?.aborted) controller.abort();
-  else signal?.addEventListener('abort', abortFromParent, { once: true });
-  const { promise: abortPromise, reject: rejectAbort } = Promise.withResolvers<never>();
-  const rejectAborted = () => rejectAbort(timedOut ? timeoutError() : canceledError());
-  if (controller.signal.aborted) rejectAborted();
-  else controller.signal.addEventListener('abort', rejectAborted, { once: true });
-  const timeoutPromise =
-    timeoutMs > 0
-      ? new Promise<never>((_resolve, reject) => {
-          cancelTimeout = scheduleRequestTimeout(() => {
-            timedOut = true;
-            controller.abort();
-            reject(timeoutError());
-          }, timeoutMs);
-        })
-      : undefined;
+  const race = createRequestTimeoutRace(signal ? [signal] : [], timeoutMs, canceledError, timeoutError);
   try {
     const operation = Promise.resolve().then(() => {
       if (typeof task !== 'function') return task;
-      return controller.signal.aborted ? abortPromise : task(controller.signal);
+      return race.controller.signal.aborted ? race.abortPromise : task(race.controller.signal);
     });
-    const result = await Promise.race<T>(
-      timeoutPromise ? [operation, abortPromise, timeoutPromise] : [operation, abortPromise]
-    );
-    const detachParent = () => signal?.removeEventListener('abort', abortFromParent);
-    if (deferAbortCleanup) deferAbortCleanup(detachParent);
-    else detachParent();
+    const result = await race.race(operation);
+    if (deferAbortCleanup) deferAbortCleanup(race.detachParents);
+    else race.detachParents();
     return result;
   } catch (error) {
-    signal?.removeEventListener('abort', abortFromParent);
+    race.detachParents();
     throw error;
   } finally {
-    cancelTimeout?.();
-    controller.signal.removeEventListener('abort', rejectAborted);
+    race.dispose();
   }
 }
 
@@ -302,45 +329,16 @@ export async function fetchWithTimeout(
   consumeResponse?: (response: Response) => Promise<unknown>
 ) {
   let bodyCleanups: (() => void)[] | undefined = consumeResponse ? [] : undefined;
-  const controller = new AbortController();
-  let timedOut = false;
-  let cancelTimeout: (() => void) | undefined;
-  const signals = [init.signal, signal].filter(Boolean) as AbortSignal[];
-  const abortFromParent = () => controller.abort();
-  for (const item of signals) {
-    if (item.aborted) {
-      controller.abort();
-      break;
-    }
-    item.addEventListener('abort', abortFromParent, { once: true });
-  }
-
-  const { promise: abortPromise, reject: rejectAbort } = Promise.withResolvers<never>();
-  const rejectAborted = () => rejectAbort(timedOut ? new RequestTimeoutError() : new RequestCanceledError());
-  if (controller.signal.aborted) rejectAborted();
-  else controller.signal.addEventListener('abort', rejectAborted, { once: true });
-  const timeoutPromise =
-    timeoutMs > 0
-      ? new Promise<never>((_resolve, reject) => {
-          cancelTimeout = scheduleRequestTimeout(() => {
-            timedOut = true;
-            controller.abort();
-            reject(new RequestTimeoutError());
-          }, timeoutMs);
-        })
-      : undefined;
+  const race = createRequestTimeoutRace([init.signal, signal].filter(Boolean) as AbortSignal[], timeoutMs);
   try {
     const fetchPromise = Promise.resolve()
       .then(async () => {
-        if (controller.signal.aborted) return abortPromise;
+        if (race.controller.signal.aborted) return race.abortPromise;
         const requestInit: RequestInitWithTimeout = {
           ...init,
           credentials: init.credentials ?? 'include',
-          signal: controller.signal,
-          [REQUEST_TIMEOUT_CANCEL]: () => {
-            cancelTimeout?.();
-            cancelTimeout = undefined;
-          },
+          signal: race.controller.signal,
+          [REQUEST_TIMEOUT_CANCEL]: race.cancelTimeout,
           ...(consumeResponse
             ? {
                 // A composed transport may retain its abort link until the caller finishes consuming the body.
@@ -352,27 +350,22 @@ export async function fetchWithTimeout(
             : {})
         };
         const response = await fetcher(input, requestInit);
-        if (controller.signal.aborted) return abortPromise;
+        if (race.controller.signal.aborted) return race.abortPromise;
         return consumeResponse ? consumeResponse(response) : response;
       })
       .catch((error) => {
-        if (isAbortLikeError(error) || controller.signal.aborted) {
-          throw timedOut ? new RequestTimeoutError() : new RequestCanceledError({ cause: error });
+        if (isAbortLikeError(error) || race.controller.signal.aborted) {
+          throw race.isTimedOut() ? new RequestTimeoutError() : new RequestCanceledError({ cause: error });
         }
         throw error;
       });
-    return await Promise.race(
-      timeoutPromise ? [fetchPromise, abortPromise, timeoutPromise] : [fetchPromise, abortPromise]
-    );
+    return await race.race(fetchPromise);
   } finally {
-    cancelTimeout?.();
-    controller.signal.removeEventListener('abort', rejectAborted);
+    race.dispose();
     const cleanups = bodyCleanups;
     bodyCleanups = undefined;
     for (const cleanup of cleanups ?? []) cleanup();
-    for (const item of signals) {
-      item.removeEventListener('abort', abortFromParent);
-    }
+    race.detachParents();
   }
 }
 

@@ -6,6 +6,7 @@ import {
   buildNodeSeekStardustSendRequest
 } from './actionRequest';
 import { browserFetchIntentFromInit } from '@/platform/network/browserFetchIntent';
+import { textFetcher } from '../../../tests/helpers/textFetcher';
 
 function jsonResponse(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -264,13 +265,10 @@ describe('runNodeSeekAction', () => {
   });
 
   it('identifies a verification page after one write attempt', async () => {
-    const fetcher = vi.fn(
-      async () =>
-        new Response('<title>NodeSeek | security check</title>', {
-          status: 403,
-          headers: { 'content-type': 'text/html' }
-        })
-    );
+    const fetcher = textFetcher('<title>NodeSeek | security check</title>', {
+      status: 403,
+      headers: { 'content-type': 'text/html' }
+    });
 
     await expect(
       runNodeSeekAction({ request: { path: '/api/attendance?random=false', method: 'POST', headers: {} }, fetcher })
@@ -398,15 +396,12 @@ describe('runNodeSeekAction', () => {
   });
 
   it('rejects HTTP 200 non-JSON action responses', async () => {
-    const fetcher = vi.fn(
-      async () =>
-        new Response('<html>login</html>', {
-          status: 200,
-          headers: {
-            'content-type': 'text/html'
-          }
-        })
-    );
+    const fetcher = textFetcher('<html>login</html>', {
+      status: 200,
+      headers: {
+        'content-type': 'text/html'
+      }
+    });
 
     await expect(
       runNodeSeekAction({

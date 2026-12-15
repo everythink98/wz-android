@@ -1,48 +1,14 @@
 import { useMemo } from 'react';
-import { FlatList, StyleSheet, Text, View } from 'react-native';
+import { FlatList, Text, View } from 'react-native';
 import type { NodeSeekCreditEntry } from '@/domain/forum/accountData';
 import { formatDateTime } from '@/domain/forum/presentation';
 import { errorMessage } from '@/platform/network/errors';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { EmptyText, LoadingState } from '@/ui/controls/FeedbackStates';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { createUiTypography, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
 import type { CreditDay } from './nodeSeekCredits';
 import type { useNodeSeekCredits } from './useNodeSeekCredits';
-
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const ui = createUiTypography(settings);
-  return StyleSheet.create({
-    list: { flex: 1, backgroundColor: theme.surface },
-    content: { paddingHorizontal: 20, paddingBottom: 16 },
-    header: {
-      gap: 12,
-      paddingVertical: 20,
-      borderBottomColor: theme.line,
-      borderBottomWidth: StyleSheet.hairlineWidth
-    },
-    title: { ...ui.text(theme.ink, 14), fontWeight: '600' },
-    summarySlot: { minHeight: ui.size(40), justifyContent: 'center' },
-    total: {
-      ...ui.weightedText('700', theme.ink, 32, 40),
-      fontVariant: ['tabular-nums']
-    },
-    value: {
-      ...ui.weightedText('600', theme.ink, 16),
-      fontVariant: ['tabular-nums']
-    },
-    text: { ...ui.text(theme.ink, 14, 21), flexShrink: 1 },
-    meta: { ...ui.text(theme.muted, 12, 18), fontVariant: ['tabular-nums'] },
-    error: ui.text(theme.danger, 13, 19),
-    day: { gap: 4, paddingTop: 24, paddingBottom: 8 },
-    entry: { gap: 6, paddingVertical: 14, borderBottomColor: theme.line, borderBottomWidth: StyleSheet.hairlineWidth },
-    row: { flexDirection: 'row', alignItems: 'center', gap: 12, flexWrap: 'wrap', justifyContent: 'space-between' },
-    breakdown: { flexDirection: 'row', gap: 24, flexWrap: 'wrap' },
-    income: { color: theme.primary },
-    expense: { color: theme.danger },
-    footer: { alignItems: 'center', paddingVertical: 20 }
-  });
-}
+import { createNodeSeekCreditsScreenStyles } from './creditStyles';
 
 type CreditRow =
   { kind: 'day'; key: string; day: CreditDay } | { kind: 'entry'; key: string; entry: NodeSeekCreditEntry };
@@ -66,7 +32,7 @@ export function NodeSeekCreditsScreen({
   loadMore,
   refresh
 }: ReturnType<typeof useNodeSeekCredits>) {
-  const { styles } = useReaderThemeStyles(createStyles);
+  const { styles } = useReaderThemeStyles(createNodeSeekCreditsScreenStyles);
   const currencyLabel = currency === 'coin' ? '鸡腿' : '星辰';
   const { days, today } = summary;
   const rows = useMemo(() => {

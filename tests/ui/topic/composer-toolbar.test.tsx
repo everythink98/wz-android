@@ -9,6 +9,8 @@ import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
 import { createTheme, resolveReaderStyleSettings } from '@/ui/theme/tokens';
 import type { ComposerToolbarState } from '@/ui/composer/structuredComposerBridge';
 import { act, fireEvent, render } from '../render';
+import { layoutEvent } from '../../helpers/nativeEvents';
+import { expectNoCalls } from '../checks';
 
 const ready: ComposerToolbarState = {
   blockquote: false,
@@ -187,8 +189,7 @@ describe('Composer native toolbar', () => {
     await fireEvent.press(view.getByRole('button', { name: 'UBB 工具' }));
     expect(next.onPickAttachment).toHaveBeenCalledTimes(1);
     expect(next.onAction).toHaveBeenCalledWith('format');
-    expect(first.onPickAttachment).not.toHaveBeenCalled();
-    expect(first.onAction).not.toHaveBeenCalled();
+    expectNoCalls({ onPickAttachment: first.onPickAttachment, onAction: first.onAction });
   });
 
   it('blocks unavailable state, host-disabled actions and duplicate upload taps', async () => {
@@ -271,8 +272,7 @@ describe('Composer native toolbar', () => {
     expect(callback).toBeDefined();
     await act(() => expect(callback?.({ type: 'hardwareBackPress', timeStamp: 0 })).toBe(true));
     expect(view.queryByTestId('composer-toolbar-menu')).toBeNull();
-    expect(p.onAction).not.toHaveBeenCalled();
-    expect(dismiss).not.toHaveBeenCalled();
+    expectNoCalls({ onAction: p.onAction, dismiss });
   });
 
   it.each<[string, Partial<ComposerToolbarProps>]>([
@@ -334,13 +334,9 @@ describe('Composer native toolbar', () => {
     const view = await render(element());
     expect(view.getByTestId('composer-toolbar').props.onLayout).toBeUndefined();
     await fireEvent.press(view.getByRole('button', { name: '段落与标题' }));
-    await fireEvent(view.getByTestId('composer-toolbar'), 'layout', {
-      nativeEvent: { layout: { x: 0, y: 176, width: 320, height: 58 } }
-    });
+    await fireEvent(view.getByTestId('composer-toolbar'), 'layout', layoutEvent(320, 58, 176));
     expect(view.getByTestId('composer-toolbar-menu')).toBeTruthy();
-    await fireEvent(view.getByTestId('composer-toolbar'), 'layout', {
-      nativeEvent: { layout: { x: 0, y: 196, width: 320, height: 58 } }
-    });
+    await fireEvent(view.getByTestId('composer-toolbar'), 'layout', layoutEvent(320, 58, 196));
     expect(view.queryByTestId('composer-toolbar-menu')).toBeNull();
     expect(view.getByTestId('composer-toolbar').props.onLayout).toBeUndefined();
   });

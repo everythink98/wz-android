@@ -9,6 +9,7 @@ import {
   buildTopicOpeningContent as buildTopicOpeningContentFromPlan,
   buildTopicQuotedPostContentItems as buildTopicQuotedPostContentItemsFromPlan
 } from './topicOpeningPresentation';
+import { createTestReply } from '../../../../tests/helpers/topicFixtures';
 
 function buildTopicOpeningContent(topic: Parameters<typeof buildTopicOpeningContentFromPlan>[0]) {
   return buildTopicOpeningContentFromPlan(
@@ -181,15 +182,14 @@ describe('topic opening presentation', () => {
   });
 
   it('plans a giant expanded topic quote as bounded parent-list content rows', () => {
-    const quotedReply = {
-      author: 'bob',
-      contentHtml: `<p>${Array.from(
-        { length: 2000 },
-        (_, index) => `<img src="https://img.example.com/quote-${index}.jpg">`
-      ).join('')}</p>`,
-      createdAt: '2026-08-01T00:01:00.000Z',
-      floor: 8
-    };
+    const quotedReply = createTestReply(
+      8,
+      'bob',
+      `<p>${Array.from({ length: 2000 }, (_, index) => `<img src="https://img.example.com/quote-${index}.jpg">`).join(
+        ''
+      )}</p>`,
+      { createdAt: '2026-08-01T00:01:00.000Z' }
+    );
 
     const items = buildTopicQuotedPostContentItems({
       instanceKey: 'topic:42:linuxdo:77:8',
@@ -202,15 +202,15 @@ describe('topic opening presentation', () => {
   });
 
   it('exposes one bounded accepted-answer preview row before the full plan', () => {
-    const accepted = {
-      author: 'bob',
-      contentHtml: `<p>${Array.from(
+    const accepted = createTestReply(
+      2,
+      'bob',
+      `<p>${Array.from(
         { length: 2000 },
         (_, index) => `<img src="https://img.example.com/accepted-${index}.jpg">`
       ).join('')}</p>`,
-      createdAt: '2026-08-01T00:01:00.000Z',
-      floor: 2
-    };
+      { createdAt: '2026-08-01T00:01:00.000Z' }
+    );
 
     const content = buildAcceptedAnswerContentItems({ floor: 2, reply: accepted, source: 'linuxdo' });
     const repeated = buildAcceptedAnswerContentItems({ floor: 2, reply: accepted, source: 'linuxdo' });
@@ -240,12 +240,7 @@ describe('topic opening presentation', () => {
   });
 
   it('projects opening content with a paged accepted answer', () => {
-    const accepted = {
-      author: 'bob',
-      contentHtml: '<p>answer</p>',
-      createdAt: '2026-08-01T00:01:00.000Z',
-      floor: 2
-    };
+    const accepted = createTestReply(2, 'bob', '<p>answer</p>', { createdAt: '2026-08-01T00:01:00.000Z' });
     const content = buildTopicOpeningContent(topic);
     const acceptedAnswer = buildAcceptedAnswerPresentation({
       loadedQuotedReplies: { 'linuxdo:42:2': accepted },

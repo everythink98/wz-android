@@ -2,20 +2,20 @@ import { expect, it, vi } from 'vitest';
 import { loadYaohuoEmoji } from './emojiCatalog';
 import { loadYaohuoMentions } from './mentions';
 
-it.each([loadYaohuoEmoji, loadYaohuoMentions])(
-  'presents an actionable catalog or suggestion error without returning foreign data',
-  async (load) => {
-    const login = new Response('<p>身份失效了，请重新登录网站</p>');
-    await expect(load('huaji', async () => login)).rejects.toMatchObject({ loginRequired: true, reason: 'expired' });
-    await expect(
-      load('huaji', async () => new Response('<title>访问验证</title>', { status: 403 }))
-    ).rejects.toMatchObject({ loginRequired: true, reason: 'verification' });
-    await expect(load('huaji', async () => new Response('<p>bad gateway</p>'))).rejects.toThrow(/格式|搜索|表情/);
-    const foreign = Response.json([]);
-    Object.defineProperty(foreign, 'url', { value: 'https://elsewhere.invalid/catalog' });
-    await expect(load('huaji', async () => foreign)).rejects.toThrow(/妖火|yaohuo/);
-  }
-);
+it.each([
+  ['emoji', loadYaohuoEmoji],
+  ['mention', loadYaohuoMentions]
+] as const)('presents an actionable %s error without returning foreign data', async (_type, load) => {
+  const login = new Response('<p>身份失效了，请重新登录网站</p>');
+  await expect(load('huaji', async () => login)).rejects.toMatchObject({ loginRequired: true, reason: 'expired' });
+  await expect(
+    load('huaji', async () => new Response('<title>访问验证</title>', { status: 403 }))
+  ).rejects.toMatchObject({ loginRequired: true, reason: 'verification' });
+  await expect(load('huaji', async () => new Response('<p>bad gateway</p>'))).rejects.toThrow(/格式|搜索|表情/);
+  const foreign = Response.json([]);
+  Object.defineProperty(foreign, 'url', { value: 'https://elsewhere.invalid/catalog' });
+  await expect(load('huaji', async () => foreign)).rejects.toThrow(/妖火|yaohuo/);
+});
 
 it('retains permitted source and fallback addresses in the catalog’s original order', async () => {
   const fetcher = vi.fn(async (input: string, init?: RequestInit) => {

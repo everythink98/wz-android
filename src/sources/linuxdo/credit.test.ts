@@ -56,11 +56,15 @@ function fetchTransactions(orders: unknown[], { page = 1, total = orders.length 
 
 describe('LDC account and transaction reads', () => {
   it.each([
-    [new Response('', { status: 404 }), 'session-404'],
-    [new Response('unavailable', { status: 403, headers: { 'Discourse-Logged-Out': '1' } }), 'server-logged-out'],
-    [Response.json({ error_type: 'not_logged_in' }, { status: 404 }), 'server-logged-out'],
-    [Response.json({ current_user: null }), 'null-user']
-  ] as const)('requests a forum session recheck only on explicit session evidence', async (response, evidence) => {
+    ['session 404', new Response('', { status: 404 }), 'session-404'],
+    [
+      'logout header',
+      new Response('unavailable', { status: 403, headers: { 'Discourse-Logged-Out': '1' } }),
+      'server-logged-out'
+    ],
+    ['logout body', Response.json({ error_type: 'not_logged_in' }, { status: 404 }), 'server-logged-out'],
+    ['null user', Response.json({ current_user: null }), 'null-user']
+  ] as const)('requests a forum session recheck on %s', async (_reason, response, evidence) => {
     const fetcher = vi.fn<Fetcher>().mockResolvedValue(response);
     await expect(getLinuxDoCreditAccount({ userId: '42', fetcher })).rejects.toMatchObject({
       reason: 'account-recheck-required',

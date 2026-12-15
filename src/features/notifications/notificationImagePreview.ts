@@ -55,11 +55,18 @@ function imagesFromHtml(html: string, baseUrl: string) {
 
 const imageMarkup = /img|forum-sticker/i;
 
-export function createNotificationImagePreviewReader(baseUrl: string) {
+export function createNotificationImagePreviewReader(baseUrl: string, exposure: 'copy' | 'readonly' = 'copy') {
   let previous: WeakMap<NotificationMessage, { html: string; images?: ForumImagePreviewDescriptor[] }> | undefined;
+  let original: { html: string; images: ForumImagePreviewDescriptor[] } | undefined;
   return (detail: NotificationDetail | undefined) => {
     const body = detail?.contentHtml;
-    const descriptors = body && imageMarkup.test(body) ? imagesFromHtml(body, baseUrl) : [];
+    if (original?.html !== body)
+      original = body && imageMarkup.test(body) ? { html: body, images: imagesFromHtml(body, baseUrl) } : undefined;
+    const descriptors: ForumImagePreviewDescriptor[] = [];
+    const append = (images?: ForumImagePreviewDescriptor[]) => {
+      if (images) for (const image of images) descriptors.push(exposure === 'readonly' ? image : { ...image });
+    };
+    append(original?.images);
     const messages = detail?.messages ?? [];
     for (let i = 0; i < messages.length; i++) {
       const message = messages[i];
@@ -74,12 +81,8 @@ export function createNotificationImagePreviewReader(baseUrl: string) {
         entry = { html, images: imageMarkup.test(html) ? imagesFromHtml(html, baseUrl) : undefined };
         previous.set(message, entry);
       }
-      if (entry?.images) for (const image of entry.images) descriptors.push({ ...image });
+      append(entry?.images);
     }
     return descriptors;
   };
-}
-
-export function notificationImagePreviewDescriptors(detail: NotificationDetail | undefined, baseUrl: string) {
-  return createNotificationImagePreviewReader(baseUrl)(detail);
 }

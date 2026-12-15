@@ -429,7 +429,10 @@ export function createDiscourseReadingRuntime({
       nextAnchor ??= { floor: eligible[0] };
       if (
         readPosts !== current.readPosts ||
-        (current.anchor !== nextAnchor && JSON.stringify(current.anchor) !== JSON.stringify(nextAnchor))
+        current.anchor?.floor !== nextAnchor.floor ||
+        current.anchor?.revision !== nextAnchor.revision ||
+        current.anchor?.rowKey !== nextAnchor.rowKey ||
+        current.anchor?.offset !== nextAnchor.offset
       ) {
         publish(topicId, { ...current, readPosts, anchor: nextAnchor, highestKnown, localVersion: ++localVersion });
       }

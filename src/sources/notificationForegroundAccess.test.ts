@@ -1,28 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { SiteSessionViewModel } from '@/domain/session/siteSessionState';
+import { createTestSiteSessionViewModel } from '../../tests/helpers/accountSessions';
 import { readForegroundNotificationAccess } from './notificationForegroundAccess';
 
 function session(source: SiteSessionViewModel['site']): SiteSessionViewModel {
-  return {
-    site: source,
+  return createTestSiteSessionViewModel(source, {
     status: 'logged-in',
-    statusLabel: '已登录',
-    summaryLabel: '已登录',
-    cookieSummary: [],
-    isVerified: true,
-    isLoggedIn: true,
-    isVerifying: false,
-    canWrite: true,
     identityTrust: 'confirmed',
-    currentUser: {
-      source,
-      id: '42',
-      username: 'alice',
-      displayName: 'Alice',
-
-      url: 'https://example.com/u/alice'
-    }
-  };
+    currentUser: { source, id: '42', username: 'alice', displayName: 'Alice', url: 'https://example.com/u/alice' }
+  });
 }
 
 describe('foreground notification access', () => {

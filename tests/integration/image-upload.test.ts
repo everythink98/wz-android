@@ -18,6 +18,7 @@ import {
 } from '@/sources/nodeimage/upload';
 import { isNodeImageApiKeyExpiredError } from '@/sources/nodeImageUploadAccess';
 import { uploadYaohuoReplyImage, yaohuoImageUrlFromUploadResponse } from '@/sources/yaohuo/imageUpload';
+import { expectCalledOnce, expectNoCalls } from '../unit/checks';
 
 const nativeImage = vi.hoisted(() => ({
   bytes: new Uint8Array([0xff, 0xd8, 0xff]),
@@ -107,8 +108,7 @@ describe('reply image upload helpers', () => {
       );
       await uploadNodeSeekReplyImage({ apiKey: 'key', file: localImage, fetcher });
       expect(fetcher).toHaveBeenCalledTimes(1);
-      expect(nativeImage.render).not.toHaveBeenCalled();
-      expect(nativeImage.delete).not.toHaveBeenCalled();
+      expectNoCalls({ render: nativeImage.render, delete: nativeImage.delete });
       expect(nativeImage.readBytesSync).toHaveBeenCalledExactlyOnceWith(12);
       expect(nativeImage.close).toHaveBeenCalledTimes(1);
     }
@@ -122,8 +122,7 @@ describe('reply image upload helpers', () => {
       reason: 'image_conversion_failed'
     });
     expect(nativeImage.close).toHaveBeenCalledOnce();
-    expect(nativeImage.render).not.toHaveBeenCalled();
-    expect(nativeImage.delete).not.toHaveBeenCalled();
+    expectNoCalls({ render: nativeImage.render, delete: nativeImage.delete });
   });
 
   it.each(['input-limit', 'output-limit', 'empty-output', 'decode-failure', 'save-failure'])(
@@ -237,8 +236,7 @@ describe('reply image upload helpers', () => {
         'file:///cache/converted.webp',
         'file:///cache/converted.webp'
       ]);
-      expect(nativeImage.releaseImage).toHaveBeenCalledTimes(1);
-      expect(nativeImage.releaseContext).toHaveBeenCalledTimes(1);
+      expectCalledOnce({ releaseImage: nativeImage.releaseImage, releaseContext: nativeImage.releaseContext });
     } finally {
       nativeImage.delete.mockReset();
       if (implementation) nativeImage.delete.mockImplementation(implementation);
@@ -256,8 +254,7 @@ describe('reply image upload helpers', () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(nativeImage.save).toHaveBeenCalledWith({ format: 'webp', compress: 1 });
     expect(nativeImage.delete).toHaveBeenCalledExactlyOnceWith('file:///cache/converted.webp');
-    expect(nativeImage.releaseContext).toHaveBeenCalledTimes(1);
-    expect(nativeImage.releaseImage).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ releaseContext: nativeImage.releaseContext, releaseImage: nativeImage.releaseImage });
   });
 
   it('normalizes selected image files before upload', () => {

@@ -50,7 +50,7 @@ import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.TimeUnit
-import javax.xml.parsers.DocumentBuilderFactory
+import javax.xml.parsers.SAXParserFactory
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -62,6 +62,10 @@ import okhttp3.Request
 import okhttp3.Response
 import okio.Buffer
 import okio.BufferedSource
+import org.xml.sax.Attributes
+import org.xml.sax.InputSource
+import org.xml.sax.SAXException
+import org.xml.sax.helpers.DefaultHandler
 
 internal const val MAX_SVG_BYTES = 1024 * 1024
 private const val MAX_AVATAR_SVG_BYTES = 64 * 1024
@@ -190,13 +194,20 @@ private class RenderRequest(
   }
 }
 
+private val SVG_VIEWBOX_SPLIT = Regex("[\\s,]+")
+private val SVG_LENGTH_PATTERN =
+  Regex("^\\s*([+]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?)\\s*(?:([a-zA-Z%]+)\\s*)?$")
+private val POSTER_HASH_PREFIX = "wz-svg-poster-v1".toByteArray(Charsets.UTF_8)
+private val NO_STORE_HEADERS = mapOf("Cache-Control" to "no-store")
+private val EMPTY_BYTES = ByteArray(0)
+private val NO_CACHE_CONTROL = CacheControl.Builder().noCache().noStore().build()
+private val svgSaxFactory = ThreadLocal.withInitial {
+  SAXParserFactory.newInstance().apply { isNamespaceAware = true }
+}
+
 internal fun validateDecodedSvgSize(bytes: ByteArray) {
-  if (bytes.isEmpty()) {
-    throw SvgPosterException("svg_invalid_input", "SVG 内容为空。")
-  }
-  if (bytes.size > MAX_SVG_BYTES) {
-    throw SvgPosterException("svg_too_large", "SVG 超过 1 MiB 解码上限。")
-  }
+  if (bytes.isEmpty()) throw SvgPosterException("svg_invalid_input", "SVG 内容为空。")
+  if (bytes.size > MAX_SVG_BYTES) throw SvgPosterException("svg_too_large", "SVG 超过 1 MiB 解码上限。")
 }
 
 internal fun validateSvgCacheKey(cacheKey: String) {
@@ -204,9 +215,7 @@ internal fun validateSvgCacheKey(cacheKey: String) {
     cacheKey.isBlank() ||
     cacheKey.length > MAX_SVG_CACHE_KEY_CHARS ||
     cacheKey.any { it.code < 0x20 || it.code == 0x7f }
-  ) {
-    throw SvgPosterException("svg_invalid_cache_key", "SVG 缓存标识无效。")
-  }
+  ) throw SvgPosterException("svg_invalid_cache_key", "SVG 缓存标识无效。")
 }
 
 private fun validateBase64Envelope(value: String) {
@@ -217,18 +226,16 @@ private fun validateBase64Envelope(value: String) {
   var padding = 0
   for (index in value.indices) {
     val char = value[index]
-    val allowed = char in 'A'..'Z' || char in 'a'..'z' || char in '0'..'9' || char == '+' || char == '/'
-    if (allowed) {
-      if (padding != 0) {
-        throw SvgPosterException("svg_invalid_input", "SVG Base64 输入无效。")
+    when {
+      char in 'A'..'Z' || char in 'a'..'z' || char in '0'..'9' || char == '+' || char == '/' ->
+        if (padding != 0) throw SvgPosterException("svg_invalid_input", "SVG Base64 输入无效。")
+      char == '=' -> {
+        padding += 1
+        if (padding > 2 || index < value.length - 2 || value.length % 4 != 0) {
+          throw SvgPosterException("svg_invalid_input", "SVG Base64 输入无效。")
+        }
       }
-    } else if (char == '=') {
-      padding += 1
-      if (padding > 2 || index < value.length - 2 || value.length % 4 != 0) {
-        throw SvgPosterException("svg_invalid_input", "SVG Base64 输入无效。")
-      }
-    } else {
-      throw SvgPosterException("svg_invalid_input", "SVG Base64 输入无效。")
+      else -> throw SvgPosterException("svg_invalid_input", "SVG Base64 输入无效。")
     }
   }
 }
@@ -245,8 +252,7 @@ private fun decodeSvgBase64(svgBase64: String): ByteArray {
 private fun decodeSvgText(bytes: ByteArray): String {
   validateDecodedSvgSize(bytes)
   return try {
-    Charsets.UTF_8
-      .newDecoder()
+    Charsets.UTF_8.newDecoder()
       .onMalformedInput(CodingErrorAction.REPORT)
       .onUnmappableCharacter(CodingErrorAction.REPORT)
       .decode(ByteBuffer.wrap(bytes))
@@ -260,28 +266,38 @@ private fun validatedSvgRootAttributes(svg: String): SvgRootAttributes {
   if (svg.contains("<!DOCTYPE", ignoreCase = true) || svg.contains("<!ENTITY", ignoreCase = true)) {
     throw SvgPosterException("svg_invalid_input", "SVG 不允许 DTD 或实体声明。")
   }
-  val document = try {
-    DocumentBuilderFactory.newInstance().apply {
-      isNamespaceAware = true
-      isExpandEntityReferences = false
-    }.newDocumentBuilder().apply {
-      setEntityResolver { _, _ -> throw org.xml.sax.SAXException("external entity blocked") }
-    }.parse(org.xml.sax.InputSource(StringReader(svg.removePrefix("\uFEFF"))))
+  var rootName: String? = null
+  var rootUri: String? = null
+  var rootAttributes: SvgRootAttributes? = null
+  try {
+    svgSaxFactory.get()!!.newSAXParser().parse(
+      InputSource(StringReader(svg.removePrefix("\uFEFF"))),
+      object : DefaultHandler() {
+        override fun resolveEntity(publicId: String?, systemId: String?): InputSource =
+          throw SAXException("external entity blocked")
+
+        override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes) {
+          if (rootAttributes != null) return
+          rootName = localName?.takeIf { it.isNotEmpty() } ?: qName
+          rootUri = uri
+          rootAttributes = SvgRootAttributes(
+            height = attributes.getValue("height"),
+            viewBox = attributes.getValue("viewBox"),
+            width = attributes.getValue("width")
+          )
+        }
+      }
+    )
   } catch (error: Exception) {
     throw SvgPosterException("svg_invalid_input", "SVG XML 结构无效。", error)
   }
-  val root = document.documentElement
-  val rootName = root?.localName ?: root?.nodeName
-  if (!rootName.equals("svg", ignoreCase = true) ||
-    (!root.namespaceURI.isNullOrEmpty() && root.namespaceURI != "http://www.w3.org/2000/svg")
-  ) {
-    throw SvgPosterException("svg_invalid_input", "SVG 根元素无效。")
-  }
-  return SvgRootAttributes(
-    height = root.getAttribute("height").takeIf { root.hasAttribute("height") },
-    viewBox = root.getAttribute("viewBox").takeIf { root.hasAttribute("viewBox") },
-    width = root.getAttribute("width").takeIf { root.hasAttribute("width") }
-  )
+  val attributes = rootAttributes
+  if (
+    attributes == null ||
+    !rootName.equals("svg", ignoreCase = true) ||
+    (!rootUri.isNullOrEmpty() && rootUri != "http://www.w3.org/2000/svg")
+  ) throw SvgPosterException("svg_invalid_input", "SVG 根元素无效。")
+  return attributes
 }
 
 internal fun validateSvgDocument(svg: String) {
@@ -295,27 +311,18 @@ internal fun isValidSvgDocument(bytes: ByteArray): Boolean = try {
   false
 }
 
-private fun positiveFinite(value: Double?): Double? =
-  value?.takeIf { it.isFinite() && it > 0.0 }
+private fun positiveFinite(value: Double?): Double? = value?.takeIf { it.isFinite() && it > 0.0 }
 
 private fun parseViewBox(value: String?): Pair<Double, Double>? {
-  val values = value
-    ?.split(Regex("[\\s,]+"))
-    ?.mapNotNull(String::toDoubleOrNull)
-    ?: return null
-  if (values.size != 4) {
-    return null
-  }
+  val values = value?.split(SVG_VIEWBOX_SPLIT)?.mapNotNull(String::toDoubleOrNull) ?: return null
+  if (values.size != 4) return null
   val width = positiveFinite(values[2]) ?: return null
   val height = positiveFinite(values[3]) ?: return null
   return width to height
 }
 
 private fun parseSvgLength(value: String?): Double? {
-  val match = value?.let {
-    Regex("^\\s*([+]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?)\\s*(?:([a-zA-Z%]+)\\s*)?$")
-      .matchEntire(it)
-  } ?: return null
+  val match = value?.let(SVG_LENGTH_PATTERN::matchEntire) ?: return null
   val number = positiveFinite(match.groupValues[1].toDoubleOrNull()) ?: return null
   val pixels = when (match.groupValues[2].lowercase(Locale.US)) {
     "", "px" -> number
@@ -363,13 +370,10 @@ private fun computeSvgPosterDimensions(
     .coerceIn(1.0 / MAX_POSTER_EDGE.toDouble(), MAX_POSTER_EDGE.toDouble())
   var width = screenWidthPx.coerceIn(1, MAX_POSTER_EDGE).toDouble()
   var height = width * ratio
-  val pixelScale = sqrt(MAX_POSTER_PIXELS.toDouble() / (width * height))
-  val scale = min(
+  val scale = minOf(
     1.0,
-    min(
-      MAX_POSTER_EDGE.toDouble() / max(width, height),
-      pixelScale
-    )
+    MAX_POSTER_EDGE.toDouble() / max(width, height),
+    sqrt(MAX_POSTER_PIXELS.toDouble() / (width * height))
   )
   width *= scale
   height *= scale
@@ -386,6 +390,10 @@ private fun computeSvgPosterDimensions(
 
 internal fun buildSvgPosterHtml(svgBase64: String, width: Int, height: Int): String {
   validateBase64Envelope(svgBase64)
+  return formatSvgPosterHtml(svgBase64, width, height)
+}
+
+private fun formatSvgPosterHtml(svgBase64: String, width: Int, height: Int): String {
   require(width in 1..MAX_POSTER_EDGE && height in 1..MAX_POSTER_EDGE)
   require(width.toLong() * height.toLong() <= MAX_POSTER_PIXELS)
   return """<!doctype html>
@@ -394,7 +402,7 @@ internal fun buildSvgPosterHtml(svgBase64: String, width: Int, height: Int): Str
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy" content="$SVG_POSTER_CSP">
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-  <style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:transparent}img{display:block;width:100%;height:100%;object-fit:contain}</style>
+  <style>${com.wz.reader.platform.BuildConfig.SVG_POSTER_CSS}</style>
 </head>
 <body><img alt="" width="$width" height="$height" src="data:image/svg+xml;base64,$svgBase64"></body>
 </html>"""
@@ -407,9 +415,14 @@ internal fun svgPosterCacheEntriesToEvict(
   maxBytes: Long = MAX_POSTER_CACHE_BYTES
 ): Set<String> {
   require(maxFiles >= 0 && maxBytes >= 0)
-  val protectedEntries = entries.filter { it.name == protectedName }
-  var keptFiles = protectedEntries.size
-  var keptBytes = protectedEntries.sumOf { it.size.coerceAtLeast(0L) }
+  var keptFiles = 0
+  var keptBytes = 0L
+  for (entry in entries) {
+    if (entry.name == protectedName) {
+      keptFiles += 1
+      keptBytes += entry.size.coerceAtLeast(0L)
+    }
+  }
   val evictions = linkedSetOf<String>()
   entries
     .asSequence()
@@ -432,33 +445,23 @@ internal fun sha256PosterFileName(
   svgBytes: ByteArray,
   dimensions: PosterDimensions
 ): String {
-  val keyBytes = cacheKey.toByteArray(Charsets.UTF_8)
   val digest = MessageDigest.getInstance("SHA-256")
-  digest.update("wz-svg-poster-v1".toByteArray(Charsets.UTF_8))
-  digest.update(keyBytes)
-  digest.update(byteArrayOf(0))
+  digest.update(POSTER_HASH_PREFIX)
+  digest.update(cacheKey.toByteArray(Charsets.UTF_8))
+  digest.update(0.toByte())
   digest.update(svgBytes)
-  digest.update(ByteBuffer.allocate(8).putInt(dimensions.width).putInt(dimensions.height).array())
-  return buildString(68) {
-    val hex = "0123456789abcdef"
-    for (byte in digest.digest()) {
-      val value = byte.toInt() and 0xff
-      append(hex[value ushr 4])
-      append(hex[value and 0x0f])
-    }
-    append(".png")
-  }
+  val w = dimensions.width
+  val h = dimensions.height
+  digest.update(byteArrayOf(
+    (w ushr 24).toByte(), (w ushr 16).toByte(), (w ushr 8).toByte(), w.toByte(),
+    (h ushr 24).toByte(), (h ushr 16).toByte(), (h ushr 8).toByte(), h.toByte()
+  ))
+  return digest.digest().toHexString() + ".png"
 }
 
-internal fun validCachedPosterBounds(
-  width: Int,
-  height: Int,
-  expected: PosterDimensions
-): Boolean =
-  width == expected.width &&
-    height == expected.height &&
-    width in 1..MAX_POSTER_EDGE &&
-    height in 1..MAX_POSTER_EDGE &&
+internal fun validCachedPosterBounds(width: Int, height: Int, expected: PosterDimensions): Boolean =
+  width == expected.width && height == expected.height &&
+    width in 1..MAX_POSTER_EDGE && height in 1..MAX_POSTER_EDGE &&
     width.toLong() * height.toLong() <= MAX_POSTER_PIXELS
 
 private fun validCachedPoster(file: File, expected: PosterDimensions): Boolean {
@@ -469,24 +472,23 @@ private fun validCachedPoster(file: File, expected: PosterDimensions): Boolean {
     validCachedPosterBounds(options.outWidth, options.outHeight, expected)
 }
 
-private fun fitsSvgPosterBudget(sizes: LongArray): Boolean {
-  if (sizes.size > MAX_POSTER_CACHE_FILES) return false
-  var available = MAX_POSTER_CACHE_BYTES
-  for (size in sizes) {
-    if (size > available) return false
-    available -= size
-  }
-  return true
-}
-
 private fun pruneSvgPosterCache(cacheDir: File, protectedName: String?) {
   val files = cacheDir.listFiles() ?: return
+  val posters = ArrayList<File>()
+  val sizes = LongArray(files.size)
+  var available = MAX_POSTER_CACHE_BYTES
   for (file in files) {
-    if (file.name.endsWith(".tmp") && file.isFile) file.delete()
+    when {
+      file.name.endsWith(".tmp") && file.isFile -> file.delete()
+      file.name.endsWith(".png") && file.isFile -> {
+        val size = file.length()
+        sizes[posters.size] = size
+        posters.add(file)
+        if (available >= 0) available -= size
+      }
+    }
   }
-  val posters = files.filter { it.name.endsWith(".png") && it.isFile }
-  val sizes = LongArray(posters.size) { posters[it].length() }
-  if (fitsSvgPosterBudget(sizes)) return
+  if (posters.size <= MAX_POSTER_CACHE_FILES && available >= 0) return
 
   val entries = posters.mapIndexed { index, file ->
     SvgPosterCacheEntry(file.name, sizes[index], file.lastModified())
@@ -527,7 +529,7 @@ private fun preparePoster(request: RenderRequest): PreparedPoster {
     if (file.exists()) file.delete()
     file
   }
-  val html = buildSvgPosterHtml(Base64.encodeToString(bytes, Base64.NO_WRAP), dimensions.width, dimensions.height)
+  val html = formatSvgPosterHtml(Base64.encodeToString(bytes, Base64.NO_WRAP), dimensions.width, dimensions.height)
   return PreparedPoster(dimensions, documentDimensions, outputFile, html, false)
 }
 
@@ -583,10 +585,8 @@ private fun writePosterBitmap(
   publication: SvgPosterPublication,
   encodePng: (Bitmap, OutputStream) -> Unit
 ): Boolean {
-  val tempFile = File(outputFile.parentFile, "." + outputFile.nameWithoutExtension + ".tmp")
-  if (tempFile.exists()) {
-    tempFile.delete()
-  }
+  val tempFile = File(outputFile.parentFile, ".${outputFile.nameWithoutExtension}.tmp")
+  if (tempFile.exists()) tempFile.delete()
   try {
     FileOutputStream(tempFile).use { output ->
       encodePng(bitmap, output)
@@ -608,13 +608,8 @@ internal fun boundedSvgBytes(source: BufferedSource, maxBytes: Int = MAX_SVG_BYT
   val buffer = Buffer()
   var total = 0L
   while (total <= maxBytes.toLong()) {
-    val read = source.read(
-      buffer,
-      min(8192L, maxBytes.toLong() + 1L - total)
-    )
-    if (read == -1L) {
-      return buffer.readByteArray()
-    }
+    val read = source.read(buffer, min(8192L, maxBytes.toLong() + 1L - total))
+    if (read == -1L) return buffer.readByteArray()
     total += read
   }
   return null
@@ -637,12 +632,13 @@ private object SvgDocumentFetcherRuntime {
     val request = try {
       Request.Builder()
         .url(url)
-        .cacheControl(CacheControl.Builder().noCache().noStore().build())
+        .cacheControl(NO_CACHE_CONTROL)
+        .tag(ImageRequestPurpose::class.java, ImageRequestPurpose.SVG_PROBE)
         .apply {
           val iterator = headers.keySetIterator()
           while (iterator.hasNextKey()) {
             val name = iterator.nextKey()
-            headers.getString(name)?.let { value -> header(name, value) }
+            headers.getString(name)?.let { header(name, it) }
           }
         }
         .build()
@@ -650,15 +646,13 @@ private object SvgDocumentFetcherRuntime {
       promise.reject("svg_invalid_request", "SVG 请求无效。", error)
       return
     }
-    val call = NetworkProxyRuntime.imageCallFactory.newCall(
-      request.newBuilder().tag(ImageRequestPurpose::class.java, ImageRequestPurpose.SVG_PROBE).build()
-    )
+    val call = NetworkProxyRuntime.imageCallFactory.newCall(request)
     val maxBytes = if (avatar) MAX_AVATAR_SVG_BYTES else MAX_SVG_BYTES
     call.timeout().timeout(boundedSvgFetchTimeoutMs(timeoutMs), TimeUnit.MILLISECONDS)
+    fun resolveOnMain(value: Any?) { mainHandler.post { promise.resolve(value) } }
+    fun rejectFetch(error: IOException) { mainHandler.post { promise.reject("svg_fetch_failed", "SVG 读取失败。", error) } }
     call.enqueue(object : Callback {
-      override fun onFailure(call: Call, error: IOException) {
-        mainHandler.post { promise.reject("svg_fetch_failed", "SVG 读取失败。", error) }
-      }
+      override fun onFailure(call: Call, error: IOException) = rejectFetch(error)
 
       override fun onResponse(call: Call, response: Response) {
         response.use {
@@ -666,33 +660,19 @@ private object SvgDocumentFetcherRuntime {
           val unspecified = avatar && (
             contentType.isNullOrBlank() || contentType.substringBefore(';').trim().equals("application/octet-stream", true)
           )
-          if (!response.isSuccessful || (!isSvgResponseContentType(contentType) && !unspecified)) {
-            mainHandler.post { promise.resolve(null) }
-            return
-          }
-          val body = response.body ?: run {
-            mainHandler.post { promise.resolve(null) }
-            return
-          }
-          if (body.contentLength() > maxBytes) {
-            mainHandler.post { promise.resolve(null) }
-            return
-          }
+          val body = response.body
+          if (!response.isSuccessful || (!isSvgResponseContentType(contentType) && !unspecified) ||
+            body == null || body.contentLength() > maxBytes
+          ) return resolveOnMain(null)
           val bytes = try {
             boundedSvgBytes(body.source(), maxBytes)
           } catch (error: IOException) {
-            mainHandler.post { promise.reject("svg_fetch_failed", "SVG 读取失败。", error) }
-            return
-          }
-          if (bytes == null) {
-            mainHandler.post { promise.resolve(null) }
-            return
-          }
-          val result = Arguments.createMap().apply {
+            return rejectFetch(error)
+          } ?: return resolveOnMain(null)
+          resolveOnMain(Arguments.createMap().apply {
             putString("base64", Base64.encodeToString(bytes, Base64.NO_WRAP))
             putBoolean("noStore", response.cacheControl.noStore)
-          }
-          mainHandler.post { promise.resolve(result) }
+          })
         }
       }
     })
@@ -737,24 +717,14 @@ internal class SvgPosterRenderer(
     return webView != null
   }
 
-  fun enqueue(
-    context: Context,
-    svgBase64: String,
-    cacheKey: String?,
-    timeoutMs: Long,
-    promise: Promise
-  ) {
+  fun enqueue(context: Context, svgBase64: String, cacheKey: String?, timeoutMs: Long, promise: Promise) {
     if (!tryAdmit()) {
       promise.reject("svg_queue_full", "SVG 海报渲染队列已满。")
       return
     }
     val request = RenderRequest(
-      ids.getAndIncrement(),
-      context,
-      svgBase64,
-      cacheKey,
-      timeoutMs.coerceIn(1L, TOTAL_RENDER_TIMEOUT_MS),
-      promise
+      ids.getAndIncrement(), context, svgBase64, cacheKey,
+      timeoutMs.coerceIn(1L, TOTAL_RENDER_TIMEOUT_MS), promise
     )
     mainHandler.post {
       val remainingMs = request.deadlineUptimeMs - SystemClock.uptimeMillis()
@@ -771,12 +741,8 @@ internal class SvgPosterRenderer(
   private fun tryAdmit(): Boolean {
     while (true) {
       val current = admittedRequests.get()
-      if (current >= MAX_RENDER_REQUESTS) {
-        return false
-      }
-      if (admittedRequests.compareAndSet(current, current + 1)) {
-        return true
-      }
+      if (current >= MAX_RENDER_REQUESTS) return false
+      if (admittedRequests.compareAndSet(current, current + 1)) return true
     }
   }
 
@@ -786,30 +752,47 @@ internal class SvgPosterRenderer(
     val request = queue.pollFirst() ?: return
     request.prepare()
     active = request
+    submitRequestWork(request, "svg_render_failed", "SVG 海报准备失败。") {
+      // The immediate rollback may have been rejected. Never reuse that file as a cache hit.
+      if (request.cacheKey != null && !publication.discardUnaccepted()) {
+        throw SvgPosterException("svg_cache_failed", "无法清理未确认的 SVG 海报缓存。")
+      }
+      val prepared = preparePoster(request)
+      mainHandler.post {
+        if (active !== request) return@post
+        if (prepared.cacheHit) {
+          succeed(request, prepared, Uri.fromFile(checkNotNull(prepared.outputFile)).toString())
+        } else {
+          loadPoster(request, prepared)
+        }
+      }
+    }
+  }
+
+  private fun submitRequestWork(
+    request: RenderRequest,
+    fallbackCode: String,
+    fallbackMessage: String,
+    cleanup: (() -> Unit)? = null,
+    work: () -> Unit
+  ) {
     val accepted = submit {
       try {
-        // The immediate rollback may have been rejected. Never reuse that file as a cache hit.
-        if (request.cacheKey != null && !publication.discardUnaccepted()) {
-          throw SvgPosterException("svg_cache_failed", "无法清理未确认的 SVG 海报缓存。")
-        }
-        val prepared = preparePoster(request)
-        mainHandler.post {
-          if (active !== request) return@post
-          if (prepared.cacheHit) {
-            succeed(request, prepared, Uri.fromFile(checkNotNull(prepared.outputFile)).toString())
-          } else {
-            loadPoster(request, prepared)
-          }
-        }
+        work()
       } catch (error: OutOfMemoryError) {
         mainHandler.post { fail(request, "svg_render_oom", "SVG 海报渲染内存不足。", error) }
       } catch (error: SvgPosterException) {
-        mainHandler.post { fail(request, error.code, error.message ?: "SVG 海报准备失败。", error) }
+        mainHandler.post { fail(request, error.code, error.message ?: fallbackMessage, error) }
       } catch (error: Exception) {
-        mainHandler.post { fail(request, "svg_render_failed", error.message ?: "SVG 海报准备失败。", error) }
+        mainHandler.post { fail(request, fallbackCode, error.message ?: fallbackMessage, error) }
+      } finally {
+        cleanup?.invoke()
       }
     }
-    if (!accepted) fail(request, "svg_render_failed", "SVG 海报处理线程不可用。", null)
+    if (!accepted) {
+      cleanup?.invoke()
+      fail(request, "svg_render_failed", "SVG 海报处理线程不可用。", null)
+    }
   }
 
   private fun submit(task: Runnable): Boolean = try {
@@ -860,12 +843,8 @@ internal class SvgPosterRenderer(
     created.webViewClient = object : WebViewClient() {
       override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean = true
 
-      override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-        if (request.url.scheme.equals("data", ignoreCase = true)) {
-          return null
-        }
-        return blockedWebResource()
-      }
+      override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
+        if (request.url.scheme.equals("data", ignoreCase = true)) null else blockedWebResource()
 
       override fun onPageFinished(view: WebView, url: String) {
         val lease = rendererLease
@@ -903,12 +882,7 @@ internal class SvgPosterRenderer(
   }
 
   private fun blockedWebResource(): WebResourceResponse = WebResourceResponse(
-    "text/plain",
-    "UTF-8",
-    403,
-    "Blocked",
-    mapOf("Cache-Control" to "no-store"),
-    ByteArrayInputStream(ByteArray(0))
+    "text/plain", "UTF-8", 403, "Blocked", NO_STORE_HEADERS, ByteArrayInputStream(EMPTY_BYTES)
   )
 
   private fun loadPoster(request: RenderRequest, prepared: PreparedPoster) {
@@ -981,30 +955,16 @@ internal class SvgPosterRenderer(
       bitmap.recycle()
       return
     }
-    val accepted = submit {
-      try {
-        if (!request.canEncode) return@submit
-        val uri = prepared.outputFile?.let { file ->
-          if (!writePosterBitmap(request, bitmap, file, publication, encodePng)) return@submit
-          Uri.fromFile(file).toString()
-        } ?: InlinePosterPng().use { png ->
-          encodePng(bitmap, png)
-          png.dataUri()
-        }
-        mainHandler.post { succeed(request, prepared, uri) }
-      } catch (error: OutOfMemoryError) {
-        mainHandler.post { fail(request, "svg_render_oom", "SVG 海报渲染内存不足。", error) }
-      } catch (error: SvgPosterException) {
-        mainHandler.post { fail(request, error.code, error.message ?: "SVG 海报写入失败。", error) }
-      } catch (error: Exception) {
-        mainHandler.post { fail(request, "svg_cache_failed", error.message ?: "SVG 海报写入失败。", error) }
-      } finally {
-        bitmap.recycle()
+    submitRequestWork(request, "svg_cache_failed", "SVG 海报写入失败。", cleanup = bitmap::recycle) {
+      if (!request.canEncode) return@submitRequestWork
+      val uri = prepared.outputFile?.let { file ->
+        if (!writePosterBitmap(request, bitmap, file, publication, encodePng)) return@submitRequestWork
+        Uri.fromFile(file).toString()
+      } ?: InlinePosterPng().use { png ->
+        encodePng(bitmap, png)
+        png.dataUri()
       }
-    }
-    if (!accepted) {
-      bitmap.recycle()
-      fail(request, "svg_render_failed", "SVG 海报处理线程不可用。", null)
+      mainHandler.post { succeed(request, prepared, uri) }
     }
   }
 
@@ -1014,13 +974,13 @@ internal class SvgPosterRenderer(
   private fun succeed(request: RenderRequest, prepared: PreparedPoster, uri: String) {
     if (request.expired) return timeout(request)
     settle(request, success = true) {
-      val result = Arguments.createMap()
-      result.putString("uri", uri)
-      result.putDouble("documentWidth", prepared.documentDimensions.width)
-      result.putDouble("documentHeight", prepared.documentDimensions.height)
-      result.putInt("width", prepared.dimensions.width)
-      result.putInt("height", prepared.dimensions.height)
-      request.promise.resolve(result)
+      request.promise.resolve(Arguments.createMap().apply {
+        putString("uri", uri)
+        putDouble("documentWidth", prepared.documentDimensions.width)
+        putDouble("documentHeight", prepared.documentDimensions.height)
+        putInt("width", prepared.dimensions.width)
+        putInt("height", prepared.dimensions.height)
+      })
     }
   }
 
@@ -1089,14 +1049,9 @@ internal class SvgPosterRenderer(
   }
 }
 
-internal fun svgPosterWebViewCreationCount(): Int =
-  svgPosterRenderer.webViewCreationCount()
-
-internal fun svgPosterWebViewDestructionCount(): Int =
-  svgPosterRenderer.webViewDestructionCount()
-
-internal fun hasRetainedSvgPosterWebView(): Boolean =
-  svgPosterRenderer.hasRetainedWebView()
+internal fun svgPosterWebViewCreationCount(): Int = svgPosterRenderer.webViewCreationCount()
+internal fun svgPosterWebViewDestructionCount(): Int = svgPosterRenderer.webViewDestructionCount()
+internal fun hasRetainedSvgPosterWebView(): Boolean = svgPosterRenderer.hasRetainedWebView()
 
 internal fun enqueueSvgPosterForTest(
   context: Context,
@@ -1104,15 +1059,7 @@ internal fun enqueueSvgPosterForTest(
   cacheKey: String?,
   promise: Promise,
   timeoutMs: Long = TOTAL_RENDER_TIMEOUT_MS
-) {
-  svgPosterRenderer.enqueue(
-    context.applicationContext,
-    svgBase64,
-    cacheKey,
-    timeoutMs,
-    promise
-  )
-}
+) = svgPosterRenderer.enqueue(context.applicationContext, svgBase64, cacheKey, timeoutMs, promise)
 
 class SvgRendererModule(
   private val reactContext: ReactApplicationContext
@@ -1120,25 +1067,16 @@ class SvgRendererModule(
   override fun getName(): String = "SvgRendererModule"
 
   @ReactMethod
-  fun fetchSvgDocument(url: String, headers: ReadableMap, timeoutMs: Double, promise: Promise) {
+  fun fetchSvgDocument(url: String, headers: ReadableMap, timeoutMs: Double, promise: Promise) =
     SvgDocumentFetcherRuntime.fetch(url, headers, timeoutMs, promise)
-  }
 
   @ReactMethod
-  fun fetchAvatarSvgDocument(url: String, headers: ReadableMap, timeoutMs: Double, promise: Promise) {
+  fun fetchAvatarSvgDocument(url: String, headers: ReadableMap, timeoutMs: Double, promise: Promise) =
     SvgDocumentFetcherRuntime.fetch(url, headers, timeoutMs, promise, avatar = true)
-  }
 
   @ReactMethod
-  fun renderPoster(svgBase64: String, cacheKey: String?, timeoutMs: Double, promise: Promise) {
-    svgPosterRenderer.enqueue(
-      reactContext.applicationContext,
-      svgBase64,
-      cacheKey,
-      timeoutMs.toLong(),
-      promise
-    )
-  }
+  fun renderPoster(svgBase64: String, cacheKey: String?, timeoutMs: Double, promise: Promise) =
+    svgPosterRenderer.enqueue(reactContext.applicationContext, svgBase64, cacheKey, timeoutMs.toLong(), promise)
 }
 
 class SvgRendererPackage : BaseReactPackage() {
@@ -1148,12 +1086,7 @@ class SvgRendererPackage : BaseReactPackage() {
   override fun getReactModuleInfoProvider(): ReactModuleInfoProvider = ReactModuleInfoProvider {
     mapOf(
       "SvgRendererModule" to ReactModuleInfo(
-        "SvgRendererModule",
-        SvgRendererModule::class.java.name,
-        false,
-        false,
-        false,
-        false,
+        "SvgRendererModule", SvgRendererModule::class.java.name, false, false, false, false
       )
     )
   }

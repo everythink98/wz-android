@@ -1,17 +1,14 @@
+import { createListenerSet } from '@/domain/shared/listenerSet';
+
 let pending: ReadonlySet<string> = new Set();
-const listeners = new Set<() => void>();
+const listeners = createListenerSet();
 
 export function nodeSeekInteractionCheckKey(identityKey: string, actionKey: string) {
   return JSON.stringify([identityKey, actionKey]);
 }
 
 export const nodeSeekInteractionChecks = {
-  subscribe(listener: () => void) {
-    listeners.add(listener);
-    return () => {
-      listeners.delete(listener);
-    };
-  },
+  subscribe: listeners.subscribe,
   snapshot: () => pending,
   set(key: string, needsCheck: boolean) {
     if (pending.has(key) === needsCheck) return;
@@ -19,6 +16,6 @@ export const nodeSeekInteractionChecks = {
     if (needsCheck) next.add(key);
     else next.delete(key);
     pending = next;
-    for (const listener of listeners) listener();
+    listeners.notify();
   }
 };

@@ -43,15 +43,9 @@ import {
 import { isTopicReplyIntent, type ComposerIntent, type ComposerSite } from '@/domain/forum/structuredComposer';
 import { recordUserInteraction } from '@/platform/network/userPresence';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import {
-  readerRadii,
-  type ReaderStyleSettings,
-  fontFamilyValue,
-  type ReaderTheme,
-  textSizeStyle
-} from '@/ui/theme/tokens';
 import type { ComposerToolbarAction, ComposerToolbarState } from './structuredComposerBridge';
 import { YAOHUO_FACE_ITEMS } from './expressionCatalogs';
+import { createComposerToolbarStyles } from './styles';
 
 export type ComposerToolbarProps = {
   state: ComposerToolbarState | null;
@@ -213,66 +207,6 @@ function toolbarLayout({
   return { buttons, rich, topic, inlineUpload, yaohuoReply };
 }
 
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  return StyleSheet.create({
-    root: {
-      height: 58,
-      flexShrink: 0,
-      backgroundColor: theme.surface2,
-      borderTopColor: theme.line,
-      borderTopWidth: StyleSheet.hairlineWidth,
-      justifyContent: 'center'
-    },
-    topic: { height: 56, backgroundColor: theme.surface },
-    yaohuoReply: { height: 56, backgroundColor: theme.surface },
-    row: { alignItems: 'center', paddingHorizontal: 8, gap: 8 },
-    yaohuoReplyRow: { gap: 2 },
-    topicRow: { flex: 1, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 8 },
-    button: {
-      minWidth: 48,
-      minHeight: 48,
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'center',
-      gap: 5,
-      paddingHorizontal: 10,
-      borderRadius: readerRadii.control
-    },
-    topicButton: { flex: 1 },
-    yaohuoReplyButton: { flexDirection: 'column', gap: 2, paddingHorizontal: 3 },
-    yaohuoReplyLabel: {
-      ...textSizeStyle(Math.round(11 * settings.uiFontScale))
-    },
-    selected: { backgroundColor: theme.primarySoft },
-    disabled: { opacity: 0.45 },
-    text: {
-      color: theme.ink,
-      fontFamily: fontFamilyValue(settings.uiFontFamily),
-      ...textSizeStyle(Math.round(13 * Math.min(settings.uiFontScale, 1.15)))
-    },
-    selectedText: { color: theme.dark ? theme.primary : theme.primaryStrong },
-    overlay: { ...StyleSheet.absoluteFill, zIndex: 20 },
-    menu: {
-      position: 'absolute',
-      backgroundColor: theme.surface,
-      borderColor: theme.line,
-      borderWidth: StyleSheet.hairlineWidth,
-      borderRadius: readerRadii.surface,
-      elevation: 4,
-      overflow: 'hidden'
-    },
-    menuItem: {
-      minHeight: 48,
-      paddingHorizontal: 14,
-      paddingVertical: 10,
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'space-between',
-      gap: 8
-    }
-  });
-}
-
 export function ComposerToolbar({
   state,
   site,
@@ -285,7 +219,7 @@ export function ComposerToolbar({
   hostRef,
   menuHostName
 }: ComposerToolbarProps) {
-  const { styles, theme } = useReaderThemeStyles(createStyles);
+  const { styles, theme } = useReaderThemeStyles(createComposerToolbarStyles);
   const window = useWindowDimensions();
   const barRef = useRef<ViewInstance>(null);
   const requestGeneration = useRef(0);

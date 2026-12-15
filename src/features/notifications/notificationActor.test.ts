@@ -1,18 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { ForumNotification } from '@/domain/notifications/models';
 import { notificationActorUser } from './notificationActor';
+import { informationNotification } from '../../../tests/helpers/notificationFixtures';
 
 function notification(source: ForumNotification['source'], actor: ForumNotification['actor']): ForumNotification {
-  return {
-    source,
-    id: '1',
-    kind: 'private-message',
-    actor,
-    title: '消息',
-    createdAt: null,
-    unread: false,
-    target: { type: 'information' }
-  };
+  return informationNotification({ source, id: '1', kind: 'private-message', actor, title: '消息', unread: false });
 }
 
 describe('notification actor navigation', () => {

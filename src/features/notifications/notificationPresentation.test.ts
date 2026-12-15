@@ -1,26 +1,40 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ForumNotification } from '@/domain/notifications/models';
 import {
+  createNotificationPageProjection,
   notificationAccessibilityLabel,
   notificationTitleText,
   notificationTimeText,
   sortNotifications
 } from './notificationPresentation';
+import { informationNotification } from '../../../tests/helpers/notificationFixtures';
 
 function item(id: string, createdAt: string | null, unread = true): ForumNotification {
-  return {
+  return informationNotification({
     source: 'nodeseek',
     id,
-    kind: 'reply',
     actor: { name: '张三' },
     title: '回复了你的主题',
     createdAt,
-    unread,
-    target: { type: 'information' }
-  };
+    unread
+  });
 }
 
 describe('notification presentation', () => {
+  it('merges appended notifications with stable ties, then replaces duplicates and restarts after a refresh', () => {
+    const project = createNotificationPageProjection();
+    const page = (...items: ForumNotification[]) => ({ items, errors: {}, hasMore: true, nextPage: {} });
+    const time = '2026-08-01T00:00:00Z';
+    const first = page(item('1', time), item('2', null));
+    const second = page(item('3', time), item('4', null), item('5', '2026-08-02T00:00:00Z'));
+    const old = project([first]);
+    expect(project([first, second]).map(({ id }) => id)).toEqual(['5', '1', '3', '2', '4']);
+    const replacement = item('2', time, false);
+    expect(project([first, second, page(replacement)])[2]).toBe(replacement);
+    expect(project([second])).toEqual(sortNotifications(second.items));
+    expect(old).toEqual(first.items);
+  });
+
   it('sorts known times while preserving unknown-time arrival order', () => {
     const result = sortNotifications([
       item('unknown-a', null),

@@ -18,6 +18,7 @@ import Animated, {
 import { KeyboardState } from 'react-native-keyboard-controller';
 import type { ComposerPresentation } from '@/domain/forum/structuredComposer';
 import { ComposerKeyboardHost, type ComposerKeyboardHostHandle } from '@/ui/composer/ComposerKeyboardHost';
+import { composerPanelStyles as styles } from './styles';
 
 function ComposerKeyboardSource({ publish }: { publish: PublishKeyboardSource }) {
   useComposerKeyboardSource(publish);
@@ -177,7 +178,7 @@ export function FixedComposerPanel({
         accessible={false}
         accessibilityElementsHidden={!presented || !backdropAction}
         importantForAccessibility={presented && backdropAction ? 'auto' : 'no-hide-descendants'}
-        style={[StyleSheet.absoluteFill, { backgroundColor: 'black' }, backdropStyle]}
+        style={[StyleSheet.absoluteFill, styles.backdrop, backdropStyle]}
       >
         {backdropAction && (
           <Pressable
@@ -214,9 +215,3 @@ export function FixedComposerPanel({
     </View>
   );
 }
-
-const styles = StyleSheet.create({
-  panel: { position: 'absolute', left: 0, right: 0, overflow: 'hidden' },
-  content: { flex: 1 },
-  dynamicContent: { flexGrow: 0, flexShrink: 0 }
-});

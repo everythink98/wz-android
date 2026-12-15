@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout } from 'node:timers/promises';
-import { captureDeviceScreenshot } from './device-screenshot.mjs';
 import { androidGestureCommands, prepareDeviceEvidence } from './agent-device-runtime.mjs';
+import {
+  assertSettledFeedSourcePage,
+  captureRefreshIndicatorBlue,
+  selectFeedSourceAtTop,
+  sendMotionEvent
+} from './feed-gesture-helpers.mjs';
 
 // Light theme, a readable source. Only refreshes reads; never opens or modifies posts.
 const serial = process.env.ANDROID_SERIAL;
@@ -13,12 +17,9 @@ const mode = process.argv[3] || 'pulls';
 assert(serial && evidence, 'Set ANDROID_SERIAL and pass an ignored evidence directory.');
 assert(['pulls', 'interruptions'].includes(mode), 'Select pulls or interruptions.');
 prepareDeviceEvidence(evidence);
-const adb = (...args) => execFileSync('adb', ['-s', serial, ...args]);
 const { run: device, snapshot } = androidGestureCommands(serial);
 const results = [];
-device('press', 'id="feed-source-all"');
-device('press', 'id="feed-source-yaohuo"');
-device('wait', 'id="feed-topic-first"', '60000');
+selectFeedSourceAtTop(device, 'yaohuo');
 await setTimeout(1000);
 const list = snapshot().find((node) => node.identifier === 'feed-outcome-data-yaohuo-default')?.rect;
 assert(list?.x === 0 && list.height > 0, 'Start on a full, loaded Yaohuo list.');
@@ -26,18 +27,7 @@ const rail = snapshot().find((node) => node.identifier === 'feed-secondary-yaohu
 const x = Math.round(list.width * 0.51);
 const y = Math.round(list.y + list.height * 0.3);
 const end = Math.round(list.y + list.height * 0.9);
-function capture(name) {
-  const { width, data } = captureDeviceScreenshot(serial, evidence, name);
-  let blue = 0;
-  // This strip may include selected tabs; compare against the captured baseline and inspect candidates.
-  for (let cy = list.y; cy < list.y + list.height * 0.3; cy++) {
-    for (let cx = Math.round(width * 0.44); cx < width * 0.56; cx++) {
-      const i = (cy * width + cx) * 4;
-      if (data[i + 2] > 160 && data[i + 2] - data[i] > 35 && data[i + 2] - data[i + 1] > 15) blue++;
-    }
-  }
-  return blue;
-}
+const capture = (name) => captureRefreshIndicatorBlue(serial, evidence, name, list).blue;
 const baseline = capture('before');
 async function settled(name, timeout = 1000, source = 'yaohuo') {
   let blue;
@@ -49,20 +39,16 @@ async function settled(name, timeout = 1000, source = 'yaohuo') {
   assert(blue <= baseline + 20, `${name}: refresh indicator must retract.`);
   device('wait', 'id="feed-topic-first"', '60000');
   const nodes = snapshot();
-  assert(nodes.some((n) => n.identifier === `feed-source-${source}` && n.label?.includes('已选择')));
+  assertSettledFeedSourcePage(nodes, `feed-source-${source}`, rail.width, name);
   assert(
     nodes.some((n) => n.identifier?.startsWith(`feed-outcome-data-${source}-`)),
     'The settled list must belong to the selected source.'
   );
-  const rect = nodes.find((n) => n.identifier === `feed-secondary-${source}`)?.rect;
-  assert(rect?.x === 0 && rect.width === rail.width, 'Source and full secondary rail must agree.');
   results.push({ name, baselineBlue: baseline, settledBlue: blue });
   writeFileSync(path.join(evidence, 'results.json'), JSON.stringify(results, null, 2));
   console.log(`PASS ${name}`);
 }
-function motion(action, tx, ty) {
-  adb('shell', 'input', 'motionevent', action, String(tx), String(ty));
-}
+const motion = (action, tx, ty) => sendMotionEvent(serial, action, tx, ty);
 if (mode === 'pulls') {
   for (const distance of [50, 100]) {
     device('gesture', 'pan', String(x), String(y), '0', String(distance), '600');

@@ -6,15 +6,15 @@ import { createEmptyReaderData, type FollowedUserRecord, type TopicRecord } from
 import { LibraryScreen } from '@/features/library/LibraryScreen';
 import { allLibraryFilters, resolveLibraryFilters } from '@/features/library/model/libraryFilters';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
+import {
+  ALL_VISUAL_SOURCES,
+  createRenderedVisualScenario,
+  createVisualTopic,
+  noop,
+  noStyles,
+  VISUAL_FIXED_TIME as FIXED_TIME
+} from '../../scenarioFixtures';
 import type { VisualScenarioDefinition } from '../../types';
-
-const FIXED_TIME = '2026-08-29T08:00:00.000Z';
-const noop = () => undefined;
-const noStyles = () => null;
-
-function createEnabledSources(): readonly Source[] {
-  return ['v2ex', 'linuxdo', 'nodeseek', 'yaohuo'];
-}
 
 function createCategories(): Category[] {
   return [
@@ -25,18 +25,16 @@ function createCategories(): Category[] {
 }
 
 function topic(source: Source, id: string, title: string, categoryId: string, category: string): Topic {
-  return {
+  return createVisualTopic({
     source,
     id,
     title,
     excerpt: '用清晰步骤记录范围、状态与证据，便于逐项复核。',
-    author: '示例作者',
     categoryId,
     category,
     url: `https://library.visual.invalid/${source}/${id}`,
-    createdAt: FIXED_TIME,
     replyCount: Number(id) + 2
-  };
+  });
 }
 
 function createRecords(): TopicRecord[] {
@@ -85,7 +83,7 @@ function createFollowedUsers(): FollowedUserRecord[] {
 
 function LibraryScenario({
   empty = false,
-  sources = createEnabledSources(),
+  sources = ALL_VISUAL_SOURCES,
   tab
 }: {
   empty?: boolean;
@@ -138,20 +136,13 @@ function rendered(
   tags: readonly string[],
   state: 'populated' | 'sources-disabled' = 'populated'
 ): VisualScenarioDefinition {
-  return {
-    capabilityIds,
-    id,
-    kind: 'rendered',
-    tags: ['library', tab, ...tags],
-    title,
-    render: () => (
-      <LibraryScenario
-        empty={state === 'sources-disabled'}
-        sources={state === 'sources-disabled' ? [] : createEnabledSources()}
-        tab={tab}
-      />
-    )
-  };
+  return createRenderedVisualScenario('library', id, title, capabilityIds, [tab, ...tags], () => (
+    <LibraryScenario
+      empty={state === 'sources-disabled'}
+      sources={state === 'sources-disabled' ? [] : ALL_VISUAL_SOURCES}
+      tab={tab}
+    />
+  ));
 }
 
 export const libraryVisualScenarios: readonly VisualScenarioDefinition[] = [

@@ -14,9 +14,13 @@ import {
   accessRequirementFromPlainText,
   accessRequirementFromText
 } from '@/domain/forum/accessRequirements';
-import { parseYaohuoListHtml } from '@/sources/yaohuo/feedParser';
-import { parseYaohuoTopicHtml } from '@/sources/yaohuo/topicParser';
+import { parseYaohuoListHtml, parseYaohuoTopicHtml } from '../helpers/yaohuoHtml';
 import { forumAccessRequirementText } from '@/domain/forum/presentation';
+import { nodeSeekComment } from '../helpers/nodeSeekPayload';
+
+function htmlFetcher(body: string, status = 200) {
+  return vi.fn(async () => new Response(body, { status, headers: { 'content-type': 'text/html' } }));
+}
 
 describe('Android local access requirement detection', () => {
   it('preserves literal level markers in plain notices and escaped HTML', () => {
@@ -457,12 +461,9 @@ describe('Android local access requirement detection', () => {
           title: '登录教程',
           op: { name: 'alice' },
           comments: [
-            {
-              commentId: 1,
-              poster: { name: 'alice' },
-              markdown: '这篇公开内容说明需要登录后才能同步某个外部服务。',
-              time: { createdDate: '2026-05-22T00:00:00.000Z' }
-            }
+            nodeSeekComment(1, 'alice', '这篇公开内容说明需要登录后才能同步某个外部服务。', {
+              createdDate: '2026-05-22T00:00:00.000Z'
+            })
           ]
         }
       })
@@ -500,20 +501,41 @@ describe('Android local access requirement detection', () => {
     expect(topic.accessRequirement).toBeUndefined();
   });
 
-  it('keeps access requirement text from yaohuo topic details', () => {
+  it.each([
+    [
+      'keeps access requirement text from yaohuo topic details',
+      '2',
+      '妖火限制主题',
+      '<div class="bbscontent"><!--listS--><p>该内容需要等级达到 6 级后查看</p><!--listE--></div>',
+      'level',
+      '需等级'
+    ],
+    [
+      'keeps yaohuo login requirement text without marking login tutorials',
+      '3',
+      '妖火登录限制主题',
+      '<div class="bbscontent"><!--listS--><p>未登录用户无法查看该内容</p><!--listE--></div>',
+      'login',
+      '需登录'
+    ],
+    [
+      'keeps yaohuo detail access requirements outside the main content block',
+      '4',
+      '妖火外层限制主题',
+      '<div class="notice">当前用户组不可查看该主题</div>',
+      'permission',
+      '需权限'
+    ]
+  ])('%s', (_name, id, title, body, type, label) => {
     const topic = parseYaohuoTopicHtml(
       `
-      <div class="content">[标题] 妖火限制主题 (阅1) [时间] 2026-05-20 10:00</div>
+      <div class="content">[标题] ${title} (阅1) [时间] 2026-05-20 10:00</div>
       <div class="subtitle"><a href="/userinfo.aspx">alice</a></div>
-      <div class="bbscontent"><!--listS--><p>该内容需要等级达到 6 级后查看</p><!--listE--></div>
+      ${body}
     `,
-      { id: '2', url: 'https://yaohuo.me/bbs-2.html' }
+      { id, url: `https://yaohuo.me/bbs-${id}.html` }
     );
-
-    expect(topic.accessRequirement).toMatchObject({
-      type: 'level',
-      label: '需等级'
-    });
+    expect(topic.accessRequirement).toMatchObject({ type, label });
   });
 
   it.each([
@@ -527,22 +549,6 @@ describe('Android local access requirement detection', () => {
     const topic = parseYaohuoTopicHtml(html, { id: '42' });
     expect(topic.contentHtml).toContain(body);
     expect(topic.accessRequirement).toBeUndefined();
-  });
-
-  it('keeps yaohuo login requirement text without marking login tutorials', () => {
-    const topic = parseYaohuoTopicHtml(
-      `
-      <div class="content">[标题] 妖火登录限制主题 (阅1) [时间] 2026-05-20 10:00</div>
-      <div class="subtitle"><a href="/userinfo.aspx">alice</a></div>
-      <div class="bbscontent"><!--listS--><p>未登录用户无法查看该内容</p><!--listE--></div>
-    `,
-      { id: '3', url: 'https://yaohuo.me/bbs-3.html' }
-    );
-
-    expect(topic.accessRequirement).toMatchObject({
-      type: 'login',
-      label: '需登录'
-    });
   });
 
   it('keeps access requirement text from compact yaohuo list rows', () => {
@@ -601,35 +607,13 @@ describe('Android local access requirement detection', () => {
     });
   });
 
-  it('keeps yaohuo detail access requirements outside the main content block', () => {
-    const topic = parseYaohuoTopicHtml(
-      `
-      <div class="content">[标题] 妖火外层限制主题 (阅1) [时间] 2026-05-20 10:00</div>
-      <div class="subtitle"><a href="/userinfo.aspx">alice</a></div>
-      <div class="notice">当前用户组不可查看该主题</div>
-    `,
-      { id: '4', url: 'https://yaohuo.me/bbs-4.html' }
-    );
-
-    expect(topic.accessRequirement).toMatchObject({
-      type: 'permission',
-      label: '需权限'
-    });
-  });
-
   it('keeps access requirement text from NodeSeek HTML list fallback rows', async () => {
-    const fetcher = vi.fn(
-      async () =>
-        new Response(
-          `
+    const fetcher = htmlFetcher(`
       <div>
         <a href="/post-102-1">受限主题</a>
         <span>需要登录后查看</span>
       </div>
-    `,
-          { headers: { 'content-type': 'text/html' } }
-        )
-    );
+    `);
 
     const feed = await getNodeSeekFeed({ fetcher });
 
@@ -640,10 +624,8 @@ describe('Android local access requirement detection', () => {
   });
 
   it('turns the real private NodeSeek rendered page into restricted topic details', async () => {
-    const fetcher = vi.fn(
-      async () =>
-        new Response(
-          `
+    const fetcher = htmlFetcher(
+      `
       <section id="nsk-frame">
         <div id="nsk-body" class="nsk-container">
           <div id="nsk-body-left">
@@ -652,8 +634,7 @@ describe('Android local access requirement detection', () => {
         </div>
       </section>
     `,
-          { status: 404, headers: { 'content-type': 'text/html' } }
-        )
+      404
     );
 
     const topic = await getNodeSeekTopic('777282', { fetcher });
@@ -672,20 +653,14 @@ describe('Android local access requirement detection', () => {
   });
 
   it('does not infer NodeSeek view requirements from inside-category HTML list rows', async () => {
-    const fetcher = vi.fn(
-      async () =>
-        new Response(
-          `
+    const fetcher = htmlFetcher(`
       <ul class="post-list">
         <li class="post-list-item">
           <a class="post-title" href="/post-7202-1">新版块“内版”，以及试行版规</a>
           <a href="/categories/inside">内版</a>
         </li>
       </ul>
-    `,
-          { headers: { 'content-type': 'text/html' } }
-        )
-    );
+    `);
 
     const feed = await getNodeSeekFeed({ fetcher, category: 'inside' });
 
@@ -715,12 +690,7 @@ describe('Android local access requirement detection', () => {
         ]
       })
     ).toString('base64');
-    const fetcher = vi.fn(
-      async () =>
-        new Response(`<script>${payload}</script>`, {
-          headers: { 'content-type': 'text/html' }
-        })
-    );
+    const fetcher = htmlFetcher(`<script>${payload}</script>`);
 
     const feed = await getNodeSeekFeed({ fetcher });
 
@@ -736,10 +706,7 @@ describe('Android local access requirement detection', () => {
   });
 
   it('keeps real NodeSeek list read levels from row text', async () => {
-    const fetcher = vi.fn(
-      async () =>
-        new Response(
-          `
+    const fetcher = htmlFetcher(`
       <ul class="post-list">
         <li class="post-list-item">
           <a class="post-title" href="/post-760815-1">需要六级的帖子</a>
@@ -749,10 +716,7 @@ describe('Android local access requirement detection', () => {
           <span>查看本帖需要等级达到 6 级后查看，您的权限不足</span>
         </li>
       </ul>
-    `,
-          { headers: { 'content-type': 'text/html' } }
-        )
-    );
+    `);
 
     const feed = await getNodeSeekFeed({ fetcher });
 
@@ -787,12 +751,7 @@ describe('Android local access requirement detection', () => {
         ]
       })
     ).toString('base64');
-    const fetcher = vi.fn(
-      async () =>
-        new Response(`<script>${payload}</script>`, {
-          headers: { 'content-type': 'text/html' }
-        })
-    );
+    const fetcher = htmlFetcher(`<script>${payload}</script>`);
 
     const feed = await getNodeSeekFeed({ fetcher, category: 'inside' });
 
@@ -817,12 +776,7 @@ describe('Android local access requirement detection', () => {
         ]
       })
     ).toString('base64');
-    const fetcher = vi.fn(
-      async () =>
-        new Response(`<script>${payload}</script>`, {
-          headers: { 'content-type': 'text/html' }
-        })
-    );
+    const fetcher = htmlFetcher(`<script>${payload}</script>`);
 
     const feed = await getNodeSeekFeed({ fetcher, category: 'inside' });
 
@@ -835,10 +789,7 @@ describe('Android local access requirement detection', () => {
   });
 
   it('keeps access requirement text from V2EX HTML list rows', async () => {
-    const fetcher = vi.fn(
-      async () =>
-        new Response(
-          `
+    const fetcher = htmlFetcher(`
       <div class="cell">
         <a class="topic-link" href="/t/202#reply1">受限主题</a>
         <a class="node" href="/go/create">分享创造</a>
@@ -846,10 +797,7 @@ describe('Android local access requirement detection', () => {
         <span title="2026-05-20 10:00:00"></span>
         <span>permission denied</span>
       </div>
-    `,
-          { headers: { 'content-type': 'text/html' } }
-        )
-    );
+    `);
 
     const feed = await getV2exFeed({ page: 2, limit: 20, fetcher });
 

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
+import { createSessionRuntimeSnapshot } from '../../../tests/helpers/accountSessions';
 import {
   forumReadOperationIsPublic,
   aggregateForumReadPlan,
@@ -7,21 +8,8 @@ import {
   type ForumReadOperation
 } from './readPlan';
 
-function session(
-  source: SessionRuntimeSnapshot['source'],
-  overrides: Partial<SessionRuntimeSnapshot> = {}
-): SessionRuntimeSnapshot {
-  return {
-    source,
-    authenticated: false,
-    authSurfaceOpen: false,
-    identityKey: `${source}:anonymous`,
-    identityTrust: 'unknown',
-    sessionEpoch: 3,
-    sourceEnabled: true,
-    ...overrides
-  };
-}
+const session = (source: SessionRuntimeSnapshot['source'], overrides: Partial<SessionRuntimeSnapshot> = {}) =>
+  createSessionRuntimeSnapshot(source, { sessionEpoch: 3, ...overrides });
 
 describe('forum read plans', () => {
   it.each(['linuxdo', 'nodeseek'] as const)('keeps %s clearance on every public identity state', (source) => {

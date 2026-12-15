@@ -60,14 +60,13 @@ internal class DiagnosticLogStore(
     } catch (_: Exception) { writeFailureCount++ }
   }
 
-  private class Segment(val file: File, private val fields: List<String>) {
-    val orderTime get() = fields[1].toLong()
-    val sequence get() = fields[2].toLong()
-    val createdAt get() = fields[3].ifEmpty { fields[1] }.toLong()
-  }
+  private class Segment(val file: File, val orderTime: Long, val sequence: Long, val createdAt: Long)
 
-  private fun segment(file: File): Segment? =
-    pattern.matchEntire(file.name)?.let { Segment(file, it.groupValues) }
+  private fun segment(file: File): Segment? = pattern.matchEntire(file.name)?.let { match ->
+    val fields = match.groupValues
+    val orderTime = fields[1].toLong()
+    Segment(file, orderTime, fields[2].toLong(), fields[3].ifEmpty { null }?.toLong() ?: orderTime)
+  }
 
   private fun segments(): List<Segment> {
     val entries = directory.listFiles()
@@ -80,19 +79,18 @@ internal class DiagnosticLogStore(
 
   private fun retentionCutoff() = now().coerceAtLeast(Long.MIN_VALUE + retentionMs) - retentionMs
 
-  private fun createSegment(previous: File?): File {
+  private fun createSegment(last: Segment?): Segment {
     val createdAt = now()
-    val last = previous?.let { checkNotNull(segment(it)) }
     val orderTime = maxOf(createdAt, last?.orderTime ?: createdAt)
     val sequence = if (last != null && orderTime == last.orderTime) last.sequence + 1 else 0L
     // If the clock moved back, keep the actual creation time for expiry and the append order for rotation.
     val actualTimeSuffix = if (orderTime == createdAt) "" else "-$createdAt"
-    return File(directory, "$channel-$orderTime-$sequence$actualTimeSuffix.jsonl").also { check(it.createNewFile()) }
+    val file = File(directory, "$channel-$orderTime-$sequence$actualTimeSuffix.jsonl").also { check(it.createNewFile()) }
+    return Segment(file, orderTime, sequence, createdAt)
   }
 
-  private fun prune(reserve: Int = 0): List<Segment> {
+  private fun prune(reserve: Int = 0, all: List<Segment> = segments()): List<Segment> {
     val cutoff = retentionCutoff()
-    val all = segments()
     var attemptedExpiry = false
     for (segment in all) {
       if (segment.createdAt >= cutoff) continue
@@ -114,21 +112,24 @@ internal class DiagnosticLogStore(
     var written = 0
     try {
       check(directory.isDirectory || directory.mkdirs())
-      var current = prune().lastOrNull()?.file
+      var retained = prune()
+      var current = retained.lastOrNull()
       var currentBytes = 0L
       var output: FileOutputStream? = null
       try {
         for (line in lines) {
           val bytes = (line.trimEnd('\n') + "\n").toByteArray(Charsets.UTF_8)
           if (bytes.size > segmentBytes) { droppedCount++; written++; continue }
-          if (output == null) currentBytes = current?.length() ?: 0L
+          if (output == null) currentBytes = current?.file?.length() ?: 0L
           if (current == null || currentBytes + bytes.size > segmentBytes) {
             output?.close(); output = null
-            check(prune(1).size < segmentCount)
+            retained = prune(1, retained)
+            check(retained.size < segmentCount)
             current = createSegment(current)
+            retained = retained + current
             currentBytes = 0L
           }
-          if (output == null) output = FileOutputStream(current, true)
+          if (output == null) output = FileOutputStream(current.file, true)
           output.write(bytes)
           currentBytes += bytes.size
           written++
@@ -251,8 +252,20 @@ object DiagnosticJournal {
     finally { android.os.Trace.endSection() }
   }
 
+  private val UTC_TIME_ZONE = TimeZone.getTimeZone("UTC")
+  private val isoUtcFormat = ThreadLocal.withInitial {
+    SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.ROOT).apply { timeZone = UTC_TIME_ZONE }
+  }
+  private val crashSymbolPattern = Regex("[A-Za-z_$][A-Za-z0-9_.$]{0,199}")
+
+  private fun putContext(target: JSONObject): JSONObject = target
+    .put("buildId", buildId)
+    .put("processSessionId", processSessionId)
+    .put("appVersion", appVersion)
+    .put("versionCode", versionCode)
+
   private fun event(operation: String, outcome: String, fields: Map<String, Any>): JSONObject =
-    JSONObject(context()).put("schemaVersion", 1).put("time", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.ROOT).apply { timeZone = TimeZone.getTimeZone("UTC") }.format(Date()))
+    putContext(JSONObject()).put("schemaVersion", 1).put("time", isoUtcFormat.get()!!.format(Date()))
       .put("appSessionId", processSessionId).put("traceId", "native-" + UUID.randomUUID().toString().replace("-", ""))
       .put("area", "app").put("operation", operation).put("phase", "finish").put("outcome", outcome)
       .put("durationMs", 0).apply { fields.forEach { (key, value) -> put(key, value) } }
@@ -294,13 +307,12 @@ object DiagnosticJournal {
 
   private fun persistNativeCrash(error: Throwable) {
     flushBeforeCrash()
-    val symbol = Regex("[A-Za-z_$][A-Za-z0-9_.$]{0,199}")
     val causes = generateSequence(error) { it.cause }.take(8).toList()
     val stack = causes.flatMap { cause ->
-      listOf(cause.javaClass.name.takeIf { symbol.matches(it) } ?: "Throwable") +
+      listOf(cause.javaClass.name.takeIf { crashSymbolPattern.matches(it) } ?: "Throwable") +
         cause.stackTrace.take(24).map { frame ->
-          val owner = frame.className.takeIf { symbol.matches(it) } ?: "unknown"
-          val method = frame.methodName.takeIf { symbol.matches(it) || it == "<init>" || it == "<clinit>" } ?: "unknown"
+          val owner = frame.className.takeIf { crashSymbolPattern.matches(it) } ?: "unknown"
+          val method = frame.methodName.takeIf { crashSymbolPattern.matches(it) || it == "<init>" || it == "<clinit>" } ?: "unknown"
           "    at $owner.$method([source]:${frame.lineNumber.coerceAtLeast(0)})"
         }
     }.joinToString("\n")
@@ -339,8 +351,10 @@ object DiagnosticJournal {
 
   fun recordNetwork(timeMs: Long, fields: Map<String, Any>) {
     try {
-      val output = JSONObject(safeNetworkFields(fields)).put("diagnosticKind", "network").put("timeMs", timeMs)
-      context().forEach { (key, value) -> output.put(key, value) }
+      val output = JSONObject()
+      for ((key, value) in fields) if (isSafeNetworkField(key, value)) output.put(key, value)
+      output.put("diagnosticKind", "network").put("timeMs", timeMs)
+      putContext(output)
       pendingBatch.enqueue("native", output.toString())
     } catch (_: Exception) { pendingBatch.recordDrop() }
   }
@@ -398,29 +412,35 @@ object DiagnosticJournal {
     "hasCfClearance", "hasStoredCfClearance", "isCfClearanceCurrent", "isLoginCookieCurrent", "didCfClearanceChange")
   private val networkStringPatterns by lazy {
     val identity = Regex("[0-9a-f]{1,8}")
-    val trace = Regex("(?:trace-[1-9][0-9]{0,9}|[0-9a-f]{1,16})")
-    val session = Regex("session-[a-z0-9]{1,16}-[a-z0-9]{1,16}")
     mapOf(
       "userAgentHash" to identity, "callId" to identity, "clientId" to identity, "poolId" to identity,
       "dispatcherId" to identity, "connectionId" to identity, "forumPoolId" to identity, "mediaPoolId" to identity,
-      "imageClientId" to identity, "imageTraceId" to trace, "traceId" to trace, "traceIdentity" to trace,
-      "imageSessionId" to session, "appSessionId" to session, "requestId" to Regex("request-[1-9][0-9]{0,9}"),
-      "mediaRef" to Regex("media-[1-9][0-9]{0,9}"), "errorType" to Regex("[A-Za-z][A-Za-z0-9_$]{0,79}")
+      "imageClientId" to identity,
+      "imageTraceId" to READ_NETWORK_TRACE_ID_PATTERN, "traceId" to READ_NETWORK_TRACE_ID_PATTERN, "traceIdentity" to READ_NETWORK_TRACE_ID_PATTERN,
+      "imageSessionId" to DiagnosticIds.session, "appSessionId" to DiagnosticIds.session,
+      "requestId" to DiagnosticIds.request, "mediaRef" to DiagnosticIds.media,
+      "errorType" to Regex("[A-Za-z][A-Za-z0-9_$]{0,79}")
     )
   }
 
-  internal fun safeNetworkFields(fields: Map<String, Any>): Map<String, Any> {
-    val output = mutableMapOf<String, Any>()
-    for ((key, value) in fields) {
-      when {
-        key == "socketLocalPort" && value is Int && value in 1..65535 -> output[key] = value
-        value is Boolean && key in networkBooleans -> output[key] = value
-        value is String && (networkEnums[key]?.contains(value) == true || networkStringPatterns[key]?.matches(value) == true) -> output[key] = value
-        value is Number && key in networkTimeoutNumbers && value.toDouble().isFinite() &&
-          value.toDouble() in 0.0..1_000_000_000.0 && value.toDouble() % 1.0 == 0.0 -> output[key] = value
-        value is Number && key in networkNumbers && value.toDouble().isFinite() && value.toDouble() in 0.0..1_000_000_000.0 -> output[key] = value
+  private fun isSafeNetworkField(key: String, value: Any): Boolean = when (value) {
+    is String -> networkEnums[key]?.contains(value) == true || networkStringPatterns[key]?.matches(value) == true
+    is Boolean -> key in networkBooleans
+    is Number -> {
+      if (key == "socketLocalPort") value is Int && value in 1..65535
+      else {
+        val number = value.toDouble()
+        number.isFinite() && number in 0.0..1_000_000_000.0 && (
+          key in networkNumbers || (key in networkTimeoutNumbers && number % 1.0 == 0.0)
+        )
       }
     }
+    else -> false
+  }
+
+  internal fun safeNetworkFields(fields: Map<String, Any>): Map<String, Any> {
+    val output = LinkedHashMap<String, Any>(fields.size)
+    for ((key, value) in fields) if (isSafeNetworkField(key, value)) output[key] = value
     return output
   }
 }

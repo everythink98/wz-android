@@ -12,16 +12,6 @@ import { act, fireEvent, render } from '../render';
 const mockShouldStartLoadWithLockIdentifier = jest.fn<(shouldStart: boolean, lockIdentifier: number) => void>();
 const mockReload = jest.fn();
 
-jest.mock('react-native-safe-area-context', () => ({
-  ...jest.requireActual<typeof import('react-native-safe-area-context')>('react-native-safe-area-context'),
-  useSafeAreaInsets: () => ({ bottom: 0, left: 0, right: 0, top: 0 })
-}));
-
-jest.mock('lucide-react-native', () => {
-  const Icon = () => null;
-  return { Check: Icon, CircleAlert: Icon, RefreshCw: Icon, X: Icon };
-});
-
 jest.mock('react-native-webview/lib/NativeRNCWebViewModule', () => ({
   __esModule: true,
   default: {

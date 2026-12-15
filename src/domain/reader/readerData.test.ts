@@ -18,26 +18,20 @@ import {
   readStoredReaderSnapshot
 } from './readerData';
 import type { Topic, UserProfile } from '@/domain/forum/models';
+import { createTestTopic, testForumUser } from '../../../tests/helpers/topicFixtures';
 
-const topic: Topic = {
-  source: 'nodeseek',
-  id: '723704',
+const topic: Topic = createTestTopic('nodeseek', '723704', {
   title: 'NodeSeek topic',
-  author: 'alice',
   category: '日常',
-  url: 'https://www.nodeseek.com/post-723704-1',
   createdAt: '2026-05-18T11:34:13.000Z',
   lastReplyAt: '2026-05-18T12:34:13.000Z',
   replyCount: 2
-};
+});
 
 const profile: UserProfile = {
-  source: 'nodeseek',
-  id: '48872',
-  username: 'alice',
+  ...testForumUser('nodeseek', '48872', 'alice'),
   displayName: 'Alice',
   avatar: 'https://www.nodeseek.com/avatar/48872.png',
-  url: 'https://www.nodeseek.com/space/48872',
   topics: []
 };
 
@@ -390,15 +384,7 @@ describe('Android reader data helpers', () => {
           followedAt: '2026-05-28T15:31:33.012Z'
         },
         'yaohuo:7': {
-          user: {
-            source: 'yaohuo',
-            id: '7',
-            username: '火友',
-            url: 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=7',
-            topicCount: 0,
-            replyCount: 4,
-            topics: []
-          },
+          user: { ...testForumUser('yaohuo', '7', '火友'), topicCount: 0, replyCount: 4, topics: [] },
           followedAt: '2026-05-28T15:31:33.012Z'
         }
       }

@@ -8,6 +8,7 @@ import { ModalSheetFrame, ModalSheetHeader } from '@/ui/controls/ModalSheetFrame
 import { NavigationBackdropProvider, NavigationBackdropTarget } from '@/ui/navigation/NavigationGlass';
 import { hideAndroidKeyboard, showAndroidKeyboard } from '../androidKeyboard';
 import { fireEvent, render, within } from '../render';
+import { layoutEvent } from '../../helpers/nativeEvents';
 
 function DraftInput() {
   const [draft, setDraft] = useState('');
@@ -91,7 +92,7 @@ describe('ModalSheetFrame', () => {
       );
       const root = view.getByTestId('modal-sheet').parent!;
       const input = view.getByTestId('draft');
-      await fireEvent(root, 'layout', { nativeEvent: { layout: { x: 0, y: 0, width: 400, height: 800 } } });
+      await fireEvent(root, 'layout', layoutEvent(400, 800));
       for (const top of [500, 460]) {
         await showAndroidKeyboard(top);
         expect(root).toHaveStyle({ paddingBottom: 800 - top });
@@ -118,7 +119,7 @@ describe('ModalSheetFrame', () => {
       const view = await render(sheet(true));
       const root = view.getByTestId('modal-sheet').parent!;
       const input = view.getByTestId('draft');
-      await fireEvent(root, 'layout', { nativeEvent: { layout: { x: 0, y: 0, width: 400, height: 800 } } });
+      await fireEvent(root, 'layout', layoutEvent(400, 800));
       await showAndroidKeyboard(500);
       expect(root).toHaveStyle({ paddingBottom: 300 });
 
@@ -128,7 +129,7 @@ describe('ModalSheetFrame', () => {
       expect(root).toHaveStyle({ paddingBottom: 300 });
 
       await view.rerender(sheet(false));
-      await fireEvent(root, 'layout', { nativeEvent: { layout: { x: 0, y: 0, width: 400, height: 640 } } });
+      await fireEvent(root, 'layout', layoutEvent(400, 640));
       await showAndroidKeyboard(460);
       expect(root).toHaveStyle({ paddingBottom: 0 });
       await view.rerender(sheet(true));
@@ -151,7 +152,7 @@ describe('ModalSheetFrame', () => {
       );
       const root = view.getByTestId('modal-sheet').parent!;
       for (const height of [800, 480, 600]) {
-        await fireEvent(root, 'layout', { nativeEvent: { layout: { x: 0, y: 0, width: 400, height } } });
+        await fireEvent(root, 'layout', layoutEvent(400, height));
         expect(root).toHaveStyle({ paddingBottom: Math.max(0, height - 480) });
       }
       await showAndroidKeyboard(420);

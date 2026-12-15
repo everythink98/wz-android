@@ -1,18 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { useRecyclingState } from '@shopify/flash-list';
-import { StyleSheet, Text, View } from 'react-native';
+import { Text, View } from 'react-native';
 import { RefreshCw } from 'lucide-react-native';
 import { normalizeNodeSeekStardustRefId, type NodeSeekStardustReceive } from '@/domain/forum/structuredComposer';
 import type { NodeSeekStardustStatus } from '@/domain/forum/nodeSeekStardust';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import {
-  readerRadii,
-  type ReaderStyleSettings,
-  alphaColor,
-  createUiTypography,
-  type ReaderTheme
-} from '@/ui/theme/tokens';
 import { topicActionDecisionMessage } from '../actions/topicActionDecision';
 import type { TopicActionsController } from '../actions/useTopicActionsController';
 import { Avatar } from '@/ui/avatar/Avatar';
@@ -23,39 +16,7 @@ import {
   NodeSeekStardustPaymentsSheet,
   type StardustPaymentSheetStart
 } from './NodeSeekStardustPaymentsSheet';
-
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const ui = createUiTypography(settings);
-  return StyleSheet.create({
-    card: {
-      alignSelf: 'stretch',
-      backgroundColor: alphaColor(theme.favorite, theme.dark ? 0.08 : 0.035),
-      borderColor: alphaColor(theme.favorite, theme.dark ? 0.32 : 0.38),
-      borderRadius: readerRadii.surface,
-      borderWidth: StyleSheet.hairlineWidth,
-      gap: 10,
-      marginVertical: 8,
-      padding: 14
-    },
-    header: { alignItems: 'center', flexDirection: 'row', gap: 10, justifyContent: 'space-between' },
-    title: {
-      ...ui.text(theme.ink, 16, 22),
-      flex: 1,
-      fontWeight: '700'
-    },
-    amount: {
-      ...ui.weightedText('700', theme.warning, 16, 22),
-      fontVariant: ['tabular-nums']
-    },
-    text: ui.text(theme.ink, 14, 20),
-    meta: {
-      ...ui.text(theme.muted, 12, 17),
-      fontVariant: ['tabular-nums']
-    },
-    error: { color: theme.danger },
-    actions: { alignItems: 'center', flexDirection: 'row', flexWrap: 'wrap', gap: 8, justifyContent: 'flex-end' }
-  });
-}
+import { createNodeSeekStardustCardStyles } from '../postStyles';
 
 export function NodeSeekStardustCard({
   actions,
@@ -74,7 +35,7 @@ export function NodeSeekStardustCard({
   >;
   receive: NodeSeekStardustReceive;
 }) {
-  const { styles } = useReaderThemeStyles(createStyles);
+  const { styles } = useReaderThemeStyles(createNodeSeekStardustCardStyles);
   const {
     actionBusy,
     decisionFor,

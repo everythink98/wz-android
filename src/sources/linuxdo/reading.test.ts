@@ -1,3 +1,4 @@
+import { casePairs } from '../../../tests/helpers/casePairs';
 import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents';
 import { createDiscourseReadingClock } from '../../../tests/helpers/discourseReadingClock';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -644,79 +645,77 @@ describe('LinuxDo reading transport', () => {
   });
 });
 
-it.each([
-  ['background', 'csrf'],
-  ['expired', 'csrf'],
-  ['background', 'proxy'],
-  ['expired', 'proxy']
-] as const)('holds recovery POST after %s while waiting for %s', async (reason, stage) => {
-  vi.useFakeTimers();
-  let clock = 0;
-  const posts: string[] = [];
-  let csrfCalls = 0;
-  const release = Promise.withResolvers<void>();
-  const waiting = Promise.withResolvers<void>();
-  const scope = () => 'alice';
-  const sender = createLinuxDoReadingSender({
-    scope,
-    userAgent: () => 'fixture-agent',
-    fetcher: async (url, init) => {
-      const fetchingCsrf = url.endsWith('/session/csrf');
-      if (fetchingCsrf) csrfCalls++;
-      if (csrfCalls === 2 && (stage === 'csrf' ? fetchingCsrf : !fetchingCsrf)) {
-        waiting.resolve();
-        await release.promise;
+it.each(casePairs(['background', 'expired'], ['csrf', 'proxy'], 'second'))(
+  'holds recovery POST after %s while waiting for %s',
+  async (reason, stage) => {
+    vi.useFakeTimers();
+    let clock = 0;
+    const posts: string[] = [];
+    let csrfCalls = 0;
+    const release = Promise.withResolvers<void>();
+    const waiting = Promise.withResolvers<void>();
+    const scope = () => 'alice';
+    const sender = createLinuxDoReadingSender({
+      scope,
+      userAgent: () => 'fixture-agent',
+      fetcher: async (url, init) => {
+        const fetchingCsrf = url.endsWith('/session/csrf');
+        if (fetchingCsrf) csrfCalls++;
+        if (csrfCalls === 2 && (stage === 'csrf' ? fetchingCsrf : !fetchingCsrf)) {
+          waiting.resolve();
+          await release.promise;
+        }
+        prepareRequestToSend(init);
+        if (fetchingCsrf) return json({ csrf: 'fixture' });
+        posts.push(String(init?.body));
+        return posts.length === 1
+          ? new Response('<title>Just a moment...</title>', { status: 403, headers: { 'content-type': 'text/html' } })
+          : new Response('');
       }
-      prepareRequestToSend(init);
-      if (fetchingCsrf) return json({ csrf: 'fixture' });
-      posts.push(String(init?.body));
-      return posts.length === 1
-        ? new Response('<title>Just a moment...</title>', { status: 403, headers: { 'content-type': 'text/html' } })
-        : new Response('');
-    }
-  });
-  let recovery!: import('@/domain/session/sessionContracts').LinuxDoReadingRecovery;
-  const runtime = createDiscourseReadingRuntime({
-    queryClient: new QueryClient(),
-    scope,
-    now: () => clock,
-    onVerificationRequired: (value) => {
-      recovery = value;
-    },
-    send: (batch, identity, signal, context) =>
-      sender(batch, identity, signal, undefined, context.recovery, context.beforePost)
-  });
-  try {
-    const session = runtime.begin('12');
-    session.visible([1]);
-    session.active(true);
-    clock = 1000;
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(posts).toHaveLength(1);
-    const pending = recovery.resume();
-    await waiting.promise;
-    expect(csrfCalls).toBe(2);
-    if (reason === 'background') {
-      runtime.setAppActive(false);
-      runtime.foreground(false);
-    } else {
-      clock = 100001;
-    }
-    release.resolve();
-    expect(await pending).toBe('stale');
-    expect(posts).toHaveLength(1);
-    if (reason === 'background') {
-      expect(recovery.isCurrent()).toBe(true);
-      runtime.setAppActive(true);
-      expect(await recovery.resume()).toBe('completed');
-      expect(posts).toEqual([posts[0], posts[0]]);
-    } else {
-      expect(recovery.isCurrent()).toBe(false);
-      expect(await recovery.resume()).toBe('stale');
+    });
+    let recovery!: import('@/domain/session/sessionContracts').LinuxDoReadingRecovery;
+    const runtime = createDiscourseReadingRuntime({
+      queryClient: new QueryClient(),
+      scope,
+      now: () => clock,
+      onVerificationRequired: (value) => {
+        recovery = value;
+      },
+      send: (batch, identity, signal, context) =>
+        sender(batch, identity, signal, undefined, context.recovery, context.beforePost)
+    });
+    try {
+      const session = runtime.begin('12');
+      session.visible([1]);
+      session.active(true);
+      clock = 1000;
+      await vi.advanceTimersByTimeAsync(1000);
       expect(posts).toHaveLength(1);
+      const pending = recovery.resume();
+      await waiting.promise;
+      expect(csrfCalls).toBe(2);
+      if (reason === 'background') {
+        runtime.setAppActive(false);
+        runtime.foreground(false);
+      } else {
+        clock = 100001;
+      }
+      release.resolve();
+      expect(await pending).toBe('stale');
+      expect(posts).toHaveLength(1);
+      if (reason === 'background') {
+        expect(recovery.isCurrent()).toBe(true);
+        runtime.setAppActive(true);
+        expect(await recovery.resume()).toBe('completed');
+        expect(posts).toEqual([posts[0], posts[0]]);
+      } else {
+        expect(recovery.isCurrent()).toBe(false);
+        expect(await recovery.resume()).toBe('stale');
+        expect(posts).toHaveLength(1);
+      }
+    } finally {
+      release.resolve();
+      runtime.dispose();
     }
-  } finally {
-    release.resolve();
-    runtime.dispose();
   }
-});
+);

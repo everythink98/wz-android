@@ -1,35 +1,10 @@
 import { useContext, type ReactNode } from 'react';
-import { StatusBar as NativeStatusBar, StyleSheet, Text, View, type LayoutChangeEvent } from 'react-native';
+import { Text, View, type LayoutChangeEvent } from 'react-native';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
-import { type ReaderStyleSettings, fontFamilyValue, type ReaderTheme, textSizeStyle } from '@/ui/theme/tokens';
+import { createScreenTopBarStyles } from './styles';
 
-export function createScreenTopBarStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  return StyleSheet.create({
-    bar: {
-      zIndex: 1,
-      alignItems: 'center',
-      flexDirection: 'row',
-      gap: 6,
-      paddingHorizontal: 12,
-      paddingTop: (NativeStatusBar.currentHeight ?? 0) + 8,
-      paddingBottom: 8,
-      backgroundColor: theme.surface,
-      borderBottomColor: theme.line,
-      borderBottomWidth: StyleSheet.hairlineWidth
-    },
-    actions: { alignItems: 'center', flexDirection: 'row', gap: 4 },
-    title: {
-      flex: 1,
-      color: theme.ink,
-      fontFamily: fontFamilyValue(settings.uiFontFamily),
-      ...textSizeStyle(Math.round(14 * settings.uiFontScale)),
-      fontWeight: '500',
-      letterSpacing: 0,
-      textAlign: 'left'
-    }
-  });
-}
+export { createScreenTopBarStyles };
 
 export function ScreenTopBar({
   children,

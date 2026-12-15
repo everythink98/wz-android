@@ -297,20 +297,33 @@ export function useAppRuntime() {
     nodeseek: showNodeSeekPanel,
     yaohuo: showYaohuoPanel
   } = accountRuntime.hosts.surfaces;
-  const forumCatalog: ForumCatalogRuntimeOptions = {
-    active:
-      settingsTrusted &&
-      sessionsReady &&
-      (sharedScreen === 'feed' || sharedScreen === 'search') &&
-      !linuxDoSurface &&
-      !showNodeSeekPanel &&
-      !showYaohuoPanel,
-    deferSecondary: sharedScreen === 'feed' && !feedContentReady,
-    enabledFeedSources: enabledSources,
-    onSettled: readerDataLoaded && sessionsReady ? onCatalogSettled : undefined,
-    readGateway,
-    sessionEpochs: forumSessionEpochs
-  };
+  const forumCatalogActive =
+    settingsTrusted &&
+    sessionsReady &&
+    (sharedScreen === 'feed' || sharedScreen === 'search') &&
+    !linuxDoSurface &&
+    !showNodeSeekPanel &&
+    !showYaohuoPanel;
+  const forumCatalogDeferSecondary = sharedScreen === 'feed' && !feedContentReady;
+  const forumCatalogOnSettled = readerDataLoaded && sessionsReady ? onCatalogSettled : undefined;
+  const forumCatalog = useMemo<ForumCatalogRuntimeOptions>(
+    () => ({
+      active: forumCatalogActive,
+      deferSecondary: forumCatalogDeferSecondary,
+      enabledFeedSources: enabledSources,
+      onSettled: forumCatalogOnSettled,
+      readGateway,
+      sessionEpochs: forumSessionEpochs
+    }),
+    [
+      enabledSources,
+      forumCatalogActive,
+      forumCatalogDeferSecondary,
+      forumCatalogOnSettled,
+      forumSessionEpochs,
+      readGateway
+    ]
+  );
   const { appUpdateBusy, appUpdateInfo } = updateRuntime;
   const { metadata: diagnosticMetadata } = useAppDiagnosticsRuntime({
     accountSessionViewModels,
@@ -726,29 +739,21 @@ export function useAppRuntime() {
       exportBackup
     ]
   );
-  return {
-    forumCatalog,
-    accountHost: accountRuntime.hosts.element,
-    ...(accountRuntime.hosts.startupRecovery
-      ? {
-          startupRecovery: accountRuntime.hosts.startupRecovery
-        }
-      : {}),
-    onUserInteraction: lifecycle.onUserInteraction,
-    appStyles,
-    mediaTransportIdentity: networkRuntime.applyStatus,
-    mediaReadLanes,
-    readerStyleContext,
-    routes:
-      readerDataLoaded && sessionsReady
+  const hasUpdateBadge = Boolean(appUpdateInfo || updateRuntime.artifact);
+  const hasUnreadNotifications = notificationsRuntime.unreadTotal > 0;
+  const moreBadgeState = useMemo(
+    () => notificationMoreBadgeState(hasUpdateBadge, hasUnreadNotifications),
+    [hasUnreadNotifications, hasUpdateBadge]
+  );
+  const routesReady = readerDataLoaded && sessionsReady;
+  const routes = useMemo(
+    () =>
+      routesReady
         ? {
             topicComposerRouteRuntime,
             feedRouteRuntime,
             libraryRouteRuntime,
-            moreBadgeState: notificationMoreBadgeState(
-              Boolean(appUpdateInfo || updateRuntime.artifact),
-              notificationsRuntime.unreadTotal > 0
-            ),
+            moreBadgeState,
             moreRouteRuntime,
             navigationTheme,
             notificationRouteRuntime,
@@ -762,6 +767,39 @@ export function useAppRuntime() {
             userRouteRuntime
           }
         : null,
+    [
+      appStyles,
+      feedRouteRuntime,
+      handleNavigationScreenChange,
+      libraryRouteRuntime,
+      lifecycle.onBottomTabBarLayout,
+      moreBadgeState,
+      moreRouteRuntime,
+      navigationTheme,
+      notificationRouteRuntime,
+      onNavigationReady,
+      routesReady,
+      searchRouteRuntime,
+      theme,
+      topicComposerRouteRuntime,
+      topicRouteRuntime,
+      userRouteRuntime
+    ]
+  );
+  return {
+    forumCatalog,
+    accountHost: accountRuntime.hosts.element,
+    ...(accountRuntime.hosts.startupRecovery
+      ? {
+          startupRecovery: accountRuntime.hosts.startupRecovery
+        }
+      : {}),
+    onUserInteraction: lifecycle.onUserInteraction,
+    appStyles,
+    mediaTransportIdentity: networkRuntime.applyStatus,
+    mediaReadLanes,
+    readerStyleContext,
+    routes,
     sessionEpochs: forumSessionEpochs,
     theme
   };

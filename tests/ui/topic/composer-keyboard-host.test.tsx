@@ -9,36 +9,14 @@ const native = require('react-native') as typeof import('react-native');
 const platformVersion = Object.getOwnPropertyDescriptor(ReactNative.Platform, 'Version')!;
 const mockInsetStyles = new Set<() => Record<string, unknown>>();
 
-jest.mock('react-native-reanimated', () => ({
-  ...jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated'),
-  __esModule: true,
-  default: {
-    ...jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated').default,
-    View: require('react-native').View,
-    createAnimatedComponent: (component: unknown) => component
-  },
-  useEvent: (handler: (event: object) => void) => (event: { nativeEvent: object }) => handler(event.nativeEvent),
-  useSharedValue: (value: number) =>
-    (require('react') as typeof import('react')).useRef({
-      value,
-      set(next: number) {
-        this.value = next;
-      }
-    }).current,
-  useAnimatedStyle: (factory: () => Record<string, unknown>) => {
-    const React = require('react') as typeof import('react');
-    const latest = React.useRef(factory);
-    latest.current = factory;
-    React.useEffect(() => {
-      const read = () => latest.current();
-      mockInsetStyles.add(read);
-      return () => {
-        mockInsetStyles.delete(read);
-      };
-    }, []);
-    return factory();
-  }
-}));
+jest.mock('react-native-reanimated', () =>
+  require('../reanimatedMock').createReanimatedMock({
+    plainComponents: true,
+    sharedValue: 'setter',
+    trackAnimatedStyles: () => mockInsetStyles,
+    useEvent: true
+  })
+);
 
 jest.mock('react-native/Libraries/ReactNative/requireNativeComponent', () => ({
   __esModule: true,
@@ -72,29 +50,6 @@ describe('Composer keyboard native host', () => {
     await fireEvent(view.getByTestId('host'), 'keyboardHidden', { nativeEvent: { requestId: 1, success: true } });
     await waiting;
     expect(done).toHaveBeenCalledTimes(1);
-  });
-
-  it('keeps the Android layout target out of the non-Android view and uses the platform keyboard dismissal', async () => {
-    jest.replaceProperty(ReactNative.Platform, 'OS', 'ios');
-    const dismiss = jest.spyOn(native.Keyboard, 'dismiss').mockImplementation(() => undefined);
-    const ref = createRef<ComposerKeyboardHostHandle>();
-    const view = await render(
-      <ComposerKeyboardHost
-        ref={ref}
-        enabled
-        hiddenLayoutHeight={600}
-        testID="host"
-        pointerEvents="box-none"
-        style={{ height: 600, transform: [{ translateY: -120 }] }}
-      />
-    );
-    const host = view.getByTestId('host');
-    expect(host).not.toHaveProp('hiddenLayoutHeight');
-    expect(host).toHaveProp('pointerEvents', 'box-none');
-    expect(host).toHaveStyle({ height: 600, transform: [{ translateY: -120 }] });
-    await ref.current!.hideKeyboard();
-    expect(dismiss).toHaveBeenCalledTimes(1);
-    expect(native.UIManager.dispatchViewManagerCommand).not.toHaveBeenCalled();
   });
 
   it.each(['abort', 'disable', 'unmount'] as const)(

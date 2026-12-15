@@ -1,19 +1,35 @@
 import { describe, expect, it } from 'vitest';
 import { dateTime } from './presentation';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
-import { applyFeedFilter, balanceTopicsBySource, mergeTopics, TopicMerge } from './feed';
+import { applyFeedFilter, balanceTopicsBySource, mergeTopics, TopicMerge, createTopicPageProjection } from './feed';
 import type { Topic } from './models';
+import { createTestTopic } from '../../../tests/helpers/topicFixtures';
 
 describe('Android feed logic helpers', () => {
-  const topic: Topic = {
-    source: 'nodeseek',
-    id: '1',
+  const topic: Topic = createTestTopic('nodeseek', '1', {
     title: 'Hello VPS',
-    author: 'alice',
     url: 'https://example.com/1',
     createdAt: '2026-05-20T00:00:00.000Z',
     replyCount: 1
-  };
+  });
+
+  it.each([false, true])(
+    'recomputes a replaced page without mutating earlier topic projections (search=%s)',
+    (retain) => {
+      const project = createTopicPageProjection(retain);
+      const first = [topic, { ...topic, title: 'second match' }];
+      const second = [
+        { ...topic, source: 'v2ex' as const },
+        { ...topic, id: 'changed', url: 'https://example.com/2' }
+      ];
+      const original = project([first]);
+      const extended = project([first, second]);
+      expect(extended).toEqual(new TopicMerge(retain ? first : [], [first, second]).items);
+      expect(original).toEqual(new TopicMerge(retain ? first : [], [first]).items);
+      expect(project([second, first])).toEqual(new TopicMerge(retain ? second : [], [second, first]).items);
+      expect(project([])).toEqual([]);
+    }
+  );
 
   it('keeps only unread, read, and favorite as local reading filters', () => {
     const data = createEmptyReaderData();

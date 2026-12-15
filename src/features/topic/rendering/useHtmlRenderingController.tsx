@@ -73,13 +73,25 @@ export function useHtmlRenderingController({
     [formulaScope]
   );
   const requestContext = useForumMediaRequestContext(selectedTopic?.source);
+  const mediaReferrerDocumentUrl = topicDetail?.mediaReferrer?.documentUrl;
+  const mediaReferrerDocumentPolicy = topicDetail?.mediaReferrer?.documentPolicy;
+  const mediaReferrer = useMemo(
+    () =>
+      mediaReferrerDocumentUrl !== undefined
+        ? {
+            documentUrl: mediaReferrerDocumentUrl,
+            ...(mediaReferrerDocumentPolicy !== undefined ? { documentPolicy: mediaReferrerDocumentPolicy } : {})
+          }
+        : undefined,
+    [mediaReferrerDocumentPolicy, mediaReferrerDocumentUrl]
+  );
   const mediaContext = useMemo<ForumMediaRequestContext>(
     () => ({
       ...requestContext,
       sessionIdentity: mediaSessionIdentity,
-      ...(topicDetail?.mediaReferrer ? { referrer: topicDetail.mediaReferrer } : {})
+      ...(mediaReferrer ? { referrer: mediaReferrer } : {})
     }),
-    [mediaSessionIdentity, requestContext, topicDetail?.mediaReferrer]
+    [mediaReferrer, mediaSessionIdentity, requestContext]
   );
   const { htmlBaseStyle, htmlClassesStyles, htmlIgnoredStyles, htmlTagsStyles } = useMemo(
     () =>

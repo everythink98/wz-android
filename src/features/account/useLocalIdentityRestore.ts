@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as SecureStore from 'expo-secure-store';
 import {
   LINUXDO_USER_AGENT_STORAGE_KEY,
@@ -26,6 +26,22 @@ const RESTORE_TIMEOUT_MS = 5_000;
 const storageKey = (site: UserAgentSite) =>
   site === 'nodeseek' ? NODESEEK_USER_AGENT_STORAGE_KEY : LINUXDO_USER_AGENT_STORAGE_KEY;
 
+function runTimedPhase(task: (signal: AbortSignal) => Promise<void>, onSuccess: () => void, onFailure: () => void) {
+  const owner = new AbortController();
+  void withAbortableTimeout(task, {
+    signal: owner.signal,
+    timeoutMs: RESTORE_TIMEOUT_MS
+  }).then(
+    () => {
+      if (!owner.signal.aborted) onSuccess();
+    },
+    () => {
+      if (!owner.signal.aborted) onFailure();
+    }
+  );
+  return () => owner.abort();
+}
+
 function useSiteIdentityRestore(
   source: SessionSite,
   enabled: boolean,
@@ -44,35 +60,19 @@ function useSiteIdentityRestore(
   // touch their legacy cookies. Each operation owns its timeout and cancellation.
   useEffect(() => {
     if (source === 'yaohuo' || (phase !== 'reading' && phase !== 'retry-read')) return;
-    const owner = new AbortController();
-    void withAbortableTimeout((signal) => loadAgent(source, signal), {
-      signal: owner.signal,
-      timeoutMs: RESTORE_TIMEOUT_MS
-    }).then(
-      () => {
-        if (!owner.signal.aborted) setPhase(phase === 'reading' ? 'migrating' : 'retry-migration');
-      },
-      () => {
-        if (!owner.signal.aborted) setPhase('read-failed');
-      }
+    return runTimedPhase(
+      (signal) => loadAgent(source, signal),
+      () => setPhase(phase === 'reading' ? 'migrating' : 'retry-migration'),
+      () => setPhase('read-failed')
     );
-    return () => owner.abort();
   }, [loadAgent, phase, source]);
   useEffect(() => {
     if (!enabled || (phase !== 'migrating' && phase !== 'retry-migration')) return;
-    const owner = new AbortController();
-    void withAbortableTimeout((signal) => migrate(source, signal), {
-      signal: owner.signal,
-      timeoutMs: RESTORE_TIMEOUT_MS
-    }).then(
-      () => {
-        if (!owner.signal.aborted) setPhase('ready');
-      },
-      () => {
-        if (!owner.signal.aborted) setPhase('migration-failed');
-      }
+    return runTimedPhase(
+      (signal) => migrate(source, signal),
+      () => setPhase('ready'),
+      () => setPhase('migration-failed')
     );
-    return () => owner.abort();
   }, [enabled, migrate, phase, source]);
   return { phase, retry };
 }
@@ -171,18 +171,14 @@ export function useLocalIdentityRestore({
     loadAgent,
     migrate
   );
+  const sitePhases = useMemo(() => ({ nodeseek, linuxdo, yaohuo }), [linuxdo, nodeseek, yaohuo]);
   const isSourceIdentityReady = useCallback(
-    (source: SessionSite) => ready && { nodeseek, linuxdo, yaohuo }[source] === 'ready',
-    [ready, nodeseek, linuxdo, yaohuo]
+    (source: SessionSite) => ready && sitePhases[source] === 'ready',
+    [ready, sitePhases]
   );
-  const isSourceIdentityFailed = useCallback(
-    (source: SessionSite) => recovering({ nodeseek, linuxdo, yaohuo }[source]),
-    [nodeseek, linuxdo, yaohuo]
-  );
-  const isSourceIdentityRetrying = (source: SessionSite) => {
-    const phase = { nodeseek, linuxdo, yaohuo }[source];
-    return phase === 'retry-read' || phase === 'retry-migration';
-  };
+  const isSourceIdentityFailed = useCallback((source: SessionSite) => recovering(sitePhases[source]), [sitePhases]);
+  const isSourceIdentityRetrying = (source: SessionSite) =>
+    sitePhases[source] === 'retry-read' || sitePhases[source] === 'retry-migration';
   const retry = useCallback(
     (source?: SessionSite) => {
       if (!source || source === 'nodeseek') retryNode();
@@ -191,17 +187,17 @@ export function useLocalIdentityRestore({
     },
     [retryLinux, retryNode, retryYaohuo]
   );
-  const phases = enabledSources.map((source) => ({ nodeseek, linuxdo, yaohuo })[source]);
+  const phases = enabledSources.map((source) => sitePhases[source]);
   const blocked = ready && phases.length > 0 && phases.every(recovering);
   const announcedFailures = useRef<readonly SessionSite[]>([]);
   useEffect(() => {
-    const failures = ready ? enabledSources.filter((site) => failed({ nodeseek, linuxdo, yaohuo }[site])) : [];
+    const failures = ready ? enabledSources.filter((site) => failed(sitePhases[site])) : [];
     const added = failures.filter((site) => !announcedFailures.current.includes(site));
     announcedFailures.current = failures;
     if (!added.length) return;
     const labels = added.map((site) => sourceCatalog[site].label).join('、');
     notifyRef.current(blocked ? RESTORE_ERROR : labels + ' ' + RESTORE_ERROR);
-  }, [ready, blocked, enabledSources, nodeseek, linuxdo, yaohuo, notifyRef]);
+  }, [ready, blocked, enabledSources, sitePhases, notifyRef]);
   return {
     userAgents,
     getUserAgent,

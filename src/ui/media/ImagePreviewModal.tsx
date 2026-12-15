@@ -1,6 +1,7 @@
 import { ActivityIndicator } from 'react-native-paper';
 import { recordUserInteraction } from '@/platform/network/userPresence';
 import { isLinuxDoPacketCover } from '@/domain/forum/linuxDoPacket';
+import { createListenerSet } from '@/domain/shared/listenerSet';
 import { LinuxDoPacketCover } from '@/ui/content/LinuxDoPacketCover';
 import type { DisplayedPacketCover } from '@/platform/media/linuxDoPacketDocument';
 import {
@@ -48,13 +49,7 @@ import { imageRequestHeadersForUrl, imageSourceFromUrl } from '@/platform/media/
 import { type ImagePreviewItem, type ImagePreviewList } from '@/platform/media/imagePreviewCatalog';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { NavigationBackdropProvider, NavigationBackdropTarget, NavigationGlass } from '@/ui/navigation/NavigationGlass';
-import {
-  readerRadii,
-  type ReaderStyleSettings,
-  fontFamilyValue,
-  type ReaderTheme,
-  textSizeStyle
-} from '@/ui/theme/tokens';
+import { type ReaderTheme } from '@/ui/theme/tokens';
 import {
   cachedCompatibleSvgArtifactForIdentity,
   compatibleImageRequestIdentity,
@@ -78,6 +73,7 @@ import { CompatibleSvgDocumentView } from '@/ui/content/CompatibleSvgDocumentVie
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { PreviewPageLoadLayer } from './PreviewPageLoadLayer';
 import { PreviewRegionImage, type PreviewRegionViewport } from './PreviewRegionImage';
+import { createImagePreviewModalStyles, previewStyles as componentStyles } from './styles';
 
 const IMAGE_LOAD_TIMEOUT_MS = 30_000;
 const PAGE_SWIPE_DISTANCE_RATIO = 0.18;
@@ -116,7 +112,7 @@ type PreviewLoadState = 'pending' | 'recovering' | 'loaded' | 'failed' | 'retire
 
 class PreviewLoadOwner {
   private state: PreviewLoadState = 'pending';
-  private listeners = new Set<() => void>();
+  private listeners = createListenerSet();
   private poster: 'idle' | 'running' | 'finished' = 'idle';
   private generation = 0;
   private readonly identity: string;
@@ -151,16 +147,11 @@ class PreviewLoadOwner {
   }
 
   getStatus = (): PreviewStatus => (this.state === 'loaded' || this.state === 'failed' ? this.state : 'loading');
-  subscribe = (listener: () => void) => {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
-  };
+  subscribe = (listener: () => void) => this.listeners.subscribe(listener);
 
   private commit(state: PreviewLoadState) {
     this.state = state;
-    for (const listener of this.listeners) listener();
+    this.listeners.notify();
   }
 
   settle(outcome: 'loaded' | 'failed') {
@@ -242,7 +233,7 @@ type PreviewPageProps = {
   onZoomGestureSettled: (index: number, scale: number) => void;
   onZoomGestureStart: (index: number) => void;
   onZoomUpdate: (index: number, scale: number) => void;
-  styles: ReturnType<typeof createStyles>;
+  styles: ReturnType<typeof createImagePreviewModalStyles>;
   theme: ReaderTheme;
   width: number;
 };
@@ -593,7 +584,7 @@ function ImagePreviewModalContent({
   onVisibleImageChange,
   onInteraction
 }: ImagePreviewModalProps & { mediaContext: ForumMediaRequestContext; preview: ImagePreviewList }) {
-  const { styles, theme } = useReaderThemeStyles(createStyles);
+  const { styles, theme } = useReaderThemeStyles(createImagePreviewModalStyles);
   const { width, height, scale: windowScale } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const { items: previewItems, itemOverride, itemOverrideIndex } = preview;
@@ -882,27 +873,40 @@ function ImagePreviewModalContent({
     },
     [previewRing, reportInteraction, zoomGestureActive]
   );
-  const handleZoomGestureSettled = useCallback(
-    (index: number, scale: number) => {
-      if (previewRing.activeIndex !== index) return;
-      if (zoomGestureActive.value) reportInteraction();
+  const applySettledZoom = useCallback(
+    (scale: number) => {
       zoomGestureActive.value = false;
       const zoomed = Math.abs(scale - 1) > 0.001;
       setActiveZoomed(zoomed);
       setAnimatedSvgZoomSuspended(zoomed);
     },
-    [previewRing, reportInteraction, zoomGestureActive]
+    [zoomGestureActive]
+  );
+  const resetZoomForIndex = useCallback(
+    (index: number) => {
+      zoomRefs.get(index)?.reset(false);
+      activeZoomScale.value = 1;
+      zoomGestureActive.value = false;
+      setActiveZoomed(false);
+      setAnimatedSvgZoomSuspended(false);
+    },
+    [activeZoomScale, zoomGestureActive, zoomRefs]
+  );
+  const handleZoomGestureSettled = useCallback(
+    (index: number, scale: number) => {
+      if (previewRing.activeIndex !== index) return;
+      if (zoomGestureActive.value) reportInteraction();
+      applySettledZoom(scale);
+    },
+    [applySettledZoom, previewRing, reportInteraction, zoomGestureActive]
   );
   const handleZoomClamped = useCallback(
     (index: number, scale: number) => {
       if (previewRing.activeIndex !== index) return;
       activeZoomScale.value = scale;
-      zoomGestureActive.value = false;
-      const zoomed = Math.abs(scale - 1) > 0.001;
-      setActiveZoomed(zoomed);
-      setAnimatedSvgZoomSuspended(zoomed);
+      applySettledZoom(scale);
     },
-    [activeZoomScale, previewRing, zoomGestureActive]
+    [activeZoomScale, applySettledZoom, previewRing]
   );
   useLayoutEffect(() => {
     zoomGestureActive.value = false;
@@ -920,14 +924,11 @@ function ImagePreviewModalContent({
 
   const markTransitionStarted = useCallback(
     (epoch: number, stepId: number, targetIndex: number, revision: number, resetZoomNow: boolean) => {
-      if (!previewRing.beginStep(epoch, stepId, targetIndex, revision, resetZoomNow)) return;
-      zoomRefs.get(previewRing.activeIndex)?.reset(false);
-      activeZoomScale.value = 1;
-      zoomGestureActive.value = false;
-      setActiveZoomed(false);
-      setAnimatedSvgZoomSuspended(false);
+      if (previewRing.beginStep(epoch, stepId, targetIndex, revision, resetZoomNow)) {
+        resetZoomForIndex(previewRing.activeIndex);
+      }
     },
-    [activeZoomScale, previewRing, zoomGestureActive, zoomRefs]
+    [previewRing, resetZoomForIndex]
   );
 
   const cancelTransition = useCallback(
@@ -955,17 +956,11 @@ function ImagePreviewModalContent({
         rebuildRing(committed.index);
         return;
       }
-      if (committed.shouldResetZoom) {
-        zoomRefs.get(committed.leavingIndex)?.reset(false);
-        activeZoomScale.value = 1;
-        zoomGestureActive.value = false;
-        setActiveZoomed(false);
-        setAnimatedSvgZoomSuspended(false);
-      }
+      if (committed.shouldResetZoom) resetZoomForIndex(committed.leavingIndex);
       setRing(committed.ring);
       if (committed.notifySelection) onSelect(targetIndex);
     },
-    [activeZoomScale, onSelect, previewRing, rebuildRing, zoomGestureActive, zoomRefs]
+    [onSelect, previewRing, rebuildRing, resetZoomForIndex]
   );
 
   const slotWithRole = useCallback(
@@ -1171,15 +1166,19 @@ function ImagePreviewModalContent({
     if (mountedRef.current) onClose();
   }, [onClose]);
 
+  const resetVerticalPull = useCallback(() => {
+    'worklet';
+    pullTranslateY.value = withTiming(0);
+    overlayOpacity.value = withTiming(1);
+  }, [overlayOpacity, pullTranslateY]);
+
   const handleVerticalPull = useCallback(
     ({ released, translateY, velocityY }: VerticalPullState) => {
       'worklet';
       const distance = Math.max(0, translateY);
       pullTranslateY.value = distance;
       overlayOpacity.value = Math.max(0.2, 1 - distance / Math.max(1, height * 0.5));
-      if (!released) {
-        return;
-      }
+      if (!released) return;
       if (distance >= height * PULL_CLOSE_DISTANCE_RATIO || velocityY >= PULL_CLOSE_VELOCITY) {
         if (!closing.value) {
           closing.value = true;
@@ -1187,10 +1186,9 @@ function ImagePreviewModalContent({
         }
         return;
       }
-      pullTranslateY.value = withTiming(0);
-      overlayOpacity.value = withTiming(1);
+      resetVerticalPull();
     },
-    [closePreview, closing, height, overlayOpacity, pullTranslateY]
+    [closePreview, closing, height, overlayOpacity, pullTranslateY, resetVerticalPull]
   );
 
   const releasePage = (target: number) => {
@@ -1237,10 +1235,7 @@ function ImagePreviewModalContent({
     pan.value = { phase: 'idle' };
     if (mountedOnUI.value && gesture.phase !== 'idle' && gesture.epoch === ringEpochOnUI.value) {
       if (gesture.phase === 'holding' || gesture.phase === 'horizontal') releasePage(activeIndexOnUI.value);
-      if (gesture.phase === 'vertical') {
-        pullTranslateY.value = withTiming(0);
-        overlayOpacity.value = withTiming(1);
-      }
+      if (gesture.phase === 'vertical') resetVerticalPull();
     }
     GestureStateManager.fail(event.handlerTag);
     return undefined;
@@ -1336,8 +1331,7 @@ function ImagePreviewModalContent({
       if (gesture.phase === 'horizontal') {
         releasePage(activeIndexOnUI.value);
       } else if (gesture.phase === 'vertical') {
-        pullTranslateY.value = withTiming(0);
-        overlayOpacity.value = withTiming(1);
+        resetVerticalPull();
       } else if (gesture.phase === 'holding' || stepTargetOnUI.value !== activeIndexOnUI.value) {
         settlePageOnUI(true);
       }
@@ -1512,76 +1506,6 @@ function PreviewRingSlotView({
   );
 }
 
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const fontFamily = fontFamilyValue(settings.uiFontFamily);
-  return StyleSheet.create({
-    imagePreviewOverlay: {
-      flex: 1,
-      alignItems: 'center',
-      justifyContent: 'center',
-      backgroundColor: '#000000'
-    },
-    imagePreviewTopBar: {
-      position: 'absolute',
-      top: 10,
-      right: 14,
-      left: 14,
-      zIndex: 2,
-      alignItems: 'center',
-      flexDirection: 'row',
-      justifyContent: 'space-between'
-    },
-    imagePreviewCount: { color: theme.onOverlay, fontFamily, ...textSizeStyle(13), fontWeight: '600' },
-    imagePreviewCounter: {
-      minHeight: 36,
-      alignItems: 'center',
-      justifyContent: 'center',
-      paddingHorizontal: 12,
-      borderRadius: readerRadii.control,
-      overflow: 'hidden',
-      borderWidth: StyleSheet.hairlineWidth,
-      borderColor: 'rgba(255, 255, 255, 0.18)'
-    },
-    imagePreviewTextButton: {
-      alignItems: 'center',
-      justifyContent: 'center',
-      minWidth: 58,
-      minHeight: 44,
-      paddingHorizontal: 8,
-      paddingVertical: 4,
-      borderRadius: readerRadii.control,
-      overflow: 'hidden',
-      borderWidth: StyleSheet.hairlineWidth,
-      borderColor: 'rgba(255, 255, 255, 0.18)'
-    },
-    imagePreviewButtonText: { color: theme.onOverlay, fontFamily, ...textSizeStyle(13), fontWeight: '700' },
-    imagePreviewClose: {
-      alignItems: 'center',
-      justifyContent: 'center',
-      width: 44,
-      height: 44,
-      borderRadius: readerRadii.pill,
-      overflow: 'hidden',
-      borderWidth: StyleSheet.hairlineWidth,
-      borderColor: 'rgba(255, 255, 255, 0.18)'
-    },
-    imagePreviewScroll: { flex: 1, width: '100%' },
-    imagePreviewState: {
-      position: 'absolute',
-      alignSelf: 'center',
-      top: '46%',
-      alignItems: 'center',
-      justifyContent: 'center',
-      gap: 8,
-      borderRadius: readerRadii.surface,
-      backgroundColor: 'rgba(0, 0, 0, 0.58)',
-      paddingHorizontal: 14,
-      paddingVertical: 11
-    },
-    imagePreviewStateText: { color: theme.onOverlay, fontFamily, ...textSizeStyle(13), fontWeight: '600' }
-  });
-}
-
 function PreviewPage({
   packetExportRef,
   active,
@@ -1636,9 +1560,12 @@ function PreviewPage({
   }>({ requestIdentity, value: item.displaySize || null });
   const resolution =
     resolutionState.requestIdentity === requestIdentity ? resolutionState.value : item.displaySize || null;
-  const setResolution = useCallback(
-    (value: PreviewResolution) => setResolutionState({ requestIdentity, value }),
-    [requestIdentity]
+  const publishResolution = useCallback(
+    (value: PreviewResolution) => {
+      setResolutionState({ requestIdentity, value });
+      onResolution(resolutionIdentity, value);
+    },
+    [onResolution, requestIdentity, resolutionIdentity]
   );
   const [compatibleSvgArtifactState, setCompatibleSvgArtifactState] = useState<{
     requestIdentity: string;
@@ -1882,14 +1809,13 @@ function PreviewPage({
           return;
         }
         setCompatibleSvgArtifact(artifact);
-        setResolution(artifact.dimensions);
         loadMetricsRef.current = {
           ...loadMetricsRef.current,
           loadedAt: Date.now(),
           sourceHeight: artifact.dimensions.height,
           sourceWidth: artifact.dimensions.width
         };
-        onResolution(resolutionIdentity, artifact.dimensions);
+        publishResolution(artifact.dimensions);
       } catch {
         if (generation === logicalLoadOwner.requestGeneration) {
           settleFailure(true, 'fallback-error');
@@ -1900,12 +1826,10 @@ function PreviewPage({
       currentDiagnostic,
       isActiveLoad,
       loadMetricsRef,
-      onResolution,
       originalSource,
       logicalLoadOwner,
-      resolutionIdentity,
+      publishResolution,
       setCompatibleSvgArtifact,
-      setResolution,
       settleFailure,
       svgArtifactConsumer
     ]
@@ -1938,8 +1862,7 @@ function PreviewPage({
         });
         if (!isCurrentLoad()) return;
         setCompatibleSvgArtifact(refreshed);
-        setResolution(refreshed.dimensions);
-        onResolution(resolutionIdentity, refreshed.dimensions);
+        publishResolution(refreshed.dimensions);
       } catch {
         rejectPoster();
       } finally {
@@ -1950,11 +1873,9 @@ function PreviewPage({
       currentAnimatedPoster,
       isActiveLoad,
       isCurrentLoad,
-      onResolution,
       logicalLoadOwner,
-      resolutionIdentity,
+      publishResolution,
       setCompatibleSvgArtifact,
-      setResolution,
       settleFailure,
       sourceIdentity,
       svgArtifactConsumer,
@@ -1985,12 +1906,8 @@ function PreviewPage({
   }, [finishActiveDiagnostic, loadMetricsRef, logicalLoadOwner, requestIdentity, sourceIdentity, svgArtifactConsumer]);
 
   useEffect(() => {
-    if (!activeArtifact) {
-      return;
-    }
-    setResolution(activeArtifact.dimensions);
-    onResolution(resolutionIdentity, activeArtifact.dimensions);
-  }, [activeArtifact, onResolution, resolutionIdentity, setResolution]);
+    if (activeArtifact) publishResolution(activeArtifact.dimensions);
+  }, [activeArtifact, publishResolution]);
 
   useEffect(() => {
     if (!active) {
@@ -2248,8 +2165,7 @@ function PreviewPage({
                     sourceHeight: source.height,
                     sourceWidth: source.width
                   };
-                  setResolution(nextResolution);
-                  onResolution(resolutionIdentity, nextResolution);
+                  publishResolution(nextResolution);
                 }
               }}
               onLoadStart={() => {
@@ -2285,11 +2201,9 @@ function PreviewPage({
               viewport={currentRegion.viewport}
               onSourceSize={(event) => {
                 const nextResolution = event.nativeEvent;
-                if (!isActiveLoad() || nextResolution.width <= 0 || nextResolution.height <= 0) {
-                  return;
+                if (isActiveLoad() && nextResolution.width > 0 && nextResolution.height > 0) {
+                  publishResolution(nextResolution);
                 }
-                setResolution(nextResolution);
-                onResolution(resolutionIdentity, nextResolution);
               }}
             />
           ) : null}
@@ -2413,52 +2327,3 @@ function previewImageMetricFields(
     ...(includeDisplayTime ? { displayMs: Math.max(0, finishedAt - metrics.startedAt) } : {})
   };
 }
-
-const componentStyles = StyleSheet.create({
-  accessibilityPager: {
-    ...StyleSheet.absoluteFill
-  },
-  bottomBar: {
-    alignItems: 'center',
-    left: 0,
-    position: 'absolute',
-    right: 0,
-    zIndex: 2
-  },
-  chromeSpacer: {
-    height: 44,
-    width: 44
-  },
-  disabledButton: {
-    opacity: 0.55
-  },
-  documentOverlay: {
-    ...StyleSheet.absoluteFill,
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  hiddenMedia: {
-    opacity: 0
-  },
-  overlayBackground: {
-    ...StyleSheet.absoluteFill,
-    backgroundColor: '#000000'
-  },
-  page: {
-    flex: 1
-  },
-  previewPage: {
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  ringSlot: {
-    ...StyleSheet.absoluteFill
-  },
-  ringViewport: {
-    flex: 1,
-    overflow: 'hidden'
-  },
-  transparentOverlay: {
-    backgroundColor: 'transparent'
-  }
-});

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook, waitFor } from '@testing-library/react-native';
+import { actAndWait } from '../../helpers/actAndWait';
 import { useLayoutEffect } from 'react';
 import { createRoot } from 'test-renderer';
 import { QueryClient } from '@tanstack/react-query';
@@ -27,14 +28,8 @@ jest.mock('@/platform/storage/readerDataStore', () => ({
   exportReaderDataBackup: () => mockExport()
 }));
 import { useReaderRuntime } from '@/app/useReaderRuntime';
-const topic: Topic = {
-  source: 'nodeseek',
-  id: '1',
-  title: 'Topic',
-  author: 'alice',
-  url: 'https://www.nodeseek.com/post-1-1',
-  createdAt: '2026-01-01T00:00:00Z'
-};
+import { createTestTopic } from '../../helpers/topicFixtures';
+const topic: Topic = createTestTopic('nodeseek', '1', { title: 'Topic', createdAt: '2026-01-01T00:00:00Z' });
 const favorite: ReaderCommand = { type: 'favorite', topic, enabled: true, at: topic.createdAt };
 const added: ReaderChange = {
   membership: [{ collection: 'favorites', key: 'nodeseek:1', present: true }],
@@ -130,9 +125,7 @@ describe('reader command optimistic persistence', () => {
       hook.result.current.commitReaderData(favorite);
     });
     await hook.unmount();
-    await act(async () => {
-      pending.resolve(added);
-    });
+    await act(async () => pending.resolve(added));
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ['reader-library', 'favorites'] });
     expect(notify).not.toHaveBeenCalled();
   });
@@ -189,9 +182,7 @@ describe('reader command optimistic persistence', () => {
     });
     expect(mockCommit).toHaveBeenCalledTimes(1);
     await hook.unmount();
-    await act(async () => {
-      pending.reject(new Error('retired reader failure'));
-    });
+    await act(async () => pending.reject(new Error('retired reader failure')));
     expect(notify).not.toHaveBeenCalled();
   });
 
@@ -214,9 +205,7 @@ describe('reader command optimistic persistence', () => {
     });
     await hook.rerender({ notify: latestNotify });
     expect(mockLoad).toHaveBeenCalledTimes(1);
-    await act(async () => {
-      pending.reject(new Error('current reader failure'));
-    });
+    await act(async () => pending.reject(new Error('current reader failure')));
     expect(firstNotify).not.toHaveBeenCalled();
     expect(latestNotify).toHaveBeenCalledWith('current reader failure');
   });
@@ -229,9 +218,7 @@ describe('reader command optimistic persistence', () => {
       hook.result.current.commitReaderData(favorite);
     });
     expect(hook.result.current.readerData.counts.favorites).toBe(1);
-    await act(async () => {
-      save.reject(new Error('write failed'));
-    });
+    await act(async () => save.reject(new Error('write failed')));
     await waitFor(() => expect(hook.result.current.readerData.counts.favorites).toBe(0));
     expect(notify).toHaveBeenCalledWith('write failed');
   });
@@ -244,21 +231,19 @@ describe('reader command optimistic persistence', () => {
       hook.result.current.commitReaderData(favorite);
       hook.result.current.commitReaderData({ type: 'settings', patch: { theme: 'dark' } });
     });
-    await act(async () => {
-      first.reject(new Error('first failed'));
-    });
+    await act(async () => first.reject(new Error('first failed')));
     expect(hook.result.current.readerData.favorites).toEqual({});
     expect(hook.result.current.readerData.settings.theme).toBe('dark');
     expect(hook.result.current.readerDataRef.current).toBe(hook.result.current.readerData);
     expect(hook.result.current.readerDataRef.current.favorites).toEqual({});
-    await act(async () => {
+    await act(async () =>
       second.resolve({
         membership: [],
         counts: {},
         changed: [],
         settings: { ...createEmptyReaderState().settings, theme: 'dark' }
-      });
-    });
+      })
+    );
     expect(hook.result.current.readerData.settings.theme).toBe('dark');
   });
   it('does not turn a queued disable into enable when an earlier enable fails', async () => {
@@ -270,13 +255,9 @@ describe('reader command optimistic persistence', () => {
       hook.result.current.commitReaderData(favorite);
       hook.result.current.commitReaderData({ ...favorite, enabled: false });
     });
-    await act(async () => {
-      first.reject(new Error('first failed'));
-    });
+    await act(async () => first.reject(new Error('first failed')));
     expect(hook.result.current.readerData.counts.favorites).toBe(0);
-    await act(async () => {
-      second.resolve({ membership: [], counts: {}, changed: [] });
-    });
+    await act(async () => second.resolve({ membership: [], counts: {}, changed: [] }));
     expect(hook.result.current.readerData.favorites).toEqual({});
     expect(mockCommit.mock.calls[1][0]).toMatchObject({ type: 'favorite', enabled: false });
   });
@@ -305,18 +286,14 @@ describe('reader command optimistic persistence', () => {
     expect(hook.result.current.readerStatus).toBe('recovery');
     await expect(hook.result.current.exportBackup()).rejects.toThrow('尚未恢复');
     mockImport.mockRejectedValueOnce(new Error('invalid backup'));
-    await act(async () => {
-      await expect(hook.result.current.importBackup('bad')).rejects.toThrow('invalid backup');
-    });
+    await actAndWait(() => expect(hook.result.current.importBackup('bad')).rejects.toThrow('invalid backup'));
     expect(hook.result.current.readerStatus).toBe('recovery');
     await act(async () => {
       hook.result.current.commitReaderData(favorite);
     });
     expect(mockCommit).not.toHaveBeenCalled();
     expect(notify).toHaveBeenCalledWith(expect.stringContaining('先导入备份'));
-    await act(async () => {
-      await hook.result.current.importBackup('{"version":2}');
-    });
+    await actAndWait(() => hook.result.current.importBackup('{"version":2}'));
     expect(mockImport).toHaveBeenCalledWith('{"version":2}', true);
     expect(hook.result.current.readerStatus).toBe('ready');
     await act(async () => {

@@ -1,8 +1,7 @@
-import { projectTestAccountSessions } from '../../../../helpers/accountSessions';
+import { projectTestAccountSessions, createSiteSessionStates } from '../../../../helpers/accountSessions';
 import { useMemo, useState } from 'react';
 
 import type { ForumNotification, NotificationDetail } from '@/domain/notifications/models';
-import { createSiteSessionStates } from '@/domain/session/siteSessionState';
 import { NotificationDetailScreen } from '@/features/notifications/NotificationDetailScreen';
 import { NotificationSettingsScreen } from '@/features/notifications/NotificationSettingsScreen';
 import { NotificationsScreen } from '@/features/notifications/NotificationScreens';

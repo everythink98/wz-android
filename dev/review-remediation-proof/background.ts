@@ -12,9 +12,9 @@ import { diagnosticBuildContext } from '@/platform/diagnostics/nativeDiagnosticJ
 import {
   defaultNotificationState,
   loadNotificationState,
-  notificationWorkerStore,
-  saveNotificationState
+  notificationWorkerStore
 } from '@/platform/notifications/notificationStore';
+import { saveNotificationState } from '../../tests/helpers/notificationState';
 import { runNotificationBackgroundWorker } from '@/platform/notifications/notificationWorker';
 import { notificationWorkerSystem } from '@/platform/notifications/notificationSystem';
 

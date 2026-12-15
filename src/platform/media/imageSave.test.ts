@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { saveImageUriToLibrary, saveLocalImageFileToLibrary } from './imageSave';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { renderSvgPoster } from './svgPosterRenderer';
+import { expectNoCalls } from '../../../tests/unit/checks';
 
 vi.mock('./svgPosterRenderer', () => ({ renderSvgPoster: vi.fn() }));
 const rasterBudget = vi.hoisted(() => ({ bytes: undefined as number | undefined }));
@@ -253,8 +254,7 @@ describe('image library saving', () => {
       poster.resolve({ uri: 'data:image/png;base64,' + png, documentHeight: 1, documentWidth: 1, height: 1, width: 1 });
       await saving.catch(() => undefined);
     }
-    expect(FileSystem.writeAsStringAsync).not.toHaveBeenCalled();
-    expect(MediaLibrary.Asset.create).not.toHaveBeenCalled();
+    expectNoCalls({ writeAsStringAsync: FileSystem.writeAsStringAsync, create: MediaLibrary.Asset.create });
   });
 
   it('keeps a caller-owned SVG and its temporary PNG until the album copy settles', async () => {
@@ -281,8 +281,7 @@ describe('image library saving', () => {
     native.download.mockResolvedValue({ uri, contentType: 'image/' + format, byteCount: 12 });
     await saveImageUriToLibrary('https://images.example/file.svg', publicMediaOptions);
     expect(MediaLibrary.Asset.create).toHaveBeenCalledWith(uri);
-    expect(renderSvgPoster).not.toHaveBeenCalled();
-    expect(FileSystem.writeAsStringAsync).not.toHaveBeenCalled();
+    expectNoCalls({ renderSvgPoster, writeAsStringAsync: FileSystem.writeAsStringAsync });
   });
 
   it.each(['图片下载失败', '下载内容不是图片'])(
@@ -292,8 +291,7 @@ describe('image library saving', () => {
       await expect(saveImageUriToLibrary('https://cdn.example.com/file.jpg', publicMediaOptions)).rejects.toThrow(
         message
       );
-      expect(MediaLibrary.Asset.create).not.toHaveBeenCalled();
-      expect(FileSystem.writeAsStringAsync).not.toHaveBeenCalled();
+      expectNoCalls({ create: MediaLibrary.Asset.create, writeAsStringAsync: FileSystem.writeAsStringAsync });
       expect(native.releaseDownload).toHaveBeenCalledWith('download-1');
     }
   );
@@ -415,8 +413,7 @@ describe('image library saving', () => {
     await expect(saveImageUriToLibrary('data:image/png;base64,AAAA', publicMediaOptions)).rejects.toThrow(
       'already exists'
     );
-    expect(FileSystem.writeAsStringAsync).not.toHaveBeenCalled();
-    expect(FileSystem.deleteAsync).not.toHaveBeenCalled();
+    expectNoCalls({ writeAsStringAsync: FileSystem.writeAsStringAsync, deleteAsync: FileSystem.deleteAsync });
   });
 
   it('keeps source credentials and referrer policy in the managed native request', async () => {
@@ -457,8 +454,7 @@ describe('image library saving', () => {
 
     const temporaryFile = vi.mocked(FileSystem.writeAsStringAsync).mock.calls[0][0];
     expect(FileSystem.deleteAsync).toHaveBeenCalledWith(temporaryFile, { idempotent: true });
-    expect(native.createDownload).not.toHaveBeenCalled();
-    expect(MediaLibrary.Asset.create).not.toHaveBeenCalled();
+    expectNoCalls({ createDownload: native.createDownload, create: MediaLibrary.Asset.create });
   });
 
   it('rejects an inline image with invalid file bytes before copying to the library', async () => {
@@ -486,8 +482,7 @@ describe('image library saving', () => {
     await entered.promise;
     controller.abort();
     expect(native.cancelDownload).toHaveBeenCalledWith('download-1');
-    expect(native.releaseDownload).not.toHaveBeenCalled();
-    expect(FileSystem.deleteAsync).not.toHaveBeenCalled();
+    expectNoCalls({ releaseDownload: native.releaseDownload, deleteAsync: FileSystem.deleteAsync });
 
     copy.resolve(new MediaLibrary.Asset('content://media/external/images/1'));
     await expect(saving).resolves.toBeUndefined();
@@ -532,8 +527,7 @@ describe('image library saving', () => {
     await expect(saveImageUriToLibrary('https://cdn.example.com/photo.jpg', publicMediaOptions)).rejects.toThrow(
       '更新'
     );
-    expect(FileSystem.downloadAsync).not.toHaveBeenCalled();
-    expect(MediaLibrary.Asset.create).not.toHaveBeenCalled();
+    expectNoCalls({ downloadAsync: FileSystem.downloadAsync, create: MediaLibrary.Asset.create });
   });
 
   describe('local image files', () => {
@@ -544,8 +538,7 @@ describe('image library saving', () => {
       await saveLocalImageFileToLibrary(uri, () => undefined);
       expect(MediaLibrary.requestPermissionsAsync).not.toHaveBeenCalled();
       expect(MediaLibrary.Asset.create).toHaveBeenCalledWith(uri);
-      expect(FileSystem.deleteAsync).not.toHaveBeenCalled();
-      expect(native.createDownload).not.toHaveBeenCalled();
+      expectNoCalls({ deleteAsync: FileSystem.deleteAsync, createDownload: native.createDownload });
     });
 
     it.each(['https://example.com/a.png', 'content://images/1', 'data:image/png;base64,a', 'file://', 'file:///'])(
@@ -594,8 +587,7 @@ describe('image library saving', () => {
         granted: false
       } as MediaLibrary.PermissionResponse);
       await expect(saveLocalImageFileToLibrary(uri, () => undefined)).rejects.toThrow('没有图片保存权限');
-      expect(MediaLibrary.Asset.create).not.toHaveBeenCalled();
-      expect(FileSystem.deleteAsync).not.toHaveBeenCalled();
+      expectNoCalls({ create: MediaLibrary.Asset.create, deleteAsync: FileSystem.deleteAsync });
     });
 
     it.each(['file inspection', 'permission'] as const)(
@@ -618,8 +610,7 @@ describe('image library saving', () => {
           });
         }
         await expect(saveLocalImageFileToLibrary(uri, assertCurrent)).rejects.toThrow('图片保存已取消');
-        expect(MediaLibrary.Asset.create).not.toHaveBeenCalled();
-        expect(FileSystem.deleteAsync).not.toHaveBeenCalled();
+        expectNoCalls({ create: MediaLibrary.Asset.create, deleteAsync: FileSystem.deleteAsync });
       }
     );
 

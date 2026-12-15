@@ -216,6 +216,18 @@ class ForumTerminalTextTest {
       assertEquals(0f, replacement.getChildAt(0).alpha, 0f)
       assertEquals(8f, replacement.getChildAt(1).translationX, 0f)
       assertEquals(6f, replacement.getChildAt(1).translationY, 0f)
+
+      // An idle pre-draw without descendant invalidation or state changes skips redundant restyling.
+      replacement.setTag(com.facebook.react.R.id.view_tag_native_id, "other")
+      header.viewTreeObserver.dispatchOnPreDraw()
+      assertEquals(Color.WHITE, BackgroundStyleApplicator.getBackgroundColor(replacement))
+
+      // Changing the presented tab marks the header dirty and reapplies colors on the next pre-draw.
+      header.present("network")
+      header.viewTreeObserver.dispatchOnPreDraw()
+      assertEquals(Color.GRAY, BackgroundStyleApplicator.getBackgroundColor(replacement))
+      assertEquals(1f, replacement.getChildAt(0).alpha, 0f)
+      assertEquals(8f, replacement.getChildAt(1).translationX, 0f)
     } finally {
       controller.pause().stop().destroy()
     }

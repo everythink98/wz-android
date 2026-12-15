@@ -1,3 +1,4 @@
+import { casePairs } from '../../../tests/helpers/casePairs';
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DatabaseSync } from 'node:sqlite';
@@ -239,12 +240,7 @@ describe('topic drafts and publication receipts', () => {
     });
   });
 
-  it.each([
-    ['edit:123', false],
-    ['edit:123', true],
-    ['create', false],
-    ['create', true]
-  ] as const)(
+  it.each(casePairs(['edit:123', 'create'], [false, true]))(
     'permits one continuation of %s until the next writer acquires the target (new draft: %s)',
     async (target, newDraft) => {
       const store = await load();

@@ -289,6 +289,10 @@ describe('notification background device evidence', () => {
       '    Run time: earliest=+14m59s999ms, latest=none\n';
     const snapshot = { jobs, deviceEpochMs: 1000000, deviceEpochAfterMs: 1000100 };
     expect(backgroundJobRegistration(snapshot)).toMatchObject({ jobId: '9', earliestEpochMs: 1899999 });
+    const namespace = 'androidx.work.systemjobscheduler';
+    const scoped = jobs.replace('#u', `${namespace}:u`).replace('com.wz.reader', `@${namespace}@com.wz.reader`);
+    expect(backgroundJobRegistration({ ...snapshot, jobs: scoped })).toMatchObject({ jobId: '9', namespace });
+    expect(() => backgroundJobRegistration({ ...snapshot, jobs: jobs + scoped })).toThrow();
     for (const replacement of ['', jobs + jobs, jobs.replace('14m59s999ms', '1m'), jobs.replace('14m', '16m')])
       expect(() => backgroundJobRegistration({ ...snapshot, jobs: replacement })).toThrow();
   });
@@ -313,6 +317,11 @@ describe('notification background device evidence', () => {
       jobs: `Job history:\n  -${start} START: #u0a123/9 com.wz.reader/androidx.work.impl.background.systemjob.SystemJobService\n  -200ms STOP: #u0a123/9 com.wz.reader/androidx.work.impl.background.systemjob.SystemJobService app called jobFinished\nPending queue:`
     });
     expect(verifyJobHistory(history('1s'), '9', registration, native, done, true).events).toHaveLength(2);
+    const namespace = 'androidx.work.systemjobscheduler';
+    const scoped = history('1s');
+    scoped.jobs = scoped.jobs.replaceAll('com.wz.reader', `@${namespace}@com.wz.reader`);
+    expect(verifyJobHistory(scoped, '9', { ...registration, namespace }, native, done, true).events).toHaveLength(2);
+    expect(() => verifyJobHistory(scoped, '9', registration, native, done, true)).toThrow();
     expect(() => verifyJobHistory(history('2s'), '9', registration, native, done, true)).toThrow(
       /before its registered earliest/
     );

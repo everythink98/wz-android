@@ -9,6 +9,7 @@ import { ReaderStyleProvider, useReaderThemeStyles } from '@/ui/theme/ReaderStyl
 import { createNotificationStyles } from '@/features/notifications/styles';
 import { createTheme } from '@/ui/theme/tokens';
 import type { Topic } from '@/domain/forum/models';
+import { expectLabels, expectNoCalls, expectNoTexts, expectTexts } from '../checks';
 
 jest.mock('@shopify/flash-list', () => ({
   useMappingHelper: () => ({ getMappingKey: (key: string | number) => String(key) })
@@ -253,21 +254,11 @@ describe('Topic card visible behavior', () => {
       />
     );
 
-    expect(view.getByText('linux.do')).toBeTruthy();
-    expect(view.getByText('开发调优')).toBeTruthy();
-    expect(view.getByText('今天 08:00')).toBeTruthy();
-    expect(view.getByText('alice · LV 2 · 已收藏')).toBeTruthy();
-    expect(view.getByText('同链：V2EX、NodeSeek')).toBeTruthy();
+    expectTexts(view, 'linux.do', '开发调优', '今天 08:00', 'alice · LV 2 · 已收藏', '同链：V2EX、NodeSeek');
     expect(view.queryByText('alice · LV 2 · 已收藏 · 同链：V2EX、NodeSeek')).toBeNull();
-    expect(view.getByText('需 Lv2')).toBeTruthy();
-    expect(view.getByText('Android')).toBeTruthy();
-    expect(view.getByText('测试')).toBeTruthy();
-    expect(view.getByText('回归')).toBeTruthy();
+    expectTexts(view, '需 Lv2', 'Android', '测试', '回归');
     expect(view.queryByText('第四个标签')).toBeNull();
-    expect(view.getByText('+1')).toBeTruthy();
-    expect(view.getByText('宽松密度下显示的主题摘要')).toBeTruthy();
-    expect(view.getByText('23')).toBeTruthy();
-    expect(view.getByText('456')).toBeTruthy();
+    expectTexts(view, '+1', '宽松密度下显示的主题摘要', '23', '456');
     expect(view.getByLabelText('avatar source linuxdo')).toBeTruthy();
 
     await fireEvent.press(view.getByTestId('real-topic-card'));
@@ -284,8 +275,7 @@ describe('Topic card visible behavior', () => {
 
     expect(view.queryByText('linux.do')).toBeNull();
     expect(view.getByText('开发调优')).toBeTruthy();
-    expect(view.getByLabelText('回复 23')).toBeTruthy();
-    expect(view.getByLabelText('浏览 456')).toBeTruthy();
+    expectLabels(view, '回复 23', '浏览 456');
 
     await view.rerender(<MemoizedTopicCard {...commonProps} showSource />);
     expect(view.getByText('linux.do')).toBeTruthy();
@@ -304,8 +294,7 @@ describe('Topic card visible behavior', () => {
 
     expect(view.getByTestId('plain-topic-card').children).toHaveLength(2);
     expect(view.getByText(topic.title)).toBeTruthy();
-    expect(view.getByText('今天 08:00')).toBeTruthy();
-    expect(view.getByText('alice · LV 2')).toBeTruthy();
+    expectTexts(view, '今天 08:00', 'alice · LV 2');
     expect(view.getByLabelText('回复 23')).toBeTruthy();
   });
 
@@ -324,11 +313,7 @@ describe('Topic card visible behavior', () => {
     expect(view.getAllByText('开发调优')).toHaveLength(1);
     expect(view.getByText('Android')).toBeTruthy();
     expect(view.queryByText('android')).toBeNull();
-    expect(view.getByText('测试')).toBeTruthy();
-    expect(view.getByText('回归')).toBeTruthy();
-    expect(view.getByText('+1')).toBeTruthy();
-    expect(view.getByText('需 Lv2')).toBeTruthy();
-    expect(view.getByText('✦ AI')).toBeTruthy();
+    expectTexts(view, '测试', '回归', '+1', '需 Lv2', '✦ AI');
 
     await view.rerender(card('新分区'));
     expect(view.getByText('开发调优')).toBeTruthy();
@@ -377,8 +362,7 @@ describe('Topic card visible behavior', () => {
       />
     );
 
-    expect(view.queryByText('宽松密度下显示的主题摘要')).toBeNull();
-    expect(view.queryByText('23')).toBeNull();
+    expectNoTexts(view, '宽松密度下显示的主题摘要', '23');
     const action = view.getByLabelText('本机取消收藏');
     const actionRow = action.parent!;
     expect(actionRow).toHaveStyle({ flexDirection: 'row', alignItems: 'center' });
@@ -563,8 +547,7 @@ describe('App theme propagation to real topic cards', () => {
 
       await view.rerender(<AppThemeHarness settings={next}>{children}</AppThemeHarness>);
 
-      expect(onCommit).not.toHaveBeenCalled();
-      expect(mockIconCommits).not.toHaveBeenCalled();
+      expectNoCalls({ onCommit, mockIconCommits });
       expect(StyleSheet.flatten(view.getByText(topic.title).props.style)).toMatchObject({ fontSize: 16 });
     }
   );

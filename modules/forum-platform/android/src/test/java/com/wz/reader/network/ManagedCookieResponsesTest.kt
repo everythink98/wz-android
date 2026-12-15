@@ -1,7 +1,5 @@
 package com.wz.reader
 
-import java.net.InetAddress
-import java.net.ServerSocket
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -19,23 +17,18 @@ class ManagedCookieResponsesTest {
     val writing = java.util.concurrent.CountDownLatch(1)
     val received = java.util.concurrent.CountDownLatch(1)
     val store = ManagedCookieResponses({ "_t=A" }, { _, _ -> writing.countDown(); batch }, timeoutMs = 10000)
-    val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 5000 }
+    val server = openLoopbackServer()
     val workers = Executors.newFixedThreadPool(3)
-    val client = OkHttpClient.Builder()
-      .cookieJar(JavaNetCookieJar(ReadOnlyWebViewCookieHandler(store, { "linuxdo" }) { "_t=A" }))
-      .addInterceptor(CookieResponseContextInterceptor(store))
-      .addNetworkInterceptor(CookieResponseInterceptor(store)).build()
+    val client = managedCookieOkHttpClient(store, cookieReader = { "_t=A" })
     try {
       val first = workers.submit { store.within {
         store.observed(url, "linuxdo", "_t=A"); store.receive(response("_t=B"))
       } }
       assertTrue(writing.await(5, TimeUnit.SECONDS))
       val served = workers.submit { server.accept().use { socket ->
-        socket.soTimeout = 5000
-        val input = socket.getInputStream().bufferedReader()
-        while (!input.readLine().isNullOrEmpty()) { }
+        socket.readHttpRequestHeaders(timeoutMs = 5000)
         received.countDown()
-        socket.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+        socket.writeEmptyHttpResponse()
       } }
       val next = workers.submit { client.newCall(Request.Builder().url("http://127.0.0.1:${server.localPort}/").build())
         .execute().use { assertEquals(200, it.code) } }
@@ -44,7 +37,7 @@ class ManagedCookieResponsesTest {
       first.get(5, TimeUnit.SECONDS); next.get(5, TimeUnit.SECONDS); served.get(5, TimeUnit.SECONDS)
     } finally {
       batch.complete(true, 0); server.close(); workers.shutdownNow()
-      client.dispatcher.executorService.shutdown(); client.connectionPool.evictAll()
+      client.shutdownForTest()
     }
   }
 
@@ -60,41 +53,27 @@ class ManagedCookieResponsesTest {
           current[pair[0]] = pair[1]; batch.complete(true)
         } }
       })
-      val client = OkHttpClient.Builder()
-        .cookieJar(JavaNetCookieJar(ReadOnlyWebViewCookieHandler(store, { "linuxdo" }) { header() }))
-        .addInterceptor(CookieResponseContextInterceptor(store))
-        .addNetworkInterceptor(CookieResponseInterceptor(store)).build()
-      val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 5000 }
+      val client = managedCookieOkHttpClient(store, cookieReader = { header() })
+      val server = openLoopbackServer()
       val workers = Executors.newFixedThreadPool(3)
       val firstDone = java.util.concurrent.CountDownLatch(1)
       val authenticatedHeader = AtomicReference("")
       val names = if (loginFirst) listOf("_t", "_forum_session") else listOf("_forum_session", "_t")
-      fun readRequest(socket: java.net.Socket): String {
-        socket.soTimeout = 5000
-        val input = socket.getInputStream().bufferedReader()
-        var cookie = ""
-        while (true) {
-          val line = input.readLine() ?: break
-          if (line.isEmpty()) break
-          if (line.startsWith("Cookie:", true)) cookie = line.substringAfter(':').trim()
-        }
-        return cookie
-      }
       val served = workers.submit {
         val first = server.accept()
-        readRequest(first)
+        first.readHttpRequestCookie(timeoutMs = 5000)
         val second = server.accept()
-        readRequest(second)
+        second.readHttpRequestCookie(timeoutMs = 5000)
         listOf(first, second).forEachIndexed { index, socket -> socket.use {
-          it.getOutputStream().write(("HTTP/1.1 200 OK\r\nSet-Cookie: ${names[index]}=B; Path=/; HttpOnly\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").toByteArray())
+          it.writeEmptyHttpResponse(extraHeaders = "Set-Cookie: ${names[index]}=B; Path=/; HttpOnly\r\n")
           if (index == 0) assertTrue(firstDone.await(5, TimeUnit.SECONDS))
         } }
         server.accept().use { socket ->
-          val cookie = readRequest(socket)
+          val cookie = socket.readHttpRequestCookie(timeoutMs = 5000).orEmpty()
           authenticatedHeader.set(cookie)
           // Model a server grace period; actual sent credentials, not immediate expiry, are the oracle.
           val valid = cookie.split("; ").any { it == "_t=A" || it == "_t=B" }
-          socket.getOutputStream().write(("HTTP/1.1 ${if (valid) "200 OK" else "401 Unauthorized"}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").toByteArray())
+          socket.writeEmptyHttpResponse(if (valid) "200 OK" else "401 Unauthorized")
         }
       }
       val request = Request.Builder().url("http://127.0.0.1:${server.localPort}/session").build()
@@ -110,7 +89,7 @@ class ManagedCookieResponsesTest {
           setOf("_t=B", "_forum_session=B"), authenticatedHeader.get().split("; ").toSet())
       } finally {
         firstDone.countDown(); server.close(); workers.shutdownNow()
-        client.dispatcher.executorService.shutdown(); client.connectionPool.evictAll()
+        client.shutdownForTest()
       }
     }
   }
@@ -650,17 +629,14 @@ class ManagedCookieResponsesTest {
     val store = ManagedCookieResponses({ "_t=A" }, { _, _ ->
       writes++; CookieResponseBatch(1).also { it.complete(true) }
     })
-    val client = OkHttpClient.Builder()
-      .cookieJar(JavaNetCookieJar(ReadOnlyWebViewCookieHandler(store, { "linuxdo" }) { "_t=A" }))
-      .addInterceptor(CookieResponseContextInterceptor(store))
-      .addNetworkInterceptor(CookieResponseInterceptor(store)).build()
+    val client = managedCookieOkHttpClient(store, cookieReader = { "_t=A" })
     try {
       val call = client.newCall(Request.Builder().url("http://127.0.0.1:1/").build())
       call.cancel()
       assertThrows(java.io.IOException::class.java) { call.execute().close() }
       assertEquals(0, writes)
     } finally {
-      client.dispatcher.executorService.shutdown(); client.connectionPool.evictAll()
+      client.shutdownForTest()
     }
   }
 
@@ -669,21 +645,13 @@ class ManagedCookieResponsesTest {
       val current = AtomicReference("_t=A")
       val seen = mutableListOf<String?>()
       var flushes = 0
-      val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 5000 }
+      val server = openLoopbackServer()
       val worker = Executors.newSingleThreadExecutor()
       val served = worker.submit {
         repeat(2) { index -> server.accept().use { socket ->
-          socket.soTimeout = 5000
-          val input = socket.getInputStream().bufferedReader()
-          var cookie: String? = null
-          while (true) {
-            val line = input.readLine() ?: break
-            if (line.isEmpty()) break
-            if (line.startsWith("Cookie:", true)) cookie = line.substringAfter(':').trim()
-          }
-          seen.add(cookie)
+          seen.add(socket.readHttpRequestCookie(timeoutMs = 5000))
           val headers = if (index == 0) "Set-Cookie: $update\r\n" else ""
-          socket.getOutputStream().write(("HTTP/1.1 200 OK\r\n${headers}Content-Length: 0\r\nConnection: close\r\n\r\n").toByteArray())
+          socket.writeEmptyHttpResponse(extraHeaders = headers)
         } }
       }
       val store = ManagedCookieResponses({ current.get() }, { _, values ->
@@ -691,15 +659,13 @@ class ManagedCookieResponsesTest {
         CookieResponseBatch(1).also { it.complete(true) }
       }, flusher = { flushes++ })
       val cancel = java.util.concurrent.atomic.AtomicBoolean(true)
-      val client = OkHttpClient.Builder()
-        .cookieJar(JavaNetCookieJar(ReadOnlyWebViewCookieHandler(store, { "linuxdo" }) { current.get() }))
-        .addInterceptor(CookieResponseContextInterceptor(store))
-        .addNetworkInterceptor(CookieResponseInterceptor(store))
-        .addNetworkInterceptor { chain ->
+      val client = managedCookieOkHttpClient(store, cookieReader = { current.get() }) {
+        addNetworkInterceptor { chain ->
           val response = chain.proceed(chain.request())
           if (cancel.getAndSet(false)) chain.call().cancel()
           response
-        }.build()
+        }
+      }
       try {
         val request = Request.Builder().url("http://127.0.0.1:${server.localPort}/session").build()
         runCatching { client.newCall(request).execute().close() }
@@ -709,7 +675,7 @@ class ManagedCookieResponsesTest {
         assertEquals(1, flushes)
       } finally {
         server.close(); worker.shutdownNow()
-        client.dispatcher.executorService.shutdown(); client.connectionPool.evictAll()
+        client.shutdownForTest()
       }
     }
   }
@@ -741,25 +707,17 @@ class ManagedCookieResponsesTest {
 
   @Test fun serverRotationIsUsedByTheNextActualRequest() {
     val current = AtomicReference("_t=A")
-    val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+    val server = openLoopbackServer(timeoutMs = 0)
     val worker = Executors.newSingleThreadExecutor()
     val seen = mutableListOf<String?>()
     worker.execute {
       repeat(4) { index ->
         server.accept().use { socket ->
-          val reader = socket.getInputStream().bufferedReader()
-          reader.readLine()
-          var cookie: String? = null
-          while (true) {
-            val line = reader.readLine() ?: break
-            if (line.isEmpty()) break
-            if (line.startsWith("Cookie:", true)) cookie = line.substringAfter(':').trim()
-          }
+          val cookie = socket.readHttpRequestCookie()
           seen.add(cookie)
           val status = if (cookie == "_t=${'A' + index}" || cookie == "_t=${'A' + maxOf(0, index - 1)}") "200 OK" else "401 Unauthorized"
           val update = if (index < 3) "Set-Cookie: _t=${'B' + index}; Path=/; HttpOnly; SameSite=Lax\r\n" else ""
-          socket.getOutputStream().write(("HTTP/1.1 $status\r\n" + update +
-            "Content-Length: 0\r\nConnection: close\r\n\r\n").toByteArray())
+          socket.writeEmptyHttpResponse(status, update)
         }
       }
     }
@@ -768,10 +726,7 @@ class ManagedCookieResponsesTest {
         values.forEach { current.set(it.substringBefore(';')); batch.complete(true) }
       }
     })
-    val handler = ReadOnlyWebViewCookieHandler(responses, sourceForUri = { "linuxdo" }) { current.get() }
-    val client = OkHttpClient.Builder().cookieJar(JavaNetCookieJar(handler))
-      .addInterceptor(CookieResponseContextInterceptor(responses))
-      .addNetworkInterceptor(CookieResponseInterceptor(responses)).build()
+    val client = managedCookieOkHttpClient(responses, cookieReader = { current.get() })
     try {
       val request = Request.Builder().url("http://127.0.0.1:${server.localPort}/session").build()
       repeat(4) { client.newCall(request).execute().use { assertEquals("rotated login must survive the next request", 200, it.code) } }
@@ -780,23 +735,20 @@ class ManagedCookieResponsesTest {
       server.close()
       worker.shutdownNow()
       assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS))
-      client.dispatcher.executorService.shutdown()
-      client.connectionPool.evictAll()
+      client.shutdownForTest()
     }
   }
 
   @Test fun failedMediaCookieReadCannotReuseThePreviousRedirectPermission() {
-    val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
-    server.soTimeout = 5000
+    val server = openLoopbackServer()
     val exactUrl = "http://127.0.0.1:${server.localPort}/image"
     val worker = Executors.newSingleThreadExecutor()
     val served = worker.submit {
       repeat(2) { index -> server.accept().use { socket ->
-        val input = socket.getInputStream().bufferedReader()
-        while (!input.readLine().isNullOrEmpty()) { }
+        socket.readHttpRequestHeaders()
         val status = if (index == 0) "302 Found" else "403 Forbidden"
         val headers = if (index == 0) "Location: $exactUrl\r\n" else "Set-Cookie: _t=stale; Path=/\r\n"
-        socket.getOutputStream().write(("HTTP/1.1 $status\r\n${headers}Content-Length: 0\r\nConnection: close\r\n\r\n").toByteArray())
+        socket.writeEmptyHttpResponse(status, headers)
       } }
     }
     var writes = 0
@@ -818,7 +770,16 @@ class ManagedCookieResponsesTest {
       assertEquals("anonymous response after failed Cookie read must not write", 0, writes)
     } finally {
       server.close(); worker.shutdownNow()
-      client.dispatcher.executorService.shutdown(); client.connectionPool.evictAll()
+      client.shutdownForTest()
     }
+  }
+
+  @Test fun singlePassCookieHeaderExtractionMatchesExactNameSemantics() {
+    assertEquals(emptyList<String>(), cookieHeaderValues(null, "cf_clearance"))
+    assertEquals(emptyList<String>(), cookieHeaderValues("", "cf_clearance"))
+    val header = " cf_clearance =ignored ; cf_clearance= ; cf_clearance=a=b ; _t= ; _t=tok1; other=1; _t=tok2 "
+    assertEquals(listOf("", "a=b"), cfClearanceValues(header))
+    assertEquals("cf_clearance=a=b", cfClearanceCookieHeader(header))
+    assertEquals("tok1", loginCookieValue(header))
   }
 }

@@ -3,14 +3,11 @@ import { htmlElementAttribute, parseForumContentHtml } from '@/domain/forum/html
 import type { TopicDetail } from '@/domain/forum/models';
 import { prepareSanitizedForumContent } from '@/domain/forum/topicContentSplit';
 import { prepareTopicShareContent } from './topicShareContent';
+import { expectIncludes } from '../../../tests/unit/checks';
+import { createTestTopic } from '../../../tests/helpers/topicFixtures';
 
 const topic: TopicDetail = {
-  source: 'linuxdo',
-  id: '1',
-  title: '测试主题',
-  author: 'alice',
-  url: 'https://linux.do/t/topic/1',
-  createdAt: '',
+  ...createTestTopic('linuxdo', '1', { title: '测试主题', url: 'https://linux.do/t/topic/1' }),
   contentHtml: '',
   replies: []
 };
@@ -241,10 +238,7 @@ describe('topic share content', () => {
     expect(root.textContent).toContain('展开标题折叠正文');
     expect(root.querySelectorAll('pre').map((node) => node.textContent)).toEqual(['  A\nB', '  C', '\\frac{a}{b}']);
     expect(root.querySelector('code')?.textContent).toBe('x < y');
-    expect(root.textContent).toContain('标题 & 内容');
-    expect(root.textContent).toContain('完整描述');
-    expect(root.textContent).toContain('CPU');
-    expect(root.textContent).toContain('网络');
+    expectIncludes(root.textContent, '标题 & 内容', '完整描述', 'CPU', '网络');
     expect(root.querySelector('img[src="https://linux.do/thumb.png"]')?.getAttribute('referrerpolicy')).toBe(
       'same-origin'
     );
@@ -331,8 +325,7 @@ describe('topic share content', () => {
         '<iframe src="javascript:bad()"></iframe><img src="https://images.example/good.png" data-share-image-index="999">'
     });
     expect(html).not.toMatch(/javascript:|file:|content:|onclick|<script|<style|999/);
-    expect(html).toContain('安全文字');
-    expect(html).toContain('安全标题');
+    expectIncludes(html, '安全文字', '安全标题');
     expect(imageCount).toBe(1);
     expect(
       parseForumContentHtml(html)

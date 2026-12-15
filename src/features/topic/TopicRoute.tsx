@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { fillSpace } from '@/ui/theme/layout';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ImagePreviewItem } from '@/platform/media/imagePreviewCatalog';
 import { AppState, Platform, Share, View } from 'react-native';
 import { useIsFocused } from '@react-navigation/native';
@@ -33,7 +34,7 @@ import { TopicShareOptions, type TopicShareCopyResult } from './components/Topic
 import type { TopicListItem } from './model/topicListModel';
 import { isTopicAccessNotice } from './model/topicOpeningPresentation';
 import { readerTopicForEntry } from './model/topicEntryVisit';
-import { useStableTopicLayoutDetail } from './useStableTopicLayoutDetail';
+import { hasSameYaohuoTopicLayout } from './model/topicContentIdentity';
 import { useTopicController } from './useTopicController';
 import { useTopicSessionController } from './useTopicSessionController';
 import { TopicRouteBackBoundary } from './useTopicRouteBeforeRemove';
@@ -43,6 +44,16 @@ type TopicRouteProps = NativeStackScreenProps<RootStackParamList, 'Topic'>;
 type TopicShareState = ({ kind: 'options'; topic: Topic } | { kind: 'image'; topic: TopicDetail }) & {
   scope: string;
 };
+
+function useStableTopicLayoutDetail(topicDetail: TopicDetail | null) {
+  const ref = useRef(topicDetail);
+  const stable =
+    ref.current === topicDetail || hasSameYaohuoTopicLayout(ref.current, topicDetail) ? ref.current : topicDetail;
+  useLayoutEffect(() => {
+    ref.current = stable;
+  }, [stable]);
+  return stable;
+}
 
 async function copyTopicLink(url: string) {
   if (!(await Clipboard.setStringAsync(url))) throw new Error('无法复制链接，请重试。');
@@ -427,7 +438,7 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
               accessibilityElementsHidden={!active}
               importantForAccessibility={active ? 'auto' : 'no-hide-descendants'}
               pointerEvents={active ? 'auto' : 'none'}
-              style={{ flex: 1 }}
+              style={fillSpace}
             >
               <TopicScreen
                 active={active}

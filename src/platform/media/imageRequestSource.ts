@@ -42,27 +42,58 @@ function httpUrl(value: string | URL) {
   }
 }
 
-function referrerDocument(value: string) {
-  try {
-    const url = httpUrl(String(value || ''));
-    if (!url) return null;
-    url.username = '';
-    url.password = '';
-    url.hash = '';
-    const origin = url.origin;
-    return { origin, root: `${origin}/`, full: url.toString(), secure: url.protocol === 'https:' };
-  } catch {
-    return null;
+type ReferrerDocument = { origin: string; root: string; full: string; secure: boolean };
+type ImageRequestReferrerResolver = (url: string | URL, referrerPolicy?: MediaReferrerPolicy) => string | undefined;
+
+const referrerDocumentCache = new Map<string, ReferrerDocument | null>();
+const defaultSourceOriginCache = new Map<string, string>();
+const referrerResolverCache = new WeakMap<
+  ForumMediaRequestContext,
+  {
+    contentSource: ForumMediaRequestContext['contentSource'];
+    referrer: ForumMediaRequestContext['referrer'];
+    documentUrl: unknown;
+    documentPolicy: unknown;
+    resolver: ImageRequestReferrerResolver;
   }
+>();
+
+function referrerDocument(value: string): ReferrerDocument | null {
+  const key = String(value || '');
+  const cached = referrerDocumentCache.get(key);
+  if (cached !== undefined) return cached;
+  let parsed: ReferrerDocument | null = null;
+  try {
+    const url = httpUrl(key);
+    if (url) {
+      url.username = '';
+      url.password = '';
+      url.hash = '';
+      parsed = { origin: url.origin, root: `${url.origin}/`, full: url.toString(), secure: url.protocol === 'https:' };
+    }
+  } catch {
+    parsed = null;
+  }
+  if (referrerDocumentCache.size >= 32) referrerDocumentCache.clear();
+  referrerDocumentCache.set(key, parsed);
+  return parsed;
 }
 
-export function createImageRequestReferrerResolver(mediaContext: ForumMediaRequestContext | undefined) {
+function buildImageRequestReferrerResolver(
+  mediaContext: ForumMediaRequestContext | undefined
+): ImageRequestReferrerResolver {
   const context = mediaContext?.referrer;
   const document = context && referrerDocument(context.documentUrl);
   const documentPolicy = normalizeMediaReferrerPolicy(context?.documentPolicy) || DEFAULT_REFERRER_POLICY;
   const contentSource = mediaContext?.contentSource;
-  const defaultReferrer =
-    !context && contentSource ? `${new URL(sourceCatalog[contentSource].baseUrl).origin}/` : undefined;
+  let defaultReferrer: string | undefined;
+  if (!context && contentSource) {
+    defaultReferrer = defaultSourceOriginCache.get(contentSource);
+    if (defaultReferrer === undefined) {
+      defaultReferrer = `${new URL(sourceCatalog[contentSource].baseUrl).origin}/`;
+      defaultSourceOriginCache.set(contentSource, defaultReferrer);
+    }
+  }
   return (url: string | URL, referrerPolicy?: MediaReferrerPolicy) => {
     if (!context) return httpUrl(url) ? defaultReferrer : undefined;
     if (!document) return undefined;
@@ -90,6 +121,28 @@ export function createImageRequestReferrerResolver(mediaContext: ForumMediaReque
         return document.full;
     }
   };
+}
+
+export function createImageRequestReferrerResolver(
+  mediaContext: ForumMediaRequestContext | undefined
+): ImageRequestReferrerResolver {
+  if (!mediaContext || typeof mediaContext !== 'object') return buildImageRequestReferrerResolver(mediaContext);
+  const { contentSource, referrer } = mediaContext;
+  const documentUrl = referrer?.documentUrl;
+  const documentPolicy = referrer?.documentPolicy;
+  const cached = referrerResolverCache.get(mediaContext);
+  if (
+    cached &&
+    cached.contentSource === contentSource &&
+    cached.referrer === referrer &&
+    cached.documentUrl === documentUrl &&
+    cached.documentPolicy === documentPolicy
+  ) {
+    return cached.resolver;
+  }
+  const resolver = buildImageRequestReferrerResolver(mediaContext);
+  referrerResolverCache.set(mediaContext, { contentSource, referrer, documentUrl, documentPolicy, resolver });
+  return resolver;
 }
 
 export function isHttpOrHttpsUrl(url: unknown): boolean {

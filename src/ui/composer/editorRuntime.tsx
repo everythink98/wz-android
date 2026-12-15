@@ -1,5 +1,5 @@
 import type { LinuxDoTemplate } from '@/domain/forum/topicComposer';
-import './editorRuntime.css';
+import './editorRuntime.less';
 import {
   type ComposerInitPayload as RuntimeConfig,
   type ComposerToolbarState as HostToolbarState,
@@ -495,7 +495,7 @@ function ActiveComposerEditorRuntime({
   );
 
   const postSnapshot = useCallback(
-    (requestId?: string, forcedMode?: ComposerMode) => {
+    (requestId?: string, forcedMode?: ComposerMode, markdownFrom?: string) => {
       if (!runtimeDocument.initialized) return;
       const snapshot = makeSnapshot(forcedMode);
       const context = {
@@ -512,6 +512,12 @@ function ActiveComposerEditorRuntime({
           code: snapshot.markdown.length > MAX_COMPOSER_MARKDOWN_LENGTH ? 'too-long' : 'too-many-polls',
           message: snapshot.markdown.length > MAX_COMPOSER_MARKDOWN_LENGTH ? '正文超过允许长度' : '本地投票超过允许数量'
         });
+        return;
+      }
+      if (requestId && runtimeDocument.rememberSnapshot(requestId, snapshot.markdown, markdownFrom) && markdownFrom) {
+        // Only the exact Markdown is reusable. Mode, validation and poll state can change independently.
+        const { markdown: _markdown, ...metadata } = snapshot;
+        postMessage('SNAPSHOT_METADATA', { ...context, markdownFrom, snapshot: metadata });
         return;
       }
       postMessage('SNAPSHOT', {
@@ -1091,7 +1097,7 @@ function ActiveComposerEditorRuntime({
           submissionLockedRef.current = true;
           editorRef.current?.setEditable(false, false);
         }
-        postSnapshot(message.payload.requestId);
+        postSnapshot(message.payload.requestId, undefined, submission ? undefined : message.payload.markdownFrom);
         return;
       }
       const command = message.payload;

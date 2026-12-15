@@ -1,8 +1,9 @@
+import { tabularNumbers } from '@/ui/theme/layout';
 import { useComposerHostActionBridge, type ComposerHostServices } from './useComposerHostActionBridge';
 import { createComposerWriteOperations } from './composerWriteOperations';
 import { readComposerMode, saveComposerMode } from '@/platform/storage/composerPreferences';
 import { PortalHost } from '@gorhom/portal';
-import { AppState, Pressable, StyleSheet, Text, View, type ViewInstance } from 'react-native';
+import { AppState, Pressable, Text, View, type ViewInstance } from 'react-native';
 import { focusManager } from '@tanstack/react-query';
 import {
   forwardRef,
@@ -40,7 +41,6 @@ import {
 } from './structuredComposerBridge';
 import { ComposerToolbar } from './ComposerToolbar';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { readerRadii, type ReaderStyleSettings, createUiTypography, type ReaderTheme } from '@/ui/theme/tokens';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
 import type { UploadProgressEvent } from '@/platform/network/request';
 import { UploadFeedback, uploadProgressLabel } from './UploadFeedback';
@@ -53,8 +53,10 @@ import {
   type ComposerDocumentEvent
 } from './composerDocumentLifecycle';
 import { createComposerHandoffs, type ComposerImageHandoff } from './composerHandoffs';
+import { createStructuredReplyComposerStyles } from './styles';
 
 type SnapshotResolver = {
+  base?: { id: string; markdown: string };
   resolve: (snapshot: ComposerSnapshot) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -70,71 +72,6 @@ export type StructuredReplyComposerHandle = {
   beginImageUpload: () => Promise<string>;
   finishImageUpload: (uploadId: string, markup?: string) => Promise<void>;
 };
-
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const ui = createUiTypography(settings);
-  return StyleSheet.create({
-    root: { alignSelf: 'stretch', backgroundColor: theme.surface, flex: 1, minHeight: 0, overflow: 'hidden' },
-    header: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      gap: 4,
-      minHeight: 56,
-      paddingHorizontal: 0,
-      borderBottomColor: theme.line,
-      borderBottomWidth: StyleSheet.hairlineWidth
-    },
-    headerBody: { flex: 1, minWidth: 0 },
-    replyHeader: { minHeight: 52, paddingHorizontal: 4, borderBottomWidth: 0 },
-    replyOptions: {
-      borderBottomColor: theme.line,
-      borderBottomWidth: StyleSheet.hairlineWidth
-    },
-    replyButton: { minHeight: 48, justifyContent: 'center' },
-    title: ui.weightedText('600', theme.ink, 15),
-    modeSwitch: {
-      alignItems: 'center',
-      backgroundColor: theme.surface2,
-      borderColor: theme.line,
-      borderRadius: readerRadii.control,
-      borderWidth: StyleSheet.hairlineWidth,
-      flexDirection: 'row',
-      padding: 2
-    },
-    modeButton: {
-      alignItems: 'center',
-      borderRadius: readerRadii.control,
-      justifyContent: 'center',
-      minHeight: 48,
-      minWidth: 48
-    },
-    modeButtonActive: { backgroundColor: theme.surface },
-    editorFrame: { alignSelf: 'stretch', flex: 1, minHeight: 0, overflow: 'hidden' },
-    webView: { flex: 1, backgroundColor: theme.surface },
-    message: {
-      ...ui.text(theme.muted, 12),
-      paddingHorizontal: 12,
-      paddingTop: 7
-    },
-    error: { color: theme.danger },
-    uploadFeedback: { paddingHorizontal: 12, paddingVertical: 8 },
-    footer: {
-      alignItems: 'center',
-      borderTopColor: theme.line,
-      borderTopWidth: StyleSheet.hairlineWidth,
-      flexDirection: 'row',
-      gap: 4,
-      height: 60,
-      justifyContent: 'flex-end',
-      flexShrink: 0,
-      paddingHorizontal: 12,
-      paddingVertical: 6
-    },
-    footerBody: { flex: 1, minWidth: 0 },
-    metaText: ui.text(theme.muted, 11),
-    rendererGone: { alignItems: 'center', flex: 1, gap: 12, justifyContent: 'center', padding: 24 }
-  });
-}
 
 function isAppForeground(state = AppState.currentState) {
   return state !== 'background' && state !== 'inactive' && focusManager.isFocused();
@@ -247,7 +184,7 @@ export const StructuredReplyComposer = forwardRef<
     },
     ref
   ) => {
-    const { settings, styles, theme } = useReaderThemeStyles(createStyles);
+    const { settings, styles, theme } = useReaderThemeStyles(createStructuredReplyComposerStyles);
     const uploadAvailable = useCommittedRef(visible && !readOnly && !actionBusy);
     const attachmentUploadBusy = attachmentUploadActivity?.busy === true;
     const isAttachmentUploadInProgress = attachmentUploadActivity?.isInProgress;
@@ -730,7 +667,9 @@ export const StructuredReplyComposer = forwardRef<
             finishDiagnosticTrace(trace, 'failure', { reason: 'timeout' });
             reject(new Error('无法取得最新正文，草稿已保留'));
           }, 1500);
+          const base = purpose ? undefined : documentLifecycle.confirmedText;
           snapshotResolvers.set(id, {
+            base,
             resolve,
             reject,
             timer,
@@ -747,7 +686,10 @@ export const StructuredReplyComposer = forwardRef<
             if (signal.aborted) return cancel();
             signal.addEventListener('abort', cancel, { once: true });
           }
-          send({ type: 'REQUEST_SNAPSHOT', payload: { requestId: id, ...purpose } });
+          send({
+            type: 'REQUEST_SNAPSHOT',
+            payload: { requestId: id, ...purpose, ...(base && { markdownFrom: base.id }) }
+          });
         });
         if (!signal) return snapshot;
         return snapshot.finally(() => {
@@ -1024,6 +966,7 @@ export const StructuredReplyComposer = forwardRef<
             message.type === 'STATE_CHANGED' ||
             message.type === 'TOOLBAR_STATE' ||
             message.type === 'SNAPSHOT' ||
+            message.type === 'SNAPSHOT_METADATA' ||
             message.type === 'PANEL_CHANGED') &&
           (message.payload.documentEpoch ?? 0) !== documentLifecycle.epoch
         )
@@ -1103,10 +1046,19 @@ export const StructuredReplyComposer = forwardRef<
           }
           return;
         }
-        if (message.type === 'SNAPSHOT') {
-          const snapshot = message.payload.snapshot;
+        if (message.type === 'SNAPSHOT' || message.type === 'SNAPSHOT_METADATA') {
           const resolver = message.payload.requestId ? snapshotResolvers.get(message.payload.requestId) : undefined;
           if (message.payload.requestId && !resolver) return;
+          const snapshot =
+            message.type === 'SNAPSHOT'
+              ? message.payload.snapshot
+              : resolver?.base?.id === message.payload.markdownFrom
+                ? { ...message.payload.snapshot, markdown: resolver.base.markdown }
+                : undefined;
+          if (!snapshot) {
+            recordInvalidBridgeMessage('native');
+            return;
+          }
           if (snapshot.revision < documentLifecycle.revision) {
             if (resolver) {
               clearTimeout(resolver.timer);
@@ -1116,7 +1068,7 @@ export const StructuredReplyComposer = forwardRef<
             }
             return;
           }
-          documentLifecycle.confirm(snapshot);
+          documentLifecycle.confirm(snapshot, message.payload.requestId);
           onSnapshot(snapshot);
           onPendingBodyChange?.(false);
           setMode(snapshot.mode);
@@ -1638,7 +1590,7 @@ export const StructuredReplyComposer = forwardRef<
             ) : (
               <>
                 <View style={styles.footerBody}>
-                  <Text numberOfLines={1} style={[styles.metaText, { fontVariant: ['tabular-nums'] }]}>
+                  <Text numberOfLines={1} style={[styles.metaText, tabularNumbers]}>
                     {count}
                   </Text>
                 </View>

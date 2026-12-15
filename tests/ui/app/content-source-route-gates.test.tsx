@@ -32,6 +32,9 @@ import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { createTheme } from '@/ui/theme/tokens';
 import { act, fireEvent, render, waitFor } from '../render';
+import { expectNoCalls, expectTexts } from '../checks';
+import { createTestTopic } from '../../helpers/topicFixtures';
+import { informationNotification } from '../../helpers/notificationFixtures';
 
 const mockTopicScreen = jest.fn<(_props: unknown) => ReactNode>(() => null);
 const mockOpenNetworkSettings = jest.fn();
@@ -68,10 +71,6 @@ jest.mock('@/features/topic/actions/useTopicActionsController', () => ({ useTopi
 jest.mock('@/features/topic/media/useImagePreviewController', () => ({ useImagePreviewController: jest.fn() }));
 jest.mock('@/ui/media/ImagePreviewModal', () => ({ ImagePreviewModal: () => null }));
 jest.mock('@shopify/flash-list', () => ({ useRecyclingState: (initialValue: unknown) => [initialValue, jest.fn()] }));
-jest.mock('expo-video', () => ({
-  VideoView: () => null,
-  useVideoPlayer: () => ({ pause: jest.fn(), play: jest.fn(), playing: false })
-}));
 jest.mock('@/features/topic/TopicScreen', () => ({ TopicScreen: (props: unknown) => mockTopicScreen(props) }));
 jest.mock('@/features/user/UserScreen', () => ({ UserScreen: () => null }));
 jest.mock('@/features/user/useUserController', () => ({ useUserController: jest.fn() }));
@@ -108,31 +107,24 @@ jest.mock('react-native-gesture-handler', () => {
 });
 jest.mock('react-native-webview', () => ({ WebView: () => null }));
 
-const topic: Topic = {
-  source: 'yaohuo',
-  id: '42',
+const topic: Topic = createTestTopic('yaohuo', '42', {
   title: '停用来源主题',
-  author: 'alice',
-  url: 'https://www.yaohuo.me/bbs-42.html',
   createdAt: '2026-01-01T00:00:00.000Z',
   replyCount: 0
-};
+});
 const user: UserReference = {
   source: 'yaohuo',
   id: '7',
   username: 'alice',
   url: 'https://www.yaohuo.me/user-7.html'
 };
-const notification: ForumNotification = {
+const notification: ForumNotification = informationNotification({
   source: 'yaohuo',
   id: '42',
-  kind: 'reply',
   actor: { name: 'alice' },
   title: '停用来源消息',
-  createdAt: null,
-  unread: true,
-  target: { type: 'information' }
-};
+  unread: true
+});
 
 const expectedManageContentSourcesAction = StackActions.popTo('MainTabs', {
   screen: 'more',
@@ -178,10 +170,8 @@ describe('disabled content source route gates', () => {
       </TopicRouteRuntimeProvider>
     );
 
-    expect(view.getByText('妖火已停用')).toBeTruthy();
-    expect(view.getByText('该内容源已停用，启用后才能查看此内容。')).toBeTruthy();
-    expect(useTopicSessionController).not.toHaveBeenCalled();
-    expect(useTopicController).not.toHaveBeenCalled();
+    expectTexts(view, '妖火已停用', '该内容源已停用，启用后才能查看此内容。');
+    expectNoCalls({ useTopicSessionController, useTopicController });
 
     await fireEvent.press(view.getByLabelText('管理内容源'));
     expect(dispatch).toHaveBeenCalledWith(expectedManageContentSourcesAction);
@@ -204,8 +194,7 @@ describe('disabled content source route gates', () => {
       </UserRouteRuntimeProvider>
     );
 
-    expect(view.getByText('妖火已停用')).toBeTruthy();
-    expect(view.getByText('该内容源已停用，启用后才能查看此内容。')).toBeTruthy();
+    expectTexts(view, '妖火已停用', '该内容源已停用，启用后才能查看此内容。');
     expect(useUserController).not.toHaveBeenCalled();
 
     await fireEvent.press(view.getByLabelText('管理内容源'));
@@ -339,8 +328,7 @@ describe('disabled content source route gates', () => {
       account: { ...runtime.account, surfaces: { ...runtime.account.surfaces, closeAll: secondCloseAll } }
     };
     await view.rerender(tree());
-    expect(firstCloseAll).not.toHaveBeenCalled();
-    expect(secondCloseAll).not.toHaveBeenCalled();
+    expectNoCalls({ firstCloseAll, secondCloseAll });
 
     mockMoreFocused = true;
     await view.rerender(tree());
@@ -351,8 +339,7 @@ describe('disabled content source route gates', () => {
       account: { ...runtime.account, surfaces: { ...runtime.account.surfaces, closeAll: latestCloseAll } }
     };
     await view.rerender(tree());
-    expect(secondCloseAll).not.toHaveBeenCalled();
-    expect(latestCloseAll).not.toHaveBeenCalled();
+    expectNoCalls({ secondCloseAll, latestCloseAll });
 
     await act(async () => {
       mockMoreUtilities?.proxy.open();

@@ -1,4 +1,3 @@
-import type { ForwardedRef } from 'react';
 import { fireEvent, render, waitFor, within } from '@testing-library/react-native';
 import { StyleSheet } from 'react-native';
 import type { TestInstance } from 'test-renderer';
@@ -6,41 +5,13 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { getNativeAnimatedStyle } from '../nativeHostMocks';
 import { SafeAreaFrameContext, SafeAreaInsetsContext } from 'react-native-safe-area-context';
 
-jest.mock('@shopify/flash-list', () => {
-  const React = require('react') as typeof import('react');
-  const { View } = require('react-native') as typeof import('react-native');
-  return {
-    FlashList: React.forwardRef(function MockFlashList(
-      { data = [], keyExtractor, renderItem, ListHeaderComponent, ListFooterComponent, ...props }: Record<string, any>,
-      ref: ForwardedRef<unknown>
-    ) {
-      React.useImperativeHandle(ref, () => ({ scrollToIndex: jest.fn(), scrollToOffset: jest.fn() }));
-      return React.createElement(
-        View,
-        props,
-        typeof ListHeaderComponent === 'function' ? React.createElement(ListHeaderComponent) : ListHeaderComponent,
-        data.map((item: unknown, index: number) =>
-          React.createElement(
-            View,
-            { key: keyExtractor?.(item, index) || String(index) },
-            renderItem?.({ index, item, target: 'Cell' })
-          )
-        ),
-        typeof ListFooterComponent === 'function' ? React.createElement(ListFooterComponent) : ListFooterComponent
-      );
-    }),
-    useFlashListContext: () => null,
-    useLayoutState: (initialValue: unknown) => React.useState(initialValue),
-    useMappingHelper: () => ({ getMappingKey: (value: string) => value }),
-    useRecyclingState: (initialValue: unknown) => React.useState(initialValue)
-  };
-});
-
-jest.mock('expo-video', () => ({
-  createVideoPlayer: jest.fn(),
-  VideoView: () => null,
-  useVideoPlayer: () => ({ pause: jest.fn(), play: jest.fn(), playing: false })
-}));
+jest.mock('@shopify/flash-list', () =>
+  require('../flashListMock').createFlashListMock({
+    hooks: 'state',
+    includeMappingHelper: (value: string) => value,
+    renderTarget: 'Cell'
+  })
+);
 
 import capabilitiesRegistry from '../../contracts/capabilities.json';
 import type { AppCapabilityId } from '../../contracts/capabilities';
@@ -55,20 +26,23 @@ import { searchVisualScenarios } from './scenarios/search/manifest';
 import { userVisualScenarios } from './scenarios/user/manifest';
 import type { VisualScenarioDefinition } from './types';
 import { VisualGalleryApp } from '../../../dev/visual-gallery/VisualGalleryApp';
+import { layoutEvent } from '../../helpers/nativeEvents';
+
+function renderGallery(top = 0, bottom = 0) {
+  return render(
+    <SafeAreaFrameContext.Provider value={{ x: 0, y: 0, width: 390, height: 844 }}>
+      <SafeAreaInsetsContext.Provider value={{ top, right: 0, bottom, left: 0 }}>
+        <VisualGalleryApp />
+      </SafeAreaInsetsContext.Provider>
+    </SafeAreaFrameContext.Provider>
+  );
+}
 
 describe('visual scenario catalog', () => {
   it('changes the recent search text size when the Gallery font preset changes', async () => {
-    const view = await render(
-      <SafeAreaFrameContext.Provider value={{ x: 0, y: 0, width: 390, height: 844 }}>
-        <SafeAreaInsetsContext.Provider value={{ top: 0, right: 0, bottom: 0, left: 0 }}>
-          <VisualGalleryApp />
-        </SafeAreaInsetsContext.Provider>
-      </SafeAreaFrameContext.Provider>
-    );
+    const view = await renderGallery();
     await fireEvent.changeText(view.getByLabelText('搜索视觉场景'), 'search.idle.recent');
-    await fireEvent(view.getByTestId('search-screen'), 'layout', {
-      nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 700 } }
-    });
+    await fireEvent(view.getByTestId('search-screen'), 'layout', layoutEvent(390, 700));
     const recentTextSize = () => StyleSheet.flatten(view.getByText('Android 大字号').props.style).fontSize;
     const ordinary = recentTextSize();
     expect(ordinary).toBeGreaterThan(0);
@@ -79,13 +53,7 @@ describe('visual scenario catalog', () => {
   });
 
   it('restores the last explicitly selected scenario when a temporary filter is cleared', async () => {
-    const view = await render(
-      <SafeAreaFrameContext.Provider value={{ x: 0, y: 0, width: 390, height: 844 }}>
-        <SafeAreaInsetsContext.Provider value={{ top: 0, right: 0, bottom: 0, left: 0 }}>
-          <VisualGalleryApp />
-        </SafeAreaInsetsContext.Provider>
-      </SafeAreaFrameContext.Provider>
-    );
+    const view = await renderGallery();
     const selected = visualScenarioCatalog[1]!.id;
     await fireEvent.press(view.getByText('下一个'));
     expect(view.getByTestId(`visual-frame-${selected}-light-1-controls`)).toBeTruthy();
@@ -97,13 +65,7 @@ describe('visual scenario catalog', () => {
   });
 
   it('keeps fullscreen portals on the window while only ordinary content consumes vertical safe areas', async () => {
-    const view = await render(
-      <SafeAreaFrameContext.Provider value={{ x: 0, y: 0, width: 390, height: 844 }}>
-        <SafeAreaInsetsContext.Provider value={{ top: 48, right: 0, bottom: 24, left: 0 }}>
-          <VisualGalleryApp />
-        </SafeAreaInsetsContext.Provider>
-      </SafeAreaFrameContext.Provider>
-    );
+    const view = await renderGallery(48, 24);
     await fireEvent.changeText(view.getByLabelText('搜索视觉场景'), 'notifications.detail.conversation');
     const controlFrame = view.getByTestId('visual-frame-notifications.detail.conversation-light-1-controls');
     expect(controlFrame).toHaveProp('edges', {
@@ -125,7 +87,6 @@ describe('visual scenario catalog', () => {
     ).toBeNull();
     expect(within(ordinaryContent).queryByTestId('composer-bottom-sheet', { includeHiddenElements: true })).toBeNull();
     expect(view.getByText('本地会话消息 80：保留上下文，检查草稿编辑与返回。')).toBe(lastMessage);
-    await view.unmount();
   });
 
   it('classifies exactly the App capabilities declared in the capability registry', () => {
@@ -224,9 +185,7 @@ describe('visual scenario catalog', () => {
     if (id.startsWith('write.composer.')) {
       const panel = view.getByTestId('composer-bottom-sheet');
       if (id.includes('.yaohuo.')) {
-        await fireEvent(view.getByTestId('composer-bottom-sheet-content'), 'layout', {
-          nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 320 } }
-        });
+        await fireEvent(view.getByTestId('composer-bottom-sheet-content'), 'layout', layoutEvent(390, 320));
       }
       await waitFor(() => expect(getNativeAnimatedStyle(panel).opacity).toBe(1));
       expect(within(panel).getByTestId('structured-composer-webview')).toBeOnTheScreen();
@@ -240,7 +199,6 @@ describe('visual scenario catalog', () => {
       });
       expect(visibleText).toBeVisible();
     }
-    await view.unmount();
   });
 
   it.each(['search.aggregate.partial', 'user.profile.long'])(
@@ -280,6 +238,5 @@ describe('visual scenario catalog', () => {
       left: 'off'
     });
     expect(view.getByTestId('network-proxy-settings')).toHaveStyle({ paddingTop: 0, paddingBottom: 0 });
-    await view.unmount();
   });
 });

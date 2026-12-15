@@ -259,25 +259,14 @@ class NetworkProxyRuntimeTest {
   @Test
   fun publicReadRetriesUseLatestClearanceWithoutAccountCookies() {
     for (source in listOf("linuxdo", "nodeseek")) {
-      ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { server ->
-        server.soTimeout = 5000
+      openLoopbackServer(backlog = 50).use { server ->
         val executor = Executors.newSingleThreadExecutor()
         val requests = executor.submit<List<Map<String, String>>> {
           (0..3).map {
             server.accept().use { socket ->
-              val reader = socket.getInputStream().bufferedReader()
-              reader.readLine()
-              val headers = mutableMapOf<String, String>()
-              while (true) {
-                val line = reader.readLine() ?: break
-                if (line.isEmpty()) break
-                headers[line.substringBefore(':').lowercase()] = line.substringAfter(':').trim()
-              }
+              val headers = socket.readHttpRequestHeaders()
               val status = if (headers["cookie"] == "cf_clearance=fresh") "200 OK" else "403 Forbidden"
-              socket.getOutputStream().apply {
-                write(("HTTP/1.1 $status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").toByteArray())
-                flush()
-              }
+              socket.writeEmptyHttpResponse(status)
               headers
             }
           }
@@ -319,28 +308,16 @@ class NetworkProxyRuntimeTest {
 
   @Test
   fun clearanceReadsDropCookiesAcrossRedirectsAndNeverRestoreThemOnReturn() {
-    ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { server ->
-      server.soTimeout = 5000
+    openLoopbackServer(backlog = 50).use { server ->
       val executor = Executors.newSingleThreadExecutor()
       val recorded = executor.submit<List<String?>> {
         (0..2).map { index ->
           server.accept().use { socket ->
-            val reader = socket.getInputStream().bufferedReader()
-            reader.readLine()
-            var cookie: String? = null
-            while (true) {
-              val line = reader.readLine() ?: break
-              if (line.isEmpty()) break
-              if (line.startsWith("Cookie:", true)) cookie = line.substringAfter(':').trim()
-            }
-            val response = when (index) {
-              0 -> "302 Found\r\nLocation: http://external.test:${server.localPort}/away"
-              1 -> "302 Found\r\nLocation: http://same.test:${server.localPort}/return"
-              else -> "200 OK"
-            }
-            socket.getOutputStream().apply {
-              write("HTTP/1.1 $response\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
-              flush()
+            val cookie = socket.readHttpRequestCookie()
+            when (index) {
+              0 -> socket.writeEmptyHttpResponse("302 Found", "Location: http://external.test:${server.localPort}/away\r\n")
+              1 -> socket.writeEmptyHttpResponse("302 Found", "Location: http://same.test:${server.localPort}/return\r\n")
+              else -> socket.writeEmptyHttpResponse("200 OK")
             }
             cookie
           }
@@ -1071,18 +1048,7 @@ class NetworkProxyRuntimeTest {
     return executor
   }
 
-  private fun readMediaHeaders(reader: BufferedReader): Map<String, String> {
-    val headers = mutableMapOf<String, String>()
-    while (true) {
-      val line = reader.readLine() ?: break
-      if (line.isEmpty()) break
-      val separator = line.indexOf(':')
-      if (separator > 0) {
-        headers[line.substring(0, separator).lowercase()] = line.substring(separator + 1).trim()
-      }
-    }
-    return headers
-  }
+  private fun readMediaHeaders(reader: BufferedReader): Map<String, String> = readHttpHeaders(reader)
 
   @Test
   fun regTopic064OnlyCloudflareImageChallengesUseOneFallbackResponse() {
@@ -3431,6 +3397,23 @@ class NetworkProxyRuntimeTest {
     }
   }
 
+  private fun Socket.sendConnectRequest() {
+    getOutputStream().apply {
+      write("CONNECT example.invalid:443 HTTP/1.1\r\nHost: example.invalid:443\r\n\r\n".toByteArray())
+      flush()
+    }
+  }
+
+  private fun openTestTunnel(client: Socket): BufferedReader {
+    client.soTimeout = 2_000
+    client.sendConnectRequest()
+    val reader = client.getInputStream().bufferedReader()
+    assertTrue(reader.readLine().contains("200 Connection Established"))
+    while (!reader.readLine().isNullOrEmpty()) {
+    }
+    return reader
+  }
+
   private fun answerConnect(accepted: Socket, status: String): BufferedReader {
     val reader = accepted.getInputStream().bufferedReader()
     while (!reader.readLine().isNullOrEmpty()) {
@@ -3476,15 +3459,7 @@ class NetworkProxyRuntimeTest {
     server.start()
     val client = Socket("127.0.0.1", server.port)
     try {
-      client.soTimeout = 2_000
-      client.getOutputStream().apply {
-        write("CONNECT example.invalid:443 HTTP/1.1\r\nHost: example.invalid:443\r\n\r\n".toByteArray())
-        flush()
-      }
-      val reader = client.getInputStream().bufferedReader()
-      assertTrue(reader.readLine().contains("200 Connection Established"))
-      while (!reader.readLine().isNullOrEmpty()) {
-      }
+      openTestTunnel(client)
 
       server.stop()
 
@@ -3675,9 +3650,12 @@ class NetworkProxyRuntimeTest {
     val upstreamExecutor = Executors.newSingleThreadExecutor()
     upstreamExecutor.execute {
       upstreamListener.accept().use { accepted ->
+        accepted.soTimeout = 2_000
         received.set(readHeaderBlock(accepted.getInputStream()))
         accepted.getOutputStream().apply {
-          write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray())
+          write("HTTP/1.1 200 Connection Established\r\n\r\n?".toByteArray())
+          flush()
+          write(accepted.getInputStream().read())
           flush()
         }
       }
@@ -3691,12 +3669,14 @@ class NetworkProxyRuntimeTest {
           write(
             (
               "CONNECT [2001:db8::1]:443 HTTP/1.1\r\n"
-                + "Host: [2001:db8::1]:443\r\n\r\n"
+                + "Host: [2001:db8::1]:443\r\n\r\n!"
             ).toByteArray()
           )
           flush()
         }
         assertTrue(readHeaderBlock(client.getInputStream()).startsWith("HTTP/1.1 200 "))
+        assertEquals('?'.code, client.getInputStream().read())
+        assertEquals('!'.code, client.getInputStream().read())
       }
       assertTrue(received.get().startsWith("CONNECT [2001:db8::1]:443 HTTP/1.1\r\n"))
       assertTrue(received.get().contains("Host: [2001:db8::1]:443\r\n"))
@@ -3955,15 +3935,7 @@ class NetworkProxyRuntimeTest {
     server.start()
     val client = Socket("127.0.0.1", server.port)
     try {
-      client.soTimeout = 2_000
-      client.getOutputStream().apply {
-        write("CONNECT example.invalid:443 HTTP/1.1\r\nHost: example.invalid:443\r\n\r\n".toByteArray())
-        flush()
-      }
-      val reader = client.getInputStream().bufferedReader()
-      assertTrue(reader.readLine().contains("200 Connection Established"))
-      while (!reader.readLine().isNullOrEmpty()) {
-      }
+      val reader = openTestTunnel(client)
       val clientClosed = try {
         reader.read() == -1
       } catch (_: SocketException) {
@@ -3996,12 +3968,7 @@ class NetworkProxyRuntimeTest {
     )
     server.start()
     val held = (1..16).map {
-      Socket("127.0.0.1", server.port).also { client ->
-        client.getOutputStream().apply {
-          write("CONNECT example.invalid:443 HTTP/1.1\r\nHost: example.invalid:443\r\n\r\n".toByteArray())
-          flush()
-        }
-      }
+      Socket("127.0.0.1", server.port).also { it.sendConnectRequest() }
     }
     var overflow: Socket? = null
     try {

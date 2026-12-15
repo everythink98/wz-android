@@ -2,12 +2,12 @@ import { resolveNewScratchOutput } from './scratch-output.mjs';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
+import { projectRootFromScript } from './adb-runtime.mjs';
 import { installDeviceApk } from './device-apk-install.mjs';
 import { buildDeviceProof } from './device-proof-build.mjs';
+import { pollDeviceProofReceipt, readAndroidSdkVersion } from './device-proof-runtime.mjs';
 import { runAgentDevice } from './agent-device-runtime.mjs';
 import { createStagedProofFiles } from './staged-proof-files.mjs';
 import { withProofNotificationPermission } from './review-proof-notification-permission.mjs';
@@ -21,7 +21,7 @@ import {
 } from './review-content-chain-metrics.mjs';
 
 // Same dedicated storage AVD and ownership marker as the existing storage proof.
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const root = projectRootFromScript(import.meta.url);
 const { values } = parseArgs({
   options: {
     serial: { type: 'string' },
@@ -53,14 +53,7 @@ const output = resolveNewScratchOutput(
   values.output,
   'Use a new receipt file under .codex-tmp'
 );
-const sdk =
-  coldRecovery || values['resume-restore']
-    ? Number(
-        execFileSync('adb', ['-s', values.serial, 'shell', 'getprop', 'ro.build.version.sdk'], {
-          encoding: 'utf8'
-        }).trim()
-      )
-    : undefined;
+const sdk = coldRecovery || values['resume-restore'] ? readAndroidSdkVersion(values.serial) : undefined;
 const checkpointDevice = proofDeviceForSerial(values.serial, sdk);
 const { adb, avd, package: pkg } = checkpointDevice;
 const before = checkpointDevice.identity();
@@ -124,24 +117,23 @@ if (values.acceptance) {
   const deviceFiles = createStagedProofFiles((file) => adb('shell', 'rm', '-f', file));
   let businessResult;
   /** @param {'first' | 'passed'} expectation */
-  async function waitForReceipt(expectation = 'first') {
-    const deadline = Date.now() + 90000;
-    while (Date.now() < deadline) {
-      let receipt;
-      try {
-        receipt = JSON.parse(adb('shell', 'run-as', pkg, 'cat', `cache/acceptance-${mode}.json`));
-      } catch {}
-      if (receipt?.token === token) {
+  const waitForReceipt = (expectation = 'first') =>
+    pollDeviceProofReceipt(
+      adb,
+      pkg,
+      `cache/acceptance-${mode}.json`,
+      token,
+      90000,
+      500,
+      `Acceptance timed out: ${mode}`,
+      (receipt) => {
         businessResult = receipt;
         mkdirSync(path.dirname(output), { recursive: true });
         writeFileSync(output, JSON.stringify({ ...context, ...receipt }, null, 2));
         if (receipt.checkpoint === 'failed') throw new Error(`Acceptance failed: ${mode}; see ${output}`);
         if (expectation === 'first' || receipt.checkpoint === 'passed') return receipt;
       }
-      await delay(500);
-    }
-    throw new Error(`Acceptance timed out: ${mode}`);
-  }
+    );
   try {
     const outcome = await withProofCheckpoint({
       privateStorage: true,
@@ -289,13 +281,15 @@ if (values.acceptance) {
           mkdirSync(path.dirname(output), { recursive: true });
           let count = -1;
           const readingActions = new Set();
-          const deadline = Date.now() + 8 * 60000;
-          for (;;) {
-            let receipt;
-            try {
-              receipt = JSON.parse(adb('shell', 'run-as', pkg, 'cat', 'cache/review-remediation-proof.json'));
-            } catch {}
-            if (receipt?.token === token) {
+          await pollDeviceProofReceipt(
+            adb,
+            pkg,
+            'cache/review-remediation-proof.json',
+            token,
+            8 * 60000,
+            1000,
+            'Device proof timed out',
+            (receipt) => {
               writeFileSync(output, JSON.stringify({ ...context, ...receipt }, null, 2));
               if (receipt.checkpoint === 'grant-notifications') grantNotifications();
               const action = receipt.readingAction;
@@ -359,12 +353,10 @@ if (values.acceptance) {
                 )
                   throw new Error('Incomplete Release Hermes proof');
                 console.log(`All ${receipt.results.length} business checks passed; restoring checkpoint.`);
-                break;
+                return receipt;
               }
             }
-            if (Date.now() > deadline) throw new Error('Device proof timed out');
-            await delay(1000);
-          }
+          );
         });
         return JSON.parse(readFileSync(output, 'utf8'));
       }

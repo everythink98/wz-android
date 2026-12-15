@@ -3,7 +3,7 @@ import type { MediaReferrerContext } from './mediaReferrer';
 import type { DiscoursePostPolicy } from './discoursePolicy';
 
 export type { FeedFilterSource, Source } from './sourceCatalog';
-export type { MediaReferrerContext, MediaReferrerPolicy } from './mediaReferrer';
+export type { MediaReferrerContext } from './mediaReferrer';
 export type FeedSource = Source | 'all';
 export type DiscourseFeedFilter = 'latest' | 'hot' | 'new-all' | 'new-topics' | 'new-replies';
 export type NodeSeekFeedFilter = 'postTime' | 'replyTime';

@@ -37,7 +37,7 @@ internal fun forumTextLayoutMapping(view: TextView, expectedLogicalText: String)
   val layout = view.layout ?: return ForumTextLayoutMapping.StaleLayout
   val layoutText = layout.text
   val text = layoutText.toString()
-  if (text != view.text.toString()) {
+  if (layoutText !== view.text && text != view.text.toString()) {
     return ForumTextLayoutMapping.StaleLayout
   }
   val replacementRanges = if (layoutText is Spanned) {

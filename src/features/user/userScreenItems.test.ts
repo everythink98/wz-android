@@ -1,16 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { Topic, UserReplyActivity } from '@/domain/forum/models';
 import { createUserListItems, userListItemKey } from './userScreenItems';
+import { createTestTopic } from '../../../tests/helpers/topicFixtures';
 
-const topic: Topic = {
-  source: 'nodeseek',
-  id: '101',
-  title: '主题',
-  author: 'author',
-  url: 'https://www.nodeseek.com/post-101-1',
-  createdAt: '',
-  replyCount: 0
-};
+const topic: Topic = createTestTopic('nodeseek', '101', { title: '主题', author: 'author', replyCount: 0 });
 
 const reply: UserReplyActivity = {
   source: 'nodeseek',

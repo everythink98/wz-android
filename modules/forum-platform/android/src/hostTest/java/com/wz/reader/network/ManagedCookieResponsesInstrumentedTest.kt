@@ -2,12 +2,8 @@ package com.wz.reader
 
 import android.webkit.CookieManager
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import java.net.InetAddress
-import java.net.ServerSocket
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import okhttp3.JavaNetCookieJar
-import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
@@ -23,7 +19,7 @@ class ManagedCookieResponsesInstrumentedTest {
     val mode = androidx.test.platform.app.InstrumentationRegistry.getArguments().getString("webViewCookieMode")
     org.junit.Assume.assumeTrue(mode in listOf("complete", "error", "cancel"))
     val context = instrumentation.targetContext
-    val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 10000 }
+    val server = openLoopbackServer(timeoutMs = 10000)
     val url = "http://127.0.0.1:${server.localPort}/webview-cookie-$mode"
     val worker = Executors.newSingleThreadExecutor()
     val finish = java.util.concurrent.CountDownLatch(1)
@@ -146,25 +142,17 @@ class ManagedCookieResponsesInstrumentedTest {
       putInt("cookieProofCurrentPid", android.os.Process.myPid())
       putBoolean("sessionCookieRetained", cookies.getCookie("http://127.0.0.1/").orEmpty().contains("_forum_session="))
     })
-    val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 10000 }
+    val server = openLoopbackServer(timeoutMs = 10000)
     val worker = Executors.newSingleThreadExecutor()
     val served = worker.submit {
       server.accept().use { socket ->
-        socket.soTimeout = 10000
-        val input = socket.getInputStream().bufferedReader()
-        var cookie: String? = null
-        while (true) {
-          val line = input.readLine() ?: break
-          if (line.isEmpty()) break
-          if (line.startsWith("Cookie:", true)) cookie = line.substringAfter(':').trim()
-        }
+        val cookie = socket.readHttpRequestCookie(timeoutMs = 10000)
         val status = if (loginCookieValue(cookie) == "fixture-B") "200 OK" else "401 Unauthorized"
-        socket.getOutputStream().write("HTTP/1.1 $status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+        socket.writeEmptyHttpResponse(status)
       }
     }
     val store = ManagedCookieResponses({ cookies.getCookie(it) }, ::writePlatformCookieResponses, flusher = { cookies.flush() })
-    val client = OkHttpClient.Builder().cookieJar(JavaNetCookieJar(ReadOnlyWebViewCookieHandler(store, { "linuxdo" }) { cookies.getCookie(it) }))
-      .addInterceptor(CookieResponseContextInterceptor(store)).addNetworkInterceptor(CookieResponseInterceptor(store)).build()
+    val client = managedCookieOkHttpClient(store, cookieReader = { cookies.getCookie(it) })
     try {
       client.newCall(Request.Builder().url("http://127.0.0.1:${server.localPort}/session").build())
         .execute().use { assertEquals(200, it.code) }
@@ -175,7 +163,7 @@ class ManagedCookieResponsesInstrumentedTest {
       assertFalse(journal.contains("PRIVATE_COOKIE_PROOF"))
     } finally {
       server.close(); worker.shutdownNow()
-      client.dispatcher.executorService.shutdown(); client.connectionPool.evictAll()
+      client.shutdownForTest()
       apply("http://127.0.0.1/", "_t=; Max-Age=0; Path=/", "_forum_session=; Max-Age=0; Path=/")
       cookies.flush()
       context.getSharedPreferences("cookie-process-proof", 0).edit().clear().commit()
@@ -195,42 +183,32 @@ class ManagedCookieResponsesInstrumentedTest {
 
   private fun verifyHttpUpdate(cancel: Boolean, delete: Boolean) {
     val name = "rotation_${System.nanoTime()}"
-    val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
-    server.soTimeout = 10000
+    val server = openLoopbackServer(timeoutMs = 10000)
     val url = "http://127.0.0.1:${server.localPort}/session"
     val worker = Executors.newSingleThreadExecutor()
     val requests = worker.submit<List<String?>> {
       (0..1).map { index ->
         server.accept().use { socket ->
-          val input = socket.getInputStream().bufferedReader()
-          input.readLine()
-          var cookie: String? = null
-          while (true) {
-            val line = input.readLine() ?: break
-            if (line.isEmpty()) break
-            if (line.startsWith("Cookie:", true)) cookie = line.substringAfter(':').trim()
-          }
+          val cookie = socket.readHttpRequestCookie()
           val ok = index == 0 || if (delete) !cookie.orEmpty().contains("$name=")
             else cookie.orEmpty().split("; ").contains("$name=B")
           val status = if (ok) "200 OK" else "401 Unauthorized"
           val value = if (delete) "$name=; Max-Age=0" else "$name=B; Max-Age=3600"
           val update = if (index == 0) "Set-Cookie: $value; Path=/; HttpOnly; SameSite=Lax\r\n" else ""
-          socket.getOutputStream().write(("HTTP/1.1 $status\r\n${update}Content-Length: 0\r\nConnection: close\r\n\r\n").toByteArray())
+          socket.writeEmptyHttpResponse(status, update)
           cookie
         }
       }
     }
     val store = ManagedCookieResponses({ cookies.getCookie(it) }, ::writePlatformCookieResponses, flusher = { cookies.flush() })
-    val handler = ReadOnlyWebViewCookieHandler(store, sourceForUri = { "linuxdo" }) { cookies.getCookie(it) }
     val cancelNext = java.util.concurrent.atomic.AtomicBoolean(cancel)
-    val client = OkHttpClient.Builder().cookieJar(JavaNetCookieJar(handler))
-      .addInterceptor(CookieResponseContextInterceptor(store))
-      .addNetworkInterceptor(CookieResponseInterceptor(store))
-      .addNetworkInterceptor { chain ->
+    val client = managedCookieOkHttpClient(store, cookieReader = { cookies.getCookie(it) }) {
+      addNetworkInterceptor { chain ->
         val response = chain.proceed(chain.request())
         if (cancelNext.getAndSet(false)) chain.call().cancel()
         response
-      }.build()
+      }
+    }
     try {
       apply(url, "$name=A; Path=/; HttpOnly")
       val request = Request.Builder().url(url).build()
@@ -243,7 +221,7 @@ class ManagedCookieResponsesInstrumentedTest {
       assertFalse(seen[1].orEmpty().contains("$name=A"))
     } finally {
       server.close(); worker.shutdownNow()
-      client.dispatcher.executorService.shutdown(); client.connectionPool.evictAll()
+      client.shutdownForTest()
       apply(url, "$name=; Max-Age=0; Path=/")
     }
   }

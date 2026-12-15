@@ -1,3 +1,4 @@
+import { actionTarget, transparentBackground } from '@/ui/theme/layout';
 import { recordUserInteraction } from '@/platform/network/userPresence';
 import { type ComponentProps, type ReactNode } from 'react';
 import { Modal, ScrollView, StyleSheet, Text, View } from 'react-native';
@@ -6,7 +7,7 @@ import { CircleAlert, X, type LucideIcon } from 'lucide-react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { createLoginWebViewStyles } from './loginWebViewStyles';
+import { createLoginWebViewStyles, hiddenWebView } from './loginWebViewStyles';
 
 export function LoginWebViewAction({
   label,
@@ -50,7 +51,7 @@ export function LoginWebViewAction({
       disabled={disabled}
       loading={loading}
       size="lg"
-      style={[{ minHeight: 48, justifyContent: 'center' }, !primary && { backgroundColor: 'transparent' }]}
+      style={[actionTarget, !primary && transparentBackground]}
       icon={Icon}
       variant={primary ? 'solid' : danger ? 'danger' : 'primary'}
       onPress={onPress}
@@ -189,7 +190,7 @@ export function LoginWebViewModal({ inline, visible, ...surface }: LoginWebViewM
         testID="linuxdo-read-recovery"
         pointerEvents={presented ? 'auto' : 'none'}
         importantForAccessibility={presented ? 'auto' : 'no-hide-descendants'}
-        style={[StyleSheet.absoluteFill, { bottom: inline.bottom ?? 0 }, !presented && { display: 'none' }]}
+        style={[StyleSheet.absoluteFill, { bottom: inline.bottom ?? 0 }, !presented && hiddenWebView]}
       >
         {page}
       </View>

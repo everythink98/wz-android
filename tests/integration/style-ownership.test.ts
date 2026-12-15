@@ -37,15 +37,7 @@ vi.mock('react-native', () => ({
   }
 }));
 
-vi.mock('lucide-react-native', () => ({
-  ChevronDown: () => null,
-  ChevronRight: () => null,
-  ChevronUp: () => null,
-  Home: () => null,
-  MoreHorizontal: () => null,
-  Search: () => null,
-  Star: () => null
-}));
+vi.mock('lucide-react-native', async () => (await import('../helpers/lucideMock')).createNullLucideIcons());
 
 function contrastRatio(foreground: unknown, background: unknown) {
   const luminance = (hex: unknown) => {

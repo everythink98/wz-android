@@ -19,6 +19,7 @@ export function createNotificationReadReceipt() {
   let viewport: { floors: readonly number[]; at: number } | undefined;
   let topicTime = 0;
   let timings: Record<number, number> = {};
+  const qualifiedFloors = new Set<number>();
   let confirmedPrivateFloor = 0;
   let reportedReading: ViewportReading | undefined;
   let privateWake: ReturnType<typeof setTimeout> | undefined;
@@ -31,7 +32,12 @@ export function createNotificationReadReceipt() {
     if (!viewport || at < viewport.at) return;
     const elapsed = Math.floor(at) - Math.floor(viewport.at);
     if (viewport.floors.length) topicTime += elapsed;
-    for (const floor of viewport.floors) timings[floor] = (timings[floor] || 0) + elapsed;
+    for (const floor of viewport.floors) {
+      if (floor <= confirmedPrivateFloor) continue;
+      const dwell = (timings[floor] || 0) + elapsed;
+      timings[floor] = dwell;
+      if (dwell >= privateReadDwellMs) qualifiedFloors.add(floor);
+    }
     viewport.at = at;
   };
   const stopPrivateReading = () => {
@@ -44,6 +50,7 @@ export function createNotificationReadReceipt() {
     stopPrivateReading();
     topicTime = 0;
     timings = {};
+    qualifiedFloors.clear();
     reportedReading = undefined;
   };
   const owns = (attempt: Attempt) =>
@@ -53,11 +60,13 @@ export function createNotificationReadReceipt() {
   const privateTopicTimings = (lastRead: number | undefined): PrivateTopicTimings | undefined => {
     const readThrough = Math.max(lastRead ?? 0, confirmedPrivateFloor);
     const duration = topicTime - (reportedReading?.topicTime ?? 0);
-    const visited = Object.entries(timings).flatMap(([floor, dwell]) => {
-      const elapsed = dwell - (reportedReading?.timings[Number(floor)] ?? 0);
-      return Number(floor) > readThrough && dwell >= privateReadDwellMs && elapsed > 0 ? [[floor, elapsed]] : [];
-    });
-    return visited.length ? { topicTime: duration, timings: Object.fromEntries(visited) } : undefined;
+    let visited: Record<number, number> | undefined;
+    for (const floor of qualifiedFloors) {
+      if (floor <= readThrough) continue;
+      const elapsed = timings[floor]! - (reportedReading?.timings[floor] ?? 0);
+      if (elapsed > 0) (visited ??= {})[floor] = elapsed;
+    }
+    return visited ? { topicTime: duration, timings: visited } : undefined;
   };
   const recheckPrivateRead = () => {
     cancelPrivateWake();
@@ -138,6 +147,7 @@ export function createNotificationReadReceipt() {
       const acceptedReading = confirmed && state.privateReading;
       if (acceptedReading) {
         confirmedPrivateFloor = Math.max(confirmedPrivateFloor, acceptedReading.through);
+        for (const floor of qualifiedFloors) if (floor <= confirmedPrivateFloor) qualifiedFloors.delete(floor);
         reportedReading = acceptedReading;
         visit = 'unattempted';
       }

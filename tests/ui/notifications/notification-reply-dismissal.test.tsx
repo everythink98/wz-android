@@ -1,4 +1,5 @@
 import {
+  notificationGateway,
   mockDetailNavigationProps,
   notification,
   type FocusTestStackParamList,
@@ -13,7 +14,9 @@ import { type NotificationRouteRuntimeValue } from '@/features/notifications/Not
 import { appQueryClient } from '@/platform/query/serverState';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { act, fireEvent, render, waitFor } from '../render';
+import { actAndWait } from '../../helpers/actAndWait';
 import { composerHostMessages } from '../composerHostMessages';
+import { webViewMessage } from '../../helpers/nativeEvents';
 
 async function openConversationEditor() {
   appQueryClient.clear();
@@ -29,10 +32,12 @@ async function openConversationEditor() {
   const loadDetail = jest.fn(async () => detail);
   const reply = jest.fn(async () => ({ confirmed: false, message: '等待确认' }));
   const runtime: NotificationRouteRuntimeValue = {
-    ...routeRuntime({
-      loadDetail,
-      replyToConversation: reply
-    } as unknown as NotificationRouteRuntimeValue['gateway']),
+    ...routeRuntime(
+      notificationGateway({
+        loadDetail,
+        replyToConversation: reply
+      })
+    ),
     activeSources: ['linuxdo'],
     identityKeys: { linuxdo: 'linuxdo:7' },
     identitySignature: 'linuxdo:7'
@@ -42,9 +47,7 @@ async function openConversationEditor() {
   await fireEvent.press(await view.findByLabelText('回复私信'));
   const webView = view.getByTestId('structured-composer-webview');
   await fireEvent(webView, 'loadEnd');
-  await fireEvent(webView, 'message', {
-    nativeEvent: { data: JSON.stringify({ type: 'READY', payload: { documentEpoch: 0, revision: 0 } }) }
-  });
+  await fireEvent(webView, 'message', webViewMessage({ type: 'READY', payload: { documentEpoch: 0, revision: 0 } }));
 
   return { view, webView, navigation, loadDetail, reply, runtime, item };
 }
@@ -52,39 +55,33 @@ async function openConversationEditor() {
 describe('confirmed conversation draft dismissal', () => {
   it('saves the closing snapshot while the conversation is covered and keeps the sheet closed on return', async () => {
     const { view, webView, navigation, reply } = await openConversationEditor();
-    try {
-      const onMessage = webView.props.onMessage;
-      await act(() => navigation.navigate('Other'));
-      const request = composerHostMessages(view).findLast((event) => event.type === 'REQUEST_SNAPSHOT');
-      expect(request).toBeDefined();
-      await act(() =>
-        onMessage({
-          nativeEvent: {
-            data: JSON.stringify({
-              type: 'SNAPSHOT',
-              payload: {
-                documentEpoch: 0,
-                requestId: request?.payload.requestId,
-                snapshot: {
-                  markdown: '离开前的输入',
-                  revision: 1,
-                  mode: 'rich',
-                  isEmpty: false,
-                  validationIssues: [],
-                  pendingNodeSeekPolls: []
-                }
-              }
-            })
+    const onMessage = webView.props.onMessage;
+    await act(() => navigation.navigate('Other'));
+    const request = composerHostMessages(view).findLast((event) => event.type === 'REQUEST_SNAPSHOT');
+    expect(request).toBeDefined();
+    await act(() =>
+      onMessage(
+        webViewMessage({
+          type: 'SNAPSHOT',
+          payload: {
+            documentEpoch: 0,
+            requestId: request?.payload.requestId,
+            snapshot: {
+              markdown: '离开前的输入',
+              revision: 1,
+              mode: 'rich',
+              isEmpty: false,
+              validationIssues: [],
+              pendingNodeSeekPolls: []
+            }
           }
         })
-      );
-      await act(() => navigation.goBack());
-      expect(mockDetailNavigationProps.replyVisible).toBe(false);
-      expect(mockDetailNavigationProps.replyContent).toBe('离开前的输入');
-      expect(reply).not.toHaveBeenCalled();
-    } finally {
-      await view.unmount();
-    }
+      )
+    );
+    await act(() => navigation.goBack());
+    expect(mockDetailNavigationProps.replyVisible).toBe(false);
+    expect(mockDetailNavigationProps.replyContent).toBe('离开前的输入');
+    expect(reply).not.toHaveBeenCalled();
   });
 
   it.each(['keep', 'cancel', 'epoch', 'new-owner'] as const)(
@@ -94,12 +91,8 @@ describe('confirmed conversation draft dismissal', () => {
       const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
       try {
         await act(async () => mockDetailNavigationProps.onReplyContentChange?.('已确认草稿'));
-        await act(async () => {
-          await mockDetailNavigationProps.onSubmitReply?.();
-        });
-        await act(async () => {
-          void mockDetailNavigationProps.onSubmitReply?.();
-        });
+        await actAndWait(() => mockDetailNavigationProps.onSubmitReply?.());
+        await act(async () => void mockDetailNavigationProps.onSubmitReply?.());
         const buttons = alert.mock.calls.at(-1)?.[2];
         expect(buttons?.map((button) => button.text)).toContain('核对会话');
         const reads = loadDetail.mock.calls.length;
@@ -126,20 +119,20 @@ describe('confirmed conversation draft dismissal', () => {
             linuxDoDetailTree({ ...runtime, sessionEpochs: { ...runtime.sessionEpochs, linuxdo: 1 } }, item, navigation)
           );
         } else {
-          await fireEvent(webView, 'message', {
-            nativeEvent: {
-              data: JSON.stringify({
-                type: 'ERROR',
-                payload: {
-                  documentEpoch: 0,
-                  revision: 0,
-                  requestId: request?.payload.requestId,
-                  code: 'too-long',
-                  message: '未取得草稿'
-                }
-              })
-            }
-          });
+          await fireEvent(
+            webView,
+            'message',
+            webViewMessage({
+              type: 'ERROR',
+              payload: {
+                documentEpoch: 0,
+                revision: 0,
+                requestId: request?.payload.requestId,
+                code: 'too-long',
+                message: '未取得草稿'
+              }
+            })
+          );
         }
         const keep = await view.findByLabelText('按上次草稿收起，最新输入可能丢失');
         const beforeClose = loadDetail.mock.calls.length;

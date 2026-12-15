@@ -1,10 +1,17 @@
 import { lastTopicPage, verificationRequiredPage } from '../../helpers/topicPage';
-import { projectTestAccountSessions, testAccountUser } from '../../helpers/accountSessions';
+import {
+  confirmedSessionSnapshot,
+  createLoggedInSession,
+  projectTestAccountSessions,
+  testAccountUser,
+  createSiteSessionStates
+} from '../../helpers/accountSessions';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import type { FlashListProps } from '@shopify/flash-list';
 import { RecyclerViewManager } from '@shopify/flash-list/dist/recyclerview/RecyclerViewManager';
 import { useRecyclerViewController } from '@shopify/flash-list/dist/recyclerview/hooks/useRecyclerViewController';
-import { act, fireEvent, render as renderNative, waitFor, within } from '../render';
+import { pressLabels, pressTexts, act, fireEvent, render as renderNative, waitFor, within } from '../render';
+import { actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 import { hideAndroidKeyboard, showAndroidKeyboard } from '../androidKeyboard';
 import React, { Suspense, useState } from 'react';
 import {
@@ -38,7 +45,6 @@ import { QueryTestWrapper } from '../QueryTestWrapper';
 import { isSessionSource } from '@/domain/forum/sourceCatalog';
 import { projectContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
 import { resolveForumReadPlan, type ForumReadOperation } from '@/domain/forum/readPlan';
-import { createSiteSessionStates } from '@/domain/session/siteSessionState';
 import { SearchRoute } from '@/features/search/SearchRoute';
 import { SearchRouteRuntimeProvider, type SearchRouteRuntimeValue } from '@/features/search/SearchRouteRuntime';
 import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
@@ -46,6 +52,8 @@ import { defaultScheduler, notifyManager } from '@tanstack/react-query';
 import { createReadGateway, type ReadGateway } from '@/sources/readGateway';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
 import { resolveReaderStyleSettings, createTheme, readerRadii } from '@/ui/theme/tokens';
+import { expectLabels, expectNoCalls, expectNoLabels, expectNoTexts, expectTexts } from '../checks';
+import { createTestTopic, testForumUser } from '../../helpers/topicFixtures';
 
 const mockSearchScrollToOffset = jest.fn<(options: { offset: number; animated: boolean }) => void>();
 const mockSearchNavigationDispatch = jest.fn();
@@ -65,8 +73,22 @@ type SearchListMethods = Pick<
 >;
 let mockSearchRecycler: { props?: FlashListProps<SearchListItem>; methods?: SearchListMethods } | undefined;
 afterEach(() => {
+  jest.useRealTimers();
   mockSearchRecycler = undefined;
 });
+
+async function flushFakeTimers() {
+  await actAndWait(() => jest.advanceTimersByTimeAsync(0));
+}
+
+async function withPickerFakeTimers<T>(run: () => Promise<T>) {
+  jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+  try {
+    return await run();
+  } finally {
+    jest.useRealTimers();
+  }
+}
 let lastSearchListSeparatorComponent:
   ((props: { leadingItem: unknown; trailingItem: unknown }) => React.ReactNode) | null = null;
 
@@ -90,125 +112,62 @@ async function render(element: React.ReactElement) {
   return view;
 }
 
-jest.mock('@shopify/flash-list', () => {
-  const ReactModule = require('react') as typeof React;
-  const { View: NativeView } = require('react-native') as typeof import('react-native');
-  return {
-    useMappingHelper: () => ({ getMappingKey: (value: string, index: number) => `${value}-${index}` }),
-    FlashList: ReactModule.forwardRef(function FlashList(
-      {
-        data = [],
-        accessibilityLabel,
-        accessibilityLiveRegion,
-        accessibilityState,
-        drawDistance,
-        keyExtractor,
-        extraData,
-        ListEmptyComponent,
-        ListHeaderComponent,
-        ItemSeparatorComponent,
-        maintainVisibleContentPosition,
-        onScrollBeginDrag,
-        onViewableItemsChanged,
-        renderItem,
-        testID,
-        viewabilityConfig
-      }: {
-        accessibilityLabel?: string;
-        accessibilityLiveRegion?: 'none' | 'polite' | 'assertive';
-        accessibilityState?: { busy?: boolean };
-        data?: readonly SearchListItem[];
-        drawDistance?: number;
-        extraData?: unknown;
-        keyExtractor?: FlashListProps<SearchListItem>['keyExtractor'];
-        ListEmptyComponent?: React.ReactNode;
-        ListHeaderComponent?: React.ReactNode;
-        ItemSeparatorComponent?: (props: { leadingItem: unknown; trailingItem: unknown }) => React.ReactNode;
-        maintainVisibleContentPosition?: FlashListProps<SearchListItem>['maintainVisibleContentPosition'];
-        onScrollBeginDrag?: () => void;
-        onViewableItemsChanged?: FlashListProps<SearchListItem>['onViewableItemsChanged'];
-        renderItem?: FlashListProps<SearchListItem>['renderItem'];
-        testID?: string;
-        viewabilityConfig?: FlashListProps<SearchListItem>['viewabilityConfig'];
-      },
-      ref: React.ForwardedRef<{
-        recordInteraction: () => void;
-        recomputeViewableItems: () => void;
-        scrollToOffset: (options: { offset: number; animated: boolean }) => void;
-      }>
-    ) {
+jest.mock('@shopify/flash-list', () =>
+  require('../flashListMock').createFlashListMock({
+    containerProps: (props: Record<string, any>) => ({
+      accessibilityLabel: props.accessibilityLabel,
+      accessibilityLiveRegion: props.accessibilityLiveRegion,
+      accessibilityState: props.accessibilityState,
+      onScrollBeginDrag: props.onScrollBeginDrag,
+      onViewableItemsChanged: props.onViewableItemsChanged,
+      testID: props.testID ?? 'search-list'
+    }),
+    getHandle: () => ({
+      recordInteraction: () => mockSearchRecycler?.methods?.recordInteraction(),
+      recomputeViewableItems: () => mockSearchRecycler?.methods?.recomputeViewableItems(),
+      scrollToOffset: (options: { offset: number; animated: boolean }) => {
+        mockSearchRecycler?.methods?.scrollToOffset(options);
+        mockSearchScrollToOffset(options);
+      }
+    }),
+    includeMappingHelper: (value: string, index: number) => `${value}-${index}`,
+    itemSeparator: true,
+    onRender: (props: Record<string, any>) => {
+      const data = props.data ?? [];
       lastSearchListData = data;
-      mockSearchFlashListExtraData = extraData;
-      mockSearchFlashListRenderItem = renderItem;
-      lastSearchListSeparatorComponent = ItemSeparatorComponent || null;
+      mockSearchFlashListExtraData = props.extraData;
+      mockSearchFlashListRenderItem = props.renderItem;
+      lastSearchListSeparatorComponent = props.ItemSeparatorComponent || null;
       if (mockSearchRecycler) {
         mockSearchRecycler.props = {
           data,
-          drawDistance,
-          keyExtractor,
-          maintainVisibleContentPosition,
-          onViewableItemsChanged,
-          renderItem,
-          viewabilityConfig
+          drawDistance: props.drawDistance,
+          keyExtractor: props.keyExtractor,
+          maintainVisibleContentPosition: props.maintainVisibleContentPosition,
+          onViewableItemsChanged: props.onViewableItemsChanged,
+          renderItem: props.renderItem,
+          viewabilityConfig: props.viewabilityConfig
         };
       }
-      ReactModule.useImperativeHandle(ref, () => ({
-        recordInteraction: () => mockSearchRecycler?.methods?.recordInteraction(),
-        recomputeViewableItems: () => mockSearchRecycler?.methods?.recomputeViewableItems(),
-        scrollToOffset: (options) => {
-          mockSearchRecycler?.methods?.scrollToOffset(options);
-          mockSearchScrollToOffset(options);
-        }
-      }));
-      return ReactModule.createElement(
-        NativeView,
-        {
-          accessibilityLabel,
-          accessibilityLiveRegion,
-          accessibilityState,
-          testID: testID ?? 'search-list',
-          onScrollBeginDrag,
-          onViewableItemsChanged
-        } as React.ComponentProps<typeof NativeView>,
-        ListHeaderComponent,
-        ...data.map((item, index) =>
-          ReactModule.createElement(
-            NativeView,
-            { key: keyExtractor?.(item, index) ?? index },
-            renderItem?.({ item, index, target: 'Cell' }),
-            ItemSeparatorComponent && index + 1 < data.length
-              ? ReactModule.createElement(ItemSeparatorComponent, { leadingItem: item, trailingItem: data[index + 1] })
-              : null
-          )
-        ),
-        data.length ? null : ListEmptyComponent
-      );
-    })
-  };
-});
+    },
+    renderTarget: 'Cell'
+  })
+);
 
-jest.mock('lucide-react-native', () => ({
-  Check: () => null,
-  ChevronDown: () => null,
-  ChevronLeft: () => null,
-  ChevronRight: () => null,
-  ChevronUp: () => null,
-  ExternalLink: () => null,
-  Eye: () => null,
-  History: () => null,
-  MessageCircle: () => null,
-  Search: function MockSearchIcon({ size }: { size: number }) {
+jest.mock('lucide-react-native', () => {
+  const icons = require('../../helpers/lucideMock').createNullLucideIcons();
+  function MockSearchIcon({ size }: { size: number }) {
     const { useLayoutEffect } = require('react') as typeof React;
     useLayoutEffect(() => {
       // The leading icon records committed work inside the production search input.
       if (size === 18) mockSearchInputCommit();
     });
     return null;
-  },
-  SlidersHorizontal: () => null,
-  Sparkles: () => null,
-  X: () => null
-}));
+  }
+  return new Proxy(icons, {
+    get: (target, prop) => (prop === 'Search' ? MockSearchIcon : target[prop])
+  });
+});
 
 jest.mock('@react-native-community/datetimepicker', () => {
   const ReactModule = require('react') as typeof React;
@@ -317,13 +276,7 @@ function searchRoute(runtime: SearchRouteRuntimeValue) {
 function linuxDoSessions() {
   return projectTestAccountSessions(
     createSiteSessionStates({
-      linuxdo: {
-        site: 'linuxdo',
-        status: 'logged-in',
-        isVerifying: false,
-        cookieSummary: [],
-        currentUser: testAccountUser('linuxdo')
-      }
+      linuxdo: createLoggedInSession('linuxdo')
     })
   );
 }
@@ -353,15 +306,12 @@ function routeReadPlan(
   );
 }
 
-const firstTopic: Topic = {
-  source: 'v2ex',
-  id: 'search-1',
+const firstTopic: Topic = createTestTopic('v2ex', 'search-1', {
   title: '第一页主题',
-  author: 'alice',
   url: 'https://www.v2ex.com/t/1',
   createdAt: '2026-07-14T00:00:00.000Z',
   replyCount: 1
-};
+});
 
 const secondTopic: Topic = {
   ...firstTopic,
@@ -564,8 +514,7 @@ describe('Search state', () => {
       nativeEvent: { layout: { width: 400, height: 800, x: 0, y: 0 } }
     });
 
-    expect(view.getByLabelText('搜索最近记录 Android')).toBeTruthy();
-    expect(view.getByLabelText('搜索最近记录 codex')).toBeTruthy();
+    expectLabels(view, '搜索最近记录 Android', '搜索最近记录 codex');
   });
 
   it('restores failed history edits when Search returns from a frozen stack', async () => {
@@ -719,9 +668,7 @@ describe('Search state', () => {
     if (verify) {
       await waitFor(() => expect(verification).toHaveBeenCalledTimes(1));
       const recovery = verification.mock.calls[0]?.[1];
-      await act(async () => {
-        await expect(recovery?.resume()).resolves.toBe('completed');
-      });
+      await actAndWait(() => expect(recovery?.resume()).resolves.toBe('completed'));
     }
     expect(await view.findByText(tail.title)).toBeTruthy();
     expect(view.getAllByText(linuxTopic.title)).toHaveLength(2);
@@ -739,13 +686,7 @@ describe('Search state', () => {
     const enabledSources = ['linuxdo'] as const;
     const sessionViewModels = projectTestAccountSessions(
       createSiteSessionStates({
-        linuxdo: {
-          site: 'linuxdo',
-          status: 'logged-in',
-          cookieSummary: ['session-present'],
-          isVerifying: false,
-          currentUser: testAccountUser('linuxdo')
-        }
+        linuxdo: createLoggedInSession('linuxdo', { cookieSummary: ['session-present'] })
       })
     );
     const searchSemanticTopics = jest.fn<ReadGateway['searchSemanticTopics']>(
@@ -771,8 +712,7 @@ describe('Search state', () => {
       await fireEvent.press(view.getByTestId('search-source-linuxdo'));
       await fireEvent.changeText(view.getByLabelText('搜索关键词'), 'codex');
       await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-      await fireEvent.press(view.getByText('相关'));
-      await fireEvent.press(view.getByText('确认筛选'));
+      await pressTexts(view, '相关', '确认筛选');
       await fireEvent.press(view.getByLabelText('提交搜索'));
       await waitFor(() => expect(searchSemanticTopics).toHaveBeenCalledTimes(1));
       await waitFor(() => expect(view.getByText('linux.do 主题')).toBeTruthy());
@@ -782,8 +722,7 @@ describe('Search state', () => {
       mockSearchFocused = false;
       await view.rerender(route());
       await waitFor(() => expect(searchSemanticTopics.mock.calls[0]?.[0].signal?.aborted).toBe(true));
-      expect(view.getByText('加载中')).toBeTruthy();
-      expect(view.getByText('linux.do 主题')).toBeTruthy();
+      expectTexts(view, '加载中', 'linux.do 主题');
       expect(indicators().every((indicator) => !indicator.props.accessibilityState.busy)).toBe(true);
 
       mockSearchFocused = true;
@@ -864,8 +803,7 @@ describe('Search state', () => {
     const view = await render(searchRoute(runtime));
     await fireEvent.press(view.getByTestId('search-source-linuxdo'));
     await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-    await fireEvent.press(view.getByText('相关'));
-    await fireEvent.press(view.getByText('确认筛选'));
+    await pressTexts(view, '相关', '确认筛选');
     await fireEvent.changeText(view.getByLabelText('搜索关键词'), query);
     await fireEvent.press(view.getByLabelText('提交搜索'));
     await view.findByText(related ? '1 条 AI 结果' : '未找到 AI 结果');
@@ -941,13 +879,7 @@ describe('Search state', () => {
     const enabledSources = ['nodeseek'] as const;
     const sessionViewModels = projectTestAccountSessions(
       createSiteSessionStates({
-        nodeseek: {
-          site: 'nodeseek',
-          status: 'logged-in',
-          cookieSummary: ['session-present'],
-          isVerifying: false,
-          currentUser: testAccountUser('nodeseek')
-        }
+        nodeseek: createLoggedInSession('nodeseek', { cookieSummary: ['session-present'] })
       })
     );
     const first: Topic = { ...firstTopic, source: 'nodeseek' };
@@ -996,8 +928,7 @@ describe('Search state', () => {
       notifyManager.setScheduler(defaultScheduler);
       await act(async () => notifications.splice(0).forEach((notify) => notify()));
       await waitFor(() => expect(view.getByTestId('search-load-more-nodeseek-page-3')).toBeTruthy());
-      expect(view.getByText('第一页主题')).toBeTruthy();
-      expect(view.getByText('第二页主题')).toBeTruthy();
+      expectTexts(view, '第一页主题', '第二页主题');
       const nextSentinel = visibleLoadMore({ ...group, items: [first, second], nextPage: 3 }, 3, 3);
       await fireEvent(view.getByTestId('search-complete'), 'scrollBeginDrag');
       await fireEvent(view.getByTestId('search-complete'), 'viewableItemsChanged', {
@@ -1033,13 +964,10 @@ describe('Search state', () => {
     const routeRuntime = (id: string, epoch: number, searchTopics: ReadGateway['searchTopics']) => {
       const sessionViewModels = projectTestAccountSessions(
         createSiteSessionStates({
-          nodeseek: {
-            site: 'nodeseek',
-            status: 'logged-in',
+          nodeseek: createLoggedInSession('nodeseek', {
             cookieSummary: ['session-present'],
-            isVerifying: false,
             currentUser: { ...testAccountUser('nodeseek'), id }
-          }
+          })
         })
       );
       const readGateway = {
@@ -1048,17 +976,7 @@ describe('Search state', () => {
             source,
             operation,
             source === 'nodeseek',
-            source === 'nodeseek'
-              ? {
-                  source,
-                  authenticated: true,
-                  authSurfaceOpen: false,
-                  identityTrust: 'confirmed',
-                  identityKey: `nodeseek:${id}`,
-                  sessionEpoch: epoch,
-                  sourceEnabled: true
-                }
-              : undefined
+            source === 'nodeseek' ? confirmedSessionSnapshot(source, `nodeseek:${id}`, epoch) : undefined
           ),
         searchTopics,
         searchTagOptions: jest.fn(async () => []),
@@ -1122,13 +1040,7 @@ describe('Search state', () => {
       const enabledSources = ['nodeseek'] as const;
       const sessionViewModels = projectTestAccountSessions(
         createSiteSessionStates({
-          nodeseek: {
-            site: 'nodeseek',
-            status: 'logged-in',
-            cookieSummary: ['session-present'],
-            isVerifying: false,
-            currentUser: testAccountUser('nodeseek')
-          }
+          nodeseek: createLoggedInSession('nodeseek', { cookieSummary: ['session-present'] })
         })
       );
       const first: Topic = { ...firstTopic, source: 'nodeseek', url: 'https://www.nodeseek.com/post-1-1' };
@@ -1200,9 +1112,7 @@ describe('Search state', () => {
           expect(view.getByTestId('search-page-loaded-nodeseek-page-2')).toBeTruthy();
         }
       } finally {
-        await act(async () => {
-          await appQueryClient.cancelQueries();
-        });
+        await actAndWait(() => appQueryClient.cancelQueries());
         await view.unmount();
         mockSearchFocused = true;
       }
@@ -1417,18 +1327,10 @@ describe('Search state', () => {
     const enabledSources = ['linuxdo'] as const;
     const sessionViewModels = projectTestAccountSessions(
       createSiteSessionStates({
-        linuxdo: {
-          site: 'linuxdo',
-          status: 'logged-in',
+        linuxdo: createLoggedInSession('linuxdo', {
           cookieSummary: ['session-present'],
-          isVerifying: false,
-          currentUser: {
-            source: 'linuxdo',
-            id: '8',
-            username: 'linux-tester',
-            url: 'https://linux.do/u/linux-tester'
-          }
-        }
+          currentUser: testForumUser('linuxdo', '8', 'linux-tester')
+        })
       })
     );
     const searchTagOptions = jest.fn<ReadGateway['searchTagOptions']>(async () => [{ name: 'linux.do候选' }]);
@@ -1668,8 +1570,7 @@ describe('Search state', () => {
 
     expect(view.getByText('搜索词太短，请至少输入两个字符。')).toBeTruthy();
     expect(view.queryByRole('button', { name: '重试 NodeSeek' })).toBeNull();
-    expect(view.getByText('第一页主题')).toBeTruthy();
-    expect(view.getByText('linux.do 暂时不可用')).toBeTruthy();
+    expectTexts(view, '第一页主题', 'linux.do 暂时不可用');
     await fireEvent.press(view.getByText('重试 linux.do'));
     expect(onRetrySearchSource).toHaveBeenCalledTimes(1);
     expect(onRetrySearchSource).toHaveBeenCalledWith('linuxdo');
@@ -1695,9 +1596,7 @@ describe('Search state', () => {
     await fireEvent.press(view.getByLabelText('提交搜索'));
     const result = await view.findByText(firstTopic.title);
 
-    await act(async () => {
-      void appQueryClient.invalidateQueries({ queryKey: ['forum', 'v2ex', 'search'] });
-    });
+    await act(async () => void appQueryClient.invalidateQueries({ queryKey: ['forum', 'v2ex', 'search'] }));
     await view.findByText('1 条 · 刷新中');
     expect(view.getByText(firstTopic.title)).toBe(result);
     expect(view.queryByText('V2EX 搜索中')).toBeNull();
@@ -1728,11 +1627,8 @@ describe('Search state', () => {
     });
 
     expect(view.getAllByText('第一页主题')).toHaveLength(2);
-    expect(view.getByText('第 2 页请求失败')).toBeTruthy();
-    expect(view.getByText('NodeSeek 搜索中')).toBeTruthy();
-    expect(view.getByText('等待账号状态')).toBeTruthy();
-    expect(view.queryByText('NodeSeek 没有匹配结果')).toBeNull();
-    expect(view.queryByText('妖火 没有匹配结果')).toBeNull();
+    expectTexts(view, '第 2 页请求失败', 'NodeSeek 搜索中', '等待账号状态');
+    expectNoTexts(view, 'NodeSeek 没有匹配结果', '妖火 没有匹配结果');
     expect(view.queryByTestId('search-all-sources-settled')).toBeNull();
     expect(view.getByLabelText('搜索结果，等待来源结算').props.accessibilityState.busy).toBe(true);
 
@@ -1876,15 +1772,12 @@ describe('Search state', () => {
       '查看 NodeSeek 全部搜索结果',
       '查看 妖火 全部搜索结果'
     ]);
-    expect(view.getByText('第一页主题')).toBeTruthy();
-    expect(view.getByText('第二页主题')).toBeTruthy();
+    expectTexts(view, '第一页主题', '第二页主题');
     expect(view.queryByText('第三条主题')).toBeNull();
     expect(view.queryByTestId('search-load-more-v2ex-page-2')).toBeNull();
     expect(view.getByTestId('search-overview-source-v2ex')).toBeTruthy();
     expect(view.queryByLabelText('收起V2EX搜索结果')).toBeNull();
-    expect(view.getByText('linux.do 主题')).toBeTruthy();
-    expect(view.getByText('NodeSeek 主题')).toBeTruthy();
-    expect(view.getByText('妖火主题')).toBeTruthy();
+    expectTexts(view, 'linux.do 主题', 'NodeSeek 主题', '妖火主题');
 
     await fireEvent.press(view.getByLabelText('查看 V2EX 全部搜索结果'));
     expect(onSearchSourceChange).toHaveBeenCalledWith('v2ex');
@@ -2216,8 +2109,7 @@ describe('Search state', () => {
     mockSearchScrollToOffset.mockClear();
     await fireEvent.press(view.getByTestId('search-source-v2ex'));
     expect(view.getByTestId('search-page-loaded-v2ex-page-2')).toBeTruthy();
-    expect(mockSearchScrollToOffset).not.toHaveBeenCalled();
-    expect(props.onSearchSourceChange).not.toHaveBeenCalled();
+    expectNoCalls({ mockSearchScrollToOffset, onSearchSourceChange: props.onSearchSourceChange });
 
     await fireEvent.press(view.getByLabelText('提交搜索'));
     expect(onSearch).toHaveBeenCalledTimes(1);
@@ -2259,13 +2151,11 @@ describe('Search state', () => {
     await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
     await fireEvent.press(view.getByText('确认筛选'));
     expect(view.queryByText('确认筛选')).toBeNull();
-    expect(onSearchFilterApply).not.toHaveBeenCalled();
-    expect(mockSearchScrollToOffset).not.toHaveBeenCalled();
+    expectNoCalls({ onSearchFilterApply, mockSearchScrollToOffset });
     expect(view.getByTestId('search-page-loaded-v2ex-page-2')).toBeTruthy();
 
     await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-    await fireEvent.press(view.getByText('相关'));
-    await fireEvent.press(view.getByText('确认筛选'));
+    await pressTexts(view, '相关', '确认筛选');
 
     expect(onSearchFilterApply).toHaveBeenCalledTimes(1);
     expect(view.queryByTestId('search-page-loaded-v2ex-page-2')).toBeNull();
@@ -2386,8 +2276,7 @@ describe('Search state', () => {
       ]
     });
 
-    expect(view.getByText('第一页主题')).toBeTruthy();
-    expect(view.getByText('第 2 页请求失败')).toBeTruthy();
+    expectTexts(view, '第一页主题', '第 2 页请求失败');
     await fireEvent.press(view.getByText('重试加载 V2EX'));
     expect(onLoadMoreSearchSource).toHaveBeenCalledWith('v2ex', 2, true);
     expect(onRetrySearchSource).not.toHaveBeenCalled();
@@ -2433,8 +2322,7 @@ describe('Search state', () => {
     const selectedSegment = view.getByRole('radio', { name: '最新', checked: true });
     expect(selectedSegment).toHaveStyle({ backgroundColor: 'rgba(22, 119, 255, 0.10)' });
     expect(within(selectedSegment).getByText('最新')).toHaveStyle({ color: '#0958D9' });
-    await fireEvent.press(view.getByText('相关'));
-    await fireEvent.press(view.getByText('确认筛选'));
+    await pressTexts(view, '相关', '确认筛选');
     expect(view.getByLabelText('打开搜索筛选，当前相关').props.accessibilityState.selected).toBe(true);
 
     await fireEvent.changeText(view.getByLabelText('搜索关键词'), 'codex');
@@ -2491,107 +2379,102 @@ describe('Search state', () => {
     expect(observers()).toBe(0);
   });
 
-  it('distinguishes linux.do authors with the same display name and submits the chosen username', async () => {
-    const onSearchFilterApply = jest.fn();
-    const view = await renderSearchScreen({
-      searchSource: 'linuxdo',
-      onSearchFilterApply,
-      filter: {
-        onSearchDiscourseUsers: async () => [
-          { id: '21', username: 'reader_one', displayName: '同名读者' },
-          { id: '22', username: 'reader_two', displayName: '同名读者' }
-        ]
-      }
-    });
-    await fireEvent.press(view.getByTestId('search-filter-trigger'));
-    await fireEvent.press(view.getByLabelText('展开更多筛选'));
-    await fireEvent.press(view.getByLabelText('选择作者'));
-    await fireEvent.changeText(view.getByLabelText('搜索作者'), 'reader');
-    const candidate = await view.findByTestId('search-filter-author-option-22');
-    expect(within(candidate).getByText('@reader_two')).toBeTruthy();
-    await fireEvent.press(candidate);
-    expect(view.getByLabelText('选择作者').props.accessibilityValue.text).toBe('同名读者');
-    await fireEvent.press(view.getByText('确认筛选'));
-    expect(onSearchFilterApply).toHaveBeenCalledWith('linuxdo', expect.objectContaining({ username: 'reader_two' }));
-  });
+  it('distinguishes linux.do authors with the same display name and submits the chosen username', async () =>
+    withPickerFakeTimers(async () => {
+      const onSearchFilterApply = jest.fn();
+      const view = await renderSearchScreen({
+        searchSource: 'linuxdo',
+        onSearchFilterApply,
+        filter: {
+          onSearchDiscourseUsers: async () => [
+            { id: '21', username: 'reader_one', displayName: '同名读者' },
+            { id: '22', username: 'reader_two', displayName: '同名读者' }
+          ]
+        }
+      });
+      await fireEvent.press(view.getByTestId('search-filter-trigger'));
+      await pressLabels(view, '展开更多筛选', '选择作者');
+      await fireEvent.changeText(view.getByLabelText('搜索作者'), 'reader');
+      const candidate = await view.findByTestId('search-filter-author-option-22');
+      expect(within(candidate).getByText('@reader_two')).toBeTruthy();
+      await fireEvent.press(candidate);
+      await flushFakeTimers();
+      expect(view.getByLabelText('选择作者').props.accessibilityValue.text).toBe('同名读者');
+      await fireEvent.press(view.getByText('确认筛选'));
+      expect(onSearchFilterApply).toHaveBeenCalledWith('linuxdo', expect.objectContaining({ username: 'reader_two' }));
+    }));
 
-  it('applies linux.do, NodeSeek and Yaohuo filters without leaking state between sites', async () => {
-    const view = await render(<SearchFilterHarness initialSource="linuxdo" />);
+  it('applies linux.do, NodeSeek and Yaohuo filters without leaking state between sites', async () =>
+    withPickerFakeTimers(async () => {
+      const view = await render(<SearchFilterHarness initialSource="linuxdo" />);
 
-    await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-    await fireEvent.press(view.getByText('标题'));
-    await fireEvent.press(view.getByLabelText('选择分类'));
-    await fireEvent.press(view.getByLabelText('分类 技术 / 开发调优'));
-    await fireEvent.press(view.getByLabelText('选择标签'));
-    await waitFor(() => expect(view.getByLabelText('标签 人工智能')).toBeTruthy());
-    await fireEvent.press(view.getByLabelText('标签 人工智能'));
-    await fireEvent.press(view.getByRole('button', { name: '确认标签' }));
-    await fireEvent.press(view.getByLabelText('展开更多筛选'));
-    await fireEvent.press(view.getByLabelText('选择作者'));
-    await fireEvent.changeText(view.getByLabelText('搜索作者'), 'alice');
-    await waitFor(() => expect(view.getByLabelText('用户 山月')).toBeTruthy());
-    await fireEvent.press(view.getByLabelText('用户 山月'));
-    await fireEvent.press(view.getByLabelText('选择时间范围'));
-    await fireEvent.press(view.getByText('7天'));
-    await fireEvent.press(view.getByText('确认筛选'));
-    expect(view.getByLabelText('打开搜索筛选，当前标题 · 开发调优 · 人工智能 · 山月 · 7天')).toBeTruthy();
+      await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
+      await fireEvent.press(view.getByText('标题'));
+      await pressLabels(view, '选择分类', '分类 技术 / 开发调优', '选择标签');
+      await waitFor(() => expect(view.getByLabelText('标签 人工智能')).toBeTruthy());
+      await fireEvent.press(view.getByLabelText('标签 人工智能'));
+      await fireEvent.press(view.getByRole('button', { name: '确认标签' }));
+      await pressLabels(view, '展开更多筛选', '选择作者');
+      await fireEvent.changeText(view.getByLabelText('搜索作者'), 'alice');
+      await waitFor(() => expect(view.getByLabelText('用户 山月')).toBeTruthy());
+      await fireEvent.press(view.getByLabelText('用户 山月'));
+      await flushFakeTimers();
+      await fireEvent.press(view.getByLabelText('选择时间范围'));
+      await pressTexts(view, '7天', '确认筛选');
+      expect(view.getByLabelText('打开搜索筛选，当前标题 · 开发调优 · 人工智能 · 山月 · 7天')).toBeTruthy();
 
-    await fireEvent.press(view.getByTestId('search-source-nodeseek'));
-    expect(view.getByLabelText('打开搜索筛选，当前默认')).toBeTruthy();
-    await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-    await fireEvent.press(view.getByLabelText('选择分类'));
-    await fireEvent.press(view.getByText('日常'));
-    await fireEvent.press(view.getByText('新评论'));
-    await fireEvent.press(view.getByText('确认筛选'));
-    expect(view.getByLabelText('打开搜索筛选，当前日常 · 新评论')).toBeTruthy();
+      await fireEvent.press(view.getByTestId('search-source-nodeseek'));
+      expect(view.getByLabelText('打开搜索筛选，当前默认')).toBeTruthy();
+      await pressLabels(view, '打开搜索筛选，当前默认', '选择分类');
+      await pressTexts(view, '日常', '新评论', '确认筛选');
+      expect(view.getByLabelText('打开搜索筛选，当前日常 · 新评论')).toBeTruthy();
 
-    await fireEvent.press(view.getByTestId('search-source-yaohuo'));
-    await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-    await fireEvent.press(view.getByLabelText('选择版块'));
-    await fireEvent.press(view.getByText('妖火茶馆'));
-    await fireEvent.press(view.getByText('确认筛选'));
-    expect(view.getByLabelText('打开搜索筛选，当前妖火茶馆')).toBeTruthy();
+      await fireEvent.press(view.getByTestId('search-source-yaohuo'));
+      await pressLabels(view, '打开搜索筛选，当前默认', '选择版块');
+      await pressTexts(view, '妖火茶馆', '确认筛选');
+      expect(view.getByLabelText('打开搜索筛选，当前妖火茶馆')).toBeTruthy();
 
-    await fireEvent.press(view.getByTestId('search-source-linuxdo'));
-    expect(view.getByLabelText('打开搜索筛选，当前标题 · 开发调优 · 人工智能 · 山月 · 7天')).toBeTruthy();
-  });
+      await fireEvent.press(view.getByTestId('search-source-linuxdo'));
+      expect(view.getByLabelText('打开搜索筛选，当前标题 · 开发调优 · 人工智能 · 山月 · 7天')).toBeTruthy();
+    }));
 
-  it('completes picker edits locally and applies them only on the filter overview', async () => {
-    const onSearchFilterApply = jest.fn<(source: Source, filter: SourceSearchFilter) => void>();
-    const view = await renderSearchScreen({
-      searchSource: 'linuxdo',
-      onSearchFilterApply,
-      filter: { onSearchDiscourseTags: async () => [{ name: '人工智能' }] }
-    });
+  it('completes picker edits locally and applies them only on the filter overview', async () =>
+    withPickerFakeTimers(async () => {
+      const onSearchFilterApply = jest.fn<(source: Source, filter: SourceSearchFilter) => void>();
+      const view = await renderSearchScreen({
+        searchSource: 'linuxdo',
+        onSearchFilterApply,
+        filter: { onSearchDiscourseTags: async () => [{ name: '人工智能' }] }
+      });
 
-    await fireEvent.press(view.getByTestId('search-filter-trigger'));
-    await fireEvent.press(view.getByText('标题'));
-    await fireEvent.press(view.getByLabelText('选择标签'));
-    expect(view.getAllByTestId('modal-sheet')).toHaveLength(1);
-    expect(view.queryByText('搜索范围')).toBeNull();
-    expect(view.queryByRole('button', { name: '确认筛选' })).toBeNull();
-    expect(view.queryByRole('button', { name: '重置' })).toBeNull();
-    await waitFor(() => expect(view.getByLabelText('标签 人工智能')).toBeTruthy());
-    await fireEvent.press(view.getByLabelText('标签 人工智能'));
-    await fireEvent.press(view.getByRole('button', { name: '确认标签' }));
+      await fireEvent.press(view.getByTestId('search-filter-trigger'));
+      await fireEvent.press(view.getByText('标题'));
+      await fireEvent.press(view.getByLabelText('选择标签'));
+      expect(view.getAllByTestId('modal-sheet')).toHaveLength(1);
+      expect(view.queryByText('搜索范围')).toBeNull();
+      expect(view.queryByRole('button', { name: '确认筛选' })).toBeNull();
+      expect(view.queryByRole('button', { name: '重置' })).toBeNull();
+      await waitFor(() => expect(view.getByLabelText('标签 人工智能')).toBeTruthy());
+      await fireEvent.press(view.getByLabelText('标签 人工智能'));
+      await fireEvent.press(view.getByRole('button', { name: '确认标签' }));
 
-    expect(view.getByLabelText('选择标签').props.accessibilityValue.text).toBe('人工智能');
-    await fireEvent.press(view.getByLabelText('选择标签'));
-    await fireEvent.press(view.getByRole('checkbox', { name: '标签 人工智能', checked: true }));
-    await fireEvent.press(view.getByRole('button', { name: '取消' }));
-    expect(view.getByLabelText('选择标签').props.accessibilityValue.text).toBe('人工智能');
+      expect(view.getByLabelText('选择标签').props.accessibilityValue.text).toBe('人工智能');
+      await fireEvent.press(view.getByLabelText('选择标签'));
+      await fireEvent.press(view.getByRole('checkbox', { name: '标签 人工智能', checked: true }));
+      await fireEvent.press(view.getByRole('button', { name: '取消' }));
+      expect(view.getByLabelText('选择标签').props.accessibilityValue.text).toBe('人工智能');
 
-    await fireEvent.press(view.getByLabelText('选择时间范围'));
-    expect(view.queryByRole('button', { name: '确认筛选' })).toBeNull();
-    expect(view.queryByRole('button', { name: '取消' })).toBeNull();
-    await fireEvent.press(view.getByRole('radio', { name: '7天' }));
-    expect(onSearchFilterApply).not.toHaveBeenCalled();
-    await fireEvent.press(view.getByRole('button', { name: '确认筛选' }));
-    expect(onSearchFilterApply).toHaveBeenCalledWith(
-      'linuxdo',
-      expect.objectContaining({ scope: 'title', tags: ['人工智能'], timeRange: 'week' })
-    );
-  });
+      await fireEvent.press(view.getByLabelText('选择时间范围'));
+      expect(view.queryByRole('button', { name: '确认筛选' })).toBeNull();
+      expect(view.queryByRole('button', { name: '取消' })).toBeNull();
+      await fireEvent.press(view.getByRole('radio', { name: '7天' }));
+      expect(onSearchFilterApply).not.toHaveBeenCalled();
+      await fireEvent.press(view.getByRole('button', { name: '确认筛选' }));
+      expect(onSearchFilterApply).toHaveBeenCalledWith(
+        'linuxdo',
+        expect.objectContaining({ scope: 'title', tags: ['人工智能'], timeRange: 'week' })
+      );
+    }));
 
   it('picks V2EX nodes without typing and preserves the applied choice when a change is dismissed', async () => {
     const view = await render(<SearchFilterHarness />);
@@ -2600,13 +2483,11 @@ describe('Search state', () => {
     expect(view.getByLabelText('搜索节点').props.autoFocus).toBeFalsy();
     await fireEvent.press(view.getByRole('radio', { name: '节点 问与答' }));
     await fireEvent.press(view.getByText('确认筛选'));
-    await fireEvent.press(view.getByLabelText('打开搜索筛选，当前问与答'));
-    await fireEvent.press(view.getByLabelText('选择节点'));
+    await pressLabels(view, '打开搜索筛选，当前问与答', '选择节点');
     expect(view.getByRole('radio', { name: '节点 问与答', checked: true })).toBeTruthy();
     await fireEvent.press(view.getByRole('radio', { name: '节点 全部节点' }));
     await fireEvent.press(view.getByTestId('search-filter-close'));
-    await fireEvent.press(view.getByLabelText('打开搜索筛选，当前问与答'));
-    await fireEvent.press(view.getByLabelText('清除节点'));
+    await pressLabels(view, '打开搜索筛选，当前问与答', '清除节点');
     await fireEvent.press(view.getByText('确认筛选'));
     expect(view.getByLabelText('打开搜索筛选，当前默认')).toBeTruthy();
   });
@@ -2673,111 +2554,108 @@ describe('Search state', () => {
     expect(onSearchFilterApply).toHaveBeenCalledWith('v2ex', expect.objectContaining({ node: 'rare_slug' }));
   });
 
-  it('accepts linux.do tags only from the candidate picker', async () => {
-    const view = await render(<SearchFilterHarness initialSource="linuxdo" />);
+  it('accepts linux.do tags only from the candidate picker', async () =>
+    withPickerFakeTimers(async () => {
+      const view = await render(<SearchFilterHarness initialSource="linuxdo" />);
 
-    await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-    expect(view.queryByPlaceholderText('例如 人工智能')).toBeNull();
-    await fireEvent.press(view.getByLabelText('选择标签'));
-    await fireEvent.changeText(view.getByLabelText('搜索标签'), '任意手打');
-    await waitFor(() => expect(view.getByLabelText('标签 人工智能')).toBeTruthy());
-    await fireEvent.press(view.getByLabelText('标签 人工智能'));
-    await fireEvent.press(view.getByRole('button', { name: '确认标签' }));
-    await fireEvent.press(view.getByText('确认筛选'));
+      await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
+      expect(view.queryByPlaceholderText('例如 人工智能')).toBeNull();
+      await fireEvent.press(view.getByLabelText('选择标签'));
+      await fireEvent.changeText(view.getByLabelText('搜索标签'), '任意手打');
+      await waitFor(() => expect(view.getByLabelText('标签 人工智能')).toBeTruthy());
+      await fireEvent.press(view.getByLabelText('标签 人工智能'));
+      await fireEvent.press(view.getByRole('button', { name: '确认标签' }));
+      await fireEvent.press(view.getByText('确认筛选'));
 
-    expect(view.getByLabelText('打开搜索筛选，当前人工智能')).toBeTruthy();
-    expect(view.queryByText('任意手打')).toBeNull();
-  });
+      expect(view.getByLabelText('打开搜索筛选，当前人工智能')).toBeTruthy();
+      expect(view.queryByText('任意手打')).toBeNull();
+    }));
 
-  it('reuses the same tag candidates while checking, unchecking and reopening for the same search', async () => {
-    const onSearchDiscourseTags = jest.fn<FilterInputs['onSearchDiscourseTags']>().mockResolvedValue([
-      { name: '软件开发', topicCount: 12 },
-      { name: 'OpenAI', topicCount: 34 }
-    ]);
-    const view = await renderSearchScreen({ searchSource: 'linuxdo', filter: { onSearchDiscourseTags } });
+  it('reuses the same tag candidates while checking, unchecking and reopening for the same search', async () =>
+    withPickerFakeTimers(async () => {
+      const onSearchDiscourseTags = jest.fn<FilterInputs['onSearchDiscourseTags']>().mockResolvedValue([
+        { name: '软件开发', topicCount: 12 },
+        { name: 'OpenAI', topicCount: 34 }
+      ]);
+      const view = await renderSearchScreen({ searchSource: 'linuxdo', filter: { onSearchDiscourseTags } });
 
-    await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-    await fireEvent.press(view.getByLabelText('选择标签'));
-    await fireEvent.press(await view.findByRole('checkbox', { name: '标签 软件开发', checked: false }));
-    expect(view.getByRole('checkbox', { name: '标签 软件开发', checked: true })).toBeTruthy();
-    expect(onSearchDiscourseTags).toHaveBeenCalledTimes(1);
-    await fireEvent.press(view.getByRole('checkbox', { name: '标签 OpenAI', checked: false }));
-    await fireEvent.press(view.getByRole('checkbox', { name: '标签 软件开发', checked: true }));
-    await fireEvent.press(view.getByRole('button', { name: '确认标签' }));
-    await fireEvent.press(view.getByLabelText('选择标签'));
-    expect(await view.findByRole('checkbox', { name: '标签 OpenAI', checked: true })).toBeTruthy();
-    expect(await view.findByText('34 个主题')).toBeTruthy();
-    expect(onSearchDiscourseTags).toHaveBeenCalledTimes(1);
-  });
+      await pressLabels(view, '打开搜索筛选，当前默认', '选择标签');
+      await fireEvent.press(await view.findByRole('checkbox', { name: '标签 软件开发', checked: false }));
+      expect(view.getByRole('checkbox', { name: '标签 软件开发', checked: true })).toBeTruthy();
+      expect(onSearchDiscourseTags).toHaveBeenCalledTimes(1);
+      await fireEvent.press(view.getByRole('checkbox', { name: '标签 OpenAI', checked: false }));
+      await fireEvent.press(view.getByRole('checkbox', { name: '标签 软件开发', checked: true }));
+      await fireEvent.press(view.getByRole('button', { name: '确认标签' }));
+      await fireEvent.press(view.getByLabelText('选择标签'));
+      expect(await view.findByRole('checkbox', { name: '标签 OpenAI', checked: true })).toBeTruthy();
+      expect(await view.findByText('34 个主题')).toBeTruthy();
+      expect(onSearchDiscourseTags).toHaveBeenCalledTimes(1);
+    }));
 
-  it('ignores a stale linux.do tag response after the search term changes', async () => {
-    const oldResponse = Promise.withResolvers<{ name: string }[]>();
-    const freshResponse = Promise.withResolvers<{ name: string }[]>();
-    const onSearchDiscourseTags = jest.fn(({ query: term }: { query: string }) =>
-      term === 'old' ? oldResponse.promise : freshResponse.promise
-    );
-    const view = await renderSearchScreen({ searchSource: 'linuxdo', filter: { onSearchDiscourseTags } });
+  it('ignores a stale linux.do tag response after the search term changes', async () =>
+    withPickerFakeTimers(async () => {
+      const oldResponse = Promise.withResolvers<{ name: string }[]>();
+      const freshResponse = Promise.withResolvers<{ name: string }[]>();
+      const onSearchDiscourseTags = jest.fn(({ query: term }: { query: string }) =>
+        term === 'old' ? oldResponse.promise : freshResponse.promise
+      );
+      const view = await renderSearchScreen({ searchSource: 'linuxdo', filter: { onSearchDiscourseTags } });
 
-    await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-    await fireEvent.press(view.getByLabelText('选择标签'));
-    await fireEvent.changeText(view.getByLabelText('搜索标签'), 'old');
-    await waitFor(() => expect(onSearchDiscourseTags).toHaveBeenCalledWith(expect.objectContaining({ query: 'old' })));
-    await fireEvent.changeText(view.getByLabelText('搜索标签'), 'fresh');
-    await waitFor(() =>
-      expect(onSearchDiscourseTags).toHaveBeenCalledWith(expect.objectContaining({ query: 'fresh' }))
-    );
+      await pressLabels(view, '打开搜索筛选，当前默认', '选择标签');
+      await fireEvent.changeText(view.getByLabelText('搜索标签'), 'old');
+      await waitFor(() =>
+        expect(onSearchDiscourseTags).toHaveBeenCalledWith(expect.objectContaining({ query: 'old' }))
+      );
+      await fireEvent.changeText(view.getByLabelText('搜索标签'), 'fresh');
+      await waitFor(() =>
+        expect(onSearchDiscourseTags).toHaveBeenCalledWith(expect.objectContaining({ query: 'fresh' }))
+      );
 
-    await act(async () => {
-      freshResponse.resolve([{ name: '新候选' }]);
-      await freshResponse.promise;
-    });
-    await waitFor(() => expect(view.getByLabelText('标签 新候选')).toBeTruthy());
-    await act(async () => {
-      oldResponse.resolve([{ name: '旧候选' }]);
-      await oldResponse.promise;
-    });
+      await actResolveAndWait(freshResponse, () => freshResponse.promise, [{ name: '新候选' }]);
+      await waitFor(() => expect(view.getByLabelText('标签 新候选')).toBeTruthy());
+      await actResolveAndWait(oldResponse, () => oldResponse.promise, [{ name: '旧候选' }]);
 
-    expect(view.queryByLabelText('标签 旧候选')).toBeNull();
-    expect(view.getByLabelText('标签 新候选')).toBeTruthy();
-  });
+      expect(view.queryByLabelText('标签 旧候选')).toBeNull();
+      expect(view.getByLabelText('标签 新候选')).toBeTruthy();
+    }));
 
   it.each(['', 'old'])(
     'cancels closed tag candidates for query "%s" before reopening with a fresh request',
-    async (query) => {
-      const oldResponse = Promise.withResolvers<{ name: string }[]>();
-      const freshResponse = Promise.withResolvers<{ name: string }[]>();
-      const onSearchDiscourseTags = jest
-        .fn<FilterInputs['onSearchDiscourseTags']>()
-        .mockImplementationOnce(() => oldResponse.promise)
-        .mockImplementation(() => freshResponse.promise);
-      const view = await renderSearchScreen({ searchSource: 'linuxdo', filter: { onSearchDiscourseTags } });
-      try {
-        await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-        await fireEvent.press(view.getByLabelText('选择标签'));
-        if (query) await fireEvent.changeText(view.getByLabelText('搜索标签'), query);
-        await waitFor(() => expect(onSearchDiscourseTags).toHaveBeenCalledTimes(1));
-        const oldSignal = onSearchDiscourseTags.mock.calls[0][0].signal;
-        expect(oldSignal?.aborted).toBe(false);
+    async (query) =>
+      withPickerFakeTimers(async () => {
+        const oldResponse = Promise.withResolvers<{ name: string }[]>();
+        const freshResponse = Promise.withResolvers<{ name: string }[]>();
+        const onSearchDiscourseTags = jest
+          .fn<FilterInputs['onSearchDiscourseTags']>()
+          .mockImplementationOnce(() => oldResponse.promise)
+          .mockImplementation(() => freshResponse.promise);
+        const view = await renderSearchScreen({ searchSource: 'linuxdo', filter: { onSearchDiscourseTags } });
+        try {
+          await pressLabels(view, '打开搜索筛选，当前默认', '选择标签');
+          if (query) await fireEvent.changeText(view.getByLabelText('搜索标签'), query);
+          await waitFor(() => expect(onSearchDiscourseTags).toHaveBeenCalledTimes(1));
+          const oldSignal = onSearchDiscourseTags.mock.calls[0][0].signal;
+          expect(oldSignal?.aborted).toBe(false);
 
-        await fireEvent.press(view.getByLabelText('返回筛选'));
-        expect(oldSignal?.aborted).toBe(true);
-        expect(view.queryByLabelText('搜索标签')).toBeNull();
-        await fireEvent.press(view.getByLabelText('选择标签'));
-        if (query) await fireEvent.changeText(view.getByLabelText('搜索标签'), query);
-        await waitFor(() => expect(onSearchDiscourseTags).toHaveBeenCalledTimes(2));
+          await fireEvent.press(view.getByLabelText('返回筛选'));
+          expect(oldSignal?.aborted).toBe(true);
+          expect(view.queryByLabelText('搜索标签')).toBeNull();
+          await fireEvent.press(view.getByLabelText('选择标签'));
+          if (query) await fireEvent.changeText(view.getByLabelText('搜索标签'), query);
+          await waitFor(() => expect(onSearchDiscourseTags).toHaveBeenCalledTimes(2));
 
-        await act(async () => oldResponse.resolve([{ name: '已关闭候选' }]));
-        expect(view.queryByLabelText('标签 已关闭候选')).toBeNull();
-        await act(async () => freshResponse.resolve([{ name: '本次候选' }]));
-        await waitFor(() => expect(view.getByLabelText('标签 本次候选')).toBeTruthy());
-        expect(view.queryByLabelText('标签 已关闭候选')).toBeNull();
-      } finally {
-        await act(async () => {
-          oldResponse.resolve([]);
-          freshResponse.resolve([]);
-        });
-      }
-    }
+          await act(async () => oldResponse.resolve([{ name: '已关闭候选' }]));
+          expect(view.queryByLabelText('标签 已关闭候选')).toBeNull();
+          await act(async () => freshResponse.resolve([{ name: '本次候选' }]));
+          await waitFor(() => expect(view.getByLabelText('标签 本次候选')).toBeTruthy());
+          expect(view.queryByLabelText('标签 已关闭候选')).toBeNull();
+        } finally {
+          await act(async () => {
+            oldResponse.resolve([]);
+            freshResponse.resolve([]);
+          });
+        }
+      })
   );
 
   it('keeps another source candidate request alive when this search screen is inactive', async () => {
@@ -2801,87 +2679,82 @@ describe('Search state', () => {
       await renderSearchScreen({ searchSource: 'linuxdo', filter: { requestsEnabled: false } });
       expect(otherSignal?.aborted).toBe(false);
     } finally {
-      await act(async () => {
-        otherResponse.resolve([{ name: '独立候选' }]);
-        await otherRequest;
-      });
+      await actResolveAndWait(otherResponse, () => otherRequest, [{ name: '独立候选' }]);
     }
   });
 
-  it('keeps picker input and draft fields through keyboard dismissal and discards them only when the sheet is cancelled', async () => {
-    const platform = jest.replaceProperty(Platform, 'OS', 'android');
-    try {
-      const view = await render(<SearchFilterHarness initialSource="linuxdo" />);
-      await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-      await fireEvent.press(view.getByLabelText('展开更多筛选'));
-      await fireEvent.press(view.getByLabelText('设置帖子数范围'));
-      await fireEvent.changeText(view.getByTestId('search-filter-input-minPosts'), '3');
-      await fireEvent.press(view.getByRole('button', { name: '确认范围' }));
-      await fireEvent.press(view.getByLabelText('选择作者'));
-      await act(() =>
-        DeviceEventEmitter.emit('keyboardDidShow', {
-          duration: 250,
-          easing: 'keyboard',
-          endCoordinates: { height: 300, width: 400, screenX: 0, screenY: 500 }
-        })
+  it('keeps picker input and draft fields through keyboard dismissal and discards them only when the sheet is cancelled', async () =>
+    withPickerFakeTimers(async () => {
+      const platform = jest.replaceProperty(Platform, 'OS', 'android');
+      try {
+        const view = await render(<SearchFilterHarness initialSource="linuxdo" />);
+        await pressLabels(view, '打开搜索筛选，当前默认', '展开更多筛选', '设置帖子数范围');
+        await fireEvent.changeText(view.getByTestId('search-filter-input-minPosts'), '3');
+        await fireEvent.press(view.getByRole('button', { name: '确认范围' }));
+        await fireEvent.press(view.getByLabelText('选择作者'));
+        await act(() =>
+          DeviceEventEmitter.emit('keyboardDidShow', {
+            duration: 250,
+            easing: 'keyboard',
+            endCoordinates: { height: 300, width: 400, screenX: 0, screenY: 500 }
+          })
+        );
+        await fireEvent.changeText(view.getByTestId('search-filter-input-author'), 'ali');
+        await waitFor(() => expect(view.getByLabelText('用户 山月')).toBeTruthy());
+        await act(() => DeviceEventEmitter.emit('keyboardDidHide', {}));
+        expect(view.getByLabelText('搜索作者').props.value).toBe('ali');
+        expect(view.getByLabelText('用户 山月')).toBeTruthy();
+        await fireEvent.press(view.getByLabelText('用户 山月'));
+        await flushFakeTimers();
+        expect(view.getByLabelText('设置帖子数范围').props.accessibilityValue.text).toBe('至少 3');
+        expect(view.getByText('山月')).toBeTruthy();
+
+        await fireEvent.press(view.getByLabelText('选择标签'));
+        await waitFor(() => expect(view.getByLabelText('标签 人工智能')).toBeTruthy());
+        await fireEvent.press(view.getByLabelText('标签 人工智能'));
+        await fireEvent.press(view.getByRole('button', { name: '确认标签' }));
+        await fireEvent.press(view.getAllByLabelText('关闭筛选')[1]);
+        await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
+        expectNoLabels(view, '移除标签 人工智能', '设置帖子数范围');
+        await fireEvent.press(view.getByLabelText('展开更多筛选'));
+        expect(view.getByLabelText('设置帖子数范围').props.accessibilityValue.text).toBe('不限');
+        await fireEvent.press(view.getByLabelText('设置帖子数范围'));
+        expect(view.getByLabelText('帖子数最小值').props.value).toBe('');
+        expect(view.queryByText('山月')).toBeNull();
+      } finally {
+        await act(() => DeviceEventEmitter.emit('keyboardDidHide', {}));
+        platform.restore();
+      }
+    }));
+
+  it('removes visible tag and author candidates as soon as their query changes', async () =>
+    withPickerFakeTimers(async () => {
+      const onSearchDiscourseTags = jest.fn(async ({ query: term }: { query: string }) =>
+        term === 'old' ? [{ name: '旧标签' }] : [{ name: '新标签' }]
       );
-      await fireEvent.changeText(view.getByTestId('search-filter-input-author'), 'ali');
-      await waitFor(() => expect(view.getByLabelText('用户 山月')).toBeTruthy());
-      await act(() => DeviceEventEmitter.emit('keyboardDidHide', {}));
-      expect(view.getByLabelText('搜索作者').props.value).toBe('ali');
-      expect(view.getByLabelText('用户 山月')).toBeTruthy();
-      await fireEvent.press(view.getByLabelText('用户 山月'));
-      expect(view.getByLabelText('设置帖子数范围').props.accessibilityValue.text).toBe('至少 3');
-      expect(view.getByText('山月')).toBeTruthy();
+      const onSearchDiscourseUsers = jest.fn(async ({ term }: { term: string }) =>
+        term === 'old' ? [{ id: 'old', username: 'old-user' }] : [{ id: 'new', username: 'new-user' }]
+      );
+      const view = await renderSearchScreen({
+        searchSource: 'linuxdo',
+        filter: { onSearchDiscourseTags, onSearchDiscourseUsers }
+      });
 
-      await fireEvent.press(view.getByLabelText('选择标签'));
-      await waitFor(() => expect(view.getByLabelText('标签 人工智能')).toBeTruthy());
-      await fireEvent.press(view.getByLabelText('标签 人工智能'));
-      await fireEvent.press(view.getByRole('button', { name: '确认标签' }));
-      await fireEvent.press(view.getAllByLabelText('关闭筛选')[1]);
-      await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-      expect(view.queryByLabelText('移除标签 人工智能')).toBeNull();
-      expect(view.queryByLabelText('设置帖子数范围')).toBeNull();
-      await fireEvent.press(view.getByLabelText('展开更多筛选'));
-      expect(view.getByLabelText('设置帖子数范围').props.accessibilityValue.text).toBe('不限');
-      await fireEvent.press(view.getByLabelText('设置帖子数范围'));
-      expect(view.getByLabelText('帖子数最小值').props.value).toBe('');
-      expect(view.queryByText('山月')).toBeNull();
-    } finally {
-      await act(() => DeviceEventEmitter.emit('keyboardDidHide', {}));
-      platform.restore();
-    }
-  });
+      await pressLabels(view, '打开搜索筛选，当前默认', '选择标签');
+      await fireEvent.changeText(view.getByLabelText('搜索标签'), 'old');
+      await waitFor(() => expect(view.getByLabelText('标签 旧标签')).toBeTruthy());
+      await fireEvent.changeText(view.getByLabelText('搜索标签'), 'fresh');
+      expect(view.queryByLabelText('标签 旧标签')).toBeNull();
+      await waitFor(() => expect(view.getByLabelText('标签 新标签')).toBeTruthy());
+      await fireEvent.press(view.getByLabelText('返回筛选'));
 
-  it('removes visible tag and author candidates as soon as their query changes', async () => {
-    const onSearchDiscourseTags = jest.fn(async ({ query: term }: { query: string }) =>
-      term === 'old' ? [{ name: '旧标签' }] : [{ name: '新标签' }]
-    );
-    const onSearchDiscourseUsers = jest.fn(async ({ term }: { term: string }) =>
-      term === 'old' ? [{ id: 'old', username: 'old-user' }] : [{ id: 'new', username: 'new-user' }]
-    );
-    const view = await renderSearchScreen({
-      searchSource: 'linuxdo',
-      filter: { onSearchDiscourseTags, onSearchDiscourseUsers }
-    });
-
-    await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-    await fireEvent.press(view.getByLabelText('选择标签'));
-    await fireEvent.changeText(view.getByLabelText('搜索标签'), 'old');
-    await waitFor(() => expect(view.getByLabelText('标签 旧标签')).toBeTruthy());
-    await fireEvent.changeText(view.getByLabelText('搜索标签'), 'fresh');
-    expect(view.queryByLabelText('标签 旧标签')).toBeNull();
-    await waitFor(() => expect(view.getByLabelText('标签 新标签')).toBeTruthy());
-    await fireEvent.press(view.getByLabelText('返回筛选'));
-
-    await fireEvent.press(view.getByLabelText('展开更多筛选'));
-    await fireEvent.press(view.getByLabelText('选择作者'));
-    await fireEvent.changeText(view.getByLabelText('搜索作者'), 'old');
-    await waitFor(() => expect(view.getByLabelText('用户 old-user')).toBeTruthy());
-    await fireEvent.changeText(view.getByLabelText('搜索作者'), 'fresh');
-    expect(view.queryByLabelText('用户 old-user')).toBeNull();
-    await waitFor(() => expect(view.getByLabelText('用户 new-user')).toBeTruthy());
-  });
+      await pressLabels(view, '展开更多筛选', '选择作者');
+      await fireEvent.changeText(view.getByLabelText('搜索作者'), 'old');
+      await waitFor(() => expect(view.getByLabelText('用户 old-user')).toBeTruthy());
+      await fireEvent.changeText(view.getByLabelText('搜索作者'), 'fresh');
+      expect(view.queryByLabelText('用户 old-user')).toBeNull();
+      await waitFor(() => expect(view.getByLabelText('用户 new-user')).toBeTruthy());
+    }));
 
   it.each([
     { kind: 'tag', field: '搜索标签', loading: '加载标签中', settled: '没有匹配标签', candidate: '标签 稳定候选' },
@@ -2892,272 +2765,255 @@ describe('Search state', () => {
       settled: '作者候选加载失败',
       candidate: '用户 stable-candidate'
     }
-  ])('keeps a shrinkable $kind candidate viewport through loading and result changes', async (picker) => {
-    const candidate = { id: '7', username: 'stable-candidate', name: '稳定候选' };
-    const firstRead = Promise.withResolvers<(typeof candidate)[]>();
-    const readCandidates = jest.fn((term: string) =>
-      term === 'first' ? firstRead.promise : Promise.resolve([candidate])
-    );
-    const view = await renderSearchScreen({
-      searchSource: 'linuxdo',
-      filter: {
-        onSearchDiscourseTags: ({ query: term }) => readCandidates(term),
-        onSearchDiscourseUsers: ({ term }) => readCandidates(term)
-      }
-    });
-    try {
-      await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-      if (picker.kind === 'user') await fireEvent.press(view.getByLabelText('展开更多筛选'));
-      await fireEvent.press(view.getByLabelText(picker.kind === 'tag' ? '选择标签' : '选择作者'));
-      const input = view.getByLabelText(picker.field);
-      await fireEvent.changeText(input, 'first');
-      await waitFor(() => expect(readCandidates).toHaveBeenCalledWith('first'));
-      const candidateBody = (text: string) => {
-        let node = view.getByText(text).parent;
-        while (node && node.type !== 'RCTScrollView') node = node.parent;
-        if (!node) throw new Error('Candidate states must belong to a native ScrollView');
-        return node;
-      };
-      const body = candidateBody(picker.loading);
-      const viewportStyle = StyleSheet.flatten(body.props.style);
-      // This is the native layout constraint; device replay owns the resulting pixel positions.
-      expect(viewportStyle.height).toEqual(expect.any(Number));
-      expect(viewportStyle.height).toBeGreaterThan(0);
-      expect(viewportStyle).toMatchObject({ flexGrow: 0, flexShrink: 1 });
-      expect(viewportStyle.minHeight ?? 0).toBe(0);
-
-      await act(async () => {
-        if (picker.kind === 'tag') firstRead.resolve([]);
-        else firstRead.reject(new Error('Candidate read failed'));
+  ])('keeps a shrinkable $kind candidate viewport through loading and result changes', async (picker) =>
+    withPickerFakeTimers(async () => {
+      const candidate = { id: '7', username: 'stable-candidate', name: '稳定候选' };
+      const firstRead = Promise.withResolvers<(typeof candidate)[]>();
+      const readCandidates = jest.fn((term: string) =>
+        term === 'first' ? firstRead.promise : Promise.resolve([candidate])
+      );
+      const view = await renderSearchScreen({
+        searchSource: 'linuxdo',
+        filter: {
+          onSearchDiscourseTags: ({ query: term }) => readCandidates(term),
+          onSearchDiscourseUsers: ({ term }) => readCandidates(term)
+        }
       });
-      await waitFor(() => expect(view.getByText(picker.settled)).toBeTruthy());
-      expect(candidateBody(picker.settled)).toBe(body);
-      expect(StyleSheet.flatten(body.props.style)).toEqual(viewportStyle);
-      expect(view.getByLabelText(picker.field)).toBe(input);
+      try {
+        await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
+        if (picker.kind === 'user') await fireEvent.press(view.getByLabelText('展开更多筛选'));
+        await fireEvent.press(view.getByLabelText(picker.kind === 'tag' ? '选择标签' : '选择作者'));
+        const input = view.getByLabelText(picker.field);
+        await fireEvent.changeText(input, 'first');
+        await waitFor(() => expect(readCandidates).toHaveBeenCalledWith('first'));
+        const candidateBody = (text: string) => {
+          let node = view.getByText(text).parent;
+          while (node && node.type !== 'RCTScrollView') node = node.parent;
+          if (!node) throw new Error('Candidate states must belong to a native ScrollView');
+          return node;
+        };
+        const body = candidateBody(picker.loading);
+        const viewportStyle = StyleSheet.flatten(body.props.style);
+        // This is the native layout constraint; device replay owns the resulting pixel positions.
+        expect(viewportStyle.height).toEqual(expect.any(Number));
+        expect(viewportStyle.height).toBeGreaterThan(0);
+        expect(viewportStyle).toMatchObject({ flexGrow: 0, flexShrink: 1 });
+        expect(viewportStyle.minHeight ?? 0).toBe(0);
 
-      await fireEvent.changeText(input, 'next');
-      await waitFor(() => expect(view.getByLabelText(picker.candidate)).toBeTruthy());
-      expect(StyleSheet.flatten(body.props.style)).toEqual(viewportStyle);
-      expect(view.getByLabelText(picker.field)).toBe(input);
-      expect(input.props.value).toBe('next');
-      if (picker.kind === 'tag') await fireEvent.press(view.getByLabelText('返回筛选'));
-      else await fireEvent.press(view.getByLabelText(picker.candidate));
-      expect(view.queryByLabelText(picker.field)).toBeNull();
-    } finally {
-      await act(async () => firstRead.resolve([]));
-    }
-  });
+        await act(async () => {
+          if (picker.kind === 'tag') firstRead.resolve([]);
+          else firstRead.reject(new Error('Candidate read failed'));
+        });
+        await waitFor(() => expect(view.getByText(picker.settled)).toBeTruthy());
+        expect(candidateBody(picker.settled)).toBe(body);
+        expect(StyleSheet.flatten(body.props.style)).toEqual(viewportStyle);
+        expect(view.getByLabelText(picker.field)).toBe(input);
+
+        await fireEvent.changeText(input, 'next');
+        await waitFor(() => expect(view.getByLabelText(picker.candidate)).toBeTruthy());
+        expect(StyleSheet.flatten(body.props.style)).toEqual(viewportStyle);
+        expect(view.getByLabelText(picker.field)).toBe(input);
+        expect(input.props.value).toBe('next');
+        if (picker.kind === 'tag') await fireEvent.press(view.getByLabelText('返回筛选'));
+        else await fireEvent.press(view.getByLabelText(picker.candidate));
+        expect(view.queryByLabelText(picker.field)).toBeNull();
+      } finally {
+        await act(async () => firstRead.resolve([]));
+      }
+    })
+  );
 
   it('shows the empty-author prompt without a permanent loading state', async () => {
     const onSearchDiscourseUsers = jest.fn(async () => []);
     const view = await renderSearchScreen({ searchSource: 'linuxdo', filter: { onSearchDiscourseUsers } });
 
-    await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-    await fireEvent.press(view.getByLabelText('展开更多筛选'));
-    await fireEvent.press(view.getByLabelText('选择作者'));
+    await pressLabels(view, '打开搜索筛选，当前默认', '展开更多筛选', '选择作者');
 
     expect(view.getByText('输入用户名后选择')).toBeTruthy();
     expect(view.queryByText('加载作者中')).toBeNull();
     expect(onSearchDiscourseUsers).not.toHaveBeenCalled();
   });
 
-  it('hides tag candidates from the previous category while the new request is pending', async () => {
-    const categoryResponse = Promise.withResolvers<{ name: string }[]>();
-    const onSearchDiscourseTags = jest.fn(({ categoryId, query: term }: { categoryId?: string; query: string }) => {
-      if (term !== '') {
-        return Promise.resolve([]);
-      }
-      return categoryId === '4' ? categoryResponse.promise : Promise.resolve([{ name: '旧分类候选' }]);
-    });
-    const view = await renderSearchScreen({ searchSource: 'linuxdo', filter: { onSearchDiscourseTags } });
+  it('hides tag candidates from the previous category while the new request is pending', async () =>
+    withPickerFakeTimers(async () => {
+      const categoryResponse = Promise.withResolvers<{ name: string }[]>();
+      const onSearchDiscourseTags = jest.fn(({ categoryId, query: term }: { categoryId?: string; query: string }) => {
+        if (term !== '') {
+          return Promise.resolve([]);
+        }
+        return categoryId === '4' ? categoryResponse.promise : Promise.resolve([{ name: '旧分类候选' }]);
+      });
+      const view = await renderSearchScreen({ searchSource: 'linuxdo', filter: { onSearchDiscourseTags } });
 
-    await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-    await fireEvent.press(view.getByLabelText('选择标签'));
-    await waitFor(() => expect(view.getByLabelText('标签 旧分类候选')).toBeTruthy());
-    await fireEvent.press(view.getByLabelText('返回筛选'));
-    await fireEvent.press(view.getByLabelText('选择分类'));
-    await fireEvent.press(view.getByLabelText('分类 技术 / 开发调优'));
-    await fireEvent.press(view.getByLabelText('选择标签'));
-    await waitFor(() =>
-      expect(onSearchDiscourseTags).toHaveBeenCalledWith(
+      await pressLabels(view, '打开搜索筛选，当前默认', '选择标签');
+      await waitFor(() => expect(view.getByLabelText('标签 旧分类候选')).toBeTruthy());
+      await pressLabels(view, '返回筛选', '选择分类', '分类 技术 / 开发调优', '选择标签');
+      await waitFor(() =>
+        expect(onSearchDiscourseTags).toHaveBeenCalledWith(
+          expect.objectContaining({
+            categoryId: '4',
+            query: ''
+          })
+        )
+      );
+
+      expect(view.queryByLabelText('标签 旧分类候选')).toBeNull();
+      await actResolveAndWait(categoryResponse, () => categoryResponse.promise, [{ name: '新分类候选' }]);
+      await waitFor(() => expect(view.getByLabelText('标签 新分类候选')).toBeTruthy());
+    }));
+
+  it('selects a hierarchical linux.do category and author from searchable candidates', async () =>
+    withPickerFakeTimers(async () => {
+      const view = await render(<SearchFilterHarness initialSource="linuxdo" />);
+
+      await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
+      expect(view.queryByPlaceholderText('linux.do 用户名')).toBeNull();
+      await fireEvent.press(view.getByLabelText('选择分类'));
+      await fireEvent.changeText(view.getByLabelText('搜索分类'), '开发');
+      await fireEvent.press(view.getByLabelText('分类 技术 / 开发调优'));
+      expect(view.getByLabelText('选择分类').props.accessibilityValue.text).toBe('开发调优');
+      const categoryRow = within(view.getByLabelText('选择分类'));
+      expectTexts(categoryRow, '分类', '开发调优');
+      await pressLabels(view, '展开更多筛选', '选择作者');
+      await fireEvent.changeText(view.getByLabelText('搜索作者'), 'ali');
+      await waitFor(() => expect(view.getByLabelText('用户 山月')).toBeTruthy());
+      await fireEvent.press(view.getByLabelText('用户 山月'));
+      await flushFakeTimers();
+      expect(view.getByLabelText('选择作者').props.accessibilityValue.text).toBe('山月');
+      await fireEvent.press(view.getByText('确认筛选'));
+
+      expect(view.getByLabelText('打开搜索筛选，当前开发调优 · 山月')).toBeTruthy();
+    }));
+
+  it('keeps selected linux.do candidates through pagination and Topic return', async () =>
+    withPickerFakeTimers(async () => {
+      const { view, navigation, searchTopics } = await renderSearchJourney('linuxdo');
+
+      await pressLabels(view, '打开搜索筛选，当前默认', '选择标签');
+      await waitFor(() => expect(view.getByLabelText('标签 人工智能')).toBeTruthy());
+      await fireEvent.press(view.getByLabelText('标签 人工智能'));
+      await fireEvent.press(view.getByRole('button', { name: '确认标签' }));
+      await pressLabels(view, '展开更多筛选', '选择作者');
+      await fireEvent.changeText(view.getByLabelText('搜索作者'), 'alice');
+      await waitFor(() => expect(view.getByLabelText('用户 山月')).toBeTruthy());
+      await fireEvent.press(view.getByLabelText('用户 山月'));
+      await flushFakeTimers();
+      await fireEvent.press(view.getByText('确认筛选'));
+      await fireEvent.changeText(view.getByLabelText('搜索关键词'), 'codex');
+      await fireEvent.press(view.getByLabelText('提交搜索'));
+      expect(await view.findByText('linux.do 主题')).toBeVisible();
+      const linuxDoGroup: SearchGroup = {
+        source: 'linuxdo',
+        label: 'linux.do',
+        items: [linuxTopic],
+        hasMore: true,
+        nextPage: 2
+      };
+      await fireEvent(view.getByTestId('search-complete'), 'scrollBeginDrag');
+      const linuxDoSentinel = visibleLoadMore(linuxDoGroup, 2, 2);
+      await fireEvent(view.getByTestId('search-complete'), 'viewableItemsChanged', {
+        viewableItems: [linuxDoSentinel],
+        changed: [linuxDoSentinel]
+      });
+      expect(await view.findByText('第二页主题')).toBeTruthy();
+
+      await fireEvent.press(view.getByText('linux.do 主题'));
+      expect(navigation.getCurrentRoute()).toMatchObject({ name: 'Topic', params: { topic: linuxTopic } });
+      await act(async () => navigation.goBack());
+      expect(navigation.getCurrentRoute()?.name).toBe('Search');
+      const request = {
+        source: 'linuxdo',
+        query: 'codex',
+        filter: { source: 'linuxdo', tags: ['人工智能'], username: 'alice' }
+      };
+      expect(searchTopics.mock.calls.map(([options]) => options)).toMatchObject([
+        { ...request, page: 1 },
+        { ...request, page: 2 }
+      ]);
+      expect(view.getByText('linux.do 主题')).toBeVisible();
+      expect(view.getByText('第二页主题')).toBeVisible();
+      expect(view.getByLabelText('打开搜索筛选，当前人工智能 · 山月')).toBeTruthy();
+      await fireEvent.press(view.getByLabelText('打开搜索筛选，当前人工智能 · 山月'));
+      expectLabels(view, '移除标签 人工智能', '移除作者 山月');
+      await fireEvent.press(view.getByLabelText('移除标签 人工智能'));
+      expect(view.queryByLabelText('移除标签 人工智能')).toBeNull();
+      expect(view.getByLabelText('移除作者 山月')).toBeTruthy();
+      await fireEvent.press(view.getByTestId('search-filter-close'));
+      expect(view.getByLabelText('打开搜索筛选，当前人工智能 · 山月')).toBeTruthy();
+    }));
+
+  it('applies every linux.do advanced filter exposed by the original site', async () =>
+    withPickerFakeTimers(async () => {
+      const onSearchFilterApply = jest.fn<(source: Source, filter: SourceSearchFilter) => void>();
+      const view = await renderSearchScreen({
+        searchSource: 'linuxdo',
+        query: '',
+        submittedQuery: '',
+        onSearchFilterApply,
+        filter: {
+          onSearchDiscourseTags: jest.fn(async () => [
+            { name: '人工智能', topicCount: 12 },
+            { name: '快问快答', topicCount: 3 }
+          ])
+        }
+      });
+
+      await pressLabels(view, '打开搜索筛选，当前默认', '选择标签');
+      await waitFor(() => expect(view.getByLabelText('标签 人工智能')).toBeTruthy());
+      await fireEvent.press(view.getByLabelText('标签 人工智能'));
+      await waitFor(() => expect(view.getByLabelText('标签 快问快答')).toBeTruthy());
+      await fireEvent.press(view.getByLabelText('标签 快问快答'));
+      await fireEvent.press(view.getByRole('button', { name: '确认标签' }));
+      await pressLabels(view, '匹配全部标签', '展开更多筛选', '选择回访范围', '我读过', '我赞过');
+      await fireEvent.press(view.getByRole('button', { name: '确认回访范围' }));
+      await fireEvent.press(view.getByLabelText('选择话题状态'));
+      await fireEvent.press(view.getByText('已解决'));
+      await fireEvent.press(view.getByLabelText('设置精确日期'));
+      await fireEvent.press(view.getByText('之前'));
+      await pressLabels(view, '选择精确日期', '确认日期 2026-07-01');
+      await fireEvent.press(view.getByRole('button', { name: '完成' }));
+      await fireEvent.press(view.getByLabelText('设置帖子数范围'));
+      await fireEvent.changeText(view.getByLabelText('帖子数最小值'), '2');
+      await fireEvent.changeText(view.getByLabelText('帖子数最大值'), '20');
+      await fireEvent.press(view.getByRole('button', { name: '确认范围' }));
+      await fireEvent.press(view.getByLabelText('设置浏览量范围'));
+      await fireEvent.changeText(view.getByLabelText('浏览量最小值'), '100');
+      await fireEvent.changeText(view.getByLabelText('浏览量最大值'), '1000');
+      await fireEvent.press(view.getByRole('button', { name: '确认范围' }));
+      await fireEvent.press(view.getByLabelText('有专家回应'));
+      await fireEvent.press(view.getByText('确认筛选'));
+
+      expect(onSearchFilterApply).toHaveBeenCalledWith(
+        'linuxdo',
         expect.objectContaining({
-          categoryId: '4',
-          query: ''
+          tags: ['人工智能', '快问快答'],
+          tagMatch: 'all',
+          visited: ['seen', 'likes'],
+          status: 'solved',
+          dateRelation: 'before',
+          date: '2026-07-01',
+          timeRange: 'all',
+          minPosts: 2,
+          maxPosts: 20,
+          minViews: 100,
+          maxViews: 1000,
+          expertResponse: true
         })
-      )
-    );
-
-    expect(view.queryByLabelText('标签 旧分类候选')).toBeNull();
-    await act(async () => {
-      categoryResponse.resolve([{ name: '新分类候选' }]);
-      await categoryResponse.promise;
-    });
-    await waitFor(() => expect(view.getByLabelText('标签 新分类候选')).toBeTruthy());
-  });
-
-  it('selects a hierarchical linux.do category and author from searchable candidates', async () => {
-    const view = await render(<SearchFilterHarness initialSource="linuxdo" />);
-
-    await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-    expect(view.queryByPlaceholderText('linux.do 用户名')).toBeNull();
-    await fireEvent.press(view.getByLabelText('选择分类'));
-    await fireEvent.changeText(view.getByLabelText('搜索分类'), '开发');
-    await fireEvent.press(view.getByLabelText('分类 技术 / 开发调优'));
-    expect(view.getByLabelText('选择分类').props.accessibilityValue.text).toBe('开发调优');
-    const categoryRow = within(view.getByLabelText('选择分类'));
-    expect(categoryRow.getByText('分类')).toBeTruthy();
-    expect(categoryRow.getByText('开发调优')).toBeTruthy();
-    await fireEvent.press(view.getByLabelText('展开更多筛选'));
-    await fireEvent.press(view.getByLabelText('选择作者'));
-    await fireEvent.changeText(view.getByLabelText('搜索作者'), 'ali');
-    await waitFor(() => expect(view.getByLabelText('用户 山月')).toBeTruthy());
-    await fireEvent.press(view.getByLabelText('用户 山月'));
-    expect(view.getByLabelText('选择作者').props.accessibilityValue.text).toBe('山月');
-    await fireEvent.press(view.getByText('确认筛选'));
-
-    expect(view.getByLabelText('打开搜索筛选，当前开发调优 · 山月')).toBeTruthy();
-  });
-
-  it('keeps selected linux.do candidates through pagination and Topic return', async () => {
-    const { view, navigation, searchTopics } = await renderSearchJourney('linuxdo');
-
-    await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-    await fireEvent.press(view.getByLabelText('选择标签'));
-    await waitFor(() => expect(view.getByLabelText('标签 人工智能')).toBeTruthy());
-    await fireEvent.press(view.getByLabelText('标签 人工智能'));
-    await fireEvent.press(view.getByRole('button', { name: '确认标签' }));
-    await fireEvent.press(view.getByLabelText('展开更多筛选'));
-    await fireEvent.press(view.getByLabelText('选择作者'));
-    await fireEvent.changeText(view.getByLabelText('搜索作者'), 'alice');
-    await waitFor(() => expect(view.getByLabelText('用户 山月')).toBeTruthy());
-    await fireEvent.press(view.getByLabelText('用户 山月'));
-    await fireEvent.press(view.getByText('确认筛选'));
-    await fireEvent.changeText(view.getByLabelText('搜索关键词'), 'codex');
-    await fireEvent.press(view.getByLabelText('提交搜索'));
-    expect(await view.findByText('linux.do 主题')).toBeVisible();
-    const linuxDoGroup: SearchGroup = {
-      source: 'linuxdo',
-      label: 'linux.do',
-      items: [linuxTopic],
-      hasMore: true,
-      nextPage: 2
-    };
-    await fireEvent(view.getByTestId('search-complete'), 'scrollBeginDrag');
-    const linuxDoSentinel = visibleLoadMore(linuxDoGroup, 2, 2);
-    await fireEvent(view.getByTestId('search-complete'), 'viewableItemsChanged', {
-      viewableItems: [linuxDoSentinel],
-      changed: [linuxDoSentinel]
-    });
-    expect(await view.findByText('第二页主题')).toBeTruthy();
-
-    await fireEvent.press(view.getByText('linux.do 主题'));
-    expect(navigation.getCurrentRoute()).toMatchObject({ name: 'Topic', params: { topic: linuxTopic } });
-    await act(async () => navigation.goBack());
-    expect(navigation.getCurrentRoute()?.name).toBe('Search');
-    const request = {
-      source: 'linuxdo',
-      query: 'codex',
-      filter: { source: 'linuxdo', tags: ['人工智能'], username: 'alice' }
-    };
-    expect(searchTopics.mock.calls.map(([options]) => options)).toMatchObject([
-      { ...request, page: 1 },
-      { ...request, page: 2 }
-    ]);
-    expect(view.getByText('linux.do 主题')).toBeVisible();
-    expect(view.getByText('第二页主题')).toBeVisible();
-    expect(view.getByLabelText('打开搜索筛选，当前人工智能 · 山月')).toBeTruthy();
-    await fireEvent.press(view.getByLabelText('打开搜索筛选，当前人工智能 · 山月'));
-    expect(view.getByLabelText('移除标签 人工智能')).toBeTruthy();
-    expect(view.getByLabelText('移除作者 山月')).toBeTruthy();
-    await fireEvent.press(view.getByLabelText('移除标签 人工智能'));
-    expect(view.queryByLabelText('移除标签 人工智能')).toBeNull();
-    expect(view.getByLabelText('移除作者 山月')).toBeTruthy();
-    await fireEvent.press(view.getByTestId('search-filter-close'));
-    expect(view.getByLabelText('打开搜索筛选，当前人工智能 · 山月')).toBeTruthy();
-  });
-
-  it('applies every linux.do advanced filter exposed by the original site', async () => {
-    const onSearchFilterApply = jest.fn<(source: Source, filter: SourceSearchFilter) => void>();
-    const view = await renderSearchScreen({
-      searchSource: 'linuxdo',
-      query: '',
-      submittedQuery: '',
-      onSearchFilterApply,
-      filter: {
-        onSearchDiscourseTags: jest.fn(async () => [
-          { name: '人工智能', topicCount: 12 },
-          { name: '快问快答', topicCount: 3 }
-        ])
-      }
-    });
-
-    await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-    await fireEvent.press(view.getByLabelText('选择标签'));
-    await waitFor(() => expect(view.getByLabelText('标签 人工智能')).toBeTruthy());
-    await fireEvent.press(view.getByLabelText('标签 人工智能'));
-    await waitFor(() => expect(view.getByLabelText('标签 快问快答')).toBeTruthy());
-    await fireEvent.press(view.getByLabelText('标签 快问快答'));
-    await fireEvent.press(view.getByRole('button', { name: '确认标签' }));
-    await fireEvent.press(view.getByLabelText('匹配全部标签'));
-    await fireEvent.press(view.getByLabelText('展开更多筛选'));
-    await fireEvent.press(view.getByLabelText('选择回访范围'));
-    await fireEvent.press(view.getByLabelText('我读过'));
-    await fireEvent.press(view.getByLabelText('我赞过'));
-    await fireEvent.press(view.getByRole('button', { name: '确认回访范围' }));
-    await fireEvent.press(view.getByLabelText('选择话题状态'));
-    await fireEvent.press(view.getByText('已解决'));
-    await fireEvent.press(view.getByLabelText('设置精确日期'));
-    await fireEvent.press(view.getByText('之前'));
-    await fireEvent.press(view.getByLabelText('选择精确日期'));
-    await fireEvent.press(view.getByLabelText('确认日期 2026-07-01'));
-    await fireEvent.press(view.getByRole('button', { name: '完成' }));
-    await fireEvent.press(view.getByLabelText('设置帖子数范围'));
-    await fireEvent.changeText(view.getByLabelText('帖子数最小值'), '2');
-    await fireEvent.changeText(view.getByLabelText('帖子数最大值'), '20');
-    await fireEvent.press(view.getByRole('button', { name: '确认范围' }));
-    await fireEvent.press(view.getByLabelText('设置浏览量范围'));
-    await fireEvent.changeText(view.getByLabelText('浏览量最小值'), '100');
-    await fireEvent.changeText(view.getByLabelText('浏览量最大值'), '1000');
-    await fireEvent.press(view.getByRole('button', { name: '确认范围' }));
-    await fireEvent.press(view.getByLabelText('有专家回应'));
-    await fireEvent.press(view.getByText('确认筛选'));
-
-    expect(onSearchFilterApply).toHaveBeenCalledWith(
-      'linuxdo',
-      expect.objectContaining({
-        tags: ['人工智能', '快问快答'],
-        tagMatch: 'all',
-        visited: ['seen', 'likes'],
-        status: 'solved',
-        dateRelation: 'before',
-        date: '2026-07-01',
-        timeRange: 'all',
-        minPosts: 2,
-        maxPosts: 20,
-        minViews: 100,
-        maxViews: 1000,
-        expertResponse: true
-      })
-    );
-  });
+      );
+    }));
 
   it('keeps a selected exact date distinct from the unrestricted time option', async () => {
     const view = await render(<SearchFilterHarness initialSource="linuxdo" />);
 
     await fireEvent.press(view.getByTestId('search-filter-trigger'));
-    await fireEvent.press(view.getByLabelText('展开更多筛选'));
-    await fireEvent.press(view.getByLabelText('设置精确日期'));
-    await fireEvent.press(view.getByLabelText('选择精确日期'));
-    await fireEvent.press(view.getByLabelText('确认日期 2026-07-01'));
+    await pressLabels(view, '展开更多筛选', '设置精确日期', '选择精确日期', '确认日期 2026-07-01');
 
     expect(view.getByLabelText('选择精确日期').props.accessibilityValue.text).toBe('2026-07-01');
     await fireEvent.press(view.getByRole('button', { name: '完成' }));
     expect(view.getByLabelText('选择时间范围').props.accessibilityValue.text).toBe('2026-07-01 之后');
     await fireEvent.press(view.getByLabelText('选择时间范围'));
     expect(view.getByRole('radio', { name: '不限时间' }).props.accessibilityState.checked).toBe(false);
-    await fireEvent.press(view.getByLabelText('返回筛选'));
-    await fireEvent.press(view.getByLabelText('清除精确日期'));
-    await fireEvent.press(view.getByLabelText('选择时间范围'));
+    await pressLabels(view, '返回筛选', '清除精确日期', '选择时间范围');
     expect(view.getByRole('radio', { name: '不限时间' }).props.accessibilityState.checked).toBe(true);
   });
 
@@ -3241,8 +3097,7 @@ describe('Search state', () => {
     expect(within(view.getByTestId('search-filter-body-date')).getByRole('alert')).toHaveTextContent('请选择有效日期');
     expect(onSearchFilterApply).not.toHaveBeenCalled();
 
-    await fireEvent.press(view.getByLabelText('选择精确日期'));
-    await fireEvent.press(view.getByLabelText('确认日期 2026-07-01'));
+    await pressLabels(view, '选择精确日期', '确认日期 2026-07-01');
     expect(view.queryByRole('alert')).toBeNull();
     await fireEvent.press(view.getByRole('button', { name: '完成' }));
     await fireEvent.press(view.getByText('确认筛选'));
@@ -3270,8 +3125,7 @@ describe('Search state', () => {
       onToggleLinuxDoAiSearch
     });
 
-    expect(view.getByText('2 条 AI 结果')).toBeTruthy();
-    expect(view.getByText('✦ AI')).toBeTruthy();
+    expectTexts(view, '2 条 AI 结果', '✦ AI');
     expect(view.getByLabelText('AI 搜索').props.accessibilityState).toEqual({ checked: false, disabled: false });
     await fireEvent(view.getByLabelText('AI 搜索'), 'valueChange', true);
     expect(onToggleLinuxDoAiSearch).toHaveBeenCalledTimes(1);
@@ -3308,9 +3162,7 @@ describe('Search state', () => {
     await fireEvent.press(view.getByText('相关'));
     await fireEvent.press(view.getByLabelText('选择时间范围'));
     await fireEvent.press(view.getByText('30天'));
-    await fireEvent.press(view.getByLabelText('选择节点'));
-    await fireEvent.press(view.getByLabelText('节点 问与答'));
-    await fireEvent.press(view.getByLabelText('展开 V2EX 更多筛选'));
+    await pressLabels(view, '选择节点', '节点 问与答', '展开 V2EX 更多筛选');
     await fireEvent.changeText(view.getByLabelText('作者'), 'alice');
     await fireEvent.press(view.getByRole('radio', { name: '全部' }));
     await fireEvent.press(view.getByText('确认筛选'));
@@ -3406,16 +3258,11 @@ describe('Search state', () => {
     const view = await render(<SearchFilterHarness initialSource="linuxdo" />);
 
     await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-    expect(view.getByText('排序')).toBeTruthy();
-    expect(view.getByText('时间')).toBeTruthy();
-    expect(view.getByText('搜索范围')).toBeTruthy();
-    expect(view.getByText('分类')).toBeTruthy();
-    expect(view.getByText('标签')).toBeTruthy();
+    expectTexts(view, '排序', '时间', '搜索范围', '分类', '标签');
     expect(view.queryByText('话题状态')).toBeNull();
     expect(view.queryByLabelText('选择作者')).toBeNull();
 
-    await fireEvent.press(view.getByLabelText('展开更多筛选'));
-    await fireEvent.press(view.getByLabelText('选择话题状态'));
+    await pressLabels(view, '展开更多筛选', '选择话题状态');
     await fireEvent.press(view.getByText('已解决'));
     await fireEvent.press(view.getByLabelText('收起更多筛选，已设置'));
     expect(view.queryByText('话题状态')).toBeNull();
@@ -3437,13 +3284,11 @@ describe('Search state', () => {
     expect(view.getByLabelText('打开搜索筛选，当前默认')).toBeTruthy();
 
     await fireEvent.press(view.getByLabelText('打开搜索筛选，当前默认'));
-    await fireEvent.press(view.getByText('标题'));
-    await fireEvent.press(view.getByText('确认筛选'));
+    await pressTexts(view, '标题', '确认筛选');
     expect(view.getByLabelText('打开搜索筛选，当前标题')).toBeTruthy();
 
     await fireEvent.press(view.getByLabelText('打开搜索筛选，当前标题'));
-    await fireEvent.press(view.getByText('重置'));
-    await fireEvent.press(view.getByText('确认筛选'));
+    await pressTexts(view, '重置', '确认筛选');
     expect(view.getByLabelText('打开搜索筛选，当前默认')).toBeTruthy();
   });
 });

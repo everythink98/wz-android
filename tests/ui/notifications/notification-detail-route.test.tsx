@@ -1,6 +1,7 @@
 import { jsonTextResponse } from '../../helpers/jsonResponse';
 import './mockMessageReplySheet';
 import {
+  notificationGateway,
   mockListNavigationProps,
   mockDetailNavigationProps,
   mockHistoricalHtmlRender,
@@ -16,7 +17,11 @@ import {
 } from './notificationRouteFixture';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { NodeSeekNotificationSearchIncomplete } from '@/domain/forum/replySearchContinuation';
-import { projectTestAccountSessions } from '../../helpers/accountSessions';
+import {
+  createLoggedInSession,
+  projectTestAccountSessions,
+  createSiteSessionStates
+} from '../../helpers/accountSessions';
 import { describe, expect, it, jest } from '@jest/globals';
 import React from 'react';
 import { createNavigationContainerRef, NavigationContainer, StackActions } from '@react-navigation/native';
@@ -40,7 +45,6 @@ import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { notificationSources } from '@/domain/forum/sourceCatalog';
-import { createSiteSessionStates } from '@/domain/session/siteSessionState';
 import { NotificationDetailRoute } from '@/features/notifications/NotificationDetailRoute';
 import { NotificationsRoute } from '@/features/notifications/NotificationRoute';
 import {
@@ -55,8 +59,11 @@ import type { NotificationAdapter, NotificationAdapterAccess } from '@/sources/n
 import { createNotificationGateway } from '@/sources/notificationGateway';
 import { notificationAdapters } from '@/sources/notificationAdapters';
 import { QueryTestWrapper } from '../QueryTestWrapper';
-import { act, fireEvent, render, waitFor, within } from '../render';
-import { actResolveAndWait } from '../../helpers/actAndWait';
+import { pressLabels, pressTexts, act, fireEvent, render, waitFor, within } from '../render';
+import { actStart, actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
+import { privateConversationMessage, completeNotificationPage } from '../../helpers/notificationFixtures';
+import { expectCalledOnce, expectNoCalls, expectNoLabels, expectNoTexts, expectTexts } from '../checks';
+import { createTestTopic, testForumUser } from '../../helpers/topicFixtures';
 
 type NotificationGateway = NotificationRouteRuntimeValue['gateway'];
 
@@ -81,7 +88,7 @@ describe('notification detail route', () => {
     }));
     const markRead = jest.fn(async () => ({ confirmed: true }));
     const runtime = {
-      ...routeRuntime({ loadDetail, markRead } as unknown as NotificationGateway),
+      ...routeRuntime(notificationGateway({ loadDetail, markRead })),
       activeSources: ['linuxdo' as const],
       identityKeys: { linuxdo: 'linuxdo:7' }
     };
@@ -132,12 +139,14 @@ describe('notification detail route', () => {
           return { confirmed: true };
         });
       const runtime = {
-        ...routeRuntime({
-          loadDetail,
-          loadEarlierMessages,
-          markRead,
-          replyToConversation
-        } as unknown as NotificationGateway),
+        ...routeRuntime(
+          notificationGateway({
+            loadDetail,
+            loadEarlierMessages,
+            markRead,
+            replyToConversation
+          })
+        ),
         activeSources: ['linuxdo' as const],
         identityKeys: { linuxdo: 'linuxdo:7' }
       };
@@ -203,7 +212,7 @@ describe('notification detail route', () => {
     const loadDetail = jest.fn(() => notificationAdapters.linuxdo.loadDetail(item, access));
     const markRead = jest.fn(async () => ({ confirmed: false }));
     const runtime: NotificationRouteRuntimeValue = {
-      ...routeRuntime({ loadDetail, markRead } as unknown as NotificationGateway),
+      ...routeRuntime(notificationGateway({ loadDetail, markRead })),
       activeSources: ['linuxdo'],
       identityKeys: { linuxdo: access.identityKey },
       identitySignature: access.identityKey
@@ -212,11 +221,9 @@ describe('notification detail route', () => {
     const view = await render(linuxDoDetailTree(runtime, item, navigation), { wrapper: QueryTestWrapper });
 
     await view.findByText('讨论串摘要');
-    expect(view.getByText('发来讨论串消息')).toBeTruthy();
-    expect(view.getByText('此通知仅显示摘要。请前往原站查看讨论串或回复。')).toBeTruthy();
+    expectTexts(view, '发来讨论串消息', '此通知仅显示摘要。请前往原站查看讨论串或回复。');
     expect(view.queryByTestId('notification-reply-dock')).toBeNull();
-    expect(view.queryByLabelText('加载更早消息')).toBeNull();
-    expect(view.queryByLabelText('加载更新消息')).toBeNull();
+    expectNoLabels(view, '加载更早消息', '加载更新消息');
     expect(mockDetailNavigationProps.onRetryMark).toBeUndefined();
     expect(markRead).not.toHaveBeenCalled();
     expect(fetcher).toHaveBeenCalledTimes(1);
@@ -224,7 +231,7 @@ describe('notification detail route', () => {
 
   it('records stationary visible floors once and continues after a partial private read', async () => {
     jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
-    appQueryClient.clear();
+
     focusManager.setFocused(true);
     const item: ForumNotification = {
       ...notification,
@@ -286,24 +293,26 @@ describe('notification detail route', () => {
   it.each(['list', 'topic', 'actor'] as const)(
     'ignores captured %s navigation after leaving the notification route and permits returning',
     async (source) => {
-      appQueryClient.clear();
       const item = { ...notification, id: 'first', unread: false, actor: { id: '9', name: 'actor' } };
-      const topic: Topic = {
-        source: 'nodeseek',
-        id: '42',
+      const topic: Topic = createTestTopic('nodeseek', '42', {
         title: 'Linked topic',
         author: 'actor',
-        createdAt: '2026-10-24T00:00:00Z',
-        url: 'https://www.nodeseek.com/post-42-1'
-      };
-      const gateway = {
+        createdAt: '2026-10-24T00:00:00Z'
+      });
+      const gateway = notificationGateway({
         getCategories: jest.fn(async () => []),
-        listAllPage: jest.fn(async () => ({ items: [item], errors: {}, nextCursors: {}, hasMore: false })),
+        listAllPage: jest.fn(async () => ({
+          qualities: {},
+          items: [item],
+          errors: {},
+          nextCursors: {},
+          hasMore: false
+        })),
         loadDetail: jest.fn(async () => ({ notification: item, title: 'Loaded detail', contentText: 'body', topic })),
         markRead: jest.fn(async () => ({ confirmed: true }))
-      } as unknown as NotificationGateway;
+      });
       const navigation = createNavigationContainerRef<FocusTestStackParamList>();
-      const view = await render(
+      await render(
         <NotificationRouteRuntimeProvider value={routeRuntime(gateway)}>
           <NavigationContainer ref={navigation}>
             <FocusTestStack.Navigator initialRouteName={source === 'list' ? 'notifications' : 'NotificationDetail'}>
@@ -327,51 +336,45 @@ describe('notification detail route', () => {
         </NotificationRouteRuntimeProvider>,
         { wrapper: QueryTestWrapper }
       );
-      try {
-        await waitFor(() =>
-          expect(source === 'list' ? mockListNavigationProps.items : mockDetailNavigationProps.detail).toBeTruthy()
-        );
-        const list = mockListNavigationProps;
-        const detail = mockDetailNavigationProps;
-        const open = (id: string) =>
+      await waitFor(() =>
+        expect(source === 'list' ? mockListNavigationProps.items : mockDetailNavigationProps.detail).toBeTruthy()
+      );
+      const list = mockListNavigationProps;
+      const detail = mockDetailNavigationProps;
+      const open = (id: string) =>
+        source === 'list'
+          ? list.onItemPress({ ...item, id })
+          : source === 'topic'
+            ? detail.onOpenTopic({ ...topic, id })
+            : detail.onOpenActor?.({
+                source: 'nodeseek',
+                id,
+                username: `actor${id}`,
+                url: `https://www.nodeseek.com/space/${id}`
+              });
+      await act(() => {
+        open('42');
+        open('43');
+        open('44');
+      });
+      expect(navigation.getRootState()?.routes).toHaveLength(2);
+      expect(navigation.getCurrentRoute()?.params).toEqual(
+        expect.objectContaining(
           source === 'list'
-            ? list.onItemPress({ ...item, id })
+            ? { notification: expect.objectContaining({ id: '42' }) }
             : source === 'topic'
-              ? detail.onOpenTopic({ ...topic, id })
-              : detail.onOpenActor?.({
-                  source: 'nodeseek',
-                  id,
-                  username: `actor${id}`,
-                  url: `https://www.nodeseek.com/space/${id}`
-                });
-        await act(() => {
-          open('42');
-          open('43');
-          open('44');
-        });
-        expect(navigation.getRootState()?.routes).toHaveLength(2);
-        expect(navigation.getCurrentRoute()?.params).toEqual(
-          expect.objectContaining(
-            source === 'list'
-              ? { notification: expect.objectContaining({ id: '42' }) }
-              : source === 'topic'
-                ? { topic: expect.objectContaining({ id: '42' }) }
-                : { user: expect.objectContaining({ id: '42' }) }
-          )
-        );
-        await act(() => navigation.goBack());
-        await act(() => open('43'));
-        expect(navigation.getRootState()?.routes).toHaveLength(2);
-      } finally {
-        await view.unmount();
-        appQueryClient.clear();
-      }
+              ? { topic: expect.objectContaining({ id: '42' }) }
+              : { user: expect.objectContaining({ id: '42' }) }
+        )
+      );
+      await act(() => navigation.goBack());
+      await act(() => open('43'));
+      expect(navigation.getRootState()?.routes).toHaveLength(2);
     }
   );
   it.each(['current', 'blur', 'background'] as const)(
     'handles a pending detail account check after %s without opening an obsolete login intent',
     async (change) => {
-      appQueryClient.clear();
       const item: ForumNotification = {
         ...notification,
         source: 'linuxdo',
@@ -412,8 +415,7 @@ describe('notification detail route', () => {
       const view = await render(tree(), { wrapper: QueryTestWrapper });
       try {
         await waitFor(() => expect(view.getByText('重试')).toBeTruthy());
-        await fireEvent.press(view.getByText('重试'));
-        await fireEvent.press(view.getByText('重试'));
+        await pressTexts(view, '重试', '重试');
         expect(runtime.reconcileAccountStatus).toHaveBeenCalledTimes(1);
         if (change === 'blur') await act(async () => navigation.navigate('Other'));
         if (change === 'background') await act(async () => focusManager.setFocused(false));
@@ -425,9 +427,9 @@ describe('notification detail route', () => {
         };
         // Commit the anonymous epoch before the pending controller returns its result.
         await view.rerender(tree());
-        await act(async () => {
-          accountCheck.resolve({ status: 'anonymous', session: createSiteSessionStates().linuxdo });
-          await accountCheck.promise;
+        await actResolveAndWait(accountCheck, () => accountCheck.promise, {
+          status: 'anonymous',
+          session: createSiteSessionStates().linuxdo
         });
         if (change === 'current') {
           await waitFor(() => expect(runtime.openAccountSurface).toHaveBeenCalledTimes(1));
@@ -596,7 +598,6 @@ describe('notification detail route', () => {
   it.each(['list', 'detail'] as const)(
     'aborts the NodeSeek notification %s recovery when its verification attempt closes',
     async (flow) => {
-      appQueryClient.clear();
       const item = { ...notification, unread: false, title: 'NodeSeek 验证后消息' };
       const release = Promise.withResolvers<void>();
       let recovery: ReadRecovery | undefined;
@@ -614,7 +615,7 @@ describe('notification detail route', () => {
             ...notificationAdapters.nodeseek,
             listPage: async (options) => {
               await read(options);
-              return { items: [item], cursor: null, hasMore: false, quality: 'complete' };
+              return completeNotificationPage([item]);
             },
             loadDetail: async (_item, options) => {
               await read(options);
@@ -666,10 +667,7 @@ describe('notification detail route', () => {
         expect(recovery).toBeDefined();
         const controller = new AbortController();
         challenged = false;
-        let running!: ReturnType<ReadRecovery['resume']>;
-        await act(async () => {
-          running = recovery!.resume(controller.signal);
-        });
+        const { pending: running } = await actStart(() => recovery!.resume(controller.signal));
         await waitFor(() => expect(requestSignal).toBeDefined());
         await act(async () => {
           controller.abort();
@@ -695,16 +693,13 @@ describe('notification detail route', () => {
     let malformedCursor: 'repeat' | 'empty-advance' | undefined;
     let runtime: NotificationRouteRuntimeValue;
     const requests: { url: URL; method: string; signal?: AbortSignal | null }[] = [];
-    const item: ForumNotification = {
+    const item: ForumNotification = privateConversationMessage('201', {
       source: 'linuxdo',
       id: 'pm:201',
-      kind: 'private-message',
       actor: { id: 'bob', name: 'Bob' },
       title: '长私信',
-      createdAt: null,
-      unread: false,
-      target: { type: 'private-conversation', conversationId: '201' }
-    };
+      unread: false
+    });
     const fetcher: Fetcher = async (input, init) => {
       const url = new URL(input);
       requests.push({ url, method: init?.method || 'GET', signal: init?.signal });
@@ -788,8 +783,8 @@ describe('notification detail route', () => {
         return { received: received.promise, release: delivery.resolve };
       },
       async refresh() {
-        await act(async () => {
-          await appQueryClient.refetchQueries({
+        await actAndWait(() =>
+          appQueryClient.refetchQueries({
             queryKey: forumQueryKeys.notificationDetail({
               source: 'linuxdo',
               identityKey: 'linuxdo:7',
@@ -797,8 +792,8 @@ describe('notification detail route', () => {
               sessionEpoch: 0
             }),
             exact: true
-          });
-        });
+          })
+        );
       },
       updateRuntime(changes: Partial<NotificationRouteRuntimeValue>) {
         runtime = { ...runtime, ...changes };
@@ -1033,14 +1028,8 @@ describe('notification detail route', () => {
             });
           }
         };
-        if (change === 'blur')
-          await act(async () => {
-            owner.navigation.navigate('Other');
-          });
-        if (change === 'background')
-          await act(async () => {
-            focusManager.setFocused(false);
-          });
+        if (change === 'blur') await act(async () => owner.navigation.navigate('Other'));
+        if (change === 'background') await act(async () => focusManager.setFocused(false));
         if (change === 'account')
           await owner.updateRuntime({ identityKeys: { linuxdo: 'linuxdo:8' }, identitySignature: 'linuxdo:8' });
         if (change === 'epoch')
@@ -1049,14 +1038,8 @@ describe('notification detail route', () => {
         expect(owner.loadEarlier.mock.calls[1][3]?.aborted).toBe(true);
         if (timing === 'pending HTTP') expect(owner.requests[requestIndex]?.signal?.aborted).toBe(true);
         if (change === 'blur' || change === 'access') owner.setSize(66);
-        if (change === 'blur')
-          await act(async () => {
-            owner.navigation.goBack();
-          });
-        if (change === 'background')
-          await act(async () => {
-            focusManager.setFocused(true);
-          });
+        if (change === 'blur') await act(async () => owner.navigation.goBack());
+        if (change === 'background') await act(async () => focusManager.setFocused(true));
         if (change === 'access') await owner.updateRuntime({ activeSources: ['linuxdo'] });
         expect(owner.view.queryByText('历史消息 1')).toBeNull();
         if (change === 'blur' || change === 'background' || change === 'access') {
@@ -1279,9 +1262,7 @@ describe('notification detail route', () => {
     await fireEvent.press(owner.view.getByLabelText('我已知晓此更新内容'));
     await waitFor(() => expect(owner.writes).toHaveLength(1));
     expect(owner.view.getByText('尚未确认阅读当前版本')).toBeTruthy();
-    await act(async () => {
-      write.resolve();
-    });
+    await act(async () => write.resolve());
     await waitFor(() => expect(owner.view.getByText('已确认阅读当前版本')).toBeTruthy());
     expect(owner.loadDetail).toHaveBeenCalledTimes(2);
     expect(owner.view.queryByText('原站尚未明确确认操作结果，请刷新公告核对')).toBeNull();
@@ -1328,9 +1309,7 @@ describe('notification detail route', () => {
       await fireEvent.press(owner.view.getByLabelText('等我再仔细阅读一番'));
       const confirm = alert.mock.calls.at(-1)?.[2]?.find((button) => button.text === '撤销确认')?.onPress;
       expect(confirm).toBeDefined();
-      await act(async () => {
-        owner.navigation.navigate('Other');
-      });
+      await act(async () => owner.navigation.navigate('Other'));
       await act(async () => {
         confirm?.();
       });
@@ -1363,9 +1342,9 @@ describe('notification detail route', () => {
     cleanupContentSourceQueries(appQueryClient, enabled, disabled);
     cleanupContentSourceQueries(appQueryClient, disabled, enabled);
     owner.loadDetail.mockResolvedValueOnce(detail);
-    await act(async () => {
-      owner.navigation.navigate('NotificationDetail', { notification: detail.notification, identityKey: 'linuxdo:7' });
-    });
+    await act(async () =>
+      owner.navigation.navigate('NotificationDetail', { notification: detail.notification, identityKey: 'linuxdo:7' })
+    );
     try {
       await waitFor(() => expect(owner.view.getByLabelText('我已知晓此更新内容')).toBeTruthy());
       const action = owner.view.getByLabelText('我已知晓此更新内容');
@@ -1374,15 +1353,11 @@ describe('notification detail route', () => {
       expect(action.props.accessibilityState.disabled).toBe(true);
       expect(owner.view.getByText('阅读确认已提交，正在核对原站状态。')).toBeTruthy();
     } finally {
-      await act(async () => {
-        firstRead.resolve();
-      });
+      await act(async () => firstRead.resolve());
     }
 
     expect(owner.view.getByLabelText('我已知晓此更新内容').props.accessibilityState.disabled).toBe(true);
-    await act(async () => {
-      await appQueryClient.refetchQueries({ queryKey: owner.queryKey, exact: true });
-    });
+    await actAndWait(() => appQueryClient.refetchQueries({ queryKey: owner.queryKey, exact: true }));
     await waitFor(() => expect(owner.view.getByText('已确认阅读当前版本')).toBeTruthy());
     expect(owner.writes).toHaveLength(1);
   });
@@ -1503,9 +1478,7 @@ describe('notification detail route', () => {
       await waitFor(() => expect(owner.writes).toHaveLength(1));
       expect(owner.writes[0]).toMatchObject({ path: '/policy/unaccept', body: 'post_id=77' });
       expect(owner.view.getByText('已确认阅读当前版本')).toBeTruthy();
-      await act(async () => {
-        write.resolve();
-      });
+      await act(async () => write.resolve());
       await waitFor(() => expect(owner.view.getByText('已撤销阅读确认')).toBeTruthy());
       expect(owner.writes).toHaveLength(1);
       expect(owner.view.getByLabelText('我已知晓此更新内容')).toBeTruthy();
@@ -1561,9 +1534,7 @@ describe('notification detail route', () => {
         thirdConfirm?.();
       });
       await waitFor(() => expect(owner.writes).toHaveLength(1));
-      await act(async () => {
-        write.resolve();
-      });
+      await act(async () => write.resolve());
       await waitFor(() => expect(owner.view.getByText('已撤销阅读确认')).toBeTruthy());
       expect(owner.writes).toHaveLength(1);
     } finally {
@@ -1583,24 +1554,17 @@ describe('notification detail route', () => {
         await fireEvent.press(owner.view.getByLabelText('我已知晓此更新内容'));
         await waitFor(() => expect(owner.writes).toHaveLength(1));
         const reads = owner.loadDetail.mock.calls.length;
-        if (change === 'background')
-          await act(async () => {
-            focusManager.setFocused(false);
-          });
+        if (change === 'background') await act(async () => focusManager.setFocused(false));
         else await owner.updateRuntime({ identityKeys: { linuxdo: 'linuxdo:8' }, identitySignature: 'linuxdo:8' });
         expect(owner.writes[0]?.signal?.aborted).toBe(true);
-        await act(async () => {
-          write.resolve();
-        });
+        await act(async () => write.resolve());
         expect(owner.loadDetail).toHaveBeenCalledTimes(reads);
         expect(appQueryClient.getQueryData<{ policy: DiscoursePostPolicy }>(owner.queryKey)?.policy.accepted).toBe(
           false
         );
         expect(owner.view.queryByText('已确认阅读当前版本')).toBeNull();
         if (change === 'background') {
-          await act(async () => {
-            focusManager.setFocused(true);
-          });
+          await act(async () => focusManager.setFocused(true));
           await waitFor(() => expect(owner.view.getByText('已确认阅读当前版本')).toBeTruthy());
         } else {
           expect(owner.view.getByText('账号状态已变化，请返回消息列表重新打开。')).toBeTruthy();
@@ -1629,22 +1593,19 @@ describe('notification detail route', () => {
     let nextReadBody: { promise: Promise<string>; started: () => void } | undefined;
     let failNextRead = false;
     let runtime: NotificationRouteRuntimeValue;
-    const item: ForumNotification = {
+    const item: ForumNotification = privateConversationMessage('9', {
       source: 'nodeseek',
       id: 'conversation:9',
-      kind: 'private-message',
       actor: { id: '9', name: '张三' },
       title: '张三',
-      createdAt: null,
-      unread: false,
-      target: { type: 'private-conversation', conversationId: '9' }
-    };
+      unread: false
+    });
     const fetcher = jest.fn(async (url: string, init?: RequestInit) => {
       const path = new URL(url).pathname;
       if (path === '/api/notification/message/with/9') {
         if (failNextRead) {
           failNextRead = false;
-          return new Response(JSON.stringify({ success: false, message: '会话暂不可用' }), { status: 503 });
+          return jsonTextResponse({ success: false, message: '会话暂不可用' }, { status: 503 });
         }
         const response = jsonTextResponse({ msgArray: rows });
         const delayed = nextReadBody;
@@ -2099,7 +2060,6 @@ describe('notification detail route', () => {
   it.each(['nodeseek', 'all'] as const)(
     'keeps partial %s messages and same-account cached rows on invalid retries',
     async (source) => {
-      appQueryClient.clear();
       let page: NotificationPage = {
         quality: 'complete',
         items: [notification],
@@ -2108,7 +2068,7 @@ describe('notification detail route', () => {
         historyNotice: '仅提供近期消息'
       };
       const readPage = jest.fn(async () => page);
-      const gateway = {
+      const gateway = notificationGateway({
         getCategories: jest.fn(async () => [{ id: 'all', label: '全部' }]),
         listPage: readPage,
         listAllPage: jest.fn(async () => {
@@ -2122,7 +2082,7 @@ describe('notification detail route', () => {
             hasMore: false
           };
         })
-      } as unknown as NotificationGateway;
+      });
       const runtime = routeRuntime(gateway);
       const tree = (value = runtime) => (
         <NotificationRouteRuntimeProvider value={value}>
@@ -2146,7 +2106,7 @@ describe('notification detail route', () => {
       await waitFor(() => expect(view.getByText(/消息内容无法解析，请重试/)).toBeTruthy());
       expect(view.getByText('部分有效消息')).toBeTruthy();
       if (source !== 'all') expect(view.getByText('仅提供近期消息')).toBeTruthy();
-      page = { quality: 'complete', items: [{ ...notification, title: '恢复后的消息' }], cursor: null, hasMore: false };
+      page = completeNotificationPage([{ ...notification, title: '恢复后的消息' }]);
       await fireEvent.press(view.getByRole('button', { name: '重试 NodeSeek' }));
       await waitFor(() => expect(view.getByText('恢复后的消息')).toBeTruthy());
       expect(view.queryByRole('button', { name: '重试 NodeSeek' })).toBeNull();
@@ -2164,12 +2124,10 @@ describe('notification detail route', () => {
           identitySignature: 'nodeseek:another-account'
         })
       );
-      expect(view.queryByText('恢复后的消息')).toBeNull();
-      expect(view.queryByText('部分有效消息')).toBeNull();
+      expectNoTexts(view, '恢复后的消息', '部分有效消息');
       await act(async () => newAccountRead.resolve(page));
       await waitFor(() => expect(view.getByText(/消息内容无法解析，请重试/)).toBeTruthy());
-      expect(view.queryByText('恢复后的消息')).toBeNull();
-      expect(view.queryByText('部分有效消息')).toBeNull();
+      expectNoTexts(view, '恢复后的消息', '部分有效消息');
     }
   );
 
@@ -2178,7 +2136,7 @@ describe('notification detail route', () => {
     appQueryClient.clear();
     const detail = { notification, title: 'Read lifecycle', contentText: 'detail' };
     const loadDetail = jest.fn(async () => ({ ...detail }));
-    const gateway = { loadDetail, markRead } as unknown as NotificationGateway;
+    const gateway = notificationGateway({ loadDetail, markRead });
     const runtime = routeRuntime(gateway);
     const navigation = createNavigationContainerRef<FocusTestStackParamList>();
     const tree = (value: NotificationRouteRuntimeValue) => (
@@ -2222,18 +2180,16 @@ describe('notification detail route', () => {
         .mockResolvedValue({ confirmed: true });
       const { runtime, updateRuntime } = await renderReadLifecycle(markRead);
       await waitFor(() => expect(markRead).toHaveBeenCalledTimes(1));
-      await act(async () => {
-        await updateRuntime(
+      await actAndWait(() =>
+        updateRuntime(
           change === 'identity-pending'
             ? { ...runtime, identityKeys: {}, activeSources: [] }
             : { ...runtime, enabledNotificationSources: [], activeSources: [] }
-        );
-      });
+        )
+      );
       expect(markRead.mock.calls[0][3]!.aborted).toBe(true);
       await waitFor(() => expect(runtime.refreshSnapshots).toHaveBeenCalledTimes(1));
-      await act(async () => {
-        await updateRuntime(runtime);
-      });
+      await actAndWait(() => updateRuntime(runtime));
       await waitFor(() => expect(markRead).toHaveBeenCalledTimes(2));
       await waitFor(() => expect(runtime.refreshSnapshots).toHaveBeenCalledTimes(2));
     }
@@ -2284,38 +2240,34 @@ describe('notification detail route', () => {
       markRead.mockReturnValueOnce(pending.promise);
       const { view, loadDetail } = await renderReadLifecycle(markRead);
       await waitFor(() => expect(view.getByLabelText('重试已读状态')).toBeTruthy());
-      await act(async () => {
-        await appQueryClient.invalidateQueries({
+      await actAndWait(() =>
+        appQueryClient.invalidateQueries({
           queryKey: forumQueryKeys.notificationDetail({
             source: notification.source,
             identityKey: 'nodeseek:new-account',
             notificationId: notification.id,
             sessionEpoch: 0
           })
-        });
-      });
+        })
+      );
       expect(markRead).toHaveBeenCalledTimes(1);
       const before = loadDetail.mock.calls.length;
-      await fireEvent.press(view.getByLabelText('重试已读状态'));
-      await fireEvent.press(view.getByLabelText('重试已读状态'));
+      await pressLabels(view, '重试已读状态', '重试已读状态');
       await waitFor(() => expect(markRead).toHaveBeenCalledTimes(2));
       expect(loadDetail).toHaveBeenCalledTimes(before + 1);
       const signal = markRead.mock.calls[1][3]!;
-      await act(async () => {
-        await appQueryClient.invalidateQueries({
+      await actAndWait(() =>
+        appQueryClient.invalidateQueries({
           queryKey: forumQueryKeys.notificationDetail({
             source: notification.source,
             identityKey: 'nodeseek:new-account',
             notificationId: notification.id,
             sessionEpoch: 0
           })
-        });
-      });
+        })
+      );
       expect(signal.aborted).toBe(false);
-      await act(async () => {
-        pending.resolve({ confirmed: true });
-        await pending.promise;
-      });
+      await actResolveAndWait(pending, () => pending.promise, { confirmed: true });
       await waitFor(() => expect(view.queryByLabelText('重试已读状态')).toBeNull());
       expect(markRead).toHaveBeenCalledTimes(2);
     }
@@ -2334,14 +2286,8 @@ describe('notification detail route', () => {
     await act(async () => navigation.goBack());
     await waitFor(() => expect(markRead).toHaveBeenCalledTimes(2));
     jest.mocked(runtime.refreshSnapshots).mockRejectedValue(new Error('snapshot offline'));
-    await act(async () => {
-      current.resolve({ confirmed: true });
-      await current.promise;
-    });
-    await act(async () => {
-      old.resolve({ confirmed: false, message: 'old failure' });
-      await old.promise;
-    });
+    await actResolveAndWait(current, () => current.promise, { confirmed: true });
+    await actResolveAndWait(old, () => old.promise, { confirmed: false, message: 'old failure' });
     expect(view.queryByText('old failure')).toBeNull();
     expect(view.queryByLabelText('重试已读状态')).toBeNull();
     await act(async () => navigation.navigate('Other'));
@@ -2350,7 +2296,7 @@ describe('notification detail route', () => {
   });
   it('reconciles a written NodeSeek receipt without restarting the first linux.do unread GET', async () => {
     jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
-    appQueryClient.clear();
+
     let persisted: string | null = null;
     jest.mocked(AsyncStorage.getItem).mockImplementation(async () => persisted);
     jest.mocked(AsyncStorage.setItem).mockImplementation(async (_key, value) => {
@@ -2382,20 +2328,12 @@ describe('notification detail route', () => {
     });
     const sessions = projectTestAccountSessions(
       createSiteSessionStates({
-        nodeseek: {
-          site: 'nodeseek',
-          status: 'logged-in',
-          cookieSummary: [],
-          isVerifying: false,
-          currentUser: { source: 'nodeseek', id: '41', username: 'reader', url: 'https://www.nodeseek.com/space/41' }
-        },
-        linuxdo: {
-          site: 'linuxdo',
-          status: 'logged-in',
-          cookieSummary: [],
-          isVerifying: false,
-          currentUser: { source: 'linuxdo', id: '42', username: 'reader', url: 'https://linux.do/u/reader' }
-        }
+        nodeseek: createLoggedInSession('nodeseek', {
+          currentUser: testForumUser('nodeseek', '41', 'reader')
+        }),
+        linuxdo: createLoggedInSession('linuxdo', {
+          currentUser: testForumUser('linuxdo', '42', 'reader')
+        })
       })
     );
     const navigationRef = createNavigationContainerRef<FocusTestStackParamList>();
@@ -2455,10 +2393,7 @@ describe('notification detail route', () => {
       );
       expect(linuxDoSignals).toHaveLength(1);
       expect(linuxDoSignals[0]?.aborted).toBe(false);
-      await act(async () => {
-        linuxDoSnapshot.resolve(linuxDoUnread(4));
-        await linuxDoSnapshot.promise;
-      });
+      await actResolveAndWait(linuxDoSnapshot, () => linuxDoSnapshot.promise, linuxDoUnread(4));
       await waitFor(() => expect(view.getByTestId('unread-total').props.children).toBe(5));
     } finally {
       linuxDoSnapshot.resolve(linuxDoUnread(4));
@@ -2469,17 +2404,8 @@ describe('notification detail route', () => {
   });
 
   it('shows a disabled-source guide without mounting a notification detail controller', async () => {
-    appQueryClient.clear();
     const setOptions = jest.fn();
-    const gateway = {
-      getCategories: jest.fn(),
-      listAllPage: jest.fn(),
-      listPage: jest.fn(),
-      loadDetail: jest.fn(),
-      markAllRead: jest.fn(),
-      markRead: jest.fn(),
-      readUnreadSnapshot: jest.fn()
-    } as unknown as NotificationGateway;
+    const gateway = notificationGateway();
     const runtime = {
       ...routeRuntime(gateway),
       activeSources: ['nodeseek'],
@@ -2502,8 +2428,7 @@ describe('notification detail route', () => {
 
     expect(view.getByText('NodeSeek已停用')).toBeTruthy();
     expect(setOptions).toHaveBeenLastCalledWith({ title: '消息详情', headerTitle: undefined });
-    expect(view.getByText('该内容源已停用，启用后才能查看此内容。')).toBeTruthy();
-    expect(view.getByText('管理内容源')).toBeTruthy();
+    expectTexts(view, '该内容源已停用，启用后才能查看此内容。', '管理内容源');
     expect(
       appQueryClient.getQueryState(
         forumQueryKeys.notificationDetail({
@@ -2514,22 +2439,13 @@ describe('notification detail route', () => {
         })
       )
     ).toBeUndefined();
-    expect(gateway.loadDetail).not.toHaveBeenCalled();
-    expect(gateway.markRead).not.toHaveBeenCalled();
+    expectNoCalls({ loadDetail: gateway.loadDetail, markRead: gateway.markRead });
   });
 
   it('never loads or marks an old notification through a newly confirmed account', async () => {
-    appQueryClient.clear();
     const loadDetail = jest.fn(async () => ({ notification, title: '消息详情', contentText: '正文' }));
     const markRead = jest.fn(async () => ({ confirmed: true }));
-    const gateway = {
-      listAllPage: jest.fn(),
-      listPage: jest.fn(),
-      loadDetail,
-      markAllRead: jest.fn(),
-      markRead,
-      readUnreadSnapshot: jest.fn()
-    } as unknown as NotificationGateway;
+    const gateway = notificationGateway({ loadDetail, markRead });
     const runtime = routeRuntime(gateway);
     const navigation = detailNavigation();
 
@@ -2539,13 +2455,11 @@ describe('notification detail route', () => {
     );
 
     await waitFor(() => expect(view.getByText(/账号状态已变化/)).toBeTruthy());
-    expect(loadDetail).not.toHaveBeenCalled();
-    expect(markRead).not.toHaveBeenCalled();
+    expectNoCalls({ loadDetail, markRead });
     expect(view.queryByText('重试')).toBeNull();
   });
 
   it('opens the notification topic and exact reply after detail loading fails on a native press', async () => {
-    appQueryClient.clear();
     const item: ForumNotification = {
       ...notification,
       target: {
@@ -2556,12 +2470,11 @@ describe('notification detail route', () => {
         url: 'https://www.nodeseek.com/post-201-1'
       }
     };
-    const gateway = {
+    const gateway = notificationGateway({
       loadDetail: jest.fn(async () => {
         throw new Error('帖子内容未找到');
-      }),
-      markRead: jest.fn()
-    } as unknown as NotificationGateway;
+      })
+    });
     const navigation = detailNavigation();
     const view = await render(
       notificationDetailTree(routeRuntime(gateway), {
@@ -2583,7 +2496,6 @@ describe('notification detail route', () => {
   });
 
   it('opens a topic-only notification without inventing a reply target', async () => {
-    appQueryClient.clear();
     const item: ForumNotification = {
       source: 'linuxdo',
       id: 'topic-reminder:18',
@@ -2599,12 +2511,12 @@ describe('notification detail route', () => {
         url: 'https://linux.do/t/topic-reminder/201'
       }
     };
-    const gateway = {
+    const gateway = notificationGateway({
       loadDetail: jest.fn(async () =>
         notificationAdapters.linuxdo.loadDetail(item, { identityKey: 'linuxdo:alice', userId: 'alice' })
       ),
       markRead: jest.fn(async () => ({ confirmed: true }))
-    } as unknown as NotificationGateway;
+    });
     const runtime = {
       ...routeRuntime(gateway),
       activeSources: ['linuxdo'] as const,
@@ -2627,7 +2539,6 @@ describe('notification detail route', () => {
   });
 
   it('opens a linux.do private mention as an unverified topic summary at the notification reply', async () => {
-    appQueryClient.clear();
     const item: ForumNotification = {
       ...notification,
       source: 'linuxdo',
@@ -2671,7 +2582,6 @@ describe('notification detail route', () => {
   it.each(['777', undefined])(
     'preserves a notification opening identity until it can be confirmed: %s',
     async (postId) => {
-      appQueryClient.clear();
       const item: ForumNotification = {
         source: 'linuxdo',
         id: 'watching-first-post:54',
@@ -2688,15 +2598,13 @@ describe('notification detail route', () => {
           url: 'https://linux.do/t/lottery-rules/201/1'
         }
       };
-      const topic = {
-        source: 'linuxdo' as const,
-        id: '201',
+      const topic = createTestTopic('linuxdo', '201', {
         title: item.title,
         author: item.actor.name,
         url: item.target.type === 'topic-post' ? item.target.url : '',
         createdAt: item.createdAt || ''
-      };
-      const gateway = {
+      });
+      const gateway = notificationGateway({
         loadDetail: jest.fn(async () => ({
           notification: item,
           title: item.title,
@@ -2704,7 +2612,7 @@ describe('notification detail route', () => {
           topic
         })),
         markRead: jest.fn(async () => ({ confirmed: true }))
-      } as unknown as NotificationGateway;
+      });
       const runtime = {
         ...routeRuntime(gateway),
         activeSources: ['linuxdo'] as const,
@@ -2728,7 +2636,6 @@ describe('notification detail route', () => {
   );
 
   it('shows the Yaohuo system window and appends later replies in the same read-only timeline', async () => {
-    appQueryClient.clear();
     const item: ForumNotification = {
       source: 'yaohuo',
       id: '41',
@@ -2739,7 +2646,7 @@ describe('notification detail route', () => {
       unread: false,
       target: { type: 'message-detail', messageId: '41', url: 'https://www.yaohuo.me/bbs/messagelist_view.aspx?id=41' }
     };
-    const gateway = {
+    const gateway = notificationGateway({
       loadDetail: jest.fn(async () =>
         notificationAdapters.yaohuo.loadDetail(item, {
           identityKey: 'yaohuo:7',
@@ -2759,7 +2666,7 @@ describe('notification detail route', () => {
         newerCursor: null
       })),
       markRead: jest.fn(async () => ({ confirmed: true }))
-    } as unknown as NotificationGateway;
+    });
     const runtime = {
       ...routeRuntime(gateway),
       activeSources: ['yaohuo'],
@@ -2787,9 +2694,9 @@ describe('notification detail route', () => {
       ],
       newerCursor: null
     });
-    await act(async () => {
-      await appQueryClient.invalidateQueries({ queryKey: [...forumQueryKeys.notifications('yaohuo'), 'detail'] });
-    });
+    await actAndWait(() =>
+      appQueryClient.invalidateQueries({ queryKey: [...forumQueryKeys.notifications('yaohuo'), 'detail'] })
+    );
     expect(await view.findByText('刷新后的消息')).toBeTruthy();
     expect(view.getAllByText('后来的回复')).toHaveLength(1);
     expect(view.getByText('点中的回复')).toBeTruthy();
@@ -2797,7 +2704,6 @@ describe('notification detail route', () => {
   });
 
   it('opens the topic and exact reply from the Yaohuo notice action row', async () => {
-    appQueryClient.clear();
     const item: ForumNotification = {
       source: 'yaohuo',
       id: 'message:41',
@@ -2812,7 +2718,7 @@ describe('notification detail route', () => {
         url: 'https://www.yaohuo.me/bbs/messagelist_view.aspx?id=41'
       }
     };
-    const gateway = {
+    const gateway = notificationGateway({
       loadDetail: jest.fn(async () =>
         notificationAdapters.yaohuo.loadDetail(item, {
           identityKey: 'yaohuo:7',
@@ -2834,7 +2740,7 @@ describe('notification detail route', () => {
         })
       ),
       markRead: jest.fn(async () => ({ confirmed: true }))
-    } as unknown as NotificationGateway;
+    });
     const runtime = {
       ...routeRuntime(gateway),
       activeSources: ['yaohuo'] as const,
@@ -2864,21 +2770,19 @@ describe('notification detail route', () => {
   });
 
   it('reports an external notification link that Android cannot open', async () => {
-    appQueryClient.clear();
     const item: ForumNotification = {
       ...notification,
       id: 'information:external-link',
       kind: 'system',
       unread: false
     };
-    const gateway = {
+    const gateway = notificationGateway({
       loadDetail: jest.fn(async () => ({
         notification: item,
         title: '系统消息',
         contentHtml: '<a href="https://example.com/help">查看帮助</a> <a href="mailto:support@example.com">邮件支持</a>'
-      })),
-      markRead: jest.fn()
-    } as unknown as NotificationGateway;
+      }))
+    });
     const runtime = routeRuntime(gateway);
     const navigation = detailNavigation();
     const rejection = Promise.reject(new Error('browser unavailable'));
@@ -2894,9 +2798,7 @@ describe('notification detail route', () => {
       await fireEvent.press(view.getByRole('link', { name: '查看帮助' }));
       await waitFor(() => expect(runtime.notify).toHaveBeenCalledWith('browser unavailable'));
 
-      expect(openBrowserAsync).toHaveBeenCalledTimes(1);
-      expect(runtime.notify).toHaveBeenCalledTimes(1);
-      expect(gateway.loadDetail).toHaveBeenCalledTimes(1);
+      expectCalledOnce({ openBrowserAsync, notify: runtime.notify, loadDetail: gateway.loadDetail });
       expect(navigation.navigate).not.toHaveBeenCalled();
 
       await fireEvent.press(view.getByRole('link', { name: '邮件支持' }));
@@ -2912,7 +2814,6 @@ describe('notification detail route', () => {
   });
 
   it('opens original and bubble links only while their private-message route is focused', async () => {
-    appQueryClient.clear();
     const item: ForumNotification = {
       ...notification,
       id: 'message:external-links',
@@ -2920,7 +2821,7 @@ describe('notification detail route', () => {
       unread: false,
       target: { type: 'private-conversation', conversationId: '9' }
     };
-    const gateway = {
+    const gateway = notificationGateway({
       loadDetail: jest.fn(async () => ({
         notification: item,
         title: '私信详情',
@@ -2928,15 +2829,15 @@ describe('notification detail route', () => {
         messages: [
           {
             id: 'message-1',
+            createdAt: null,
             author: 'Bob',
             contentHtml: '<a href="https://example.com/bubble">气泡外链</a>',
             mine: false
           }
         ],
         reply: { format: 'markdown' as const }
-      })),
-      markRead: jest.fn()
-    } as unknown as NotificationGateway;
+      }))
+    });
     const runtime = routeRuntime(gateway);
     const navigation = createNavigationContainerRef<FocusTestStackParamList>();
     const subscription = Linking.addEventListener('url', () => {});
@@ -2999,7 +2900,6 @@ describe('notification detail route', () => {
   });
 
   it('shows an explicit continuation for a long NodeSeek notification and consumes no pages on automatic refetch', async () => {
-    appQueryClient.clear();
     const item: ForumNotification = {
       ...notification,
       id: 'reply:long-lookup',
@@ -3009,14 +2909,7 @@ describe('notification detail route', () => {
     const identityKey = 'nodeseek:new-account';
     const pending = new NodeSeekNotificationSearchIncomplete(
       { topicId: '52', commentId: 501, nextPage: 8, lastPage: 12, seedPage: 1 },
-      {
-        source: 'nodeseek',
-        id: '52',
-        title: 'Topic',
-        author: 'op',
-        createdAt: '',
-        url: 'https://www.nodeseek.com/post-52-1'
-      },
+      createTestTopic('nodeseek', '52', { title: 'Topic', author: 'op' }),
       item.id,
       identityKey
     );
@@ -3024,10 +2917,7 @@ describe('notification detail route', () => {
       if (scan !== pending) throw pending;
       return { notification: item, title: 'Topic', contentText: '找到指定评论' };
     });
-    const runtime = routeRuntime({
-      loadDetail,
-      markRead: jest.fn()
-    } as unknown as NotificationGateway);
+    const runtime = routeRuntime(notificationGateway({ loadDetail }));
     const navigation = detailNavigation();
     const view = await render(
       notificationDetailTree(runtime, { notification: item, identityKey, key: 'stable-comment', navigation }),
@@ -3040,9 +2930,7 @@ describe('notification detail route', () => {
       notificationId: item.id,
       sessionEpoch: 0
     });
-    await act(async () => {
-      await appQueryClient.refetchQueries({ queryKey, exact: true });
-    });
+    await actAndWait(() => appQueryClient.refetchQueries({ queryKey, exact: true }));
     expect(loadDetail).toHaveBeenCalledTimes(1);
     await fireEvent.press(more);
     await waitFor(() => expect(view.getByText('找到指定评论')).toBeTruthy());
@@ -3051,7 +2939,6 @@ describe('notification detail route', () => {
   });
 
   it('drops the pending NodeSeek scan when the notification detail changes', async () => {
-    appQueryClient.clear();
     const identityKey = 'nodeseek:new-account';
     const item: ForumNotification = {
       ...notification,
@@ -3062,14 +2949,7 @@ describe('notification detail route', () => {
     const other = { ...notification, id: 'long-lookup:second', unread: false };
     const pending = new NodeSeekNotificationSearchIncomplete(
       { topicId: '52', commentId: 501, nextPage: 8, lastPage: 12, seedPage: 1 },
-      {
-        source: 'nodeseek',
-        id: '52',
-        title: 'Topic',
-        author: 'op',
-        createdAt: '',
-        url: 'https://www.nodeseek.com/post-52-1'
-      },
+      createTestTopic('nodeseek', '52', { title: 'Topic', author: 'op' }),
       item.id,
       identityKey
     );
@@ -3077,10 +2957,7 @@ describe('notification detail route', () => {
       if (current.id === item.id) throw pending;
       return { notification: current, title: '通知', contentText: '另一个通知' };
     });
-    const runtime = routeRuntime({
-      loadDetail,
-      markRead: jest.fn()
-    } as unknown as NotificationGateway);
+    const runtime = routeRuntime(notificationGateway({ loadDetail }));
     const navigation = detailNavigation();
     const tree = (current: ForumNotification) =>
       notificationDetailTree(runtime, { notification: current, identityKey, key: 'changing-detail', navigation });
@@ -3094,12 +2971,11 @@ describe('notification detail route', () => {
   });
 
   it('cancels an in-flight read write when the confirmed account changes', async () => {
-    appQueryClient.clear();
     let resolveWriteAccess!: (access: NotificationAdapterAccess) => void;
     let accessCalls = 0;
     const sourceAdapter: NotificationAdapter = {
       getCategories: jest.fn(async () => [{ id: 'all', label: '全部' }]),
-      listPage: jest.fn(async () => ({ quality: 'complete' as const, items: [], cursor: null, hasMore: false })),
+      listPage: jest.fn(async () => completeNotificationPage()),
       readUnreadSnapshot: jest.fn(async () => ({
         total: 0,
         checkedAt: '2026-08-03T00:00:00Z'

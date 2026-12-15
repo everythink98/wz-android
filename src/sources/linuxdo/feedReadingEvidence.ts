@@ -11,30 +11,22 @@ type LinuxDoResponseReadingEvidence = {
 
 const linuxDoResponseReadingEvidence = new WeakMap<Topic, LinuxDoResponseReadingEvidence>();
 
-function hasValidHighestPostNumber(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
-}
+const hasValidHighestPostNumber = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 
-function isNonNegativeSafeInteger(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
-}
+const isNonNegativeSafeInteger = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 
 function hasMalformedLinuxDoReadingField(raw: Record<string, unknown>) {
-  if (
-    raw.last_read_post_number !== undefined &&
-    raw.last_read_post_number !== null &&
-    !isNonNegativeSafeInteger(raw.last_read_post_number)
-  ) {
-    return true;
-  }
-  if (raw.unread_posts !== undefined && raw.unread_posts !== null && !isNonNegativeSafeInteger(raw.unread_posts)) {
-    return true;
-  }
+  if (raw.last_read_post_number != null && !isNonNegativeSafeInteger(raw.last_read_post_number)) return true;
+  if (raw.unread_posts != null && !isNonNegativeSafeInteger(raw.unread_posts)) return true;
   if (raw.unseen === true) {
-    if (raw.last_read_post_number !== undefined && raw.last_read_post_number !== null) return true;
-    if (raw.unread !== undefined && raw.unread !== null && raw.unread !== false) return true;
-    if (raw.unread_posts !== undefined && raw.unread_posts !== null && raw.unread_posts !== 0) return true;
-    if (raw.new_posts !== undefined && raw.new_posts !== null && raw.new_posts !== 0) return true;
+    return (
+      raw.last_read_post_number != null ||
+      (raw.unread != null && raw.unread !== false) ||
+      (raw.unread_posts != null && raw.unread_posts !== 0) ||
+      (raw.new_posts != null && raw.new_posts !== 0)
+    );
   }
   return false;
 }
@@ -47,20 +39,53 @@ function mergeReadPostNumbers(current?: readonly number[], incoming?: readonly n
   return [...merged];
 }
 
-function sameNumberList(left?: readonly number[], right?: readonly number[]) {
-  const a = left ?? [];
-  const b = right ?? [];
-  return a.length === b.length && a.every((value, index) => value === b[index]);
+function buildTopicReading(
+  topicId: string,
+  readPostNumbers: number[],
+  {
+    lastReadPostNumber,
+    highestPostNumber,
+    unreadPosts
+  }: { lastReadPostNumber?: number | null; highestPostNumber?: number; unreadPosts?: number }
+): DiscourseTopicReading {
+  return {
+    topicId,
+    ...(lastReadPostNumber !== undefined ? { lastReadPostNumber } : {}),
+    ...(highestPostNumber !== undefined ? { highestPostNumber } : {}),
+    ...(unreadPosts !== undefined ? { unreadPosts } : {}),
+    readPostNumbers
+  };
+}
+
+function applyTopicReading(
+  base: Topic,
+  pinned: boolean | undefined,
+  accessRequirement: Topic['accessRequirement'],
+  reading: DiscourseTopicReading | undefined,
+  evidence: LinuxDoResponseReadingEvidence | undefined
+): Topic {
+  const merged: Topic = {
+    ...base,
+    ...(pinned !== undefined ? { pinned } : {}),
+    ...(accessRequirement ? { accessRequirement } : {}),
+    ...(reading ? { reading } : {})
+  };
+  if (!reading && 'reading' in merged) delete merged.reading;
+  setLinuxDoResponseReadingEvidence(merged, evidence);
+  return merged;
 }
 
 function hasLinuxDoReadingChange(previous?: DiscourseTopicReading, next?: DiscourseTopicReading) {
   if (previous === next) return false;
   if (!previous || !next) return true;
+  const a = previous.readPostNumbers ?? [];
+  const b = next.readPostNumbers ?? [];
   return (
     previous.lastReadPostNumber !== next.lastReadPostNumber ||
     previous.highestPostNumber !== next.highestPostNumber ||
     previous.unreadPosts !== next.unreadPosts ||
-    !sameNumberList(previous.readPostNumbers, next.readPostNumbers)
+    a.length !== b.length ||
+    a.some((value, index) => value !== b[index])
   );
 }
 
@@ -78,12 +103,7 @@ export function setLinuxDoResponseReadingEvidence(topic: Topic, evidence?: Linux
     hasValidHighestPostNumber(topic.reading?.highestPostNumber) &&
     !topic.reading.unreadPosts &&
     !topic.reading.readPostNumbers?.length;
-  linuxDoResponseReadingEvidence.set(topic, {
-    scope: evidence.scope,
-    trustworthyUnseen,
-    requiresBackfillConfirmation: evidence.requiresBackfillConfirmation,
-    malformedReading: evidence.malformedReading
-  });
+  linuxDoResponseReadingEvidence.set(topic, { ...evidence, trustworthyUnseen });
 }
 
 function sameResponseReadingConflict(
@@ -97,33 +117,23 @@ function sameResponseReadingConflict(
     secondEvidence?.requiresBackfillConfirmation ||
     firstEvidence?.malformedReading ||
     secondEvidence?.malformedReading
-  ) {
+  )
     return true;
-  }
   const firstLast = first.reading?.lastReadPostNumber;
   const secondLast = second.reading?.lastReadPostNumber;
-  if (firstLast !== undefined && secondLast !== undefined && firstLast !== secondLast) {
-    return true;
-  }
+  if (firstLast !== undefined && secondLast !== undefined && firstLast !== secondLast) return true;
   const firstUnseen = firstEvidence?.trustworthyUnseen === true;
   const secondUnseen = secondEvidence?.trustworthyUnseen === true;
-  if (firstUnseen !== secondUnseen) {
-    return true;
-  }
+  if (firstUnseen !== secondUnseen) return true;
   const firstUnread = first.reading?.unreadPosts;
   const secondUnread = second.reading?.unreadPosts;
-  if (firstUnread !== undefined && secondUnread !== undefined && firstUnread !== secondUnread) {
-    return true;
-  }
+  if (firstUnread !== undefined && secondUnread !== undefined && firstUnread !== secondUnread) return true;
   const firstReadCount = first.reading?.readPostNumbers?.length ?? 0;
   const secondReadCount = second.reading?.readPostNumbers?.length ?? 0;
-  if (
+  return (
     ((firstLast === null || firstLast === 0 || firstUnseen) && secondReadCount > 0) ||
     ((secondLast === null || secondLast === 0 || secondUnseen) && firstReadCount > 0)
-  ) {
-    return true;
-  }
-  return false;
+  );
 }
 
 export function mergeSameResponseDuplicateLinuxDoTopic(first: Topic, second: Topic): Topic {
@@ -131,8 +141,9 @@ export function mergeSameResponseDuplicateLinuxDoTopic(first: Topic, second: Top
   const secondEvidence = readingEvidenceForTopic(second);
   const scope = secondEvidence?.scope || firstEvidence?.scope;
   const pinned = first.pinned === true || second.pinned === true ? true : first.pinned;
-  const updatedAccess = shouldUpdateAccessRequirement(first.accessRequirement, second.accessRequirement);
-  const accessRequirement = updatedAccess ? second.accessRequirement : first.accessRequirement;
+  const accessRequirement = shouldUpdateAccessRequirement(first.accessRequirement, second.accessRequirement)
+    ? second.accessRequirement
+    : first.accessRequirement;
 
   const firstHigh = first.reading?.highestPostNumber;
   const secondHigh = second.reading?.highestPostNumber;
@@ -149,30 +160,23 @@ export function mergeSameResponseDuplicateLinuxDoTopic(first: Topic, second: Top
   if (conflict) {
     reading =
       highestPostNumber !== undefined ? { topicId: first.id, highestPostNumber, readPostNumbers: [] } : undefined;
-    if (scope) {
-      nextEvidence = {
-        scope,
-        trustworthyUnseen: false,
-        requiresBackfillConfirmation: true,
-        malformedReading: false
-      };
-    }
+    if (scope)
+      nextEvidence = { scope, trustworthyUnseen: false, requiresBackfillConfirmation: true, malformedReading: false };
   } else {
-    const firstLast = first.reading?.lastReadPostNumber;
-    const secondLast = second.reading?.lastReadPostNumber;
-    const lastReadPostNumber = firstLast !== undefined ? firstLast : secondLast;
-    const firstUnread = first.reading?.unreadPosts;
-    const secondUnread = second.reading?.unreadPosts;
-    const unreadPosts = firstUnread !== undefined ? firstUnread : secondUnread;
-    const readPostNumbers = mergeReadPostNumbers(first.reading?.readPostNumbers, second.reading?.readPostNumbers);
     if (first.reading || second.reading) {
-      reading = {
-        topicId: first.reading?.topicId || second.reading?.topicId || first.id,
-        ...(lastReadPostNumber !== undefined ? { lastReadPostNumber } : {}),
-        ...(highestPostNumber !== undefined ? { highestPostNumber } : {}),
-        ...(unreadPosts !== undefined ? { unreadPosts } : {}),
-        readPostNumbers
-      };
+      reading = buildTopicReading(
+        first.reading?.topicId || second.reading?.topicId || first.id,
+        mergeReadPostNumbers(first.reading?.readPostNumbers, second.reading?.readPostNumbers),
+        {
+          lastReadPostNumber:
+            first.reading?.lastReadPostNumber !== undefined
+              ? first.reading.lastReadPostNumber
+              : second.reading?.lastReadPostNumber,
+          highestPostNumber,
+          unreadPosts:
+            first.reading?.unreadPosts !== undefined ? first.reading.unreadPosts : second.reading?.unreadPosts
+        }
+      );
     }
     if (scope) {
       nextEvidence = {
@@ -183,18 +187,7 @@ export function mergeSameResponseDuplicateLinuxDoTopic(first: Topic, second: Top
       };
     }
   }
-
-  const merged: Topic = {
-    ...first,
-    ...(pinned !== undefined ? { pinned } : {}),
-    ...(accessRequirement ? { accessRequirement } : {}),
-    ...(reading ? { reading } : {})
-  };
-  if (!reading && 'reading' in merged) {
-    delete merged.reading;
-  }
-  setLinuxDoResponseReadingEvidence(merged, nextEvidence);
-  return merged;
+  return applyTopicReading(first, pinned, accessRequirement, reading, nextEvidence);
 }
 
 function mergeSequentialLinuxDoReading(
@@ -212,27 +205,24 @@ function mergeSequentialLinuxDoReading(
   }
   if (!later) return earlier;
   if (!earlier) return later;
-  const lastReadPostNumber =
-    later.lastReadPostNumber !== undefined ? later.lastReadPostNumber : earlier.lastReadPostNumber;
-  const highestPostNumber = hasValidHighestPostNumber(later.highestPostNumber)
-    ? later.highestPostNumber
-    : earlier.highestPostNumber;
   const floorChanged =
     later.lastReadPostNumber !== undefined && later.lastReadPostNumber !== earlier.lastReadPostNumber;
   const floorRegressed =
     later.lastReadPostNumber !== undefined && (later.lastReadPostNumber || 0) < (earlier.lastReadPostNumber || 0);
-  const unreadPosts =
-    later.unreadPosts !== undefined ? later.unreadPosts : floorChanged ? undefined : earlier.unreadPosts;
-  const readPostNumbers = floorRegressed
-    ? [...(later.readPostNumbers || [])]
-    : mergeReadPostNumbers(earlier.readPostNumbers, later.readPostNumbers);
-  return {
-    topicId: earlier.topicId || later.topicId,
-    ...(lastReadPostNumber !== undefined ? { lastReadPostNumber } : {}),
-    ...(highestPostNumber !== undefined ? { highestPostNumber } : {}),
-    ...(unreadPosts !== undefined ? { unreadPosts } : {}),
-    readPostNumbers
-  };
+  return buildTopicReading(
+    earlier.topicId || later.topicId,
+    floorRegressed
+      ? [...(later.readPostNumbers || [])]
+      : mergeReadPostNumbers(earlier.readPostNumbers, later.readPostNumbers),
+    {
+      lastReadPostNumber:
+        later.lastReadPostNumber !== undefined ? later.lastReadPostNumber : earlier.lastReadPostNumber,
+      highestPostNumber: hasValidHighestPostNumber(later.highestPostNumber)
+        ? later.highestPostNumber
+        : earlier.highestPostNumber,
+      unreadPosts: later.unreadPosts !== undefined ? later.unreadPosts : floorChanged ? undefined : earlier.unreadPosts
+    }
+  );
 }
 
 export function applyFeedTopicUpdate(earlier: Topic, later: Topic): Topic {
@@ -246,16 +236,13 @@ export function applyFeedTopicUpdate(earlier: Topic, later: Topic): Topic {
       ? mergeSequentialLinuxDoReading(earlier.reading, later.reading, laterEvidence)
       : earlier.reading;
   const readingChanged = earlier.source === 'linuxdo' && hasLinuxDoReadingChange(earlier.reading, reading);
-  const pinChanged = pinned !== earlier.pinned;
   const nextEvidence: LinuxDoResponseReadingEvidence | undefined = laterEvidence
     ? {
-        scope: laterEvidence.scope,
+        ...laterEvidence,
         trustworthyUnseen:
           laterEvidence.trustworthyUnseen &&
           !laterEvidence.requiresBackfillConfirmation &&
-          reading?.lastReadPostNumber === undefined,
-        requiresBackfillConfirmation: laterEvidence.requiresBackfillConfirmation,
-        malformedReading: laterEvidence.malformedReading
+          reading?.lastReadPostNumber === undefined
       }
     : earlierEvidence && reading?.lastReadPostNumber === undefined
       ? earlierEvidence
@@ -265,26 +252,13 @@ export function applyFeedTopicUpdate(earlier: Topic, later: Topic): Topic {
     Boolean(earlierEvidence?.requiresBackfillConfirmation) !== Boolean(nextEvidence?.requiresBackfillConfirmation) ||
     Boolean(earlierEvidence?.malformedReading) !== Boolean(nextEvidence?.malformedReading) ||
     earlierEvidence?.scope !== nextEvidence?.scope;
-  if (!pinChanged && !updatedAccess && !readingChanged && !evidenceChanged) {
-    return earlier;
-  }
-  const merged: Topic = {
-    ...earlier,
-    ...(pinned !== undefined ? { pinned } : {}),
-    ...(accessRequirement ? { accessRequirement } : {}),
-    ...(reading ? { reading } : {})
-  };
-  if (!reading && 'reading' in merged) {
-    delete merged.reading;
-  }
-  setLinuxDoResponseReadingEvidence(merged, nextEvidence);
-  return merged;
+  if (pinned === earlier.pinned && !updatedAccess && !readingChanged && !evidenceChanged) return earlier;
+  return applyTopicReading(earlier, pinned, accessRequirement, reading, nextEvidence);
 }
 
 export function stripLinuxDoTopicReading(topic: Topic): Topic {
-  if (topic.source !== 'linuxdo') return topic;
-  const hadEvidence = linuxDoResponseReadingEvidence.has(topic);
-  if (topic.reading === undefined && !hadEvidence) return topic;
+  if (topic.source !== 'linuxdo' || (topic.reading === undefined && !linuxDoResponseReadingEvidence.has(topic)))
+    return topic;
   const stripped: Topic = { ...topic };
   delete stripped.reading;
   return stripped;
@@ -318,10 +292,12 @@ export function mergeTopicsWithLinuxDoMetadata(current: Topic[], incoming: Topic
 
 export function isExplicitlyUnseenLinuxDoTopic(value: unknown, expectedScope?: string): boolean {
   const evidence = readingEvidenceForTopic(value);
-  if (!evidence || !evidence.trustworthyUnseen || evidence.requiresBackfillConfirmation || evidence.malformedReading) {
-    return false;
-  }
-  return expectedScope === undefined || evidence.scope === expectedScope;
+  return Boolean(
+    evidence?.trustworthyUnseen &&
+    !evidence.requiresBackfillConfirmation &&
+    !evidence.malformedReading &&
+    (expectedScope === undefined || evidence.scope === expectedScope)
+  );
 }
 
 export function hasTrustedLinuxDoFeedReading(value: unknown, expectedScope: string | undefined): boolean {
@@ -333,10 +309,9 @@ export function hasTrustedLinuxDoFeedReading(value: unknown, expectedScope: stri
 
 export function linuxDoTopicRequiresReadingConfirmation(value: unknown, expectedScope?: string): boolean {
   const evidence = readingEvidenceForTopic(value);
-  if (!evidence || !evidence.requiresBackfillConfirmation) {
-    return false;
-  }
-  return expectedScope === undefined || evidence.scope === expectedScope;
+  return Boolean(
+    evidence?.requiresBackfillConfirmation && (expectedScope === undefined || evidence.scope === expectedScope)
+  );
 }
 
 export function recordLinuxDoFeedReading(topic: Topic, raw: Record<string, unknown>, scope: string | null) {

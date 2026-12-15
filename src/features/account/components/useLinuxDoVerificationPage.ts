@@ -146,19 +146,30 @@ export function useLinuxDoVerificationPage({
     enabled: visible && web && mounted && !needsRemount && (!githubAuthMode || effectiveAppActive),
     loading: loadingLinuxDoPage,
     webViewKey: key,
-    onTimeout: () => {
-      record('load-timeout', document.documentUrl, { reason: 'timeout', hasLoadError: true });
-      document.requireRemount();
-      publishPage();
-      loadingRef.current = false;
-      onSetLoadingLinuxDoPage(false, key);
-      onSetLinuxDoWebViewError('页面打开超时，请检查网络后重新打开。', key, credentialAttempt);
-    }
+    onTimeout: () =>
+      failForRemount('load-timeout', document.documentUrl, 'timeout', '页面打开超时，请检查网络后重新打开。')
   });
   const setLoading = (value: boolean) => {
     loadingRef.current = value;
     updateDeadline(key, value);
     onSetLoadingLinuxDoPage(value, key);
+  };
+  const failForRemount = (
+    action: LinuxDoVerificationPageEvent['verificationAction'],
+    url: string,
+    reason: LinuxDoVerificationPageEvent['reason'],
+    error: string
+  ) => {
+    record(action, url, { reason, hasLoadError: true });
+    document.requireRemount();
+    publishPage();
+    setLoading(false);
+    onSetLinuxDoWebViewError(error, key, credentialAttempt);
+  };
+  const resetDocumentUi = () => {
+    lastProbeInjectedRef.current = null;
+    updateDeadline(key, false);
+    form.retire();
   };
   const showHttpFailure = (statusCode: number, url: string) => {
     // A 403 may be the interactive challenge itself; keep the site's page usable.
@@ -172,9 +183,7 @@ export function useLinuxDoVerificationPage({
   };
 
   const openChallenge = () => {
-    lastProbeInjectedRef.current = null;
-    updateDeadline(key, false);
-    form.retire();
+    resetDocumentUi();
     record('alternate-manual', CHALLENGE_URL);
     document.showChallenge();
     publishPage();
@@ -182,9 +191,7 @@ export function useLinuxDoVerificationPage({
     else onRetryRecovery?.();
   };
   const refresh = () => {
-    lastProbeInjectedRef.current = null;
-    updateDeadline(key, false);
-    form.retire();
+    resetDocumentUi();
     if (stage !== 'account') {
       document.showChallenge();
       publishPage();
@@ -294,17 +301,13 @@ export function useLinuxDoVerificationPage({
         : /ERR_(?:SSL_|CERT_)/.test(description)
           ? 'tls_error'
           : 'network_error';
-      record('load-error', url, { reason, hasLoadError: true });
-      document.requireRemount();
-      publishPage();
-      setLoading(false);
-      const closed = /\bERR_CONNECTION_(?:CLOSED|RESET)\b/.test(description);
-      onSetLinuxDoWebViewError(
-        closed
+      failForRemount(
+        'load-error',
+        url,
+        reason,
+        /\bERR_CONNECTION_(?:CLOSED|RESET)\b/.test(description)
           ? '网页连接已关闭。请重新打开，如果仍然失败，请切换网络后再试。'
-          : '页面加载失败，请检查网络后重新打开。',
-        key,
-        credentialAttempt
+          : '页面加载失败，请检查网络后重新打开。'
       );
     },
     onHttpError: (event) => {
@@ -322,11 +325,7 @@ export function useLinuxDoVerificationPage({
     onRenderProcessGone: () => {
       if (!isCurrent()) return;
       form.retire();
-      record('renderer-gone', document.documentUrl, { reason: 'renderer_gone', hasLoadError: true });
-      document.requireRemount();
-      publishPage();
-      setLoading(false);
-      onSetLinuxDoWebViewError('验证页面已停止，请重新打开。', key, credentialAttempt);
+      failForRemount('renderer-gone', document.documentUrl, 'renderer_gone', '验证页面已停止，请重新打开。');
     }
   };
   return { stage, needsRemount, openChallenge, refresh, webViewProps };

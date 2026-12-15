@@ -5,11 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals
 import { useKeyboardHandoff } from '@/ui/hooks/useKeyboardHandoff';
 import { act, render } from '../render';
 
-jest.mock('react-native-reanimated', () => ({
-  ...jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated'),
-  runOnUI: (callback: (...args: unknown[]) => unknown) => callback,
-  runOnJS: (callback: (...args: unknown[]) => unknown) => callback
-}));
+jest.mock('react-native-reanimated', () => require('../reanimatedMock').createReanimatedMock({ directRunners: true }));
 
 describe('Composer keyboard handoff', () => {
   let frames: FrameRequestCallback[];
@@ -80,14 +76,14 @@ describe('Composer keyboard handoff', () => {
       if (end === 'close') await view.rerender(<Harness active={false} />);
       else if (end === 'unmount') await view.unmount();
       else if (end === 'background')
-        await act(() => {
+        await act(() =>
           jest
             .mocked(AppState.addEventListener)
             .mock.calls.slice(subscriptions)
             .forEach(([event, callback]) => {
               if (event === 'change') callback('background');
-            });
-        });
+            })
+        );
       else await act(() => jest.advanceTimersByTime(2500));
       await rejected;
       expect(signal?.aborted).toBe(true);

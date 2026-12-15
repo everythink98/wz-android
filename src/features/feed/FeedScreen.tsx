@@ -10,8 +10,7 @@ import {
   useMemo,
   useRef,
   useState,
-  type RefObject,
-  type SetStateAction
+  type RefObject
 } from 'react';
 import {
   Animated as NativeAnimated,
@@ -149,19 +148,7 @@ export const FeedScreen = memo(function FeedScreen({
   const { styles, theme } = useReaderThemeStyles(createFeedStyles);
   const bottomBarHeight = useContext(BottomTabBarHeightContext) ?? 0;
   const screenActive = active;
-  const [feedBackdrop, setFeedBackdrop] = useState<{ source: FeedSource; view: ViewInstance } | null>(null);
-  const backdropView = feedBackdrop?.source === feedSource ? feedBackdrop.view : null;
-  const setBackdropView = useCallback(
-    (update: SetStateAction<ViewInstance | null>) => {
-      setFeedBackdrop((current) => {
-        const previous = current?.source === feedSource ? current.view : null;
-        const view = typeof update === 'function' ? update(previous) : update;
-        if (view === previous) return current;
-        return view ? { source: feedSource, view } : null;
-      });
-    },
-    [feedSource]
-  );
+  const [backdropView, setBackdropView] = useState<ViewInstance | null>(null);
   const [sourceHeaderHeight, setSourceHeaderHeight] = useState(
     styles.feedFixedHeader.paddingTop + styles.feedSourceTab.minHeight
   );
@@ -446,7 +433,7 @@ export const FeedScreen = memo(function FeedScreen({
     ),
     [styles, sourceHeaderHeight, secondaryHeaderHeight, feedSource, pagerHeight]
   );
-  const renderFeedContent = useCallback(
+  const renderFeedScene = useCallback(
     ({ route }: { route: { key: string } }) => {
       const activeSource = route.key === feedSource;
       const loadingScene = renderFeedLoadingScene({ route });
@@ -656,22 +643,6 @@ export const FeedScreen = memo(function FeedScreen({
     ]
   );
 
-  const renderFeedScene = useCallback(
-    ({ route }: { route: { key: string } }) => {
-      const content = renderFeedContent({ route });
-      return (
-        <FeedRouteFocused.Consumer>
-          {(focused) => (
-            <NavigationBackdropTarget active={focused && route.key === feedSource} setLocalTarget={setBackdropView}>
-              {content}
-            </NavigationBackdropTarget>
-          )}
-        </FeedRouteFocused.Consumer>
-      );
-    },
-    [feedSource, renderFeedContent, setBackdropView]
-  );
-
   const categoryRails = useMemo(() => {
     function renderCategoryRail({ value: routeSource }: { value: FeedSource }) {
       const active = routeSource === feedSource;
@@ -817,20 +788,23 @@ export const FeedScreen = memo(function FeedScreen({
     <View style={styles.content} onLayout={onPageLayout}>
       {feedFilterMenu}
       <FeedRouteFocused.Provider value={screenActive}>
-        <FeedPager
-          animationEnabled={false}
-          style={styles.feedPager}
-          initialLayout={feedInitialLayout}
-          lazy
-          lazyPreloadDistance={1}
-          renderLazyPlaceholder={renderFeedLoadingScene}
-          navigationState={feedNavigationState}
-          commonOptions={feedTabOptions}
-          renderScene={renderFeedScene}
-          renderTabBar={renderFeedTabBar}
-          onSwipeStart={closeFeedFilterMenu}
-          onIndexChange={changeFeedSourceFromPager}
-        />
+        {/* The bar and the create action sample the stationary viewport, including during page transitions. */}
+        <NavigationBackdropTarget active={screenActive} setLocalTarget={setBackdropView}>
+          <FeedPager
+            animationEnabled={false}
+            style={styles.feedPager}
+            initialLayout={feedInitialLayout}
+            lazy
+            lazyPreloadDistance={1}
+            renderLazyPlaceholder={renderFeedLoadingScene}
+            navigationState={feedNavigationState}
+            commonOptions={feedTabOptions}
+            renderScene={renderFeedScene}
+            renderTabBar={renderFeedTabBar}
+            onSwipeStart={closeFeedFilterMenu}
+            onIndexChange={changeFeedSourceFromPager}
+          />
+        </NavigationBackdropTarget>
       </FeedRouteFocused.Provider>
       {onCreateTopic && creationAvailable ? (
         <Animated.View

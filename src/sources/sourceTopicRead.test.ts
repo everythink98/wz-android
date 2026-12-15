@@ -6,6 +6,7 @@ vi.mock('expo-secure-store', emptySecureStore);
 import { getReplies, getReply, getTopic } from './sourceRead';
 import { browserFetchIntentFromInit } from '@/platform/network/browserFetchIntent';
 import type { Fetcher } from '@/platform/network/request';
+import { nodeSeekComment } from '../../tests/helpers/nodeSeekPayload';
 
 describe('source topic read', () => {
   it('marks NodeSeek topic and reply reads as foreground browser work', async () => {
@@ -14,10 +15,7 @@ describe('source topic read', () => {
         postData: {
           postId: 101,
           title: 'NodeSeek topic',
-          comments: [
-            { commentId: 100, poster: { name: 'alice' }, markdown: '正文' },
-            { commentId: 101, poster: { name: 'bob' }, markdown: '回复' }
-          ]
+          comments: [nodeSeekComment(100, 'alice', '正文'), nodeSeekComment(101, 'bob', '回复')]
         }
       })
     ).toString('base64');

@@ -1,15 +1,14 @@
 import { useCallback, useMemo, useState } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { View } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import { useReducedMotion, useSharedValue } from 'react-native-reanimated';
 import { Carousel, type CarouselPanGesture } from 'react-native-reanimated-carousel';
 import type { Topic } from '@/domain/forum/models';
 import type { TopicListItemStateSource } from '@/domain/forum/topicListItemState';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import type { ReaderTheme } from '@/ui/theme/tokens';
 import { TopicListCard, TopicListSeparator, useTopicCarouselCardLayout } from '@/ui/topic/TopicCard';
+import { DOTS_HEIGHT, createNodeSeekFeedCarouselStyles } from './styles';
 
-const DOTS_HEIGHT = 15;
 const DRAG_SLOP = 6;
 const SLIDE_ANIMATION = { type: 'timing', duration: 250 } as const;
 
@@ -26,7 +25,7 @@ export function NodeSeekFeedCarousel({
   topicStateIndex: TopicListItemStateSource;
   width: number;
 }) {
-  const { styles } = useReaderThemeStyles(createStyles);
+  const { styles } = useReaderThemeStyles(createNodeSeekFeedCarouselStyles);
   const cardLayout = useTopicCarouselCardLayout();
   const reduceMotion = useReducedMotion();
   const [index, setIndex] = useState(0);
@@ -113,22 +112,4 @@ export function NodeSeekFeedCarousel({
       <TopicListSeparator />
     </View>
   );
-}
-
-function createStyles(theme: ReaderTheme) {
-  return StyleSheet.create({
-    dots: {
-      position: 'absolute',
-      bottom: 0,
-      left: 0,
-      right: 0,
-      height: DOTS_HEIGHT,
-      flexDirection: 'row',
-      justifyContent: 'center',
-      gap: 6,
-      paddingTop: 3
-    },
-    dot: { backgroundColor: theme.line, borderRadius: 3, height: 5, width: 5 },
-    selectedDot: { backgroundColor: theme.primary, width: 12 }
-  });
 }

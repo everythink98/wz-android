@@ -1,6 +1,7 @@
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook, waitFor } from '@testing-library/react-native';
+import { actResolveAndWait } from '../../helpers/actAndWait';
 import { Linking } from 'react-native';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 afterEach(() => setDiagnosticWriter(null));
@@ -173,21 +174,17 @@ describe('app deep-link navigation', () => {
     const hook = await renderHook((push: typeof mockPushTopicRoute) => useAppDeepLinkNavigation(linking, push), {
       initialProps: mockPushTopicRoute
     });
-    try {
-      await waitFor(() => expect(mockPushTopicRoute).toHaveBeenCalledTimes(1));
-      const push = jest.fn<typeof import('@/app/appNavigation').pushTopicRoute>(() => true);
-      await hook.rerender(push);
-      expect(linking.getInitialURL).toHaveBeenCalledTimes(1);
-      expect(push).not.toHaveBeenCalled();
-      await act(async () => {
-        hook.result.current();
-        hook.result.current();
-      });
-      expect(push).toHaveBeenCalledTimes(1);
-      expect(push.mock.calls[0]?.[0].topic.id).toBe('222');
-    } finally {
-      await hook.unmount();
-    }
+    await waitFor(() => expect(mockPushTopicRoute).toHaveBeenCalledTimes(1));
+    const push = jest.fn<typeof import('@/app/appNavigation').pushTopicRoute>(() => true);
+    await hook.rerender(push);
+    expect(linking.getInitialURL).toHaveBeenCalledTimes(1);
+    expect(push).not.toHaveBeenCalled();
+    await act(async () => {
+      hook.result.current();
+      hook.result.current();
+    });
+    expect(push).toHaveBeenCalledTimes(1);
+    expect(push.mock.calls[0]?.[0].topic.id).toBe('222');
   });
 
   it('keeps a newer queued destination when a previous navigation returns late', async () => {
@@ -348,10 +345,7 @@ describe('app deep-link navigation', () => {
         expect.objectContaining({ topic: expect.objectContaining({ id: '111' }) })
       );
     } finally {
-      await act(async () => {
-        initial.resolve(null);
-        await hook.unmount();
-      });
+      await actResolveAndWait(initial, () => hook.unmount(), null);
     }
   });
 

@@ -1,7 +1,5 @@
 package com.wz.reader
 
-import android.os.Handler
-import android.os.Looper
 import android.webkit.CookieManager
 import androidx.webkit.CookieManagerCompat
 import androidx.webkit.WebViewFeature
@@ -20,8 +18,31 @@ import okhttp3.Request
 import okhttp3.Response
 
 // Request-local observations only; CookieManager is the sole credential store.
-internal fun cfClearanceValues(header: String?): List<String> = header.orEmpty().split(';')
-  .map { it.trim() }.filter { it.startsWith("cf_clearance=") }.map { it.substringAfter('=') }
+internal fun cookieHeaderValues(header: String?, name: String): List<String> {
+  if (header.isNullOrEmpty()) return emptyList()
+  val result = ArrayList<String>(2)
+  var start = 0
+  val len = header.length
+  while (start < len) {
+    val sep = header.indexOf(';', start).let { if (it < 0) len else it }
+    var left = start
+    var right = sep
+    while (left < right && header[left].isWhitespace()) left++
+    while (right > left && header[right - 1].isWhitespace()) right--
+    var eq = left
+    while (eq < right && header[eq] != '=') eq++
+    if (eq < right && eq - left == name.length && header.regionMatches(left, name, 0, name.length)) {
+      result.add(header.substring(eq + 1, right))
+    }
+    start = sep + 1
+  }
+  return result
+}
+
+internal fun cfClearanceValues(header: String?): List<String> = cookieHeaderValues(header, "cf_clearance")
+
+internal fun cfClearanceCookieHeader(header: String?): String =
+  cfClearanceValues(header).filter(String::isNotBlank).joinToString("; ") { "cf_clearance=$it" }
 
 internal class CookieResponseScope(val epoch: Long) {
   private sealed interface Access {
@@ -69,11 +90,12 @@ internal class CookieResponseBatch(val size: Int) {
   fun await(timeoutMs: Long): Boolean = done.await(timeoutMs, TimeUnit.MILLISECONDS)
 }
 
-private fun loginCookieValues(header: String?): List<String> = header.orEmpty().split(';')
-  .map { it.trim().split('=', limit = 2) }
-  .filter { it.size == 2 && it[0] == "_t" }.map { it[1] }
+private fun loginCookieValues(header: String?): List<String> = cookieHeaderValues(header, "_t")
 
 internal fun loginCookieValue(header: String?): String? = loginCookieValues(header).firstOrNull { it.isNotEmpty() }
+
+private val BARRIER_REASONS = setOf("startup", "source-change", "surface-open", "surface-close", "identity-change", "explicit-clear")
+private val BARRIER_DIAGNOSTIC_KEYS = setOf("appSessionId", "traceId", "surfaceGeneration")
 
 internal fun cookieEndpoint(request: Request): String = when {
   request.url.encodedPath == "/session/current.json" -> "auth"
@@ -186,9 +208,15 @@ internal class ManagedCookieResponses(
     }
   }
 
-  private fun emit(fields: Map<String, Any>) {
-    try { report(mapOf("source" to "linuxdo", "phase" to "finish", "outcome" to "success") + fields) }
-    catch (_: Exception) { /* Diagnostics must not affect authentication. */ }
+  private fun emit(fields: Map<String, Any>) = emitEvent { putAll(fields) }
+
+  private inline fun emitEvent(populate: MutableMap<String, Any>.() -> Unit) {
+    try {
+      report(LinkedHashMap<String, Any>(20).apply {
+        put("source", "linuxdo"); put("phase", "finish"); put("outcome", "success")
+        populate()
+      })
+    } catch (_: Exception) { /* Diagnostics must not affect authentication. */ }
   }
 
   fun <T> within(block: () -> T): T {
@@ -200,39 +228,47 @@ internal class ManagedCookieResponses(
   }
 
   fun observed(url: String, source: String?, @Suppress("UNUSED_PARAMETER") header: String?) {
-    val scope = local.get() ?: return
-    scope.observe(url, source)
+    local.get()?.observe(url, source)
   }
 
   fun sending(request: Request, call: Call?, transport: String = "okhttp") {
     val scope = local.get() ?: return
     if (request.url.host != "linux.do" && !request.url.host.endsWith(".linux.do")) return
-    val clearance = cfClearanceValues(request.header("Cookie"))
-    val login = loginCookieValues(request.header("Cookie"))
+    val cookieHeader = request.header("Cookie")
+    val clearance = cfClearanceValues(cookieHeader)
+    val login = loginCookieValues(cookieHeader)
     val stored = runCatching { reader(request.url.toString()) }
-    emit(requestFields(request, call) + mapOf("operation" to "cookie-request", "cookieTransport" to transport,
-      "requestCookieEpoch" to scope.epoch, "cookieEpoch" to epoch,
-      "hasCfClearance" to clearance.any { it.isNotEmpty() },
-      "cfClearanceCount" to clearance.size,
-      "cfClearanceDistinctCount" to clearance.distinct().size,
-      "loginCookieCount" to login.size,
-      "hasLoginCookie" to (loginCookieValue(request.header("Cookie")) != null)) +
-      (if (stored.isSuccess) cfClearanceValues(stored.getOrNull()).let { storedClearance -> mapOf(
-        "hasStoredCfClearance" to storedClearance.any { it.isNotEmpty() },
-        "isCfClearanceCurrent" to (clearance == storedClearance),
-        "storedCfClearanceCount" to storedClearance.size,
-        "storedCfClearanceDistinctCount" to storedClearance.distinct().size,
-        "storedLoginCookieCount" to loginCookieValues(stored.getOrNull()).size,
-        "isLoginCookieCurrent" to (login == loginCookieValues(stored.getOrNull()))) } else emptyMap()) +
-      (request.header("User-Agent")?.let { mapOf("userAgentHash" to "%08x".format(it.hashCode())) } ?: emptyMap()))
+    emitEvent {
+      putRequestFields(request, call, this)
+      put("operation", "cookie-request"); put("cookieTransport", transport)
+      put("requestCookieEpoch", scope.epoch); put("cookieEpoch", epoch)
+      put("hasCfClearance", clearance.any { it.isNotEmpty() })
+      put("cfClearanceCount", clearance.size); put("cfClearanceDistinctCount", clearance.distinct().size)
+      put("loginCookieCount", login.size); put("hasLoginCookie", login.any { it.isNotEmpty() })
+      if (stored.isSuccess) {
+        val storedHeader = stored.getOrNull()
+        val storedClearance = cfClearanceValues(storedHeader)
+        val storedLogin = loginCookieValues(storedHeader)
+        put("hasStoredCfClearance", storedClearance.any { it.isNotEmpty() })
+        put("isCfClearanceCurrent", clearance == storedClearance)
+        put("storedCfClearanceCount", storedClearance.size)
+        put("storedCfClearanceDistinctCount", storedClearance.distinct().size)
+        put("storedLoginCookieCount", storedLogin.size); put("isLoginCookieCurrent", login == storedLogin)
+      }
+      request.header("User-Agent")?.let { put("userAgentHash", "%08x".format(it.hashCode())) }
+    }
   }
 
-  private fun requestFields(request: Request, call: Call?): Map<String, Any> = buildMap {
-    request.tag(RequestDiagnosticTag::class.java)?.fields()?.let(::putAll)
-    request.tag(ImageDiagnosticTag::class.java)?.fields()?.let(::putAll)
-    call?.let { put("callId", Integer.toHexString(System.identityHashCode(it))) }
-    put("cookieEndpoint", cookieEndpoint(request)); put("method", request.method)
+  private fun putRequestFields(request: Request, call: Call?, target: MutableMap<String, Any>) {
+    request.tag(RequestDiagnosticTag::class.java)?.putFields(target)
+    request.tag(ImageDiagnosticTag::class.java)?.putFields(target)
+    call?.let { target["callId"] = opaqueNetworkIdentity(it) }
+    target["cookieEndpoint"] = cookieEndpoint(request)
+    target["method"] = request.method
   }
+
+  private fun requestFields(request: Request, call: Call?): Map<String, Any> =
+    LinkedHashMap<String, Any>(10).also { putRequestFields(request, call, it) }
 
   fun fallbackRequest(request: Request): Request = synchronized(lock) {
     val scope = local.get() ?: return request
@@ -281,22 +317,32 @@ internal class ManagedCookieResponses(
   }
 
   fun setBarrier(value: Boolean, reason: String = "identity-change", diagnostics: Map<String, Any> = emptyMap()) = synchronized(lock) {
-    require(reason in setOf("startup", "source-change", "surface-open", "surface-close", "identity-change", "explicit-clear"))
+    require(reason in BARRIER_REASONS)
     if (reason != "startup" || blocked != value) epoch++
     updateHandoff(true, surfaceClearance)
     val clearance = if (reason == "startup") null else runCatching { cfClearanceValues(reader("https://linux.do/")) }
-    if (reason == "surface-open") {
-      updateHandoff(blocked, clearance?.getOrNull())
+    if (reason == "surface-open") updateHandoff(blocked, clearance?.getOrNull())
+    val fields = buildMap<String, Any> {
+      for ((key, entryValue) in diagnostics) if (key in BARRIER_DIAGNOSTIC_KEYS) put(key, entryValue)
+      put("operation", "cookie-barrier")
+      put("cookieEpoch", epoch)
+      put("cookieBarrierReason", reason)
+      if (reason != "startup") {
+        runCatching { loginCookieValue(reader("https://linux.do/")) != null }.getOrNull()?.let { put("hasLoginCookie", it) }
+      }
+      val surfaceTransition = reason == "surface-open" || reason == "surface-close"
+      if (surfaceTransition) {
+        put("cookieTransport", "webview")
+        putAll(cookieInfoFields())
+      }
+      if (clearance?.isSuccess == true) {
+        val values = clearance.getOrThrow()
+        put("hasCfClearance", values.any { it.isNotEmpty() })
+        if (reason == "surface-close" && surfaceClearance != null) {
+          put("didCfClearanceChange", surfaceClearance != values)
+        }
+      }
     }
-    val fields = diagnostics.filterKeys { it in setOf("appSessionId", "traceId", "surfaceGeneration") } +
-      mapOf("operation" to "cookie-barrier", "cookieEpoch" to epoch, "cookieBarrierReason" to reason) +
-      (if (reason == "startup") emptyMap() else try { mapOf("hasLoginCookie" to (loginCookieValue(reader("https://linux.do/")) != null)) }
-        catch (_: Exception) { emptyMap() }) +
-      (if (reason == "surface-open" || reason == "surface-close") mapOf("cookieTransport" to "webview") else emptyMap()) +
-      (if (clearance?.isSuccess == true) mapOf("hasCfClearance" to clearance.getOrThrow().any { it.isNotEmpty() }) else emptyMap()) +
-      (if (reason == "surface-open" || reason == "surface-close") cookieInfoFields() else emptyMap()) +
-      (if (reason == "surface-close" && surfaceClearance != null && clearance?.isSuccess == true)
-        mapOf("didCfClearanceChange" to (surfaceClearance != clearance.getOrNull())) else emptyMap())
     if (reason == "surface-close" || reason == "identity-change" || reason == "explicit-clear") {
       updateHandoff(blocked, null)
     }
@@ -412,7 +458,7 @@ internal object LinuxDoCookieResponses {
 
 internal fun writePlatformCookieResponses(url: String, values: List<String>): CookieResponseBatch {
   val batch = CookieResponseBatch(values.size)
-  val posted = Handler(Looper.getMainLooper()).post {
+  val posted = mainLooperHandler.post {
     values.forEachIndexed { index, value ->
       if (batch.abandoned.get()) batch.skip(index)
       else try {

@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { setTimeout } from 'node:timers/promises';
-
 import { androidGestureCommands } from './agent-device-runtime.mjs';
+import { feedSecondaryRectForSource, selectedFeedSourceNode, sendMotionEvents } from './feed-gesture-helpers.mjs';
 
 // Run against an already open Feed on the explicitly selected device; no installation or data reset.
 const serial = process.env.ANDROID_SERIAL;
@@ -32,16 +31,14 @@ for (const [terminal, direction] of [
   const middle = start + direction * Math.round(original.width * 0.04);
   const end = start + direction * Math.round(original.width * 0.1);
   try {
-    execFileSync('adb', [
-      '-s',
-      serial,
-      'shell',
-      `input motionevent DOWN ${start} ${y}; input motionevent MOVE ${middle} ${y}; ` +
-        `input motionevent MOVE ${end} ${y}`
+    sendMotionEvents(serial, [
+      ['DOWN', start, y],
+      ['MOVE', middle, y],
+      ['MOVE', end, y]
     ]);
     assert.notDeepEqual(bounds(), original, 'The page must actually move before cancellation.');
   } finally {
-    execFileSync('adb', ['-s', serial, 'shell', `input motionevent ${terminal} ${end} ${y}`]);
+    sendMotionEvents(serial, [[terminal, end, y]]);
   }
   await setTimeout(1000);
   if (terminal === 'CANCEL') {
@@ -53,13 +50,9 @@ for (const [terminal, direction] of [
   } else {
     // A normal release may commit the adjacent source according to native velocity.
     const nodes = snapshot();
-    const selected = nodes.find(
-      (node) => node.identifier?.startsWith('feed-source-') && node.label?.includes('已选择')
-    );
-    const scene = nodes.find(
-      (node) => node.identifier === selected?.identifier.replace('feed-source-', 'feed-secondary-')
-    );
-    assert(scene?.rect.x === 0 && scene.rect.width === original.width, 'Normal release must settle on one full page.');
+    const selected = selectedFeedSourceNode(nodes);
+    const rect = selected ? feedSecondaryRectForSource(nodes, selected.identifier) : undefined;
+    assert(rect?.x === 0 && rect.width === original.width, 'Normal release must settle on one full page.');
   }
 }
 console.log('PASS: mid-list horizontal cancellation and release restore page bounds in both directions.');

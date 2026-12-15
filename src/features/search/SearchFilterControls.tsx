@@ -210,7 +210,7 @@ export function FilterOptionRow({
   title?: string;
   onPress: () => void;
 }) {
-  const checkColor = theme.dark ? theme.primary : theme.primaryStrong;
+  const checkColor = theme.accent;
   return (
     <Pressable
       testID={testID}

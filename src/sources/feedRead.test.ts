@@ -20,6 +20,15 @@ import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnostic
 import { getDefaultAndroidWebViewUserAgent } from '@/platform/android/androidWebViewUserAgent';
 import { isExplicitlyUnseenLinuxDoTopic } from '@/sources/linuxdo/feedReadingEvidence';
 import * as v2exReader from '@/sources/v2ex/reader';
+import {
+  expectFeedPageIds,
+  expectUniqueTopicCount,
+  loopingFeedFetcher,
+  orderedFeedFetcher,
+  overlappingFeedPages,
+  pagedFeedFetcher
+} from '../../tests/helpers/linuxDoFeed';
+import { createTestTopic } from '../../tests/helpers/topicFixtures';
 
 function publicFeedCursor(sourceList: readonly Source[], wire: object) {
   const bind = JSON.stringify([sourceList.map((source) => [source, 'public']), '', '']);
@@ -210,14 +219,7 @@ describe('feed read', () => {
   });
 
   it('drains buffered rows and keeps a new opaque position on the same upstream page', async () => {
-    const topic = (id: string) => ({
-      source: 'v2ex' as const,
-      id,
-      title: id,
-      author: 'tester',
-      url: `https://www.v2ex.com/t/${id}`,
-      createdAt: ''
-    });
+    const topic = (id: string) => createTestTopic('v2ex', id, { title: id, author: 'tester' });
     const adapter = vi
       .spyOn(v2exReader, 'getV2exFeed')
       .mockResolvedValueOnce({ items: [topic('3')], errors: {}, hasMore: true, nextPage: 2, nextCursor: 'new' })
@@ -1027,15 +1029,11 @@ describe('feed read', () => {
     const cursor = publicFeedCursor(['nodeseek', 'linuxdo', 'v2ex', 'yaohuo'], {
       buffers: {
         v2ex: [
-          {
-            source: 'v2ex',
-            id: 'buffered',
+          createTestTopic('v2ex', 'buffered', {
             title: 'Buffered topic',
-            author: 'alice',
-            url: 'https://www.v2ex.com/t/buffered',
             createdAt: '2026-08-06T00:00:00.000Z',
             replyCount: 0
-          }
+          })
         ]
       },
       nextPages: { nodeseek: 2, linuxdo: 2, v2ex: 2, yaohuo: 2 },
@@ -1436,14 +1434,11 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       const url = new URL(input);
       requests.push(url.pathname + url.search);
       if (url.pathname === '/filter.json')
-        return new Response(JSON.stringify({ errors: ['Pin index unavailable'] }), { status: 503 });
+        return jsonTextResponse({ errors: ['Pin index unavailable'] }, { status: 503 });
       const page = Number(url.searchParams.get('page') || 0);
       const topics =
         page === 0 ? pins : page === 1 ? [linuxDoTopic(1), linuxDoTopic(3)] : [linuxDoTopic(2), linuxDoTopic(4)];
-      return linuxDoListResponse({
-        topics,
-        more_topics_url: page < 2 ? `/latest?order=created&page=${page + 1}` : null
-      });
+      return linuxDoListResponse(topics, page < 2 ? `/latest?order=created&page=${page + 1}` : null);
     });
     const options = {
       source: 'all' as const,
@@ -1472,9 +1467,9 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     const requestedPages: (string | null)[] = [];
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
+      if (!url.searchParams.has('order')) return linuxDoListResponse([]);
       requestedPages.push(url.searchParams.get('page'));
-      return linuxDoListResponse({ topics: [linuxDoTopic(1)], more_topics_url: '/latest?order=created&page=1' });
+      return linuxDoListResponse([linuxDoTopic(1)], '/latest?order=created&page=1');
     });
 
     const options = { source: 'all' as const, includedSources: ['linuxdo'] as const, limit: 30, fetcher };
@@ -1493,13 +1488,13 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     const pageRows = [linuxDoTopic(1), linuxDoTopic(2), linuxDoTopic(3)];
     const fetcher = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
+      if (!url.searchParams.has('order')) return linuxDoListResponse([]);
       const pageParam = url.searchParams.get('page');
       requestedPages.push(pageParam);
-      return linuxDoListResponse({
-        topics: pageParam === '3' ? [linuxDoTopic(4), linuxDoTopic(5), linuxDoTopic(6)] : pageRows,
-        more_topics_url: pageParam === '3' ? null : `/latest?order=created&page=${Number(pageParam || 0) + 1}`
-      });
+      return linuxDoListResponse(
+        pageParam === '3' ? [linuxDoTopic(4), linuxDoTopic(5), linuxDoTopic(6)] : pageRows,
+        pageParam === '3' ? null : `/latest?order=created&page=${Number(pageParam || 0) + 1}`
+      );
     });
 
     const first = await getFeed({ source: 'all', includedSources: ['linuxdo'], limit: 3, fetcher });
@@ -1529,17 +1524,12 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
 
   it('bounds consecutive invalid linux.do pages in aggregate reads while preserving valid topics', async () => {
     const requestedPages: (string | null)[] = [];
-    const fetcher = vi.fn(async (input: string) => {
-      const url = new URL(input);
-      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
-      const pageParam = url.searchParams.get('page');
-      requestedPages.push(pageParam);
-      const page = Number(pageParam || 0);
+    const fetcher = orderedFeedFetcher(requestedPages, (page) => {
       if (page > 2) throw new Error('exceeded invalid page bound');
-      return linuxDoListResponse({
-        topics: page === 0 ? [linuxDoTopic(1)] : page === 1 ? [{ id: 91 }] : [{}],
-        more_topics_url: '/latest?page=next'
-      });
+      return linuxDoListResponse(
+        page === 0 ? [linuxDoTopic(1)] : page === 1 ? [{ id: 91 }] : [{}],
+        '/latest?page=next'
+      );
     });
 
     const options = { source: 'all' as const, includedSources: ['linuxdo'] as const, limit: 3, fetcher };
@@ -1562,16 +1552,8 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
         [1, [linuxDoTopic(3), linuxDoTopic(4)]],
         [2, [linuxDoTopic(5), linuxDoTopic(6)]]
       ]);
-      const fetcher = vi.fn(async (input: string) => {
-        const url = new URL(input);
-        if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
-        const pageParam = url.searchParams.get('page');
-        requestedPages.push(pageParam);
-        const page = Number(pageParam || 0);
-        return linuxDoListResponse({
-          topics: pages.get(page) ?? [],
-          more_topics_url: page < 2 ? '/latest?page=next' : null
-        });
+      const fetcher = orderedFeedFetcher(requestedPages, (page) => {
+        return linuxDoListResponse(pages.get(page) ?? [], page < 2 ? '/latest?page=next' : null);
       });
 
       const baseOptions =
@@ -1607,16 +1589,11 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
 
   it('stops cleanly in aggregate reads when the last linux.do page points to its own position', async () => {
     const requestedPages: (string | null)[] = [];
-    const fetcher = vi.fn(async (input: string) => {
-      const url = new URL(input);
-      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
-      const pageParam = url.searchParams.get('page');
-      requestedPages.push(pageParam);
-      const page = Number(pageParam || 0);
-      return linuxDoListResponse({
-        topics: page === 0 ? [linuxDoTopic(1), linuxDoTopic(2)] : [linuxDoTopic(3)],
-        more_topics_url: '/latest?order=created&page=1'
-      });
+    const fetcher = orderedFeedFetcher(requestedPages, (page) => {
+      return linuxDoListResponse(
+        page === 0 ? [linuxDoTopic(1), linuxDoTopic(2)] : [linuxDoTopic(3)],
+        '/latest?order=created&page=1'
+      );
     });
 
     const options = { source: 'all' as const, includedSources: ['linuxdo'] as const, limit: 5, fetcher };
@@ -1637,15 +1614,14 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       const pageParam = url.searchParams.get('page');
       requestedPages.push(pageParam);
       const page = Number(pageParam || 0);
-      return linuxDoListResponse({
-        topics:
-          page === 1
-            ? Array.from({ length: 30 }, (_, index) => linuxDoTopic(31 + index))
-            : page === 2
-              ? [linuxDoTopic(61), linuxDoTopic(62)]
-              : [],
-        more_topics_url: page === 1 ? '/latest?order=created&page=2' : null
-      });
+      return linuxDoListResponse(
+        page === 1
+          ? Array.from({ length: 30 }, (_, index) => linuxDoTopic(31 + index))
+          : page === 2
+            ? [linuxDoTopic(61), linuxDoTopic(62)]
+            : [],
+        page === 1 ? '/latest?order=created&page=2' : null
+      );
     });
 
     const legacyAggregateCursor = encodeURIComponent(
@@ -1675,7 +1651,7 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       fetcher
     });
     expect(requestedPages).toEqual(['1']);
-    expect(first.items.map((item) => item.id)).toEqual(Array.from({ length: 30 }, (_, index) => String(31 + index)));
+    expectFeedPageIds(first.items, 31);
     expect(first).toMatchObject({ hasMore: true, nextPage: 3 });
     const wire = JSON.parse(decodeURIComponent(first.nextCursor || '')) as {
       nextPages?: Record<string, number>;
@@ -1709,9 +1685,9 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       if (url.searchParams.has('order')) {
         pages.push(url.searchParams.get('page'));
         expect(url.searchParams.get('category')).toBe('42');
-        return linuxDoListResponse({ topics: [linuxDoTopic(31)] });
+        return linuxDoListResponse([linuxDoTopic(31)]);
       }
-      return linuxDoListResponse({ topics: [] });
+      return linuxDoListResponse([]);
     });
     const result = await getFeed({
       source: 'all',
@@ -1735,9 +1711,9 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       }));
       const fetcher = vi.fn(async (input: string) => {
         const url = new URL(input);
-        if (url.pathname === '/filter.json') return linuxDoListResponse({ topics: [rows[0]] });
-        if (url.searchParams.get('page')) return linuxDoListResponse({ topics: [linuxDoTopic(31)] });
-        return linuxDoListResponse({ topics: rows, more_topics_url: '/latest?order=created&page=1' });
+        if (url.pathname === '/filter.json') return linuxDoListResponse([rows[0]]);
+        if (url.searchParams.get('page')) return linuxDoListResponse([linuxDoTopic(31)]);
+        return linuxDoListResponse(rows, '/latest?order=created&page=1');
       });
       const options = {
         source: 'all' as const,
@@ -1767,11 +1743,11 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       const page = url.searchParams.get('page');
       linuxDoRequests.push([url.pathname, page]);
       if (!latestReady || page) return new Response(null, { status: 503 });
-      if (url.pathname === '/filter.json') return linuxDoListResponse({ topics: [pin] });
-      return linuxDoListResponse({
-        topics: [pin, ...Array.from({ length: 29 }, (_, index) => linuxDoTopic(index + 2))],
-        more_topics_url: '/latest?order=created&page=1'
-      });
+      if (url.pathname === '/filter.json') return linuxDoListResponse([pin]);
+      return linuxDoListResponse(
+        [pin, ...Array.from({ length: 29 }, (_, index) => linuxDoTopic(index + 2))],
+        '/latest?order=created&page=1'
+      );
     });
     const options = {
       source: 'all' as const,
@@ -1812,16 +1788,16 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       const page = Number(pageParam || 0);
       const pinned = url.pathname === '/filter.json';
       if (!pinned) pages.push(pageParam);
-      return linuxDoListResponse({
-        topics: topicsAt(page),
-        more_topics_url: pinned
+      return linuxDoListResponse(
+        topicsAt(page),
+        pinned
           ? page === 0
             ? '/filter?q=in%3Apinned&page=1'
             : null
           : page < 2
             ? `/latest?order=created&page=${page + 1}`
             : null
-      });
+      );
     });
     const result = await getFeed({
       source: 'all',
@@ -1832,7 +1808,7 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     });
     expect(pages).toEqual([null, '1', '2']);
     expect(fetcher).toHaveBeenCalledTimes(5);
-    expect(result.items.map((item) => item.id)).toEqual(Array.from({ length: 30 }, (_, index) => String(61 + index)));
+    expectFeedPageIds(result.items, 61);
     expect(result).toMatchObject({ hasMore: false, errors: {} });
   });
 
@@ -1851,14 +1827,11 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
             '<div class="cell item"><a class="topic-link" href="/t/102#reply0">V2EX 102</a></div>'
         );
       }
-      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
+      if (!url.searchParams.has('order')) return linuxDoListResponse([]);
       const pageParam = url.searchParams.get('page');
       linuxDoPages.push(pageParam);
       const page = Number(pageParam || 0);
-      return linuxDoListResponse({
-        topics: pages.get(page) ?? [],
-        more_topics_url: page < 2 ? '/latest?page=next' : null
-      });
+      return linuxDoListResponse(pages.get(page) ?? [], page < 2 ? '/latest?page=next' : null);
     });
 
     const options = {
@@ -1973,29 +1946,26 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
             '<div class="cell item"><a class="topic-link" href="/t/503#reply0">V2EX 503</a><span title="2026-10-01 19:50:00 +08:00"></span></div>'
         );
       }
-      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
+      if (!url.searchParams.has('order')) return linuxDoListResponse([]);
       const upstreamPage = Number(url.searchParams.get('page') || 0);
       if (upstreamPage === 0) {
-        return linuxDoListResponse({
-          topics: [linuxDoTopic(1), linuxDoTopic(2), linuxDoTopic(3), linuxDoTopic(4)],
-          more_topics_url: '/latest?order=created&page=1'
-        });
+        return linuxDoListResponse(
+          [linuxDoTopic(1), linuxDoTopic(2), linuxDoTopic(3), linuxDoTopic(4)],
+          '/latest?order=created&page=1'
+        );
       }
       if (upstreamPage === 1) {
-        return linuxDoListResponse({
-          topics: [
+        return linuxDoListResponse(
+          [
             { ...linuxDoTopic(3), pinned: true, pinned_globally: true },
             { ...linuxDoTopic(4), required_trust_level: 3 },
             linuxDoTopic(5),
             linuxDoTopic(6)
           ],
-          more_topics_url: '/latest?order=created&page=2'
-        });
+          '/latest?order=created&page=2'
+        );
       }
-      return linuxDoListResponse({
-        topics: [linuxDoTopic(3), linuxDoTopic(7)],
-        more_topics_url: null
-      });
+      return linuxDoListResponse([linuxDoTopic(3), linuxDoTopic(7)], null);
     });
 
     const options = {
@@ -2046,23 +2016,17 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       let page1Reads = 0;
       const fetcher = vi.fn(async (input: string) => {
         const url = new URL(input);
-        if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
+        if (!url.searchParams.has('order')) return linuxDoListResponse([]);
         const upstreamPage = Number(url.searchParams.get('page') || 0);
         if (upstreamPage === 0) {
-          return linuxDoListResponse({ topics: page0, more_topics_url: '/latest?order=created&page=1' });
+          return linuxDoListResponse(page0, '/latest?order=created&page=1');
         }
         if (upstreamPage === 1) {
           page1Reads += 1;
-          return linuxDoListResponse({
-            topics: page1Reads === 1 ? initialPage1 : shiftedPage1,
-            more_topics_url: '/latest?order=created&page=2'
-          });
+          return linuxDoListResponse(page1Reads === 1 ? initialPage1 : shiftedPage1, '/latest?order=created&page=2');
         }
         const topics = upstreamPage === 2 ? page2 : upstreamPage === 3 ? page3 : upstreamPage === 4 ? page4 : [];
-        return linuxDoListResponse({
-          topics,
-          more_topics_url: upstreamPage < 4 ? `/latest?order=created&page=${upstreamPage + 1}` : null
-        });
+        return linuxDoListResponse(topics, upstreamPage < 4 ? `/latest?order=created&page=${upstreamPage + 1}` : null);
       });
 
       const baseOptions =
@@ -2102,30 +2066,30 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
         );
       }
       if (url.pathname === '/filter.json' || !url.searchParams.has('order')) {
-        return linuxDoListResponse({ topics: [] });
+        return linuxDoListResponse([]);
       }
       const upstreamPage = Number(url.searchParams.get('page') || 0);
       if (upstreamPage === 0) {
-        return linuxDoListResponse({
-          topics: [
+        return linuxDoListResponse(
+          [
             { ...linuxDoTopic(1), unseen: true, highest_post_number: 5 },
             { ...linuxDoTopic(2), unseen: true, highest_post_number: 5 },
             { ...linuxDoTopic(30), unseen: true, highest_post_number: 10 },
             { ...linuxDoTopic(31), unseen: true, highest_post_number: 8 }
           ],
-          more_topics_url: '/latest?order=created&page=1'
-        });
+          '/latest?order=created&page=1'
+        );
       }
-      return linuxDoListResponse({
-        topics: hasUpdates
+      return linuxDoListResponse(
+        hasUpdates
           ? [
               { ...linuxDoTopic(30), unseen: false, last_read_post_number: 7, highest_post_number: 12 },
               { ...linuxDoTopic(31), unseen: false, highest_post_number: 8 },
               { ...linuxDoTopic(32), unseen: true, highest_post_number: 6 }
             ]
           : [],
-        more_topics_url: null
-      });
+        null
+      );
     });
 
     const discourseAuth = { authenticated: true, readingScope: 'alice:buffered-reading', userAgent: 'fixture' };
@@ -2163,63 +2127,31 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
 
   it('delivers 90 unique linux.do topics in aggregate feeds across 1-30 -> 31-60 -> 1-30 -> 16-30 -> 61-90', async () => {
     const requestedPages: (string | null)[] = [];
-    const pages = new Map<number, ReturnType<typeof linuxDoTopic>[]>([
-      [0, Array.from({ length: 30 }, (_, index) => linuxDoTopic(index + 1))],
-      [1, Array.from({ length: 30 }, (_, index) => linuxDoTopic(index + 31))],
-      [2, Array.from({ length: 30 }, (_, index) => linuxDoTopic(index + 1))],
-      [3, Array.from({ length: 15 }, (_, index) => linuxDoTopic(index + 16))],
-      [4, Array.from({ length: 30 }, (_, index) => linuxDoTopic(index + 61))]
-    ]);
-    const fetcher = vi.fn(async (input: string) => {
-      const url = new URL(input);
-      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
-      const pageParam = url.searchParams.get('page');
-      requestedPages.push(pageParam);
-      const upstreamPage = Number(pageParam || 0);
-      return linuxDoListResponse({
-        topics: pages.get(upstreamPage) ?? [],
-        more_topics_url: upstreamPage < 4 ? `/latest?order=created&page=${upstreamPage + 1}` : null
-      });
-    });
+    const fetcher = pagedFeedFetcher(requestedPages, overlappingFeedPages(linuxDoTopic));
 
     const options = { source: 'all' as const, includedSources: ['linuxdo'] as const, limit: 30, fetcher };
     const first = await getFeed(options);
     expect(requestedPages).toEqual([null]);
-    expect(first.items.map((item) => item.id)).toEqual(Array.from({ length: 30 }, (_, index) => String(index + 1)));
+    expectFeedPageIds(first.items, 1);
 
     requestedPages.length = 0;
     const second = await getFeed({ ...options, page: first.nextPage!, cursor: first.nextCursor ?? undefined });
     expect(requestedPages).toEqual(['1']);
-    expect(second.items.map((item) => item.id)).toEqual(Array.from({ length: 30 }, (_, index) => String(index + 31)));
+    expectFeedPageIds(second.items, 31);
 
     requestedPages.length = 0;
     const third = await getFeed({ ...options, page: second.nextPage!, cursor: second.nextCursor ?? undefined });
     expect(requestedPages).toEqual(['2', '3', '4']);
-    expect(third.items.map((item) => item.id)).toEqual(Array.from({ length: 30 }, (_, index) => String(index + 61)));
+    expectFeedPageIds(third.items, 61);
     expect(third).toMatchObject({ hasMore: false, nextPage: null, nextCursor: undefined });
 
     const allIds = [...first.items, ...second.items, ...third.items].map((item) => item.id);
-    expect(allIds).toHaveLength(90);
-    expect(new Set(allIds).size).toBe(90);
+    expectUniqueTopicCount(allIds, 90);
   });
 
   it('preserves 240 unique linux.do topics in aggregate feeds on an 8-page loop and stops automatic serial reads', async () => {
     const requestedPages: (string | null)[] = [];
-    const pages = Array.from({ length: 8 }, (_, pageIndex) =>
-      Array.from({ length: 30 }, (_, offset) => linuxDoTopic(pageIndex * 30 + offset + 1))
-    );
-    const fetcher = vi.fn(async (input: string) => {
-      const url = new URL(input);
-      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
-      const pageParam = url.searchParams.get('page');
-      requestedPages.push(pageParam);
-      const upstreamPage = Number(pageParam || 0);
-      if (upstreamPage > 13) throw new Error('infinite 8-page aggregate loop');
-      return linuxDoListResponse({
-        topics: upstreamPage < 8 ? pages[upstreamPage]! : [...pages[upstreamPage % 8]!].reverse(),
-        more_topics_url: `/latest?order=created&page=${upstreamPage + 1}`
-      });
-    });
+    const fetcher = loopingFeedFetcher(requestedPages, linuxDoTopic, 'advancing-url');
 
     const options = { source: 'all' as const, includedSources: ['linuxdo'] as const, limit: 30, fetcher };
     const collected: string[] = [];
@@ -2230,8 +2162,7 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
       collected.push(...current.items.map((item) => item.id));
     }
 
-    expect(collected).toHaveLength(240);
-    expect(new Set(collected).size).toBe(240);
+    expectUniqueTopicCount(collected, 240);
     expect(current).toMatchObject({ hasMore: true, manualContinuation: true, nextPage: 10, errors: {} });
     expect(requestedPages).toEqual([null, ...Array.from({ length: 13 }, (_, index) => String(index + 1))]);
   });
@@ -2252,26 +2183,20 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
             '<a href="/recent">更多新主题</a>'
         );
       }
-      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
+      if (!url.searchParams.has('order')) return linuxDoListResponse([]);
       const pageParam = url.searchParams.get('page');
       linuxDoPages.push(pageParam);
       const upstreamPage = Number(pageParam || 0);
       if (upstreamPage === 0) {
-        return linuxDoListResponse({
-          topics: Array.from({ length: 16 }, (_, index) => linuxDoTopic(index + 1)),
-          more_topics_url: '/latest?order=created&page=1'
-        });
+        return linuxDoListResponse(
+          Array.from({ length: 16 }, (_, index) => linuxDoTopic(index + 1)),
+          '/latest?order=created&page=1'
+        );
       }
       if (upstreamPage >= 1 && upstreamPage <= 6) {
-        return linuxDoListResponse({
-          topics: [linuxDoTopic(upstreamPage)],
-          more_topics_url: `/latest?order=created&page=${upstreamPage + 1}`
-        });
+        return linuxDoListResponse([linuxDoTopic(upstreamPage)], `/latest?order=created&page=${upstreamPage + 1}`);
       }
-      return linuxDoListResponse({
-        topics: upstreamPage === 7 ? [linuxDoTopic(17), linuxDoTopic(18)] : [],
-        more_topics_url: null
-      });
+      return linuxDoListResponse(upstreamPage === 7 ? [linuxDoTopic(17), linuxDoTopic(18)] : [], null);
     });
 
     const options = { source: 'all' as const, includedSources: ['linuxdo', 'v2ex'] as const, limit: 8, fetcher };
@@ -2318,26 +2243,21 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
 
   it('forwards already-displayed linux.do metadata updates via aggregate topicUpdates without consuming the 30-item quota or duplicating rows', async () => {
     const requestedPages: (string | null)[] = [];
-    const fetcher = vi.fn(async (input: string) => {
-      const url = new URL(input);
-      if (!url.searchParams.has('order')) return linuxDoListResponse({ topics: [] });
-      const pageParam = url.searchParams.get('page');
-      requestedPages.push(pageParam);
-      const upstreamPage = Number(pageParam || 0);
+    const fetcher = orderedFeedFetcher(requestedPages, (upstreamPage) => {
       if (upstreamPage === 0) {
-        return linuxDoListResponse({
-          topics: Array.from({ length: 30 }, (_, index) => linuxDoTopic(index + 1)),
-          more_topics_url: '/latest?order=created&page=1'
-        });
+        return linuxDoListResponse(
+          Array.from({ length: 30 }, (_, index) => linuxDoTopic(index + 1)),
+          '/latest?order=created&page=1'
+        );
       }
-      return linuxDoListResponse({
-        topics: [
+      return linuxDoListResponse(
+        [
           { ...linuxDoTopic(1), pinned: true, pinned_globally: true },
           { ...linuxDoTopic(2), required_trust_level: 3 },
           ...Array.from({ length: 30 }, (_, index) => linuxDoTopic(index + 31))
         ],
-        more_topics_url: null
-      });
+        null
+      );
     });
 
     const options = { source: 'all' as const, includedSources: ['linuxdo'] as const, limit: 30, fetcher };
@@ -2348,7 +2268,7 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
     requestedPages.length = 0;
     const second = await getFeed({ ...options, page: first.nextPage!, cursor: first.nextCursor ?? undefined });
     expect(requestedPages).toEqual(['1']);
-    expect(second.items.map((item) => item.id)).toEqual(Array.from({ length: 30 }, (_, index) => String(index + 31)));
+    expectFeedPageIds(second.items, 31);
     const updates = (second as { topicUpdates?: { id: string; pinned?: boolean; accessRequirement?: unknown }[] })
       .topicUpdates;
     expect(updates?.map((item) => item.id)).toEqual(['1', '2']);
@@ -2369,10 +2289,10 @@ describe('linux.do feed pagination through single-site and aggregate entries', (
         const [b, tail] = pathname === '/' ? [200, '<a href="/recent">更多</a>'] : [150, ''];
         return new Response(Array.from({ length: 9 }, (_, i) => row(b - i)).join('') + tail);
       }
-      if (emptySite === 'linuxdo' || !searchParams.has('order')) return linuxDoListResponse({ topics: [] });
+      if (emptySite === 'linuxdo' || !searchParams.has('order')) return linuxDoListResponse([]);
       const first = !searchParams.get('page');
       const topics = first ? Array.from({ length: 9 }, (_, i) => linuxDoTopic(i + 1)) : [linuxDoTopic(101)];
-      return linuxDoListResponse({ topics, more_topics_url: first ? '/latest?order=created&page=1' : null });
+      return linuxDoListResponse(topics, first ? '/latest?order=created&page=1' : null);
     });
     const opts = { source: 'all' as const, includedSources: ['v2ex', 'linuxdo'] as const, limit: 6, fetcher };
     const p1 = await getFeed(opts);

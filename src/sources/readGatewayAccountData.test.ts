@@ -7,7 +7,9 @@ const { emptySecureStore } = await vi.hoisted(() => import('../../tests/helpers/
 vi.mock('expo-secure-store', emptySecureStore);
 vi.mock('@/platform/network/networkProxy', () => ({ recoverReadNetworkRuntime: vi.fn() }));
 
+import { createSessionRuntimeSnapshot } from '../../tests/helpers/accountSessions';
 import { createReadGateway } from './readGateway';
+import { textFetcher } from '../../tests/helpers/textFetcher';
 
 const stardustPayload = {
   success: true,
@@ -28,18 +30,14 @@ const stardustPayload = {
   cursor: 91
 };
 
-function session(overrides: Partial<SessionRuntimeSnapshot> = {}): SessionRuntimeSnapshot {
-  return {
-    source: 'nodeseek',
+const session = (overrides: Partial<SessionRuntimeSnapshot> = {}) =>
+  createSessionRuntimeSnapshot('nodeseek', {
     authenticated: true,
-    authSurfaceOpen: false,
     identityKey: 'nodeseek:7',
     identityTrust: 'confirmed',
     sessionEpoch: 4,
-    sourceEnabled: true,
     ...overrides
-  };
-}
+  });
 
 describe('managed private account data', () => {
   it('uses managed transport and the business User request owner for income records', async () => {
@@ -96,11 +94,8 @@ describe('managed private account data', () => {
   });
 
   it('assigns the User fallback intent when the Yaohuo overview provider supplies none', async () => {
-    const fetcher = vi.fn<Fetcher>(
-      async () =>
-        new Response(
-          '<div class="myfile-page"><span class="chip-id">ID:7</span><span class="user-nickname">alice</span></div>'
-        )
+    const fetcher = textFetcher(
+      '<div class="myfile-page"><span class="chip-id">ID:7</span><span class="user-nickname">alice</span></div>'
     );
     const gateway = createReadGateway({
       fetcher,
@@ -264,13 +259,10 @@ describe('managed private account data', () => {
   );
 
   it('keeps Stardust Cloudflare failures in the existing challenge path without public fallback', async () => {
-    const fetcher = vi.fn<Fetcher>(
-      async () =>
-        new Response('<html>Checking your browser</html>', {
-          status: 403,
-          headers: { 'cf-mitigated': 'challenge', 'content-type': 'text/html' }
-        })
-    );
+    const fetcher = textFetcher('<html>Checking your browser</html>', {
+      status: 403,
+      headers: { 'cf-mitigated': 'challenge', 'content-type': 'text/html' }
+    });
     const anonymousFetcher = vi.fn();
     const gateway = createReadGateway({
       fetcher,

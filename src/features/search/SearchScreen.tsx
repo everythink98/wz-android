@@ -459,12 +459,7 @@ export const SearchScreen = memo(function SearchScreen({
               onPress={() => submitSearch(item.query)}
             >
               {android ? (
-                <NativeListIcon
-                  icon="history"
-                  color={theme.muted}
-                  accessible={false}
-                  style={{ width: 17, height: 17, flexShrink: 0 }}
-                />
+                <NativeListIcon icon="history" color={theme.muted} accessible={false} style={styles.historyIcon} />
               ) : (
                 <History size={17} color={theme.muted} strokeWidth={1.9} style={styles.removableChipIcon} />
               )}
@@ -481,7 +476,7 @@ export const SearchScreen = memo(function SearchScreen({
               }}
             >
               {android ? (
-                <NativeListIcon icon="close" color={theme.muted} accessible={false} style={{ width: 16, height: 16 }} />
+                <NativeListIcon icon="close" color={theme.muted} accessible={false} style={styles.closeIcon} />
               ) : (
                 <X size={16} color={theme.muted} strokeWidth={2.2} />
               )}

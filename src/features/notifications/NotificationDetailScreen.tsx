@@ -1,3 +1,4 @@
+import { clipped } from '@/ui/theme/layout';
 import { usePrivateMessageViewport } from './usePrivateMessageViewport';
 import { useStartupPageLayout } from '@/ui/navigation/startupPageLayout';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
@@ -24,7 +25,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { sourceCatalog, type NotificationSource } from '@/domain/forum/sourceCatalog';
 import { parseForumTopicDestination } from '@/domain/forum/links';
 import type { TopicLocationTarget, Topic, UserReference } from '@/domain/forum/models';
-import type { ForumNotification, NotificationDetail } from '@/domain/notifications/models';
+import type { ForumNotification, NotificationDetail, NotificationMessage } from '@/domain/notifications/models';
 import { recordUserInteraction } from '@/platform/network/userPresence';
 import { Avatar } from '@/ui/avatar/Avatar';
 import { AppButton, FloatingIconButton } from '@/ui/controls/ButtonControls';
@@ -203,7 +204,7 @@ const DetailHtml = memo(function DetailHtml({
           style={[
             imageProps.style,
             size,
-            { overflow: 'hidden' },
+            clipped,
             isPendingPlaceholder && { backgroundColor: theme.surface2, borderRadius: readerRadii.content }
           ]}
           onPress={(event) => {
@@ -389,6 +390,87 @@ const DetailHtml = memo(function DetailHtml({
   );
 });
 
+function createImageCatalogReader(documentUrl: string) {
+  const read = createNotificationImagePreviewReader(documentUrl, 'readonly');
+  let previous: ReturnType<typeof prepareImagePreviewCatalog> | undefined;
+  return (value: NotificationDetail | undefined, width: number) => {
+    previous = prepareImagePreviewCatalog(read(value), width, PixelRatio.get(), previous);
+    return previous;
+  };
+}
+
+const ConversationMessage = memo(function ConversationMessage({
+  message,
+  anchored,
+  onMeasure,
+  messageSource,
+  systemTimeline,
+  contentWidth,
+  mediaContext,
+  openImagePreview,
+  onOpenExternalUrl,
+  onOpenTopic
+}: {
+  message: NotificationMessage;
+  anchored: boolean;
+  onMeasure?: (id: string, layout: { y: number; height: number }) => void;
+  messageSource: NotificationSource;
+  systemTimeline: boolean;
+  openImagePreview: OpenImagePreview;
+} & Pick<ComponentProps<typeof DetailHtml>, 'contentWidth' | 'mediaContext' | 'onOpenExternalUrl' | 'onOpenTopic'>) {
+  const { styles } = useReaderThemeStyles(createNotificationStyles);
+  const mine = message.mine === true;
+  const other = message.mine === false;
+  const unknown = message.mine === undefined;
+  const attribution = unknown && message.author !== '发送者未知' ? '归属未知' : undefined;
+  const time = message.createdAt ? formatNotificationTime(message.createdAt) : undefined;
+  return (
+    <View
+      testID={`notification-message-${message.id}`}
+      onLayout={onMeasure ? ({ nativeEvent: { layout } }) => onMeasure(message.id, layout) : undefined}
+      style={[styles.messageRow, mine && styles.messageRowMine, other && styles.messageRowOther]}
+    >
+      <View
+        accessible={unknown}
+        accessibilityLabel={unknown ? [message.author, attribution, time].filter(Boolean).join('，') : undefined}
+        style={[styles.messageMetaRow, mine && styles.messageMetaMine, unknown && styles.messageMetaUnknown]}
+      >
+        <Text style={styles.messageAuthor} numberOfLines={1}>
+          {message.author}
+        </Text>
+        {attribution ? <Text style={styles.messageMetaText}>{attribution}</Text> : null}
+        {time ? <Text style={styles.messageMetaText}>{time}</Text> : null}
+      </View>
+      <View
+        style={[
+          styles.messageBubble,
+          mine && styles.messageBubbleMine,
+          other && styles.messageBubbleOther,
+          anchored && styles.messageBubbleAnchor
+        ]}
+      >
+        {message.contentHtml ? (
+          <DetailHtml
+            message={!systemTimeline}
+            contentWidth={systemTimeline ? contentWidth - 56 : Math.round(contentWidth * 0.72)}
+            html={message.contentHtml}
+            source={messageSource}
+            mediaContext={mediaContext}
+            onOpenImagePreview={openImagePreview}
+            onOpenExternalUrl={onOpenExternalUrl}
+            onOpenTopic={onOpenTopic}
+          />
+        ) : null}
+        {message.contentText ? (
+          <Text selectable style={styles.messageBody}>
+            {message.contentText}
+          </Text>
+        ) : null}
+      </View>
+    </View>
+  );
+});
+
 export function NotificationDetailScreen({
   actorUser,
   actorInHeader = false,
@@ -489,24 +571,15 @@ export function NotificationDetailScreen({
     () => ({ ...sessionMediaContext, referrer: { documentUrl } }),
     [documentUrl, sessionMediaContext]
   );
-  const { previewScope, readImages } = useMemo(
-    () => ({
-      previewScope: `${conversationIdentity}:${mediaContext.sessionIdentity}`,
-      readImages: createNotificationImagePreviewReader(documentUrl)
-    }),
-    [conversationIdentity, documentUrl, mediaContext.sessionIdentity]
-  );
+  const previewScope = `${conversationIdentity}:${mediaContext.sessionIdentity}`;
+  const readImages = useMemo(() => createImageCatalogReader(documentUrl), [documentUrl]);
   const [imagePreview, setImagePreview] = useState<{ scope: string; gallery: ImagePreviewList } | null>(null);
   const automaticScrollAllowed = routeActive && imagePreview?.scope !== previewScope;
   const automaticScrollAllowedRef = useCommittedRef(automaticScrollAllowed);
-  const imageDescriptors = useMemo(() => readImages(detail), [detail, readImages]);
+  const preparedImages = useMemo(() => readImages(detail, contentWidth), [detail, contentWidth, readImages]);
   const imageCatalog = useMemo(
-    () =>
-      projectImagePreviewCatalog(
-        prepareImagePreviewCatalog(imageDescriptors, contentWidth, PixelRatio.get()),
-        mediaContext
-      ),
-    [contentWidth, imageDescriptors, mediaContext]
+    () => projectImagePreviewCatalog(preparedImages, mediaContext),
+    [preparedImages, mediaContext]
   );
   const openImagePreview: OpenImagePreview = useLatestCallback<Parameters<OpenImagePreview>, void>(
     (url, displaySize, _poster, referrerPolicy, original) => {
@@ -568,88 +641,45 @@ export function NotificationDetailScreen({
   useEffect(() => {
     if (routeActive && messageAnchorScope) requestAnimationFrame(positionMessageAnchor);
   }, [messageAnchorScope, positionMessageAnchor, routeActive]);
-  const conversationKey = useMemo(() => messages?.map((message) => message.id).join(':') || '', [messages]);
-  const messageRows = useMemo(() => {
-    if (!messageSource) return undefined;
-    return messages?.map((message) => {
-      const mine = message.mine === true;
-      const other = message.mine === false;
-      const unknown = message.mine === undefined;
-      const attribution = unknown && message.author !== '发送者未知' ? '归属未知' : undefined;
-      const time = message.createdAt ? formatNotificationTime(message.createdAt) : undefined;
-      return (
-        <View
+  const measureMessage = useLatestCallback((id: string, layout: { y: number; height: number }) => {
+    if (onPrivateVisiblePosts) messageLayout(id, layout);
+    if (id === messageAnchorId && messageAnchorScope) {
+      messageAnchorLayout.current = { scope: messageAnchorScope, y: layout.y };
+      requestAnimationFrame(positionMessageAnchor);
+    }
+  });
+  const messageRows = useMemo(
+    () =>
+      messageSource &&
+      messages?.map((message) => (
+        <ConversationMessage
           key={message.id}
-          testID={`notification-message-${message.id}`}
-          onLayout={
-            onPrivateVisiblePosts || (message.id === messageAnchorId && messageAnchorScope)
-              ? ({ nativeEvent: { layout } }) => {
-                  if (onPrivateVisiblePosts) messageLayout(message.id, layout);
-                  if (message.id === messageAnchorId && messageAnchorScope) {
-                    messageAnchorLayout.current = { scope: messageAnchorScope, y: layout.y };
-                    requestAnimationFrame(positionMessageAnchor);
-                  }
-                }
-              : undefined
-          }
-          style={[styles.messageRow, mine && styles.messageRowMine, other && styles.messageRowOther]}
-        >
-          <View
-            accessible={unknown}
-            accessibilityLabel={unknown ? [message.author, attribution, time].filter(Boolean).join('，') : undefined}
-            style={[styles.messageMetaRow, mine && styles.messageMetaMine, unknown && styles.messageMetaUnknown]}
-          >
-            <Text style={styles.messageAuthor} numberOfLines={1}>
-              {message.author}
-            </Text>
-            {attribution ? <Text style={styles.messageMetaText}>{attribution}</Text> : null}
-            {time ? <Text style={styles.messageMetaText}>{time}</Text> : null}
-          </View>
-          <View
-            style={[
-              styles.messageBubble,
-              mine && styles.messageBubbleMine,
-              other && styles.messageBubbleOther,
-              message.id === messageAnchorId && styles.messageBubbleAnchor
-            ]}
-          >
-            {message.contentHtml ? (
-              <DetailHtml
-                message={!systemTimeline}
-                contentWidth={systemTimeline ? contentWidth - 56 : Math.round(contentWidth * 0.72)}
-                html={message.contentHtml}
-                source={messageSource}
-                mediaContext={mediaContext}
-                onOpenImagePreview={openImagePreview}
-                onOpenExternalUrl={onOpenExternalUrl}
-                onOpenTopic={onOpenTopic}
-              />
-            ) : null}
-            {message.contentText ? (
-              <Text selectable style={styles.messageBody}>
-                {message.contentText}
-              </Text>
-            ) : null}
-          </View>
-        </View>
-      );
-    });
-  }, [
-    contentWidth,
-    mediaContext,
-    messages,
-    messageLayout,
-    messageAnchorId,
-    messageAnchorScope,
-    messageSource,
-    onOpenExternalUrl,
-    onOpenTopic,
-    onPrivateVisiblePosts,
-    openImagePreview,
-    positionMessageAnchor,
-    styles,
-    systemTimeline
-  ]);
+          message={message}
+          anchored={message.id === messageAnchorId}
+          onMeasure={onPrivateVisiblePosts || message.id === messageAnchorId ? measureMessage : undefined}
+          messageSource={messageSource}
+          systemTimeline={systemTimeline}
+          contentWidth={contentWidth}
+          mediaContext={mediaContext}
+          openImagePreview={openImagePreview}
+          onOpenExternalUrl={onOpenExternalUrl}
+          onOpenTopic={onOpenTopic}
+        />
+      )),
+    [
+      messages,
+      messageAnchorId,
+      onPrivateVisiblePosts,
+      measureMessage,
+      messageSource,
+      systemTimeline,
+      contentWidth,
+      mediaContext,
+      openImagePreview,
+      onOpenExternalUrl,
+      onOpenTopic
+    ]
+  );
   const dockSafeAreaStyle = { paddingBottom: Math.max(9, insets.bottom + 9) };
   const replyToTopic =
     topicReplyAction || detail?.notification.kind === 'mention' || detail?.notification.kind === 'reply';
@@ -753,6 +783,7 @@ export function NotificationDetailScreen({
           style={[styles.screen, conversation ? styles.conversationScreen : styles.documentScreen]}
           contentContainerStyle={conversation ? styles.conversationContent : styles.detailContent}
           keyboardShouldPersistTaps="handled"
+          removeClippedSubviews={conversation}
           maintainVisibleContentPosition={conversation ? { minIndexForVisible: 2 } : undefined}
           onLayout={
             onPrivateVisiblePosts
@@ -764,7 +795,7 @@ export function NotificationDetailScreen({
           onContentSizeChange={() => {
             if (onPrivateVisiblePosts) layoutChanged();
             if (!automaticScrollAllowedRef.current) return;
-            const follow = conversationAutoScroll.requestFollow(conversationKey);
+            const follow = conversationAutoScroll.requestFollow(messages?.at(-1)?.id ?? '');
             if (!follow) return;
             if (messageAnchorScope && handledMessageAnchor.current !== messageAnchorScope) {
               conversationAutoScroll.cancelPendingFollow();

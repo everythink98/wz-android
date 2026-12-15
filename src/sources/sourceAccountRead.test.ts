@@ -8,6 +8,14 @@ vi.mock('expo-secure-store', emptySecureStore);
 
 import { getCurrentUserIdentity } from './sourceRead';
 
+function nodeSeekAccountPages(home: string, settings: string, homeInit?: ResponseInit) {
+  return vi.fn(async (input: string) => {
+    if (input === 'https://www.nodeseek.com/') return new Response(home, homeInit);
+    if (input === 'https://www.nodeseek.com/setting') return new Response(settings);
+    throw new Error(`unexpected ${input}`);
+  });
+}
+
 function readNodeSeekIdentity(fetcher: Fetcher) {
   return getCurrentUserIdentity({ source: 'nodeseek', fetcher, nodeSeekAuthenticated: true });
 }
@@ -338,17 +346,10 @@ describe('source account read', () => {
   });
 
   it('keeps ordinary content with exact NodeSeek login links unknown', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input === 'https://www.nodeseek.com/') {
-        return new Response(
-          '<article><a href="/signIn.html">登录教程</a><a href="/register.html">注册教程</a></article>'
-        );
-      }
-      if (input === 'https://www.nodeseek.com/setting') {
-        return new Response('<main>设置页面暂时无法读取</main>');
-      }
-      throw new Error(`unexpected ${input}`);
-    });
+    const fetcher = nodeSeekAccountPages(
+      '<article><a href="/signIn.html">登录教程</a><a href="/register.html">注册教程</a></article>',
+      '<main>设置页面暂时无法读取</main>'
+    );
 
     await expect(readNodeSeekIdentity(fetcher)).rejects.toThrow('无法读取当前 NodeSeek 用户身份');
   });
@@ -379,15 +380,11 @@ describe('source account read', () => {
   it.each([403, 404])(
     'keeps the NodeSeek account probe HTTP %i unknown without consulting a guest fallback page',
     async (status) => {
-      const fetcher = vi.fn(async (input: string) => {
-        if (input === 'https://www.nodeseek.com/') {
-          return new Response('', { status });
-        }
-        if (input === 'https://www.nodeseek.com/setting') {
-          return new Response('<header><a href="/signIn.html">登录</a><a href="/register.html">注册</a></header>');
-        }
-        throw new Error(`unexpected ${input}`);
-      });
+      const fetcher = nodeSeekAccountPages(
+        '',
+        '<header><a href="/signIn.html">登录</a><a href="/register.html">注册</a></header>',
+        { status }
+      );
       let failure: unknown;
 
       try {
@@ -403,15 +400,10 @@ describe('source account read', () => {
   );
 
   it('reads the current NodeSeek account from settings when the home page has no user link', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input === 'https://www.nodeseek.com/') {
-        return new Response('<div>NodeSeek</div>');
-      }
-      if (input === 'https://www.nodeseek.com/setting') {
-        return new Response('<main>UID: 15105 <a href="/space/15105">新账号</a></main>');
-      }
-      throw new Error(`unexpected ${input}`);
-    });
+    const fetcher = nodeSeekAccountPages(
+      '<div>NodeSeek</div>',
+      '<main>UID: 15105 <a href="/space/15105">新账号</a></main>'
+    );
 
     await expect(readNodeSeekIdentity(fetcher)).resolves.toMatchObject({
       source: 'nodeseek',
@@ -421,33 +413,23 @@ describe('source account read', () => {
   });
 
   it('does not read the current NodeSeek account from sign-out-adjacent post author links', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input === 'https://www.nodeseek.com/') {
-        return new Response(`
+    const fetcher = nodeSeekAccountPages(
+      `
           <a href="/space/4706">帖子作者</a>
           <a href="/setting"></a>
           <a href="/api/account/signOut"></a>
-        `);
-      }
-      if (input === 'https://www.nodeseek.com/setting') {
-        return new Response('<main>设置页面</main>');
-      }
-      throw new Error(`unexpected ${input}`);
-    });
+        `,
+      '<main>设置页面</main>'
+    );
 
     await expect(readNodeSeekIdentity(fetcher)).rejects.toThrow('无法读取当前 NodeSeek 用户身份');
   });
 
   it('does not use UID text beside a homepage author link as current-session proof', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input === 'https://www.nodeseek.com/') {
-        return new Response('<article>如何查看 UID: 4706</article><a href="/space/4706">帖子作者</a>');
-      }
-      if (input === 'https://www.nodeseek.com/setting') {
-        return new Response('<main>设置页面</main>');
-      }
-      throw new Error(`unexpected ${input}`);
-    });
+    const fetcher = nodeSeekAccountPages(
+      '<article>如何查看 UID: 4706</article><a href="/space/4706">帖子作者</a>',
+      '<main>设置页面</main>'
+    );
 
     await expect(readNodeSeekIdentity(fetcher)).rejects.toThrow('无法读取当前 NodeSeek 用户身份');
   });

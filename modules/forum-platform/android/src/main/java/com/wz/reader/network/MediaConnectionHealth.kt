@@ -37,7 +37,8 @@ internal class MediaConnectionHealth(private val base: OkHttpClient) {
     .sslSocketFactory(tls, requireNotNull(base.x509TrustManager))
 
   fun startHeaders(connection: Connection, onClosed: () -> Unit): AsyncTimeout? {
-    if (connection.protocol() !in listOf(Protocol.HTTP_2, Protocol.H2_PRIOR_KNOWLEDGE)) return null
+    val protocol = connection.protocol()
+    if (protocol != Protocol.HTTP_2 && protocol != Protocol.H2_PRIOR_KNOWLEDGE) return null
     val socket = connection.socket()
     val raw = synchronized(rawSockets) { rawSockets[socket] } ?: socket
     return object : AsyncTimeout() {

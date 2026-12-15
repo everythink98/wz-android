@@ -15,6 +15,7 @@ import {
   loadLinuxDoComposerRules,
   normalizeLinuxDoPollCapabilities
 } from './pollCapabilities';
+import { expectCalledOnce, expectNoCalls } from '../../../tests/unit/checks';
 
 function readRequiredComposerRules(transport: Fetcher) {
   return runForumSourceReadAttempt(
@@ -45,10 +46,10 @@ function readPollCapabilities(transport: Fetcher) {
 
 describe('LinuxDo poll capabilities', () => {
   it.each([
-    () => new Response('', { status: 404 }),
-    () => Response.json({ current_user: null }),
-    () => new Response('denied', { status: 403, headers: { 'Discourse-Logged-Out': '1' } })
-  ])('requests account recheck only for a recognized current-session logout', async (session) => {
+    ['session 404', () => new Response('', { status: 404 })],
+    ['null current user', () => Response.json({ current_user: null })],
+    ['explicit logout', () => new Response('denied', { status: 403, headers: { 'Discourse-Logged-Out': '1' } })]
+  ] as const)('requests account recheck on %s', async (_reason, session) => {
     const fetcher = async (url: string) =>
       url.endsWith('/session/current.json') ? session() : withResponseUrl(Response.json({}), url);
     await expect(fetchLinuxDoPollCapabilities({ fetcher, userAgent: 'test' })).rejects.toMatchObject({
@@ -208,8 +209,7 @@ describe('LinuxDo poll capabilities', () => {
       });
 
     await expect(readRequiredComposerRules(makeFetcher())).rejects.toThrow('其他站点');
-    expect(siteCommit).not.toHaveBeenCalled();
-    expect(latestCommit).not.toHaveBeenCalled();
+    expectNoCalls({ siteCommit, latestCommit });
 
     const capabilities = await readPollCapabilities(makeFetcher());
     expect(capabilities.maxOptions).toBe(10);
@@ -242,8 +242,7 @@ describe('LinuxDo poll capabilities', () => {
 
       await expect(readRequiredComposerRules(makeFetcher())).rejects.toThrow('其他站点');
       await expect(readPollCapabilities(makeFetcher())).rejects.toThrow('其他站点');
-      expect(siteCommit).not.toHaveBeenCalled();
-      expect(latestCommit).not.toHaveBeenCalled();
+      expectNoCalls({ siteCommit, latestCommit });
     }
   );
 
@@ -273,17 +272,13 @@ describe('LinuxDo poll capabilities', () => {
       await expect(
         readPollCapabilities(makeFetcher('other-user', 'https://linux.do/session/current.json', true))
       ).rejects.toMatchObject({ reason: 'account-recheck-required', loginRequired: true });
-      expect(siteCommit).not.toHaveBeenCalled();
-      expect(sessionCommit).not.toHaveBeenCalled();
-      expect(latestCommit).not.toHaveBeenCalled();
+      expectNoCalls({ siteCommit, sessionCommit, latestCommit });
       expect(events.some((event) => event.recoveryDecision === 'accepted')).toBe(false);
 
       const verified = await readPollCapabilities(makeFetcher('reader', 'https://linux.do/session/current.json', true));
       expect(verified.maxOptions).toBe(12);
       expect(verified.canUseStaffResults).toBe(true);
-      expect(siteCommit).toHaveBeenCalledTimes(1);
-      expect(sessionCommit).toHaveBeenCalledTimes(1);
-      expect(latestCommit).toHaveBeenCalledTimes(1);
+      expectCalledOnce({ siteCommit, sessionCommit, latestCommit });
     } finally {
       setDiagnosticWriter(null);
     }
@@ -334,9 +329,7 @@ describe('LinuxDo poll capabilities', () => {
 
         await expect(readRequiredComposerRules(makeFetcher())).rejects.toThrow('其他页面');
 
-        expect(siteCommit).not.toHaveBeenCalled();
-        expect(sessionCommit).not.toHaveBeenCalled();
-        expect(latestCommit).not.toHaveBeenCalled();
+        expectNoCalls({ siteCommit, sessionCommit, latestCommit });
         expect(events.some((event) => event.recoveryDecision === 'accepted')).toBe(false);
         expect(events.some((event) => event.recoveryDecision === 'rejected' && event.ordinal === 1)).toBe(true);
       } finally {
@@ -371,9 +364,7 @@ describe('LinuxDo poll capabilities', () => {
       });
 
       await expect(readPollCapabilities(fetcher)).rejects.toBeInstanceOf(LinuxDoCloudflareError);
-      expect(siteCommit).not.toHaveBeenCalled();
-      expect(sessionCommit).not.toHaveBeenCalled();
-      expect(latestCommit).not.toHaveBeenCalled();
+      expectNoCalls({ siteCommit, sessionCommit, latestCommit });
     }
   );
 
@@ -426,9 +417,7 @@ describe('LinuxDo poll capabilities', () => {
 
     try {
       await expect(readPollCapabilities(fetcher)).rejects.toThrow('其他页面');
-      expect(siteCommit).not.toHaveBeenCalled();
-      expect(sessionCommit).not.toHaveBeenCalled();
-      expect(latestCommit).not.toHaveBeenCalled();
+      expectNoCalls({ siteCommit, sessionCommit, latestCommit });
       expect(events.some((event) => event.recoveryDecision === 'accepted')).toBe(false);
       expect(events.some((event) => event.recoveryDecision === 'rejected' && event.ordinal === 1)).toBe(true);
     } finally {

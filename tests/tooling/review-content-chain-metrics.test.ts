@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { HTMLElement, TextNode } from 'node-html-parser';
 import { parseHtml } from '../../src/domain/forum/html';
+import { sanitizeContentHtml } from '../../src/domain/forum/contentSanitizer';
 import { createContentWorkSample, measureContentWork } from '../../dev/review-remediation-proof/contentChainProof';
 import {
   completeContentChainMetrics,
@@ -82,7 +83,7 @@ describe('body and poll chain device work receipts', () => {
       for (const [target, keys] of [
         [
           HTMLElement.prototype,
-          ['querySelector', 'querySelectorAll', 'closest', 'getAttribute', 'rawText', 'innerHTML']
+          ['querySelector', 'querySelectorAll', 'closest', 'getAttribute', 'hasAttribute', 'rawText', 'innerHTML']
         ],
         [TextNode.prototype, ['text']],
         [RegExp.prototype, ['exec', 'test']],
@@ -175,6 +176,13 @@ describe('body and poll chain device work receipts', () => {
       }
     }
   );
+  it.each(['<div hidden>drop</div>', '<script>drop</script>'])('counts DOM reads while filtering %s', (fragment) => {
+    const html = `<section>${fragment.repeat(16)}<p>keep</p></section>`;
+    const sample = createContentWorkSample('filter', 16, html);
+    const output = measureContentWork(sample, () => sanitizeContentHtml(html, 'https://www.nodeseek.com'));
+    expect(output).toBe('<section><p>keep</p></section>');
+    expect(sample.domReads).toBeGreaterThan(0);
+  });
   it('requires each known business check exactly once with a boolean pass', () => {
     const results = REVIEW_CHECK_NAMES.map((name) => ({ name, passed: true }));
     const deadlineChecks = [
@@ -182,7 +190,10 @@ describe('body and poll chain device work receipts', () => {
       'webview-linuxdo-reinjected-pending-deadline'
     ];
     expect(REVIEW_CHECK_NAMES).toEqual(expect.arrayContaining(deadlineChecks));
-    expect(results).toHaveLength(70);
+    expect(results).toHaveLength(71);
+    expect(REVIEW_CHECK_NAMES).toEqual(
+      expect.arrayContaining(['webview-linuxdo-whitespace-title-only', 'webview-linuxdo-whitespace-title-and-body'])
+    );
     const sourceContracts = 'sources-receipts-search-pagination-dates';
     expect(REVIEW_CHECK_NAMES).toContain(sourceContracts);
     expect(completeReviewProofResults(results.filter(({ name }) => name !== sourceContracts))).toBe(false);

@@ -9,6 +9,7 @@ import {
   getNodeSeekStardustCredits
 } from './accountData';
 import { extractNodeSeekEmbeddedData } from './protocol';
+import { testForumUser } from '../../../tests/helpers/topicFixtures';
 
 const record = {
   id: 91,
@@ -39,7 +40,7 @@ describe('NodeSeek private account data', () => {
       userId: '7',
       coin: 0,
       stardust: 8,
-      profile: { source: 'nodeseek' as const, id: '7', username: 'alice', url: 'https://www.nodeseek.com/space/7' }
+      profile: testForumUser('nodeseek', '7', 'alice')
     };
     await expect(getNodeSeekAccountOverview({ userId: '7', fetcher, homepage })).resolves.toMatchObject({
       coin: 0,

@@ -1,9 +1,8 @@
-import { resolveLinuxDoUpload } from '@/sources/linuxdo/uploadUrls';
+/* eslint-disable @typescript-eslint/no-require-imports -- Defer detail/upload module evaluation across Metro, Jest, and Vitest. */
 import type { SourceErrorInfo } from '@/domain/forum/models';
 import type { NodeSeekNotificationSearchIncomplete } from '@/domain/forum/replySearchContinuation';
 import { nextPageCursor } from '@/domain/forum/pagination';
 import type { DiscoursePostPolicy } from '@/domain/forum/discoursePolicy';
-import { setLinuxDoPolicyAcceptance } from '@/sources/linuxdo/policy';
 import type { NotificationSource } from '@/domain/forum/sourceCatalog';
 import type { RequestAccountRecheck } from '@/domain/session/sessionContracts';
 import type {
@@ -32,14 +31,9 @@ import {
 import type { NotificationAdapter, NotificationAdapterAccess } from './notificationAdapter';
 import { errorRequiresAccountRecheck, sourceErrorFromUnknown } from './sourceErrors';
 import { notificationAdapters } from './notificationAdapters';
-import { replyImageMarkupForSource, type NormalizedReplyImageAsset } from './imageUpload';
-import { uploadHostedForumMedia, uploadLinuxDoReplyImage } from './composerMedia';
+import type { NormalizedReplyImageAsset } from './imageUpload';
 import type { YaohuoImageBed } from '@/sources/yaohuo/imageUpload';
-import { fetchLinuxDoPollCapabilities } from '@/sources/linuxdo/pollCapabilities';
-import {
-  fetchLinuxDoTemplates,
-  recordLinuxDoTemplateUse as recordLinuxDoTemplateUsage
-} from '@/sources/linuxdo/templates';
+import { lazyModule } from './readAggregation';
 import {
   rejectUnauthorizedResponse,
   withAbortableTimeout,
@@ -49,6 +43,31 @@ import {
   type RequestDispatchState,
   type UploadProgressEvent
 } from '@/platform/network/request';
+
+const loadImageUpload = lazyModule(
+  () => require('./imageUpload'),
+  () => import('./imageUpload')
+);
+const loadComposerMedia = lazyModule(
+  () => require('./composerMedia'),
+  () => import('./composerMedia')
+);
+const loadLinuxDoPolicy = lazyModule(
+  () => require('@/sources/linuxdo/policy'),
+  () => import('@/sources/linuxdo/policy')
+);
+const loadLinuxDoUploadUrls = lazyModule(
+  () => require('@/sources/linuxdo/uploadUrls'),
+  () => import('@/sources/linuxdo/uploadUrls')
+);
+const loadLinuxDoPollCapabilitiesModule = lazyModule(
+  () => require('@/sources/linuxdo/pollCapabilities'),
+  () => import('@/sources/linuxdo/pollCapabilities')
+);
+const loadLinuxDoTemplatesModule = lazyModule(
+  () => require('@/sources/linuxdo/templates'),
+  () => import('@/sources/linuxdo/templates')
+);
 
 export type NotificationAccessReader = (
   source: NotificationSource
@@ -466,7 +485,7 @@ export function createNotificationGateway({
           ) {
             throw new Error('公告帖子信息不匹配，请重新打开公告');
           }
-          return setLinuxDoPolicyAcceptance({
+          return (await loadLinuxDoPolicy()).setLinuxDoPolicyAcceptance({
             ...access,
             policy,
             accepted,
@@ -552,6 +571,7 @@ export function createNotificationGateway({
           onProgress: options.onProgress,
           timeoutMs: access.timeoutMs
         };
+        const { uploadHostedForumMedia, uploadLinuxDoReplyImage } = await loadComposerMedia();
         let imageUrl: string;
         if (source === 'linuxdo') {
           if (!options.privateConversationId) throw new Error('无法确认私信上传目标');
@@ -573,30 +593,37 @@ export function createNotificationGateway({
           imageUrl = await uploadHostedForumMedia(options.file, target, transport);
         }
         assertNotAborted(options.signal);
-        return { markup: replyImageMarkupForSource(source, imageUrl, options.file.name) };
+        return { markup: (await loadImageUpload()).replyImageMarkupForSource(source, imageUrl, options.file.name) };
       });
     },
 
     async resolveLinuxDoUpload(shortUrl: string, expectedIdentityKey: string, signal?: AbortSignal) {
-      return runWithAccess('linuxdo', 'image-load', { signal, expectedIdentityKey }, (access) =>
-        resolveLinuxDoUpload({ shortUrl, ...linuxDoRequestOptions(access, signal) })
+      return runWithAccess('linuxdo', 'image-load', { signal, expectedIdentityKey }, async (access) =>
+        (await loadLinuxDoUploadUrls()).resolveLinuxDoUpload({ shortUrl, ...linuxDoRequestOptions(access, signal) })
       );
     },
     async loadLinuxDoPollCapabilities(expectedIdentityKey: string, signal?: AbortSignal) {
-      return runWithAccess('linuxdo', 'notification-poll-capabilities', { signal, expectedIdentityKey }, (access) =>
-        fetchLinuxDoPollCapabilities({ ...linuxDoRequestOptions(access, signal), expectedIdentityKey })
+      return runWithAccess(
+        'linuxdo',
+        'notification-poll-capabilities',
+        { signal, expectedIdentityKey },
+        async (access) =>
+          (await loadLinuxDoPollCapabilitiesModule()).fetchLinuxDoPollCapabilities({
+            ...linuxDoRequestOptions(access, signal),
+            expectedIdentityKey
+          })
       );
     },
 
     async loadLinuxDoTemplates(expectedIdentityKey: string, signal?: AbortSignal) {
-      return runWithAccess('linuxdo', 'notification-templates', { signal, expectedIdentityKey }, (access) =>
-        fetchLinuxDoTemplates(linuxDoRequestOptions(access, signal))
+      return runWithAccess('linuxdo', 'notification-templates', { signal, expectedIdentityKey }, async (access) =>
+        (await loadLinuxDoTemplatesModule()).fetchLinuxDoTemplates(linuxDoRequestOptions(access, signal))
       );
     },
 
     async recordLinuxDoTemplateUse(id: string, expectedIdentityKey: string, signal?: AbortSignal) {
-      return runWithAccess('linuxdo', 'notification-template-use', { signal, expectedIdentityKey }, (access) =>
-        recordLinuxDoTemplateUsage({ ...linuxDoRequestOptions(access, signal), id })
+      return runWithAccess('linuxdo', 'notification-template-use', { signal, expectedIdentityKey }, async (access) =>
+        (await loadLinuxDoTemplatesModule()).recordLinuxDoTemplateUse({ ...linuxDoRequestOptions(access, signal), id })
       );
     },
 

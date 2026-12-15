@@ -2,12 +2,13 @@ import { describe, expect, it, vi } from 'vitest';
 import { HTMLElement } from 'node-html-parser';
 
 import { parseHtml } from '@/domain/forum/html';
-import { parseYaohuoListHtml } from './feedParser';
-import { parseYaohuoRepliesDocument, parseYaohuoTopicHtml } from './topicParser';
+import { parseYaohuoListHtml, parseYaohuoTopicHtml } from '../../../tests/helpers/yaohuoHtml';
+import { parseYaohuoRepliesDocument } from './topicParser';
 import * as actionRequest from './actionRequest';
 import { parseYaohuoUserProfileDocument, parseYaohuoUserRepliesDocument } from './userParser';
 import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { withHtmlWorkBudget } from '../../../tests/helpers/htmlWorkBudget';
+import { expectExcludes, expectIncludes } from '../../../tests/unit/checks';
 
 function parseReplies(html: string, options?: Parameters<typeof parseYaohuoRepliesDocument>[1]) {
   return parseYaohuoRepliesDocument(parseHtml(html), options);
@@ -29,8 +30,7 @@ it('recognizes a modern own floor, its deletion fee and a stream inside its body
     canDelete: true,
     yaohuoDeleteQuote: { userId: '52', money: 60, experience: 20, currency: '妖晶', attachments: 1 }
   });
-  expect(reply.contentHtml).toContain('https://www.yaohuo.me/live.m3u8');
-  expect(reply.contentHtml).toContain('data-stream-type="hls"');
+  expectIncludes(reply.contentHtml, 'https://www.yaohuo.me/live.m3u8', 'data-stream-type="hls"');
   const flv = parseReplies(
     '<body>' +
       row.replace('data-yh-stream="hls"', 'data-yh-stream="flv"').replace('/live.m3u8', '/live.flv') +
@@ -104,8 +104,7 @@ it.each([
     '<div class="louzhuxinxi subtitle"></div></body>';
   const topic = parseYaohuoTopicHtml(html, { id: '42' });
   expect(topic.editHistory).toEqual([{ author, authorId: '21637', time: '12-09 23:01' }]);
-  expect(topic.contentHtml).toContain('示例');
-  expect(topic.contentHtml).toContain('补充说明');
+  expectIncludes(topic.contentHtml, '示例', '补充说明');
   expect(topic.contentHtml).not.toContain(author);
 });
 
@@ -265,8 +264,7 @@ describe('yaohuo reply parsing', () => {
       '<title>sample</title><div class="bbscontent">before<div class="attachment"><a href="/bbs/download.aspx?id=1">first</a></div><div class="attachment"><a href="/bbs/download.aspx?id=2">second</a></div>after</div>',
       { id: '42' }
     );
-    expect(detail.contentHtml).toContain('before');
-    expect(detail.contentHtml).toContain('after');
+    expectIncludes(detail.contentHtml, 'before', 'after');
     expect(parseHtml(detail.contentHtml).querySelectorAll('.forum-attachment')).toHaveLength(2);
     expect(
       parseHtml(detail.contentHtml)
@@ -334,8 +332,7 @@ describe('yaohuo reply parsing', () => {
       Array.from({ length: 64 }, (_, index) => `https://pan.example.com/${index}`)
     );
     expect(detail.contentHtml.match(/主楼下载/g)).toHaveLength(1);
-    expect(detail.contentHtml).not.toContain('ancestor-only text');
-    expect(detail.contentHtml).not.toContain('footer-only text');
+    expectExcludes(detail.contentHtml, 'ancestor-only text', 'footer-only text');
   });
 
   it('trims large empty article edges and attachment gaps with one bulk update per parent', () => {
@@ -346,8 +343,7 @@ describe('yaohuo reply parsing', () => {
         { id: '1' }
       );
       expect(detail.contentHtml).toMatch(/^<p>first<\/p><br><p>second<\/p>/);
-      expect(detail.contentHtml).toContain('<p>nested</p><div class="forum-attachment">');
-      expect(detail.contentHtml).toContain('<p>after</p>');
+      expectIncludes(detail.contentHtml, '<p>nested</p><div class="forum-attachment">', '<p>after</p>');
       expect(detail.contentHtml).not.toMatch(/<br>$/);
       const updates = setContent.mock.calls.filter(([nodes]) => Array.isArray(nodes));
       expect(updates).toHaveLength(2);
@@ -424,6 +420,16 @@ describe('yaohuo reply parsing', () => {
     });
     expect(replies.items[1].canDelete).toBeUndefined();
     expect(replies.items[1].deletePath).toBeUndefined();
+  });
+
+  it('keeps quoted rows inside the reply when class names are separated by a non-breaking space', () => {
+    const { items } = parseReplies(
+      '<div class="recontent"><div class="line1" data-floor="1">' +
+        '<span class="renick"><a href="/bbs/userinfo.aspx?touserid=2">Alice</a></span>' +
+        '<div class="other&nbsp;retext">正文<div class="line2" data-floor="2">引用</div></div></div></div>'
+    );
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ author: 'Alice', floor: 1, contentHtml: expect.stringMatching(/正文.*引用/) });
   });
 
   it('never takes reply actions from authored text or a quote, even before the real action area', () => {

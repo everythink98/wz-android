@@ -1,10 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
-import { parseHtml } from './html';
+import * as forumHtml from './html';
 import { domNodeCount } from '../../../tests/helpers/domNodeCount';
 import { withHtmlDecodedInputBudget, withHtmlWorkBudget } from '../../../tests/helpers/htmlWorkBudget';
 import { withTrackedParseHtml } from '../../../tests/helpers/trackedParseHtml';
 import {
   compileForumContent,
+  forumContentRowPlainText,
   prepareReplyContent,
   prepareSanitizedForumContent,
   prepareTopicContent,
@@ -15,6 +16,10 @@ import {
 } from './topicContentSplit';
 import { topicOpeningPostAsReply } from './quotedPosts';
 import { sanitizeContentHtml } from './contentSanitizer';
+import { expectExcludes, expectIncludes } from '../../../tests/unit/checks';
+import { createTestTopic } from '../../../tests/helpers/topicFixtures';
+
+const { parseHtml } = forumHtml;
 
 it('plans nodes inserted by a site callback even when their parent omits them from serialized HTML', () => {
   const { contentPlan } = prepareSanitizedForumContent('<br>', {
@@ -43,9 +48,7 @@ it('extracts only visible quote previews through invalid wrappers and deep repli
     '正文' +
     '</blockquote></aside>'.repeat(depth) +
     '</aside><aside class="quote" data-topic="42" data-post="6"></aside>';
-  const { result } = withHtmlWorkBudget(depth * 512, () =>
-    compileForumContent({ html, role: 'opening', source: 'linuxdo' })
-  );
+  const { result } = withHtmlWorkBudget(depth * 512, () => compilePost('linuxdo', 'opening', html));
   expect(
     result.rows.flatMap((row) => (row.type === 'quote' ? [[row.quote.reference.postNumber, row.quote.preview]] : []))
   ).toEqual([
@@ -62,28 +65,27 @@ it('keeps a childless quote exposed when the depth limit unwraps its parent', ()
     '<aside class="quote" data-topic="42" data-post="6"></aside></blockquote></aside>' +
     '</div>'.repeat(70) +
     '</aside>';
-  const plan = compileForumContent({ html, role: 'opening', source: 'linuxdo' });
+  const plan = compilePost('linuxdo', 'opening', html);
   expect(plan.rows.flatMap((row) => (row.type === 'quote' ? [row.quote.reference.postNumber] : []))).toEqual([6]);
 });
 
 it('preserves neighboring prose without a complexity notice for empty code or tables', () => {
-  const compiled = compileForumContent({
-    html: '<p>before</p><pre><code></code></pre><table><tbody></tbody></table><p>after</p>',
-    role: 'opening',
-    source: 'linuxdo'
-  });
+  const compiled = compilePost(
+    'linuxdo',
+    'opening',
+    '<p>before</p><pre><code></code></pre><table><tbody></tbody></table><p>after</p>'
+  );
   const prose = compiled.rows.flatMap((row) => ('html' in row ? [row.html] : [])).join('');
-  expect(prose).toContain('before');
-  expect(prose).toContain('after');
+  expectIncludes(prose, 'before', 'after');
   expect(prose).not.toContain('内容过于复杂');
 });
 
 it('keeps the label when recompiling old HTML containing a source-supplied reply reference', () => {
-  const plan = compileForumContent({
-    html: '<p><forum-reply-reference data-floor-href="#old">历史文字</forum-reply-reference></p>',
-    role: 'reply',
-    source: 'nodeseek'
-  });
+  const plan = compilePost(
+    'nodeseek',
+    'reply',
+    '<p><forum-reply-reference data-floor-href="#old">历史文字</forum-reply-reference></p>'
+  );
   const prose = plan.rows.flatMap((row) => ('html' in row ? [row.html] : [])).join('');
   expect(prose).toContain('历史文字');
   expect(prose).not.toContain('forum-reply-reference');
@@ -117,25 +119,22 @@ it.each(['1 &lt; 2', '<img src="https://example.org/image.png" alt="1 < 2">'])(
   }
 );
 
-async function withUnavailableHtmlParser(run: (compile: typeof compileForumContent) => void) {
-  vi.resetModules();
-  vi.doMock('./html', () => ({
-    FORUM_AUDIO_TAG: 'forum-audio',
-    FORUM_LINK_CARD_TAG: 'forum-link-card',
-    FORUM_MATH_BLOCK_TAG: 'forum-math-block',
-    FORUM_TERMINAL_REPORT_TAG: 'forum-terminal-report',
-    FORUM_VIDEO_STICKER_TAG: 'forum-video-sticker',
-    FORUM_VIDEO_TAG: 'forum-video',
-    parseHtml: () => {
-      throw new Error('parser unavailable');
-    }
-  }));
+type PostInput = Parameters<typeof compileForumContent>[0];
+
+function compilePost(source: PostInput['source'], role: PostInput['role'], html: PostInput['html']) {
+  return compileForumContent({ source, role, html });
+}
+
+function compileWithFallback(options: PostInput) {
+  const parser = vi.spyOn(forumHtml, 'parseForumContentHtml').mockImplementation(() => {
+    throw new Error('parser unavailable');
+  });
   try {
-    const { compileForumContent } = await import('./topicContentSplit');
-    run(compileForumContent);
+    const result = compileForumContent(options);
+    expect(parser).toHaveBeenCalled();
+    return result;
   } finally {
-    vi.doUnmock('./html');
-    vi.resetModules();
+    parser.mockRestore();
   }
 }
 
@@ -156,9 +155,7 @@ it.each([
   });
 
   expect(prepared.contentHtml).toBe('<p>visible</p>');
-  expect(prepared.contentPlan.rows.flatMap((row) => selectionToken(row).owners.map((owner) => owner.text))).toEqual([
-    'visible'
-  ]);
+  expect(selectedTexts(prepared.contentPlan.rows)).toEqual(['visible']);
 });
 
 it('keeps uncommon valued link attributes and comparisons in prepared body content', () => {
@@ -170,9 +167,7 @@ it('keeps uncommon valued link attributes and comparisons in prepared body conte
   const root = parseHtml(prepared.contentHtml);
   expect(root.querySelector('a')?.getAttribute('href')).toBe('https://example.invalid/guides/boards');
   expect(root.querySelector('a')?.textContent).toBe('boards');
-  expect(prepared.contentPlan.rows.flatMap((row) => selectionToken(row).owners.map((owner) => owner.text))).toEqual([
-    'x<y < z boards'
-  ]);
+  expect(selectedTexts(prepared.contentPlan.rows)).toEqual(['x<y < z boards']);
 });
 
 it('keeps a trailing slash belonging to an unquoted image URL in the prepared body', () => {
@@ -194,9 +189,7 @@ it('preserves literal unknown entities in the prepared body and Android selectio
 
   const expected = '&notanentity; &ampfoo; &copycat;';
   expect(parseHtml(prepared.contentHtml).textContent).toBe(expected);
-  expect(prepared.contentPlan.rows.flatMap((row) => selectionToken(row).owners.map((owner) => owner.text))).toEqual([
-    expected
-  ]);
+  expect(selectedTexts(prepared.contentPlan.rows)).toEqual([expected]);
 });
 
 it.each(['opening', 'reply', 'quoted-reply', 'accepted-answer', 'signature'] as const)(
@@ -238,19 +231,19 @@ it('preserves ordinary images and text inside disabled or mixed carousels', () =
     'class="d-image-grid"',
     'class="d-image-grid" data-mode="carousel" data-disabled="true"'
   ]) {
-    const plan = compileForumContent({
-      html: `<div ${attributes}><img src="https://img.example/a.png"><img src="https://img.example/b.png"></div>`,
-      role: 'opening',
-      source: 'linuxdo'
-    });
+    const plan = compilePost(
+      'linuxdo',
+      'opening',
+      `<div ${attributes}><img src="https://img.example/a.png"><img src="https://img.example/b.png"></div>`
+    );
     expect(plan.rows.every((row) => row.type === 'richText')).toBe(true);
     expect(plan.previewImages).toHaveLength(2);
   }
-  const mixed = compileForumContent({
-    html: '<div class="d-image-grid" data-mode="carousel"><img src="https://img.example/a.png"><p>keep this caption</p><img src="https://img.example/b.png"></div>',
-    role: 'opening',
-    source: 'linuxdo'
-  });
+  const mixed = compilePost(
+    'linuxdo',
+    'opening',
+    '<div class="d-image-grid" data-mode="carousel"><img src="https://img.example/a.png"><p>keep this caption</p><img src="https://img.example/b.png"></div>'
+  );
   expect(
     renderedContentRows(mixed)
       .map((row) => row.html)
@@ -260,29 +253,28 @@ it('preserves ordinary images and text inside disabled or mixed carousels', () =
 });
 
 it('keeps every image in bounded ordinary rows when a carousel exceeds the row metadata budget', () => {
-  const plan = compileForumContent({
-    html:
-      '<div class="d-image-grid" data-mode="carousel">' +
+  const plan = compilePost(
+    'linuxdo',
+    'opening',
+    '<div class="d-image-grid" data-mode="carousel">' +
       Array.from(
         { length: 100 },
         (_, index) =>
           `<a class="lightbox" href="https://img.example/${index}.png"><img src="https://img.example/${index}.png" alt="slide ${index}"></a>`
       ).join('') +
-      '</div>',
-    role: 'opening',
-    source: 'linuxdo'
-  });
+      '</div>'
+  );
   expect(plan.rows.every((row) => row.type !== 'imageGallery' && row.networkMediaCount <= 4)).toBe(true);
   expect(plan.previewImages).toHaveLength(100);
   expect(renderedContentRows(plan).flatMap((row) => parseHtml(row.html).querySelectorAll('img'))).toHaveLength(100);
 });
 
 it('recognizes carousel photos without lightbox wrappers as block images', () => {
-  const plan = compileForumContent({
-    html: '<div class="d-image-grid" data-mode="carousel"><img src="https://img.example/a.png" width="230" height="500"><img src="https://img.example/b.png" width="230" height="500"></div>',
-    role: 'reply',
-    source: 'linuxdo'
-  });
+  const plan = compilePost(
+    'linuxdo',
+    'reply',
+    '<div class="d-image-grid" data-mode="carousel"><img src="https://img.example/a.png" width="230" height="500"><img src="https://img.example/b.png" width="230" height="500"></div>'
+  );
   expect(plan.rows.map((row) => row.type)).toEqual(['imageGallery']);
   const gallery = plan.rows[0];
   if (gallery.type !== 'imageGallery') throw new Error('Expected a carousel row');
@@ -332,10 +324,7 @@ it('distinguishes one code block from many inline snippets with linear sibling r
   );
   const rows = result.contentPlan.rows;
   expect(rows.filter((row) => row.type === 'codeBlock')).toMatchObject([{ copyText: 'one & two' }]);
-  expect(rows.flatMap((row) => selectionToken(row).owners.map((owner) => owner.text))).toEqual([
-    snippets.join(' '),
-    'one & two'
-  ]);
+  expect(selectedTexts(rows)).toEqual([snippets.join(' '), 'one & two']);
   expect(reads).toBeLessThan(snippets.length * 512);
 });
 
@@ -345,11 +334,7 @@ it.each(['p', 'div'])('decodes ordinary %s prose once and preserves selection wh
   const { result, units } = withHtmlDecodedInputBudget(1000, () =>
     prepareSanitizedForumContent(html, { baseUrl: 'https://www.nodeseek.com/', role: 'opening', source: 'nodeseek' })
   );
-  expect(result.contentPlan.rows.flatMap((row) => selectionToken(row).owners.map((owner) => owner.text))).toEqual([
-    'A B',
-    'a\u200bb\u200bc d\u00a0 e',
-    'A\n\u00a0'
-  ]);
+  expect(selectedTexts(result.contentPlan.rows)).toEqual(['A B', 'a\u200bb\u200bc d\u00a0 e', 'A\n\u00a0']);
   expect(units).toBeLessThanOrEqual(html.replace(/<[^>]+>/g, '').length);
 });
 
@@ -378,15 +363,11 @@ it.each(['span', 'div'])('bounds selection analysis before copying deeply nested
   });
   let compilation: CompiledForumContent;
   try {
-    compilation = compileForumContent({
-      html: `<${tag}>x`.repeat(depth) + 'last' + `</${tag}>`.repeat(depth),
-      role: 'opening',
-      source: 'nodeseek'
-    });
+    compilation = compilePost('nodeseek', 'opening', `<${tag}>x`.repeat(depth) + 'last' + `</${tag}>`.repeat(depth));
   } finally {
     flatMap.mockRestore();
   }
-  const copiedText = compilation.rows.flatMap((row) => selectionToken(row).owners.map((owner) => owner.text)).join('');
+  const copiedText = selectedTexts(compilation.rows).join('');
   expect(copiedText.replace(/\s/g, '')).toContain('x'.repeat(depth) + 'last');
   expect(selectionUnitsCopied).toBeLessThan(depth * 128 + 10_000);
 });
@@ -397,7 +378,7 @@ it('preserves text order and image previews between separate ANSI report section
     'https://www.nodeseek.com/post-1-1'
   );
   const compilation = compileForumContent({ html, role: 'opening', source: 'nodeseek', topicId: '1' });
-  const text = compilation.rows.flatMap((row) => selectionToken(row).owners.map((owner) => owner.text)).join('\n');
+  const text = selectedTexts(compilation.rows).join('\n');
   expect(text).toMatch(/first[\s\S]*important explanation[\s\S]*second/);
   expect(compilation.previewImages.map((image) => image.source)).toEqual(['https://example.com/proof.png']);
 });
@@ -494,18 +475,13 @@ it('does not infer V2EX targets from code, quoted examples, invalid floors or fo
     .join('');
   expect(html).not.toContain('data-forum-reply-');
   expect(parseHtml(html).textContent).toContain('@alice #0 @bob #1.5 @carol #9007199254740992 #6 @plain');
-  const withoutTopic = compileForumContent({ html: '<p>@alice #6</p>', source: 'v2ex', role: 'reply' });
+  const withoutTopic = compilePost('v2ex', 'reply', '<p>@alice #6</p>');
   expect(renderedContentRows(withoutTopic)[0].html).not.toContain('data-forum-reply-');
 });
 
 it('binds reused V2EX reply plans to their owning topic', () => {
   const topic = {
-    id: '101',
-    source: 'v2ex' as const,
-    author: 'alice',
-    title: 'References',
-    createdAt: '',
-    url: 'https://www.v2ex.com/t/101',
+    ...createTestTopic('v2ex', '101', { title: 'References' }),
     contentHtml: '<p>opening</p>',
     replies: [{ author: 'bob', contentHtml: '<p>@alice #6</p>', createdAt: '' }]
   };
@@ -529,6 +505,10 @@ function selectionToken(row: CompiledForumContentRow) {
     prefix: { kind: 'media' | 'separator'; text: string }[];
     version: 1;
   };
+}
+
+function selectedTexts(rows: readonly CompiledForumContentRow[]) {
+  return rows.flatMap((row) => selectionToken(row).owners.map((owner) => owner.text));
 }
 
 function imageUrlsInPlannedRow(row: { html?: string }) {
@@ -612,7 +592,7 @@ it.each([
     .map((row) => row.html)
     .join('');
   expect(rendered).toContain('https://example.com/link');
-  const selected = plan.rows.flatMap((row) => selectionToken(row).owners.map((owner) => owner.text)).join('\n');
+  const selected = selectedTexts(plan.rows).join('\n');
   expect(selected).toMatch(/before link[\s\S]*<safe>\ncode[\s\S]*cell[\s\S]*after/);
   expect(plan.previewImages.map((image) => image.source)).toEqual([
     'https://example.com/first.png',
@@ -636,17 +616,13 @@ it('bounds total semantic ancestors in wide content without dropping the tail', 
     source: 'linuxdo'
   }).contentPlan;
   expect(plan.rows.reduce((count, row) => count + row.ancestorFrames.length, 0)).toBeLessThanOrEqual(16_384);
-  const selected = plan.rows.flatMap((row) => selectionToken(row).owners.map((owner) => owner.text)).join('\n');
+  const selected = selectedTexts(plan.rows).join('\n');
   expect(selected.match(/Title \d+/g)).toEqual(Array.from({ length: 1000 }, (_, index) => `Title ${index}`));
   expect(selected.match(/Body \d+/g)).toEqual(Array.from({ length: 1000 }, (_, index) => `Body ${index}`));
 });
 
 it('bounds ancestors for empty list items that still produce rows', () => {
-  const plan = compileForumContent({
-    html: `<ul>${'<li></li>'.repeat(10_000)}</ul>`,
-    role: 'opening',
-    source: 'linuxdo'
-  });
+  const plan = compilePost('linuxdo', 'opening', `<ul>${'<li></li>'.repeat(10_000)}</ul>`);
   expect(plan.rows.reduce((count, row) => count + row.ancestorFrames.length, 0)).toBeLessThanOrEqual(16_384);
 });
 
@@ -667,7 +643,7 @@ it('preserves table cells when their semantic wrappers exceed the content budget
   expect(cells.map((cell) => cell.text)).toEqual(['first link', 'second']);
   expect(cells[0].querySelector('a')?.getAttribute('href')).toBe('https://example.com/link');
   expect(plan.previewImages.map((image) => image.source)).toEqual(['https://example.com/cell.png']);
-  const selected = plan.rows.flatMap((row) => selectionToken(row).owners.map((owner) => owner.text)).join('\n');
+  const selected = selectedTexts(plan.rows).join('\n');
   expect(selected).toMatch(/first link[\s\S]*second/);
 });
 
@@ -696,9 +672,7 @@ it('preserves opening quote metadata without mixing media fallbacks into its tex
       topicUrl: 'https://linux.do/t/topic/2'
     });
     expect(plan.previewImages.map((image) => image.source)).toEqual(['https://example.com/quoted.png']);
-    expect(plan.rows.flatMap((row) => selectionToken(row).owners.map((owner) => owner.text)).join('')).toBe(
-      'quoted body tail'
-    );
+    expect(selectedTexts(plan.rows).join('')).toBe('quoted body tail');
   }
 });
 
@@ -823,9 +797,7 @@ describe('Android topic content splitting', () => {
           }
         }
       );
-      expect(prepared.contentPlan.rows.flatMap((row) => selectionToken(row).owners.map((owner) => owner.text))).toEqual(
-        ['text']
-      );
+      expect(selectedTexts(prepared.contentPlan.rows)).toEqual(['text']);
       expect(paragraph?.getAttribute('title')).toBe('A & B');
       expect(paragraph?.getAttribute('data-extra')).toBe('<keep>');
       expect(paragraph?.getAttribute('data-wz-node')).toBeUndefined();
@@ -862,11 +834,7 @@ describe('Android topic content splitting', () => {
       for (const role of ['opening', 'reply', 'quoted-reply', 'accepted-answer', 'signature'] as const) {
         for (const { html, text, images } of cases) {
           const prepared = prepareSanitizedForumContent(html, { baseUrl: 'https://example.com/', source, role });
-          const selection = prepared.contentPlan.rows
-            .flatMap((row) => selectionToken(row).owners.map((owner) => owner.text))
-            .join('\n')
-            .replace(/\s+/gu, ' ')
-            .trim();
+          const selection = selectedTexts(prepared.contentPlan.rows).join('\n').replace(/\s+/gu, ' ').trim();
           expect(selection, `${source}/${role}/${String(html)}`).toBe(text);
           expect(prepared.contentPlan.previewImages.map((image) => image.source)).toEqual(images);
           if (!String(html || '').trim()) expect(prepared.contentPlan.rows).toEqual([]);
@@ -901,9 +869,7 @@ describe('Android topic content splitting', () => {
         });
         expect(steps).toEqual(['source', 'after']);
         expect(prepared.contentHtml).toBe('<p>after &amp; 👩‍💻</p><img src="https://example.com/after.png">');
-        expect(
-          prepared.contentPlan.rows.flatMap((row) => selectionToken(row).owners.map((owner) => owner.text))
-        ).toEqual(['after & 👩‍💻']);
+        expect(selectedTexts(prepared.contentPlan.rows)).toEqual(['after & 👩‍💻']);
         expect(prepared.contentPlan.previewImages.map((image) => image.source)).toEqual([
           'https://example.com/after.png'
         ]);
@@ -928,7 +894,7 @@ describe('Android topic content splitting', () => {
     expect(html.match(/表格说明/g)).toHaveLength(1);
     expect(html).toContain('href="https://www.v2ex.com/t/2"');
     expect(html).not.toMatch(/<caption|javascript:|onerror=/);
-    expect(rows.flatMap((row) => selectionToken(row).owners.map((owner) => owner.text))).toEqual([
+    expect(selectedTexts(rows)).toEqual([
       '表格说明 原帖安全文字',
       ...Array.from({ length: 9 }, (_, index) => `第 ${index + 1} 行`)
     ]);
@@ -946,21 +912,21 @@ describe('Android topic content splitting', () => {
 
   it('keeps same-line image runs in bounded rich-text rows', () => {
     const urls = Array.from({ length: 9 }, (_, index) => `https://img.example/${index}.webp`);
-    const pure = compileForumContent({
-      html: `<p>${urls.map((url) => `<img src="${url}" alt="image">`).join('')}</p>`,
-      role: 'opening',
-      source: 'nodeseek'
-    });
-    const mixed = compileForumContent({
-      html: '<p>caption <img src="https://img.example/mixed.webp" alt="mixed"></p>',
-      role: 'opening',
-      source: 'nodeseek'
-    });
-    const lightbox = compileForumContent({
-      html: '<p><a class="lightbox" href="https://img.example/original.webp"><img src="https://img.example/thumb.webp" alt="lightbox"></a></p>',
-      role: 'opening',
-      source: 'nodeseek'
-    });
+    const pure = compilePost(
+      'nodeseek',
+      'opening',
+      `<p>${urls.map((url) => `<img src="${url}" alt="image">`).join('')}</p>`
+    );
+    const mixed = compilePost(
+      'nodeseek',
+      'opening',
+      '<p>caption <img src="https://img.example/mixed.webp" alt="mixed"></p>'
+    );
+    const lightbox = compilePost(
+      'nodeseek',
+      'opening',
+      '<p><a class="lightbox" href="https://img.example/original.webp"><img src="https://img.example/thumb.webp" alt="lightbox"></a></p>'
+    );
 
     expect(pure.rows.map((row) => row.type)).toEqual(['richText', 'richText', 'richText']);
     expect(pure.rows.flatMap((row) => ('html' in row ? urls.filter((url) => row.html.includes(url)) : []))).toEqual(
@@ -981,11 +947,11 @@ describe('Android topic content splitting', () => {
 
   it('keeps authored standalone image lines ordered across physical rows', () => {
     const urls = Array.from({ length: 5 }, (_, index) => `https://img.example/line-${index}.webp`);
-    const compilation = compileForumContent({
-      html: `<p>${urls.map((url, index) => `<img src="${url}" alt="图${index}">`).join('<br>')}</p>`,
-      role: 'opening',
-      source: 'nodeseek'
-    });
+    const compilation = compilePost(
+      'nodeseek',
+      'opening',
+      `<p>${urls.map((url, index) => `<img src="${url}" alt="图${index}">`).join('<br>')}</p>`
+    );
     const imagesByRow = renderedContentRows(compilation).map((row) => parseHtml(row.html).querySelectorAll('img'));
     const mediaLabels = compilation.rows
       .map(selectionToken)
@@ -1009,11 +975,11 @@ describe('Android topic content splitting', () => {
   it('keeps an unclassified Yaohuo reply image at its authored text position', () => {
     const text = '妈的，埃塞这边黑小子被中国人带坏了，天天加班，上帝也不见了，就是干，';
     const src = 'https://pic2.ziyuan.wang/user/v2jun/2024/12/FpZEifxiFGs1BWtHjFsk5tJJNKSE_8b6f63437539d.gif';
-    const compilation = compileForumContent({
-      html: `${text}<img src="${src}" class="ubbimg" referrerpolicy="no-referrer">`,
-      role: 'reply',
-      source: 'yaohuo'
-    });
+    const compilation = compilePost(
+      'yaohuo',
+      'reply',
+      `${text}<img src="${src}" class="ubbimg" referrerpolicy="no-referrer">`
+    );
     const [row] = renderedContentRows(compilation);
 
     expect(row).toBeTruthy();
@@ -1061,8 +1027,7 @@ describe('Android topic content splitting', () => {
           undefined,
           undefined
         ]);
-        expect(html).not.toContain('data-forum-inline-sized');
-        expect(html).not.toContain('<forum-inline-media-line>');
+        expectExcludes(html, 'data-forum-inline-sized', '<forum-inline-media-line>');
         expect(compilation.previewImages.map((image) => image.source)).toEqual(
           images.map((image) => image.getAttribute('src'))
         );
@@ -1132,8 +1097,7 @@ describe('Android topic content splitting', () => {
           .flatMap((row) => selectionToken(row).owners)
           .map((owner) => owner.text)
           .join('');
-        expect(text).toContain('[email protected]');
-        expect(text).toContain('reader@example.com');
+        expectIncludes(text, '[email protected]', 'reader@example.com');
       }
     }
   });
@@ -1142,12 +1106,11 @@ describe('Android topic content splitting', () => {
     const contentHtml =
       '<aside class="quote" data-post="8" data-topic="77" data-username="bob"><div class="title">bob:</div><blockquote>preview</blockquote></aside>';
     const topic = prepareTopicContent({
-      source: 'linuxdo',
-      id: '42',
-      title: 'Topic',
-      author: 'alice',
-      url: 'https://linux.do/t/topic/42',
-      createdAt: '2026-08-15T00:00:00.000Z',
+      ...createTestTopic('linuxdo', '42', {
+        title: 'Topic',
+        url: 'https://linux.do/t/topic/42',
+        createdAt: '2026-08-15T00:00:00.000Z'
+      }),
       contentHtml,
       replies: []
     });
@@ -1248,9 +1211,7 @@ describe('Android topic content splitting', () => {
     expect(parseHtml(html).querySelectorAll('[src="https://img.invalid/caption.png"]')).toHaveLength(1);
     expect(compilation.previewImages.map((image) => image.source)).toEqual(['https://img.invalid/caption.png']);
     expect(html).not.toContain('<caption');
-    expect(compilation.rows.flatMap((row) => selectionToken(row).owners.map((owner) => owner.text)).join('')).toBe(
-      'caption-beforecaption-aftercell-beforecell-after'
-    );
+    expect(selectedTexts(compilation.rows).join('')).toBe('caption-beforecaption-aftercell-beforecell-after');
     const ordered = compilation.rows
       .map((row) =>
         row.type === 'poll'
@@ -1366,11 +1327,11 @@ describe('Android topic content splitting', () => {
   });
 
   it('projects a native video with its poster and Referrer policy', () => {
-    const compilation = compileForumContent({
-      html: '<forum-video src="https://media.example/video.mp4" poster="https://media.example/poster.webp" referrerpolicy="no-referrer"></forum-video>',
-      role: 'reply',
-      source: 'yaohuo'
-    });
+    const compilation = compilePost(
+      'yaohuo',
+      'reply',
+      '<forum-video src="https://media.example/video.mp4" poster="https://media.example/poster.webp" referrerpolicy="no-referrer"></forum-video>'
+    );
 
     expect(compilation.rows).toEqual([
       expect.objectContaining({
@@ -1399,14 +1360,14 @@ describe('Android topic content splitting', () => {
   });
 
   it('keeps adjacent native videos as separate atomic semantic rows', () => {
-    const compilation = compileForumContent({
-      html: Array.from(
+    const compilation = compilePost(
+      'linuxdo',
+      'opening',
+      Array.from(
         { length: 5 },
         (_, index) => `<forum-video src="https://media.example/${index}.mp4"></forum-video>`
-      ).join(''),
-      role: 'opening',
-      source: 'linuxdo'
-    });
+      ).join('')
+    );
 
     expect(compilation.rows.map((row) => row.type)).toEqual(Array.from({ length: 5 }, () => 'video'));
     expect(compilation.rows.flatMap((row) => (row.type === 'video' ? [row.src] : []))).toEqual(
@@ -1468,72 +1429,38 @@ describe('Android topic content splitting', () => {
     const sourceUrls = Array.from({ length: 2000 }, (_, index) => `https://img.example/${index}.webp`);
     const html = `<p>${sourceUrls.map((src, index) => `<img src="${src}" alt="image-${index}">`).join('')}</p>`;
 
-    const plan = planForumContent(html);
-    const rows = plan.rows;
-    const plannedUrls = rows.flatMap(imageUrlsInPlannedRow);
-
-    expect(rows).toHaveLength(500);
-    expect(rows.every((row) => imageUrlsInPlannedRow(row).length <= 4)).toBe(true);
-    expect(plannedUrls).toEqual(sourceUrls);
+    const urlsByRow = planForumContent(html).rows.map(imageUrlsInPlannedRow);
+    expect(urlsByRow).toHaveLength(500);
+    expect(urlsByRow.every((urls) => urls.length <= 4)).toBe(true);
+    expect(urlsByRow.flat()).toEqual(sourceUrls);
   });
 
-  it('budgets every rendered forum sticker source while keeping text-only sticker labels local', () => {
-    const sourceUrls = Array.from({ length: 9 }, (_, index) => `https://img.example/sticker-${index}.webp`);
-    const html = `<forum-sticker-row>${sourceUrls
-      .map((src, index) => `<forum-sticker src="${src}" alt="sticker-${index}">sticker-${index}</forum-sticker>`)
-      .join('')}<forum-sticker alt="local-emoji">local-emoji</forum-sticker></forum-sticker-row>`;
-
-    const plan = planForumContent(html);
-    const plannedUrls = plan.rows.flatMap((row) =>
-      parseHtml(row.html)
-        .querySelectorAll('forum-sticker')
-        .map((sticker) => sticker.getAttribute('src'))
-        .filter((src): src is string => Boolean(src))
+  it.each([
+    { label: 'sticker', wrapper: 'forum-sticker-row', tag: 'forum-sticker', attrs: '', size: '' },
+    {
+      label: 'emoji',
+      wrapper: 'forum-inline-media-line',
+      tag: 'forum-inline-image',
+      attrs: ' class="emoji"',
+      size: ' width="20" height="20"'
+    }
+  ])('budgets every $tag source without charging text-only labels', ({ label, wrapper, tag, attrs, size }) => {
+    const urls = Array.from({ length: 9 }, (_, i) => `https://img.example/${label}-${i}.webp`);
+    const media = urls.map(
+      (src, i) => `<${tag}${attrs}${size} src="${src}" alt="${label}-${i}">${label}-${i}</${tag}>`
     );
-
-    expect(plan.rows).toHaveLength(3);
-    expect(
-      plan.rows.every(
-        (row) =>
-          parseHtml(row.html)
-            .querySelectorAll('forum-sticker')
-            .filter((sticker) => sticker.getAttribute('src')).length <= 4
-      )
-    ).toBe(true);
-    expect(plannedUrls).toEqual(sourceUrls);
-    expect(plan.rows.map((row) => parseHtml(row.html).text).join('')).toContain('local-emoji');
-  });
-
-  it('budgets every canonical inline-image source without charging a text-only label', () => {
-    const sourceUrls = Array.from({ length: 9 }, (_, index) => `https://img.example/emoji-${index}.webp`);
-    const html = `<forum-inline-media-line>${sourceUrls
-      .map(
-        (src, index) =>
-          `<forum-inline-image class="emoji" width="20" height="20" src="${src}" alt="emoji-${index}">emoji-${index}</forum-inline-image>`
-      )
-      .join(
-        ''
-      )}<forum-inline-image class="emoji" alt="local-emoji">local-emoji</forum-inline-image></forum-inline-media-line>`;
-
-    const plan = planForumContent(html);
-    const plannedUrls = plan.rows.flatMap((row) =>
-      parseHtml(row.html)
-        .querySelectorAll('forum-inline-image')
-        .map((image) => image.getAttribute('src'))
-        .filter((src): src is string => Boolean(src))
+    const html = `<${wrapper}>${media.join('')}<${tag}${attrs} alt="local-emoji">local-emoji</${tag}></${wrapper}>`;
+    const rows = planForumContent(html).rows.map((row) => parseHtml(row.html));
+    const sources = rows.map((root) =>
+      root
+        .querySelectorAll(tag)
+        .map((node) => node.getAttribute('src'))
+        .filter(Boolean)
     );
-
-    expect(plan.rows).toHaveLength(3);
-    expect(
-      plan.rows.every(
-        (row) =>
-          parseHtml(row.html)
-            .querySelectorAll('forum-inline-image')
-            .filter((image) => image.getAttribute('src')).length <= 4
-      )
-    ).toBe(true);
-    expect(plannedUrls).toEqual(sourceUrls);
-    expect(plan.rows.map((row) => parseHtml(row.html).text).join('')).toContain('local-emoji');
+    expect(rows).toHaveLength(3);
+    expect(sources.every((row) => row.length <= 4)).toBe(true);
+    expect(sources.flat()).toEqual(urls);
+    expect(rows.map((row) => row.text).join('')).toContain('local-emoji');
   });
 
   it('preserves ordinary safe HTML as one unchanged row', () => {
@@ -1567,11 +1494,7 @@ describe('Android topic content splitting', () => {
 
   it('keeps oversized code in one complete semantic owner', () => {
     const sourceLines = Array.from({ length: 240 }, (_, index) => `line-${index + 1}:${'x'.repeat(90)}\n`);
-    const rows = compileForumContent({
-      html: `<pre>${sourceLines.join('')}</pre>`,
-      role: 'reply',
-      source: 'linuxdo'
-    }).rows;
+    const rows = compilePost('linuxdo', 'reply', `<pre>${sourceLines.join('')}</pre>`).rows;
     const codeRows = rows.filter(
       (row): row is Extract<CompiledForumContentRow, { type: 'codeBlock' }> => row.type === 'codeBlock'
     );
@@ -1603,28 +1526,23 @@ describe('Android topic content splitting', () => {
         type: 'codeBlock'
       });
     }
-    const inlineRows = compileForumContent({
-      html: '<p>before <code>inline</code> after</p>',
-      role: 'reply',
-      source: 'linuxdo'
-    }).rows;
+    const inlineRows = compilePost('linuxdo', 'reply', '<p>before <code>inline</code> after</p>').rows;
 
     expect(inlineRows).toHaveLength(1);
     expect(inlineRows[0]).toMatchObject({ type: 'richText' });
   });
 
   it('compiles one ordered UTF-16 selection tape without reparsing row HTML', () => {
-    const rows = compileForumContent({
-      html:
-        '<p>A\ud83d\ude00e\u0301<img class="emoji" width="20" height="20" src="https://img.example/emoji.png" alt="笑">B' +
+    const rows = compilePost(
+      'nodeseek',
+      'opening',
+      '<p>A\ud83d\ude00e\u0301<img class="emoji" width="20" height="20" src="https://img.example/emoji.png" alt="笑">B' +
         '<img class="emoji" width="20" height="20" src="https://img.example/unlabelled.png"></p>' +
         '<h3>配置</h3>' +
         '<table><tbody><tr><th>CPU</th><th>规格</th></tr><tr><td>核心</td><td>1 核<img src="https://img.example/chip.png" title="芯片"></td></tr></tbody></table>' +
         '<forum-sticker-row><forum-sticker src="https://img.example/sticker.webp" title="贴纸">ignored</forum-sticker></forum-sticker-row>' +
-        '<pre>const face = "\ud83d\ude00";\n</pre><p>尾声</p>',
-      role: 'opening',
-      source: 'nodeseek'
-    }).rows;
+        '<pre>const face = "\ud83d\ude00";\n</pre><p>尾声</p>'
+    ).rows;
 
     expect(rows.map((row) => row.type)).toEqual(['richText', 'table', 'richText', 'codeBlock', 'richText']);
     expect(selectionToken(rows[0])).toEqual({
@@ -1676,34 +1594,21 @@ describe('Android topic content splitting', () => {
     ]);
   });
 
-  it('keeps the two visible newlines from three trailing breaks in one text owner', () => {
-    const [row] = compileForumContent({
-      html: '<p><font size="6">论坛总规则</font><br><br><br></p>',
-      role: 'opening',
-      source: 'yaohuo'
-    }).rows;
-
-    expect(selectionToken(row).owners[0]?.text).toBe('论坛总规则\n\n');
-  });
-
-  it('keeps a visible trailing newline inside nested legacy inline tags', () => {
-    const [row] = compileForumContent({
-      html: '<p><font size="6"><span>论坛总规则<br><br></span></font></p>',
-      role: 'opening',
-      source: 'yaohuo'
-    }).rows;
-
-    expect(selectionToken(row).owners[0]?.text).toBe('论坛总规则\n');
-  });
-
-  it('collapses only the final break at the root text owner boundary', () => {
-    const [row] = compileForumContent({
-      html: '普通规则正文<br><br>',
-      role: 'opening',
-      source: 'yaohuo'
-    }).rows;
-
-    expect(selectionToken(row).owners[0]?.text).toBe('普通规则正文\n');
+  it.each([
+    [
+      'keeps the two visible newlines from three trailing breaks in one text owner',
+      '<p><font size="6">论坛总规则</font><br><br><br></p>',
+      '论坛总规则\n\n'
+    ],
+    [
+      'keeps a visible trailing newline inside nested legacy inline tags',
+      '<p><font size="6"><span>论坛总规则<br><br></span></font></p>',
+      '论坛总规则\n'
+    ],
+    ['collapses only the final break at the root text owner boundary', '普通规则正文<br><br>', '普通规则正文\n']
+  ])('%s', (_name, html, expected) => {
+    const [row] = compilePost('yaohuo', 'opening', html).rows;
+    expect(selectionToken(row).owners[0]?.text).toBe(expected);
   });
 
   it('collapses a break that becomes terminal only after physical row splitting', () => {
@@ -1711,11 +1616,11 @@ describe('Android topic content splitting', () => {
       { length: 5 },
       (_, index) => `<img src="https://img.example/${index}.webp" alt="图${index}">`
     );
-    const rows = compileForumContent({
-      html: `<div>正文${images.slice(0, 4).join('')}<br>${images[4]}尾声</div>`,
-      role: 'opening',
-      source: 'yaohuo'
-    }).rows;
+    const rows = compilePost(
+      'yaohuo',
+      'opening',
+      `<div>正文${images.slice(0, 4).join('')}<br>${images[4]}尾声</div>`
+    ).rows;
 
     expect(rows).toHaveLength(2);
     expect(rows[0] && 'html' in rows[0] ? rows[0].html : '').toMatch(/<br><\/div>$/);
@@ -1724,13 +1629,12 @@ describe('Android topic content splitting', () => {
   });
 
   it('records inline and block formula source in the version 1 media tape', () => {
-    const rows = compileForumContent({
-      html:
-        '<p>before <forum-math-inline>\\mathsf{A}</forum-math-inline> after</p>' +
-        '<forum-math-block>x=1\\tag{1}</forum-math-block><p>end</p>',
-      role: 'opening',
-      source: 'linuxdo'
-    }).rows;
+    const rows = compilePost(
+      'linuxdo',
+      'opening',
+      '<p>before <forum-math-inline>\\mathsf{A}</forum-math-inline> after</p>' +
+        '<forum-math-block>x=1\\tag{1}</forum-math-block><p>end</p>'
+    ).rows;
 
     expect(selectionToken(rows[0])).toEqual({
       owners: [
@@ -1756,36 +1660,34 @@ describe('Android topic content splitting', () => {
   });
 
   it('keeps inline sticker paragraphs as selection block boundaries', () => {
-    const rows = compileForumContent({
-      html:
-        '<forum-inline-media-line>first <forum-sticker src="https://img.example/a.webp" alt="A">A</forum-sticker></forum-inline-media-line>' +
-        '<forum-inline-media-line>second <forum-sticker src="https://img.example/b.webp" alt="B">B</forum-sticker></forum-inline-media-line>',
-      role: 'opening',
-      source: 'nodeseek'
-    }).rows;
+    const rows = compilePost(
+      'nodeseek',
+      'opening',
+      '<forum-inline-media-line>first <forum-sticker src="https://img.example/a.webp" alt="A">A</forum-sticker></forum-inline-media-line>' +
+        '<forum-inline-media-line>second <forum-sticker src="https://img.example/b.webp" alt="B">B</forum-sticker></forum-inline-media-line>'
+    ).rows;
     const owners = rows.flatMap((row) => selectionToken(row).owners);
     expect(owners.map((owner) => owner.text)).toEqual(['first', 'second']);
     expect(owners[0]?.trailing).toContainEqual({ kind: 'separator', text: '\n' });
   });
 
   it('matches RNRH owner boundaries around block and opaque media', () => {
-    const blockImageRows = compileForumContent({
-      html: '<p>before<br><img src="https://img.example/block.webp" alt="插图"><br>after</p>',
-      role: 'opening',
-      source: 'nodeseek'
-    }).rows;
-    const stickerRows = compileForumContent({
-      html:
-        '<forum-sticker-row>\r\n <forum-sticker src="https://img.example/sticker.webp" title="贴纸">ignored</forum-sticker>' +
-        ' \r\n <forum-sticker alt="本地表情">ignored fallback</forum-sticker>\r\n</forum-sticker-row>',
-      role: 'opening',
-      source: 'nodeseek'
-    }).rows;
-    const audioRows = compileForumContent({
-      html: '<p>before</p><forum-audio src="https://media.example/song.mp3"><a href="https://media.example/song.mp3">fallback child</a></forum-audio><p>after</p>',
-      role: 'opening',
-      source: 'nodeseek'
-    }).rows;
+    const blockImageRows = compilePost(
+      'nodeseek',
+      'opening',
+      '<p>before<br><img src="https://img.example/block.webp" alt="插图"><br>after</p>'
+    ).rows;
+    const stickerRows = compilePost(
+      'nodeseek',
+      'opening',
+      '<forum-sticker-row>\r\n <forum-sticker src="https://img.example/sticker.webp" title="贴纸">ignored</forum-sticker>' +
+        ' \r\n <forum-sticker alt="本地表情">ignored fallback</forum-sticker>\r\n</forum-sticker-row>'
+    ).rows;
+    const audioRows = compilePost(
+      'nodeseek',
+      'opening',
+      '<p>before</p><forum-audio src="https://media.example/song.mp3"><a href="https://media.example/song.mp3">fallback child</a></forum-audio><p>after</p>'
+    ).rows;
 
     const blockImage = selectionToken(blockImageRows[0]);
     expect(blockImage).toMatchObject({
@@ -1833,11 +1735,7 @@ describe('Android topic content splitting', () => {
       (_, index) => `<span data-line="${index + 1}">line-${String(index + 1).padStart(2, '0')}</span>\n`
     );
 
-    const compilation = compileForumContent({
-      html: `<pre>${sourceLines.join('')}</pre>`,
-      role: 'reply',
-      source: 'linuxdo'
-    });
+    const compilation = compilePost('linuxdo', 'reply', `<pre>${sourceLines.join('')}</pre>`);
 
     expect(compilation.rows).toHaveLength(1);
     expect(compilation.rows[0]).toMatchObject({
@@ -1853,16 +1751,34 @@ describe('Android topic content splitting', () => {
   });
 
   it('preserves nested code highlighting, line breaks, and escaped literals', () => {
-    const [row] = compileForumContent({
-      html: '<pre><code><span style="color: #34d399">&lt;tag&gt;</span><br>next</code></pre>',
-      role: 'reply',
-      source: 'linuxdo'
-    }).rows;
+    const [row] = compilePost(
+      'linuxdo',
+      'reply',
+      '<pre><code><span style="color: #34d399">&lt;tag&gt;</span><br>next</code></pre>'
+    ).rows;
 
     expect(row).toMatchObject({ copyText: '<tag>\nnext', text: '<tag>\nnext', type: 'codeBlock' });
     if (row?.type !== 'codeBlock') throw new Error('Expected one semantic code block.');
     expect(row.runs.map(({ text }) => text).join('')).toBe('<tag>\nnext');
     expect(row.runs).toContainEqual({ style: { color: '#34d399' }, text: '<tag>' });
+  });
+
+  it('preserves copied line breaks, image labels and preview targets across article chunks', () => {
+    const images = Array.from({ length: 9 }, (_, i) => ({
+      alt: `图${i}`,
+      source: `https://img.invalid/${i}.jpg`,
+      originalSource: `https://img.invalid/full-${i}.jpg`
+    }));
+    const paragraphs = images.map(
+      ({ alt, source, originalSource }, i) =>
+        `<p>第${i}段 👩‍💻<br>尾注</p><p><a class="lightbox" href="${originalSource}"><img width="640" height="400" alt="${alt}" src="${source}"></a></p>`
+    );
+    const { rows, previewImages } = compilePost('linuxdo', 'opening', `<article>${paragraphs.join('')}</article>`);
+    expect(rows).toHaveLength(3);
+    expect(rows.map(forumContentRowPlainText).join('\n')).toBe(
+      images.map(({ alt }, i) => `第${i}段 👩‍💻\n尾注\n${alt}`).join('\n')
+    );
+    expect(previewImages).toMatchObject(images);
   });
 
   it('carries every nested semantic ancestor without HTML bindings', () => {
@@ -1883,7 +1799,7 @@ describe('Android topic content splitting', () => {
       `<table><tbody>${sourceTableRows.join('')}</tbody></table>` +
       '</div></blockquote></details>';
 
-    const rows = compileForumContent({ html, role: 'reply', source: 'linuxdo' }).rows;
+    const rows = compilePost('linuxdo', 'reply', html).rows;
     const code = rows.find(
       (row): row is Extract<CompiledForumContentRow, { type: 'codeBlock' }> => row.type === 'codeBlock'
     );
@@ -1965,17 +1881,17 @@ describe('Android topic content splitting', () => {
   it('fills a table to the text budget and removes duplicate anchors only on continuations', () => {
     const values = ['a'.repeat(6_000), 'b'.repeat(6_000), 'c', 'd'.repeat(11_999), 'e'];
     const rows = values.map((value) => `<tr><td>${value}</td></tr>`);
-    const plan = compileForumContent({
-      html: `<table id="sizes" class="data"><tbody name="values">${rows.join('')}</tbody></table>`,
-      role: 'opening',
-      source: 'v2ex'
-    });
+    const plan = compilePost(
+      'v2ex',
+      'opening',
+      `<table id="sizes" class="data"><tbody name="values">${rows.join('')}</tbody></table>`
+    );
     expect(plan.rows.map((row) => (row.type === 'table' ? row.html : undefined))).toEqual([
       `<table id="sizes" class="data"><tbody name="values">${rows[0]}${rows[1]}</tbody></table>`,
       `<table class="data"><tbody>${rows[2]}${rows[3]}</tbody></table>`,
       `<table class="data"><tbody>${rows[4]}</tbody></table>`
     ]);
-    expect(plan.rows.flatMap((row) => selectionToken(row).owners.map((owner) => owner.text))).toEqual(values);
+    expect(selectedTexts(plan.rows)).toEqual(values);
   });
 
   it('groups a multi-row table only at complete tr boundaries', () => {
@@ -2060,11 +1976,11 @@ describe('Android topic content splitting', () => {
   });
 
   it('keeps a compiler fallback notice inside the selection tape', () => {
-    const [row] = compileForumContent({
-      html: `<img src="https://img.example/oversized.webp" alt="${'x'.repeat(17_000)}">`,
-      role: 'opening',
-      source: 'nodeseek'
-    }).rows;
+    const [row] = compilePost(
+      'nodeseek',
+      'opening',
+      `<img src="https://img.example/oversized.webp" alt="${'x'.repeat(17_000)}">`
+    ).rows;
 
     expect(row && 'html' in row ? row.html : '').toBe('<p>内容过于复杂，请在原站查看。</p>');
     expect(selectionToken(row)).toEqual({
@@ -2096,7 +2012,7 @@ describe('Android topic content splitting', () => {
       )
       .join('')}</forum-terminal-report>`;
 
-    const rows = compileForumContent({ html, role: 'opening', source: 'nodeseek' }).rows;
+    const rows = compilePost('nodeseek', 'opening', html).rows;
 
     expect(rows[0]).toMatchObject({
       defaultTabId: 'node-0-tab-0',
@@ -2170,7 +2086,7 @@ describe('Android topic content splitting', () => {
       '<br>'
     )}</div></forum-terminal-tab></forum-terminal-report>`;
 
-    const codeRows = compileForumContent({ html, role: 'opening', source: 'nodeseek' }).rows.filter(
+    const codeRows = compilePost('nodeseek', 'opening', html).rows.filter(
       (row): row is Extract<CompiledForumContentRow, { type: 'codeBlock' }> => row.type === 'codeBlock'
     );
 
@@ -2193,7 +2109,7 @@ describe('Android topic content splitting', () => {
       '<forum-terminal-tab title="Safe"><div class="forum-terminal-code">safe result</div></forum-terminal-tab>' +
       '</forum-terminal-report>';
 
-    const rows = compileForumContent({ html, role: 'opening', source: 'nodeseek' }).rows;
+    const rows = compilePost('nodeseek', 'opening', html).rows;
 
     expect(rows[0]).toMatchObject({
       tabs: [
@@ -2227,7 +2143,7 @@ describe('Android topic content splitting', () => {
     );
     const html = `<forum-terminal-report>${tabs[0]}<aside>unexpected</aside>${tabs.slice(1).join('')}</forum-terminal-report>`;
 
-    const rows = compileForumContent({ html, role: 'opening', source: 'nodeseek' }).rows;
+    const rows = compilePost('nodeseek', 'opening', html).rows;
     const headers = rows.filter(
       (row): row is Extract<CompiledForumContentRow, { type: 'terminalReportHeader' }> =>
         row.type === 'terminalReportHeader'
@@ -2254,25 +2170,23 @@ describe('Android topic content splitting', () => {
     expect(plannedUrls).toEqual(sourceUrls);
   });
 
-  it('keeps parser fallback output bounded and ordered', async () => {
+  it('keeps parser fallback output bounded and ordered', () => {
     const sourceUrls = Array.from({ length: 20 }, (_, index) => `https://img.example/fallback-${index}.webp`);
     const html = `${'<div class="fallback-nested">'.repeat(96)}${sourceUrls
       .map((src) => `<img src="${src}">`)
       .join('')}${'</div>'.repeat(96)}`;
-    await withUnavailableHtmlParser((compileWithFallback) => {
-      const compilation = compileWithFallback({ html, role: 'signature', source: 'nodeseek' });
-      const rows = renderedContentRows(compilation);
-      const plannedUrls = rows.flatMap((row) =>
-        parseHtml(row.html)
-          .querySelectorAll('img')
-          .map((image) => image.getAttribute('src'))
-      );
+    const compilation = compileWithFallback({ html, role: 'signature', source: 'nodeseek' });
+    const rows = renderedContentRows(compilation);
+    const plannedUrls = rows.flatMap((row) =>
+      parseHtml(row.html)
+        .querySelectorAll('img')
+        .map((image) => image.getAttribute('src'))
+    );
 
-      expect(rows).toHaveLength(5);
-      expect(rows.every((row) => parseHtml(row.html).querySelectorAll('img').length <= 4)).toBe(true);
-      expect(rows.every((row) => maxElementDepth(row.html) <= 64)).toBe(true);
-      expect(plannedUrls).toEqual(sourceUrls);
-    });
+    expect(rows).toHaveLength(5);
+    expect(rows.every((row) => parseHtml(row.html).querySelectorAll('img').length <= 4)).toBe(true);
+    expect(rows.every((row) => maxElementDepth(row.html) <= 64)).toBe(true);
+    expect(plannedUrls).toEqual(sourceUrls);
   });
 
   it('keeps preview descriptors when parser fallback is used', async () => {
@@ -2296,27 +2210,25 @@ describe('Android topic content splitting', () => {
     });
   });
 
-  it('fail-closes every unsafe row in a multi-fragment parser fallback', async () => {
+  it('fail-closes every unsafe row in a multi-fragment parser fallback', () => {
     const sourceUrls = Array.from({ length: 5 }, (_, index) => `https://img.example/malformed-${index}.webp`);
     const html = `<div>${'<i>'.repeat(1_000)}${sourceUrls.map((src) => `<img src="${src}">`).join('')}</div>`;
-    await withUnavailableHtmlParser((compileWithFallback) => {
-      const compilation = compileWithFallback({ html, role: 'signature', source: 'nodeseek' });
-      const rows = renderedContentRows(compilation);
-      const structures = rows.map((row) => rawHtmlStructure(row.html));
-      const retainedUrls = rows.flatMap((row) =>
-        Array.from(row.html.matchAll(/<img\b[^>]*\bsrc="([^"]+)"[^>]*>/gi), (match) => match[1])
-      );
+    const compilation = compileWithFallback({ html, role: 'signature', source: 'nodeseek' });
+    const rows = renderedContentRows(compilation);
+    const structures = rows.map((row) => rawHtmlStructure(row.html));
+    const retainedUrls = rows.flatMap((row) =>
+      Array.from(row.html.matchAll(/<img\b[^>]*\bsrc="([^"]+)"[^>]*>/gi), (match) => match[1])
+    );
 
-      expect(rows.length).toBeGreaterThan(1);
-      expect(rows.every((row) => row.html.length <= 16_384)).toBe(true);
-      expect(structures.every(({ balanced }) => balanced)).toBe(true);
-      expect(structures.every(({ domNodes }) => domNodes <= 80)).toBe(true);
-      expect(structures.every(({ maxDepth }) => maxDepth <= 64)).toBe(true);
-      expect(rows.every((row) => row.networkMediaCount <= 4)).toBe(true);
-      expect(rows.every((row) => Array.from(row.html.matchAll(/<img\b/gi)).length <= 4)).toBe(true);
-      expect(rows[0]?.html).toContain('内容过于复杂');
-      expect(retainedUrls).toEqual(sourceUrls);
-    });
+    expect(rows.length).toBeGreaterThan(1);
+    expect(rows.every((row) => row.html.length <= 16_384)).toBe(true);
+    expect(structures.every(({ balanced }) => balanced)).toBe(true);
+    expect(structures.every(({ domNodes }) => domNodes <= 80)).toBe(true);
+    expect(structures.every(({ maxDepth }) => maxDepth <= 64)).toBe(true);
+    expect(rows.every((row) => row.networkMediaCount <= 4)).toBe(true);
+    expect(rows.every((row) => Array.from(row.html.matchAll(/<img\b/gi)).length <= 4)).toBe(true);
+    expect(rows[0]?.html).toContain('内容过于复杂');
+    expect(retainedUrls).toEqual(sourceUrls);
   });
 
   it('keeps a media-free rich-text subtree in one owner beyond old budgets', () => {
@@ -2352,14 +2264,13 @@ describe('Android topic content splitting', () => {
 
   it('keeps decoded text in selection owners when planning reaches the depth limit', () => {
     const html = `${'<div>'.repeat(66)}A &amp; B &copy; C${'</div>'.repeat(66)}`;
-    const rows = compileForumContent({ html, role: 'opening', source: 'nodeseek' }).rows;
+    const rows = compilePost('nodeseek', 'opening', html).rows;
     const ownerText = rows
       .flatMap((row) => selectionToken(row).owners)
       .map((owner) => owner.text)
       .join('');
     expect(ownerText).toContain('A & B © C');
-    expect(ownerText).not.toContain('&amp;');
-    expect(ownerText).not.toContain('&copy;');
+    expectExcludes(ownerText, '&amp;', '&copy;');
   });
 
   it('splits a mixed subtree only at discrete media boundaries', () => {
@@ -2520,70 +2431,46 @@ describe('Android topic content splitting', () => {
     expect(plan.rows.flatMap(imageUrlsInPlannedRow)).toEqual(sourceUrls);
   });
 
-  it('never returns an oversized parser-fallback row for hostile text', async () => {
-    await withUnavailableHtmlParser((compileWithFallback) => {
-      const rows = renderedContentRows(
-        compileWithFallback({
-          html: `<div data-hostile="${'x'.repeat(40_000)}">body</div>`,
-          role: 'signature',
-          source: 'nodeseek'
-        })
-      );
+  it('never returns an oversized parser-fallback row for hostile text', () => {
+    const rows = renderedContentRows(
+      compileWithFallback({
+        html: `<div data-hostile="${'x'.repeat(40_000)}">body</div>`,
+        role: 'signature',
+        source: 'nodeseek'
+      })
+    );
 
-      expect(rows.length).toBeGreaterThan(0);
-      expect(rows.every((row) => row.html.length <= 16_384)).toBe(true);
-    });
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every((row) => row.html.length <= 16_384)).toBe(true);
   });
 
-  it('enforces node and depth budgets when the parser fallback receives deep HTML', async () => {
+  it('enforces node and depth budgets when the parser fallback receives deep HTML', () => {
     const html = `${'<div>'.repeat(100)}body${'</div>'.repeat(100)}`;
-    await withUnavailableHtmlParser((compileWithFallback) => {
-      const rows = renderedContentRows(compileWithFallback({ html, role: 'signature', source: 'nodeseek' }));
+    const rows = renderedContentRows(compileWithFallback({ html, role: 'signature', source: 'nodeseek' }));
 
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every((row) => row.html.length <= 16_384)).toBe(true);
+    expect(rows.every((row) => domNodeCount(row.html) <= 80)).toBe(true);
+    expect(rows.every((row) => maxElementDepth(row.html) <= 64)).toBe(true);
+    expect(rows.map((row) => row.html).join('')).not.toBe(html);
+  });
+
+  describe.each([
+    ['unmatched closing tags', '</div>'.repeat(5_000)],
+    ['a comment', `<!--${'comment'.repeat(5_000)}-->`]
+  ])('oversized HTML containing %s', (_label, html) => {
+    it('bounds output when parsing leaves no renderable nodes', () => {
+      const { rows } = planForumContent(html);
       expect(rows.length).toBeGreaterThan(0);
       expect(rows.every((row) => row.html.length <= 16_384)).toBe(true);
-      expect(rows.every((row) => domNodeCount(row.html) <= 80)).toBe(true);
-      expect(rows.every((row) => maxElementDepth(row.html) <= 64)).toBe(true);
       expect(rows.map((row) => row.html).join('')).not.toBe(html);
     });
-  });
-
-  it('never returns giant unmatched closing tags when parsing produces no body nodes', () => {
-    const html = '</div>'.repeat(5_000);
-
-    const rows = planForumContent(html).rows;
-
-    expect(rows.length).toBeGreaterThan(0);
-    expect(rows.every((row) => row.html.length <= 16_384)).toBe(true);
-    expect(rows.map((row) => row.html).join('')).not.toBe(html);
-  });
-
-  it('never returns a giant comment when parsing produces no renderable body nodes', () => {
-    const html = `<!--${'comment'.repeat(5_000)}-->`;
-
-    const rows = planForumContent(html).rows;
-
-    expect(rows.length).toBeGreaterThan(0);
-    expect(rows.every((row) => row.html.length <= 16_384)).toBe(true);
-    expect(rows.map((row) => row.html).join('')).not.toBe(html);
-  });
-
-  it('does not restore a giant trailing comment discarded after safe parsed content', () => {
-    const html = `<p>safe body</p><!--${'comment'.repeat(5_000)}-->`;
-
-    const rows = planForumContent(html).rows;
-
-    expect(rows.every((row) => row.html.length <= 16_384)).toBe(true);
-    expect(rows.map((row) => row.html).join('')).toBe('<p>safe body</p>');
-  });
-
-  it('does not restore giant trailing closing tags discarded after safe parsed content', () => {
-    const html = `<p>safe body</p>${'</div>'.repeat(5_000)}`;
-
-    const rows = planForumContent(html).rows;
-
-    expect(rows.every((row) => row.html.length <= 16_384)).toBe(true);
-    expect(rows.map((row) => row.html).join('')).toBe('<p>safe body</p>');
+    it('discards the trailing markup after safe content', () => {
+      const safe = '<p>safe body</p>';
+      const { rows } = planForumContent(safe + html);
+      expect(rows.every((row) => row.html.length <= 16_384)).toBe(true);
+      expect(rows.map((row) => row.html).join('')).toBe(safe);
+    });
   });
 
   it.each(['forum-video', 'video'])('counts a %s source and poster as two potential network media', (tag) => {
@@ -2594,78 +2481,62 @@ describe('Android topic content splitting', () => {
     expect(plan.rows[0]?.networkMediaCount).toBe(2);
   });
 
-  it.each(['forum-video', 'video'])('counts a %s source and poster in parser fallback media budgets', async (tag) => {
-    await withUnavailableHtmlParser((compileWithFallback) => {
-      const plan = compileWithFallback({
-        html: `<${tag} src="https://media.example/demo.mp4" poster="https://media.example/poster.webp"></${tag}>`,
-        role: 'signature',
-        source: 'nodeseek'
-      });
-
-      expect(renderedContentRows(plan)[0]?.networkMediaCount).toBe(2);
+  it.each(['forum-video', 'video'])('counts a %s source and poster in parser fallback media budgets', (tag) => {
+    const plan = compileWithFallback({
+      html: `<${tag} src="https://media.example/demo.mp4" poster="https://media.example/poster.webp"></${tag}>`,
+      role: 'signature',
+      source: 'nodeseek'
     });
+
+    expect(renderedContentRows(plan)[0]?.networkMediaCount).toBe(2);
   });
 
-  it('keeps forum sticker sources bounded in parser fallback rows', async () => {
-    const sourceUrls = Array.from({ length: 5 }, (_, index) => `https://img.example/fallback-sticker-${index}.webp`);
-    const html = `<forum-sticker-row>${sourceUrls
-      .map((src) => `<forum-sticker src="${src}">sticker</forum-sticker>`)
-      .join('')}<forum-sticker>local emoji</forum-sticker></forum-sticker-row>`;
-    await withUnavailableHtmlParser((compileWithFallback) => {
-      const plan = compileWithFallback({ html, role: 'signature', source: 'nodeseek' });
-      const rows = renderedContentRows(plan);
-      const plannedUrls = rows.flatMap((row) =>
-        Array.from(row.html.matchAll(/<forum-sticker\b[^>]*\bsrc="([^"]+)"[^>]*>/gi), (match) => match[1])
-      );
-
-      expect(rows).toHaveLength(2);
-      expect(rows.every((row) => row.networkMediaCount <= 4)).toBe(true);
-      expect(plannedUrls).toEqual(sourceUrls);
-    });
+  it.each([
+    [
+      'forum sticker',
+      'sticker',
+      /<forum-sticker\b[^>]*\bsrc="([^"]+)"[^>]*>/gi,
+      (urls: string[]) =>
+        `<forum-sticker-row>${urls.map((src) => `<forum-sticker src="${src}">sticker</forum-sticker>`).join('')}<forum-sticker>local emoji</forum-sticker></forum-sticker-row>`
+    ],
+    [
+      'canonical inline-image',
+      'emoji',
+      /<forum-inline-image\b[^>]*\bsrc="([^"]+)"[^>]*>/gi,
+      (urls: string[]) =>
+        `<forum-inline-media-line>${urls.map((src) => `<forum-inline-image class="emoji" width="20" height="20" src="${src}">emoji</forum-inline-image>`).join('')}<forum-inline-image class="emoji">local emoji</forum-inline-image></forum-inline-media-line>`
+    ]
+  ] as const)('keeps %s sources bounded in parser fallback rows', (_name, prefix, pattern, wrap) => {
+    const sourceUrls = Array.from({ length: 5 }, (_, index) => `https://img.example/fallback-${prefix}-${index}.webp`);
+    const rows = renderedContentRows(
+      compileWithFallback({ html: wrap(sourceUrls), role: 'signature', source: 'nodeseek' })
+    );
+    expect(rows).toHaveLength(2);
+    expect(rows.every((row) => row.networkMediaCount <= 4)).toBe(true);
+    expect(rows.flatMap((row) => Array.from(row.html.matchAll(pattern), (match) => match[1]))).toEqual(sourceUrls);
   });
 
-  it('keeps canonical inline-image sources bounded in parser fallback rows', async () => {
-    const sourceUrls = Array.from({ length: 5 }, (_, index) => `https://img.example/fallback-emoji-${index}.webp`);
-    const html = `<forum-inline-media-line>${sourceUrls
-      .map((src) => `<forum-inline-image class="emoji" width="20" height="20" src="${src}">emoji</forum-inline-image>`)
-      .join('')}<forum-inline-image class="emoji">local emoji</forum-inline-image></forum-inline-media-line>`;
-    await withUnavailableHtmlParser((compileWithFallback) => {
-      const plan = compileWithFallback({ html, role: 'signature', source: 'nodeseek' });
-      const rows = renderedContentRows(plan);
-      const plannedUrls = rows.flatMap((row) =>
-        Array.from(row.html.matchAll(/<forum-inline-image\b[^>]*\bsrc="([^"]+)"[^>]*>/gi), (match) => match[1])
-      );
-
-      expect(rows).toHaveLength(2);
-      expect(rows.every((row) => row.networkMediaCount <= 4)).toBe(true);
-      expect(plannedUrls).toEqual(sourceUrls);
+  it('counts unquoted link-card artwork in parser fallback media budgets', () => {
+    const plan = compileWithFallback({
+      html: '<forum-link-card href=https://example.com icon-src=https://cdn.example/icon.webp image-src=https://cdn.example/card.webp></forum-link-card>',
+      role: 'signature',
+      source: 'nodeseek'
     });
-  });
 
-  it('counts unquoted link-card artwork in parser fallback media budgets', async () => {
-    await withUnavailableHtmlParser((compileWithFallback) => {
-      const plan = compileWithFallback({
-        html: '<forum-link-card href=https://example.com icon-src=https://cdn.example/icon.webp image-src=https://cdn.example/card.webp></forum-link-card>',
-        role: 'signature',
-        source: 'nodeseek'
-      });
-
-      expect(renderedContentRows(plan)[0]?.networkMediaCount).toBe(2);
-    });
+    expect(renderedContentRows(plan)[0]?.networkMediaCount).toBe(2);
   });
 
   it('detects standalone playable video blocks for native rendering', () => {
     expect(
-      compileForumContent({
-        html: '<forum-video src="https://yaohuo.me/uploads/demo.mp4"></forum-video>',
-        role: 'reply',
-        source: 'yaohuo'
-      }).rows
+      compilePost('yaohuo', 'reply', '<forum-video src="https://yaohuo.me/uploads/demo.mp4"></forum-video>').rows
     ).toEqual([expect.objectContaining({ src: 'https://yaohuo.me/uploads/demo.mp4', type: 'video' })]);
   });
 
-  it('rejects whitespace-wrapped standalone video policies', () => {
-    const [video] = compileForumContent({
+  it.each([
+    ['parsed', compileForumContent],
+    ['fallback', compileWithFallback]
+  ] as const)('rejects whitespace-wrapped standalone video policies in %s rows', (_mode, compile) => {
+    const [video] = compile({
       html: '<forum-video src="https://media.example/video.mp4" referrerpolicy=" unsafe-url "></forum-video>',
       role: 'reply',
       source: 'yaohuo'
@@ -2674,59 +2545,43 @@ describe('Android topic content splitting', () => {
     expect(video).not.toHaveProperty('referrerPolicy');
   });
 
-  it('preserves a standalone video poster in parser fallback rows', async () => {
-    await withUnavailableHtmlParser((compileWithFallback) => {
-      expect(
-        compileWithFallback({
-          html: '<forum-video src="https://media.example/video.mp4" poster="https://media.example/poster.webp"></forum-video>',
-          role: 'reply',
-          source: 'yaohuo'
-        }).rows
-      ).toEqual([
-        expect.objectContaining({
-          poster: 'https://media.example/poster.webp',
-          src: 'https://media.example/video.mp4',
-          type: 'video'
-        })
-      ]);
-    });
-  });
-
-  it('keeps both videos and the text between them readable in parser fallback', async () => {
-    await withUnavailableHtmlParser((compileWithFallback) => {
-      const first = 'https://media.example/first.mp4';
-      const second = 'https://media.example/second.mp4';
-      const rows = compileWithFallback({
-        html: `<forum-video src="${first}"></forum-video>between<forum-video src="${second}"></forum-video>`,
+  it('preserves a standalone video poster in parser fallback rows', () => {
+    expect(
+      compileWithFallback({
+        html: '<forum-video src="https://media.example/video.mp4" poster="https://media.example/poster.webp"></forum-video>',
         role: 'reply',
         source: 'yaohuo'
-      }).rows;
-      const rendered = rows.map((row) => (row.type === 'video' ? row.src : 'html' in row ? row.html : '')).join('');
-      expect(rendered.indexOf(first)).toBeGreaterThanOrEqual(0);
-      expect(rendered.indexOf('between')).toBeGreaterThan(rendered.indexOf(first));
-      expect(rendered.indexOf(second)).toBeGreaterThan(rendered.indexOf('between'));
-    });
+      }).rows
+    ).toEqual([
+      expect.objectContaining({
+        poster: 'https://media.example/poster.webp',
+        src: 'https://media.example/video.mp4',
+        type: 'video'
+      })
+    ]);
   });
 
-  it('rejects whitespace-wrapped standalone video policies in parser fallback', async () => {
-    await withUnavailableHtmlParser((compileWithFallback) => {
-      const [video] = compileWithFallback({
-        html: '<forum-video src="https://media.example/video.mp4" referrerpolicy=" unsafe-url "></forum-video>',
-        role: 'reply',
-        source: 'yaohuo'
-      }).rows;
-
-      expect(video).not.toHaveProperty('referrerPolicy');
-    });
+  it('keeps both videos and the text between them readable in parser fallback', () => {
+    const first = 'https://media.example/first.mp4';
+    const second = 'https://media.example/second.mp4';
+    const rows = compileWithFallback({
+      html: `<forum-video src="${first}"></forum-video>between<forum-video src="${second}"></forum-video>`,
+      role: 'reply',
+      source: 'yaohuo'
+    }).rows;
+    const rendered = rows.map((row) => (row.type === 'video' ? row.src : 'html' in row ? row.html : '')).join('');
+    expect(rendered.indexOf(first)).toBeGreaterThanOrEqual(0);
+    expect(rendered.indexOf('between')).toBeGreaterThan(rendered.indexOf(first));
+    expect(rendered.indexOf(second)).toBeGreaterThan(rendered.indexOf('between'));
   });
 
   it('keeps a native video atomic without swallowing adjacent rich text', () => {
     expect(
-      compileForumContent({
-        html: '<p>before</p><forum-video src="https://yaohuo.me/uploads/demo.mp4"></forum-video>',
-        role: 'reply',
-        source: 'yaohuo'
-      }).rows.map((row) => row.type)
+      compilePost(
+        'yaohuo',
+        'reply',
+        '<p>before</p><forum-video src="https://yaohuo.me/uploads/demo.mp4"></forum-video>'
+      ).rows.map((row) => row.type)
     ).toEqual(['richText', 'video']);
   });
 });

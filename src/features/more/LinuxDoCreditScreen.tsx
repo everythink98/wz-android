@@ -1,5 +1,5 @@
 import { linuxDoCreditPresentation } from './linuxDoCreditPresentation';
-import { FlatList, StyleSheet, Text, View } from 'react-native';
+import { FlatList, Text, View } from 'react-native';
 import {
   formatLinuxDoCreditAmount,
   linuxDoCreditStatusLabel,
@@ -11,7 +11,7 @@ import { errorMessage } from '@/platform/network/errors';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { EmptyText, LoadingState } from '@/ui/controls/FeedbackStates';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { createUiTypography, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
+import { createLinuxDoCreditScreenStyles } from './creditStyles';
 
 const typeLabels = new Map([
   ['receive', '商户收入'],
@@ -25,49 +25,6 @@ const typeLabels = new Map([
   ['red_envelope_receive', '领取红包'],
   ['red_envelope_refund', '红包退款']
 ]);
-
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const ui = createUiTypography(settings);
-  return StyleSheet.create({
-    list: { flex: 1, backgroundColor: theme.surface },
-    content: { paddingHorizontal: 20, paddingBottom: 16 },
-    header: { gap: 6, paddingTop: 16, paddingBottom: 12 },
-    title: { ...ui.text(theme.ink, 14, 21), fontWeight: '600' },
-    balance: {
-      ...ui.weightedText('600', theme.ink, 28),
-      fontVariant: ['tabular-nums']
-    },
-    text: {
-      ...ui.text(theme.ink, 14, 21),
-      flexGrow: 1,
-      flexShrink: 1,
-      flexBasis: '50%'
-    },
-    amount: {
-      ...ui.weightedText('600', theme.ink, 16),
-      fontVariant: ['tabular-nums'],
-      maxWidth: '100%',
-      marginLeft: 'auto'
-    },
-    meta: ui.text(theme.muted, 12, 18),
-    error: ui.text(theme.danger, 13, 20),
-    entry: { gap: 4, paddingVertical: 12, borderTopColor: theme.line, borderTopWidth: StyleSheet.hairlineWidth },
-    row: {
-      flexDirection: 'row',
-      alignItems: 'baseline',
-      justifyContent: 'space-between',
-      flexWrap: 'wrap',
-      columnGap: 12,
-      rowGap: 4
-    },
-    description: { flexGrow: 1, flexShrink: 1, flexBasis: '50%' },
-    status: { textAlign: 'right', marginLeft: 'auto' },
-    income: { color: theme.primary },
-    footer: { alignItems: 'center', paddingVertical: 20 },
-    actions: { alignItems: 'flex-start' },
-    recordsTitle: { paddingTop: 18 }
-  });
-}
 
 export function LinuxDoCreditScreen({
   account,
@@ -94,7 +51,7 @@ export function LinuxDoCreditScreen({
   onRefresh: () => void;
   onConnect: () => void;
 }) {
-  const { styles } = useReaderThemeStyles(createStyles);
+  const { styles } = useReaderThemeStyles(createLinuxDoCreditScreenStyles);
   const { needsConnection, visibleAccount, webAction, connectLabel } = linuxDoCreditPresentation(
     account,
     error,

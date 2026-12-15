@@ -7,6 +7,7 @@ import { compileForumContent, discoursePollPlaceholder } from '@/domain/forum/to
 import { prepareLinuxDoContent, sanitizeLinuxDoContentHtml } from '@/sources/linuxdo/parser';
 import { forumNodeText, parseForumContentHtml } from '@/domain/forum/html';
 import { withHtmlWorkBudget } from '../helpers/htmlWorkBudget';
+import { expectExcludes, expectIncludes } from '../unit/checks';
 
 function discourseQuoteMetadata(html: string, topicId: string) {
   const { preparedContent, quotedPosts } = prepareLinuxDoContent(html, [], { role: 'reply', topicId });
@@ -193,13 +194,14 @@ describe('portable Discourse content parts', () => {
     );
 
     expect(html).not.toContain('[!');
-    expect(html).toContain('data-forum-callout-type="warning"');
-    expect(html).toContain(
-      '<div class="forum-callout-title forum-callout-tone-warning"><strong><em>请先</em></strong> <a href="https://linux.do/rules">阅读规则</a></div>'
+    expectIncludes(
+      html,
+      'data-forum-callout-type="warning"',
+      '<div class="forum-callout-title forum-callout-tone-warning"><strong><em>请先</em></strong> <a href="https://linux.do/rules">阅读规则</a></div>',
+      'data-forum-callout-type="note" data-forum-callout-fold="collapsed"',
+      '<div class="forum-callout-title forum-callout-tone-primary">自定义标题</div>',
+      '<div class="forum-callout-content"><p><code>折叠正文</code></p></div>'
     );
-    expect(html).toContain('data-forum-callout-type="note" data-forum-callout-fold="collapsed"');
-    expect(html).toContain('<div class="forum-callout-title forum-callout-tone-primary">自定义标题</div>');
-    expect(html).toContain('<div class="forum-callout-content"><p><code>折叠正文</code></p></div>');
     expect(html.match(/data-forum-callout-type="note"/g)).toHaveLength(3);
     expect(html).toContain(
       '<div class="forum-callout-title forum-callout-tone-primary">Note</div><div class="forum-callout-content"><p>Prototype key</p></div>'
@@ -228,8 +230,7 @@ describe('portable Discourse content parts', () => {
       []
     );
 
-    expect(html).not.toContain('[!warning]');
-    expect(html).not.toContain('&#91;!warning&#93;');
+    expectExcludes(html, '[!warning]', '&#91;!warning&#93;');
     expect(html).toContain('data-forum-callout-type="warning"');
     expect(forumNodeText(parseForumContentHtml(html))).toBe('&lt;x&gt; &#65;Body');
   });
@@ -272,12 +273,15 @@ describe('portable Discourse content parts', () => {
     );
 
     expect(html.match(/data-forum-callout="true"/g)).toHaveLength(3);
-    expect(html).toContain('<blockquote><p>Ordinary nested quote</p></blockquote>');
-    expect(html).toContain('<blockquote><p>Ordinary outer quote</p><blockquote data-forum-callout="true"');
-    expect(html).toContain('<a href="https://linux.do/guide"><img src="https://linux.do/tip.png" alt="tip">Guide</a>');
-    expect(html).toContain('<ul><li>List</li></ul>');
-    expect(html).toContain('<pre><code>const value = 1;</code></pre>');
-    expect(html).toContain('<table><tbody><tr><td>Cell</td></tr></tbody></table>');
+    expectIncludes(
+      html,
+      '<blockquote><p>Ordinary nested quote</p></blockquote>',
+      '<blockquote><p>Ordinary outer quote</p><blockquote data-forum-callout="true"',
+      '<a href="https://linux.do/guide"><img src="https://linux.do/tip.png" alt="tip">Guide</a>',
+      '<ul><li>List</li></ul>',
+      '<pre><code>const value = 1;</code></pre>',
+      '<table><tbody><tr><td>Cell</td></tr></tbody></table>'
+    );
   });
 
   it('preserves a source pre for semantic compilation before row budgeting', () => {

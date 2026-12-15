@@ -88,7 +88,10 @@ function applyToProjection(base: ReaderState, current: ReaderState, change: Read
   for (const item of change.membership) {
     if (Object.hasOwn(next[item.collection], item.key) === item.present) continue;
     if (next[item.collection] === base[item.collection]) {
-      next = { ...next, [item.collection]: { ...next[item.collection] } };
+      const source = next[item.collection];
+      const copy: Record<string, unknown> = Object.create(null);
+      for (const key of Object.keys(source)) copy[key] = source[key];
+      next = { ...next, [item.collection]: copy };
     }
     const keys = next[item.collection] as Record<string, unknown>;
     if (item.present) keys[item.key] = true;
@@ -137,6 +140,6 @@ export function readerCommandChange(current: ReaderState, command: ReaderCommand
   return change;
 }
 
-export function projectReaderCommand(current: ReaderState, command: ReaderCommand): ReaderState {
-  return applyReaderChange(current, readerCommandChange(current, command));
+export function projectReaderCommand(current: ReaderState, command: ReaderCommand, published = current): ReaderState {
+  return applyToProjection(published, current, readerCommandChange(current, command));
 }

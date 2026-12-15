@@ -1,23 +1,13 @@
-import { StyleSheet, StatusBar as NativeStatusBar } from 'react-native';
-import { READER_APP_FONT_FAMILY, textSizeStyle, type ReaderTheme } from '@/ui/theme/tokens';
+import { StatusBar as NativeStatusBar, StyleSheet } from 'react-native';
+import { absoluteTop, centered, topDivider } from '@/ui/theme/layout';
+import { READER_APP_FONT_FAMILY, type ReaderTheme, textSizeStyle } from '@/ui/theme/tokens';
 
 export function createAppStyles(theme: ReaderTheme, fontFamily: string = READER_APP_FONT_FAMILY, uiFontScale = 1) {
   return StyleSheet.create({
     headerTitle: { fontFamily, ...textSizeStyle(Math.round(20 * uiFontScale)), fontWeight: '600' },
-    screen: {
-      flex: 1,
-      backgroundColor: theme.background
-    },
-    bootstrap: {
-      flex: 1,
-      alignItems: 'center',
-      justifyContent: 'center',
-      backgroundColor: '#ffffff'
-    },
-    bootstrapIcon: {
-      width: 200,
-      height: 200
-    },
+    screen: { flex: 1, backgroundColor: theme.background },
+    bootstrap: { flex: 1, ...centered, backgroundColor: '#ffffff' },
+    bootstrapIcon: { width: 200, height: 200 },
     navItem: {
       flex: 1,
       alignItems: 'stretch' as const,
@@ -26,10 +16,7 @@ export function createAppStyles(theme: ReaderTheme, fontFamily: string = READER_
       borderRadius: 6
     },
     statusBarScrim: {
-      position: 'absolute',
-      top: 0,
-      right: 0,
-      left: 0,
+      ...absoluteTop,
       height: NativeStatusBar.currentHeight ?? 0,
       backgroundColor: theme.surface,
       zIndex: 20,
@@ -38,8 +25,7 @@ export function createAppStyles(theme: ReaderTheme, fontFamily: string = READER_
     nav: {
       height: 'auto',
       flexDirection: 'row' as const,
-      borderTopColor: theme.line,
-      borderTopWidth: StyleSheet.hairlineWidth,
+      ...topDivider(theme),
       backgroundColor: theme.surface,
       elevation: 0,
       paddingHorizontal: 10,

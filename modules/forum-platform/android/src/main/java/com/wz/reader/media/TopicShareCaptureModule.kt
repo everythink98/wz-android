@@ -10,22 +10,19 @@ import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
-import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.CRC32
 import java.util.zip.Deflater
 import kotlin.math.ceil
 import kotlin.math.min
 
 internal const val TOPIC_SHARE_STRIP_HEIGHT = 256
+private const val PIXEL_BATCH_ROWS = 8
 internal const val TOPIC_SHARE_IMAGE_WIDTH = 1440
 
 // PNG uses one zlib stream across all IDAT chunks, so no full image is retained.
@@ -36,37 +33,39 @@ internal class TopicSharePngWriter(output: OutputStream, private val width: Int,
   private val previousPixels = IntArray(width)
   private val deflater = Deflater()
   private val compressed = ByteArray(32 * 1024)
+  private val crc = CRC32()
   private var rows = 0
 
   init {
     try {
-      this.output.write(byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10))
+      this.output.write(PNG_SIGNATURE)
       val header = ByteArrayOutputStream(13)
       DataOutputStream(header).use {
         it.writeInt(width)
         it.writeInt(height)
-        it.write(byteArrayOf(8, 6, 0, 0, 0))
+        it.write(PNG_RGBA_HEADER_TAIL)
       }
-      chunk("IHDR", header.toByteArray(), 13)
+      chunk(CHUNK_IHDR, header.toByteArray(), 13)
     } catch (error: Throwable) {
       deflater.end()
       throw error
     }
   }
 
-  private fun chunk(type: String, bytes: ByteArray, count: Int) {
-    val typeBytes = type.toByteArray(Charsets.US_ASCII)
+  private fun chunk(typeBytes: ByteArray, bytes: ByteArray, count: Int) {
     output.writeInt(count)
     output.write(typeBytes)
     output.write(bytes, 0, count)
-    val crc = CRC32().apply { update(typeBytes); update(bytes, 0, count) }
+    crc.reset()
+    crc.update(typeBytes)
+    crc.update(bytes, 0, count)
     output.writeInt(crc.value.toInt())
   }
 
-  fun row(pixels: IntArray) {
-    check(rows < height && pixels.size == width) { "分享图片像素行无效。" }
-    for (x in pixels.indices) {
-      val pixel = pixels[x]
+  fun row(pixels: IntArray, start: Int = 0) {
+    check(rows < height && start >= 0 && start <= pixels.size - width) { "分享图片像素行无效。" }
+    for (x in 0 until width) {
+      val pixel = pixels[start + x]
       val previous = previousPixels[x]
       val offset = 1 + x * 4
       row[offset] = ((pixel ushr 16) - (previous ushr 16)).toByte()
@@ -78,7 +77,7 @@ internal class TopicSharePngWriter(output: OutputStream, private val width: Int,
     deflater.setInput(row)
     while (!deflater.needsInput()) {
       val count = deflater.deflate(compressed)
-      if (count > 0) chunk("IDAT", compressed, count)
+      if (count > 0) chunk(CHUNK_IDAT, compressed, count)
     }
     rows++
   }
@@ -89,13 +88,22 @@ internal class TopicSharePngWriter(output: OutputStream, private val width: Int,
     while (!deflater.finished()) {
       val count = deflater.deflate(compressed)
       check(count > 0) { "分享图片编码失败。" }
-      chunk("IDAT", compressed, count)
+      chunk(CHUNK_IDAT, compressed, count)
     }
-    chunk("IEND", ByteArray(0), 0)
+    chunk(CHUNK_IEND, EMPTY_CHUNK_BYTES, 0)
     output.flush()
   }
 
   override fun close() { deflater.end() }
+
+  private companion object {
+    val PNG_SIGNATURE = byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10)
+    val PNG_RGBA_HEADER_TAIL = byteArrayOf(8, 6, 0, 0, 0)
+    val CHUNK_IHDR = "IHDR".toByteArray(Charsets.US_ASCII)
+    val CHUNK_IDAT = "IDAT".toByteArray(Charsets.US_ASCII)
+    val CHUNK_IEND = "IEND".toByteArray(Charsets.US_ASCII)
+    val EMPTY_CHUNK_BYTES = ByteArray(0)
+  }
 }
 
 internal suspend fun writeTopicShareCapture(
@@ -137,7 +145,7 @@ internal suspend fun captureTopicShareContent(
   val width = TOPIC_SHARE_IMAGE_WIDTH
   val scale = width.toDouble() / sourceSize[0]
   val height = ceil(sourceSize[1] * scale).toInt()
-  val pixels = IntArray(width)
+  val pixels = IntArray(width * PIXEL_BATCH_ROWS)
   val bitmap = createBitmap(width, min(height, TOPIC_SHARE_STRIP_HEIGHT))
   try {
     val file = writeTopicShareCapture(directory, width, height, checkActive, openOutput) { writer ->
@@ -158,10 +166,14 @@ internal suspend fun captureTopicShareContent(
           canvas.scale(scale.toFloat(), scale.toFloat())
           content.draw(canvas)
         }
-        for (y in 0 until rows) {
+        for (y in 0 until rows step PIXEL_BATCH_ROWS) {
           checkActive()
-          bitmap.getPixels(pixels, 0, width, 0, y, width, 1)
-          writer.row(pixels)
+          val count = min(PIXEL_BATCH_ROWS, rows - y)
+          bitmap.getPixels(pixels, 0, width, 0, y, width, count)
+          repeat(count) { row ->
+            checkActive()
+            writer.row(pixels, row * width)
+          }
         }
         top += rows
       }
@@ -173,42 +185,25 @@ internal suspend fun captureTopicShareContent(
 }
 
 class TopicShareCaptureModule : Module() {
-  private val captures = ConcurrentHashMap<String, TemporaryImageOperation>()
+  private val captures = TemporaryImageOperationRegistry("分享图片生成已结束。")
 
   override fun definition() = ModuleDefinition {
     Name("TopicShareCapture")
-    Function("createCapture") {
-      UUID.randomUUID().toString().also { captures[it] = TemporaryImageOperation() }
-    }
-    Function("cancelCapture") { id: String -> captures[id]?.cancel() }
-    Function("releaseCapture") { id: String -> captures.remove(id)?.release() }
-    OnDestroy {
-      captures.values.forEach { it.release() }
-      captures.clear()
-    }
+    Function("createCapture") { captures.create() }
+    Function("cancelCapture") { id: String -> captures.cancel(id) }
+    Function("releaseCapture") { id: String -> captures.release(id) }
+    OnDestroy { captures.releaseAll() }
     AsyncFunction("capture") Coroutine { id: String, tag: Int ->
-      val state = requireNotNull(captures[id]) { "分享图片生成已结束。" }
+      val state = captures.require(id)
       state.start()
       val directory = File(requireNotNull(appContext.reactContext).cacheDir, "topic-share-captures")
-      withContext(Dispatchers.IO) {
-        val context = currentCoroutineContext()
-        val checkActive = {
-          context.ensureActive()
-          state.checkActive()
-        }
-        try {
-          val scrollView = withContext(Dispatchers.Main) {
-            checkActive()
-            appContext.findView<View>(tag) as? ScrollView ?: throw IOException("分享图片预览不可用。")
-          }
-          val result = captureTopicShareContent(scrollView, directory, checkActive)
-          state.publish(result.file)
+      captures.runIo(state = state, started = true) { checkActive ->
+        val scrollView = withContext(Dispatchers.Main) {
           checkActive()
-          mapOf("uri" to Uri.fromFile(result.file).toString(), "width" to result.width, "height" to result.height)
-        } catch (error: Throwable) {
-          state.release()
-          throw error
+          appContext.findView<View>(tag) as? ScrollView ?: throw IOException("分享图片预览不可用。")
         }
+        val result = captureTopicShareContent(scrollView, directory, checkActive)
+        result.file to mapOf("uri" to Uri.fromFile(result.file).toString(), "width" to result.width, "height" to result.height)
       }
     }
   }

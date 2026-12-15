@@ -258,10 +258,7 @@ function isGitHubOAuthLandedUrl(rawUrl: string): boolean {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:' || parsed.origin !== LINUXDO_ORIGIN) return false;
     const pathname = parsed.pathname.toLowerCase();
-    if (pathname.startsWith('/auth/github') || pathname.startsWith('/login') || pathname.startsWith('/session')) {
-      return false;
-    }
-    return true;
+    return !pathname.startsWith('/auth/github') && !pathname.startsWith('/login') && !pathname.startsWith('/session');
   } catch {
     return false;
   }
@@ -403,6 +400,20 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
     inMemoryOtpRef.current = null;
   }, []);
 
+  const resetFormFields = useCallback((includeAccount: boolean) => {
+    setBrowserReturnedFromExternal(false);
+    setLegacyWebViewOverride(null);
+    if (includeAccount) setAccountValue('');
+    setSecretValue('');
+    setTwoFactorCode('');
+  }, []);
+
+  const prepareLegacyWebViewTransition = useCallback(() => {
+    Keyboard.dismiss();
+    setLegacyWebViewOverride(null);
+    setLegacyWebViewKey((value) => value + 1);
+  }, []);
+
   const nextSessionId = useCallback(() => `custom-login-session-${++sessionSeqRef.current}`, []);
   const nextAttemptId = useCallback(() => `attempt_${Date.now().toString(36)}_${++attemptSeqRef.current}`, []);
 
@@ -516,16 +527,12 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       if (!fill) optionsRef.current.clearCredentialLoginIntent(site);
 
       // Cancel any prior in-flight browser OTP attempt cleanly before starting a new session.
-      if (prior && prior.phase === 'browser_otp_wait') {
+      if (prior?.phase === 'browser_otp_wait') {
         void cancelLinuxDoBrowserOtpAuth(prior.attemptId);
       }
       clearInMemoryOtp();
       if (prior) triggerBestEffortRevokeIfPresent(prior.sessionId);
-      setBrowserReturnedFromExternal(false);
-      setLegacyWebViewOverride(null);
-      setAccountValue('');
-      setSecretValue('');
-      setTwoFactorCode('');
+      resetFormFields(true);
 
       // CRITICAL: Freeze InitialAuthBaseline BEFORE beginAuthSurfaceTicket sets handoffPending=true!
       const baseline = createInitialAuthBaseline(readAccountSessionSnapshot(site));
@@ -622,6 +629,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       optionsRef,
       prepareAuthSurfaceOpen,
       readAccountSessionSnapshot,
+      resetFormFields,
       triggerBestEffortRevokeIfPresent
     ]
   );
@@ -638,10 +646,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       const sessionInitializationPending = isSessionInitializationPending(current);
       clearInMemoryOtp();
       triggerBestEffortRevokeIfPresent(sessionId);
-      setBrowserReturnedFromExternal(false);
-      setLegacyWebViewOverride(null);
-      setSecretValue('');
-      setTwoFactorCode('');
+      resetFormFields(false);
       optionsRef.current.clearCredentialLoginIntent(site);
       if (isLoginOpen(current)) {
         const effectiveReason: AuthSurfaceCloseReason =
@@ -661,7 +666,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
         });
       }
     },
-    [clearInMemoryOtp, dispatch, optionsRef, triggerBestEffortRevokeIfPresent]
+    [clearInMemoryOtp, dispatch, optionsRef, resetFormFields, triggerBestEffortRevokeIfPresent]
   );
 
   const handleDiscourseAuthRedirect = useCallback(
@@ -723,10 +728,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
           return;
         }
 
-        setLegacyWebViewOverride(null);
-        setAccountValue('');
-        setSecretValue('');
-        setTwoFactorCode('');
+        resetFormFields(true);
         prepareAuthSurfaceOpen('linuxdo-login');
         beginAuthSurfaceTicket('linuxdo-login', 'linuxdo');
         const state = createCustomLoginState({
@@ -755,7 +757,8 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       nextSessionId,
       optionsRef,
       pendingRevokes,
-      prepareAuthSurfaceOpen
+      prepareAuthSurfaceOpen,
+      resetFormFields
     ]
   );
 
@@ -768,43 +771,35 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
     const current = stateRef.current;
     if (!otpPrepareKey || !current || current.phase !== 'browser_otp_prepare') return;
     const { sessionId, attemptId } = current;
+    const ids = { sessionId, attemptId };
     let cancelled = false;
+    const isStillActive = (requirePreparePhase = false) => {
+      const latest = stateRef.current;
+      return (
+        !cancelled &&
+        !lifetimeRef.current.signal.aborted &&
+        latest !== null &&
+        (!requirePreparePhase || latest.phase === 'browser_otp_prepare') &&
+        isCustomLoginAttemptCurrent(latest, sessionId, attemptId)
+      );
+    };
 
     const failClosed = (message: string, fallbackToForm = false) => {
-      if (cancelled || lifetimeRef.current.signal.aborted) return;
-      const latest = stateRef.current;
-      if (!latest || !isCustomLoginAttemptCurrent(latest, sessionId, attemptId)) return;
+      if (!isStillActive()) return;
       clearInMemoryOtp();
       const pending = pendingRevokes.get(attemptId);
       if (pending?.sessionId === sessionId) pending.phase = 'ready';
-      dispatch({
-        type: 'browser-otp-prepare-failed',
-        sessionId,
-        attemptId,
-        message,
-        fallbackToForm
-      });
+      dispatch({ type: 'browser-otp-prepare-failed', ...ids, message, fallbackToForm });
     };
 
     const preparationPromise = optionsRef.current.getWebViewPreparation('linuxdo')?.promise ?? Promise.resolve();
-    const barrierChain = preparationPromise.then(() => {
-      if (cancelled || lifetimeRef.current.signal.aborted) return;
-      const latest = stateRef.current;
-      if (
-        !latest ||
-        latest.phase !== 'browser_otp_prepare' ||
-        !isCustomLoginAttemptCurrent(latest, sessionId, attemptId)
-      ) {
-        return;
-      }
-      return optionsRef.current.prepareLinuxDoCookieResponseBarrier();
-    });
+    const barrierChain = preparationPromise.then(() =>
+      isStillActive(true) ? optionsRef.current.prepareLinuxDoCookieResponseBarrier() : undefined
+    );
     const proxyPreparation = Promise.resolve().then(optionsRef.current.ensureNetworkProxyReady);
     void Promise.all([proxyPreparation, barrierChain]).then(
       () => {
-        if (cancelled || lifetimeRef.current.signal.aborted) return;
-        const latest = stateRef.current;
-        if (!latest || !isCustomLoginAttemptCurrent(latest, sessionId, attemptId)) return;
+        if (!isStillActive()) return;
 
         // Read LIVE proxy status (never stale render-closure webViewBlockMessage!).
         const liveProxy = optionsRef.current.readCurrentNetworkProxyStatus();
@@ -813,31 +808,16 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
           inMemoryOtpRef.current?.sessionId === sessionId && inMemoryOtpRef.current?.attemptId === attemptId;
 
         if (preparation?.ready !== true) {
-          failClosed(preparation?.error || '登录会话交接尚未就绪，请关闭后重试。');
-          return;
+          return failClosed(preparation?.error || '登录会话交接尚未就绪，请关闭后重试。');
         }
-        if (!secretPresent) {
-          failClosed('浏览器授权凭据已清理，请重新发起登录。', true);
-          return;
-        }
-        if (liveProxy.blockMessage !== '') {
-          failClosed(liveProxy.blockMessage, true);
-          return;
-        }
+        if (!secretPresent) return failClosed('浏览器授权凭据已清理，请重新发起登录。', true);
+        if (liveProxy.blockMessage !== '') return failClosed(liveProxy.blockMessage, true);
         if (liveProxy.mode !== 'system') {
-          failClosed('已启用应用内代理，浏览器授权兑换已取消。请改用应用内 GitHub 登录或账号密码登录。', true);
-          return;
+          return failClosed('已启用应用内代理，浏览器授权兑换已取消。请改用应用内 GitHub 登录或账号密码登录。', true);
         }
-
-        dispatch({
-          type: 'browser-otp-prepare-ready',
-          sessionId,
-          attemptId
-        });
+        dispatch({ type: 'browser-otp-prepare-ready', ...ids });
       },
-      (error: unknown) => {
-        failClosed(errorMessage(error) || '登录准备未完成，请稍后重试。');
-      }
+      (error: unknown) => failClosed(errorMessage(error) || '登录准备未完成，请稍后重试。')
     );
 
     return () => {
@@ -1131,16 +1111,18 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
           ? latest?.phase === 'browser_otp_wait' && isCustomLoginAttemptCurrent(latest, sessionId, current.attemptId)
           : latest === current;
       };
+      const failAttempt = (message: string) => {
+        if (!isCurrent()) return;
+        if (current.phase === 'browser_otp_wait') dispatch({ type: 'browser-otp-cancel-wait', sessionId });
+        optionsRef.current.notify(message);
+      };
       let started;
       try {
         if (current.phase === 'browser_otp_wait') await cancelLinuxDoBrowserOtpAuth(current.attemptId);
         if (!isCurrent()) return;
         started = await startLinuxDoBrowserOtpAuth({ initialBaseline: baseline, isCurrent });
       } catch (error) {
-        if (isCurrent()) {
-          if (current.phase === 'browser_otp_wait') dispatch({ type: 'browser-otp-cancel-wait', sessionId });
-          optionsRef.current.notify('无法发起浏览器授权登录：' + errorMessage(error));
-        }
+        failAttempt('无法发起浏览器授权登录：' + errorMessage(error));
         return;
       } finally {
         browserOtpLaunchRef.current = null;
@@ -1150,10 +1132,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       const launchIssue = browserOtpNetworkIssue(optionsRef.current.readCurrentNetworkProxyStatus());
       if (!isCurrent() || launchIssue) {
         await cancelStarted();
-        if (launchIssue && isCurrent()) {
-          if (current.phase === 'browser_otp_wait') dispatch({ type: 'browser-otp-cancel-wait', sessionId });
-          optionsRef.current.notify(launchIssue);
-        }
+        if (launchIssue) failAttempt(launchIssue);
         return;
       }
       const next = dispatch(
@@ -1189,6 +1168,15 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
     [dispatch, optionsRef]
   );
 
+  const runBrowserOtpLaunch = useCallback(
+    (current: Extract<CustomLoginState, { phase: 'custom_form' | 'browser_otp_wait' }>) => {
+      void launchBrowserOtpAttempt(current).catch(() =>
+        optionsRef.current.notify('无法清理浏览器授权，请重新打开登录页。')
+      );
+    },
+    [launchBrowserOtpAttempt, optionsRef]
+  );
+
   const onStartBrowserOtp = useCallback(() => {
     const current = stateRef.current;
     if (!current || current.phase !== 'custom_form' || current.site !== 'linuxdo') return;
@@ -1203,29 +1191,20 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       return;
     }
     Keyboard.dismiss();
-    void launchBrowserOtpAttempt(current).catch(() =>
-      optionsRef.current.notify('无法清理浏览器授权，请重新打开登录页。')
-    );
-  }, [dispatch, launchBrowserOtpAttempt, nextAttemptId, optionsRef, proxyEnabled]);
+    runBrowserOtpLaunch(current);
+  }, [dispatch, nextAttemptId, optionsRef, proxyEnabled, runBrowserOtpLaunch]);
 
   const onReopenBrowserOtp = useCallback(() => {
     const current = stateRef.current;
-    if (current?.phase === 'browser_otp_wait' && current.site === 'linuxdo')
-      void launchBrowserOtpAttempt(current).catch(() =>
-        optionsRef.current.notify('无法清理浏览器授权，请重新打开登录页。')
-      );
-  }, [launchBrowserOtpAttempt, optionsRef]);
+    if (current?.phase === 'browser_otp_wait' && current.site === 'linuxdo') runBrowserOtpLaunch(current);
+  }, [runBrowserOtpLaunch]);
 
   const onCancelBrowserOtpWait = useCallback(() => {
     const current = stateRef.current;
     if (!current || current.phase !== 'browser_otp_wait') return;
     void cancelLinuxDoBrowserOtpAuth(current.attemptId);
     setBrowserReturnedFromExternal(false);
-    dispatch({
-      type: 'browser-otp-cancel-wait',
-      sessionId: current.sessionId,
-      notice: null
-    });
+    dispatch({ type: 'browser-otp-cancel-wait', sessionId: current.sessionId, notice: null });
   }, [dispatch]);
 
   const onSwitchBrowserOtpToGitHub = useCallback(() => {
@@ -1233,47 +1212,30 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
     if (!current || current.phase !== 'browser_otp_wait') return;
     void cancelLinuxDoBrowserOtpAuth(current.attemptId);
     setBrowserReturnedFromExternal(false);
-    Keyboard.dismiss();
-    setLegacyWebViewOverride(null);
-    setLegacyWebViewKey((value) => value + 1);
-    dispatch({
-      type: 'browser-otp-switch-github',
-      sessionId: current.sessionId,
-      attemptId: nextAttemptId()
-    });
-  }, [dispatch, nextAttemptId]);
+    prepareLegacyWebViewTransition();
+    dispatch({ type: 'browser-otp-switch-github', sessionId: current.sessionId, attemptId: nextAttemptId() });
+  }, [dispatch, nextAttemptId, prepareLegacyWebViewTransition]);
 
   const onOpenGitHubPathA = useCallback(() => {
     const current = stateRef.current;
     if (!current || current.site !== 'linuxdo') return;
-    if (current.phase === 'browser_otp_wait') {
-      onSwitchBrowserOtpToGitHub();
-      return;
-    }
+    if (current.phase === 'browser_otp_wait') return onSwitchBrowserOtpToGitHub();
     if (current.phase !== 'custom_form') return;
-    Keyboard.dismiss();
-    setLegacyWebViewOverride(null);
-    setLegacyWebViewKey((value) => value + 1);
-    dispatch({
-      type: 'start-github-oauth',
-      sessionId: current.sessionId,
-      attemptId: nextAttemptId()
-    });
-  }, [dispatch, nextAttemptId, onSwitchBrowserOtpToGitHub]);
+    prepareLegacyWebViewTransition();
+    dispatch({ type: 'start-github-oauth', sessionId: current.sessionId, attemptId: nextAttemptId() });
+  }, [dispatch, nextAttemptId, onSwitchBrowserOtpToGitHub, prepareLegacyWebViewTransition]);
 
   const onOpenLegacyWebView = useCallback(() => {
     const current = stateRef.current;
     if (!current || (current.phase !== 'custom_form' && current.phase !== 'two_factor')) return;
-    Keyboard.dismiss();
-    setLegacyWebViewOverride(null);
-    setLegacyWebViewKey((value) => value + 1);
+    prepareLegacyWebViewTransition();
     dispatch({
       type: 'open-legacy-webview',
       sessionId: current.sessionId,
       attemptId: nextAttemptId(),
       reason: current.phase === 'two_factor' ? 'two-factor-fallback' : 'user-fallback'
     });
-  }, [dispatch, nextAttemptId]);
+  }, [dispatch, nextAttemptId, prepareLegacyWebViewTransition]);
 
   const onConfirmAmbiguousAccount = useCallback(async () => {
     const current = stateRef.current;
@@ -1414,50 +1376,35 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
         return;
       }
 
+      const ids = { sessionId: current.sessionId, attemptId: result.attemptId };
       if (current.phase === 'browser_otp_redeem') {
         if (result.outcome === 'otp-redirected') {
           clearInMemoryOtp();
-          dispatch({
-            type: 'browser-otp-redirected',
-            sessionId: current.sessionId,
-            attemptId: current.attemptId
-          });
+          dispatch({ type: 'browser-otp-redirected', ...ids });
           return;
         }
         if (result.outcome === 'redirect-legacy' && result.reason === 'cf-challenge') {
           if (!result.writeSent) {
-            dispatch({
-              type: 'browser-otp-preflight-challenge',
-              sessionId: current.sessionId,
-              attemptId: current.attemptId
-            });
+            dispatch({ type: 'browser-otp-preflight-challenge', ...ids });
             return;
           }
           clearInMemoryOtp();
-          dispatch({
-            type: 'browser-otp-uncertain',
-            sessionId: current.sessionId,
-            attemptId: current.attemptId,
-            reason: 'cf-challenge'
-          });
+          dispatch({ type: 'browser-otp-uncertain', ...ids, reason: 'cf-challenge' });
           return;
         }
+        clearInMemoryOtp();
         if (result.outcome === 'rejected' || !result.writeSent) {
-          clearInMemoryOtp();
           triggerBestEffortRevokeIfPresent(current.sessionId);
           dispatch({
             type: 'browser-otp-rejected',
-            sessionId: current.sessionId,
-            attemptId: current.attemptId,
+            ...ids,
             message: ('message' in result && result.message) || '浏览器授权未完成，请重新发起登录。'
           });
           return;
         }
-        clearInMemoryOtp();
         dispatch({
           type: 'browser-otp-uncertain',
-          sessionId: current.sessionId,
-          attemptId: current.attemptId,
+          ...ids,
           reason: result.outcome === 'uncertain' ? result.reason : result.outcome,
           message: 'message' in result ? result.message : undefined
         });
@@ -1504,14 +1451,8 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       if (result.outcome === 'discourse-session' && current.site === 'linuxdo') {
         dispatch({
           type: 'stage2-discourse-session-ok',
-          sessionId: current.sessionId,
-          attemptId: current.attemptId,
-          receipt: {
-            kind: 'discourse-session',
-            site: 'linuxdo',
-            userId: result.userId,
-            username: result.username
-          }
+          ...ids,
+          receipt: { kind: 'discourse-session', site: 'linuxdo', userId: result.userId, username: result.username }
         });
         return;
       }
@@ -1519,8 +1460,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       if (result.outcome === 'credential-submit') {
         dispatch({
           type: 'stage2-submit-completed',
-          sessionId: current.sessionId,
-          attemptId: current.attemptId,
+          ...ids,
           receipt: {
             kind: 'credential-submit',
             site: current.site,
@@ -1540,12 +1480,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
             otpSession: result.otpSession,
             enteredAccount: current.enteredAccount
           };
-          dispatch({
-            type: 'stage2-require-2fa',
-            sessionId: current.sessionId,
-            attemptId: current.attemptId,
-            challenge
-          });
+          dispatch({ type: 'stage2-require-2fa', ...ids, challenge });
           return;
         }
         const availableMethods: DiscourseSecondFactorMethod[] = [];
@@ -1562,8 +1497,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
         };
         dispatch({
           type: 'stage2-require-2fa',
-          sessionId: current.sessionId,
-          attemptId: current.attemptId,
+          ...ids,
           challenge,
           ...(result.error ? { notice: { tone: 'warning', message: result.error } } : {})
         });
@@ -1576,26 +1510,24 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
           if (result.writeSent || !result.captchaUnused) setTwoFactorCode('');
           dispatch({
             type: 'stage2-access-challenge',
-            sessionId: current.sessionId,
-            attemptId: current.attemptId,
+            ...ids,
             writeSent: result.writeSent,
             captchaUnused: result.captchaUnused
           });
           return;
         }
-        let safeTargetUrl: string | undefined;
-        if (result.reason === 'nodeseek-email-signin' && result.targetUrl && current.site === 'nodeseek') {
-          safeTargetUrl = validateSameOriginRedirectUrl('nodeseek', result.targetUrl, '/emailSignIn.html') ?? undefined;
-        } else if (result.targetUrl) {
-          safeTargetUrl = validateSameOriginRedirectUrl(current.site, result.targetUrl) ?? undefined;
-        }
-        Keyboard.dismiss();
-        setLegacyWebViewOverride(null);
-        setLegacyWebViewKey((value) => value + 1);
+        const isEmailSignIn = result.reason === 'nodeseek-email-signin' && current.site === 'nodeseek';
+        const safeTargetUrl = result.targetUrl
+          ? (validateSameOriginRedirectUrl(
+              isEmailSignIn ? 'nodeseek' : current.site,
+              result.targetUrl,
+              isEmailSignIn ? '/emailSignIn.html' : undefined
+            ) ?? undefined)
+          : undefined;
+        prepareLegacyWebViewTransition();
         dispatch({
           type: 'stage2-redirect-legacy',
-          sessionId: current.sessionId,
-          attemptId: current.attemptId,
+          ...ids,
           reason: result.reason,
           ...(safeTargetUrl ? { targetUrl: safeTargetUrl } : {}),
           ...(result.message ? { message: result.message } : {})
@@ -1606,8 +1538,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       if (result.outcome === 'uncertain' && !result.writeSent) {
         dispatch({
           type: 'stage2-rejected',
-          sessionId: current.sessionId,
-          attemptId: current.attemptId,
+          ...ids,
           receipt: { kind: 'rejected', site: current.site, message: result.message || '登录请求尚未发送，请重试。' }
         });
         return;
@@ -1626,8 +1557,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
           setTwoFactorCode('');
           dispatch({
             type: 'stage2-require-2fa',
-            sessionId: current.sessionId,
-            attemptId: current.attemptId,
+            ...ids,
             challenge,
             notice: { tone: 'error', message: result.message }
           });
@@ -1635,8 +1565,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
         }
         dispatch({
           type: 'stage2-rejected',
-          sessionId: current.sessionId,
-          attemptId: current.attemptId,
+          ...ids,
           receipt: {
             kind: 'rejected',
             site: current.site,
@@ -1650,8 +1579,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
       // An uncertain write is never replayed automatically.
       dispatch({
         type: 'stage2-submit-completed',
-        sessionId: current.sessionId,
-        attemptId: current.attemptId,
+        ...ids,
         receipt: {
           kind: 'uncertain',
           site: current.site,
@@ -1662,7 +1590,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
         }
       });
     },
-    [clearInMemoryOtp, dispatch, triggerBestEffortRevokeIfPresent]
+    [clearInMemoryOtp, dispatch, prepareLegacyWebViewTransition, triggerBestEffortRevokeIfPresent]
   );
 
   // Session init WebView callbacks (linux.do _rt)
@@ -1989,6 +1917,7 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
     if (state.phase !== 'clean_submit_stage2') return null;
 
     if (state.submitKind === 'two-factor' && state.twoFactorChallenge) {
+      const code = twoFactorCode.trim();
       if (state.twoFactorChallenge.site === 'linuxdo' && state.site === 'linuxdo') {
         const method = state.selectedSecondFactorMethod ?? 1;
         return {
@@ -1997,13 +1926,13 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
           attemptId: state.attemptId,
           account: state.enteredAccount,
           secret: secretValue,
-          secondFactorCode: twoFactorCode.trim(),
+          secondFactorCode: code,
           secondFactorMethod: method,
           submitScript: buildLinuxDoTwoFactorSubmitScript(
             state.attemptId,
             state.enteredAccount,
             secretValue,
-            twoFactorCode.trim(),
+            code,
             method
           )
         };
@@ -2014,12 +1943,8 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
           site: 'nodeseek',
           attemptId: state.attemptId,
           otpSession: state.twoFactorChallenge.otpSession,
-          secondFactorCode: twoFactorCode.trim(),
-          submitScript: buildNodeSeekTwoFactorSubmitScript(
-            state.attemptId,
-            state.twoFactorChallenge.otpSession,
-            twoFactorCode.trim()
-          )
+          secondFactorCode: code,
+          submitScript: buildNodeSeekTwoFactorSubmitScript(state.attemptId, state.twoFactorChallenge.otpSession, code)
         };
       }
       return null;
@@ -2069,16 +1994,12 @@ export function useCustomLoginController(options: UseCustomLoginControllerOption
     (request: LoginNavigationRequest) => {
       const current = stateRef.current;
       if (!current) return false;
-      if (current.site === 'linuxdo') {
-        if (current.phase === 'github_oauth' || current.phase === 'legacy_webview') {
-          return loginNavigation.linuxdoOAuth
-            ? loginNavigation.linuxdoOAuth(request)
-            : shouldOpenLinuxDoLoginWebViewUrl(request.url, 'github-oauth');
-        }
-        return loginNavigation.linuxdo(request);
+      if (current.site === 'linuxdo' && (current.phase === 'github_oauth' || current.phase === 'legacy_webview')) {
+        return loginNavigation.linuxdoOAuth
+          ? loginNavigation.linuxdoOAuth(request)
+          : shouldOpenLinuxDoLoginWebViewUrl(request.url, 'github-oauth');
       }
-      if (current.site === 'nodeseek') return loginNavigation.nodeseek(request);
-      return loginNavigation.yaohuo(request);
+      return loginNavigation[current.site](request);
     },
     [loginNavigation]
   );

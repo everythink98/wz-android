@@ -1,5 +1,4 @@
 import { composerHostMessages } from '../composerHostMessages';
-import { sqliteParameters as mockSqliteParameters } from '../../helpers/sqliteParameters';
 import { afterAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { DatabaseSync } from 'node:sqlite';
@@ -12,6 +11,7 @@ import { TopicCreationFixture } from '../topicCreationFixture';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { writtenProofFiles } from '../topicProofFileSystem';
 import { act, fireEvent, render, waitFor } from '../render';
+import { webViewMessage } from '../../helpers/nativeEvents';
 
 const mockDatabases = new Map<string, DatabaseSync>();
 // Replace native I/O only: routes, controllers, gateways and SQLite statements remain production code.
@@ -20,21 +20,11 @@ jest.mock('expo-sqlite', () => ({
     const { DatabaseSync } = jest.requireActual<typeof import('node:sqlite')>('node:sqlite');
     const db = mockDatabases.get(name) || new DatabaseSync(':memory:');
     mockDatabases.set(name, db);
-    return {
-      execAsync: async (sql: string) => db.exec(sql),
-      runAsync: async (sql: string, ...args: unknown[]) => db.prepare(sql).run(...mockSqliteParameters(args)),
-      getFirstAsync: async (sql: string, ...args: unknown[]) =>
-        db.prepare(sql).get(...mockSqliteParameters(args)) ?? null,
-      getAllAsync: async (sql: string, ...args: unknown[]) => db.prepare(sql).all(...mockSqliteParameters(args))
-    };
+    return require('../../helpers/fileBackedSqlite').wrapSqliteDatabaseSync(db, { onClose: () => undefined });
   }
 }));
 jest.mock('expo-file-system', () => require('../topicProofFileSystem').topicProofFileSystem);
-jest.mock('react-native-reanimated', () => ({
-  ...jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated'),
-  __esModule: true,
-  useAnimatedReaction: () => {}
-}));
+jest.mock('react-native-reanimated', () => require('../reanimatedMock').createReanimatedMock({ noopReaction: true }));
 
 const sites = ['nodeseek', 'linuxdo', 'yaohuo'] as const;
 const observe = () => {};
@@ -52,11 +42,7 @@ async function editor(view: Rendered) {
   expect(init).toBeDefined();
   const onMessage = view.getByTestId('structured-composer-webview').props.onMessage;
   const send = (type: string, payload: object) =>
-    onMessage({
-      nativeEvent: {
-        data: JSON.stringify({ type, payload: { documentEpoch: init!.payload.documentEpoch, ...payload } })
-      }
-    });
+    onMessage(webViewMessage({ type, payload: { documentEpoch: init!.payload.documentEpoch, ...payload } }));
   await act(() => send('READY', { revision: 0 }));
   return { send, initial: init!.payload.markdown };
 }

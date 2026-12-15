@@ -42,6 +42,7 @@ const yaohuoNotificationCategories = [
 ] as const satisfies readonly NotificationCategory[];
 
 const absoluteChatTimePattern = /\d{4}[/-]\d{1,2}[/-]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?/;
+const replyChatTimePattern = new RegExp(`回复时间\\s*[：:]\\s*(${absoluteChatTimePattern.source})`, 'i');
 const maxUnreadScanPages = 80;
 const maxUnreadRows = 60;
 
@@ -426,9 +427,7 @@ function chatMessages(root: ReturnType<typeof parseHtml>, detailUrl: string, oth
     if (!hasRenderableHtmlContent(sanitized.contentHtml, sanitized.root)) return [];
     const info = row.querySelector('.info');
     const infoText = elementText(info);
-    const replyTime = elementText(row).match(
-      new RegExp(`回复时间\\s*[：:]\\s*(${absoluteChatTimePattern.source})`, 'i')
-    )?.[1];
+    const replyTime = elementText(row).match(replyChatTimePattern)?.[1];
     const displayTime = infoText.match(absoluteChatTimePattern)?.[0] || replyTime || '';
     const authorCandidate = elementText(info?.querySelector('.u_name label'));
     const author =

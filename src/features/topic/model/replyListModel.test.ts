@@ -13,6 +13,7 @@ import { replyQuotedPostInstanceKey, topicOpeningPostAsReply } from '@/domain/fo
 import type { Reply, Source, TopicDetail } from '@/domain/forum/models';
 import { prepareForumContentHtml, prepareReplyContent } from '@/domain/forum/topicContentSplit';
 import { prepareLinuxDoContent } from '@/sources/linuxdo/parser';
+import { createTestReply } from '../../../../tests/helpers/topicFixtures';
 
 function buildVirtualizedReplyItems(options: Parameters<typeof buildVirtualizedReplyItemsFromPlan>[0]) {
   const source = options.source;
@@ -36,12 +37,7 @@ function unquotedReplyOptions(source: Source, topicId: string, replies: Reply[])
   };
 }
 
-const reply: Reply = {
-  author: 'alice',
-  contentHtml: '<p>Hello</p>',
-  createdAt: '2026-07-03T00:00:00.000Z',
-  floor: 2
-};
+const reply: Reply = createTestReply(2, 'alice', '<p>Hello</p>', { createdAt: '2026-07-03T00:00:00.000Z' });
 const replyItem: TopicReplyListItem = {
   type: 'reply',
   key: 'reply-floor-2',
@@ -103,7 +99,7 @@ describe('topic reply list model', () => {
 
   it('keeps reply image descriptors stable for the same reading origin', () => {
     const reply = preparedReply(
-      { author: 'reader', contentHtml: '<img src="https://images.invalid/photo.webp">', createdAt: '', floor: 2 },
+      createTestReply(2, 'reader', '<img src="https://images.invalid/photo.webp">'),
       'linuxdo'
     );
     const first = imagePreviewDescriptorsForReplies([reply], 'linuxdo', '42');

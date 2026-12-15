@@ -1,3 +1,4 @@
+import { blockFormula } from './mediaStyles';
 import { useEffect, useState } from 'react';
 import { Text, View, type ViewStyle } from 'react-native';
 import { SvgXml } from 'react-native-svg';
@@ -121,9 +122,5 @@ export function ForumMath({ boundarySpacing, cache, color, contentWidth, display
       xml={svg.xml}
     />
   );
-  return display === 'block' ? (
-    <View style={[{ alignItems: 'center', alignSelf: 'stretch', marginVertical: 8 }, boundarySpacing]}>{formula}</View>
-  ) : (
-    formula
-  );
+  return display === 'block' ? <View style={[blockFormula, boundarySpacing]}>{formula}</View> : formula;
 }

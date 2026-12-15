@@ -31,8 +31,15 @@ internal class ForumTextOffsetMap private constructor(
     ForumSelectionAffinity.Downstream -> logicalToLayoutAfter(offset)
   }
 
-  fun removedRangeAt(layoutOffset: Int): ForumRemovedTextRange? = removedRanges.firstOrNull {
-    layoutOffset >= it.start && layoutOffset <= it.end
+  fun removedRangeAt(layoutOffset: Int): ForumRemovedTextRange? {
+    var low = 0
+    var high = removedRanges.size
+    // A boundary shared by adjacent spans belongs to the earlier span.
+    while (low < high) {
+      val mid = (low + high) ushr 1
+      if (removedRanges[mid].end < layoutOffset) low = mid + 1 else high = mid
+    }
+    return removedRanges.getOrNull(low)?.takeIf { it.start <= layoutOffset }
   }
 
   companion object {

@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import type { Source } from '@/domain/forum/sourceCatalog';
+import { createListenerSet } from '@/domain/shared/listenerSet';
 
 export type ReadNetworkRuntimeSnapshot = Readonly<{
   generation: number;
@@ -11,7 +12,7 @@ let snapshot: ReadNetworkRuntimeSnapshot = {
   triggerSource: null
 };
 
-const listeners = new Set<() => void>();
+const listeners = createListenerSet();
 const sourceGenerations = new Map<Source, number>();
 
 export function getReadNetworkRuntimeSnapshot() {
@@ -28,14 +29,11 @@ export function publishReadNetworkRuntimeRotation(generation: number, triggerSou
   }
   snapshot = { generation, triggerSource };
   sourceGenerations.set(triggerSource, generation);
-  listeners.forEach((listener) => listener());
+  listeners.notify();
   return snapshot;
 }
 
-export function subscribeReadNetworkRuntime(listener: () => void) {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
+export const subscribeReadNetworkRuntime = listeners.subscribe;
 
 export function useReadNetworkRuntimeSnapshot() {
   return useSyncExternalStore(

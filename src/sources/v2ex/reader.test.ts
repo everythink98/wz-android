@@ -1,5 +1,6 @@
 import { jsonResponse, jsonTextResponse } from '../../../tests/helpers/jsonResponse';
 import { describe, expect, it, vi } from 'vitest';
+import { testForumUser } from '../../../tests/helpers/topicFixtures';
 
 describe('V2EX topic reader', () => {
   it('matches tag names case-insensitively when malformed attributes preserve their case', async () => {
@@ -291,7 +292,7 @@ describe('V2EX topic reader', () => {
             '<html><body><div id="r_2"><span class="no">1</span><strong><a href="/member/bob">bob</a></strong>' +
               '<span class="pro&#32;badge">Pro</span><span class="small&#32;fade">感谢 7</span>' +
               '<time datetime="2026-05-28T02:03:20.000Z"></time><span class="small">9 thanks</span>' +
-              '<div class="reply_content"><p>回复</p></div></div></body></html>',
+              '<div class="other&nbsp;reply_content"><p>回复</p></div></div></body></html>',
             { headers: { 'content-type': 'text/html' } }
           )
     );
@@ -304,6 +305,7 @@ describe('V2EX topic reader', () => {
     const reply = topic.replies[0];
     expect(reply).toMatchObject({
       authorLevelLabel: 'Pro',
+      contentHtml: '<p>回复</p>',
       floor: 1,
       thanksCount: 7,
       createdAt: '2026-05-28T02:03:20.000Z'
@@ -424,13 +426,7 @@ describe('V2EX feed continuation', () => {
 
   it('reads Atom title text and CDATA with attributes', async () => {
     const { getV2exUserTopics } = await import('./account');
-    const profile = {
-      source: 'v2ex' as const,
-      id: '7',
-      username: 'alice',
-      displayName: 'Alice',
-      url: 'https://www.v2ex.com/member/alice'
-    };
+    const profile = { ...testForumUser('v2ex', '7', 'alice'), displayName: 'Alice' };
     const fetcher = async (input: string) =>
       new Response(
         input.includes('/feed/')
@@ -463,7 +459,7 @@ describe('V2EX feed continuation', () => {
       reply +
       '</section>';
     const { replies = [] } = await getV2exUserReplies(
-      { source: 'v2ex', id: '7', username: 'alice', displayName: 'Alice', url: 'https://www.v2ex.com/member/alice' },
+      { ...testForumUser('v2ex', '7', 'alice'), displayName: 'Alice' },
       { fetcher: async () => new Response(html) }
     );
     expect(replies.map((reply) => reply.excerpt)).toEqual(['same', 'same', 'same', undefined]);
@@ -479,7 +475,7 @@ describe('V2EX feed continuation', () => {
       getV2exUserDetails('alice', 'alice', { fetcher: async () => Response.json(null) })
     ).rejects.toMatchObject({ reason: 'parse_empty' });
     const result = await getV2exUserReplies(
-      { source: 'v2ex', id: '7', username: 'alice', displayName: 'Alice', url: 'https://www.v2ex.com/member/alice' },
+      { ...testForumUser('v2ex', '7', 'alice'), displayName: 'Alice' },
       {
         fetcher: async () => new Response('<div class="dock_area">broken row</div>')
       }

@@ -107,7 +107,13 @@ function recordReader<T>(
   table: 'topic_drafts' | 'topic_submission_attempts',
   decode: (payload: string, source: TopicCreationSource, identityKey: string, target: string) => T
 ) {
-  return async (db: SQLiteDatabase, source: TopicCreationSource, identityKey: string, target = 'create') => {
+  return async (
+    db: SQLiteDatabase,
+    source: TopicCreationSource,
+    identityKey: string,
+    target = 'create',
+    validated?: { json: string; value: T }
+  ) => {
     account(source, identityKey);
     topicDraftTargetSchema.parse(target);
     const row = await db.getFirstAsync<{ payload: string }>(
@@ -116,7 +122,10 @@ function recordReader<T>(
       identityKey,
       target
     );
-    return row ? decode(row.payload, source, identityKey, target) : null;
+    if (!row) return null;
+    return validated && validated.json === row.payload
+      ? validated.value
+      : decode(row.payload, source, identityKey, target);
   };
 }
 
@@ -220,7 +229,8 @@ export function saveTopicDraft(
   account(saved.source, saved.identityKey);
   return draftTransaction(true, async (db) => {
     const target = topicDraftTarget(saved);
-    const previous = await readDraft(db, saved.source, saved.identityKey, target);
+    const json = JSON.stringify(saved);
+    const previous = await readDraft(db, saved.source, saved.identityKey, target, { json, value: saved });
     const discarded = await db.getFirstAsync(
       'SELECT draft_id FROM discarded_topic_drafts WHERE source=? AND identity_key=? AND target=? AND draft_id=?',
       saved.source,
@@ -250,7 +260,7 @@ export function saveTopicDraft(
       );
     } else {
       if (previous && (previous.id !== saved.id || previous.revision > saved.revision)) return false;
-      if (previous?.revision === saved.revision) return JSON.stringify(previous) === JSON.stringify(saved);
+      if (previous?.revision === saved.revision) return previous === saved || JSON.stringify(previous) === json;
       if ((previous?.revision ?? null) !== expectedRevision) return false;
     }
     // Once a writer claims the empty target, an old receipt cannot restore it after a later discard.
@@ -260,7 +270,7 @@ export function saveTopicDraft(
       saved.source,
       saved.identityKey,
       target,
-      JSON.stringify(saved)
+      json
     );
     return true;
   });

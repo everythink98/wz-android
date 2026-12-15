@@ -1,10 +1,24 @@
-import { StyleSheet, StatusBar as NativeStatusBar } from 'react-native';
+import { StatusBar as NativeStatusBar, StyleSheet } from 'react-native';
 import {
+  absoluteTop,
+  actionTarget,
+  bodyColumn,
+  bottomDivider,
+  centeredRow,
+  centeredSquare,
+  fillSpace,
+  flexBody,
+  row,
+  screenSurface,
+  topDivider
+} from '@/ui/theme/layout';
+import {
+  alphaColor,
   createUiTypography,
   readerRadii,
   type ReaderStyleSettings,
   type ReaderTheme,
-  alphaColor,
+  tabularNumbers,
   textSizeStyle
 } from '@/ui/theme/tokens';
 import { createMoreAccountStyles } from './accountStyles';
@@ -12,6 +26,9 @@ import { createLoginWebViewStyles } from '@/ui/navigation/loginWebViewStyles';
 
 export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
   const ui = createUiTypography(settings);
+  const accent = theme.accent;
+  const hairlineTop = topDivider(theme);
+  const hairlineBottom = bottomDivider(theme);
   const { actions, errorBox, errorText, loginWebViewHeader, loginWebViewTitle } = createLoginWebViewStyles(
     theme,
     settings
@@ -23,116 +40,38 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
     errorText,
     loginWebViewHeader,
     loginWebViewTitle,
-    content: {
-      flex: 1,
-      backgroundColor: theme.surface
-    },
-    flex: {
-      flex: 1
-    },
-    groupList: {
-      borderBottomColor: theme.line,
-      borderBottomWidth: StyleSheet.hairlineWidth
-    },
-    libraryShortcuts: {
-      borderTopColor: theme.line,
-      borderTopWidth: StyleSheet.hairlineWidth,
-      borderBottomColor: theme.line,
-      borderBottomWidth: StyleSheet.hairlineWidth,
-      flexDirection: 'row',
-      paddingVertical: 3
-    },
+    content: screenSurface(theme),
+    flex: fillSpace,
+    groupList: hairlineBottom,
+    libraryShortcuts: { ...hairlineTop, ...hairlineBottom, flexDirection: 'row', paddingVertical: 3 },
     libraryShortcut: {
-      alignItems: 'center',
+      ...row(8, 'center'),
       flex: 1,
-      flexDirection: 'row',
-      gap: 8,
-      justifyContent: 'center',
       minHeight: 50,
       paddingVertical: 6,
       borderRadius: readerRadii.control
     },
     shortcutPressed: { backgroundColor: theme.primarySoft },
-    libraryShortcutLabel: {
-      flexShrink: 1,
-      ...ui.weightedText('500', theme.ink, 14)
-    },
-    input: {
-      minHeight: 48
-    },
-    proxyCurrentLabel: {
-      fontFamily: ui.fontFamily,
-      ...textSizeStyle(ui.size(11), ui.size(14)),
-      fontWeight: '600'
-    },
-    proxyAddLabel: {
-      fontFamily: ui.fontFamily,
-      ...textSizeStyle(ui.size(15)),
-      fontWeight: '600'
-    },
+    libraryShortcutLabel: { flexShrink: 1, ...ui.weightedText('500', theme.ink, 14) },
+    input: { minHeight: 48 },
+    proxyCurrentLabel: ui.weightedText('600', accent, 11, 14),
+    proxyAddLabel: ui.weightedText('600', accent, 15),
     menuLabel: ui.weightedText('500', theme.ink, 15),
     meta: ui.text(theme.muted, 12, 17),
-    searchFilterBody: {
-      flexGrow: 0
-    },
-    searchFilterBodyInner: {
-      gap: 14,
-      paddingBottom: 4
-    },
-    stack: {
-      gap: 10,
-      width: '100%'
-    },
-    moreContentInner: {
-      padding: 20,
-      paddingTop: (NativeStatusBar.currentHeight ?? 0) + 4,
-      paddingBottom: 124
-    },
+    searchFilterBody: { flexGrow: 0 },
+    searchFilterBodyInner: { gap: 14, paddingBottom: 4 },
+    stack: { gap: 10, width: '100%' },
+    moreContentInner: { padding: 20, paddingTop: (NativeStatusBar.currentHeight ?? 0) + 4, paddingBottom: 124 },
     moreFullWidthContent: { paddingHorizontal: 0 },
-    moreGlassHeader: {
-      position: 'absolute',
-      top: 0,
-      right: 0,
-      left: 0,
-      paddingTop: (NativeStatusBar.currentHeight ?? 0) + 4,
-      borderBottomWidth: StyleSheet.hairlineWidth,
-      borderBottomColor: theme.line
-    },
+    moreGlassHeader: { ...hairlineBottom, ...absoluteTop, paddingTop: (NativeStatusBar.currentHeight ?? 0) + 4 },
     moreHeaderHost: { minHeight: 52 },
     morePageInset: { paddingHorizontal: 20 },
-    readingSettingsContent: {
-      paddingTop: 12
-    },
-    updatePanel: {
-      gap: 6,
-      paddingVertical: 6
-    },
-    updateHeaderRow: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      gap: 8,
-      justifyContent: 'space-between',
-      marginRight: -8,
-      minHeight: 48
-    },
-    updateIdentity: {
-      alignItems: 'center',
-      flex: 1,
-      flexDirection: 'row',
-      gap: 12,
-      minHeight: 48,
-      minWidth: 0
-    },
-    updateIconBadge: {
-      alignItems: 'center',
-      height: 20,
-      justifyContent: 'center',
-      width: 20
-    },
-    updateVersionMeta: {
-      ...ui.text(theme.muted, 12, 17),
-      fontVariant: ['tabular-nums']
-    },
+    readingSettingsContent: { paddingTop: 12 },
+    updatePanel: { gap: 6, paddingVertical: 6 },
+    updateHeaderRow: { ...row(8, 'space-between'), marginRight: -8, minHeight: 48 },
+    updateIdentity: { ...row(12), ...flexBody, minHeight: 48 },
+    updateIconBadge: centeredSquare(20),
+    updateVersionMeta: ui.numericText(theme.muted, 12, 17),
     updateNotes: ui.text(theme.ink, 13, 20),
     updateNotesHeading: {
       ...textSizeStyle(ui.size(14), ui.size(20)),
@@ -143,20 +82,18 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
     updateNotesParagraph: { marginTop: 0, marginBottom: 8 },
     updateNotesList: { marginTop: 0, marginBottom: 8, paddingLeft: 16 },
     updateNotesListItem: { marginBottom: 4 },
-    updateNotesLink: { color: theme.dark ? theme.primary : theme.primaryStrong },
+    updateNotesLink: { color: accent },
     updateNotesCode: { backgroundColor: theme.surface2 },
     updateIntegratedBar: {
       backgroundColor: theme.primarySoft,
       borderRadius: readerRadii.control,
-      justifyContent: 'center',
-      minHeight: 48,
+      ...actionTarget,
       overflow: 'hidden',
       position: 'relative',
       width: '100%'
     },
     updateIntegratedContent: {
-      alignItems: 'center',
-      flexDirection: 'row',
+      ...centeredRow,
       columnGap: 10,
       justifyContent: 'space-between',
       paddingHorizontal: 16,
@@ -168,115 +105,35 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
       backgroundColor: alphaColor(theme.primary, 0.46),
       transformOrigin: 'left center'
     },
-    updateIntegratedLeft: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      flexShrink: 1,
-      maxWidth: '100%',
-      gap: 8
-    },
-    updateIntegratedActionText: {
-      flexShrink: 1,
-      ...ui.weightedText('600', theme.ink, 14, 20)
-    },
-    updateIntegratedRight: {
-      alignItems: 'flex-end',
-      flexShrink: 1,
-      maxWidth: '100%'
-    },
-    updateProgressPercent: {
-      flexShrink: 0,
-      textAlign: 'right',
-      ...ui.weightedText('600', theme.ink, 14, 19),
-      fontVariant: ['tabular-nums']
-    },
-    updateProgressMeta: {
-      flexShrink: 1,
-      textAlign: 'right',
-      ...ui.text(alphaColor(theme.ink, 0.9), 11, 16),
-      fontVariant: ['tabular-nums']
-    },
-    backupActions: {
-      gap: 8,
-      paddingBottom: 8
-    },
+    updateIntegratedLeft: { ...row(8), flexShrink: 1, maxWidth: '100%' },
+    updateIntegratedActionText: { flexShrink: 1, ...ui.weightedText('600', theme.ink, 14, 20) },
+    updateIntegratedRight: { alignItems: 'flex-end', flexShrink: 1, maxWidth: '100%' },
+    updateProgressPercent: { flexShrink: 0, textAlign: 'right', ...ui.numericText(theme.ink, 14, 19, '600') },
+    updateProgressMeta: { flexShrink: 1, textAlign: 'right', ...ui.numericText(alphaColor(theme.ink, 0.9), 11, 16) },
+    backupActions: { gap: 8, paddingBottom: 8 },
     backupButtons: { flexDirection: 'row', flexWrap: 'wrap', columnGap: 8 },
     backupButton: { flexGrow: 1, flexBasis: Math.max(142, ui.size(146)) },
     appearanceSettings: { gap: 8, paddingBottom: 8 },
-    appearanceGroup: {
-      borderTopColor: theme.line,
-      borderTopWidth: StyleSheet.hairlineWidth,
-      paddingTop: 12
-    },
-    appearanceGroupLabel: {
-      ...ui.weightedText('600', theme.dark ? theme.primary : theme.primaryStrong, 13, 18),
-      marginBottom: 2
-    },
-    appearanceChoiceRow: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      justifyContent: 'space-between',
-      gap: 10,
-      minHeight: 48
-    },
-    appearanceSettingRowDivided: {
-      borderTopColor: theme.line,
-      borderTopWidth: StyleSheet.hairlineWidth
-    },
+    appearanceGroup: { ...hairlineTop, paddingTop: 12 },
+    appearanceGroupLabel: { ...ui.weightedText('600', accent, 13, 18), marginBottom: 2 },
+    appearanceChoiceRow: { ...row(10, 'space-between'), minHeight: 48 },
+    appearanceSettingRowDivided: hairlineTop,
     appearanceSwitch: { minWidth: 48, minHeight: 48 },
-    appearanceSettingLabel: {
-      flexShrink: 1,
-      ...ui.weightedText('500', theme.ink, 14, 20)
-    },
-    appearanceFontField: {
-      flex: 1,
-      minWidth: 0,
-      minHeight: 48,
-      justifyContent: 'center'
-    },
+    appearanceSettingLabel: { flexShrink: 1, ...ui.weightedText('500', theme.ink, 14, 20) },
+    appearanceFontField: { ...flexBody, ...actionTarget },
     appearanceFontFieldDisabled: { opacity: 0.5 },
-    appearanceFontFieldControl: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      justifyContent: 'flex-end',
-      minHeight: 38,
-      gap: 6,
-      paddingVertical: 5
-    },
-    appearanceFontFieldValue: {
-      flexShrink: 1,
-      ...ui.text(theme.muted, 13, 19),
-      textAlign: 'right'
-    },
+    appearanceFontFieldControl: { ...row(6, 'flex-end'), minHeight: 38, paddingVertical: 5 },
+    appearanceFontFieldValue: { flexShrink: 1, ...ui.text(theme.muted, 13, 19), textAlign: 'right' },
     appearanceDropdown: { backgroundColor: theme.surface },
     appearanceDropdownScroll: { flexGrow: 0, flexShrink: 1 },
     appearanceDropdownContent: { padding: 4 },
-    appearanceDropdownItem: {
-      minHeight: 48,
-      justifyContent: 'center',
-      paddingHorizontal: 10,
-      gap: 4,
-      paddingVertical: 8
-    },
-    appearanceFontOptionLine: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+    appearanceDropdownItem: { ...actionTarget, paddingHorizontal: 10, gap: 4, paddingVertical: 8 },
+    appearanceFontOptionLine: row(10),
     appearanceFontOptionSelected: { backgroundColor: theme.primarySoft, borderRadius: readerRadii.control },
-    appearanceFontTitles: { flex: 1, minWidth: 0, gap: 2 },
-    appearanceFontMeta: {
-      ...ui.text(theme.muted, 12, 17),
-      flexShrink: 1
-    },
-    appearanceFontAction: {
-      maxWidth: '38%',
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'flex-end',
-      gap: 5
-    },
-    appearanceFontActionText: {
-      color: theme.dark ? theme.primary : theme.primaryStrong,
-      fontWeight: '600',
-      fontVariant: ['tabular-nums']
-    },
+    appearanceFontTitles: bodyColumn(2),
+    appearanceFontMeta: { ...ui.text(theme.muted, 12, 17), flexShrink: 1 },
+    appearanceFontAction: { ...row(5, 'flex-end'), maxWidth: '38%' },
+    appearanceFontActionText: { color: accent, fontWeight: '600', ...tabularNumbers },
     appearanceFontProgress: {
       position: 'absolute',
       start: 10,
@@ -287,44 +144,13 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
       backgroundColor: theme.line
     },
     appearanceError: ui.text(theme.danger, 13, 20),
-    appearanceFontScaleBlock: {
-      paddingTop: 4,
-      paddingBottom: 3
-    },
-    appearanceFontScaleHeader: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      justifyContent: 'space-between',
-      gap: 8,
-      minHeight: 26
-    },
-    appearanceFontScaleValue: {
-      ...ui.weightedText('600', theme.dark ? theme.primary : theme.primaryStrong, 13, 18),
-      fontVariant: ['tabular-nums']
-    },
-    appearanceSliderRow: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      marginHorizontal: -8
-    },
-    contentSourceRow: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      gap: 10,
-      marginHorizontal: 4,
-      minHeight: 50,
-      paddingVertical: 2
-    },
-    contentSourceCopy: {
-      paddingLeft: 28,
-      flex: 1,
-      minWidth: 0
-    },
-    contentSourceActions: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      gap: 0
-    },
+    appearanceFontScaleBlock: { paddingTop: 4, paddingBottom: 3 },
+    appearanceFontScaleHeader: { ...row(8, 'space-between'), minHeight: 26 },
+    appearanceFontScaleValue: ui.numericText(accent, 13, 18, '600'),
+    appearanceSliderRow: { ...centeredRow, marginHorizontal: -8 },
+    contentSourceRow: { ...row(10), marginHorizontal: 4, minHeight: 50, paddingVertical: 2 },
+    contentSourceCopy: { paddingLeft: 28, ...flexBody },
+    contentSourceActions: row(0),
     contentSourceDragHandle: {
       alignItems: 'flex-end',
       backgroundColor: 'transparent',
@@ -340,11 +166,7 @@ export function createMoreScreenStyles(theme: ReaderTheme, settings: ReaderStyle
       elevation: 2,
       zIndex: 2
     },
-    appearanceSlider: {
-      flex: 1,
-      height: 48,
-      minWidth: 0
-    }
+    appearanceSlider: { ...flexBody, height: 48 }
   });
 }
 

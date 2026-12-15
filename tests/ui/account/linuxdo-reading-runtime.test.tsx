@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/reac
 import { useLinuxDoReadingRuntime } from '@/features/account/useLinuxDoReadingRuntime';
 import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
 import type { Fetcher } from '@/platform/network/request';
+import { confirmedSessionSnapshot } from '../../helpers/accountSessions';
 
 const csrfResponse = () =>
   new Response(JSON.stringify({ csrf: 'local-fixture-token' }), { headers: { 'content-type': 'application/json' } });
@@ -14,15 +15,7 @@ function readingHarness(fetcher: Fetcher, strict = false) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity, retry: false } } });
   const clients = new Set([queryClient]);
   const root = createRoot({ isStrictMode: strict });
-  const snapshot: SessionRuntimeSnapshot = {
-    source: 'linuxdo',
-    authenticated: true,
-    authSurfaceOpen: false,
-    identityKey: 'local-reader',
-    identityTrust: 'confirmed',
-    sessionEpoch: 7,
-    sourceEnabled: true
-  };
+  const snapshot: SessionRuntimeSnapshot = confirmedSessionSnapshot('linuxdo', 'local-reader', 7);
   type Options = Parameters<typeof useLinuxDoReadingRuntime>[0];
   const onSessionExpired = jest.fn<Options['onSessionExpired']>();
   const requestAccountRecheck = jest.fn<Options['requestAccountRecheck']>();

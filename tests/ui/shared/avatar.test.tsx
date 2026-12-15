@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { act, fireEvent, render, waitFor } from '../render';
+import { actResolveAndWait } from '../../helpers/actAndWait';
 import React, { useLayoutEffect } from 'react';
 import { createRoot } from 'test-renderer';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
@@ -193,10 +194,7 @@ describe('Avatar request ownership', () => {
       retryError();
     });
     expect(mockLoadRemoteAvatarSvgText).toHaveBeenCalledTimes(1);
-    await act(async () => {
-      pending.resolve('<svg aria-label="current" />');
-      await pending.promise;
-    });
+    await actResolveAndWait(pending, () => pending.promise, '<svg aria-label="current" />');
     expect(view.getByTestId('svg-avatar', includeHidden)).toBeTruthy();
     expect(view.getByLabelText('<svg aria-label="current" />', includeHidden)).toBeTruthy();
     expect(mockLoadRemoteAvatarSvgText).toHaveBeenCalledWith(firstUri, undefined, {
@@ -237,10 +235,7 @@ describe('Avatar request ownership', () => {
     await fireEvent(view.getByTestId('native-avatar', includeHidden), 'error');
     await view.rerender(<Avatar large contentSource="nodeseek" name="Bob" uri={firstUri} />);
     expect(mockLoadRemoteAvatarSvgText).toHaveBeenCalledTimes(1);
-    await act(async () => {
-      pending.resolve('<svg aria-label="same-request" />');
-      await pending.promise;
-    });
+    await actResolveAndWait(pending, () => pending.promise, '<svg aria-label="same-request" />');
     expect(view.getByTestId('svg-avatar', includeHidden)).toBeTruthy();
     expect(view.getByText('B', includeHidden)).toBeTruthy();
   });
@@ -276,10 +271,7 @@ describe('Avatar request ownership', () => {
       expect(mockLoadRemoteAvatarSvgText).not.toHaveBeenCalled();
       await act(async () => nativeAvatar().props.onError());
       expect(mockLoadRemoteAvatarSvgText).toHaveBeenCalledTimes(1);
-      await act(async () => {
-        pending.resolve('<svg aria-label="strict-current" />');
-        await pending.promise;
-      });
+      await actResolveAndWait(pending, () => pending.promise, '<svg aria-label="strict-current" />');
       expect(root.container.queryAll((instance) => instance.props.testID === 'svg-avatar')).toHaveLength(1);
     } finally {
       await act(async () => root.unmount());

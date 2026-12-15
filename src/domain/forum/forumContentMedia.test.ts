@@ -11,6 +11,7 @@ import {
   parseSrcsetCandidates,
   normalizeForumStickerMediaHtml
 } from './forumContentMedia';
+import { expectExcludes, expectIncludes } from '../../../tests/unit/checks';
 
 function normalizeForumContentMediaHtml(html: string) {
   const root = parseHtml(html);
@@ -298,8 +299,7 @@ describe('forum content media normalization', () => {
     const result = normalizeForumContentMediaHtml(html);
 
     expect(result).toContain('<forum-inline-image');
-    expect(result).not.toContain('<forum-sticker-row>');
-    expect(result).not.toContain('<img');
+    expectExcludes(result, '<forum-sticker-row>', '<img');
   });
 
   it('renders standalone linux.do emoji through the inline image path', () => {
@@ -308,8 +308,7 @@ describe('forum content media normalization', () => {
     const result = normalizeForumContentMediaHtml(html);
 
     expect(result).toContain('<forum-inline-image class="emoji"');
-    expect(result).not.toContain('<forum-sticker-row>');
-    expect(result).not.toContain('<img class="emoji"');
+    expectExcludes(result, '<forum-sticker-row>', '<img class="emoji"');
   });
 
   it('keeps linux.do topic and reply emoji on the inline image path', () => {
@@ -394,8 +393,7 @@ describe('forum content media normalization', () => {
     expect(result).toContain(
       '<forum-inline-media-line>公交车便宜 <forum-sticker class="sticker" src="https://www.nodeseek.com/static/image/sticker/emoji/35.png" alt="emoji35">emoji35</forum-sticker> 出租车直达</forum-inline-media-line>'
     );
-    expect(result).not.toContain('<forum-inline-image class="sticker"');
-    expect(result).not.toContain('<forum-sticker-row>');
+    expectExcludes(result, '<forum-inline-image class="sticker"', '<forum-sticker-row>');
   });
 
   it('keeps unknown no-dimension NodeSeek sticker packs inline instead of guessing a large layout', () => {
@@ -418,8 +416,7 @@ describe('forum content media normalization', () => {
     expect(result).toContain(
       '<forum-inline-media-line>ipv6顶一会儿 <forum-sticker class="sticker" src="https://www.nodeseek.com/static/image/sticker/emoji/35.png" alt="emoji35">emoji35</forum-sticker></forum-inline-media-line>'
     );
-    expect(result).not.toContain('<forum-inline-image class="sticker"');
-    expect(result).not.toContain('<forum-sticker-row>');
+    expectExcludes(result, '<forum-inline-image class="sticker"', '<forum-sticker-row>');
   });
 
   it('renders media-only NodeSeek sticker source lines as one sticker row', () => {
@@ -427,8 +424,7 @@ describe('forum content media normalization', () => {
       '<p>正文<br><img class="sticker" src="https://www.nodeseek.com/static/image/sticker/ac/01.png" alt="ac01"> <img class="sticker" src="https://www.nodeseek.com/static/image/sticker/ac/02.png" alt="ac02"></p>';
     const result = normalizeForumContentMediaHtml(html);
 
-    expect(result).toContain('<p>正文</p>');
-    expect(result).toContain('<forum-sticker-row><forum-sticker class="sticker"');
+    expectIncludes(result, '<p>正文</p>', '<forum-sticker-row><forum-sticker class="sticker"');
     expect(result.match(/<forum-sticker/g)).toHaveLength(3);
     expect(result.match(/<forum-sticker-row>/g)).toHaveLength(1);
   });
@@ -567,8 +563,7 @@ describe('forum content media normalization', () => {
     expect(result).toContain('<p>有什么特别之处吗</p>');
     expect(result).toContain('<forum-sticker-row><forum-sticker alt="xhj032"');
     expect(result).toContain('data-forum-sticker-row="true"');
-    expect(result).not.toContain('<forum-inline-image alt="xhj032"');
-    expect(result).not.toContain('<img alt="xhj032"');
+    expectExcludes(result, '<forum-inline-image alt="xhj032"', '<img alt="xhj032"');
   });
 
   it('routes forum avatar images in quote headers through the inline image path', () => {

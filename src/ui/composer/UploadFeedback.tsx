@@ -1,15 +1,9 @@
-import { Alert, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
+import { Alert, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 import { ProgressBar } from 'react-native-paper';
 import type { UploadProgressEvent } from '@/platform/network/request';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import {
-  createUiFontSizer,
-  fontFamilyValue,
-  textSizeStyle,
-  type ReaderStyleSettings,
-  type ReaderTheme
-} from '@/ui/theme/tokens';
+import { createUploadFeedbackStyles } from './styles';
 
 const labels: Record<UploadProgressEvent['phase'], string> = {
   preparing: '准备上传…',
@@ -26,18 +20,6 @@ export function uploadProgressLabel(progress: UploadProgressEvent, preferPhase =
     : `已发送 ${Math.floor(fraction * 100)}%`;
 }
 
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  return StyleSheet.create({
-    row: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-    content: { flex: 1, gap: 6 },
-    label: {
-      color: theme.ink,
-      fontFamily: fontFamilyValue(settings.uiFontFamily),
-      ...textSizeStyle(createUiFontSizer(settings)(13))
-    }
-  });
-}
-
 export function UploadFeedback({
   progress,
   onCancel,
@@ -47,7 +29,7 @@ export function UploadFeedback({
   onCancel?: () => void;
   style?: StyleProp<ViewStyle>;
 }) {
-  const { styles, theme } = useReaderThemeStyles(createStyles);
+  const { styles, theme } = useReaderThemeStyles(createUploadFeedbackStyles);
   if (!progress) return null;
   return (
     <View style={[styles.row, style]}>

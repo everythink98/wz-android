@@ -13,6 +13,7 @@ import {
   withProofCheckpoint
 } from '../../scripts/review-proof-checkpoint.mjs';
 import proofNamespace from '../../dev/reader-storage-proof/namespace.json';
+import { expectNoCalls } from '../unit/checks';
 
 vi.mock('node:child_process', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:child_process')>()),
@@ -190,8 +191,7 @@ describe('isolated device proof checkpoint', () => {
         expect(context.device.read(storageFile)).toEqual(before);
       } else {
         await expect(operation).rejects.toThrow('private Reader database owner');
-        expect(run).not.toHaveBeenCalled();
-        expect(write).not.toHaveBeenCalled();
+        expectNoCalls({ run, write });
       }
       for (const [file] of [...read.mock.calls, ...write.mock.calls, ...remove.mock.calls]) {
         expect(PRIVATE_PROOF_DATABASE_FILES).toContain(file);
@@ -758,8 +758,7 @@ describe('isolated device proof checkpoint', () => {
       const originalBytes = context.device.read(file);
       const originalMode = context.device.mode(file);
       await expect(resumeProofCheckpoint(context)).rejects.toThrow(failure === 'mixed-state' ? 'conflict' : 'modes');
-      expect(writes).not.toHaveBeenCalled();
-      expect(removals).not.toHaveBeenCalled();
+      expectNoCalls({ writes, removals });
       if (failure !== 'mixed-state') expect(stopped).not.toHaveBeenCalled();
       expect(context.device.read(file)).toEqual(originalBytes);
       expect(context.device.mode(file)).toBe(originalMode);

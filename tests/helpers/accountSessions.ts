@@ -1,13 +1,47 @@
 import type { CredentialSummaries } from '@/platform/storage/credentialVault';
+import { sessionSources } from '@/domain/forum/sourceCatalog';
 import {
   accountSessionSnapshotFromObservation,
   createAccountSessionSnapshot,
   createAccountSessionViewModel,
+  type AccountSessionSnapshot,
+  type SiteSessionState,
   type SiteSessionStates,
+  type SiteSessionViewModel,
   type SiteSessionViewModels
 } from '@/domain/session/siteSessionState';
 import type { UserProfile } from '@/domain/forum/models';
+import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
 import type { ReadGateway } from '@/sources/readGateway';
+
+export function createSessionRuntimeSnapshot(
+  source: SessionRuntimeSnapshot['source'],
+  overrides: Partial<SessionRuntimeSnapshot> = {}
+): SessionRuntimeSnapshot {
+  return {
+    source,
+    authenticated: false,
+    authSurfaceOpen: false,
+    identityKey: `${source}:anonymous`,
+    identityTrust: 'unknown',
+    sessionEpoch: 1,
+    sourceEnabled: true,
+    ...overrides
+  };
+}
+
+export function confirmedSessionSnapshot(
+  source: SessionRuntimeSnapshot['source'],
+  identityKey: string,
+  sessionEpoch: number
+) {
+  return createSessionRuntimeSnapshot(source, {
+    authenticated: true,
+    identityTrust: 'confirmed',
+    identityKey,
+    sessionEpoch
+  });
+}
 
 export function authenticatedReadPlan(cacheScope = 'authenticated:0'): ReadGateway['getReadPlan'] {
   return (source, operation) => ({
@@ -22,6 +56,63 @@ export function authenticatedReadPlan(cacheScope = 'authenticated:0'): ReadGatew
 
 export function testAccountUser(source: keyof SiteSessionStates): UserProfile {
   return { source, id: '123', username: 'fixture-user', url: `https://account.invalid/${source}/123`, topics: [] };
+}
+
+export function createTestSiteSession(
+  site: keyof SiteSessionStates,
+  overrides: Partial<SiteSessionState> = {}
+): SiteSessionState {
+  return {
+    site,
+    status: 'anonymous',
+    cookieSummary: [],
+    isVerifying: false,
+    ...overrides
+  };
+}
+
+export function testAccountSnapshot(
+  site: SiteSessionState['site'],
+  identityTrust: AccountSessionSnapshot['identityTrust'],
+  fields: Partial<SiteSessionState> = {}
+): AccountSessionSnapshot {
+  return { ...createTestSiteSession(site, fields), identityTrust };
+}
+
+export function createLoggedInSession<S extends keyof SiteSessionStates>(
+  site: S,
+  {
+    currentUser = testAccountUser(site),
+    cookieSummary = [],
+    isVerifying = false
+  }: Partial<Pick<SiteSessionState, 'currentUser' | 'cookieSummary' | 'isVerifying'>> = {}
+) {
+  return { site, status: 'logged-in' as const, currentUser, cookieSummary, isVerifying };
+}
+
+export function createSiteSessionStates(states?: Partial<SiteSessionStates>): SiteSessionStates {
+  const sessions = {} as SiteSessionStates;
+  for (const site of sessionSources) sessions[site] = states?.[site] || createTestSiteSession(site);
+  return sessions;
+}
+
+export function createTestSiteSessionViewModel(
+  site: keyof SiteSessionStates,
+  overrides: Partial<SiteSessionViewModel> = {}
+): SiteSessionViewModel {
+  const base = createAccountSessionViewModel(
+    accountSessionSnapshotFromObservation(createAccountSessionSnapshot(site), {
+      session: createTestSiteSession(site, {
+        status: overrides.status ?? 'anonymous',
+        cookieSummary: overrides.cookieSummary ?? [],
+        isVerifying: overrides.isVerifying ?? false,
+        currentUser: overrides.currentUser,
+        lastVerifiedAt: overrides.lastVerifiedAt,
+        lastError: overrides.lastError
+      })
+    })
+  );
+  return { ...base, ...overrides };
 }
 
 export function projectTestAccountSessions(states: SiteSessionStates): SiteSessionViewModels {

@@ -1,9 +1,10 @@
 import { ActivityIndicator } from 'react-native-paper';
 import Slider from '@react-native-community/slider';
 import { useLayoutEffect, useRef, useState } from 'react';
-import { Platform, Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
+import { Platform, Pressable, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 import { Pause, Play, RotateCcw } from 'lucide-react-native';
-import { readerRadii, type ReaderTheme } from '@/ui/theme/tokens';
+import { type ReaderTheme } from '@/ui/theme/tokens';
+import { audioStyles as styles } from './styles';
 
 type ForumContentAudioStatus = 'error' | 'idle' | 'loading' | 'buffering' | 'ready';
 
@@ -162,71 +163,3 @@ function formatMediaTime(value: number) {
   const seconds = Math.max(0, Math.floor(Number.isFinite(value) ? value : 0));
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 }
-
-const styles = StyleSheet.create({
-  frame: {
-    alignItems: 'center',
-    alignSelf: 'stretch',
-    borderRadius: readerRadii.surface,
-    borderWidth: StyleSheet.hairlineWidth,
-    flexDirection: 'row',
-    gap: 8,
-    marginBottom: 12,
-    marginTop: 8,
-    minHeight: 60,
-    overflow: 'hidden',
-    paddingHorizontal: 10,
-    paddingVertical: 6
-  },
-  playButton: {
-    alignItems: 'center',
-    borderRadius: readerRadii.pill,
-    height: 48,
-    justifyContent: 'center',
-    width: 48
-  },
-  playGlyph: {
-    alignItems: 'center',
-    borderRadius: readerRadii.pill,
-    height: 40,
-    justifyContent: 'center',
-    width: 40
-  },
-  body: {
-    flex: 1,
-    justifyContent: 'center',
-    minHeight: 48,
-    minWidth: 0
-  },
-  header: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    gap: 8,
-    justifyContent: 'space-between'
-  },
-  sliderRow: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    gap: 8,
-    minWidth: 0
-  },
-  title: {
-    flexShrink: 1,
-    fontSize: 13,
-    fontWeight: '600',
-    lineHeight: 18
-  },
-  time: {
-    fontSize: 12,
-    fontVariant: ['tabular-nums'],
-    lineHeight: 17
-  },
-  timeColumn: { alignItems: 'flex-end' },
-  statusRow: { alignItems: 'center', flexDirection: 'row', gap: 4 },
-  slider: {
-    flex: 1,
-    height: 48,
-    marginHorizontal: -4,
-    minWidth: 0
-  }
-});

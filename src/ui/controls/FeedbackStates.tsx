@@ -1,4 +1,3 @@
-import { noticeBoxStyle } from '@/ui/theme/noticeStyles';
 import { ActivityIndicator } from 'react-native-paper';
 import { useStartupPageLayout } from '@/ui/navigation/startupPageLayout';
 import {
@@ -7,83 +6,15 @@ import {
   type FocusedRouteNavigation
 } from '@/ui/navigation/appRouteActions';
 import type { ReactNode } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { Text, View } from 'react-native';
 import { sourceCatalog, type Source } from '@/domain/forum/sourceCatalog';
 import type { AuthNotice } from '@/domain/session/siteSessionPrompts';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import {
-  createUiTypography,
-  readerRadii,
-  type ReaderStyleSettings,
-  type ReaderTheme,
-  textSizeStyle
-} from '@/ui/theme/tokens';
 import { AppButton } from './ButtonControls';
-
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const ui = createUiTypography(settings);
-  return StyleSheet.create({
-    authNoticeBox: noticeBoxStyle(theme),
-    authNoticeText: { fontFamily: ui.fontFamily, ...textSizeStyle(ui.size(13), ui.size(19)) },
-    authNoticeDanger: { color: theme.danger },
-    authNoticeNeutral: { color: theme.muted },
-    authNoticeWarning: { color: theme.warning },
-    empty: { ...ui.text(theme.muted, 13), paddingVertical: 24, textAlign: 'center' },
-    recoverableEmpty: {
-      alignItems: 'center',
-      justifyContent: 'center',
-      gap: 12,
-      paddingHorizontal: 16,
-      paddingVertical: 24
-    },
-    loadingRow: {
-      width: '100%',
-      alignItems: 'center',
-      flexDirection: 'row',
-      justifyContent: 'center',
-      gap: 8,
-      minHeight: 112,
-      paddingHorizontal: 16,
-      paddingVertical: 28
-    },
-    loadingRowCompact: {
-      minHeight: 48,
-      paddingVertical: 12
-    },
-    indicatorSlot: {
-      width: 24,
-      height: 24,
-      alignItems: 'center',
-      justifyContent: 'center'
-    },
-    indicatorSpace: { width: 24, height: 24 },
-    loadingText: ui.weightedText('500', theme.muted, 13, 18),
-    disabledCard: {
-      width: '100%',
-      alignItems: 'center',
-      justifyContent: 'center',
-      gap: 12,
-      minHeight: 140,
-      backgroundColor: theme.surface2,
-      borderColor: theme.line,
-      borderRadius: readerRadii.surface,
-      borderWidth: StyleSheet.hairlineWidth,
-      paddingHorizontal: 16,
-      paddingVertical: 22
-    },
-    routeState: { flex: 1, margin: 16, width: undefined },
-    stateTitle: {
-      ...ui.weightedText('600', theme.ink, 17),
-      textAlign: 'center'
-    },
-    text: ui.text(theme.muted, 13, 19),
-    centeredText: { textAlign: 'center' },
-    actions: { alignItems: 'center', flexDirection: 'row', justifyContent: 'center', gap: 8 }
-  });
-}
+import { createFeedbackStatesStyles } from './styles';
 
 export function AuthNoticeBox({ notice, children }: { notice: AuthNotice; children?: ReactNode }) {
-  const { styles } = useReaderThemeStyles(createStyles);
+  const { styles } = useReaderThemeStyles(createFeedbackStatesStyles);
   const toneStyle =
     notice.tone === 'danger'
       ? styles.authNoticeDanger
@@ -99,7 +30,7 @@ export function AuthNoticeBox({ notice, children }: { notice: AuthNotice; childr
 }
 
 export function EmptyText({ text }: { text: string }) {
-  const { styles } = useReaderThemeStyles(createStyles);
+  const { styles } = useReaderThemeStyles(createFeedbackStatesStyles);
   return <Text style={styles.empty}>{text}</Text>;
 }
 
@@ -112,7 +43,7 @@ export function RecoverableEmptyState({
   actionLabel: string;
   onAction: () => void;
 }) {
-  const { styles } = useReaderThemeStyles(createStyles);
+  const { styles } = useReaderThemeStyles(createFeedbackStatesStyles);
   return (
     <View testID="recoverable-empty-state" style={styles.recoverableEmpty}>
       <Text style={[styles.text, styles.centeredText]}>{message}</Text>
@@ -130,7 +61,7 @@ export function LoadingState({
   animating?: boolean;
   compact?: boolean;
 }) {
-  const { styles, theme } = useReaderThemeStyles(createStyles);
+  const { styles, theme } = useReaderThemeStyles(createFeedbackStatesStyles);
   return (
     <View
       accessible
@@ -161,7 +92,7 @@ export function ContentSourceDisabledState({
   source: Source;
   navigation: FocusedRouteNavigation;
 }) {
-  const { styles } = useReaderThemeStyles(createStyles);
+  const { styles } = useReaderThemeStyles(createFeedbackStatesStyles);
   const title = `${sourceCatalog[source].label}已停用`;
   const text = '该内容源已停用，启用后才能查看此内容。';
   const onPageLayout = useStartupPageLayout();

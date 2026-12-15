@@ -1,8 +1,8 @@
 import { linuxDoWebViewMessage } from '../../helpers/linuxDoWebViewMessage';
 import { nativeHostMocks } from '../nativeHostMocks';
-import { projectTestAccountSessions, testAccountUser } from '../../helpers/accountSessions';
+import { createTestSiteSessionViewModel, testAccountUser } from '../../helpers/accountSessions';
 import { beforeEach, afterEach, describe, expect, it, jest } from '@jest/globals';
-import { act, fireEvent, render, waitFor } from '../render';
+import { pressLabels, act, fireEvent, render, waitFor } from '../render';
 import React, { type ComponentProps } from 'react';
 import { AppState, BackHandler, StyleSheet, Text, View, type AppStateStatus } from 'react-native';
 import { LinuxDoVerifyModal } from '@/features/account/components/LinuxDoVerifyModal';
@@ -15,10 +15,12 @@ import { LinuxDoLevelPanel } from '@/features/more/components/LinuxDoLevelPanel'
 import { NodeSeekLoginHost } from '@/features/account/components/NodeSeekLoginHost';
 import { NodeSeekAttendancePanel, NodeSeekServicesPanel } from '@/features/more/components/NodeSeekServicesPanel';
 import type { NodeSeekAttendanceBoard } from '@/domain/forum/accountData';
-import { createSiteSessionStates, type SessionSite, type SiteSessionStatus } from '@/domain/session/siteSessionState';
+import type { SessionSite, SiteSessionStatus } from '@/domain/session/siteSessionState';
 import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
 import { createMoreScreenStyles } from '@/features/more/styles';
+import { webViewMessage } from '../../helpers/nativeEvents';
+import { expectCalledOnce, expectNoCalls, expectNoLabels, expectTexts } from '../checks';
 
 let mockLoginWebViewProps: Record<string, any> = {};
 let mockLoginWebViewMountCount = 0;
@@ -36,28 +38,6 @@ jest.mock('react-native-safe-area-context', () => ({
   ...jest.requireActual<typeof import('react-native-safe-area-context')>('react-native-safe-area-context'),
   useSafeAreaInsets: () => ({ bottom: 24, left: 0, right: 0, top: 52 })
 }));
-
-jest.mock('lucide-react-native', () => {
-  const Icon = () => null;
-  return {
-    X: Icon,
-    ArrowLeft: Icon,
-    KeyRound: Icon,
-    LogOut: Icon,
-    ShieldCheck: Icon,
-    CircleAlert: Icon,
-    CircleCheck: Icon,
-    Clock3: Icon,
-    CheckCircle: Icon,
-    CalendarCheck: Icon,
-    Check: Icon,
-    ChevronDown: Icon,
-    ChevronRight: Icon,
-    ChevronUp: Icon,
-    Image: Icon,
-    RefreshCw: Icon
-  };
-});
 
 jest.mock('react-native-gesture-handler', () => {
   const ReactModule = require('react') as typeof React;
@@ -115,15 +95,12 @@ const styles = createMoreScreenStyles(theme, resolveReaderStyleSettings(readerDa
 const accountHostStyles = createAccountHostStyles(theme, resolveReaderStyleSettings(readerData.settings));
 
 function session(site: SessionSite, status: SiteSessionStatus) {
-  const states = createSiteSessionStates();
-  states[site] = {
-    site,
+  return createTestSiteSessionViewModel(site, {
     status,
     cookieSummary: status === 'anonymous' ? [] : ['session'],
     isVerifying: status === 'verifying',
     ...(status === 'logged-in' ? { currentUser: testAccountUser(site) } : {})
-  };
-  return projectTestAccountSessions(states)[site];
+  });
 }
 
 const levelProfile: LinuxDoLevelProfile = {
@@ -226,6 +203,55 @@ const officialRiskProfile: LinuxDoLevelProfile = {
   achievedCount: 3,
   totalCount: 4
 };
+
+function levelPanelProps(
+  overrides: Partial<ComponentProps<typeof LinuxDoLevelPanel>> = {}
+): ComponentProps<typeof LinuxDoLevelPanel> {
+  return {
+    active: true,
+    busy: false,
+    error: '',
+    siteSession: session('linuxdo', 'logged-in'),
+    profile: levelProfile,
+    styles,
+    theme,
+    onOpenLogin: jest.fn(),
+    onRefresh: jest.fn(),
+    ...overrides
+  };
+}
+
+function dedicatedRecovery(
+  phase: 'web' | 'idle' | 'result' = 'web',
+  outcome: 'pending' | 'completed' | 'failed' | 'stale' | 'verification-required' = 'pending',
+  kind: 'reading' | 'page' = 'reading'
+) {
+  return {
+    phase,
+    dedicated: true,
+    results: phase === 'idle' ? [] : [{ kind, outcome }]
+  } as const;
+}
+
+function nodeSeekLoginHint(
+  url = 'https://www.nodeseek.com/',
+  {
+    bridgeUrl = url,
+    status = 'logged-in',
+    ...overrides
+  }: { bridgeUrl?: string; documentKey?: string; hasChallengeMarker?: boolean; status?: string; type?: string } = {}
+) {
+  return webViewMessage(
+    {
+      type: 'nodeseek-login',
+      documentKey: `${url}:1234`,
+      status,
+      hasChallengeMarker: false,
+      ...overrides
+    },
+    bridgeUrl
+  );
+}
 
 function nodeSeekProps(
   overrides: Partial<ComponentProps<typeof NodeSeekLoginHost>> = {}
@@ -332,12 +358,10 @@ describe('Account site panels', () => {
     const onRefresh = jest.fn();
     const common = { busy: false, loading: false, error: null, styles, onCheckIn, onRefresh };
     const view = await render(<NodeSeekAttendancePanel {...common} state={{ kind: 'idle' }} />);
-    expect(view.queryByLabelText('普通签到')).toBeNull();
-    expect(view.queryByLabelText('随机签到')).toBeNull();
+    expectNoLabels(view, '普通签到', '随机签到');
 
     await view.rerender(<NodeSeekAttendancePanel {...common} board={board} state={{ kind: 'idle' }} />);
-    await fireEvent.press(view.getByLabelText('普通签到'));
-    await fireEvent.press(view.getByLabelText('随机签到'));
+    await pressLabels(view, '普通签到', '随机签到');
     expect(onCheckIn.mock.calls).toEqual([[false], [true]]);
     expect(view.queryByLabelText('鸡腿流水')).toBeNull();
     expect(view.queryByText('签到')).toBeNull();
@@ -353,27 +377,21 @@ describe('Account site panels', () => {
     await view.rerender(<NodeSeekAttendancePanel {...common} board={{ ...board, record }} state={{ kind: 'idle' }} />);
     expect(view.getByText('今日已签到 · 获得 0 鸡腿')).toBeTruthy();
     expect(view.getByText('今日已签到 · 获得 0 鸡腿').props.accessibilityLiveRegion).toBe('polite');
-    expect(view.queryByLabelText('普通签到')).toBeNull();
-    expect(view.queryByLabelText('随机签到')).toBeNull();
+    expectNoLabels(view, '普通签到', '随机签到');
     await view.rerender(
       <NodeSeekAttendancePanel {...common} board={board} state={{ kind: 'signed', record, order: null }} />
     );
     expect(view.getByText('今日已签到 · 获得 0 鸡腿')).toBeTruthy();
-    expect(view.queryByLabelText('普通签到')).toBeNull();
-    expect(view.queryByLabelText('随机签到')).toBeNull();
+    expectNoLabels(view, '普通签到', '随机签到');
 
     for (const state of [{ kind: 'confirmed-pending' }, { kind: 'result-unknown' }] as const) {
       const readingStatus = state.kind === 'confirmed-pending' ? '签到成功，正在读取收益…' : '正在确认签到结果…';
       await view.rerender(<NodeSeekAttendancePanel {...common} board={board} state={state} busy />);
       expect(view.getByText(readingStatus)).toBeTruthy();
-      expect(view.queryByLabelText('普通签到')).toBeNull();
-      expect(view.queryByLabelText('随机签到')).toBeNull();
+      expectNoLabels(view, '普通签到', '随机签到');
       await view.rerender(<NodeSeekAttendancePanel {...common} board={board} state={state} />);
       expect(view.queryByText(readingStatus)).toBeNull();
-      expect(view.queryByLabelText('普通签到')).toBeNull();
-      expect(view.queryByLabelText('随机签到')).toBeNull();
-      expect(view.queryByLabelText('刷新签到状态')).toBeNull();
-      expect(view.queryByLabelText('重试签到状态')).toBeNull();
+      expectNoLabels(view, '普通签到', '随机签到', '刷新签到状态', '重试签到状态');
       expect(
         view.getByText(
           state.kind === 'confirmed-pending' ? '签到成功，收益暂时无法读取' : '签到结果暂未确认，请稍后查看'
@@ -458,12 +476,10 @@ describe('Account site panels', () => {
         navigationBarTranslucent: node.props.navigationBarTranslucent
       }))
     ).toEqual([{ statusBarTranslucent: true, navigationBarTranslucent: true }]);
-    expect(view.getByText('正在打开登录页')).toBeTruthy();
-    expect(view.getByText('页面加载失败')).toBeTruthy();
+    expectTexts(view, '正在打开登录页', '页面加载失败');
     await fireEvent.press(view.getByText('重试登录页'));
     await fireEvent.press(view.getByLabelText('关闭'));
-    expect(onRetry).toHaveBeenCalledTimes(1);
-    expect(onClose).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ onRetry, onClose });
     await view.rerender(modal(footer(true)));
     const busyAction = view.getByRole('button', { name: '检测并继续' });
     expect(busyAction.props.accessibilityState).toMatchObject({ busy: true, disabled: true });
@@ -478,18 +494,12 @@ describe('Account site panels', () => {
   it('shows level requirements without comparison text when all values are unchanged', async () => {
     const view = await render(
       <LinuxDoLevelPanel
-        active
-        busy={false}
-        error=""
-        siteSession={session('linuxdo', 'logged-in')}
-        profile={{
-          ...officialRiskProfile,
-          requirements: officialRiskProfile.requirements.map((item) => ({ ...item, change: 0, displayChange: '' }))
-        }}
-        styles={styles}
-        theme={theme}
-        onOpenLogin={jest.fn()}
-        onRefresh={jest.fn()}
+        {...levelPanelProps({
+          profile: {
+            ...officialRiskProfile,
+            requirements: officialRiskProfile.requirements.map((item) => ({ ...item, change: 0, displayChange: '' }))
+          }
+        })}
       />
     );
 
@@ -500,39 +510,17 @@ describe('Account site panels', () => {
   it('guides anonymous users and retains loaded level controls through refresh visibility changes', async () => {
     const onOpenLogin = jest.fn();
     const onRefresh = jest.fn();
+    const loggedIn = levelPanelProps({ onOpenLogin, onRefresh });
     const view = await render(
-      <LinuxDoLevelPanel
-        active
-        busy={false}
-        error=""
-        siteSession={session('linuxdo', 'anonymous')}
-        profile={null}
-        styles={styles}
-        theme={theme}
-        onOpenLogin={onOpenLogin}
-        onRefresh={onRefresh}
-      />
+      <LinuxDoLevelPanel {...loggedIn} siteSession={session('linuxdo', 'anonymous')} profile={null} />
     );
 
     expect(view.getByText('登录后查看等级进度')).toBeTruthy();
     await fireEvent.press(view.getByLabelText('打开 linux.do 登录 / 验证'));
     expect(onOpenLogin).toHaveBeenCalledTimes(1);
 
-    await view.rerender(
-      <LinuxDoLevelPanel
-        active
-        busy={false}
-        error=""
-        siteSession={session('linuxdo', 'logged-in')}
-        profile={levelProfile}
-        styles={styles}
-        theme={theme}
-        onOpenLogin={onOpenLogin}
-        onRefresh={onRefresh}
-      />
-    );
-    expect(view.getByText('LV 1 → LV 2')).toBeTruthy();
-    expect(view.getByText('5 / 10')).toBeTruthy();
+    await view.rerender(<LinuxDoLevelPanel {...loggedIn} />);
+    expectTexts(view, 'LV 1 → LV 2', '5 / 10');
     const progress = view.getByRole('progressbar', { name: '访问天数，当前 5，要求 10，未通过' });
     expect(progress.props.accessibilityValue).toEqual({ min: 0, max: 10, now: 5, text: '5 / 10，未通过' });
     expect(view.getByRole('tab', { name: '等级要求' }).props.accessibilityState.selected).toBe(true);
@@ -545,19 +533,7 @@ describe('Account site panels', () => {
     expect(refresh.parent).toHaveStyle({ width: 48, height: 48 });
     await fireEvent.press(refresh);
     expect(onRefresh).toHaveBeenCalledTimes(1);
-    await view.rerender(
-      <LinuxDoLevelPanel
-        active
-        busy
-        error=""
-        siteSession={session('linuxdo', 'logged-in')}
-        profile={levelProfile}
-        styles={styles}
-        theme={theme}
-        onOpenLogin={onOpenLogin}
-        onRefresh={onRefresh}
-      />
-    );
+    await view.rerender(<LinuxDoLevelPanel {...loggedIn} busy />);
     const refreshing = view.getByRole('button', { name: '正在刷新等级' });
     expect(refreshing.props.accessibilityState).toMatchObject({ busy: true, disabled: true });
     await fireEvent.press(refreshing);
@@ -565,19 +541,7 @@ describe('Account site panels', () => {
     expect(view.getByText('LV 1 → LV 2')).toBeTruthy();
     expect(view.getByRole('tab', { name: '活跃数据' }).props.accessibilityState.selected).toBe(true);
     for (const active of [false, true]) {
-      await view.rerender(
-        <LinuxDoLevelPanel
-          active={active}
-          busy
-          error=""
-          siteSession={session('linuxdo', 'logged-in')}
-          profile={levelProfile}
-          styles={styles}
-          theme={theme}
-          onOpenLogin={onOpenLogin}
-          onRefresh={onRefresh}
-        />
-      );
+      await view.rerender(<LinuxDoLevelPanel {...loggedIn} active={active} busy />);
       const retainedRefresh = view.getByRole('button', { name: '正在刷新等级' });
       expect(retainedRefresh).toBe(refreshing);
       expect(retainedRefresh.props.accessibilityState.disabled).toBe(true);
@@ -589,42 +553,17 @@ describe('Account site panels', () => {
       await fireEvent.press(retainedRefresh);
       expect(onRefresh).toHaveBeenCalledTimes(1);
     }
-    await view.rerender(
-      <LinuxDoLevelPanel
-        active
-        busy={false}
-        error="等级读取失败"
-        siteSession={session('linuxdo', 'logged-in')}
-        profile={levelProfile}
-        styles={styles}
-        theme={theme}
-        onOpenLogin={onOpenLogin}
-        onRefresh={onRefresh}
-      />
-    );
+    await view.rerender(<LinuxDoLevelPanel {...loggedIn} error="等级读取失败" />);
+    expect(view.getByText('重试等级').parent).toHaveStyle({ borderColor: theme.lineStrong });
     await fireEvent.press(view.getByLabelText('重试等级'));
     expect(onRefresh).toHaveBeenCalledTimes(2);
     expect(view.getByText('LV 1 → LV 2')).toBeTruthy();
   });
 
   it('shows official risk usage with veto status aligned beside its label and changes below', async () => {
-    const view = await render(
-      <LinuxDoLevelPanel
-        active
-        busy={false}
-        error=""
-        siteSession={session('linuxdo', 'logged-in')}
-        profile={officialRiskProfile}
-        styles={styles}
-        theme={theme}
-        onOpenLogin={jest.fn()}
-        onRefresh={jest.fn()}
-      />
-    );
+    const view = await render(<LinuxDoLevelPanel {...levelPanelProps({ profile: officialRiskProfile })} />);
 
-    expect(view.getByText('Connect 当前账号')).toBeTruthy();
-    expect(view.getByText('通过 3 / 4 项')).toBeTruthy();
-    expect(view.getByText('2 / 5')).toBeTruthy();
+    expectTexts(view, 'Connect 当前账号', '通过 3 / 4 项', '2 / 5');
     expect(view.queryByText('40%')).toBeNull();
     expect(view.getAllByTestId('level-risk-used-connect:被举报帖子')).toHaveLength(2);
     expect(view.getAllByTestId('level-risk-remaining-connect:被举报帖子')).toHaveLength(3);
@@ -654,17 +593,7 @@ describe('Account site panels', () => {
   it('labels unverified Connect sessions as Connect 当前会话 instead of Connect 当前账号 (#8)', async () => {
     for (const connectAccountVerified of [false, undefined] as const) {
       const view = await render(
-        <LinuxDoLevelPanel
-          active
-          busy={false}
-          error=""
-          siteSession={session('linuxdo', 'logged-in')}
-          profile={{ ...officialRiskProfile, connectAccountVerified }}
-          styles={styles}
-          theme={theme}
-          onOpenLogin={jest.fn()}
-          onRefresh={jest.fn()}
-        />
+        <LinuxDoLevelPanel {...levelPanelProps({ profile: { ...officialRiskProfile, connectAccountVerified } })} />
       );
       expect(view.getByText('Connect 当前会话')).toBeTruthy();
       expect(view.queryByText('Connect 当前账号')).toBeNull();
@@ -674,27 +603,21 @@ describe('Account site panels', () => {
   it('announces an achieved minimum requirement with its actual value and bounded progress', async () => {
     const view = await render(
       <LinuxDoLevelPanel
-        active
-        busy={false}
-        error=""
-        siteSession={session('linuxdo', 'logged-in')}
-        profile={{
-          ...levelProfile,
-          requirements: [
-            {
-              ...levelProfile.requirements[0],
-              current: 12,
-              displayCurrent: '12',
-              met: true,
-              ratio: 1
-            }
-          ],
-          achievedCount: 1
-        }}
-        styles={styles}
-        theme={theme}
-        onOpenLogin={jest.fn()}
-        onRefresh={jest.fn()}
+        {...levelPanelProps({
+          profile: {
+            ...levelProfile,
+            requirements: [
+              {
+                ...levelProfile.requirements[0],
+                current: 12,
+                displayCurrent: '12',
+                met: true,
+                ratio: 1
+              }
+            ],
+            achievedCount: 1
+          }
+        })}
       />
     );
 
@@ -722,19 +645,7 @@ describe('Account site panels', () => {
       achievedCount: 1,
       totalCount: 1
     };
-    const view = await render(
-      <LinuxDoLevelPanel
-        active
-        busy={false}
-        error=""
-        siteSession={session('linuxdo', 'logged-in')}
-        profile={profile}
-        styles={styles}
-        theme={theme}
-        onOpenLogin={jest.fn()}
-        onRefresh={jest.fn()}
-      />
-    );
+    const view = await render(<LinuxDoLevelPanel {...levelPanelProps({ profile })} />);
 
     expect(view.getByText('25 / 1000')).toBeTruthy();
     expect(view.getByLabelText('自定义风险，风险已用 25 / 1000，剩余 975，已通过')).toBeTruthy();
@@ -857,9 +768,7 @@ describe('Account site panels', () => {
     expect(view.queryByTestId('nodeseek-login-webview-settled')).toBeNull();
     expect(view.getByLabelText('刷新页面')).toBeTruthy();
     await fireEvent.press(view.getByLabelText('模拟 WebView 加载完成'));
-    await waitFor(() => {
-      expect(onWebViewState).toHaveBeenCalledWith('ready', 3);
-    });
+    await waitFor(() => expect(onWebViewState).toHaveBeenCalledWith('ready', 3));
     expect(view.getByTestId('nodeseek-login-webview-settled')).toBeTruthy();
 
     await fireEvent.press(view.getByLabelText('检测登录'));
@@ -932,10 +841,7 @@ describe('Account site panels', () => {
   );
 
   it('opens the working challenge directly and returns only after its document probe', async () => {
-    const props = linuxDoVerifyProps({
-      onForumDocument: jest.fn(),
-      recoveryPanel: { phase: 'web', dedicated: true, results: [{ kind: 'reading', outcome: 'pending' }] }
-    });
+    const props = linuxDoVerifyProps({ onForumDocument: jest.fn(), recoveryPanel: dedicatedRecovery() });
     const view = await render(<LinuxDoVerifyModal {...props} />);
     expect(mockLoginWebViewProps.source.uri).toBe('https://cdk.linux.do/');
     expect(view.getByLabelText('检测并继续')).toBeTruthy();
@@ -979,9 +885,7 @@ describe('Account site panels', () => {
   it.each(['start', 'finish'] as const)(
     'shows a Linux.do HTTP failure when the next document first reports its %s',
     async (firstEvent) => {
-      const props = linuxDoVerifyProps({
-        recoveryPanel: { phase: 'web', dedicated: true, results: [{ kind: 'reading', outcome: 'pending' }] }
-      });
+      const props = linuxDoVerifyProps({ recoveryPanel: dedicatedRecovery() });
       await render(<LinuxDoVerifyModal {...props} />);
       const firstUrl = 'https://cdk.linux.do/';
       const nextUrl = 'https://cdk.linux.do/login';
@@ -1011,9 +915,7 @@ describe('Account site panels', () => {
   );
 
   it('reopens the real verification page when the connection closes before the document loads', async () => {
-    const props = linuxDoVerifyProps({
-      recoveryPanel: { phase: 'web', dedicated: true, results: [{ kind: 'reading', outcome: 'pending' }] }
-    });
+    const props = linuxDoVerifyProps({ recoveryPanel: dedicatedRecovery() });
     const view = await render(<LinuxDoVerifyModal {...props} />);
     const url = 'https://cdk.linux.do/';
     await act(() => {
@@ -1034,7 +936,7 @@ describe('Account site panels', () => {
     const props = linuxDoVerifyProps({
       handleLinuxDoNavigation: jest.fn(() => true),
       onForumDocument,
-      recoveryPanel: { phase: 'idle', dedicated: true, results: [] }
+      recoveryPanel: dedicatedRecovery('idle')
     });
     await render(<LinuxDoVerifyModal {...props} />);
     const url = 'https://linux.do/latest';
@@ -1056,10 +958,7 @@ describe('Account site panels', () => {
   it.each(['network', 'early-http'] as const)(
     'does not return from a failed challenge login document: %s',
     async (failure) => {
-      const props = linuxDoVerifyProps({
-        onForumDocument: jest.fn(),
-        recoveryPanel: { phase: 'web', dedicated: true, results: [{ kind: 'reading', outcome: 'pending' }] }
-      });
+      const props = linuxDoVerifyProps({ onForumDocument: jest.fn(), recoveryPanel: dedicatedRecovery() });
       await render(<LinuxDoVerifyModal {...props} />);
       const url = 'https://cdk.linux.do/login';
       await act(() => {
@@ -1120,8 +1019,7 @@ describe('Account site panels', () => {
     );
     expect(view.getByText('检测结果')).toBeTruthy();
     expect(view.queryByText('验证已完成')).toBeNull();
-    expect(view.getByText('已恢复')).toBeTruthy();
-    expect(view.getByText('请求已过期，请返回原页面重试。')).toBeTruthy();
+    expectTexts(view, '已恢复', '请求已过期，请返回原页面重试。');
   });
 
   it.each(['pending', 'completed', 'failed', 'stale'] as const)(
@@ -1129,11 +1027,10 @@ describe('Account site panels', () => {
     async (outcome) => {
       const props = linuxDoVerifyProps({
         onRetryRecovery: jest.fn(),
-        recoveryPanel: { phase: 'result', dedicated: true, results: [{ kind: 'reading', outcome }] }
+        recoveryPanel: dedicatedRecovery('result', outcome)
       });
       const view = await render(<LinuxDoVerifyModal {...props} />);
-      expect(props.onRetryRecovery).not.toHaveBeenCalled();
-      expect(props.onCheckLinuxDoCookie).not.toHaveBeenCalled();
+      expectNoCalls({ onRetryRecovery: props.onRetryRecovery, onCheckLinuxDoCookie: props.onCheckLinuxDoCookie });
       expect(view.getByLabelText(outcome === 'pending' ? '重新验证' : '返回原页面')).toBeTruthy();
       expect(
         view.getByText(outcome === 'pending' ? '等待继续检测' : outcome === 'completed' ? '验证已完成' : '检测结果')
@@ -1177,7 +1074,7 @@ describe('Account site panels', () => {
   it('preserves HTTP 429 and 503 error prompts and manual check entry during returning while keeping 403 usable', async () => {
     const props = linuxDoVerifyProps({
       onForumDocument: jest.fn(),
-      recoveryPanel: { phase: 'web', dedicated: true, results: [{ kind: 'page', outcome: 'pending' }] }
+      recoveryPanel: dedicatedRecovery('web', 'pending', 'page')
     });
     const view = await render(<LinuxDoVerifyModal {...props} />);
     await act(() => {
@@ -1309,9 +1206,7 @@ describe('Account site panels', () => {
       );
 
       expect(view.getByTestId('mock-login-webview')).toBeTruthy();
-      await act(async () => {
-        jest.advanceTimersByTime(12_000);
-      });
+      await act(async () => jest.advanceTimersByTime(12_000));
 
       expect(view.getByText('NodeSeek 页面打开超时：请检查网络后重新打开。')).toBeTruthy();
       expect(view.queryByTestId('mock-login-webview')).toBeNull();
@@ -1379,14 +1274,10 @@ describe('Account site panels', () => {
     try {
       const props = linuxDoVerifyProps({ mountLinuxDoWebView: false });
       const view = await render(<LinuxDoVerifyModal {...props} />);
-      await act(async () => {
-        jest.advanceTimersByTime(12_000);
-      });
+      await act(async () => jest.advanceTimersByTime(12_000));
       expect(props.onSetLinuxDoWebViewError).not.toHaveBeenCalled();
       await view.rerender(<LinuxDoVerifyModal {...props} mountLinuxDoWebView />);
-      await act(async () => {
-        jest.advanceTimersByTime(12_000);
-      });
+      await act(async () => jest.advanceTimersByTime(12_000));
       expect(props.onSetLinuxDoWebViewError).toHaveBeenCalledTimes(1);
     } finally {
       jest.useRealTimers();
@@ -1409,9 +1300,7 @@ describe('Account site panels', () => {
       jest.useFakeTimers();
       try {
         const onResetLinuxDoWebView = jest.fn();
-        const recoveryPanel = dedicated
-          ? { phase: 'web' as const, dedicated, results: [{ kind: 'page' as const, outcome: 'pending' as const }] }
-          : undefined;
+        const recoveryPanel = dedicated ? dedicatedRecovery('web', 'pending', 'page') : undefined;
         const props = linuxDoVerifyProps({ onResetLinuxDoWebView, recoveryPanel });
         const view = await render(<LinuxDoVerifyModal {...props} />);
         const expiredWebView = mockLoginWebViewProps;
@@ -1475,20 +1364,9 @@ describe('Account site panels', () => {
     await act(() => {
       mockLoginWebViewProps.onMainFrameLoadStart({ nativeEvent: { url, loading: true } });
       mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url } });
-      mockLoginWebViewProps.onMessage({
-        nativeEvent: {
-          url: new URL(url).origin,
-          data: JSON.stringify({
-            type: 'nodeseek-login',
-            documentKey: `${url}:1234`,
-            status: 'logged-in',
-            hasChallengeMarker: false
-          })
-        }
-      });
+      mockLoginWebViewProps.onMessage(nodeSeekLoginHint(url, { bridgeUrl: new URL(url).origin }));
     });
-    expect(onCheck).not.toHaveBeenCalled();
-    expect(onClose).not.toHaveBeenCalled();
+    expectNoCalls({ onCheck, onClose });
     expect(view.getByTestId('mock-login-webview')).toBeTruthy();
     expect(view.getByTestId('mock-login-webview').parent?.props.pointerEvents).toBe('auto');
     await fireEvent.press(view.getByLabelText('检测登录'));
@@ -1502,17 +1380,7 @@ describe('Account site panels', () => {
       const props = nodeSeekProps({ visible: true, onCheck, recoveryPending: true });
       const view = await render(<NodeSeekLoginHost {...props} />);
       const url = 'https://www.nodeseek.com/';
-      const message = {
-        nativeEvent: {
-          url: originOnly ? new URL(url).origin : url,
-          data: JSON.stringify({
-            type: 'nodeseek-login',
-            documentKey: `${url}:1234`,
-            status: 'logged-in',
-            hasChallengeMarker: false
-          })
-        }
-      };
+      const message = nodeSeekLoginHint(url, { bridgeUrl: originOnly ? new URL(url).origin : url });
       await act(() => {
         mockLoginWebViewProps.onMainFrameLoadStart({ nativeEvent: { url, loading: true } });
         mockLoginWebViewProps.onLoadEnd({ nativeEvent: { url } });
@@ -1570,14 +1438,12 @@ describe('Account site panels', () => {
       { ...hint, hasChallengeMarker: true },
       { ...hint, hasChallengeMarker: undefined }
     ]) {
-      await act(() => mockLoginWebViewProps.onMessage({ nativeEvent: { url, data: JSON.stringify(payload) } }));
+      await act(() => mockLoginWebViewProps.onMessage(webViewMessage(payload, url)));
     }
-    await act(() =>
-      mockLoginWebViewProps.onMessage({ nativeEvent: { url: 'https://evil.example/', data: JSON.stringify(hint) } })
-    );
+    await act(() => mockLoginWebViewProps.onMessage(webViewMessage(hint, 'https://evil.example/')));
     expect(onCheck).not.toHaveBeenCalled();
     await fireEvent.press(view.getByLabelText('检测并继续'));
-    await act(() => mockLoginWebViewProps.onMessage({ nativeEvent: { url, data: JSON.stringify(hint) } }));
+    await act(() => mockLoginWebViewProps.onMessage(webViewMessage(hint, url)));
     expect(onCheck).toHaveBeenCalledTimes(1);
   });
 
@@ -1592,22 +1458,11 @@ describe('Account site panels', () => {
     await view.rerender(<NodeSeekLoginHost {...props} />);
     await act(() => {
       old.onMainFrameLoadStart({ nativeEvent: { url } });
-      old.onMessage({
-        nativeEvent: {
-          url,
-          data: JSON.stringify({
-            type: 'nodeseek-login',
-            documentKey: `${url}:1234`,
-            status: 'logged-in',
-            hasChallengeMarker: false
-          })
-        }
-      });
+      old.onMessage(nodeSeekLoginHint(url));
       old.onError({ nativeEvent: { description: '旧页面失败' } });
       old.onLoadEnd({ nativeEvent: { url } });
     });
-    expect(onCheck).not.toHaveBeenCalled();
-    expect(onWebViewState).not.toHaveBeenCalled();
+    expectNoCalls({ onCheck, onWebViewState });
     expect(view.queryByText('NodeSeek 页面加载失败：旧页面失败')).toBeNull();
   });
 
@@ -1623,19 +1478,7 @@ describe('Account site panels', () => {
     });
     expect(onCheck).not.toHaveBeenCalled();
     expect(view.getByLabelText('检测并继续')).toBeTruthy();
-    await act(() =>
-      mockLoginWebViewProps.onMessage({
-        nativeEvent: {
-          url,
-          data: JSON.stringify({
-            type: 'nodeseek-login',
-            documentKey: `${url}:1234`,
-            status: 'logged-out',
-            hasChallengeMarker: false
-          })
-        }
-      })
-    );
+    await act(() => mockLoginWebViewProps.onMessage(nodeSeekLoginHint(url, { status: 'logged-out' })));
     expect(onCheck).toHaveBeenCalledTimes(1);
   });
 
@@ -1651,17 +1494,7 @@ describe('Account site panels', () => {
         <NodeSeekLoginHost {...nodeSeekProps({ visible: true, onCheck, recoveryPending: true })} />
       );
       const url = 'https://www.nodeseek.com/';
-      const hint = {
-        nativeEvent: {
-          url,
-          data: JSON.stringify({
-            type: 'nodeseek-login',
-            documentKey: `${url}:1234`,
-            status: 'logged-in',
-            hasChallengeMarker: false
-          })
-        }
-      };
+      const hint = nodeSeekLoginHint(url);
       await act(() => {
         mockLoginWebViewProps.onMainFrameLoadStart({ nativeEvent: { url } });
         mockLoginWebViewProps.onError({ nativeEvent: { description: '断网' } });
@@ -1685,8 +1518,7 @@ describe('Account site panels', () => {
   it('settles on an explicit error', async () => {
     const view = await render(<NodeSeekLoginHost {...nodeSeekProps({ loading: true, visible: true })} />);
 
-    await fireEvent.press(view.getByLabelText('模拟 WebView 加载失败'));
-    await fireEvent.press(view.getByLabelText('模拟 WebView 消息'));
+    await pressLabels(view, '模拟 WebView 加载失败', '模拟 WebView 消息');
 
     expect(view.getByText('NodeSeek 页面加载失败：断网')).toBeTruthy();
     expect(view.getByTestId('nodeseek-login-webview-settled')).toBeTruthy();
@@ -1718,10 +1550,7 @@ describe('Account site panels', () => {
 
     expect(view.getByText('当前环境禁止打开登录页')).toBeTruthy();
     expect(view.queryByTestId('mock-login-webview')).toBeNull();
-    await fireEvent.press(view.getByLabelText('填入已保存登录信息'));
-    await fireEvent.press(view.getByLabelText('检测登录'));
-    await fireEvent.press(view.getByLabelText('清除登录'));
-    await fireEvent.press(view.getByLabelText('刷新页面'));
+    await pressLabels(view, '填入已保存登录信息', '检测登录', '清除登录', '刷新页面');
     expect(onRequestCredentialFill).toHaveBeenCalledTimes(1);
     expect(onCheckLinuxDoCookie).toHaveBeenCalledTimes(1);
     expect(onClearLinuxDoCookie).toHaveBeenCalledTimes(1);

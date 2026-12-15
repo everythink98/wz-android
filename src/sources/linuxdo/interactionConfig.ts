@@ -37,6 +37,19 @@ export function linuxDoInteractionConfig(settings: Record<string, unknown>): Dis
   };
 }
 
+export async function parseLinuxDoBootSettingsResponse(response: Response, errorPrefix: string) {
+  const html = await response.text();
+  const settings = linuxDoSiteSettingsFromHtml(html);
+  if (
+    isCloudflareChallengeResponse(response) ||
+    (!Object.keys(settings).length &&
+      isCloudflareChallengeResponse({ status: response.status, headers: response.headers, bodyText: html }))
+  )
+    throw new LinuxDoCloudflareError(response);
+  if (!response.ok) throw linuxDoRequestError(`${errorPrefix}：HTTP ${response.status}`, response.status);
+  return settings;
+}
+
 export async function loadLinuxDoInteractionConfig({
   fetcher,
   signal,
@@ -50,24 +63,10 @@ export async function loadLinuxDoInteractionConfig({
 }) {
   const response = await fetchWithTimeout(
     `${LINUXDO_BASE_URL}/latest`,
-    {
-      headers: { Accept: 'text/html', 'User-Agent': await resolveWebViewUserAgent(userAgent, signal) }
-    },
+    { headers: { Accept: 'text/html', 'User-Agent': await resolveWebViewUserAgent(userAgent, signal) } },
     { fetcher, signal, timeoutMs }
   );
-  const html = await response.text();
-  const settings = linuxDoSiteSettingsFromHtml(html);
-  if (
-    isCloudflareChallengeResponse(response) ||
-    (!Object.keys(settings).length &&
-      isCloudflareChallengeResponse({
-        status: response.status,
-        headers: response.headers,
-        bodyText: html
-      }))
-  )
-    throw new LinuxDoCloudflareError(response);
-  if (!response.ok) throw linuxDoRequestError(`linux.do 互动配置读取失败：HTTP ${response.status}`, response.status);
+  const settings = await parseLinuxDoBootSettingsResponse(response, 'linux.do 互动配置读取失败');
   if (!Object.keys(settings).length) throw new Error('linux.do 未返回互动配置，请刷新后重试');
   return proveForumReadResponse(response, () => linuxDoInteractionConfig(settings));
 }

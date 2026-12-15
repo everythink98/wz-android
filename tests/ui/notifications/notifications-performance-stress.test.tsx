@@ -2,7 +2,6 @@ import { act, cleanup, renderHook, waitFor } from '@testing-library/react-native
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Notifications from 'expo-notifications';
 import type { NotificationSource } from '@/domain/forum/sourceCatalog';
-import { createSiteSessionStates } from '@/domain/session/siteSessionState';
 import { useNotificationsRuntime } from '@/features/notifications/useNotificationsRuntime';
 import type { Fetcher } from '@/platform/network/request';
 import {
@@ -14,8 +13,13 @@ import { presentSourceNotification } from '@/platform/notifications/notification
 import { runNotificationBackgroundWorker } from '@/platform/notifications/notificationWorker';
 import { appQueryClient } from '@/platform/query/serverState';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
-import { projectTestAccountSessions } from '../../helpers/accountSessions';
+import {
+  createLoggedInSession,
+  projectTestAccountSessions,
+  createSiteSessionStates
+} from '../../helpers/accountSessions';
 import { QueryTestWrapper } from '../QueryTestWrapper';
+import { actStart } from '../../helpers/actAndWait';
 
 jest.mock('expo-notifications', () => ({
   addNotificationResponseReceivedListener: jest.fn(() => ({ remove: jest.fn() })),
@@ -87,18 +91,14 @@ function optionsFor(
 ): Parameters<typeof useNotificationsRuntime>[0] {
   const sessions = projectTestAccountSessions(
     createSiteSessionStates({
-      [source]: {
-        site: source,
-        status: 'logged-in',
-        cookieSummary: [],
-        isVerifying: false,
+      [source]: createLoggedInSession(source, {
         currentUser: {
           source,
           id: userId,
           username: 'alice',
           url: `https://account.invalid/${source}/${userId}`
         }
-      }
+      })
     })
   );
   return {
@@ -287,10 +287,7 @@ describe('notification runtime repeated lifecycle pressure', () => {
       for (let cycle = 1; cycle <= 20; cycle += 1) {
         id = cycle * 10;
         holdNext = true;
-        let refresh!: Promise<unknown>;
-        await act(async () => {
-          refresh = hook.result.current.refreshSnapshots();
-        });
+        const { pending: refresh } = await actStart(() => hook.result.current.refreshSnapshots());
         await waitFor(() => expect(releases.size).toBe(1));
         // Discourse has a separate delivery endpoint. Yaohuo must finish page 2 before starting delivery.
         expect(runNotificationBackgroundWorker).toHaveBeenCalledTimes(expectedWorkers + (source === 'linuxdo' ? 1 : 0));
@@ -469,10 +466,7 @@ describe('notification runtime repeated lifecycle pressure', () => {
       expect(mockWorkerPeak).toBe(1);
     }
     holdSnapshots = true;
-    let finalRefresh!: Promise<unknown>;
-    await act(async () => {
-      finalRefresh = hook.result.current.refreshSnapshots();
-    });
+    const { pending: finalRefresh } = await actStart(() => hook.result.current.refreshSnapshots());
     await waitFor(() => expect(pending).toHaveLength(25));
     const savedBeforeUnmount = await loadNotificationState();
     await hook.unmount();

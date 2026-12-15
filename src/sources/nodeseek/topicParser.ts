@@ -740,9 +740,10 @@ export function fillNodeSeekReplyPolls(replies: Reply[], loaded: readonly Reply[
   }
   if (!byId.size) return replies.slice();
   return replies.map((reply) => {
+    const known = reply.polls?.length ? new Set(reply.polls.map((poll) => poll.id)) : undefined;
     const missing = extractNodeSeekVoteIds(reply.contentHtml).flatMap((id) => {
       const poll = byId.get(id);
-      return poll && !reply.polls?.some((known) => known.id === id) ? [poll] : [];
+      return poll && !known?.has(id) ? [poll] : [];
     });
     if (!missing.length) return reply;
     return prepareNodeSeekReplyWithPolls(reply, mergeNodeSeekPolls(reply.polls, missing));

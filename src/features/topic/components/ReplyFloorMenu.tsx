@@ -1,43 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
-import {
-  Keyboard,
-  Pressable,
-  StyleSheet,
-  Text,
-  TextInput,
-  View,
-  VirtualizedList,
-  useWindowDimensions
-} from 'react-native';
+import { Keyboard, Pressable, Text, TextInput, View, VirtualizedList, useWindowDimensions } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ArrowRight } from 'lucide-react-native';
 import type { Reply, Topic } from '@/domain/forum/models';
 import { IconButton } from '@/ui/controls/ButtonControls';
 import { PopupMenu } from '@/ui/controls/PopupMenu';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { alphaColor, fontFamilyValue, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
-
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  return StyleSheet.create({
-    rim: { borderTopColor: alphaColor('#FFFFFF', theme.dark ? 0.34 : 0.9) },
-    form: { flexDirection: 'row', alignItems: 'center', paddingStart: 12 },
-    formDivider: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.line },
-    input: { flex: 1, minWidth: 0, alignSelf: 'stretch', padding: 0 },
-    invalidInput: { color: theme.danger },
-    list: { flexGrow: 0, flexShrink: 1 },
-    item: { justifyContent: 'center', paddingHorizontal: 12 },
-    selected: { backgroundColor: alphaColor(theme.primary, theme.dark ? 0.18 : 0.08) },
-    label: {
-      color: theme.ink,
-      fontFamily: fontFamilyValue(settings.uiFontFamily),
-      fontSize: Math.round(14 * settings.uiFontScale),
-      lineHeight: Math.round(20 * settings.uiFontScale),
-      fontVariant: ['tabular-nums'],
-      includeFontPadding: false
-    },
-    selectedLabel: { color: theme.dark ? theme.primary : theme.primaryStrong, fontWeight: '600' }
-  });
-}
+import { createReplyFloorMenuStyles } from '../postStyles';
 
 type FloorChoices = { first: number; count: number } | { floors: number[]; count: number };
 
@@ -71,7 +40,7 @@ export function ReplyFloorMenu({
   onClose: () => void;
   onJump: (floor: number) => void;
 }) {
-  const { styles, settings, theme } = useReaderThemeStyles(createStyles);
+  const { styles, settings, theme } = useReaderThemeStyles(createReplyFloorMenuStyles);
   const { width, height, fontScale } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const [layer, setLayer] = useState<{ width: number; height: number }>();

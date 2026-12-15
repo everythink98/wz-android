@@ -4,8 +4,7 @@ import { getLinuxDoUserTopics } from '@/sources/linuxdo/account';
 import { getLinuxDoTopic } from '@/sources/linuxdo/reader';
 import { getV2exFeed } from '@/sources/v2ex/reader';
 import { searchV2ex } from '@/sources/v2ex/search';
-import { parseYaohuoListHtml } from '@/sources/yaohuo/feedParser';
-import { parseYaohuoTopicHtml } from '@/sources/yaohuo/topicParser';
+import { parseYaohuoListHtml, parseYaohuoTopicHtml } from '../../tests/helpers/yaohuoHtml';
 import { parseYaohuoUserProfileDocument } from '@/sources/yaohuo/userParser';
 import { check } from '../proofCheck';
 
@@ -136,7 +135,10 @@ export async function verifySourcePaginationReview() {
   const opening = `<div class="content"><div class="Postinfo">[标题] ${title} (阅12)</div><div class="bbscontent">往期活动 [时间] 2024-01-31 10:00</div></div>`;
   const topics = [
     parseYaohuoListHtml(listing).items[0],
-    parseYaohuoUserProfileDocument(parseHtml(listing), { id: '7', username: '火友' }).topics[0],
+    parseYaohuoUserProfileDocument(parseHtml(`<div class="uinfo-topics">${listing}</div>`), {
+      id: '7',
+      username: '火友'
+    }).topics[0],
     parseYaohuoTopicHtml(opening, { id: '12' })
   ];
   check(

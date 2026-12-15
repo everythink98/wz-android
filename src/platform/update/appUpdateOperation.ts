@@ -1,17 +1,13 @@
 import type { DownloadTask } from 'expo-file-system';
+import { createListenerSet } from '@/domain/shared/listenerSet';
 import type { AppUpdateDownloadProgress } from './appUpdate';
 
 export function createAppUpdateProgress(initial: AppUpdateDownloadProgress | null = null) {
   let current = initial;
-  const listeners = new Set<() => void>();
+  const listeners = createListenerSet();
   return {
     getSnapshot: () => current,
-    subscribe(listener: () => void) {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    },
+    subscribe: listeners.subscribe,
     set(next: AppUpdateDownloadProgress | null) {
       if (
         current?.title === next?.title &&
@@ -20,7 +16,7 @@ export function createAppUpdateProgress(initial: AppUpdateDownloadProgress | nul
       )
         return;
       current = next;
-      listeners.forEach((listener) => listener());
+      listeners.notify();
     }
   };
 }

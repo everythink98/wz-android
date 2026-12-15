@@ -2,20 +2,15 @@ import { describe, expect, it } from 'vitest';
 import { filterRepliesWithImages } from './topicDerivedData';
 import type { Reply } from '@/domain/forum/models';
 import { prepareReplyContent } from '@/domain/forum/topicContentSplit';
+import { createTestReply } from '../../../../tests/helpers/topicFixtures';
 
-const replyWithImage: Reply = {
-  author: 'alice',
-  contentHtml: '<p>photo <img src="https://cdn.example.com/a.jpg"></p>',
-  createdAt: '2026-06-05T01:00:00.000Z',
-  floor: 1
-};
+const replyWithImage: Reply = createTestReply(1, 'alice', '<p>photo <img src="https://cdn.example.com/a.jpg"></p>', {
+  createdAt: '2026-06-05T01:00:00.000Z'
+});
 
-const replyWithoutImage: Reply = {
-  author: 'bob',
-  contentHtml: '<p>plain text</p>',
-  createdAt: '2026-06-05T01:01:00.000Z',
-  floor: 2
-};
+const replyWithoutImage: Reply = createTestReply(2, 'bob', '<p>plain text</p>', {
+  createdAt: '2026-06-05T01:01:00.000Z'
+});
 
 describe('Android topic derived data', () => {
   it('filters image replies without re-extracting their HTML', () => {

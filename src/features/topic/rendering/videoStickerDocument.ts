@@ -1,3 +1,4 @@
+import webStyles from '@/platform/web/styles.generated.json';
 import { escapeHtmlAttribute } from '@/domain/forum/html';
 import type { MediaReferrerPolicy } from '@/domain/forum/mediaReferrer';
 
@@ -13,10 +14,7 @@ export function videoStickerBrowserHtml(src: string, origin: string, referrerPol
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <meta name="referrer" content="${referrerPolicy}">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; media-src ${escapeHtmlAttribute(origin)}; style-src 'unsafe-inline'; script-src 'nonce-wz-video-sticker'; base-uri 'none'; connect-src 'none'; font-src 'none'; form-action 'none'; frame-src 'none'; img-src 'none'; object-src 'none'; worker-src 'none'">
-<style>
-html, body, video { width: 100%; height: 100%; margin: 0; overflow: hidden; background: transparent; }
-video { display: block; object-fit: contain; }
-</style>
+<style>${webStyles.videoSticker}</style>
 </head>
 <body>
 <video autoplay loop muted playsinline webkit-playsinline disablepictureinpicture src="${escapeHtmlAttribute(src)}"></video>

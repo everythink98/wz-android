@@ -6,8 +6,6 @@ import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -15,8 +13,6 @@ import okhttp3.Request
 import okhttp3.Response
 import java.io.File
 import java.io.IOException
-import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resumeWithException
 
@@ -128,22 +124,15 @@ internal suspend fun downloadCancellableImage(call: Call, directory: File, check
   }
 
 class ImageDownloadModule : Module() {
-  private val downloads = ConcurrentHashMap<String, TemporaryImageOperation>()
+  private val downloads = TemporaryImageOperationRegistry("图片下载已结束。")
 
   override fun definition() = ModuleDefinition {
     Name("ImageDownload")
     // Synchronous registration makes cancellation before the IO worker starts reliable.
-    Function("createDownload") {
-      UUID.randomUUID().toString().also { downloads[it] = TemporaryImageOperation() }
-    }
-    Function("cancelDownload") { id: String -> downloads[id]?.cancel() }
-    Function("releaseDownload") { id: String ->
-      downloads.remove(id)?.release()
-    }
-    OnDestroy {
-      downloads.values.forEach { it.release() }
-      downloads.clear()
-    }
+    Function("createDownload") { downloads.create() }
+    Function("cancelDownload") { id: String -> downloads.cancel(id) }
+    Function("releaseDownload") { id: String -> downloads.release(id) }
+    OnDestroy { downloads.releaseAll() }
     AsyncFunction("validateInlineImage") Coroutine { uri: String, extension: String ->
       withContext(Dispatchers.IO) {
         val parsed = Uri.parse(uri)
@@ -155,29 +144,21 @@ class ImageDownloadModule : Module() {
       }
     }
     AsyncFunction("download") Coroutine { id: String, url: String, headers: Map<String, String> ->
-      val state = requireNotNull(downloads[id]) { "图片下载已结束。" }
+      val state = downloads.require(id)
       val directory = File(requireNotNull(appContext.reactContext).cacheDir, "image-saves")
-      withContext(Dispatchers.IO) {
-        val context = currentCoroutineContext()
-        val request = Request.Builder().url(url).apply { headers.forEach { (name, value) -> header(name, value) } }
-          .tag(ImageRequestPurpose::class.java, ImageRequestPurpose.IMAGE_SAVE).build()
-        val call = NetworkProxyRuntime.imageCallFactory.newCall(request)
-        call.timeout().timeout(15, TimeUnit.SECONDS)
-        state.start(call::cancel)
-        val checkActive = {
-          context.ensureActive()
-          state.checkActive()
+      lateinit var call: Call
+      downloads.runIo(
+        state = state,
+        prepare = {
+          val request = Request.Builder().url(url).apply { headers.forEach { (name, value) -> header(name, value) } }
+            .tag(ImageRequestPurpose::class.java, ImageRequestPurpose.IMAGE_SAVE).build()
+          call = NetworkProxyRuntime.imageCallFactory.newCall(request)
+          call.timeout().timeout(15, TimeUnit.SECONDS)
+          call::cancel
         }
-        try {
-          checkActive()
-          val result = downloadCancellableImage(call, directory, checkActive)
-          state.publish(result.file)
-          checkActive()
-          mapOf("uri" to Uri.fromFile(result.file).toString(), "contentType" to result.contentType, "byteCount" to result.byteCount)
-        } catch (error: Throwable) {
-          state.release()
-          throw error
-        }
+      ) { checkActive ->
+        val result = downloadCancellableImage(call, directory, checkActive)
+        result.file to mapOf("uri" to Uri.fromFile(result.file).toString(), "contentType" to result.contentType, "byteCount" to result.byteCount)
       }
     }
   }

@@ -122,8 +122,12 @@ function getDefaultUserApiKeyCryptoAdapter(): UserApiKeyCryptoAdapter {
   };
 }
 
+function trimString(value: unknown) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
 export function buildLinuxDoOtpKeyAlias(attemptId: string) {
-  const clean = typeof attemptId === 'string' ? attemptId.trim() : '';
+  const clean = trimString(attemptId);
   if (!ATTEMPT_ID_PATTERN.test(clean)) {
     throw new Error('浏览器授权 attemptId 无效。');
   }
@@ -140,39 +144,33 @@ export function buildLinuxDoUserApiAuthUrl({
   padding,
   baseUrl = LINUXDO_URL
 }: BuildLinuxDoUserApiAuthUrlParams) {
-  const cleanPublicKey = typeof publicKeyPem === 'string' ? publicKeyPem.trim() : '';
-  const cleanNonce = typeof nonce === 'string' ? nonce.trim() : '';
-  const cleanClientId = typeof clientId === 'string' ? clientId.trim() : '';
-  const cleanApplicationName = typeof applicationName === 'string' ? applicationName.trim() : '';
-  const cleanAuthRedirect = typeof authRedirect === 'string' ? authRedirect.trim() : '';
-  const cleanScopes = typeof scopes === 'string' ? scopes.trim() : '';
-
-  if (!cleanPublicKey || !cleanNonce || !cleanClientId || !cleanApplicationName || !cleanAuthRedirect || !cleanScopes) {
+  const requiredParams = {
+    application_name: trimString(applicationName),
+    client_id: trimString(clientId),
+    scopes: trimString(scopes),
+    public_key: trimString(publicKeyPem),
+    nonce: trimString(nonce),
+    auth_redirect: trimString(authRedirect)
+  };
+  if (Object.values(requiredParams).some((value) => !value)) {
     throw new Error('构造 linux.do 浏览器授权链接缺少必要参数。');
   }
 
   const url = new URL('/user-api-key/new', baseUrl);
-  url.searchParams.set('application_name', cleanApplicationName);
-  url.searchParams.set('client_id', cleanClientId);
-  url.searchParams.set('scopes', cleanScopes);
-  url.searchParams.set('public_key', cleanPublicKey);
-  url.searchParams.set('nonce', cleanNonce);
-  url.searchParams.set('auth_redirect', cleanAuthRedirect);
-  if (padding) {
-    url.searchParams.set('padding', padding);
+  for (const [key, value] of Object.entries(requiredParams)) {
+    url.searchParams.set(key, value);
   }
+  if (padding) url.searchParams.set('padding', padding);
   return url.toString();
 }
 
 const DISCOURSE_AUTH_REDIRECT_URL_PATTERN = /^discourse:\/\/auth_redirect(?:\/)?(?:\?([^#]*))?(?:#.*)?$/i;
 
 function matchDiscourseRedirectQuery(rawUrl: string): string | null {
-  if (typeof rawUrl !== 'string') return null;
-  const trimmed = rawUrl.trim();
+  const trimmed = trimString(rawUrl);
   if (!trimmed) return null;
   const match = DISCOURSE_AUTH_REDIRECT_URL_PATTERN.exec(trimmed);
-  if (!match) return null;
-  return match[1] ?? '';
+  return match ? (match[1] ?? '') : null;
 }
 
 function parseDiscourseRedirectQueryParams(query: string): Map<string, string[]> | null {
@@ -409,9 +407,9 @@ export async function cancelLinuxDoBrowserOtpAuth(
     crypto?: UserApiKeyCryptoAdapter;
   } = {}
 ) {
-  const cleanAttemptId = typeof attemptId === 'string' ? attemptId.trim() : '';
+  const cleanAttemptId = trimString(attemptId);
   if (!cleanAttemptId) return false;
-  const targetKeyAlias = keyAlias?.trim() || buildLinuxDoOtpKeyAlias(cleanAttemptId);
+  const targetKeyAlias = trimString(keyAlias) || buildLinuxDoOtpKeyAlias(cleanAttemptId);
   const cleared = await clearPendingLinuxDoOtpAuthIfMatch(cleanAttemptId);
   await crypto.deleteKeyAlias(targetKeyAlias).catch(() => undefined);
   return cleared;
@@ -426,10 +424,8 @@ export async function revokeDiscourseUserApiKey(
     signal?: AbortSignal;
   }
 ): Promise<RevokeStatus> {
-  const trimmedKey = typeof apiKey === 'string' ? apiKey.trim() : '';
-  if (!trimmedKey) {
-    return 'skipped';
-  }
+  const trimmedKey = trimString(apiKey);
+  if (!trimmedKey) return 'skipped';
   const transport = fetchFn ?? (typeof fetch === 'function' ? fetch : undefined);
   if (!transport) {
     return 'skipped';

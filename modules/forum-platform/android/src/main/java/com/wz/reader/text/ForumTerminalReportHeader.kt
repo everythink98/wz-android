@@ -1,10 +1,12 @@
 package com.wz.reader
 
 import android.content.Context
+import android.graphics.Rect
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewParent
 import android.view.ViewTreeObserver
 import com.facebook.react.uimanager.BackgroundStyleApplicator
 import com.facebook.react.uimanager.TouchTargetHelper
@@ -182,14 +184,30 @@ internal class ForumTerminalReportHeader(context: Context, appContext: AppContex
   var report: TerminalReportPresentation? = null
   var boundTab: String? = null
   var palette: List<Int> = emptyList()
+    set(value) {
+      if (field == value) return
+      field = value
+      presentationDirty = true
+    }
   private var owner: TerminalReportPresentation? = null
   private var displayed: String? = null
   private var recognized: String? = null
   private var attached = false
+  private var presentationDirty = true
+  private var applyingColors = false
+  private val touchCoordinates = FloatArray(2)
   private val frameCallbacks = mutableSetOf<Runnable>()
   private val updateTabPresentation = ViewTreeObserver.OnPreDrawListener {
     // Child updates can reuse the header's display list even after Fabric repositions the labels.
-    if (palette.size == 2 && isShown) applyColors(this)
+    if (presentationDirty && palette.size == 2 && isShown) {
+      applyingColors = true
+      try {
+        applyColors(this)
+      } finally {
+        applyingColors = false
+        presentationDirty = false
+      }
+    }
     true
   }
   val canCommitFrame: Boolean
@@ -206,7 +224,7 @@ internal class ForumTerminalReportHeader(context: Context, appContext: AppContex
   }
 
   private fun tabAt(event: MotionEvent): String? =
-    TouchTargetHelper.findTargetPathAndCoordinatesForTouch(event.x, event.y, this, FloatArray(2))
+    TouchTargetHelper.findTargetPathAndCoordinatesForTouch(event.x, event.y, this, touchCoordinates)
       .firstNotNullOfOrNull { it.getView()?.getTag(com.facebook.react.R.id.view_tag_native_id) as? String }
 
   fun sync() {
@@ -218,13 +236,47 @@ internal class ForumTerminalReportHeader(context: Context, appContext: AppContex
       previous?.detach(this)
     }
     if (attached) owner?.attach(this)
+    presentationDirty = true
     invalidate()
   }
 
   fun present(tab: String?) {
     if (displayed == tab) return
     displayed = tab
+    presentationDirty = true
     invalidate()
+  }
+
+  override fun requestLayout() {
+    if (!applyingColors) presentationDirty = true
+    super.requestLayout()
+  }
+
+  override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+    super.onLayout(changed, left, top, right, bottom)
+    presentationDirty = true
+  }
+
+  override fun onViewAdded(child: View) {
+    super.onViewAdded(child)
+    presentationDirty = true
+  }
+
+  override fun onViewRemoved(child: View) {
+    super.onViewRemoved(child)
+    presentationDirty = true
+  }
+
+  override fun onDescendantInvalidated(child: View, target: View) {
+    if (!applyingColors) presentationDirty = true
+    super.onDescendantInvalidated(child, target)
+  }
+
+  @Deprecated("Overrides ViewGroup software invalidation hook for API compatibility")
+  @Suppress("DEPRECATION")
+  override fun invalidateChildInParent(location: IntArray?, dirty: Rect?): ViewParent? {
+    if (!applyingColors) presentationDirty = true
+    return super.invalidateChildInParent(location, dirty)
   }
 
   override fun dispatchTouchEvent(event: MotionEvent): Boolean {
@@ -242,6 +294,7 @@ internal class ForumTerminalReportHeader(context: Context, appContext: AppContex
   override fun onAttachedToWindow() {
     super.onAttachedToWindow()
     attached = true
+    presentationDirty = true
     viewTreeObserver.addOnPreDrawListener(updateTabPresentation)
     sync()
   }
@@ -258,13 +311,16 @@ internal class ForumTerminalReportHeader(context: Context, appContext: AppContex
 
   override fun onVisibilityAggregated(isVisible: Boolean) {
     super.onVisibilityAggregated(isVisible)
-    if (!isVisible) {
+    if (isVisible) {
+      presentationDirty = true
+    } else {
       owner?.release(null, -1)
       flushFrameCallbacks()
     }
   }
 
   private fun flushFrameCallbacks() {
+    if (frameCallbacks.isEmpty()) return
     val observer = viewTreeObserver
     frameCallbacks.toList().forEach { callback ->
       if (observer.isAlive) observer.unregisterFrameCommitCallback(callback)

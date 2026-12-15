@@ -45,6 +45,11 @@ private const val WGHT_TAG = 0x77676874
 private const val FIXED_ONE = 65536
 private val familyPattern = Regex("WzLocalFont_[a-f0-9]{64}")
 private val storedFontPattern = Regex("([a-f0-9]{64})-(.+)")
+private val fontExtensionPattern = Regex("\\.(ttf|otf)$", RegexOption.IGNORE_CASE)
+private val fontNameDisallowedPattern = Regex("[\\p{C}\\p{Zl}\\p{Zp}/\\\\]")
+private val githubDownloadHosts = setOf("raw.githubusercontent.com", "github.com")
+private val githubRedirectHosts = setOf("release-assets.githubusercontent.com", "objects.githubusercontent.com")
+private val variableFontWeights = intArrayOf(500, 600, 700)
 private const val INVALID_FONT = "请选择有效的 TTF 或 OTF 字体文件。"
 private const val DOWNLOAD_SIZE_MISMATCH = "字体文件大小与发布版本不符，请重试。"
 
@@ -118,7 +123,7 @@ internal suspend fun <T> requestFontDownload(client: Call.Factory, url: HttpUrl,
     if (response.isRedirect && url.host == "github.com") {
       FontDownloadResponse.Redirect(verifiedFontUrl(
         response.header("Location")?.let(url::resolve),
-        setOf("release-assets.githubusercontent.com", "objects.githubusercontent.com")
+        githubRedirectHosts
       ))
     } else {
       FontDownloadResponse.Content(consume(response))
@@ -137,8 +142,15 @@ internal fun readerFontWeightAxis(buffer: ByteBuffer): ClosedFloatingPointRange<
   fun unsignedShort(offset: Int) = data.getShort(offset).toInt() and 0xffff
   val tableCount = unsignedShort(4)
   if (tableCount > (limit - 12) / 16) return null
-  val fvar = (0 until tableCount).asSequence().map { 12 + it * 16 }.firstOrNull { data.getInt(it) == FVAR_TAG }
-    ?: return null
+  var fvar = -1
+  for (index in 0 until tableCount) {
+    val offset = 12 + index * 16
+    if (data.getInt(offset) == FVAR_TAG) {
+      fvar = offset
+      break
+    }
+  }
+  if (fvar < 0) return null
   val tableStart = data.getInt(fvar + 8)
   val tableSize = data.getInt(fvar + 12)
   if (tableSize !in 16..limit || tableStart !in 0..(limit - tableSize) || unsignedShort(tableStart) != 1) return null
@@ -198,7 +210,7 @@ internal object ReaderFontFiles {
     val regular = if (axis != null) instance(400, axis) else font
     val family = FontFamily.Builder(regular)
     if (axis != null) {
-      for (weight in intArrayOf(500, 600, 700)) family.addFont(instance(weight, axis))
+      for (weight in variableFontWeights) family.addFont(instance(weight, axis))
     }
     Typeface.CustomFallbackBuilder(family.build())
       .setStyle(regular.style)
@@ -254,8 +266,8 @@ internal object ReaderFontFiles {
     val existing = entries(folder)
     val entry = existing.firstOrNull { it.family == family } ?: run {
       val title = displayName
-        .replace(Regex("\\.(ttf|otf)$", RegexOption.IGNORE_CASE), "")
-        .replace(Regex("[\\p{C}\\p{Zl}\\p{Zp}/\\\\]"), " ")
+        .replace(fontExtensionPattern, "")
+        .replace(fontNameDisallowedPattern, " ")
         .trim()
         .ifEmpty { "本地字体" }
       val baseName = title.substring(0, title.offsetByCodePoints(0, minOf(40, title.codePointCount(0, title.length))))
@@ -329,7 +341,7 @@ class ReaderFontsModule : Module() {
               return@withContext existing to typeface
             }
           }
-          val url = verifiedFontUrl(rawUrl.toHttpUrlOrNull(), setOf("raw.githubusercontent.com", "github.com"))
+          val url = verifiedFontUrl(rawUrl.toHttpUrlOrNull(), githubDownloadHosts)
           val operation = currentCoroutineContext()
           val client = NetworkProxyRuntime.configureManagedClient(OkHttpClient.Builder())
             .cookieJar(CookieJar.NO_COOKIES)

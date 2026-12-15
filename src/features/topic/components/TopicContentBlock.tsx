@@ -1,3 +1,4 @@
+import { centered, flexBody } from '@/ui/theme/layout';
 import { memo, type ReactNode, useMemo } from 'react';
 import * as Clipboard from 'expo-clipboard';
 import {
@@ -82,7 +83,7 @@ function CodeBlock({
   row: Extract<CompiledForumContentRow, { type: 'codeBlock' }>;
   selectable: boolean;
 }) {
-  const { settings, theme } = useReaderThemeStyles(createTopicStyles);
+  const { settings, styles, theme } = useReaderThemeStyles(createTopicStyles);
   const terminal = row.variant === 'terminal';
   const tab = terminal
     ? row.ancestorFrames.find((frame) => frame.kind === 'terminalTab' && frame.singleTerminalBlock)
@@ -142,7 +143,7 @@ function CodeBlock({
             accessibilityLabel="复制完整代码"
             accessibilityRole="button"
             hitSlop={12}
-            style={{ alignItems: 'center', justifyContent: 'center', minHeight: 48, minWidth: 48 }}
+            style={styles.codeCopyButton}
             onPress={copy}
           >
             <Copy color={terminal ? '#e5e7eb' : theme.muted} size={17} strokeWidth={1.8} />
@@ -255,7 +256,7 @@ function TerminalReportHeader({ row }: { row: Extract<CompiledForumContentRow, {
                 collapsable={false}
                 importantForAccessibility="no-hide-descendants"
                 pointerEvents="none"
-                style={[StyleSheet.absoluteFill, { alignItems: 'center', justifyContent: 'center' }]}
+                style={[StyleSheet.absoluteFill, centered]}
               >
                 <Text numberOfLines={1} style={[labelStyle, { color: theme.primaryStrong }]}>
                   {tab.title}
@@ -396,7 +397,7 @@ function AncestorFrame({ children, frame }: { children: ReactNode; frame: ForumC
         >
           {first ? marker : ''}
         </Text>
-        <View style={{ flex: 1, minWidth: 0 }}>
+        <View style={flexBody}>
           <ForumContentWidthBoundary width={Math.max(1, contentWidth - markerWidth)}>
             {children}
           </ForumContentWidthBoundary>

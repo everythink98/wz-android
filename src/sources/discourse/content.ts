@@ -177,14 +177,21 @@ function removeEmptyMarkerWrapper(textNode: TextNode, paragraph: HTMLElement) {
 }
 
 function stripForgedCalloutSemantics(node: HTMLElement) {
-  if (!node.rawAttrs) return;
-  const attributes = Object.keys(node.attributes);
+  if (!node.rawAttrs || !/data-forum-callout|forum-callout-|&/i.test(node.rawAttrs)) return;
+  const rawAttributes = node.rawAttributes;
+  const attributes = Object.keys(rawAttributes);
   for (const name of attributes) {
     if (name.toLowerCase().startsWith('data-forum-callout')) node.removeAttribute(name);
   }
   const classAttributes = attributes.filter((name) => name.toLowerCase() === 'class');
-  const className = classAttributes.map((name) => String(node.attributes[name] || '')).join(' ');
-  if (!className) return;
+  if (!classAttributes.length) return;
+  const className = classAttributes
+    .map((name) => {
+      const raw = rawAttributes[name];
+      return raw ? decodeHtmlAttribute(raw) : '';
+    })
+    .join(' ');
+  if (!className || !/forum-callout-/i.test(className)) return;
   const next = className
     .split(/\s+/)
     .filter((name) => name && !name.toLowerCase().startsWith('forum-callout-'))
@@ -200,9 +207,11 @@ function stripCalloutTitleInlineStyles(nodes: Node[]) {
     if (!isElementNode(node)) {
       continue;
     }
-    Object.keys(node.attributes)
-      .filter((name) => name.toLowerCase() === 'style')
-      .forEach((name) => node.removeAttribute(name));
+    if (node.rawAttrs && /style/i.test(node.rawAttrs)) {
+      for (const name of Object.keys(node.rawAttributes)) {
+        if (name.toLowerCase() === 'style') node.removeAttribute(name);
+      }
+    }
     for (let index = node.childNodes.length - 1; index >= 0; index -= 1) pending.push(node.childNodes[index]);
   }
 }

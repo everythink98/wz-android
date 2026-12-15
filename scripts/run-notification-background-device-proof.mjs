@@ -27,16 +27,13 @@ export function backgroundCycleReceipt(value, token, run) {
 export function backgroundJobRegistration(snapshot) {
   const jobs = ownedJobs(snapshot.jobs);
   if (jobs.length !== 1) throw new Error(`Expected one isolated WorkManager job, got ${jobs.length}`);
-  const block = snapshot.jobs
-    .slice(jobs[0].index)
-    .split(/^  JOB #/mu)
-    .slice(0, 2)
-    .join('  JOB #');
+  const { index, jobId, namespace } = jobs[0];
+  const block = snapshot.jobs.slice(index).split(/\n  JOB /u, 1)[0];
   const remaining = /Run time: earliest=\+([\da-z]+)/u.exec(block)?.[1];
   const delayMs = remaining && duration(remaining);
   if (!delayMs || delayMs < 14 * 60000 || delayMs > 15 * 60000)
     throw new Error('Registration did not create a fresh fifteen-minute job epoch');
-  return { ...snapshot, jobId: jobs[0][1], earliestEpochMs: snapshot.deviceEpochMs + delayMs };
+  return { ...snapshot, jobId, namespace, earliestEpochMs: snapshot.deviceEpochMs + delayMs };
 }
 
 export async function initializeBackgroundProofEpoch({ cleanup, snapshot }) {
@@ -59,7 +56,9 @@ function duration(text) {
   return total;
 }
 function ownedJobs(jobs) {
-  return [...jobs.matchAll(/^  JOB #u\d+a\d+\/(\d+):[^\r\n]*com\.wz\.reader\/androidx\.work/gmu)];
+  const header =
+    /^  JOB (?:#|(androidx\.work\.systemjobscheduler):)u\d+a\d+\/(\d+):[^\r\n]*com\.wz\.reader\/androidx\.work/gmu;
+  return [...jobs.matchAll(header)].map(({ index, 1: namespace, 2: jobId }) => ({ index, namespace, jobId }));
 }
 export function nativeCompletion(log, processId, cutoff, done) {
   if (
@@ -148,15 +147,15 @@ export function verifyJobHistory(snapshot, jobId, registration, native, done, na
     .split(/\r?\n/u)
     .flatMap((line) => {
       const match =
-        /^\s*-([\da-z]+)\s+(START|STOP)(?:-P)?:\s+#u\d+a\d+\/(\d+)\s+com\.wz\.reader\/androidx\.work\.impl\.background\.systemjob\.SystemJobService(?:\s+(.*))?$/u.exec(
+        /^\s*-([\da-z]+)\s+(START|STOP)(?:-P)?:\s+#u\d+a\d+\/(\d+)\s+(?:@([^@]+)@)?com\.wz\.reader\/androidx\.work\.impl\.background\.systemjob\.SystemJobService(?:\s+(.*))?$/u.exec(
           line
         );
-      if (!match || match[3] !== jobId) return [];
+      if (!match || match[3] !== jobId || match[4] !== registration.namespace) return [];
       const ago = duration(match[1]);
       return [
         {
           kind: match[2],
-          reason: match[4] ?? '',
+          reason: match[5] ?? '',
           earliest: snapshot.deviceEpochMs - ago,
           latest: snapshot.deviceEpochAfterMs - ago
         }
@@ -448,7 +447,10 @@ Natural observation reads receipts, PID and logs; JobScheduler is dumped only at
             for (let cycle = 1; cycle <= limits.cycles; cycle += 1) {
               if (Date.now() >= observationDeadline) throw new Error('Background observation deadline reached');
               if (!values.natural) {
-                adb('shell', 'cmd', 'jobscheduler', 'run', '-f', pkg, jobId);
+                const { namespace } = registration;
+                const runJob = () =>
+                  adb('shell', 'cmd', 'jobscheduler', 'run', '-f', ...(namespace ? ['-n', namespace] : []), pkg, jobId);
+                runJob();
                 if (values.cold && cycle === 1) {
                   await delay(2000);
                   const processId = pid();
@@ -464,12 +466,14 @@ Natural observation reads receipts, PID and logs; JobScheduler is dumped only at
                       /\bJob history:\s*\r?\n([\s\S]*?)\r?\nPending queue:/u.exec(binding.jobs)?.[1] ?? '';
                     const last = history
                       .split(/\r?\n/u)
-                      .filter((line) => line.includes(`/${jobId} ${pkg}/androidx.work.`))
+                      .filter((line) =>
+                        line.includes(`/${jobId} ${namespace ? `@${namespace}@` : ''}${pkg}/androidx.work.`)
+                      )
                       .at(-1);
                     if (
                       last?.includes('STOP:') &&
                       last.endsWith('cancelled while waiting for bind') &&
-                      ownedJobs(binding.jobs).some((job) => job[1] === jobId)
+                      ownedJobs(binding.jobs).some((job) => job.jobId === jobId && job.namespace === namespace)
                     ) {
                       timeline.push({
                         stage: 'forced-bind-retry',
@@ -478,7 +482,7 @@ Natural observation reads receipts, PID and logs; JobScheduler is dumped only at
                         utc: new Date().toISOString(),
                         reason: last.trim()
                       });
-                      adb('shell', 'cmd', 'jobscheduler', 'run', '-f', pkg, jobId);
+                      runJob();
                     }
                   }
                 }

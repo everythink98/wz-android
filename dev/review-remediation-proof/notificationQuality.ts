@@ -4,9 +4,9 @@ import type { ForumNotification, NotificationPage } from '@/domain/notifications
 import {
   defaultNotificationState,
   loadNotificationState,
-  notificationWorkerStore,
-  saveNotificationState
+  notificationWorkerStore
 } from '@/platform/notifications/notificationStore';
+import { saveNotificationState } from '../../tests/helpers/notificationState';
 import {
   notificationIdentifiersForIdentity,
   runNotificationBackgroundWorker

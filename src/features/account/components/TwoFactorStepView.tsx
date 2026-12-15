@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { Text, View } from 'react-native';
 import { Globe, Hash, Ticket, Timer } from 'lucide-react-native';
 import type {
   CustomLoginNotice,
@@ -10,57 +10,13 @@ import { AppButton } from '@/ui/controls/ButtonControls';
 import { MenuButton } from '@/ui/controls/ExpandableControls';
 import { AuthNoticeBox } from '@/ui/controls/FeedbackStates';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { createUiTypography, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
-import { LoginField, LoginFields, loginFormInsets, LoginVerificationOptions, toAuthNotice } from './LoginFormLayout';
+import { LoginField, LoginFields, LoginVerificationOptions, toAuthNotice } from './LoginFormLayout';
+import { createTwoFactorStepViewStyles } from '../loginStyles';
 
 const NODESEEK_TOTP_COUNTDOWN_SECONDS = 30;
 
 function nodeSeekCountdown(): number {
   return NODESEEK_TOTP_COUNTDOWN_SECONDS - (Math.floor(Date.now() / 1000) % NODESEEK_TOTP_COUNTDOWN_SECONDS);
-}
-
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const ui = createUiTypography(settings);
-  return StyleSheet.create({
-    container: {
-      alignSelf: 'center',
-      width: '100%',
-      maxWidth: loginFormInsets.maxWidth,
-      paddingHorizontal: loginFormInsets.horizontal,
-      paddingTop: 16,
-      paddingBottom: 28,
-      gap: 20
-    },
-    intro: {
-      gap: 4
-    },
-    heading: {
-      ...ui.weightedText('700', theme.ink, 23, 30)
-    },
-    description: ui.text(theme.muted, 14, 20),
-    methodBlock: {
-      gap: 8
-    },
-    fieldLabel: {
-      ...ui.weightedText('500', theme.ink, 13)
-    },
-    codeSection: { gap: 8 },
-    countdownText: {
-      ...ui.text(theme.muted, 13, 19),
-      fontVariant: ['tabular-nums']
-    },
-    primaryButton: {
-      minHeight: 52,
-      justifyContent: 'center',
-      width: '100%'
-    },
-    fallbackSection: {
-      gap: 6
-    },
-    fallbackHeading: {
-      ...ui.weightedText('500', theme.muted, 12)
-    }
-  });
 }
 
 type TwoFactorStepViewProps = {
@@ -86,7 +42,7 @@ export function TwoFactorStepView({
   onSubmit,
   onFallbackLegacy
 }: TwoFactorStepViewProps) {
-  const { styles } = useReaderThemeStyles(createStyles);
+  const { styles } = useReaderThemeStyles(createTwoFactorStepViewStyles);
   const [countdownSeconds, setCountdownSeconds] = useState(nodeSeekCountdown);
 
   useEffect(() => {

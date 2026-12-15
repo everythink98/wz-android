@@ -277,6 +277,15 @@ export function ContentSourcesPanel({
           const label = sourceCatalog[preference.source].label;
           const first = index === 0;
           const last = index === preferences.length - 1;
+          const activeDrag = () => {
+            'worklet';
+            const position = dragPosition.value;
+            return position?.phase === 'dragging' &&
+              position.originIndex === index &&
+              position.preferenceIdentity === preferenceIdentity
+              ? position
+              : null;
+          };
           const dragGestureConfig: PanGestureConfig = {
             enabled: draggingEnabled,
             activateAfterLongPress: DRAG_ACTIVATION_DELAY_MS,
@@ -303,13 +312,8 @@ export function ContentSourcesPanel({
             },
             onUpdate: ({ translationY }) => {
               'worklet';
-              const position = dragPosition.value;
-              if (
-                position?.phase !== 'dragging' ||
-                position.originIndex !== index ||
-                position.preferenceIdentity !== preferenceIdentity
-              )
-                return;
+              const position = activeDrag();
+              if (!position) return;
               const centers = rowCenters.value;
               if (!Number.isFinite(translationY) || centers.length !== preferenceCount) {
                 dragPosition.value = null;
@@ -329,13 +333,8 @@ export function ContentSourcesPanel({
             },
             onFinalize: (event) => {
               'worklet';
-              const position = dragPosition.value;
-              if (
-                position?.phase !== 'dragging' ||
-                position.originIndex !== index ||
-                position.preferenceIdentity !== preferenceIdentity
-              )
-                return;
+              const position = activeDrag();
+              if (!position) return;
               const { targetIndex } = position;
               const centers = rowCenters.value;
               const success =

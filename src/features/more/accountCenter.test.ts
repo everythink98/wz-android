@@ -1,36 +1,20 @@
 import {
+  createLoggedInSession,
   emptyCredentialSummaries,
   projectTestAccountSessions,
-  testAccountUser
+  testAccountUser,
+  createSiteSessionStates
 } from '../../../tests/helpers/accountSessions';
 import { describe, expect, it } from 'vitest';
-import { createSiteSessionStates } from '@/domain/session/siteSessionState';
 import { accountCenterSummary, createSiteAccountViews } from './accountCenter';
+import { testForumUser } from '../../../tests/helpers/topicFixtures';
 
 function allSitesLoggedIn() {
   return projectTestAccountSessions(
     createSiteSessionStates({
-      nodeseek: {
-        currentUser: testAccountUser('nodeseek'),
-        site: 'nodeseek',
-        status: 'logged-in',
-        cookieSummary: ['session'],
-        isVerifying: false
-      },
-      linuxdo: {
-        currentUser: testAccountUser('linuxdo'),
-        site: 'linuxdo',
-        status: 'logged-in',
-        cookieSummary: ['_t'],
-        isVerifying: false
-      },
-      yaohuo: {
-        currentUser: testAccountUser('yaohuo'),
-        site: 'yaohuo',
-        status: 'logged-in',
-        cookieSummary: ['ASP.NET_SessionId'],
-        isVerifying: false
-      }
+      nodeseek: createLoggedInSession('nodeseek', { cookieSummary: ['session'] }),
+      linuxdo: createLoggedInSession('linuxdo', { cookieSummary: ['_t'] }),
+      yaohuo: createLoggedInSession('yaohuo', { cookieSummary: ['ASP.NET_SessionId'] })
     })
   );
 }
@@ -38,18 +22,10 @@ function allSitesLoggedIn() {
 function nodeSeekProfile() {
   return projectTestAccountSessions(
     createSiteSessionStates({
-      nodeseek: {
-        site: 'nodeseek',
-        status: 'logged-in',
+      nodeseek: createLoggedInSession('nodeseek', {
         cookieSummary: ['session'],
-        isVerifying: false,
-        currentUser: {
-          source: 'nodeseek',
-          id: '7',
-          username: 'alice',
-          url: 'https://www.nodeseek.com/space/7'
-        }
-      }
+        currentUser: testForumUser('nodeseek', '7', 'alice')
+      })
     })
   );
 }
@@ -69,13 +45,7 @@ describe('account center view', () => {
     const sessions = projectTestAccountSessions(
       createSiteSessionStates({
         nodeseek: { site: 'nodeseek', status: 'expired', cookieSummary: [], isVerifying: false },
-        linuxdo: {
-          currentUser: testAccountUser('linuxdo'),
-          site: 'linuxdo',
-          status: 'logged-in',
-          cookieSummary: ['_t'],
-          isVerifying: false
-        },
+        linuxdo: createLoggedInSession('linuxdo', { cookieSummary: ['_t'] }),
         yaohuo: { site: 'yaohuo', status: 'verification-required', cookieSummary: [], isVerifying: false }
       })
     );
@@ -117,11 +87,7 @@ describe('account center view', () => {
   it('opens the identified linux.do account profile after login', () => {
     const sessions = projectTestAccountSessions(
       createSiteSessionStates({
-        linuxdo: {
-          site: 'linuxdo',
-          status: 'logged-in',
-          cookieSummary: [],
-          isVerifying: false,
+        linuxdo: createLoggedInSession('linuxdo', {
           currentUser: {
             source: 'linuxdo',
             id: 'alice',
@@ -129,7 +95,7 @@ describe('account center view', () => {
             displayName: 'Alice',
             url: ''
           }
-        }
+        })
       })
     );
 
@@ -191,13 +157,7 @@ describe('account center view', () => {
   it('derives account summary denominators from the enabled account capability subset', () => {
     const sessions = projectTestAccountSessions(
       createSiteSessionStates({
-        linuxdo: {
-          currentUser: testAccountUser('linuxdo'),
-          site: 'linuxdo',
-          status: 'logged-in',
-          cookieSummary: ['_t'],
-          isVerifying: false
-        }
+        linuxdo: createLoggedInSession('linuxdo', { cookieSummary: ['_t'] })
       })
     );
     const enabledViews = createSiteAccountViews(sessions, emptyCredentialSummaries()).filter((view) =>
@@ -210,13 +170,10 @@ describe('account center view', () => {
   it('uses the NodeSeek web user id only while the canonical session is logged in', () => {
     const loggedIn = projectTestAccountSessions(
       createSiteSessionStates({
-        nodeseek: {
+        nodeseek: createLoggedInSession('nodeseek', {
           currentUser: { ...testAccountUser('nodeseek'), id: '48872', username: '' },
-          site: 'nodeseek',
-          status: 'logged-in',
-          cookieSummary: ['session'],
-          isVerifying: false
-        }
+          cookieSummary: ['session']
+        })
       })
     );
     const expired = projectTestAccountSessions(

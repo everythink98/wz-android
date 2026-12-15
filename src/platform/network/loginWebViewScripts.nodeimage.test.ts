@@ -2,6 +2,7 @@
 // @vitest-environment-options {"url":"https://www.nodeseek.com/connect?target=NodeImage"}
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { nodeSeekNodeImageAuthScript } from './loginWebViewScripts';
+import { expectCalledOnce, expectNoCalls } from '../../../tests/unit/checks';
 
 const AUTH_NONCE = '00112233445566778899aabbccddeeff';
 const RETRY_NONCE = 'ffeeddccbbaa99887766554433221100';
@@ -88,8 +89,7 @@ describe('NodeImage auth WebView script on NodeSeek Connect', () => {
     document.dispatchEvent(start);
     window.dispatchEvent(start);
     await vi.advanceTimersByTimeAsync(1_000);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(postMessage).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ fetchMock, postMessage });
 
     response.reject(new Error('cAuth unavailable'));
     await vi.advanceTimersByTimeAsync(0);
@@ -216,8 +216,7 @@ describe('NodeImage auth WebView script on NodeSeek Connect', () => {
     window.eval(nodeSeekNodeImageAuthScript(AUTH_NONCE));
     await Promise.resolve();
 
-    expect(fetchMock).not.toHaveBeenCalled();
-    expect(postMessage).not.toHaveBeenCalled();
+    expectNoCalls({ fetchMock, postMessage });
   });
 
   it('keeps phase state lexical and never writes browser storage', async () => {

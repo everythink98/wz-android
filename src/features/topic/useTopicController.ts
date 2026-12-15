@@ -29,6 +29,7 @@ import { isCanceledRequest } from '@/platform/network/errors';
 import { RequestCanceledError } from '@/platform/network/request';
 import {
   firstReplyData,
+  createReplyPageProjection,
   mergedReplyPages,
   nextReplyPage,
   previousReplyPage,
@@ -882,7 +883,8 @@ export function useTopicController({
   const replyData = replyAccessDenied
     ? undefined
     : (repliesQuery.data as InfiniteData<ReplyPage, ReplyPageParam> | undefined);
-  const topicReplies = useMemo(() => mergedReplyPages(replyData), [replyData]);
+  const [projectReplyPages] = useState(createReplyPageProjection);
+  const topicReplies = useMemo(() => projectReplyPages(replyData), [replyData, projectReplyPages]);
   const firstReplyPage = replyData?.pages[0];
   const replyPreviousCursor = firstReplyPage ? previousReplyPage(firstReplyPage, replyData?.pages) : undefined;
   const lastReplyPage = replyData?.pages.at(-1);

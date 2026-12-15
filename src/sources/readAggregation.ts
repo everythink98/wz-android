@@ -120,3 +120,9 @@ export function unavailableSourceRead(source: Source) {
     })
   );
 }
+
+const useSyncRequire = typeof require === 'function' && !(typeof process !== 'undefined' && process.env?.VITEST);
+
+export function lazyModule<T>(sync: () => unknown, asyncLoad: () => Promise<T>): () => Promise<T> {
+  return useSyncRequire ? () => Promise.resolve(sync() as T) : asyncLoad;
+}

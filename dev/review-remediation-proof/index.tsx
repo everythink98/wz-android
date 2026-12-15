@@ -32,7 +32,8 @@ import { linuxDoNotificationAdapter } from '@/sources/discourseNotifications';
 import { getLinuxDoUserTopics } from '@/sources/linuxdo/account';
 import { nodeSeekNotificationAdapter } from '@/sources/nodeseek/notifications';
 import { embeddedTopics } from '@/sources/nodeseek/feedParser';
-import { parseYaohuoListHtml } from '@/sources/yaohuo/feedParser';
+import { parseYaohuoListHtml } from '../../tests/helpers/yaohuoHtml';
+import { saveNotificationState } from '../../tests/helpers/notificationState';
 import { mergeTopics } from '@/domain/forum/feed';
 import { accessRequirementLevelValue } from '@/domain/forum/presentation';
 import { createForumTextIndex, isRecord, parseForumContentHtml, parseHtml } from '@/domain/forum/html';
@@ -50,7 +51,6 @@ import {
   defaultNotificationState,
   NOTIFICATION_STORAGE_KEY,
   loadNotificationState,
-  saveNotificationState,
   recordNotificationSnapshot,
   notificationWorkerStore,
   resetNotificationSourceIdentity
@@ -149,6 +149,7 @@ function BrowserProbe({
       style={{ height: 180 }}
       originWhitelist={['*']}
       androidNavigationAllowedOrigins={onMainFrameStart ? PROOF_BROWSER_ALLOWED_ORIGINS : undefined}
+      androidBlockAllMainFrameNavigations={Boolean(onMainFrameStart)}
       source={{
         html:
           html ||
@@ -320,24 +321,28 @@ async function execute(token: string, mount: (node: ReactNode) => void, status: 
           'Challenge reported readable content'
         );
       });
-      await run(`webview-${source}-whitespace-title-only-challenge`, async () => {
-        const messages: BrowserResult[] = [];
-        // NBSP survives document.title's ASCII whitespace normalization; no other challenge signal is present.
-        mount(
-          <BrowserProbe
-            source={source}
-            body=""
-            html="<html><head><title>&nbsp;Just a moment...&nbsp;</title></head><body>controlled challenge</body></html>"
-            observe={(value) => messages.push(value)}
-          />
-        );
-        await until(() => messages.length > 0, 'Whitespace challenge bridge did not respond');
-        await delay(600);
-        check(
-          messages.length === 1 && messages[0].challenge && !(messages[0].html || messages[0].body),
-          'Whitespace-only challenge was returned as readable content'
-        );
-      });
+      // NBSP survives document.title normalization. linux.do also requires a matching body signal.
+      for (const body of source === 'linuxdo' ? ['controlled challenge', 'challenge'] : ['controlled challenge']) {
+        const sample = body === 'challenge' ? 'whitespace-title-and-body' : 'whitespace-title-only';
+        await run(`webview-${source}-${sample}`, async () => {
+          const messages: BrowserResult[] = [];
+          mount(
+            <BrowserProbe
+              source={source}
+              body=""
+              html={`<html><head><title>&nbsp;Just a moment...&nbsp;</title></head><body>${body}</body></html>`}
+              observe={(value) => messages.push(value)}
+            />
+          );
+          await until(() => messages.length > 0, 'Whitespace challenge bridge did not respond');
+          await delay(600);
+          check(messages.length === 1 && !messages[0].error, 'Invalid whitespace challenge response');
+          const [result] = messages;
+          if (source === 'linuxdo' && body !== 'challenge')
+            check(!result.challenge && result.body?.includes(body), 'Title alone hid readable linux.do content');
+          else check(result.challenge && !(result.html || result.body), 'Challenge reported readable content');
+        });
+      }
     }
     for (const [kind, opening, closing] of [
       ['details', '<details open><summary>Title</summary>', '</details>'],

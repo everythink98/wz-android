@@ -9,6 +9,7 @@ import {
   nodeImageAuthPayloadScript,
   nodeImageSessionScript
 } from './loginWebViewScripts';
+import { expectNoCalls } from '../../../tests/unit/checks';
 
 const NODEIMAGE_AUTH_NONCE = '00112233445566778899aabbccddeeff';
 const NODEIMAGE_AUTH_PAYLOAD = {
@@ -153,13 +154,7 @@ describe('NodeSeek login document hints', () => {
     Object.defineProperty(frameWindow, 'ReactNativeWebView', { value: { postMessage: frameMessage } });
     Reflect.get(frameWindow, 'eval')(probe.script);
     await Promise.resolve();
-    expect(frameMessage).not.toHaveBeenCalled();
-    expect(readCookie).not.toHaveBeenCalled();
-    expect(writeCookie).not.toHaveBeenCalled();
-    expect(writeStorage).not.toHaveBeenCalled();
-    expect(xhr).not.toHaveBeenCalled();
-    expect(submit).not.toHaveBeenCalled();
-    expect(probe.fetch).not.toHaveBeenCalled();
+    expectNoCalls({ frameMessage, readCookie, writeCookie, writeStorage, xhr, submit, fetch: probe.fetch });
     expect(probe.messages()).toHaveLength(1);
   });
 
@@ -193,8 +188,7 @@ describe('NodeSeek login document hints', () => {
       page.document.body.appendChild(page.document.createElement('div'));
       await Promise.resolve();
 
-      expect(querySpy).not.toHaveBeenCalled();
-      expect(postMessage).not.toHaveBeenCalled();
+      expectNoCalls({ querySpy, postMessage });
 
       vi.advanceTimersByTime(120);
       expect(postMessage).toHaveBeenCalledTimes(1);
@@ -329,10 +323,7 @@ describe('linux.do current-document session initialization', () => {
     expect(session.messages().at(-1)).toMatchObject({ status: 'logged-in', hasSessionInitialization: true });
     expect(session.open).toHaveBeenCalledExactlyOnceWith('POST', '/dynamic-endpoint', true);
     expect(session.send).toHaveBeenCalledExactlyOnceWith('visitor_id=PRIVATE_FINGERPRINT');
-    expect(session.fetch).not.toHaveBeenCalled();
-    expect(readCookie).not.toHaveBeenCalled();
-    expect(writeCookie).not.toHaveBeenCalled();
-    expect(writeStorage).not.toHaveBeenCalled();
+    expectNoCalls({ fetch: session.fetch, readCookie, writeCookie, writeStorage });
     expect(JSON.stringify(session.messages())).not.toContain('PRIVATE_FINGERPRINT');
   });
 
@@ -410,8 +401,7 @@ describe('linux.do current-document session initialization', () => {
     session.fetch.mockResolvedValueOnce(new Response(null, { status: 200 }));
     await session.page.fetch(request);
     expect(session.initialized()).toBe(false);
-    expect(clone).not.toHaveBeenCalled();
-    expect(text).not.toHaveBeenCalled();
+    expectNoCalls({ clone, text });
     expect(request.bodyUsed).toBe(false);
   });
 
@@ -652,8 +642,7 @@ describe('linux.do login WebView probe script', () => {
       probe.page.document.body.appendChild(probe.page.document.createElement('div'));
       await Promise.resolve();
 
-      expect(querySpy).not.toHaveBeenCalled();
-      expect(probe.postMessage).not.toHaveBeenCalled();
+      expectNoCalls({ querySpy, postMessage: probe.postMessage });
 
       vi.advanceTimersByTime(120);
       expect(probe.postMessage).toHaveBeenCalledTimes(1);
@@ -1092,7 +1081,7 @@ describe('NodeImage API key WebView probe script', () => {
   });
 
   it.each([{ success: false }, { error: 'denied' }, {}])(
-    'requires business confirmation before reading a key',
+    'requires business confirmation before reading a key (%j)',
     async (body) => {
       const fetchMock = vi.fn(async () => Response.json(body));
       const post = await singlePost(runNodeImageProbe('verified', fetchMock));
@@ -1174,8 +1163,7 @@ describe('NodeImage API key WebView probe script', () => {
     window.eval(nodeImageAuthPayloadScript(NODEIMAGE_AUTH_NONCE, NODEIMAGE_AUTH_PAYLOAD));
     await Promise.resolve();
 
-    expect(fetchMock).not.toHaveBeenCalled();
-    expect(postMessage).not.toHaveBeenCalled();
+    expectNoCalls({ fetchMock, postMessage });
   });
 
   it('does not report a verify result after same-document navigation', async () => {

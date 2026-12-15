@@ -38,10 +38,10 @@ import {
   NOTIFICATION_STORAGE_KEY,
   recordNotificationSnapshot,
   resetNotificationSourceIdentity,
-  saveNotificationState,
   setGlobalNotificationIntent,
   setSourceNotificationIntent
 } from '@/platform/notifications/notificationStore';
+import { saveNotificationState } from '../helpers/notificationState';
 import { notificationWorkerSystem } from '@/platform/notifications/notificationSystem';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { linuxDoNotificationAdapter } from '@/sources/discourseNotifications';
@@ -52,6 +52,8 @@ import {
 import type { ChatDeliveryState } from '@/domain/notifications/chatDelivery';
 import type { ForumNotification, NotificationPage } from '@/domain/notifications/models';
 import type { Fetcher } from '@/platform/network/request';
+import { informationNotification, completeNotificationPage } from '../helpers/notificationFixtures';
+import { expectCalledOnce, expectNoCalls } from '../unit/checks';
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -135,8 +137,7 @@ it('skips inbox requests when the Android message channel is disabled for an oth
   native.getChannel.mockResolvedValueOnce({ importance: 2 });
   const fetcher = vi.fn<Fetcher>();
   expect(await runChatDelivery(fetcher)).toMatchObject({ status: 'success', delivered: 0, failedSources: 0 });
-  expect(fetcher).not.toHaveBeenCalled();
-  expect(native.present).not.toHaveBeenCalled();
+  expectNoCalls({ fetcher, present: native.present });
 });
 
 it.each(['old', 'deleted'] as const)(
@@ -1777,16 +1778,13 @@ it.each(['chat times out', 'account switches', 'reserve already reached'] as con
       initial.globalEnabled = true;
       initial.sources[source] = { ...initial.sources[source], identityKey, intentEnabled: true, baselineReady: true };
       await saveNotificationState(initial);
-      const ordinary: ForumNotification = {
+      const ordinary: ForumNotification = informationNotification({
         source,
         id: '1',
-        kind: 'reply',
         actor: { name: 'bob' },
         title: 'Reply',
-        createdAt: null,
-        unread: true,
-        target: { type: 'information' }
-      };
+        unread: true
+      });
       const pageStarted = Promise.withResolvers<void>();
       const pendingPage = Promise.withResolvers<void>();
       const chatStarted = Promise.withResolvers<void>();
@@ -1804,7 +1802,7 @@ it.each(['chat times out', 'account switches', 'reserve already reached'] as con
           listPage: async () => {
             pageStarted.resolve();
             if (scenario === 'reserve already reached') await pendingPage.promise;
-            return { items: [ordinary], hasMore: false, cursor: null, quality: 'complete' };
+            return completeNotificationPage([ordinary]);
           }
         },
         chat: {
@@ -1826,13 +1824,11 @@ it.each(['chat times out', 'account switches', 'reserve already reached'] as con
       await vi.advanceTimersByTimeAsync(50_000);
       if (scenario === 'account switches') {
         expect(await round).toMatchObject({ status: 'success', delivered: 0 });
-        expect(record).not.toHaveBeenCalled();
-        expect(native.present).not.toHaveBeenCalled();
+        expectNoCalls({ record, present: native.present });
         expect(await loadNotificationState()).toEqual(beforeDelivery);
       } else {
         expect(await round).toMatchObject({ status: 'success', delivered: 1 });
-        expect(native.present).toHaveBeenCalledTimes(1);
-        expect(record).toHaveBeenCalledTimes(1);
+        expectCalledOnce({ present: native.present, record });
         expect(record.mock.calls[0]?.[3].chat?.directory).toBeUndefined();
         const committed = (await loadNotificationState()).sources[source];
         expect(committed.chat).toBeUndefined();
@@ -1847,16 +1843,8 @@ it.each(['chat times out', 'account switches', 'reserve already reached'] as con
 );
 
 describe('notification delivery settlement', () => {
-  const item = (id: string): ForumNotification => ({
-    source: 'nodeseek',
-    id,
-    kind: 'reply',
-    actor: { name: '甲' },
-    title: '回复',
-    createdAt: null,
-    unread: true,
-    target: { type: 'information' }
-  });
+  const item = (id: string): ForumNotification =>
+    informationNotification({ source: 'nodeseek', id, actor: { name: '甲' }, title: '回复', unread: true });
   async function delivery(pages: NotificationPage[], baselineReady = false) {
     const state = defaultNotificationState();
     state.globalEnabled = true;
@@ -1902,7 +1890,7 @@ describe('notification delivery settlement', () => {
         deliveredIds: []
       });
       expect((await loadNotificationState()).sources.nodeseek.lastSuccessAt).toBeUndefined();
-      pages[0] = { items: [item('old')], cursor: null, hasMore: false, quality: 'complete' };
+      pages[0] = completeNotificationPage([item('old')]);
       await worker.run();
       expect(worker.presentDigest).not.toHaveBeenCalled();
       pages[0].items.push(item('new'));
@@ -1914,7 +1902,7 @@ describe('notification delivery settlement', () => {
   it('rejects the entire source scan if a later page is partial', async () => {
     const worker = await delivery(
       [
-        { items: [item('a')], cursor: '1', hasMore: true, quality: 'complete' },
+        completeNotificationPage([item('a')], '1'),
         { items: [item('b')], cursor: null, hasMore: false, quality: 'partial' }
       ],
       true
@@ -1955,8 +1943,7 @@ describe('notification delivery settlement', () => {
 
     expect(await worker.run()).toMatchObject({ failedSources: 1, delivered: 0 });
     expect(await loadNotificationState()).toEqual(previous);
-    expect(native.write).not.toHaveBeenCalled();
-    expect(worker.presentDigest).not.toHaveBeenCalled();
+    expectNoCalls({ write: native.write, presentDigest: worker.presentDigest });
 
     pages[0].quality = 'complete';
     expect(await worker.run()).toMatchObject({ failedSources: 0, delivered: 0 });
@@ -1987,10 +1974,7 @@ describe('notification delivery settlement', () => {
 
   it('deduplicates overlapping pages before computing the digest and delivered count', async () => {
     const worker = await delivery(
-      [
-        { items: [item('a')], cursor: '1', hasMore: true, quality: 'complete' },
-        { items: [item('a'), item('b')], cursor: null, hasMore: false, quality: 'complete' }
-      ],
+      [completeNotificationPage([item('a')], '1'), completeNotificationPage([item('a'), item('b')])],
       true
     );
     expect(await worker.run()).toMatchObject({ delivered: 2 });
@@ -2001,8 +1985,14 @@ describe('notification delivery settlement', () => {
   it('keeps the raw scan budget when every row repeats an earlier identity', async () => {
     const worker = await delivery(
       [
-        { items: Array.from({ length: 30 }, () => item('a')), cursor: '1', hasMore: true, quality: 'complete' },
-        { items: Array.from({ length: 30 }, () => item('a')), cursor: '2', hasMore: true, quality: 'complete' }
+        completeNotificationPage(
+          Array.from({ length: 30 }, () => item('a')),
+          '1'
+        ),
+        completeNotificationPage(
+          Array.from({ length: 30 }, () => item('a')),
+          '2'
+        )
       ],
       true
     );
@@ -2011,7 +2001,7 @@ describe('notification delivery settlement', () => {
   });
 
   it('accepts a legitimate empty page as a complete initial baseline', async () => {
-    const worker = await delivery([{ items: [], cursor: null, hasMore: false, quality: 'complete' }]);
+    const worker = await delivery([completeNotificationPage()]);
     expect(await worker.run()).toMatchObject({ failedSources: 0 });
     expect((await loadNotificationState()).sources.nodeseek.baselineReady).toBe(true);
   });
@@ -2027,12 +2017,7 @@ describe('notification delivery settlement', () => {
       await saveNotificationState(state);
       const entered = Promise.withResolvers<void>();
       const release = Promise.withResolvers<NotificationPage>();
-      const page = (id: string): NotificationPage => ({
-        items: [item(id)],
-        cursor: null,
-        hasMore: false,
-        quality: 'complete'
-      });
+      const page = (id: string): NotificationPage => completeNotificationPage([item(id)]);
       const run = (listPage: () => Promise<NotificationPage>) =>
         runNotificationBackgroundWorker({
           sources: ['nodeseek'],
@@ -2112,7 +2097,7 @@ describe('notification delivery settlement', () => {
         network: {
           restoreProxy: async () => undefined,
           probeAccess: async () => ({ identityKey, userId: '7' }),
-          listPage: async () => ({ quality: 'complete', cursor: null, hasMore: false, items: [item('new')] })
+          listPage: async () => completeNotificationPage([item('new')])
         },
         store: notificationWorkerStore,
         system: notificationWorkerSystem
@@ -2156,16 +2141,16 @@ describe('notification delivery settlement', () => {
           probeAccess: async () => ({ identityKey, userId: '7' }),
           listPage: async () => ({
             quality: 'complete' as const,
-            items: Array.from({ length: scanned }, (_, index) => ({
-              source: 'nodeseek' as const,
-              id: String(index),
-              kind: 'reply' as const,
-              actor: { name: '甲' },
-              title: '回复',
-              createdAt: null,
-              unread,
-              target: { type: 'information' as const }
-            })),
+            items: Array.from({ length: scanned }, (_, index) =>
+              informationNotification({
+                source: 'nodeseek' as const,
+                id: String(index),
+                kind: 'reply' as const,
+                actor: { name: '甲' },
+                title: '回复',
+                unread
+              })
+            ),
             cursor: scanned === 60 ? 'next' : null,
             hasMore: scanned === 60
           })
@@ -2259,23 +2244,16 @@ describe('notification delivery settlement', () => {
       network: {
         restoreProxy: async () => undefined,
         probeAccess: async () => ({ identityKey, userId: stage }),
-        listPage: async () => ({
-          quality: 'complete' as const,
-          items: [
-            {
+        listPage: async () =>
+          completeNotificationPage([
+            informationNotification({
               source: 'nodeseek',
               id: 'new',
-              kind: 'reply',
               actor: { name: '甲' },
               title: '新回复',
-              createdAt: null,
-              unread: true,
-              target: { type: 'information' }
-            }
-          ],
-          cursor: null,
-          hasMore: false
-        })
+              unread: true
+            })
+          ])
       },
       store: notificationWorkerStore,
       system: notificationWorkerSystem

@@ -120,6 +120,10 @@ private val unavailable = DiagnosticPreviousExit("noop", mapOf("state" to "unava
 
 @RequiresApi(30)
 private object ProcessExitsApi30 {
+  private val processSessionPattern = Regex("process-[a-f0-9]{32}")
+  private val buildIdPattern = Regex("[a-f0-9]{32}")
+  private val failureExitReasons = setOf("crash", "native-crash", "anr")
+
   @DoNotInline
   fun register(application: Application, summary: ByteArray) {
     application.getSystemService(ActivityManager::class.java).setProcessStateSummary(summary)
@@ -135,9 +139,9 @@ private object ProcessExitsApi30 {
     }
     val id = prior.optString("processSessionId")
     val build = prior.optString("buildId")
-    if (pid <= 0 || start <= 0 || !id.matches(Regex("process-[a-f0-9]{32}")) ||
-      !build.matches(Regex("[a-f0-9]{32}"))
-    ) return unavailable
+    if (pid <= 0 || start <= 0 || !processSessionPattern.matches(id) || !buildIdPattern.matches(build)) {
+      return unavailable
+    }
     val candidates = application.getSystemService(ActivityManager::class.java)
       .getHistoricalProcessExitReasons(application.packageName, pid, 0)
       .filter {
@@ -165,7 +169,7 @@ private object ProcessExitsApi30 {
       ApplicationExitInfo.REASON_SIGNALED -> "signal"
       else -> "other"
     }
-    val outcome = if (reason in setOf("crash", "native-crash", "anr")) "failure" else "success"
+    val outcome = if (reason in failureExitReasons) "failure" else "success"
     return DiagnosticPreviousExit(outcome, mapOf(
       "state" to "available", "exitReason" to reason, "exitTimeMs" to exit.timestamp,
       "exitReasonCode" to exit.reason, "exitStatus" to exit.status, "pssKb" to exit.pss,

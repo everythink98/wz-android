@@ -1,7 +1,7 @@
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, fireEvent, render, renderHook, waitFor } from '@testing-library/react-native';
-import { actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
+import { actStart, actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { Profiler, startTransition, Suspense, useLayoutEffect, useState } from 'react';
 import { Button, Text } from 'react-native';
@@ -23,6 +23,7 @@ import { useNetworkProxyRuntime } from '@/platform/network/useNetworkProxyRuntim
 import type { NetworkProxyState } from '@/platform/network/networkProxy';
 import type { NodeSeekAttendanceBoard } from '@/domain/forum/accountData';
 import { prepareRequestToSend } from '@/platform/network/request';
+import { expectCalledOnce, expectNoCalls } from '../checks';
 
 const mockLoadProxy = jest.fn<() => Promise<NetworkProxyState>>();
 jest.mock('@/platform/network/networkProxy', () => ({
@@ -167,20 +168,13 @@ describe('NodeSeek account check-in controller', () => {
       });
       expect(readAttendance).toHaveBeenCalledTimes(1);
       await fireEvent.press(view.getByRole('button', { name: /discard account render/i }));
-      await act(async () => {
-        response.resolve(attendanceBoard(true));
-        await Promise.all([first, repeated]);
-      });
+      await actResolveAndWait(response, () => Promise.all([first, repeated]), attendanceBoard(true));
       expect(committed?.state).toMatchObject({ kind: 'signed', record: { memberId: '7' } });
       await act(async () => committed!.checkIn(true));
-      expect(readAttendance).toHaveBeenCalledTimes(1);
-      expect(ensureWritableSession).toHaveBeenCalledTimes(1);
+      expectCalledOnce({ readAttendance, ensureWritableSession });
       expect(onConfirmed).not.toHaveBeenCalled();
     } finally {
-      await act(async () => {
-        response.resolve(attendanceBoard(true));
-        await Promise.all([first, repeated]);
-      });
+      await actResolveAndWait(response, () => Promise.all([first, repeated]), attendanceBoard(true));
       await view.unmount();
     }
     expect(mockRunNodeSeekAction).not.toHaveBeenCalled();
@@ -208,19 +202,13 @@ describe('NodeSeek account check-in controller', () => {
         fetcher: (input, init) => proxy.result.current.networkProxyFetcher(String(input), init),
         current: () => validateWritableSessionTicket(ticket, snapshot)
       });
-      let pending!: Promise<void>;
-      await act(async () => {
-        pending = hook.result.current.checkIn();
-      });
+      const { pending } = await actStart(() => hook.result.current.checkIn());
       await waitFor(() => expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1));
       if (change === 'identity') snapshot.identityKey = 'nodeseek:bob';
       if (change === 'epoch') snapshot.sessionEpoch++;
       if (change === 'source-disabled') snapshot.sourceEnabled = false;
       if (change === 'auth-surface') snapshot.authSurfaceOpen = true;
-      await act(async () => {
-        loaded.resolve({ enabled: false, activeId: null, profiles: [] });
-        await pending;
-      });
+      await actResolveAndWait(loaded, () => pending, { enabled: false, activeId: null, profiles: [] });
       expect(baseFetcher).toHaveBeenCalledTimes(change === 'unchanged' ? 1 : 0);
       if (change !== 'unchanged') expect(notify).not.toHaveBeenCalled();
     }
@@ -251,12 +239,9 @@ describe('NodeSeek account check-in controller', () => {
       await Promise.resolve();
     });
     expect(ensureWritableSession).toHaveBeenCalledTimes(1);
-    expect(readAttendance).not.toHaveBeenCalled();
-    expect(mockRunNodeSeekAction).not.toHaveBeenCalled();
+    expectNoCalls({ readAttendance, mockRunNodeSeekAction });
     expect(hook.result.current.busy).toBe(true);
-    await act(async () => {
-      session.resolve(ticket);
-    });
+    await act(async () => session.resolve(ticket));
     await waitFor(() => expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1));
     await act(async () => {
       firstTransport.resolve({ success: true });
@@ -331,8 +316,7 @@ describe('NodeSeek account check-in controller', () => {
     expect(hook.result.current.state.kind).toBe('signed');
     expect(notify).toHaveBeenCalledWith('今日已签到，获得 7 鸡腿');
     expect(readAttendance).toHaveBeenCalledTimes(3);
-    expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1);
-    expect(ensureWritableSession).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ mockRunNodeSeekAction, ensureWritableSession });
   });
 
   it.each([true, false])('confirms a temporarily invisible record using GET only (success=%s)', async (success) => {
@@ -393,10 +377,7 @@ describe('NodeSeek account check-in controller', () => {
       readAttendance
     };
     const { hook, notify } = await renderController(options);
-    let pending!: Promise<void>;
-    await act(async () => {
-      pending = hook.result.current.checkIn();
-    });
+    const { pending } = await actStart(() => hook.result.current.checkIn());
     expect(readAttendance).toHaveBeenCalledTimes(2);
     expect(hook.result.current.busy).toBe(true);
     await act(async () => {
@@ -434,8 +415,7 @@ describe('NodeSeek account check-in controller', () => {
       await hook.result.current.checkIn(false);
     });
     expect(hook.result.current.state).toEqual({ kind: 'confirmed-pending' });
-    expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1);
-    expect(ensureWritableSession).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ mockRunNodeSeekAction, ensureWritableSession });
     expect(readAttendance).toHaveBeenCalledTimes(4);
   });
 
@@ -466,12 +446,10 @@ describe('NodeSeek account check-in controller', () => {
     });
 
     expect(hook.result.current.state.kind).toBe(signed ? 'signed' : 'result-unknown');
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ fetcher, mockRunNodeSeekAction });
     expect(readAttendance).toHaveBeenCalledTimes(signed ? 2 : 4);
     expect(ensureWritableSession).toHaveBeenCalledTimes(1);
-    expect(onConfirmed).not.toHaveBeenCalled();
-    expect(onSessionExpired).not.toHaveBeenCalled();
+    expectNoCalls({ onConfirmed, onSessionExpired });
   });
 
   it('does not treat a response without explicit success as a confirmed reward', async () => {
@@ -501,9 +479,7 @@ describe('NodeSeek account check-in controller', () => {
     await act(async () => hook.result.current.observeBoard(board, { ...ticket }));
     await act(async () => hook.result.current.observeBoard(attendanceBoard(signed), { ...ticket }));
 
-    expect(onCommit).not.toHaveBeenCalled();
-    expect(readAttendance).not.toHaveBeenCalled();
-    expect(mockRunNodeSeekAction).not.toHaveBeenCalled();
+    expectNoCalls({ onCommit, readAttendance, mockRunNodeSeekAction });
   });
 
   it.each(['gain', 'day', 'record-id', 'created-at', 'order'] as const)(
@@ -578,9 +554,7 @@ describe('NodeSeek account check-in controller', () => {
     });
 
     expect(hook.result.current.state).toEqual({ kind: 'idle' });
-    expect(mockRunNodeSeekAction).not.toHaveBeenCalled();
-    expect(ensureWritableSession).not.toHaveBeenCalled();
-    expect(readAttendance).not.toHaveBeenCalled();
+    expectNoCalls({ mockRunNodeSeekAction, ensureWritableSession, readAttendance });
   });
 
   it('keeps an unknown result locked on an observed unsigned board and unlocks only for a signed record', async () => {
@@ -634,8 +608,7 @@ describe('NodeSeek account check-in controller', () => {
 
     await checkIn(hook);
 
-    expect(mockRunNodeSeekAction).not.toHaveBeenCalled();
-    expect(notify).not.toHaveBeenCalled();
+    expectNoCalls({ mockRunNodeSeekAction, notify });
     expect(hook.result.current.state).toEqual({ kind: 'idle' });
   });
 
@@ -810,8 +783,7 @@ describe('NodeSeek account check-in controller', () => {
     const next = { ...ticket, sessionEpoch: ticket.sessionEpoch + 1 };
     const { hook, readAttendance } = await renderController({ ensureWritableSession: async () => next });
     await act(async () => hook.result.current.checkIn());
-    expect(readAttendance).not.toHaveBeenCalled();
-    expect(mockRunNodeSeekAction).not.toHaveBeenCalled();
+    expectNoCalls({ readAttendance, mockRunNodeSeekAction });
     expect(hook.result.current.busy).toBe(false);
   });
 
@@ -834,10 +806,7 @@ describe('NodeSeek account check-in controller', () => {
         .mockResolvedValueOnce(attendanceBoardForUser('8', true))
     };
     const { hook, notify } = await renderController(options);
-    let first!: Promise<void>;
-    await act(async () => {
-      first = hook.result.current.checkIn();
-    });
+    const { pending: first } = await actStart(() => hook.result.current.checkIn());
     await waitFor(() => expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1));
     activeTicket = nextTicket;
     options.currentSessionTicket = nextTicket;
@@ -885,10 +854,7 @@ describe('NodeSeek account check-in controller', () => {
       second = hook.result.current.checkIn(true);
     });
     await waitFor(() => expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1));
-    await act(async () => {
-      firstSession.resolve(ticket);
-      await first;
-    });
+    await actResolveAndWait(firstSession, () => first, ticket);
     expect(hook.result.current.busy).toBe(true);
     await act(async () => {
       await hook.result.current.checkIn(false);
@@ -911,9 +877,7 @@ describe('NodeSeek account check-in controller', () => {
 
     await checkIn(hook);
 
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(mockRunNodeSeekAction).toHaveBeenCalledTimes(1);
-    expect(onSessionExpired).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ fetcher, mockRunNodeSeekAction, onSessionExpired });
     expect(onSessionExpired).toHaveBeenCalledWith('nodeseek', ticket.sessionEpoch);
   });
 

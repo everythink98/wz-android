@@ -105,6 +105,8 @@ function renderRawMarkdown(node: JSONContent) {
   return String(node.attrs?.raw || '');
 }
 
+const expressionTokenSearch = /:[A-Za-z0-9][A-Za-z0-9_+-]{0,99}:/g;
+
 const ForumExpressionNode = TiptapNode.create<Record<string, never>, ExpressionStorage>({
   name: 'forumExpression',
   inline: true,
@@ -153,7 +155,12 @@ const ForumExpressionNode = TiptapNode.create<Record<string, never>, ExpressionS
   markdownTokenizer: {
     name: 'forumExpression',
     level: 'inline',
-    start: (source) => source.search(/:[A-Za-z0-9][A-Za-z0-9_+-]{0,99}:/),
+    start(source) {
+      const colon = source.indexOf(':');
+      if (colon < 0 || source.indexOf(':', colon + 1) < 0) return -1;
+      expressionTokenSearch.lastIndex = colon;
+      return expressionTokenSearch.exec(source)?.index ?? -1;
+    },
     tokenize(source) {
       const match = source.match(/^:[A-Za-z0-9][A-Za-z0-9_+-]{0,99}:/);
       return match ? { type: 'forumExpression', raw: match[0] } : undefined;
@@ -371,52 +378,96 @@ const NodeSeekStardustNode = TiptapNode.create({
 type PrivateBlock = { kind: string; raw: string };
 
 const pairedPrivateBlocks = [
-  [/^\[poll(?=[\s=\]])[^\]\n]*\](?![(\[])[\s\S]*?\[\/poll\]/i, 'linuxdo-poll'],
-  [/^\[details(?=[\s=\]])[^\]\n]*\](?![(\[])[\s\S]*?\[\/details\]/i, 'details'],
-  [/^\[spoiler(?=[\s=\]])[^\]\n]*\](?![(\[])[\s\S]*?\[\/spoiler\]/i, 'spoiler'],
-  [/^\[math[\s\S]*?\[\/math\]/i, 'formula'],
-  [/^\[wrap=[\s\S]*?\[\/wrap\]/i, 'scrolling']
+  [/^\[poll(?=[\s=\]])[^\]\n]*\](?![(\[])/i, 'poll', 'linuxdo-poll'],
+  [/^\[details(?=[\s=\]])[^\]\n]*\](?![(\[])/i, 'details', 'details'],
+  [/^\[spoiler(?=[\s=\]])[^\]\n]*\](?![(\[])/i, 'spoiler', 'spoiler'],
+  [/^\[math/i, 'math', 'formula'],
+  [/^\[wrap=/i, 'wrap', 'scrolling']
 ] as const;
 
-function privateBlockFromStart(source: string): PrivateBlock | null {
-  // Marked passes the entire remaining draft to each block tokenizer.
-  if (!/^[[$:<`]/.test(source)) return null;
-  for (const [pattern, kind] of pairedPrivateBlocks) {
-    const match = pattern.exec(source);
-    if (match) return { kind, raw: match[0] };
+function indexPrivateClosings(source: string) {
+  const paired = new Map<string, number[]>();
+  const lines = new Map<string, number[]>();
+  const lengths = new Set<number>();
+  for (const match of source.matchAll(/\[\/([a-z][\w-]*)\]/gi)) {
+    const tag = match[1]!.toLowerCase();
+    const start = match.index;
+    const end = start + match[0].length;
+    if (pairedPrivateBlocks.some(([, name]) => name === tag)) {
+      if (!paired.has(tag)) paired.set(tag, []);
+      paired.get(tag)!.push(start);
+    }
+    if (end < source.length && source[end] !== '\n') continue;
+    if (!lines.has(tag)) lines.set(tag, []);
+    lines.get(tag)!.push(start);
+    lengths.add(tag.length);
   }
-  if (source.startsWith('$$')) {
+  return { source, paired, lines, lengths: [...lengths].sort((a, b) => b - a) };
+}
+
+const closingsByTokens = new WeakMap<object, ReturnType<typeof indexPrivateClosings>>();
+
+function privateClosings(source: string, tokens?: object) {
+  const cached = tokens && closingsByTokens.get(tokens);
+  // A nested blockquote can continue with a different input and the same token list.
+  if (cached && cached.source.slice(-source.length) === source) return cached;
+  const index = indexPrivateClosings(source);
+  if (tokens) closingsByTokens.set(tokens, index);
+  return index;
+}
+
+function nextClosing(starts: number[] | undefined, from: number) {
+  if (!starts) return;
+  let low = 0;
+  let high = starts.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (starts[mid]! < from) low = mid + 1;
+    else high = mid;
+  }
+  return starts[low];
+}
+
+function privateBlockFromStart(source: string, tokens?: object): PrivateBlock | null {
+  const first = source[0];
+  if (first === '[') {
+    if (!/^\[[a-z]/i.test(source)) return null;
+    const index = privateClosings(source, tokens);
+    const offset = index.source.length - source.length;
+    for (const [pattern, tag, kind] of pairedPrivateBlocks) {
+      const match = pattern.exec(source);
+      if (!match) continue;
+      const close = nextClosing(index.paired.get(tag), offset + match[0].length);
+      if (close !== undefined) return { kind, raw: source.slice(0, close - offset + tag.length + 3) };
+    }
+    const toc = /^\[toc\]/i.exec(source);
+    if (toc) return { kind: 'toc', raw: toc[0] };
+    const opening = /^\[([a-z][\w-]*)(?![\w-])[^\]\n]*\]/i.exec(source);
+    if (!opening) return null;
+    // Prefer the longest matching name, then its first close after the opening.
+    const name = opening[1]!.toLowerCase();
+    for (const length of index.lengths) {
+      if (length > name.length) continue;
+      const close = nextClosing(index.lines.get(name.slice(0, length)), offset + opening[0].length);
+      if (close !== undefined) return { kind: 'private-block', raw: source.slice(0, close - offset + length + 3) };
+    }
+    const unknownSingle = /^\[(?!date=)[a-z][^\]\n]*\](?=\n|$)/i.exec(source);
+    return unknownSingle ? { kind: 'private-block', raw: unknownSingle[0] } : null;
+  }
+  if (first === '$' && source.startsWith('$$')) {
     const closeAt = source.indexOf('$$', 2);
     if (closeAt >= 0) return { kind: 'formula', raw: source.slice(0, closeAt + 2) };
-  }
-  if (source.startsWith(':::')) {
+  } else if (first === ':' && source.startsWith(':::')) {
     const lineEnd = source.indexOf('\n');
     const closeAt = source.indexOf('\n:::', lineEnd < 0 ? 3 : lineEnd);
     if (closeAt >= 0) return { kind: 'private-block', raw: source.slice(0, closeAt + 4) };
+  } else if (first === '`') {
+    const fenced = /^```(mermaid|chart|graphviz)\b[^\n]*\n[\s\S]*?\n```(?=\n|$)/i.exec(source);
+    if (fenced) return { kind: fenced[1]!.toLowerCase(), raw: fenced[0] };
+  } else if (first === '<') {
+    const toc = /^<!-- toc -->/i.exec(source);
+    if (toc) return { kind: 'toc', raw: toc[0] };
   }
-  const fenced = source.match(/^```(mermaid|chart|graphviz)\b[^\n]*\n[\s\S]*?\n```(?=\n|$)/i);
-  if (fenced) return { kind: fenced[1]!.toLowerCase(), raw: fenced[0] };
-  const toc = source.match(/^(?:\[toc\]|<!-- toc -->)/i);
-  if (toc) return { kind: 'toc', raw: toc[0] };
-  const opening = source.match(/^\[([a-z][\w-]*)(?![\w-])[^\]\n]*\]/i);
-  if (!opening) return null;
-  // Prefer the longest matching name, then the first such close. Retrying the
-  // whole draft for every shorter prefix made long Markdown links quadratic.
-  const name = opening[1]!.toLowerCase();
-  const closing = /\[\/([a-z][\w-]*)\](?=\n|$)/gi;
-  closing.lastIndex = opening[0].length;
-  let longest = 0;
-  let end = 0;
-  for (let match = closing.exec(source); match; match = closing.exec(source)) {
-    const tag = match[1]!;
-    if (tag.length <= longest || !name.startsWith(tag.toLowerCase())) continue;
-    longest = tag.length;
-    end = closing.lastIndex;
-    if (longest === name.length) break;
-  }
-  if (end) return { kind: 'private-block', raw: source.slice(0, end) };
-  const unknownSingle = source.match(/^\[(?!date=)[a-z][^\]\n]*\](?=\n|$)/i);
-  if (unknownSingle) return { kind: 'private-block', raw: unknownSingle[0] };
   return null;
 }
 
@@ -524,8 +575,8 @@ const ForumPrivateBlockNode = TiptapNode.create({
     name: 'forumPrivateBlock',
     level: 'block',
     start: privateBlockStart,
-    tokenize(source) {
-      const block = privateBlockFromStart(source);
+    tokenize(source, tokens) {
+      const block = privateBlockFromStart(source, tokens);
       return block ? { type: 'forumPrivateBlock', raw: block.raw, kind: block.kind } : undefined;
     }
   },
@@ -640,7 +691,7 @@ const LinuxDoFootnoteDefinitionNode = TiptapNode.create({
   markdownTokenizer: {
     name: 'linuxdoFootnoteDefinition',
     level: 'block',
-    start: markdownBlockStart(/^\[\^[^\]\n]+\]:/m),
+    start: markdownBlockStart(/^\[\^[^\]\n]+\]:/m, '[^'),
     tokenize(source) {
       const first = source.match(/^\[\^([^\]\n]+)\]:[^\n]*(?:\n|$)/);
       if (!first) return undefined;
@@ -746,17 +797,27 @@ const ComposerTaskList = TaskList.extend({
   markdownTokenizer: listTokenizer(TaskList.config.markdownTokenizer, /^\s*[-+*]\s+\[[ xX]\]\s/)
 });
 
+const gfmTableSeparatorLine = /^[ \t|:]*-[ \t|:-]*$/;
+
+function hasGfmTableDelimiter(source: string, requireHeaderPipe: boolean) {
+  const firstBreak = source.indexOf('\n');
+  if (firstBreak < 0) return false;
+  if (requireHeaderPipe) {
+    const pipe = source.indexOf('|');
+    if (pipe < 0 || pipe > firstBreak) return false;
+  }
+  const nextBreak = source.indexOf('\n', firstBreak + 1);
+  const sep = source.slice(firstBreak + 1, nextBreak < 0 ? source.length : nextBreak);
+  return sep.includes('|') && gfmTableSeparatorLine.test(sep);
+}
+
 function tableTokenizer(tokenizer: MarkdownTokenizer | undefined): MarkdownTokenizer | undefined {
   if (!tokenizer || typeof tokenizer.start !== 'function') return tokenizer;
-  const start = tokenizer.start;
   return {
     ...tokenizer,
-    start(source) {
-      // GFM's table-start check reads exactly the header and delimiter rows.
-      const firstBreak = source.indexOf('\n');
-      if (firstBreak < 0) return -1;
-      const nextBreak = source.indexOf('\n', firstBreak + 1);
-      return start(nextBreak < 0 ? source : source.slice(0, nextBreak));
+    start: (source) => (hasGfmTableDelimiter(source, true) ? 0 : -1),
+    tokenize(source, tokens, lexer) {
+      if (hasGfmTableDelimiter(source, false)) return tokenizer.tokenize(source, tokens, lexer);
     }
   };
 }
@@ -984,7 +1045,7 @@ const SOURCE_POLL_PREFIX_LOOKAROUND = Math.max(...SOURCE_POLL_PREFIXES.map((pref
 
 function sourcePollProtection(source: string): SourcePollProtection {
   const local = nodeSeekPendingPollTokenRanges(source);
-  const ranges = [...local, ...nodeSeekRemotePollMarkerRanges(source)];
+  const ranges = [...local, ...nodeSeekRemotePollMarkerRanges(source)].sort((a, b) => a.from - b.from);
   let from = source.indexOf(SOURCE_POLL_PREFIXES[0]);
   let index = 0;
   while (from >= 0) {
@@ -1006,16 +1067,15 @@ export function createSourcePollProtectionField(getMarkdown: (document: EditorSt
       const document = transaction.newDoc;
       if (current.requiresFullScan) return sourcePollProtection(getMarkdown(document));
       const changedLines: SourcePollRange[] = [];
+      let rangeIndex = 0;
       transaction.changes.iterChangedRanges((fromA, toA, fromB, toB) => {
         const nearby = document.sliceString(
           Math.max(0, fromB - SOURCE_POLL_PREFIX_LOOKAROUND),
           Math.min(document.length, toB + SOURCE_POLL_PREFIX_LOOKAROUND)
         );
-        if (
-          !current.ranges.some((range) => fromA <= range.to && toA >= range.from) &&
-          !SOURCE_POLL_PREFIXES.some((prefix) => nearby.includes(prefix))
-        )
-          return;
+        while (rangeIndex < current.ranges.length && current.ranges[rangeIndex]!.to < fromA) rangeIndex++;
+        const range = current.ranges[rangeIndex];
+        if ((!range || range.from > toA) && !SOURCE_POLL_PREFIXES.some((prefix) => nearby.includes(prefix))) return;
         const from = document.lineAt(fromB).from;
         const to = document.lineAt(toB).to;
         const previous = changedLines.at(-1);
@@ -1023,16 +1083,20 @@ export function createSourcePollProtectionField(getMarkdown: (document: EditorSt
         else changedLines.push({ from, to });
       });
       const ranges: SourcePollRange[] = [];
+      let lineIndex = 0;
       for (const range of current.ranges) {
         const from = transaction.changes.mapPos(range.from, 1);
         const to = transaction.changes.mapPos(range.to, -1);
-        if (from < to && !changedLines.some((line) => from <= line.to && to >= line.from)) ranges.push({ from, to });
+        while (lineIndex < changedLines.length && changedLines[lineIndex]!.to < from) lineIndex++;
+        if (from < to && (lineIndex === changedLines.length || changedLines[lineIndex]!.from > to))
+          ranges.push({ from, to });
       }
       for (const line of changedLines) {
         const next = sourcePollProtection(document.sliceString(line.from, line.to));
         if (next.requiresFullScan) return sourcePollProtection(getMarkdown(document));
         for (const range of next.ranges) ranges.push({ from: line.from + range.from, to: line.from + range.to });
       }
+      if (changedLines.length) ranges.sort((a, b) => a.from - b.from);
       return { ranges, requiresFullScan: false };
     }
   });

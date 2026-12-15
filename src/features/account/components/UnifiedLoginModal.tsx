@@ -1,6 +1,6 @@
 import { useAndroidModalKeyboard } from '@/ui/controls/useAndroidModalKeyboard';
 import { useCallback, useContext, useEffect, useRef, useState, type RefObject } from 'react';
-import { Keyboard, KeyboardAvoidingView, Modal, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Keyboard, Modal, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaInsetsContext, SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
 import { LINUXDO_URL } from '@/domain/forum/sourceUrls';
@@ -17,13 +17,6 @@ import { AppButton } from '@/ui/controls/ButtonControls';
 import { AuthNoticeBox, LoadingState } from '@/ui/controls/FeedbackStates';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import {
-  createUiFontSizer,
-  fontFamilyValue,
-  textSizeStyle,
-  type ReaderStyleSettings,
-  type ReaderTheme
-} from '@/ui/theme/tokens';
 import type { useAccountCredentialController } from '../useAccountCredentialController';
 import { useWebViewDocumentMount } from './useWebViewDocumentMount';
 import type { CustomLoginController, LoginWebViewDocument } from '../useCustomLoginController';
@@ -36,6 +29,7 @@ import { LoginFormHeader } from './LoginFormLayout';
 import { TwoFactorStepView } from './TwoFactorStepView';
 import { hiddenBrowserStyles } from '../accountHostStyles';
 import { useLoginFormProbe } from './useLoginFormProbe';
+import { createUnifiedLoginModalStyles } from '../loginStyles';
 
 const accessChallengeActions = {
   check: { subtitle: '验证后仅核对登录结果，不会重复提交。', actionLabel: '验证后核对登录' },
@@ -53,59 +47,29 @@ function isLinuxDoDocumentUrl(url: string) {
   return url === LINUXDO_URL || url.startsWith(`${LINUXDO_URL}/`);
 }
 
+function headerSubtitleBase(state: CustomLoginState, sessionSummary: string): string {
+  if (state.phase === 'two_factor' || (state.phase === 'clean_submit_stage2' && state.submitKind === 'two-factor'))
+    return '';
+  if (state.phase === 'github_oauth') return '应用内 GitHub 授权 · 支持切后台确认 2FA';
+  if (state.phase === 'browser_otp_wait') return '系统浏览器授权（支持 GitHub / Passkey）';
+  if (state.phase === 'browser_otp_prepare' || state.phase === 'browser_otp_redeem') return '正在确认浏览器授权';
+  if (state.phase === 'legacy_webview')
+    return state.legacyReason === 'nodeseek-email-signin' ? '完成邮箱登录验证' : '原站网页登录';
+  if (state.phase === 'session_init' || state.phase === 'verifying') return '正在确认登录状态';
+  return sessionSummary.trim();
+}
+
 function buildHeaderSubtitle(state: CustomLoginState, sessionSummary: string, proxyEnabled: boolean): string {
-  let base = sessionSummary.trim();
-  if (state.phase === 'two_factor' || (state.phase === 'clean_submit_stage2' && state.submitKind === 'two-factor')) {
-    base = '';
-  } else if (state.phase === 'github_oauth') {
-    base = '应用内 GitHub 授权 · 支持切后台确认 2FA';
-  } else if (state.phase === 'browser_otp_wait') {
-    base = '系统浏览器授权（支持 GitHub / Passkey）';
-  } else if (state.phase === 'browser_otp_prepare' || state.phase === 'browser_otp_redeem') {
-    base = '正在确认浏览器授权';
-  } else if (state.phase === 'legacy_webview') {
-    base = state.legacyReason === 'nodeseek-email-signin' ? '完成邮箱登录验证' : '原站网页登录';
-  } else if (state.phase === 'session_init' || state.phase === 'verifying') {
-    base = '正在确认登录状态';
-  }
+  const base = headerSubtitleBase(state, sessionSummary);
   if (!proxyEnabled) return base;
   return base ? `${base} · 已启用代理` : '已启用代理';
 }
 
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const fontFamily = fontFamilyValue(settings.uiFontFamily);
-  const fontSize = createUiFontSizer(settings);
-  return StyleSheet.create({
-    modalSurface: {
-      flex: 1,
-      backgroundColor: theme.surface
-    },
-    flex: {
-      flex: 1
-    },
-    scrollContent: {
-      flexGrow: 1
-    },
-    centerContent: {
-      flex: 1,
-      justifyContent: 'center',
-      alignItems: 'center',
-      paddingHorizontal: 20,
-      gap: 12
-    },
-    centerNoticeWrap: {
-      width: '100%',
-      maxWidth: 480
-    },
-    confirmationAction: { minHeight: 48, justifyContent: 'center' },
-    resumeAction: { minHeight: 48, justifyContent: 'center', marginHorizontal: 16 },
-    verificationHint: {
-      textAlign: 'center',
-      color: theme.muted,
-      fontFamily,
-      ...textSizeStyle(fontSize(12), fontSize(18))
-    }
-  });
+function dismissAnd(action: () => void) {
+  return () => {
+    Keyboard.dismiss();
+    action();
+  };
 }
 
 function WebViewMountTracker({ onMount, generation }: { onMount: () => () => void; generation: string }) {
@@ -134,7 +98,7 @@ export function UnifiedLoginModal({
   activeDocumentRef,
   sessionSummary = ''
 }: UnifiedLoginModalProps) {
-  const { styles, theme } = useReaderThemeStyles(createStyles);
+  const { styles, theme } = useReaderThemeStyles(createUnifiedLoginModalStyles);
   const safeAreaInsets = useContext(SafeAreaInsetsContext);
 
   const legacyWebViewRef = useRef<WebView | null>(null);
@@ -250,6 +214,7 @@ export function UnifiedLoginModal({
     webView.injectJavaScript(`window.__WZ_LINUXDO_LOGIN_PROBE_ID__ = ${probeId};\n${LINUXDO_WEBVIEW_PROBE_SCRIPT}`);
   };
 
+  const userAgent = verificationBrowser?.userAgent || undefined;
   const title = SITE_TITLES[state.site];
   const resumeBrowserOtp = state.phase === 'session_init' && state.resumeOtp === true;
   const interactiveChallenge = state.phase === 'session_init' && (state.challengeVisible === true || resumeBrowserOtp);
@@ -257,6 +222,15 @@ export function UnifiedLoginModal({
   const shouldMountLegacyOrGitHub = fallbackState !== null && !controller.webViewBlockMessage;
   const legacyLoading =
     shouldMountLegacyOrGitHub && (legacyLoadState?.key === legacyWebViewKey ? legacyLoadState.loading : true);
+  const failLegacyDocument = (message: string) => {
+    if (!legacyDocumentIsCurrent()) return;
+    setLegacyLoadState({ key: legacyWebViewKey, loading: false });
+    retireLegacyLoginForm();
+    setWebViewError(message);
+  };
+  const failSessionInit = (message: string) => {
+    if (sessionInitDocumentIsCurrent()) controller.onSessionInitError(message, state.attemptId || '');
+  };
   const scrollBody = (() => {
     if (state.phase === 'confirmation_pending')
       return (
@@ -287,14 +261,8 @@ export function UnifiedLoginModal({
             submitting={state.phase === 'clean_submit_stage2'}
             onCodeChange={controller.onTwoFactorCodeChange}
             onSelectMethod={controller.onSelectTwoFactorMethod}
-            onSubmit={() => {
-              Keyboard.dismiss();
-              controller.onSubmitTwoFactor();
-            }}
-            onFallbackLegacy={() => {
-              Keyboard.dismiss();
-              controller.onOpenLegacyWebView();
-            }}
+            onSubmit={dismissAnd(controller.onSubmitTwoFactor)}
+            onFallbackLegacy={dismissAnd(controller.onOpenLegacyWebView)}
           />
         );
       }
@@ -302,7 +270,7 @@ export function UnifiedLoginModal({
 
     return (
       <CustomLoginFormView
-        userAgent={verificationBrowser?.userAgent || undefined}
+        userAgent={userAgent}
         state={state}
         form={controller}
         onInlineCaptchaMount={trackDocument('stage1', controller.inlineCaptchaNonce)}
@@ -392,7 +360,7 @@ export function UnifiedLoginModal({
                   generation={legacyWebViewKey}
                 />
                 <WebView
-                  userAgent={verificationBrowser?.userAgent || undefined}
+                  userAgent={userAgent}
                   key={legacyWebViewKey}
                   ref={bindLegacyWebView}
                   testID="login-webview"
@@ -456,18 +424,10 @@ export function UnifiedLoginModal({
                       return;
                     controller.onLegacyWebViewMessage(event, fallbackState.attemptId, probeSequence.current);
                   }}
-                  onError={(event) => {
-                    if (!legacyDocumentIsCurrent()) return;
-                    setLegacyLoadState({ key: legacyWebViewKey, loading: false });
-                    retireLegacyLoginForm();
-                    setWebViewError(`登录页面加载失败：${event.nativeEvent.description || '请检查网络后重试。'}`);
-                  }}
-                  onRenderProcessGone={() => {
-                    if (!legacyDocumentIsCurrent()) return;
-                    setLegacyLoadState({ key: legacyWebViewKey, loading: false });
-                    retireLegacyLoginForm();
-                    setWebViewError('登录页面已停止，请点击刷新重试。');
-                  }}
+                  onError={(event) =>
+                    failLegacyDocument(`登录页面加载失败：${event.nativeEvent.description || '请检查网络后重试。'}`)
+                  }
+                  onRenderProcessGone={() => failLegacyDocument('登录页面已停止，请点击刷新重试。')}
                   style={styles.modalSurface}
                   renderError={() => <View style={styles.modalSurface} />}
                 />
@@ -517,17 +477,13 @@ export function UnifiedLoginModal({
                     <LoadingState text="正在准备登录环境…" />
                   )}
                 </View>
-              ) : Platform.OS === 'android' ? (
-                scrollForm
               ) : (
-                <KeyboardAvoidingView behavior="height" style={styles.flex}>
-                  {scrollForm}
-                </KeyboardAvoidingView>
+                scrollForm
               )}
             </View>
             {captchaPopup && captchaAttempt ? (
               <LoginCaptchaSheet
-                userAgent={verificationBrowser?.userAgent || undefined}
+                userAgent={userAgent}
                 key={captchaAttempt}
                 site={captchaPopup.site}
                 provider={captchaPopup.provider}
@@ -547,7 +503,7 @@ export function UnifiedLoginModal({
 
         {controller.stage2Request ? (
           <CleanAuthSubmitWebView
-            userAgent={verificationBrowser?.userAgent || undefined}
+            userAgent={userAgent}
             key={`stage2:${controller.stage2Request.site}:${controller.stage2Request.attemptId}`}
             request={controller.stage2Request}
             canSubmit={controller.claimStage2Submission}
@@ -584,7 +540,7 @@ export function UnifiedLoginModal({
             ) : null}
             <WebViewMountTracker onMount={trackDocument('sessionInit', sessionInitKey)} generation={sessionInitKey} />
             <WebView
-              userAgent={verificationBrowser?.userAgent || undefined}
+              userAgent={userAgent}
               key={sessionInitKey}
               ref={bindSessionInitWebView}
               testID="linuxdo-session-init-webview"
@@ -623,17 +579,10 @@ export function UnifiedLoginModal({
                 if (sessionInitDocumentIsCurrent())
                   controller.onSessionInitMessage(event, state.attemptId || '', probeSequence.current);
               }}
-              onError={(event) => {
-                if (!sessionInitDocumentIsCurrent()) return;
-                controller.onSessionInitError(
-                  `主站会话初始化失败：${event.nativeEvent.description || '请检查网络后重试。'}`,
-                  state.attemptId || ''
-                );
-              }}
-              onRenderProcessGone={() => {
-                if (!sessionInitDocumentIsCurrent()) return;
-                controller.onSessionInitError('主站会话初始化页面已停止，请重试。', state.attemptId || '');
-              }}
+              onError={(event) =>
+                failSessionInit(`主站会话初始化失败：${event.nativeEvent.description || '请检查网络后重试。'}`)
+              }
+              onRenderProcessGone={() => failSessionInit('主站会话初始化页面已停止，请重试。')}
               style={interactiveChallenge ? styles.modalSurface : hiddenBrowserStyles.webView}
               containerStyle={interactiveChallenge ? styles.modalSurface : hiddenBrowserStyles.webView}
               renderError={() => <View style={styles.modalSurface} />}

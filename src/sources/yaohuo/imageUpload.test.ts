@@ -36,14 +36,14 @@ describe('妖火图床回执', () => {
   });
 
   it.each([{ name: 'mp4' }, { uri: '   ' }])(
-    'rejects a video with missing extension or URI before opening the transport',
+    'rejects a video with missing extension or URI before opening the transport (%j)',
     (values) => {
       expect(() => normalizeYaohuoVideoAsset({ ...file, ...values })).toThrow();
     }
   );
 
   it.each([{ success: false }, { ok: false }])(
-    'recognizes an explicit rejection from the media bed even when the response includes a URL',
+    'recognizes an explicit rejection from the media bed even when the response includes a URL (%j)',
     async (result) => {
       const fetcher = vi.fn(async (url: string) =>
         mockUploadReceipt(Response.json({ ...result, msg: '容量不足', data: photo }), url)
@@ -57,7 +57,7 @@ describe('妖火图床回执', () => {
   );
 
   it.each([{ code: 403 }, { code: 503 }, { success: false, ok: true }])(
-    'leaves a code alone or conflicting success flags unconfirmed after upload',
+    'leaves a code alone or conflicting success flags unconfirmed after upload (%j)',
     async (result) => {
       const fetcher = async (url: string) => mockUploadReceipt(Response.json({ ...result, msg: '服务异常' }), url);
       const error = await uploadYaohuoReplyImage({ file: image, bed: 'backup', fetcher }).catch(
@@ -68,15 +68,17 @@ describe('妖火图床回执', () => {
     }
   );
 
-  it.each([photo, { code: 200, data: { url: photo } }, { data: [photo] }, { url: photo }])(
-    'accepts supported media addresses from the website uploader',
-    async (body) => {
-      const fetcher = vi.fn(async (url: string) =>
-        mockUploadReceipt(typeof body === 'string' ? new Response(body) : Response.json(body), url)
-      );
-      await expect(uploadYaohuoReplyImage({ file: image, bed: 'backup', fetcher })).resolves.toBe(photo);
-    }
-  );
+  it.each([
+    ['direct', photo],
+    ['nested', { code: 200, data: { url: photo } }],
+    ['array', { data: [photo] }],
+    ['url', { url: photo }]
+  ] as const)('accepts %s media addresses from the website uploader', async (_shape, body) => {
+    const fetcher = vi.fn(async (url: string) =>
+      mockUploadReceipt(typeof body === 'string' ? new Response(body) : Response.json(body), url)
+    );
+    await expect(uploadYaohuoReplyImage({ file: image, bed: 'backup', fetcher })).resolves.toBe(photo);
+  });
   it.each(['unsupported', 'timeout', 'network'])(
     'switches before sending the image when the primary probe is %s',
     async (failure) => {
@@ -154,11 +156,11 @@ describe('妖火图床回执', () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
   it.each([
-    ['', { data: direct }, 200],
-    ['https://elsewhere.invalid/uploadmt', { data: direct }, 200],
-    ['https://tc.qdqqd.com/uploadmt', { data: { url: direct } }, 200],
-    ['https://tc.qdqqd.com/uploadmt', { data: direct }, 403]
-  ])('rejects an unconfirmed backup receipt without starting another upload', async (url, body, status) => {
+    ['missing URL', '', { data: direct }, 200],
+    ['foreign URL', 'https://elsewhere.invalid/uploadmt', { data: direct }, 200],
+    ['nested URL', 'https://tc.qdqqd.com/uploadmt', { data: { url: direct } }, 200],
+    ['server denial', 'https://tc.qdqqd.com/uploadmt', { data: direct }, 403]
+  ] as const)('rejects a backup receipt (%s) without starting another upload', async (_reason, url, body, status) => {
     const receipt = Response.json(body, { status });
     Object.defineProperty(receipt, 'url', { value: url });
     const fetcher = vi.fn(async () => receipt);

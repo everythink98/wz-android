@@ -217,4 +217,14 @@ class SvgRendererPolicyTest {
     assertTrue(fixture.contains("<filter"))
     assertEquals(PosterDimensions(1080, 608), computeSvgPosterDimensions(1080, fixture))
   }
+
+  @Test
+  fun streamingSaxValidationPreservesEdgeCasesAndRejectsTrailingCorruption() {
+    val nested = "<svg xmlns='http://www.w3.org/2000/svg' width='' viewBox='0,0 16 9'>" +
+      "<g><rect width='1' height='1'/></g>".repeat(50) + "</svg>"
+    assertEquals(SvgDocumentDimensions(16.0, 9.0), svgDocumentDimensions(nested))
+    assertThrows(Exception::class.java) { validateSvgDocument("<!-- only comment -->") }
+    assertThrows(Exception::class.java) { validateSvgDocument("<svg width='10' height='10'><g></svg>") }
+    assertThrows(Exception::class.java) { validateSvgDocument("<svg><g/></svg><extra/>") }
+  }
 }

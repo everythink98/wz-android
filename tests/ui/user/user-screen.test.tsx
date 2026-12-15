@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { act, fireEvent, render, within } from '../render';
+import { pressLabels, act, fireEvent, render, within } from '../render';
 import React from 'react';
 import { FlatList, StyleSheet, type FlatListProps } from 'react-native';
 import type { Topic, UserProfile, UserReference } from '@/domain/forum/models';
@@ -7,13 +7,11 @@ import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { UserScreen } from '@/features/user/UserScreen';
 import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
 import { getV2exUserReplies } from '@/sources/v2ex/account';
+import { expectLabels, expectNoLabels, expectTexts } from '../checks';
+import { createTestTopic } from '../../helpers/topicFixtures';
 
 const mockListRender = jest.fn<(props: Pick<FlatListProps<unknown>, 'data' | 'ListHeaderComponent'>) => void>();
 let mockListOffset = 0;
-jest.mock('lucide-react-native', () => {
-  const Icon = () => null;
-  return { ChevronDown: Icon, ChevronLeft: Icon, ExternalLink: Icon, RefreshCw: Icon, Star: Icon };
-});
 jest.mock('@/ui/avatar/Avatar', () => require('../avatarSourceFixture'));
 jest.mock('@/ui/topic/TopicCard', () => {
   const ReactModule = require('react') as typeof React;
@@ -39,15 +37,11 @@ jest.mock('@/ui/topic/TopicCard', () => {
 
 const readerData = createEmptyReaderData();
 const topicStateIndex = createTopicListItemStateIndex(readerData);
-const topic: Topic = {
-  source: 'linuxdo',
-  id: 'topic-1',
+const topic: Topic = createTestTopic('linuxdo', 'topic-1', {
   title: '用户主题',
-  author: 'alice',
-  url: 'https://linux.do/t/topic-1',
   createdAt: '2026-07-14T00:00:00.000Z',
   replyCount: 2
-};
+});
 const profile: UserProfile = {
   source: 'linuxdo',
   id: 'alice',
@@ -254,8 +248,7 @@ describe('User screen behavior', () => {
   it('refreshes in the toolbar while retaining the selected activity and loaded content', async () => {
     const onRefresh = jest.fn<() => void>();
     const view = await render(userScreen({ onRefresh }));
-    await fireEvent.press(view.getByLabelText('回复'));
-    await fireEvent.press(view.getByLabelText('刷新'));
+    await pressLabels(view, '回复', '刷新');
     expect(onRefresh).toHaveBeenCalledTimes(1);
 
     await view.rerender(userScreen({ busy: true, onRefresh }));
@@ -278,8 +271,7 @@ describe('User screen behavior', () => {
     expect(view.getByText('回复摘要')).toBeTruthy();
     expect(view.queryByText('用户主题')).toBeNull();
 
-    await fireEvent.press(view.getByLabelText('主题'));
-    await fireEvent.press(view.getByLabelText('刷新'));
+    await pressLabels(view, '主题', '刷新');
     expect(onRefresh).toHaveBeenCalledTimes(1);
     await view.rerender(userScreen({ initialTab: 'replies', busy: true, onRefresh }));
     expect(view.getByText('用户主题')).toBeTruthy();
@@ -395,8 +387,7 @@ describe('User screen behavior', () => {
     );
 
     expect(view.getByText('xy')).toBeTruthy();
-    expect(view.queryByLabelText('关注')).toBeNull();
-    expect(view.queryByLabelText('已关注')).toBeNull();
+    expectNoLabels(view, '关注', '已关注');
     expect(view.queryByText('原站主页')).toBeNull();
     expect(view.getAllByLabelText('原站')).toHaveLength(1);
     expect(view.getByRole('status').props.accessibilityState.busy).toBe(true);
@@ -448,8 +439,7 @@ describe('User screen behavior', () => {
     );
 
     expect(view.getByTestId('user-screen-loaded')).toBeTruthy();
-    expect(view.getByText('Alice')).toBeTruthy();
-    expect(view.getByText('用户主题')).toBeTruthy();
+    expectTexts(view, 'Alice', '用户主题');
     expect(view.getByTestId('user-topic-first')).toBeTruthy();
     await fireEvent.press(view.getByLabelText('加载更多主题'));
     expect(onLoadMoreActivity.mock.calls).toEqual([['topics']]);
@@ -461,8 +451,7 @@ describe('User screen behavior', () => {
     expect(onOpenOriginal).toHaveBeenCalledWith(profile.url);
 
     await fireEvent.press(view.getByLabelText('回复'));
-    expect(view.getByText('回复所在主题')).toBeTruthy();
-    expect(view.getByText('回复摘要')).toBeTruthy();
+    expectTexts(view, '回复所在主题', '回复摘要');
     expect(view.getByRole('button', { name: /^回复所在主题.*回复摘要.*alice · #2 · 刚刚/ })).toBeTruthy();
     await fireEvent.press(view.getByText('回复所在主题'));
     expect(onOpenTopic).toHaveBeenCalledWith({
@@ -558,8 +547,7 @@ describe('User screen behavior', () => {
       const view = await render(
         userScreen({ profile: { ...profile, source, topicCount: 0, replyCount: 0, postCount: 0 } })
       );
-      expect(view.getByLabelText('主题 0')).toBeTruthy();
-      expect(view.getByLabelText('回复 0')).toBeTruthy();
+      expectLabels(view, '主题 0', '回复 0');
       expect(Boolean(view.queryByLabelText('发言 0'))).toBe(source === 'linuxdo' || source === 'yaohuo');
     }
   );
@@ -576,8 +564,7 @@ describe('User screen behavior', () => {
         }
       })
     );
-    expect(view.getByText('alice')).toBeTruthy();
-    expect(view.getByText('linux.do')).toBeTruthy();
+    expectTexts(view, 'alice', 'linux.do');
     expect(within(view.getByTestId('user-profile-header')).queryByText('linux.do · alice')).toBeNull();
     expect(view.queryByLabelText(/^主题 \d/)).toBeNull();
     expect(view.queryByLabelText(/^回复 \d/)).toBeNull();
@@ -586,8 +573,7 @@ describe('User screen behavior', () => {
   it('retains loaded content and restores the refresh action after a failed refresh', async () => {
     const view = await render(userScreen({ busy: true }));
     await view.rerender(userScreen({ error: { kind: 'ordinary', message: '暂时无法刷新，请稍后重试。' } }));
-    expect(view.getByText('用户主题')).toBeTruthy();
-    expect(view.getByText('暂时无法刷新，请稍后重试。')).toBeTruthy();
+    expectTexts(view, '用户主题', '暂时无法刷新，请稍后重试。');
     expect(view.getByLabelText('刷新').props.accessibilityState).toMatchObject({ busy: false, disabled: false });
     expect(view.queryByRole('status')).toBeNull();
   });
@@ -620,8 +606,7 @@ describe('User screen behavior', () => {
     await act(async () => {
       fireEvent.press(view.getByText('回复'));
     });
-    expect(view.getByText('danbai · 11 月 26 日')).toBeTruthy();
-    expect(view.getByText('V2EX 实测主题')).toBeTruthy();
+    expectTexts(view, 'danbai · 11 月 26 日', 'V2EX 实测主题');
     expect(view.queryByText(/回复了 qmjcxm/)).toBeNull();
   });
 });

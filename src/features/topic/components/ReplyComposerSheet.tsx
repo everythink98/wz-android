@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type Ref } from 'react';
 import * as Clipboard from 'expo-clipboard';
-import { Pressable, ScrollView, StyleSheet, Text, ToastAndroid, View } from 'react-native';
+import { Pressable, ScrollView, Text, ToastAndroid, View } from 'react-native';
 import { CheckSquare, Square, X } from 'lucide-react-native';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
 import type { TopicStyles } from '../styles';
 import type { ReplyComposerIntent } from '../useTopicSessionController';
 import type { DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
-import { readerRadii, type ReaderTheme } from '@/ui/theme/tokens';
+import { type ReaderTheme } from '@/ui/theme/tokens';
 import type { Source } from '@/domain/forum/models';
 import type { ComposerHostServices } from '@/ui/composer/useComposerHostActionBridge';
 import { UNKNOWN_UPLOAD_MESSAGE } from '@/platform/network/uploadOutcome';
@@ -23,6 +23,7 @@ import type {
 } from '@/domain/forum/structuredComposer';
 import type { UploadProgressEvent } from '@/platform/network/request';
 import type { YaohuoReplyFile } from '@/sources/composerGateway';
+import { replyNotificationStyles as notificationStyles } from '../postStyles';
 
 export function ReplyComposerSheet({
   actionBusy,
@@ -188,7 +189,7 @@ export function ReplyComposerSheet({
     >
       {(focusSignal, awaitKeyboardSettled) =>
         recoveryContent !== null ? (
-          <View style={{ gap: 8, padding: 16, flexShrink: 1 }}>
+          <View style={styles.replyRecovery}>
             <Text accessibilityRole="header" style={styles.panelTitle}>
               {'保留的编辑内容'}
             </Text>
@@ -313,26 +314,3 @@ export function ReplyComposerSheet({
     </ComposerBottomSheet>
   );
 }
-
-const notificationStyles = StyleSheet.create({
-  control: {
-    alignSelf: 'flex-start',
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    minHeight: 48,
-    paddingHorizontal: 16
-  },
-  label: { fontSize: 13, flexShrink: 1 },
-  optionHint: { fontSize: 11, paddingHorizontal: 16, paddingBottom: 4 },
-  fileTray: { maxHeight: 56 },
-  fileList: { paddingHorizontal: 16, paddingBottom: 8, gap: 8 },
-  file: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: readerRadii.control,
-    paddingLeft: 12
-  },
-  fileName: { maxWidth: 156, fontSize: 13 }
-});

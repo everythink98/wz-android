@@ -1,147 +1,11 @@
 import { useEffect, useRef, type ComponentRef } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, Text, View } from 'react-native';
 import type { LucideIcon } from 'lucide-react-native';
 import { TouchableRipple } from 'react-native-paper';
 import { ScrollView } from 'react-native-gesture-handler';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { createUiTypography, readerRadii, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
 import { TOUCH_HIT_SLOP } from './touchTarget';
-
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const ui = createUiTypography(settings);
-  const selectedColor = theme.dark ? theme.primary : theme.primaryStrong;
-  return StyleSheet.create({
-    pillRail: { gap: 2, paddingRight: 0, paddingVertical: 0 },
-    pill: {
-      minHeight: 40,
-      justifyContent: 'center',
-      backgroundColor: theme.surface2,
-      borderColor: 'transparent',
-      borderRadius: readerRadii.control,
-      borderWidth: 0,
-      paddingHorizontal: 12,
-      paddingVertical: 4
-    },
-    touchTarget: { minWidth: 48, minHeight: 48, alignItems: 'center', justifyContent: 'center' },
-    subtabTarget: { paddingHorizontal: 10 },
-    subtabScroll: { marginHorizontal: -10 },
-    tabScroll: {
-      borderBottomColor: theme.line,
-      borderBottomWidth: StyleSheet.hairlineWidth
-    },
-    pillActive: {
-      backgroundColor: theme.mist,
-      borderColor: 'transparent'
-    },
-    pillText: ui.weightedText('500', theme.muted, 11, 16),
-    pillTextActive: { color: selectedColor, fontWeight: '600' },
-    segmentRail: {
-      flexDirection: 'row',
-      gap: 3,
-      padding: 3,
-      backgroundColor: theme.surface2,
-      borderRadius: readerRadii.control
-    },
-    segmentStack: { flexDirection: 'column' },
-    segmentTarget: { flex: 1, minWidth: 0, alignItems: 'stretch', borderRadius: readerRadii.content },
-    stackTarget: { flex: 0, paddingVertical: 1 },
-    segment: {
-      flex: 1,
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'center',
-      gap: 6,
-      paddingHorizontal: 5,
-      paddingVertical: 6,
-      borderRadius: readerRadii.content
-    },
-    stackSegment: { justifyContent: 'flex-start', paddingHorizontal: 13 },
-    segmentActive: { backgroundColor: theme.surface },
-    segmentText: {
-      ...ui.text(theme.muted, 13, 18),
-      textAlign: 'center',
-      flexShrink: 1,
-      fontWeight: '500'
-    },
-    stackText: { textAlign: 'left' },
-    subtabRail: { gap: 0, paddingRight: 0, paddingVertical: 0 },
-    wrappingRail: { flexDirection: 'row', flexWrap: 'wrap', paddingRight: 0, rowGap: 4 },
-    subtab: {
-      borderRadius: 0,
-      minHeight: 34,
-      justifyContent: 'center',
-      backgroundColor: 'transparent',
-      borderBottomColor: 'transparent',
-      borderBottomWidth: 2,
-      paddingHorizontal: 2,
-      paddingTop: 3,
-      paddingBottom: 5
-    },
-    subtabActive: { borderBottomColor: selectedColor },
-    subtabText: ui.weightedText('500', theme.muted, 12, 16),
-    subtabTextActive: { color: selectedColor, fontWeight: '600' },
-    tabRail: {
-      gap: 22,
-      paddingRight: 0
-    },
-    tab: {
-      borderRadius: 0,
-      minWidth: 48,
-      minHeight: 48,
-      justifyContent: 'center',
-      borderBottomColor: 'transparent',
-      borderBottomWidth: 2,
-      paddingBottom: 4
-    },
-    compactTab: { minWidth: undefined, minHeight: 40 },
-    tabActive: { borderBottomColor: selectedColor },
-    tabText: {
-      ...ui.weightedText('500', theme.muted, 13, 18),
-      textAlign: 'center'
-    },
-    tabTextActive: { color: selectedColor, fontWeight: '600' },
-    settingGroup: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'space-between',
-      flexWrap: 'wrap',
-      columnGap: 10,
-      rowGap: 4,
-      paddingVertical: 2
-    },
-    settingTitle: ui.weightedText('500', theme.ink, 14, 20),
-    settingRail: {
-      flexDirection: 'row',
-      width: Math.max(174, ui.size(198)),
-      maxWidth: '100%',
-      marginLeft: 'auto'
-    },
-    settingOutline: {
-      ...StyleSheet.absoluteFill,
-      top: 4,
-      bottom: 4,
-      borderRadius: readerRadii.control,
-      borderWidth: 1,
-      borderColor: theme.line
-    },
-    settingTarget: { minHeight: 48, flex: 1, justifyContent: 'center', paddingVertical: 7, paddingHorizontal: 3 },
-    settingOption: {
-      minHeight: 34,
-      flexDirection: 'row',
-      gap: 6,
-      alignItems: 'center',
-      justifyContent: 'center',
-      paddingVertical: 5,
-      paddingHorizontal: 2,
-      borderWidth: 1,
-      borderColor: 'transparent',
-      overflow: 'hidden',
-      borderRadius: readerRadii.control - 3
-    },
-    settingSelected: { backgroundColor: theme.primarySoft },
-    settingText: { ...ui.text(theme.muted, 13, 19), fontWeight: '500', textAlign: 'center', flexShrink: 1 }
-  });
-}
+import { createSelectionControlsStyles } from './styles';
 
 export function PillRail({
   compactTabs = false,
@@ -164,7 +28,7 @@ export function PillRail({
   testIDPrefix?: string;
   onChange: (value: string) => void;
 }) {
-  const { styles, theme } = useReaderThemeStyles(createStyles);
+  const { styles, theme } = useReaderThemeStyles(createSelectionControlsStyles);
   const isTabs = variant === 'tabs';
   const isSubtabs = variant === 'subtabs';
   const isSegments = variant === 'segments';
@@ -174,24 +38,21 @@ export function PillRail({
     if (resetScrollKey !== undefined) scrollRef.current?.scrollTo({ x: 0, animated: false });
   }, [resetScrollKey]);
   const railStyle = isTabs ? styles.tabRail : isSubtabs ? styles.subtabRail : styles.pillRail;
-  const accent = theme.dark ? theme.primary : theme.primaryStrong;
   const content = items.map((item, index) => {
     const selected = value === item.value;
     const Icon = isSegments ? item.icon : undefined;
     const itemStyle = isSegments
       ? [styles.segment, isStacked && styles.stackSegment, selected && styles.segmentActive]
       : isTabs
-        ? [styles.tab, compactTabs && styles.compactTab, selected && styles.tabActive]
+        ? [styles.tab, compactTabs && styles.compactTab, selected && styles.underlineActive]
         : isSubtabs
-          ? [styles.subtab, selected && styles.subtabActive]
+          ? [styles.subtab, selected && styles.underlineActive]
           : [styles.pill, selected && styles.pillActive];
-    const textStyle = isSegments
-      ? [styles.segmentText, isStacked && styles.stackText, selected && styles.pillTextActive]
-      : isTabs
-        ? [styles.tabText, selected && styles.tabTextActive]
-        : isSubtabs
-          ? [styles.subtabText, selected && styles.subtabTextActive]
-          : [styles.pillText, selected && styles.pillTextActive];
+    const textStyle = [
+      isSegments ? styles.segmentText : isTabs ? styles.tabText : isSubtabs ? styles.subtabText : styles.pillText,
+      isStacked && styles.stackText,
+      selected && styles.pillTextActive
+    ];
     return (
       <TouchableRipple
         testID={testIDPrefix ? `${testIDPrefix}-${item.value}` : undefined}
@@ -211,7 +72,7 @@ export function PillRail({
       >
         <View testID={testIDPrefix ? `${testIDPrefix}-${item.value}-container` : undefined} style={itemStyle}>
           {Icon ? (
-            <Icon size={16} color={selected ? accent : theme.muted} strokeWidth={1.8} accessible={false} />
+            <Icon size={16} color={selected ? theme.accent : theme.muted} strokeWidth={1.8} accessible={false} />
           ) : null}
           <Text style={textStyle}>{item.label}</Text>
         </View>
@@ -261,7 +122,7 @@ export function SettingRail({
   disabled?: boolean;
   onChange: (value: string) => void;
 }) {
-  const { styles, theme } = useReaderThemeStyles(createStyles);
+  const { styles, theme } = useReaderThemeStyles(createSelectionControlsStyles);
   return (
     <View style={styles.settingGroup}>
       <Text style={styles.settingTitle}>{title}</Text>

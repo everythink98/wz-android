@@ -4,6 +4,7 @@ import { decodeHtmlAttribute, parseHtml, textContentFromHtml } from '@/domain/fo
 import { sanitizeContentHtml, sanitizeContentHtmlWithRoot } from '@/domain/forum/contentSanitizer';
 import { sanitizeLinuxDoContentHtml } from '@/sources/linuxdo/parser';
 import { withHtmlDecodedInputBudget, withHtmlWorkBudget } from '../helpers/htmlWorkBudget';
+import { expectExcludes, expectIncludes } from '../unit/checks';
 
 describe('Android local HTML helpers', () => {
   it.each([
@@ -172,12 +173,7 @@ describe('Android local HTML helpers', () => {
       'https://example.com/base/'
     );
 
-    expect(result).not.toContain('javascript:');
-    expect(result).not.toContain('data:text/html');
-    expect(result).not.toContain('vbscript:');
-    expect(result).not.toContain('href=');
-    expect(result).not.toContain('src=');
-    expect(result).not.toContain('data-fallback-src=');
+    expectExcludes(result, 'javascript:', 'data:text/html', 'vbscript:', 'href=', 'src=', 'data-fallback-src=');
   });
 
   it('keeps allowed sanitized links and converts relative URLs', () => {
@@ -260,8 +256,7 @@ describe('Android local HTML helpers', () => {
       'https://example.com/base/'
     );
 
-    expect(result).not.toContain('data-forum-inline-sized');
-    expect(result).not.toContain('data-forum-flow-image-context');
+    expectExcludes(result, 'data-forum-inline-sized', 'data-forum-flow-image-context');
   });
 
   it('applies a source transform inside the sanitizer parse', () => {
@@ -398,8 +393,7 @@ three &lt; four</code></pre>
     expect(result).toContain(
       'src="https://player.bilibili.com/player.html?isOutside=true&amp;bvid=BV1GUdgBdESz&amp;p=1"'
     );
-    expect(result).not.toContain('onload=');
-    expect(result).not.toContain('style=');
+    expectExcludes(result, 'onload=', 'style=');
   });
 
   it('keeps safe source text color while removing other inline styles', () => {
@@ -417,12 +411,7 @@ three &lt; four</code></pre>
     expect(result).toContain('style="color: #e00"');
     expect(result).toContain('style="color: rgb(1, 2, 3)"');
     expect(result).toContain('style="color: rebeccapurple"');
-    expect(result).not.toContain('background');
-    expect(result).not.toContain('border-color');
-    expect(result).not.toContain('onclick');
-    expect(result).not.toContain('javascript:');
-    expect(result).not.toContain('font-weight');
-    expect(result).not.toContain('not-a-color');
+    expectExcludes(result, 'background', 'border-color', 'onclick', 'javascript:', 'font-weight', 'not-a-color');
   });
 
   it('turns Bilibili video image syntax output into a player iframe', () => {
@@ -451,14 +440,16 @@ three &lt; four</code></pre>
       'https://www.nodeseek.com/post-797740-1'
     );
 
-    expect(result).toContain('<forum-video-sticker');
-    expect(result).toContain('class="sticker"');
-    expect(result).toContain('src="https://www.nodeseek.com/static/image/sticker/emoji/35.webm"');
-    expect(result).toContain('data-fallback-src="https://www.nodeseek.com/static/image/sticker/emoji/35.png"');
-    expect(result).toContain('width="100"');
-    expect(result).toContain('height="100"');
-    expect(result).not.toContain('<video');
-    expect(result).not.toContain('<source');
+    expectIncludes(
+      result,
+      '<forum-video-sticker',
+      'class="sticker"',
+      'src="https://www.nodeseek.com/static/image/sticker/emoji/35.webm"',
+      'data-fallback-src="https://www.nodeseek.com/static/image/sticker/emoji/35.png"',
+      'width="100"',
+      'height="100"'
+    );
+    expectExcludes(result, '<video', '<source');
   });
 
   it('keeps ordinary safe videos as playable content blocks', () => {
@@ -474,9 +465,7 @@ three &lt; four</code></pre>
     expect(result).toContain('<forum-video');
     expect(result).toContain('src="https://yaohuo.me/uploads/demo.mp4"');
     expect(result).toContain('poster="https://yaohuo.me/cover.jpg"');
-    expect(result).not.toContain('<video');
-    expect(result).not.toContain('<source');
-    expect(result).not.toContain('onplay');
+    expectExcludes(result, '<video', '<source', 'onplay');
   });
 
   it('normalizes the linux.do audio source shape without losing its fallback link', () => {
@@ -492,8 +481,7 @@ three &lt; four</code></pre>
 
     expect(result).toContain('<forum-audio src="https://media.example/song.mp3">');
     expect(result).toContain('<a href="https://media.example/song.mp3">https://media.example/song.mp3</a>');
-    expect(result).not.toContain('<audio');
-    expect(result).not.toContain('<source');
+    expectExcludes(result, '<audio', '<source');
   });
 
   it('normalizes a safe audio src attribute into the same native detail contract', () => {
@@ -510,10 +498,7 @@ three &lt; four</code></pre>
     );
 
     expect(result).toContain('(https://storage.to/DbsrI6Z2p)');
-    expect(result).not.toContain('<audio');
-    expect(result).not.toContain('<source');
-    expect(result).not.toContain('<forum-audio');
-    expect(result).not.toContain('href=');
+    expectExcludes(result, '<audio', '<source', '<forum-audio', 'href=');
   });
 
   it('rejects unsafe audio sources without manufacturing a playable URL', () => {
@@ -536,9 +521,7 @@ three &lt; four</code></pre>
       'https://yaohuo.me/bbs-1560017.html'
     );
 
-    expect(result).not.toContain('<forum-video');
-    expect(result).not.toContain('javascript:');
-    expect(result).not.toContain('data:text/html');
+    expectExcludes(result, '<forum-video', 'javascript:', 'data:text/html');
   });
 
   it('turns untrusted iframes into openable link blocks instead of inline playback', () => {
@@ -550,9 +533,7 @@ three &lt; four</code></pre>
     );
 
     expect(result).not.toContain('<iframe');
-    expect(result).toContain('<a');
-    expect(result).toContain('href="https://www.youtube.com/embed/demo"');
-    expect(result).toContain('嵌入内容 · www.youtube.com');
+    expectIncludes(result, '<a', 'href="https://www.youtube.com/embed/demo"', '嵌入内容 · www.youtube.com');
     expect(result).not.toContain('onload=');
   });
 
@@ -568,9 +549,7 @@ three &lt; four</code></pre>
     );
 
     expect(result).toContain('src="data:image/png;base64,abc123"');
-    expect(result).not.toContain('data:image/svg+xml');
-    expect(result).not.toContain('href=');
-    expect(result).not.toContain('data:text/html');
+    expectExcludes(result, 'data:image/svg+xml', 'href=', 'data:text/html');
   });
 
   it('removes forum image dimension and file size metadata without stripping ordinary metadata', () => {
@@ -596,12 +575,8 @@ three &lt; four</code></pre>
       'https://linux.do'
     );
 
-    expect(result).toContain('<img');
-    expect(result).toContain('附件大小 300 KB');
-    expect(result).not.toContain('camera-shot.png');
-    expect(result).not.toContain('1920×1080');
-    expect(result).not.toContain('210 KB');
-    expect(result).not.toContain('图片1468×946 116 KB');
+    expectIncludes(result, '<img', '附件大小 300 KB');
+    expectExcludes(result, 'camera-shot.png', '1920×1080', '210 KB', '图片1468×946 116 KB');
   });
 
   it('removes image metadata text that uses the original image label', () => {
@@ -637,16 +612,17 @@ three &lt; four</code></pre>
       'https://linux.do'
     );
 
-    expect(result).toContain('<forum-link-card');
-    expect(result).toContain('href="https://bincheck.io/zh"');
-    expect(result).toContain('site="bincheck.io"');
-    expect(result).toContain('title="检查、验证和验证 BIN - 银行识别号 - BIN Check"');
-    expect(result).toContain('description="免费在线 BIN/IIN 检查器以验证和验证银行识别号的信息"');
-    expect(result).toContain('image-src="https://cdn3.ldstatic.com/optimized/thumb.png"');
-    expect(result).toContain('icon-src="https://cdn3.ldstatic.com/original/site.svg"');
-    expect(result).not.toContain('<aside');
-    expect(result).not.toContain('<img');
-    expect(result).not.toContain('onclick');
+    expectIncludes(
+      result,
+      '<forum-link-card',
+      'href="https://bincheck.io/zh"',
+      'site="bincheck.io"',
+      'title="检查、验证和验证 BIN - 银行识别号 - BIN Check"',
+      'description="免费在线 BIN/IIN 检查器以验证和验证银行识别号的信息"',
+      'image-src="https://cdn3.ldstatic.com/optimized/thumb.png"',
+      'icon-src="https://cdn3.ldstatic.com/original/site.svg"'
+    );
+    expectExcludes(result, '<aside', '<img', 'onclick');
   });
 
   it('decodes apostrophe entities', () => {

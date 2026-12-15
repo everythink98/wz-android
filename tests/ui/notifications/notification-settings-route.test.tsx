@@ -1,5 +1,9 @@
 import { type FocusTestStackParamList, FocusTestStack, routeRuntime } from './notificationRouteFixture';
-import { projectTestAccountSessions } from '../../helpers/accountSessions';
+import {
+  createLoggedInSession,
+  projectTestAccountSessions,
+  createSiteSessionStates
+} from '../../helpers/accountSessions';
 import { describe, expect, it, jest } from '@jest/globals';
 import { createRoot } from 'test-renderer';
 import * as settingsScreen from '@/features/notifications/NotificationSettingsScreen';
@@ -14,7 +18,6 @@ import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { useAppDeepLinkNavigation } from '@/app/useAppDeepLinkNavigation';
 import type { Topic } from '@/domain/forum/models';
 import { notificationSources } from '@/domain/forum/sourceCatalog';
-import { createSiteSessionStates } from '@/domain/session/siteSessionState';
 import { NotificationSettingsRoute } from '@/features/notifications/NotificationSettingsRoute';
 import {
   NotificationRouteRuntimeProvider,
@@ -29,6 +32,9 @@ import {
 } from '@/platform/notifications/notificationSystem';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { act, fireEvent, render, waitFor } from '../render';
+import { actResolveAndWait } from '../../helpers/actAndWait';
+import { expectCalledOnce, expectNoCalls, expectNoTexts } from '../checks';
+import { testForumUser } from '../../helpers/topicFixtures';
 
 async function renderNotificationSettings(openSystemSettings?: NotificationRouteRuntimeValue['openSystemSettings']) {
   const navigation = createNavigationContainerRef<FocusTestStackParamList>();
@@ -99,13 +105,9 @@ function prepareNotificationOptIn() {
 
   const sessions = projectTestAccountSessions(
     createSiteSessionStates({
-      nodeseek: {
-        site: 'nodeseek',
-        status: 'logged-in',
-        cookieSummary: [],
-        isVerifying: false,
-        currentUser: { source: 'nodeseek', id: '42', username: 'alice', url: 'https://www.nodeseek.com/space/42' }
-      }
+      nodeseek: createLoggedInSession('nodeseek', {
+        currentUser: testForumUser('nodeseek', '42', 'alice')
+      })
     })
   );
   const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
@@ -158,7 +160,7 @@ function prepareNotificationOptIn() {
 
 describe('notification settings route', () => {
   it('releases the switch and reports permission feedback after a StrictMode effect restart', async () => {
-    const runtime = routeRuntime({} as NotificationRouteRuntimeValue['gateway']);
+    const runtime = routeRuntime();
     runtime.state = { ...defaultNotificationState(), hasOptedIn: true };
     runtime.setGlobalEnabled = jest.fn(async () => ({ status: 'completed' as const, granted: false }));
     const screen = jest.spyOn(settingsScreen, 'NotificationSettingsScreen').mockImplementation(() => <></>);
@@ -185,7 +187,7 @@ describe('notification settings route', () => {
   });
 
   it('claims a settings operation before two switch events can start the same change', async () => {
-    const runtime = routeRuntime({} as NotificationRouteRuntimeValue['gateway']);
+    const runtime = routeRuntime();
     runtime.state = { ...defaultNotificationState(), hasOptedIn: true };
     const pending = Promise.withResolvers<NotificationOperationOutcome>();
     runtime.setGlobalEnabled = jest.fn(() => pending.promise);
@@ -246,8 +248,7 @@ describe('notification settings route', () => {
           if (transition === 'returned') await act(async () => confirm());
           expect(persisted.globalEnabled).toBe(false);
           expect(persisted.hasOptedIn).toBe(false);
-          expect(write).not.toHaveBeenCalled();
-          expect(permission).not.toHaveBeenCalled();
+          expectNoCalls({ write, permission });
           confirm = await requestOptIn();
         }
         await act(async () => {
@@ -283,7 +284,7 @@ describe('notification settings route', () => {
   it.each(['left', 'returned'] as const)(
     'does not publish permission feedback to a settings visit after it is %s',
     async (visit) => {
-      const runtime = routeRuntime({} as NotificationRouteRuntimeValue['gateway']);
+      const runtime = routeRuntime();
       runtime.state = { ...defaultNotificationState(), hasOptedIn: true };
       const pending = Promise.withResolvers<NotificationOperationOutcome>();
       runtime.setGlobalEnabled = jest.fn(() => pending.promise);
@@ -335,8 +336,7 @@ describe('notification settings route', () => {
 
       await waitFor(() => expect(view.getByText('系统通知权限读取失败，请重试；站内消息仍可使用。')).toBeTruthy());
       expect(view.getByText('重试通知初始化')).toBeTruthy();
-      expect(view.queryByText('系统通知权限未开启')).toBeNull();
-      expect(view.queryByText('打开系统设置')).toBeNull();
+      expectNoTexts(view, '系统通知权限未开启', '打开系统设置');
       expect(notify).not.toHaveBeenCalledWith('系统通知权限未开启，已保留你的设置');
       expect(fixture.persisted).toMatchObject({
         globalEnabled: true,
@@ -355,8 +355,7 @@ describe('notification settings route', () => {
       await waitFor(() => expect(view.getByTestId('notification-global-switch').props.value).toBe(false));
       await fireEvent(view.getByTestId('notification-global-switch'), 'valueChange', true);
       await waitFor(() => expect(view.getByTestId('notification-global-switch').props.value).toBe(true));
-      expect(alert).toHaveBeenCalledTimes(1);
-      expect(permission).toHaveBeenCalledTimes(1);
+      expectCalledOnce({ alert, permission });
 
       // Retrying initialization re-reads permission and clears the error on success.
       probe.mockResolvedValueOnce(true);
@@ -403,10 +402,7 @@ describe('notification settings route', () => {
         expect(alert).toHaveBeenCalledTimes(1);
         const cancel = alert.mock.calls[0]?.[2]?.find(({ text }) => text === '取消')?.onPress;
         await act(async () => cancel?.());
-        expect(write).not.toHaveBeenCalled();
-        expect(channel).not.toHaveBeenCalled();
-        expect(permission).not.toHaveBeenCalled();
-        expect(oldNotify).not.toHaveBeenCalled();
+        expectNoCalls({ write, channel, permission, oldNotify });
 
         // Confirm opt-in; pause during channel creation BEFORE OS permission API is called.
         await fireEvent(oldToggle, 'valueChange', true);
@@ -428,12 +424,8 @@ describe('notification settings route', () => {
 
         // Late channel completion on stale old runtime must not issue OS call, toast, or register background.
         const syncBeforeStaleChannel = syncBackground.mock.calls.length;
-        await act(async () => {
-          oldChannelPending.resolve();
-          await Promise.resolve();
-        });
-        expect(permission).not.toHaveBeenCalled();
-        expect(oldNotify).not.toHaveBeenCalled();
+        await actResolveAndWait(oldChannelPending, () => Promise.resolve());
+        expectNoCalls({ permission, oldNotify });
         expect(syncBackground.mock.calls).toHaveLength(syncBeforeStaleChannel);
         expect(fixture.persisted.androidPermissionRequestStarted).toBe(false);
 
@@ -468,8 +460,7 @@ describe('notification settings route', () => {
           );
         } else {
           await waitFor(() => expect(newView!.getByText('重试通知初始化')).toBeTruthy());
-          expect(newView.queryByText('继续申请权限')).toBeNull();
-          expect(newView.queryByText('打开系统设置')).toBeNull();
+          expectNoTexts(newView, '继续申请权限', '打开系统设置');
           expect(newNotify).toHaveBeenCalledWith('系统通知权限读取失败，已保留你的设置，请重试通知初始化');
           expect(syncBackground).toHaveBeenLastCalledWith(
             expect.objectContaining({ globalEnabled: true, androidPermissionRequestStarted: true }),
@@ -537,8 +528,7 @@ describe('notification settings route', () => {
         });
 
         expect(permission).toHaveBeenCalledTimes(1);
-        expect(oldNotify).not.toHaveBeenCalled();
-        expect(newNotify).not.toHaveBeenCalled();
+        expectNoCalls({ oldNotify, newNotify });
         expect(syncBackground.mock.calls).toHaveLength(syncCallsBeforeLateSettlement);
         expect(fixture.persisted).toMatchObject({
           globalEnabled: true,
@@ -594,8 +584,7 @@ describe('notification settings route', () => {
           await perform(true);
         });
         expect(persisted).toEqual(before);
-        expect(write).not.toHaveBeenCalled();
-        expect(openSystemSettings).not.toHaveBeenCalled();
+        expectNoCalls({ write, openSystemSettings });
 
         await act(() => navigation.goBack());
         await act(async () => {
@@ -603,8 +592,7 @@ describe('notification settings route', () => {
           else if (action === 'global') previous.onToggleGlobal(false);
           else previous.onToggleSource('nodeseek', false);
         });
-        expect(write).not.toHaveBeenCalled();
-        expect(openSystemSettings).not.toHaveBeenCalled();
+        expectNoCalls({ write, openSystemSettings });
         await perform();
         if (action === 'system') {
           expect(openSystemSettings).toHaveBeenCalledTimes(1);

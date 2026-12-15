@@ -1,18 +1,14 @@
 import type { CustomLoginNotice } from '@/domain/session/customLoginMachine';
 import type { AuthNotice } from '@/domain/session/siteSessionPrompts';
 import type { ComponentProps, ReactNode } from 'react';
-import { StyleSheet, Text, TextInput, useWindowDimensions, View, type TextInputProps } from 'react-native';
+import { Text, TextInput, useWindowDimensions, View, type TextInputProps } from 'react-native';
 import { ArrowLeft, X, type LucideIcon } from 'lucide-react-native';
 import { IconButton } from '@/ui/controls/ButtonControls';
 import { PillRail } from '@/ui/controls/SelectionControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import {
-  createUiTypography,
-  readerRadii,
-  textSizeStyle,
-  type ReaderStyleSettings,
-  type ReaderTheme
-} from '@/ui/theme/tokens';
+import { loginFormInsets, createLoginFormLayoutStyles } from '../loginStyles';
+
+export { loginFormInsets };
 
 export function toAuthNotice(notice: CustomLoginNotice): AuthNotice {
   if (notice.tone === 'error') {
@@ -22,53 +18,6 @@ export function toAuthNotice(notice: CustomLoginNotice): AuthNotice {
     return { kind: 'verification-required', tone: 'warning', message: notice.message };
   }
   return { kind: 'anonymous', tone: 'neutral', message: notice.message };
-}
-
-export const loginFormInsets = { maxWidth: 480, horizontal: 20 };
-
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const ui = createUiTypography(settings);
-  return StyleSheet.create({
-    header: {
-      alignSelf: 'center',
-      width: '100%',
-      maxWidth: loginFormInsets.maxWidth,
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 8,
-      paddingLeft: loginFormInsets.horizontal,
-      paddingRight: 10,
-      paddingTop: 12,
-      paddingBottom: 18
-    },
-    compactHeader: { paddingTop: 4, paddingBottom: 6 },
-    headerWithBack: { paddingLeft: 8, gap: 2 },
-    titleBlock: { flex: 1, minWidth: 0, gap: 4 },
-    title: { ...ui.text(theme.ink, 28, 34), fontWeight: '700' },
-    compactTitle: { ...textSizeStyle(ui.size(17), ui.size(23)), fontWeight: '600' },
-    subtitle: ui.text(theme.muted, 13, 18),
-    fields: {
-      borderColor: theme.line,
-      borderWidth: StyleSheet.hairlineWidth,
-      borderRadius: readerRadii.surface,
-      paddingHorizontal: 14
-    },
-    field: { flexDirection: 'row', alignItems: 'center', gap: 4 },
-    separatedField: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.line },
-    fieldContent: { flex: 1, minWidth: 0, paddingTop: 10 },
-    fieldCaption: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-    fieldLabel: {
-      flexShrink: 1,
-      ...ui.weightedText('500', theme.muted, 13, 18)
-    },
-    input: {
-      minHeight: 48,
-      paddingHorizontal: 0,
-      paddingVertical: 8,
-      ...ui.text(theme.ink, 16, 22)
-    },
-    fieldAccessory: { alignSelf: 'flex-end', marginRight: -8 }
-  });
 }
 
 export function LoginFormHeader({
@@ -84,7 +33,7 @@ export function LoginFormHeader({
   onBack?: () => void;
   onClose: () => void;
 }) {
-  const { styles } = useReaderThemeStyles(createStyles);
+  const { styles } = useReaderThemeStyles(createLoginFormLayoutStyles);
   return (
     <View
       style={[styles.header, compact && styles.compactHeader, onBack && styles.headerWithBack]}
@@ -105,13 +54,13 @@ export function LoginFormHeader({
 }
 
 export function LoginFields({ children }: { children: ReactNode }) {
-  const { styles } = useReaderThemeStyles(createStyles);
+  const { styles } = useReaderThemeStyles(createLoginFormLayoutStyles);
   return <View style={styles.fields}>{children}</View>;
 }
 
 export function LoginVerificationOptions(props: Omit<ComponentProps<typeof PillRail>, 'variant' | 'layout'>) {
   const { width, fontScale } = useWindowDimensions();
-  const { settings } = useReaderThemeStyles(createStyles);
+  const { settings } = useReaderThemeStyles(createLoginFormLayoutStyles);
   const widthPerOption =
     (Math.min(width, loginFormInsets.maxWidth) - 2 * loginFormInsets.horizontal) / props.items.length;
   const stack = widthPerOption < 110 * settings.uiFontScale * fontScale;
@@ -125,7 +74,7 @@ export function LoginField({
   accessory,
   ...props
 }: Omit<TextInputProps, 'style'> & { label: string; icon: LucideIcon; separated?: boolean; accessory?: ReactNode }) {
-  const { styles, theme } = useReaderThemeStyles(createStyles);
+  const { styles, theme } = useReaderThemeStyles(createLoginFormLayoutStyles);
   return (
     <View style={[styles.field, separated && styles.separatedField]}>
       <View style={styles.fieldContent}>
@@ -138,7 +87,7 @@ export function LoginField({
         <TextInput
           accessibilityLabel={label}
           placeholderTextColor={theme.muted}
-          cursorColor={theme.dark ? theme.primary : theme.primaryStrong}
+          cursorColor={theme.accent}
           underlineColorAndroid="transparent"
           {...props}
           style={styles.input}

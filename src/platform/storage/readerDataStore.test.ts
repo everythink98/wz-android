@@ -16,6 +16,7 @@ import { MAX_BACKUP_JSON_BYTES } from '@/domain/reader/readerBackup';
 import type { Topic, UserDetails } from '@/domain/forum/models';
 import type { ReaderCollection, ReaderCommand } from '@/domain/reader/readerRecordState';
 import { parseForumTopicLink } from '@/domain/forum/links';
+import { createTestTopic, testForumUser } from '../../../tests/helpers/topicFixtures';
 
 const harness = vi.hoisted(() => ({
   directory: '',
@@ -46,6 +47,10 @@ vi.mock('expo-sqlite', async () => {
         execAsync: async (sql: string) => {
           check(sql);
           db.exec(sql);
+          if (sql.includes('PRAGMA journal_mode')) {
+            // Skip host OS fsyncs during isolated temp-dir tests while preserving WAL, secure_delete, and SQL assertions.
+            db.exec('PRAGMA synchronous = OFF;');
+          }
         },
         runAsync: async (sql: string, ...args: unknown[]) => {
           check(sql);
@@ -94,16 +99,12 @@ vi.mock('@react-native-async-storage/async-storage', () => ({
   }
 }));
 
-const topic: Topic = {
-  source: 'nodeseek',
-  id: '1',
+const topic: Topic = createTestTopic('nodeseek', '1', {
   title: '中文 😀 " \\',
-  author: 'alice',
   category: '日常',
-  url: 'https://www.nodeseek.com/post-1-1',
   createdAt: '2026-05-18T11:34:13.000Z',
   replyCount: 2
-};
+});
 const at = '2026-09-10T00:00:00.000Z';
 const seed = (data: ReaderData) => {
   harness.legacy.set('reader-data', JSON.stringify(data));
@@ -259,12 +260,7 @@ describe('reader data storage authority', () => {
     'retains untimed source topics after merging an %s backup and reopening',
     async (backup) => {
       // sourceUserRead.test.ts owns the parser contract that missing source dates stay unknown.
-      const profile: UserDetails = {
-        source: 'nodeseek',
-        id: '48872',
-        username: 'alice',
-        url: 'https://www.nodeseek.com/space/48872'
-      };
+      const profile: UserDetails = testForumUser('nodeseek', '48872', 'alice');
       const untimed: Topic = {
         ...topic,
         id: '101',
@@ -2087,6 +2083,27 @@ describe('reader data storage authority', () => {
     expect(harness.queries).toHaveLength(3); // BEGIN, page, COMMIT.
   });
 
+  it('merges enabled source pages in global cursor order without repeating a requested source', async () => {
+    const data = createEmptyReaderData();
+    const enabled = ['nodeseek', 'linuxdo', 'nodeseek'] as const;
+    for (let i = 0; i < 70; i++) {
+      const item = { ...topic, source: enabled[i % 2]!, id: String(i) };
+      data.history[topicKey(item)] = { topic: item, savedAt: at };
+    }
+    seed(data);
+    const store = await reopen();
+    const request = { collection: 'history', sources: enabled, source: 'all', category: 'all' } as const;
+    const first = await store.queryReaderPage(request);
+    const last = await store.queryReaderPage({ ...request, after: first.next });
+    expect([...first.records, ...last.records].map((r) => 'topic' in r && r.topic.id)).toEqual(
+      Array.from({ length: 70 }, (_, i) => String(i))
+    );
+    const only = await store.queryReaderPage({ ...request, source: 'nodeseek' });
+    expect(only.records.map((r) => 'topic' in r && r.topic.id)).toEqual(
+      Array.from({ length: 35 }, (_, i) => String(i * 2))
+    );
+  });
+
   it('merges category keys and legacy labels once in cursor order across both indexes', async () => {
     const data = createEmptyReaderData();
     const category = 'nodeseek:dev';
@@ -2136,12 +2153,7 @@ describe('reader data storage authority', () => {
   it('reads prior records and deletion markers in one round trip per mutation, even when absent', async () => {
     const store = await reopen();
     await store.loadReaderState();
-    const user: UserDetails = {
-      source: 'nodeseek',
-      id: '1',
-      username: 'alice',
-      url: 'https://www.nodeseek.com/space/1'
-    };
+    const user: UserDetails = testForumUser('nodeseek', '1', 'alice');
     const commands: ReaderCommand[] = [
       { type: 'favorite', topic, enabled: true, at },
       { type: 'follow', user, enabled: true, at },
@@ -2657,26 +2669,30 @@ describe('reader data storage authority', () => {
   it('maintains exact UTF-8 JSON bytes through a deterministic random operation sequence', async () => {
     const store = await reopen();
     await store.loadReaderState();
-    let random = 42;
-    for (let i = 0; i < 120; i++) {
-      random = (Math.imul(random, 1664525) + 1013904223) >>> 0;
-      const item = { ...topic, id: `${random % 13}😀"\\` };
-      const op = random % 4;
-      await store.commitReaderCommand(
-        op === 0
-          ? { type: 'visit', topic: item, at }
-          : op === 1
-            ? { type: 'favorite', topic: item, enabled: true, at }
-            : op === 2
-              ? { type: 'delete', collection: 'history', keys: [topicKey(item)], at }
-              : { type: 'favorite', topic: item, enabled: false, at }
-      );
-      const { readReaderSnapshot } = await import('./readerDatabase');
-      const { openDatabaseAsync } = await import('expo-sqlite');
-      const db = await openDatabaseAsync('reader-data.db');
-      const actual = Buffer.byteLength(JSON.stringify(await readReaderSnapshot(db)), 'utf8');
-      await db.closeAsync();
-      expect(inspect<{ bytes: number }>('SELECT bytes FROM reader_meta').bytes).toBe(actual);
+    const { readReaderSnapshot } = await import('./readerDatabase');
+    const { openDatabaseAsync } = await import('expo-sqlite');
+    const readerDb = await openDatabaseAsync('reader-data.db');
+    try {
+      let random = 42;
+      for (let i = 0; i < 120; i++) {
+        random = (Math.imul(random, 1664525) + 1013904223) >>> 0;
+        const item = { ...topic, id: `${random % 13}😀"\\` };
+        const op = random % 4;
+        await store.commitReaderCommand(
+          op === 0
+            ? { type: 'visit', topic: item, at }
+            : op === 1
+              ? { type: 'favorite', topic: item, enabled: true, at }
+              : op === 2
+                ? { type: 'delete', collection: 'history', keys: [topicKey(item)], at }
+                : { type: 'favorite', topic: item, enabled: false, at }
+        );
+        const actual = Buffer.byteLength(JSON.stringify(await readReaderSnapshot(readerDb)), 'utf8');
+        const meta = await readerDb.getFirstAsync<{ bytes: number }>('SELECT bytes FROM reader_meta');
+        expect(meta?.bytes).toBe(actual);
+      }
+    } finally {
+      await readerDb.closeAsync();
     }
   });
 });

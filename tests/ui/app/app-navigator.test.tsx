@@ -1,3 +1,4 @@
+import { testForumUser, createTestTopic } from '../../helpers/topicFixtures';
 import { nativeHostMocks } from '../nativeHostMocks';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { afterAll, afterEach, beforeAll, describe, expect, it, jest } from '@jest/globals';
@@ -29,22 +30,9 @@ import type { Screen } from '@/ui/navigation/types';
 import type { MoreBadgeState } from '@/ui/navigation/moreBadge';
 import { NavigationBackdropTarget } from '@/ui/navigation/NavigationGlass';
 import { createTheme, fontFamilyValue } from '@/ui/theme/tokens';
-import { act, fireEvent, render, waitFor, within } from '../render';
+import { pressLabels, act, fireEvent, render, waitFor, within } from '../render';
 import { createAppStyles } from '@/app/styles';
-
-jest.mock('lucide-react-native', () => {
-  const Icon = () => null;
-  return {
-    ChevronLeft: Icon,
-    Bell: Icon,
-    Home: Icon,
-    MoreHorizontal: Icon,
-    UserRound: Icon,
-    Search: Icon,
-    Settings: Icon,
-    Star: Icon
-  };
-});
+import { expectLabels, expectTexts } from '../checks';
 
 const readerData = createEmptyReaderData();
 const theme = createTheme(readerData.settings);
@@ -55,19 +43,11 @@ const styles = createAppStyles(
 );
 const topicA = topic('A');
 const topicB = topic('B');
-const user: UserReference = { source: 'linuxdo', id: '7', username: 'alice', url: 'https://linux.do/u/alice' };
-const userB: UserReference = { source: 'linuxdo', id: '8', username: 'bob', url: 'https://linux.do/u/bob' };
+const user: UserReference = testForumUser('linuxdo', '7', 'alice');
+const userB: UserReference = testForumUser('linuxdo', '8', 'bob');
 
 function topic(id: string): Topic {
-  return {
-    source: 'linuxdo',
-    id,
-    title: `Topic ${id}`,
-    author: 'alice',
-    url: `https://linux.do/t/${id}`,
-    createdAt: '2026-01-01T00:00:00.000Z',
-    replyCount: 0
-  };
+  return createTestTopic('linuxdo', id, { createdAt: '2026-01-01T00:00:00.000Z', replyCount: 0 });
 }
 
 const tabUpdateObserver = createContext<((label: string) => void) | null>(null);
@@ -473,9 +453,7 @@ describe('App navigator UI state', () => {
       const tab = view.getByTestId(`main-tab-${route}`);
       expect(target).toBeTruthy();
 
-      await act(async () => {
-        expect(pushTopicRoute({ topic: topicA })).toBe(true);
-      });
+      await act(async () => expect(pushTopicRoute({ topic: topicA })).toBe(true));
       await waitFor(() => expect(view.getByText('Topic A')).toBeTruthy());
 
       expect(Object.is(view.getByTestId(`main-tab-${route}`, { includeHiddenElements: true }), tab)).toBe(true);
@@ -546,17 +524,13 @@ describe('App navigator UI state', () => {
       pushUserRoute(user, 'replies');
     });
     await waitFor(() => expect(view.getByLabelText('7用户筛选').props.value).toBe('replies'));
-    await act(async () => {
-      navigationRef.goBack();
-    });
+    await act(async () => navigationRef.goBack());
     await waitFor(() => expect(view.getByLabelText('我的状态').props.value).toBe('expanded-nodeseek'));
     await act(async () => {
       openNodeSeekCreditsRoute({ identityKey: 'nodeseek:42', userId: '42' });
     });
     await waitFor(() => expect(view.getByText('鸡腿流水 nodeseek:42')).toBeTruthy());
-    await act(async () => {
-      navigationRef.goBack();
-    });
+    await act(async () => navigationRef.goBack());
     await waitFor(() => expect(view.getByLabelText('我的状态').props.value).toBe('expanded-nodeseek'));
     await act(async () => {
       openNodeSeekCreditsRoute({ identityKey: 'nodeseek:42', userId: '42', currency: 'stardust' });
@@ -634,9 +608,7 @@ describe('App navigator UI state', () => {
             nodeseek: `https://www.nodeseek.com/post-${id}-1`,
             yaohuo: `https://www.yaohuo.me/bbs-${id}.html`
           }[source];
-          await act(async () => {
-            expect(pushTopicRoute({ topic: { ...topic(id), source, url } })).toBe(true);
-          });
+          await act(async () => expect(pushTopicRoute({ topic: { ...topic(id), source, url } })).toBe(true));
           expect(navigationRef.getCurrentRoute()).toMatchObject({ name: 'Topic', params: { topic: { id, source } } });
           expect(navigationRef.getRootState()?.routes).toHaveLength(index + 2);
           routeKeys.push(navigationRef.getCurrentRoute()!.key);
@@ -679,9 +651,7 @@ describe('App navigator UI state', () => {
     });
     await waitFor(() => expect(view.getByText('新主题编辑页')).toBeTruthy());
     expect(navigationRef.getRootState()!.routes.filter((route) => route.name === 'TopicComposer')).toHaveLength(1);
-    await act(async () => {
-      navigationRef.goBack();
-    });
+    await act(async () => navigationRef.goBack());
     await waitFor(() => expect(view.getByLabelText('首页状态').props.value).toBe('保留首页状态'));
     expect(navigationRef.getRootState()!.routes).toHaveLength(1);
     expect(navigationRef.getRootState()!.routes[0]!.key).toBe(originalRootKey);
@@ -800,8 +770,7 @@ describe('App navigator UI state', () => {
     const routeKey = navigationRef.getCurrentRoute()!.key;
 
     await view.rerender(<Navigator moreBadgeState="update" />);
-    expect(view.getByLabelText('消息')).toBeTruthy();
-    expect(view.getByLabelText('我的，有可用更新')).toBeTruthy();
+    expectLabels(view, '消息', '我的，有可用更新');
     expect(badge('notifications')).toBeNull();
     expect(badge('more')).toBeVisible();
 
@@ -830,9 +799,7 @@ describe('App navigator UI state', () => {
     expectNoRipple(searchTab);
     expect(searchTab.props.hoverEffect).toBeUndefined();
 
-    await act(async () => {
-      expect(openNotificationsRoute('linuxdo')).toBe(true);
-    });
+    await act(async () => expect(openNotificationsRoute('linuxdo')).toBe(true));
     await waitFor(() => expect(view.getByText('消息页面')).toBeTruthy());
     expect(navigationRef.getCurrentRoute()).toMatchObject({ name: 'notifications', params: { source: 'linuxdo' } });
     expect(navigationRef.getRootState()?.routes).toHaveLength(1);
@@ -856,16 +823,12 @@ describe('App navigator UI state', () => {
 
   it('ignores a queued notification settings press after its tab loses focus', async () => {
     const view = await renderNavigator();
-    await act(async () => {
-      expect(openNotificationsRoute('linuxdo')).toBe(true);
-    });
+    await act(async () => expect(openNotificationsRoute('linuxdo')).toBe(true));
     const settings = await view.findByLabelText('消息通知设置');
     const queuedPress = settings.props.onClick;
     expect(typeof queuedPress).toBe('function');
 
-    await act(async () => {
-      expect(pushTopicRoute({ topic: topicA })).toBe(true);
-    });
+    await act(async () => expect(pushTopicRoute({ topic: topicA })).toBe(true));
     await waitFor(() => expect(navigationRef.getCurrentRoute()?.name).toBe('Topic'));
     await act(async () => {
       queuedPress({ target: 1, currentTarget: 1, nativeEvent: {} });
@@ -883,9 +846,9 @@ describe('App navigator UI state', () => {
     const queuedPress = view.getByLabelText('返回').props.onClick;
     expect(typeof queuedPress).toBe('function');
 
-    await act(async () => {
-      expect(pushTopicRoute({ topic: topicA, location: { kind: 'reply', target: { floor: 7 } } })).toBe(true);
-    });
+    await act(async () =>
+      expect(pushTopicRoute({ topic: topicA, location: { kind: 'reply', target: { floor: 7 } } })).toBe(true)
+    );
     const opened = navigationRef.getCurrentRoute();
     expect(opened?.name).toBe('Topic');
     await act(async () => {
@@ -905,9 +868,7 @@ describe('App navigator UI state', () => {
       location: { kind: 'reply', target: { floor: 155, pageHint: 16 } },
       topic: topicA
     };
-    await act(async () => {
-      expect(pushTopicRoute(destination)).toBe(true);
-    });
+    await act(async () => expect(pushTopicRoute(destination)).toBe(true));
 
     await waitFor(() => expect(navigationRef.getCurrentRoute()).toMatchObject({ name: 'Topic', params: destination }));
   });
@@ -955,9 +916,7 @@ describe('App navigator UI state', () => {
       await expectFocusedTab(label);
     }
 
-    await act(async () => {
-      expect(pushTopicRoute({ topic: topicA })).toBe(true);
-    });
+    await act(async () => expect(pushTopicRoute({ topic: topicA })).toBe(true));
     await waitFor(() => expect(view.getByText('Topic A')).toBeTruthy());
     await expectFocusedTab(null);
     await act(async () => navigationRef.goBack());
@@ -979,21 +938,16 @@ describe('App navigator UI state', () => {
     await waitFor(() => expect(view.getByLabelText('搜索状态').props.value).toBe('search-state'));
     expect(view.getByLabelText('我的，有可用更新')).toBeTruthy();
 
-    await act(async () => {
-      expect(pushTopicRoute({ topic: topicA })).toBe(true);
-    });
+    await act(async () => expect(pushTopicRoute({ topic: topicA })).toBe(true));
     await waitFor(() => expect(view.getByText('Topic A')).toBeTruthy());
     await fireEvent.changeText(view.getByLabelText('A草稿'), 'draft-a');
     await fireEvent.changeText(view.getByLabelText('A筛选'), 'author');
     await fireEvent.changeText(view.getByLabelText('A滚动'), '480');
-    await fireEvent.press(view.getByLabelText('提交本地内容'));
-    await fireEvent.press(view.getByLabelText('打开 Topic B'));
+    await pressLabels(view, '提交本地内容', '打开 Topic B');
     await waitFor(() => expect(view.getByText('Topic B')).toBeTruthy());
     await fireEvent.changeText(view.getByLabelText('B草稿'), 'draft-b');
 
-    await act(async () => {
-      navigationRef.goBack();
-    });
+    await act(async () => navigationRef.goBack());
     await waitFor(() => {
       expect(view.getByLabelText('A草稿').props.value).toBe('draft-a');
       expect(view.getByLabelText('A筛选').props.value).toBe('author');
@@ -1008,57 +962,37 @@ describe('App navigator UI state', () => {
     await fireEvent.press(view.getByLabelText('打开用户 B'));
     await waitFor(() => expect(view.getByText('用户详情页面 bob')).toBeTruthy());
     await fireEvent.changeText(view.getByLabelText('8用户筛选'), 'topics-b');
-    await act(async () => {
-      navigationRef.goBack();
-    });
+    await act(async () => navigationRef.goBack());
     await waitFor(() => {
       expect(view.getByLabelText('7用户筛选').props.value).toBe('replies');
       expect(view.getByLabelText('7用户滚动').props.value).toBe('320');
     });
-    await act(async () => {
-      navigationRef.goBack();
-    });
+    await act(async () => navigationRef.goBack());
     await waitFor(() => expect(view.getByLabelText('A草稿').props.value).toBe('draft-a'));
 
     await fireEvent.press(view.getByLabelText('打开阅读设置'));
     await waitFor(() => expect(view.getByText('阅读设置页面')).toBeTruthy());
-    await act(async () => {
-      navigationRef.goBack();
-    });
+    await act(async () => navigationRef.goBack());
     await waitFor(() => expect(view.getByLabelText('A筛选').props.value).toBe('author'));
 
-    await fireEvent.press(view.getByLabelText('选择正文'));
-    await fireEvent.press(view.getByLabelText('打开回复框'));
-    await fireEvent.press(view.getByLabelText('打开图片预览'));
+    await pressLabels(view, '选择正文', '打开回复框', '打开图片预览');
     await waitFor(() => {
-      expect(view.getByText('A composer open')).toBeTruthy();
-      expect(view.getByText('A image open')).toBeTruthy();
-    });
-    await act(async () => {
-      navigationRef.goBack();
-    });
-    await waitFor(() => {
-      expect(view.getByText('A image closed')).toBeTruthy();
-      expect(view.getByText('A composer open')).toBeTruthy();
-      expect(view.getByText('Topic A')).toBeTruthy();
-    });
-    await act(async () => {
-      navigationRef.goBack();
-    });
-    await waitFor(() => {
-      expect(view.getByText('A composer closed')).toBeTruthy();
-      expect(view.getByText('Topic A')).toBeTruthy();
-      expect(view.getByText('正文已选择')).toBeTruthy();
+      expectTexts(view, 'A composer open', 'A image open');
     });
     await act(async () => navigationRef.goBack());
     await waitFor(() => {
-      expect(view.getByText('Topic A')).toBeTruthy();
-      expect(view.getByText('正文未选择')).toBeTruthy();
+      expectTexts(view, 'A image closed', 'A composer open', 'Topic A');
+    });
+    await act(async () => navigationRef.goBack());
+    await waitFor(() => {
+      expectTexts(view, 'A composer closed', 'Topic A', '正文已选择');
+    });
+    await act(async () => navigationRef.goBack());
+    await waitFor(() => {
+      expectTexts(view, 'Topic A', '正文未选择');
     });
 
-    await act(async () => {
-      expect(pushTopicRoute({ topic: topicB })).toBe(true);
-    });
+    await act(async () => expect(pushTopicRoute({ topic: topicB })).toBe(true));
 
     await waitFor(() => {
       expect(view.getByText('B originals active')).toBeTruthy();

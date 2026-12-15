@@ -3,7 +3,7 @@ import type { MoreScreenStyles } from '../styles';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { initializeRef } from '@/ui/hooks/initializeRef';
-import { Alert, Keyboard, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { Alert, Keyboard, Pressable, ScrollView, Text, useWindowDimensions, View } from 'react-native';
 import { ChevronRight, KeyRound, RefreshCw, Settings2, User } from 'lucide-react-native';
 import { AppTextInput as TextInput } from '@/ui/controls/InputControls';
 import { CredentialVaultError, type CredentialSummaries } from '@/platform/storage/credentialVault';
@@ -12,7 +12,7 @@ import type { AccountCenterCommand } from '@/domain/session/accountCenter';
 import type { UserDetails } from '@/domain/forum/models';
 import { Avatar } from '@/ui/avatar/Avatar';
 import type { SessionSite, SiteSessionViewModels } from '@/domain/session/siteSessionState';
-import { type ReaderStyleSettings, createUiTypography, type ReaderTheme, textSizeStyle } from '@/ui/theme/tokens';
+import { type ReaderTheme } from '@/ui/theme/tokens';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { IconButton } from '@/ui/controls/ButtonControls';
 import { ExpandableContent } from '@/ui/controls/ExpandableControls';
@@ -21,112 +21,9 @@ import { Portal } from '@gorhom/portal';
 import { createSettingsStyles } from '../settingsStyles';
 import { accountCenterSummary, createSiteAccountViews, type SiteAccountView } from '../accountCenter';
 import { SettingsAction, SettingsDisclosure, SettingsFormActions, SiteSettingRow } from './SettingsControls';
+import { createAccountCenterStyles } from '../accountStyles';
 
 type CommandHandler = (command: AccountCenterCommand) => void | Promise<void>;
-
-function createAccountCenterStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const actionColor = theme.dark ? theme.primary : theme.primaryStrong;
-  const ui = createUiTypography(settings);
-  return StyleSheet.create({
-    header: { alignItems: 'center', flexDirection: 'row', gap: 8, minHeight: 52 },
-    title: {
-      ...ui.text(theme.ink, 22),
-      flex: 1,
-      fontWeight: '600'
-    },
-    selectorRow: {
-      borderBottomColor: theme.line,
-      borderBottomWidth: StyleSheet.hairlineWidth,
-      flexDirection: 'row',
-      marginBottom: 0
-    },
-    siteTabs: {
-      flex: 1,
-      flexDirection: 'row',
-      minWidth: 0
-    },
-    settingsRow: {
-      borderTopColor: theme.line,
-      borderTopWidth: StyleSheet.hairlineWidth,
-      flexDirection: 'row'
-    },
-    settingsBody: { paddingTop: 2, paddingBottom: 6 },
-    sessionActions: { paddingTop: 4 },
-    siteTab: {
-      alignItems: 'center',
-      flex: 1,
-      justifyContent: 'center',
-      minHeight: 48,
-      paddingHorizontal: 6,
-      paddingVertical: 10
-    },
-    siteTabIndicator: {
-      backgroundColor: actionColor,
-      bottom: 0,
-      height: 2,
-      position: 'absolute',
-      width: 24
-    },
-    siteTabText: ui.weightedText('500', theme.muted, 13),
-    siteTabTextSelected: {
-      color: actionColor,
-      fontWeight: '600'
-    },
-    siteDetail: {
-      gap: 0,
-      paddingHorizontal: 0,
-      paddingTop: 0
-    },
-    accountPanel: {
-      backgroundColor: 'transparent'
-    },
-    siteOverview: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      gap: 10,
-      paddingHorizontal: 0,
-      paddingTop: 12,
-      paddingBottom: 12
-    },
-    siteOverviewCopy: {
-      flex: 1,
-      gap: 4,
-      minWidth: 0
-    },
-    identityName: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      gap: 6,
-      maxWidth: '100%'
-    },
-    siteTitle: {
-      flexShrink: 1,
-      ...textSizeStyle(ui.size(17)),
-      fontWeight: '600',
-      textAlign: 'left'
-    },
-    userTitle: textSizeStyle(ui.size(20)),
-    identityMeta: {
-      fontSize: ui.size(12),
-      lineHeight: ui.size(17),
-      textAlign: 'left'
-    },
-    section: {
-      gap: 4,
-      paddingBottom: 0,
-      paddingHorizontal: 0,
-      paddingTop: 0
-    },
-    accountFeatures: {
-      borderTopColor: theme.line,
-      borderTopWidth: StyleSheet.hairlineWidth,
-      gap: 2,
-      paddingHorizontal: 0,
-      paddingVertical: 2
-    },
-    loginAction: { minWidth: 68, maxWidth: '45%', paddingHorizontal: 8 }
-  });
-}
 
 function messageFromError(error: unknown) {
   return error instanceof Error ? error.message : '操作失败，请重试。';
@@ -318,6 +215,17 @@ function CredentialEditor({
         ? `已设置 · ${protection === 'biometric' ? '用户身份认证' : 'Android 本机加密'}`
         : undefined;
 
+  const inputProps = {
+    variant: 'outlined' as const,
+    autoCapitalize: 'none' as const,
+    autoComplete: 'off' as const,
+    importantForAutofill: 'no' as const,
+    autoCorrect: false,
+    style: styles.input,
+    onFocus: () => setKeyboardAvoidingEnabled(true),
+    onChange: recordUserInteraction
+  };
+
   return (
     <>
       <SiteSettingRow
@@ -355,34 +263,20 @@ function CredentialEditor({
           keyboardShouldPersistTaps="always"
         >
           <TextInput
-            variant="outlined"
+            {...inputProps}
             label="账号 / 邮箱"
             accessibilityLabel={`${view.label} 登录账号`}
             aria-label={`${view.label} 登录账号`}
-            autoCapitalize="none"
-            autoComplete="off"
-            importantForAutofill="no"
-            autoCorrect={false}
-            style={styles.input}
             value={account}
-            onFocus={() => setKeyboardAvoidingEnabled(true)}
-            onChange={recordUserInteraction}
             onChangeText={setAccount}
           />
           <TextInput
-            variant="outlined"
+            {...inputProps}
             label="密码"
             accessibilityLabel={`${view.label} 登录密码`}
             aria-label={`${view.label} 登录密码`}
-            autoCapitalize="none"
-            autoComplete="off"
-            importantForAutofill="no"
-            autoCorrect={false}
             secureTextEntry
-            style={styles.input}
             value={password}
-            onFocus={() => setKeyboardAvoidingEnabled(true)}
-            onChange={recordUserInteraction}
             onChangeText={setPassword}
           />
         </ScrollView>

@@ -7,11 +7,7 @@ const accountStatusMocks = vi.hoisted(() => ({
   nodeseek: vi.fn()
 }));
 
-vi.mock('expo-secure-store', () => ({
-  deleteItemAsync: vi.fn(async () => undefined),
-  getItemAsync: vi.fn(async () => null),
-  setItemAsync: vi.fn(async () => undefined)
-}));
+vi.mock('expo-secure-store', async () => (await import('../../tests/helpers/storageMocks')).emptySecureStore());
 
 vi.mock('react-native', () => ({ NativeModules: {} }));
 
@@ -25,6 +21,7 @@ vi.mock('@/sources/nodeseek/accountStatus', () => ({
 
 import { acceptForumReadResponse, registerForumReadResponseEvidence } from './forumSourceReadAttempt';
 import { readAccountStatus } from './accountRead';
+import { createTestSiteSession } from '../../tests/helpers/accountSessions';
 
 describe('forum Account read-attempt ownership', () => {
   it('turns only a raw Account HTTP 401 into terminal anonymous evidence', async () => {
@@ -65,12 +62,7 @@ describe('forum Account read-attempt ownership', () => {
         return response;
       };
       const observation: AccountStatusObservation = {
-        session: {
-          site: source,
-          status: 'anonymous',
-          cookieSummary: [],
-          isVerifying: false
-        }
+        session: createTestSiteSession(source)
       };
       const statusReader = accountStatusMocks[source];
       statusReader.mockImplementationOnce(async ({ fetcher: scopedFetcher }: { fetcher: Fetcher }) => {

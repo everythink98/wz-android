@@ -180,15 +180,12 @@ describe('runYaohuoAction', () => {
   it.each([
     ['', ''],
     [undefined, '淡定.gif']
-  ])(
-    'respects an explicit empty file reply face and keeps the upstream default when omitted',
-    async (face, expected) => {
-      const fetcher = fileReplyFetcher((html) => html.replace('value="淡定.gif"', 'value="淡定.gif" selected'));
-      const request = buildYaohuoReplyRequest({ topicId: 123, content: '回复', face, files });
-      await runYaohuoAction({ request, fetcher });
-      expect((fetcher.mock.calls[2]![1]!.body as FormData).get('face')).toBe(expected);
-    }
-  );
+  ])('sends file reply face %j or its upstream default (expected %j)', async (face, expected) => {
+    const fetcher = fileReplyFetcher((html) => html.replace('value="淡定.gif"', 'value="淡定.gif" selected'));
+    const request = buildYaohuoReplyRequest({ topicId: 123, content: '回复', face, files });
+    await runYaohuoAction({ request, fetcher });
+    expect((fetcher.mock.calls[2]![1]!.body as FormData).get('face')).toBe(expected);
+  });
 
   it('retains the caller user agent for the file form and POST and reports the credential stage', async () => {
     const fetcher = fileReplyFetcher();

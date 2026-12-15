@@ -329,9 +329,7 @@ class FullscreenPlayerActivityEarlyExitTest {
     }
   }
 
-  @Test
-  fun missingTokenFinishesAndDestroysWithoutInitializedView() {
-    val intent = Intent(RuntimeEnvironment.getApplication(), FullscreenPlayerActivity::class.java)
+  private fun assertEarlyExit(intent: Intent) {
     val controller = Robolectric.buildActivity(FullscreenPlayerActivity::class.java, intent)
     try {
       val activity = controller.create().get()
@@ -344,18 +342,16 @@ class FullscreenPlayerActivityEarlyExitTest {
   }
 
   @Test
+  fun missingTokenFinishesAndDestroysWithoutInitializedView() {
+    val intent = Intent(RuntimeEnvironment.getApplication(), FullscreenPlayerActivity::class.java)
+    assertEarlyExit(intent)
+  }
+
+  @Test
   fun unclaimedTokenFinishesAndDestroysWithoutInitializedView() {
     val intent = Intent(RuntimeEnvironment.getApplication(), FullscreenPlayerActivity::class.java)
       .putExtra(VideoManager.INTENT_FULLSCREEN_HANDOFF_KEY, UUID.randomUUID().toString())
-    val controller = Robolectric.buildActivity(FullscreenPlayerActivity::class.java, intent)
-    try {
-      val activity = controller.create().get()
-      assertTrue(activity.isFinishing)
-      activity.finish()
-      assertTrue(activity.isFinishing)
-    } finally {
-      controller.destroy()
-    }
+    assertEarlyExit(intent)
   }
 
   @Test
@@ -388,10 +384,7 @@ class FullscreenPlayerActivityEarlyExitTest {
       owner.listener.onRenderedFirstFrame()
       owner.listener.onPlayerError(frameError())
       owner.release()
-      assertEquals(0, owner.image.pendingFrames)
-      assertEquals(1, fixture.imageRemovals(owner.image))
-      assertEquals(1, owner.image.clears)
-      assertEquals(1, fixture.removals(owner))
+      fixture.assertFrameReleased(owner)
     } finally {
       owner.release()
     }
@@ -491,15 +484,19 @@ class FullscreenPlayerActivityEarlyExitTest {
         owner.listener.onPlayerError(frameError())
         owner.release()
         owner.release()
-        assertEquals(0, owner.image.pendingFrames)
-        assertEquals(1, fixture.imageRemovals(owner.image))
-        assertEquals(1, owner.image.clears)
-        assertEquals(1, fixture.removals(owner))
+        fixture.assertFrameReleased(owner)
       } finally {
         owner.release()
         if (field.get(activity) != null) controller.destroy()
       }
     }
+  }
+
+  private fun TransitionFixture.assertFrameReleased(owner: TransitionOwner) {
+    assertEquals(0, owner.image.pendingFrames)
+    assertEquals(1, imageRemovals(owner.image))
+    assertEquals(1, owner.image.clears)
+    assertEquals(1, removals(owner))
   }
 
   private fun frameError() = PlaybackException("controlled frame failure", null, PlaybackException.ERROR_CODE_UNSPECIFIED)

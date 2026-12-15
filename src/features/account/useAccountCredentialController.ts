@@ -79,6 +79,17 @@ export function useAccountCredentialController({
     return () => lifetime.abort();
   }, [fillSession, pendingWrites]);
 
+  const isOwnerCurrent = useCallback(
+    (owner: AbortSignal) => !owner.aborted && lifetimeRef.current.signal === owner,
+    []
+  );
+  const clearNativeFillIfCurrent = useCallback((site: CredentialSite, generation: number) => {
+    if (nativeFillGenerationRef.current === generation && nativeFillSiteRef.current === site) {
+      nativeFillSiteRef.current = null;
+      setNativeFillPendingSite(null);
+    }
+  }, []);
+
   const reloadCredentialSummaries = useCallback(async () => {
     const owner = lifetimeRef.current.signal;
     if (owner.aborted) return false;
@@ -86,21 +97,18 @@ export function useAccountCredentialController({
     const revisions = { ...summaryRevisionRef.current };
     const result = await loadCredentialSummariesWithTrace((site) => credentialVault.getSummary(site), {
       generation,
-      isCurrent: () =>
-        !owner.aborted && lifetimeRef.current.signal === owner && summaryLoadGenerationRef.current === generation,
+      isCurrent: () => isOwnerCurrent(owner) && summaryLoadGenerationRef.current === generation,
       isSiteCurrent: (site) => summaryRevisionRef.current[site] === revisions[site]
     });
     if (!result.ok) {
       if (result.summaries) setCredentialSummaries((current) => ({ ...current, ...result.summaries }));
-      if ('stale' in result) {
-        return false;
-      }
+      if ('stale' in result) return false;
       notifyRef.current(`读取保存的登录信息失败：${errorMessage(result.error)}`);
       return false;
     }
     setCredentialSummaries(result.summaries);
     return true;
-  }, [notifyRef]);
+  }, [isOwnerCurrent, notifyRef]);
 
   const finishCredentialFillTrace = useCallback(
     (
@@ -133,6 +141,23 @@ export function useAccountCredentialController({
     [fillSession, finishCredentialFillTrace, publishFill]
   );
 
+  const reportMissingCredential = useCallback(
+    (trace: DiagnosticTrace | null, site: CredentialSite, finish: () => void) => {
+      if (trace) {
+        markDiagnosticStage(trace, 'credential', {
+          site,
+          store: 'secure-store',
+          state: 'empty',
+          reason: 'missing_credential'
+        });
+      }
+      finish();
+      notifyRef.current('没有可用的保存登录信息，请重新保存。');
+      void reloadCredentialSummaries();
+    },
+    [notifyRef, reloadCredentialSummaries]
+  );
+
   const fillNativeForm = useCallback(
     async (
       site: CredentialSite,
@@ -140,23 +165,15 @@ export function useAccountCredentialController({
       isCurrent?: () => boolean
     ): Promise<boolean> => {
       const owner = lifetimeRef.current.signal;
-      if (owner.aborted) return false;
-      if (canPrepareCredentialFillRef.current?.(site) === false) return false;
+      if (owner.aborted || canPrepareCredentialFillRef.current?.(site) === false) return false;
       const generation = ++nativeFillGenerationRef.current;
       nativeFillSiteRef.current = site;
       setNativeFillPendingSite(site);
       const stillActive = () =>
-        !owner.aborted &&
-        lifetimeRef.current.signal === owner &&
+        isOwnerCurrent(owner) &&
         nativeFillGenerationRef.current === generation &&
         nativeFillSiteRef.current === site &&
         isCurrent?.() !== false;
-      const clearNativePending = () => {
-        if (nativeFillGenerationRef.current === generation && nativeFillSiteRef.current === site) {
-          nativeFillSiteRef.current = null;
-          setNativeFillPendingSite(null);
-        }
-      };
       const trace = beginDiagnosticTrace('credential', 'load', {
         site,
         store: 'secure-store',
@@ -171,15 +188,9 @@ export function useAccountCredentialController({
           return false;
         }
         if (!credential) {
-          markDiagnosticStage(trace, 'credential', {
-            site,
-            store: 'secure-store',
-            state: 'empty',
-            reason: 'missing_credential'
-          });
-          finishDiagnosticTrace(trace, 'blocked', { site, reason: 'missing_credential' });
-          notifyRef.current('没有可用的保存登录信息，请重新保存。');
-          void reloadCredentialSummaries();
+          reportMissingCredential(trace, site, () =>
+            finishDiagnosticTrace(trace, 'blocked', { site, reason: 'missing_credential' })
+          );
           return false;
         }
         markDiagnosticStage(trace, 'credential', { site, store: 'secure-store', state: 'loaded' });
@@ -196,21 +207,23 @@ export function useAccountCredentialController({
           return false;
         }
         const reason = normalizeDiagnosticReason(error);
-        markDiagnosticStage(trace, 'credential', {
-          site,
-          store: 'secure-store',
-          state: 'error',
-          reason
-        });
+        markDiagnosticStage(trace, 'credential', { site, store: 'secure-store', state: 'error', reason });
         finishDiagnosticTrace(trace, reason === 'canceled' ? 'canceled' : 'failure', { site, reason });
         notifyRef.current(`未填入登录信息：${errorMessage(error)}`);
         void reloadCredentialSummaries();
         return false;
       } finally {
-        clearNativePending();
+        clearNativeFillIfCurrent(site, generation);
       }
     },
-    [canPrepareCredentialFillRef, notifyRef, reloadCredentialSummaries]
+    [
+      canPrepareCredentialFillRef,
+      clearNativeFillIfCurrent,
+      isOwnerCurrent,
+      notifyRef,
+      reloadCredentialSummaries,
+      reportMissingCredential
+    ]
   );
 
   const retireCredentialFillDocument = useCallback(
@@ -371,13 +384,7 @@ export function useAccountCredentialController({
       fillSession.consumeForm(site);
       publishFill();
       const canFinish = () => {
-        if (
-          fillState.owner.aborted ||
-          lifetimeRef.current.signal !== fillState.owner ||
-          fillSession.active !== fillState
-        ) {
-          return false;
-        }
+        if (!isOwnerCurrent(fillState.owner) || fillSession.active !== fillState) return false;
         if (readDocument() !== webView) {
           retireCredentialFillDocument(site, fillState.attempt);
           return false;
@@ -388,20 +395,14 @@ export function useAccountCredentialController({
         .readForFill(site)
         .then((credential) => {
           if (!canFinish()) return;
-          if (!credential || fillSession.site !== site) {
-            if (!credential) {
-              markDiagnosticStage(fillTrace, 'credential', {
-                site,
-                store: 'secure-store',
-                state: 'empty',
-                reason: 'missing_credential'
-              });
-              finishCredentialFillTrace(site, 'blocked', { reason: 'missing_credential' }, fillTrace);
-              notifyRef.current('没有可用的保存登录信息，请重新保存。');
-              void reloadCredentialSummaries();
-            } else {
-              finishCredentialFillTrace(site, 'stale', { reason: 'superseded' }, fillTrace);
-            }
+          if (!credential) {
+            reportMissingCredential(fillTrace, site, () =>
+              finishCredentialFillTrace(site, 'blocked', { reason: 'missing_credential' }, fillTrace)
+            );
+            return;
+          }
+          if (fillSession.site !== site) {
+            finishCredentialFillTrace(site, 'stale', { reason: 'superseded' }, fillTrace);
             return;
           }
           markDiagnosticStage(fillTrace, 'credential', { site, store: 'secure-store', state: 'loaded' });
@@ -425,9 +426,11 @@ export function useAccountCredentialController({
     [
       fillSession,
       finishCredentialFillTrace,
+      isOwnerCurrent,
       notifyRef,
       publishFill,
       reloadCredentialSummaries,
+      reportMissingCredential,
       retireCredentialFillDocument
     ]
   );
@@ -453,14 +456,8 @@ export function useAccountCredentialController({
           const armedGeneration = ++nativeFillGenerationRef.current;
           nativeFillSiteRef.current = command.site;
           setNativeFillPendingSite(command.site);
-          const opened = openCustomLoginRef.current(command.site, true);
-          if (
-            !opened &&
-            nativeFillGenerationRef.current === armedGeneration &&
-            nativeFillSiteRef.current === command.site
-          ) {
-            nativeFillSiteRef.current = null;
-            setNativeFillPendingSite(null);
+          if (!openCustomLoginRef.current(command.site, true)) {
+            clearNativeFillIfCurrent(command.site, armedGeneration);
           }
           return;
         }
@@ -468,109 +465,97 @@ export function useAccountCredentialController({
         return;
       }
 
-      const generation = ++summaryRevisionRef.current[command.site];
+      const { site } = command;
+      const generation = ++summaryRevisionRef.current[site];
+      const write = { owner: lifetimeRef.current.signal };
+      const commitSummary = (
+        trace: DiagnosticTrace,
+        summary: CredentialSummaries[CredentialSite],
+        message: string,
+        extraFields: DiagnosticFields = {}
+      ) => {
+        if (!isOwnerCurrent(write.owner)) {
+          finishDiagnosticTrace(trace, 'stale', { site, reason: 'canceled' });
+          return;
+        }
+        setCredentialSummaries((current) => ({ ...current, [site]: summary }));
+        markDiagnosticStage(trace, 'apply', { site, state: 'status-updated' });
+        finishDiagnosticTrace(trace, 'success', { site, ...extraFields });
+        notifyRef.current(message);
+      };
+      pendingWrites.add(write);
       if (command.type === 'save-credential') {
         const isAuthenticationRequired = command.allowUnprotected !== true;
         const trace = beginDiagnosticTrace('credential', 'save', {
-          site: command.site,
+          site,
           store: 'secure-store',
           generation,
           isAuthenticationRequired
         });
-        markDiagnosticStage(trace, 'guard', { site: command.site, state: 'pending', generation });
+        markDiagnosticStage(trace, 'guard', { site, state: 'pending', generation });
         markDiagnosticStage(trace, 'credential', {
-          site: command.site,
+          site,
           state: isAuthenticationRequired ? 'pending' : 'not-required',
           isAuthenticationRequired
         });
-        const write = { owner: lifetimeRef.current.signal };
-        pendingWrites.add(write);
         try {
-          const summary = await credentialVault.save(command.site, {
+          const summary = await credentialVault.save(site, {
             account: command.account,
             password: command.password,
             ...(command.allowUnprotected ? { allowUnprotected: true } : {})
           });
           const didUseBiometric = summary.protection === 'biometric';
-          markDiagnosticStage(trace, 'persist', {
-            site: command.site,
-            store: 'secure-store',
-            state: 'saved',
-            didUseBiometric
-          });
-          if (write.owner.aborted || lifetimeRef.current.signal !== write.owner) {
-            finishDiagnosticTrace(trace, 'stale', { site: command.site, reason: 'canceled' });
-            return;
-          }
-          setCredentialSummaries((current) => ({ ...current, [command.site]: summary }));
-          markDiagnosticStage(trace, 'apply', { site: command.site, state: 'status-updated' });
-          finishDiagnosticTrace(trace, 'success', { site: command.site, didUseBiometric });
-          notifyRef.current('登录信息已安全保存。');
+          markDiagnosticStage(trace, 'persist', { site, store: 'secure-store', state: 'saved', didUseBiometric });
+          commitSummary(trace, summary, '登录信息已安全保存。', { didUseBiometric });
           return;
         } catch (error) {
           const blocked =
             error instanceof CredentialVaultError &&
             (error.code === 'biometric-unavailable' || error.code === 'invalid-input');
           const reason = blocked ? 'unsupported' : normalizeDiagnosticReason(error);
-          markDiagnosticStage(trace, blocked ? 'guard' : 'persist', {
-            site: command.site,
-            state: 'failure',
-            reason
-          });
+          markDiagnosticStage(trace, blocked ? 'guard' : 'persist', { site, state: 'failure', reason });
           finishDiagnosticTrace(trace, blocked ? 'blocked' : reason === 'canceled' ? 'canceled' : 'failure', {
-            site: command.site,
+            site,
             reason
           });
           throw error;
         } finally {
           pendingWrites.delete(write);
-          summaryRevisionRef.current[command.site] += 1;
+          summaryRevisionRef.current[site] += 1;
         }
       }
 
-      const trace = beginDiagnosticTrace('credential', 'delete', {
-        site: command.site,
-        store: 'secure-store',
-        generation
-      });
-      markDiagnosticStage(trace, 'guard', { site: command.site, state: 'confirmed', generation });
+      const trace = beginDiagnosticTrace('credential', 'delete', { site, store: 'secure-store', generation });
+      markDiagnosticStage(trace, 'guard', { site, state: 'confirmed', generation });
       let deleted = false;
-      const write = { owner: lifetimeRef.current.signal };
-      pendingWrites.add(write);
       try {
-        await credentialVault.delete(command.site);
+        await credentialVault.delete(site);
         deleted = true;
-        markDiagnosticStage(trace, 'persist', { site: command.site, store: 'secure-store', state: 'cleared' });
-        const summary = await credentialVault.getSummary(command.site);
-        if (write.owner.aborted || lifetimeRef.current.signal !== write.owner) {
-          finishDiagnosticTrace(trace, 'stale', { site: command.site, reason: 'canceled' });
-          return;
-        }
-        setCredentialSummaries((current) => ({ ...current, [command.site]: summary }));
-        markDiagnosticStage(trace, 'apply', { site: command.site, state: 'status-updated' });
-        finishDiagnosticTrace(trace, 'success', { site: command.site });
-        notifyRef.current('已删除保存的登录信息，当前网站登录未受影响。');
+        markDiagnosticStage(trace, 'persist', { site, store: 'secure-store', state: 'cleared' });
+        const summary = await credentialVault.getSummary(site);
+        commitSummary(trace, summary, '已删除保存的登录信息，当前网站登录未受影响。');
       } catch (error) {
-        if (
-          error instanceof CredentialDeletionIncompleteError &&
-          !write.owner.aborted &&
-          lifetimeRef.current.signal === write.owner
-        ) {
-          setCredentialSummaries((current) => ({ ...current, [command.site]: error.summary }));
+        if (error instanceof CredentialDeletionIncompleteError && isOwnerCurrent(write.owner)) {
+          setCredentialSummaries((current) => ({ ...current, [site]: error.summary }));
         }
-        markDiagnosticStage(trace, deleted ? 'apply' : 'persist', {
-          site: command.site,
-          state: 'error',
-          reason: 'storage_error'
-        });
-        finishDiagnosticTrace(trace, 'failure', { site: command.site, reason: 'storage_error' });
+        markDiagnosticStage(trace, deleted ? 'apply' : 'persist', { site, state: 'error', reason: 'storage_error' });
+        finishDiagnosticTrace(trace, 'failure', { site, reason: 'storage_error' });
         throw error;
       } finally {
         pendingWrites.delete(write);
-        summaryRevisionRef.current[command.site] += 1;
+        summaryRevisionRef.current[site] += 1;
       }
     },
-    [canPrepareCredentialFillRef, notifyRef, openAccountLogin, openCustomLoginRef, pendingWrites, refreshAccountStatus]
+    [
+      canPrepareCredentialFillRef,
+      clearNativeFillIfCurrent,
+      isOwnerCurrent,
+      notifyRef,
+      openAccountLogin,
+      openCustomLoginRef,
+      pendingWrites,
+      refreshAccountStatus
+    ]
   );
 
   return {

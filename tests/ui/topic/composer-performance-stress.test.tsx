@@ -12,11 +12,7 @@ import {
 } from '../composerSubmissionFixture';
 
 // Native sheet geometry and WebView DOM rendering remain device evidence.
-jest.mock('react-native-reanimated', () => ({
-  ...jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated'),
-  __esModule: true,
-  useAnimatedReaction: () => {}
-}));
+jest.mock('react-native-reanimated', () => require('../reanimatedMock').createReanimatedMock({ noopReaction: true }));
 jest.mock('react-native-safe-area-context', () => ({
   ...jest.requireActual<typeof import('react-native-safe-area-context')>('react-native-safe-area-context'),
   useSafeAreaInsets: () => ({ top: 24, bottom: 16, left: 0, right: 0 }),

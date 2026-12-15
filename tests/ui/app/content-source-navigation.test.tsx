@@ -6,9 +6,10 @@ jest.mock('@/platform/storage/readerDataStore', () => ({
 import { focusManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { createEmptyReaderState } from '@/domain/reader/readerRecordState';
-import { projectTestAccountSessions } from '../../helpers/accountSessions';
+import { projectTestAccountSessions, createSiteSessionStates } from '../../helpers/accountSessions';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { cleanup } from '@testing-library/react-native';
+import { actAndWait } from '../../helpers/actAndWait';
 import { DefaultTheme } from '@react-navigation/native';
 import React from 'react';
 import { Alert, BackHandler, Linking, Pressable, Text } from 'react-native';
@@ -28,7 +29,6 @@ import type { FeedResponse, FeedSource, Topic, UserIdentity, UserReference } fro
 import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { projectContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
-import { createSiteSessionStates } from '@/domain/session/siteSessionState';
 import { FeedRoute, FeedRouteRuntimeProvider, type FeedRouteRuntimeValue } from '@/features/feed/FeedRoute';
 import { useFeedController } from '@/features/feed/useFeedController';
 import { LibraryRoute } from '@/features/library/LibraryRoute';
@@ -47,32 +47,10 @@ import { createAppQueryClient } from '@/platform/query/serverState';
 import { queryReaderCategories, queryReaderPage } from '@/platform/storage/readerDataStore';
 import type { ReadGateway } from '@/sources/readGateway';
 import { createTheme, fontFamilyValue } from '@/ui/theme/tokens';
-import { act, fireEvent, render, waitFor } from '../render';
+import { pressTestIds, pressTexts, act, fireEvent, render, waitFor } from '../render';
 import { createAppStyles } from '@/app/styles';
+import { createTestTopic, testForumUser } from '../../helpers/topicFixtures';
 
-jest.mock('lucide-react-native', () => {
-  const Icon = () => null;
-  return {
-    Bell: Icon,
-    Check: Icon,
-    ChevronDown: Icon,
-    ChevronLeft: Icon,
-    ChevronRight: Icon,
-    Eye: Icon,
-    Home: Icon,
-    ListFilter: Icon,
-    MessageCircle: Icon,
-    MoreHorizontal: Icon,
-    Search: Icon,
-    Settings: Icon,
-    SlidersHorizontal: Icon,
-    SquarePen: Icon,
-    Star: Icon,
-    Trash2: Icon,
-    UserRound: Icon,
-    X: Icon
-  };
-});
 jest.mock('react-native-webview', () => ({ WebView: () => null }));
 jest.mock('@/features/feed/useFeedController', () => ({ useFeedController: jest.fn() }));
 jest.mock('@/features/search/useSearchController', () => ({ useSearchController: jest.fn() }));
@@ -252,15 +230,11 @@ const disabledTopicReaderData = {
     )
   }
 };
-const disabledTopic: Topic = {
-  source: 'yaohuo',
-  id: '42',
+const disabledTopic: Topic = createTestTopic('yaohuo', '42', {
   title: '停用来源主题',
-  author: 'alice',
-  url: 'https://www.yaohuo.me/bbs-42.html',
   createdAt: '2026-01-01T00:00:00.000Z',
   replyCount: 0
-};
+});
 const theme = createTheme(readerData.settings);
 const styles = createAppStyles(
   theme,
@@ -485,6 +459,41 @@ function mockUseRealFeedController() {
     );
 }
 
+function mockUseRealSearchController() {
+  jest
+    .mocked(useSearchController)
+    .mockImplementation(
+      jest.requireActual<typeof import('@/features/search/useSearchController')>(
+        '@/features/search/useSearchController'
+      ).useSearchController
+    );
+}
+
+function mockUseRealReaderDataActions() {
+  jest
+    .mocked(useReaderDataActionsController)
+    .mockImplementation(
+      jest.requireActual<typeof import('@/features/library/useReaderDataActionsController')>(
+        '@/features/library/useReaderDataActionsController'
+      ).useReaderDataActionsController
+    );
+}
+
+async function renderNavigatorWithLinking() {
+  const subscription = Linking.addEventListener('url', () => {});
+  const addEventListener = jest.fn<TestLinking['addEventListener']>(() => subscription);
+  const view = await render(<Navigator linking={{ addEventListener, getInitialURL: async () => null }} />);
+  await waitFor(() => expect(navigationRef.isReady()).toBe(true));
+  return {
+    addEventListener,
+    emitUrl: (url: string) => {
+      const [[, onUrl]] = addEventListener.mock.calls;
+      onUrl({ url });
+    },
+    view
+  };
+}
+
 describe('content-source management navigation', () => {
   beforeEach(() => {
     mockFeedScreenMountCount = 0;
@@ -528,12 +537,7 @@ describe('content-source management navigation', () => {
         await act(() => navigateMainTab('more'));
         const account = mockMoreAccount!;
         const library = mockMoreLibrary!;
-        const user: UserIdentity = {
-          source: 'nodeseek',
-          id: '7',
-          username: 'alice',
-          url: 'https://www.nodeseek.com/space/7'
-        };
+        const user: UserIdentity = testForumUser('nodeseek', '7', 'alice');
         const open = () =>
           destination === 'user'
             ? account.center.command({ type: 'open-user', user })
@@ -638,10 +642,7 @@ describe('content-source management navigation', () => {
       const measure = jest
         .spyOn(nativeHostMocks.view, 'measureInWindow')
         .mockImplementation((callback) => callback(40, 200, 180, 36));
-      const subscription = Linking.addEventListener('url', () => {});
-      const addEventListener = jest.fn<TestLinking['addEventListener']>(() => subscription);
-      const linking: TestLinking = { addEventListener, getInitialURL: async () => null };
-      const view = await render(<Navigator linking={linking} />);
+      const { emitUrl, view } = await renderNavigatorWithLinking();
       const systemBack = () =>
         [...handlers]
           .reverse()
@@ -649,14 +650,12 @@ describe('content-source management navigation', () => {
       const isExpanded = () =>
         control === 'appearance' ? Boolean(view.queryByText('外观面板已展开')) : Boolean(view.queryByLabelText('4 次'));
       try {
-        await waitFor(() => expect(navigationRef.isReady()).toBe(true));
         await fireEvent.press(view.getByTestId('main-tab-more'));
         await fireEvent.press(view.getByLabelText(control === 'appearance' ? '展开外观' : '读取通道自愈阈值'));
         await waitFor(() => expect(isExpanded()).toBe(true));
 
-        const [[, onUrl]] = addEventListener.mock.calls;
         await act(async () => {
-          onUrl({ url: disabledTopic.url });
+          emitUrl(disabledTopic.url);
           expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
           expect(systemBack()).toBe(true);
         });
@@ -802,9 +801,7 @@ describe('content-source management navigation', () => {
           .mockResolvedValue({ ...emptyFeed, items: [latest] });
         const view = await openHome(getFeed);
         await waitFor(() => expect(view.getByText(first.title)).toBeTruthy());
-        await act(async () => {
-          await mockFeedLoadMoreCallbacks.at(-1)!();
-        });
+        await actAndWait(() => mockFeedLoadMoreCallbacks.at(-1)!());
         await waitFor(() => expect(view.getByText(second.title)).toBeTruthy());
         mockFeedOffset = offset;
         await act(() => mockFeedOpenTopic!(second));
@@ -818,9 +815,7 @@ describe('content-source management navigation', () => {
         expect(getFeed.mock.calls.map(([request]) => request.page)).toEqual(refresh ? [1, 2, 1] : [1, 2]);
         expect(mockFeedScreenMountCount).toBe(1);
         if (!refresh) {
-          await act(async () => {
-            await mockFeedLoadMoreCallbacks.at(-1)!();
-          });
+          await actAndWait(() => mockFeedLoadMoreCallbacks.at(-1)!());
           expect(getFeed.mock.calls[2][0]).toMatchObject({ page: 3, cursor: 'continue' });
         }
       }
@@ -842,9 +837,7 @@ describe('content-source management navigation', () => {
       await act(() => delayed.resolve({ ...emptyFeed, items: [latest] }));
       await waitFor(() => expect(client.isFetching()).toBe(0));
       expect(view.queryByText(latest.title)).toBeNull();
-      await act(async () => {
-        await mockFeedLoadMoreCallbacks.at(-1)!();
-      });
+      await actAndWait(() => mockFeedLoadMoreCallbacks.at(-1)!());
       expect(getFeed.mock.calls[2][0]).toMatchObject({ page: 2, cursor: 'old' });
       await waitFor(() => expect(view.getByText(second.title)).toBeTruthy());
     });
@@ -976,9 +969,7 @@ describe('content-source management navigation', () => {
     const view = await render(<Navigator />);
     await waitFor(() => expect(navigationRef.isReady()).toBe(true));
 
-    await act(async () => {
-      expect(pushTopicRoute({ topic: disabledTopic })).toBe(true);
-    });
+    await act(async () => expect(pushTopicRoute({ topic: disabledTopic })).toBe(true));
     await waitFor(() => {
       expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
       expect(view.getByText('妖火已停用')).toBeTruthy();
@@ -996,16 +987,12 @@ describe('content-source management navigation', () => {
   it.each([true, false])('changes Feed source only for a focused tab press (leave: %s)', async (leave) => {
     mockRealListScreen = 'feed';
     mockUseRealFeedController();
-    const subscription = Linking.addEventListener('url', () => {});
-    const addEventListener = jest.fn<TestLinking['addEventListener']>(() => subscription);
-    const view = await render(<Navigator linking={{ addEventListener, getInitialURL: async () => null }} />);
+    const { emitUrl, view } = await renderNavigatorWithLinking();
     try {
-      await waitFor(() => expect(navigationRef.isReady()).toBe(true));
       expect(view.getByTestId('feed-source-all').props.accessibilityState).toMatchObject({ selected: true });
-      const [[, onUrl]] = addEventListener.mock.calls;
       await act(async () => {
         if (leave) {
-          onUrl({ url: disabledTopic.url });
+          emitUrl(disabledTopic.url);
           expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
         }
         await fireEvent.press(view.getByTestId('feed-source-v2ex', { includeHiddenElements: true }));
@@ -1027,22 +1014,16 @@ describe('content-source management navigation', () => {
     async (mode) => {
       mockRealListScreen = 'feed';
       mockUseRealFeedController();
-      const subscription = Linking.addEventListener('url', () => {});
-      const addEventListener = jest.fn<TestLinking['addEventListener']>(() => subscription);
-      const linking: TestLinking = { addEventListener, getInitialURL: async () => null };
-      const view = await render(<Navigator linking={linking} />);
+      const { addEventListener, emitUrl, view } = await renderNavigatorWithLinking();
       try {
-        await waitFor(() => expect(navigationRef.isReady()).toBe(true));
-        await fireEvent.press(view.getByTestId('feed-source-v2ex'));
-        await fireEvent.press(view.getByTestId('feed-list-filter'));
+        await pressTestIds(view, 'feed-source-v2ex', 'feed-list-filter');
         await fireEvent.press(view.getByLabelText('最新'));
         await fireEvent.press(view.getByTestId('feed-list-filter'));
         expect(view.getByLabelText('关闭列表筛选菜单')).toBeTruthy();
 
         expect(addEventListener).toHaveBeenCalledTimes(1);
-        const [[, onUrl]] = addEventListener.mock.calls;
         await act(async () => {
-          onUrl({ url: disabledTopic.url });
+          emitUrl(disabledTopic.url);
           if (mode === 'queued-option') {
             expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
             await fireEvent.press(view.getByLabelText('最热', { includeHiddenElements: true }));
@@ -1067,25 +1048,13 @@ describe('content-source management navigation', () => {
     'retires a %s search filter draft when a warm link opens a topic',
     async (mode) => {
       mockRealListScreen = 'search';
-      jest
-        .mocked(useSearchController)
-        .mockImplementation(
-          jest.requireActual<typeof import('@/features/search/useSearchController')>(
-            '@/features/search/useSearchController'
-          ).useSearchController
-        );
-      const subscription = Linking.addEventListener('url', () => {});
-      const addEventListener = jest.fn<TestLinking['addEventListener']>(() => subscription);
-      const linking: TestLinking = { addEventListener, getInitialURL: async () => null };
-      const view = await render(<Navigator linking={linking} />);
+      mockUseRealSearchController();
+      const { addEventListener, emitUrl, view } = await renderNavigatorWithLinking();
       try {
-        await waitFor(() => expect(navigationRef.isReady()).toBe(true));
-        await fireEvent.press(view.getByTestId('main-tab-search'));
-        await fireEvent.press(view.getByTestId('search-source-v2ex'));
+        await pressTestIds(view, 'main-tab-search', 'search-source-v2ex');
         await fireEvent.changeText(view.getByPlaceholderText('输入关键词'), '回到搜索');
         await fireEvent.press(view.getByTestId('search-filter-trigger'));
-        await fireEvent.press(view.getByText('相关'));
-        await fireEvent.press(view.getByText('确认筛选'));
+        await pressTexts(view, '相关', '确认筛选');
 
         await fireEvent.press(view.getByLabelText('打开搜索筛选，当前相关'));
         await fireEvent.press(view.getByText('最新'));
@@ -1095,9 +1064,8 @@ describe('content-source management navigation', () => {
         }
 
         expect(addEventListener).toHaveBeenCalledTimes(1);
-        const [[, onUrl]] = addEventListener.mock.calls;
         await act(async () => {
-          onUrl({ url: disabledTopic.url });
+          emitUrl(disabledTopic.url);
           if (mode === 'queued-apply') {
             expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
             await fireEvent.press(view.getByText('确认筛选', { includeHiddenElements: true }));
@@ -1125,23 +1093,14 @@ describe('content-source management navigation', () => {
     { action: 'remove', leave: false }
   ] as const)('persists Search $action only while focused (leave: $leave)', async ({ action, leave }) => {
     mockRealListScreen = 'search';
-    jest
-      .mocked(useSearchController)
-      .mockImplementation(
-        jest.requireActual<typeof import('@/features/search/useSearchController')>(
-          '@/features/search/useSearchController'
-        ).useSearchController
-      );
+    mockUseRealSearchController();
     const historyKey = 'reader-search-history';
     const history = await AsyncStorage.getItem(historyKey);
     const saved = '已有搜索';
     const query = '新搜索';
     await AsyncStorage.setItem(historyKey, JSON.stringify([saved]));
-    const subscription = Linking.addEventListener('url', () => {});
-    const addEventListener = jest.fn<TestLinking['addEventListener']>(() => subscription);
-    const view = await render(<Navigator linking={{ addEventListener, getInitialURL: async () => null }} />);
+    const { emitUrl, view } = await renderNavigatorWithLinking();
     try {
-      await waitFor(() => expect(navigationRef.isReady()).toBe(true));
       await fireEvent.press(view.getByTestId('main-tab-search'));
       await fireEvent(view.getByTestId('search-screen'), 'layout', {
         nativeEvent: { layout: { width: 400, height: 800, x: 0, y: 0 } }
@@ -1149,10 +1108,9 @@ describe('content-source management navigation', () => {
       await waitFor(() => expect(view.getByText(saved)).toBeTruthy());
       if (action === 'submit') await fireEvent.changeText(view.getByPlaceholderText('输入关键词'), query);
 
-      const [[, onUrl]] = addEventListener.mock.calls;
       await act(async () => {
         if (leave) {
-          onUrl({ url: disabledTopic.url });
+          emitUrl(disabledTopic.url);
           expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
         }
         if (action === 'submit') {
@@ -1183,24 +1141,14 @@ describe('content-source management navigation', () => {
 
   it.each([true, false])('selects the search source only while focused (leave: %s)', async (leave) => {
     mockRealListScreen = 'search';
-    jest
-      .mocked(useSearchController)
-      .mockImplementation(
-        jest.requireActual<typeof import('@/features/search/useSearchController')>(
-          '@/features/search/useSearchController'
-        ).useSearchController
-      );
-    const subscription = Linking.addEventListener('url', () => {});
-    const addEventListener = jest.fn<TestLinking['addEventListener']>(() => subscription);
-    const view = await render(<Navigator linking={{ addEventListener, getInitialURL: async () => null }} />);
+    mockUseRealSearchController();
+    const { emitUrl, view } = await renderNavigatorWithLinking();
     try {
-      await waitFor(() => expect(navigationRef.isReady()).toBe(true));
       await fireEvent.press(view.getByTestId('main-tab-search'));
       expect(view.getByTestId('search-source-all').props.accessibilityState.selected).toBe(true);
-      const [[, onUrl]] = addEventListener.mock.calls;
       await act(async () => {
         if (leave) {
-          onUrl({ url: disabledTopic.url });
+          emitUrl(disabledTopic.url);
           expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
         }
         await fireEvent.press(view.getByTestId('search-source-v2ex', { includeHiddenElements: true }));
@@ -1216,15 +1164,11 @@ describe('content-source management navigation', () => {
   it('keeps the selected feed reading filter when a tap arrives after a warm link opens a topic', async () => {
     mockRealListScreen = 'feed';
     mockUseRealFeedController();
-    const subscription = Linking.addEventListener('url', () => {});
-    const addEventListener = jest.fn<TestLinking['addEventListener']>(() => subscription);
-    const view = await render(<Navigator linking={{ addEventListener, getInitialURL: async () => null }} />);
+    const { emitUrl, view } = await renderNavigatorWithLinking();
     try {
-      await waitFor(() => expect(navigationRef.isReady()).toBe(true));
       expect(view.getByLabelText('未读')).toBeTruthy();
-      const [[, onUrl]] = addEventListener.mock.calls;
       await act(async () => {
-        onUrl({ url: disabledTopic.url });
+        emitUrl(disabledTopic.url);
         expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
         await fireEvent.press(view.getByLabelText('未读', { includeHiddenElements: true }));
       });
@@ -1243,12 +1187,8 @@ describe('content-source management navigation', () => {
     const measure = jest
       .spyOn(nativeHostMocks.view, 'measureInWindow')
       .mockImplementation((callback) => callback(40, 200, 180, 44));
-    const subscription = Linking.addEventListener('url', () => {});
-    const addEventListener = jest.fn<TestLinking['addEventListener']>(() => subscription);
-    const linking: TestLinking = { addEventListener, getInitialURL: async () => null };
-    const view = await render(<Navigator linking={linking} />);
+    const { addEventListener, emitUrl, view } = await renderNavigatorWithLinking();
     try {
-      await waitFor(() => expect(navigationRef.isReady()).toBe(true));
       await act(() => {
         openLibraryRoute('favorites');
       });
@@ -1258,9 +1198,8 @@ describe('content-source management navigation', () => {
       expect(view.getByLabelText('关闭分类菜单')).toBeTruthy();
 
       expect(addEventListener).toHaveBeenCalledTimes(1);
-      const [[, onUrl]] = addEventListener.mock.calls;
       await act(async () => {
-        onUrl({ url: disabledTopic.url });
+        emitUrl(disabledTopic.url);
         expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
         await fireEvent.press(view.getByRole('menuitem', { name: '问与答', includeHiddenElements: true }));
       });
@@ -1284,13 +1223,7 @@ describe('content-source management navigation', () => {
     'retires the library $tab confirmation across a warm topic link and back',
     async ({ tab, button, command }) => {
       mockRealListScreen = 'library';
-      jest
-        .mocked(useReaderDataActionsController)
-        .mockImplementation(
-          jest.requireActual<typeof import('@/features/library/useReaderDataActionsController')>(
-            '@/features/library/useReaderDataActionsController'
-          ).useReaderDataActionsController
-        );
+      mockUseRealReaderDataActions();
       const localTopic: Topic = {
         ...disabledTopic,
         source: 'v2ex',
@@ -1311,10 +1244,7 @@ describe('content-source management navigation', () => {
       const commit = jest.mocked(reader.commit);
       commit.mockClear();
       const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
-      const subscription = Linking.addEventListener('url', () => {});
-      const addEventListener = jest.fn<TestLinking['addEventListener']>(() => subscription);
-      const linking: TestLinking = { addEventListener, getInitialURL: async () => null };
-      const view = await render(<Navigator linking={linking} />);
+      const { emitUrl, view } = await renderNavigatorWithLinking();
       const requestConfirmation = async () => {
         await fireEvent.press(view.getByLabelText(button));
         const confirm = alert.mock.calls.at(-1)?.[2]?.find((item) => item.style === 'destructive')?.onPress;
@@ -1322,15 +1252,13 @@ describe('content-source management navigation', () => {
         return confirm;
       };
       try {
-        await waitFor(() => expect(navigationRef.isReady()).toBe(true));
         await act(() => {
           openLibraryRoute(tab);
         });
         await waitFor(() => expect(view.getByLabelText(button)).toBeTruthy());
         const previousConfirm = await requestConfirmation();
 
-        const [[, onUrl]] = addEventListener.mock.calls;
-        await act(async () => onUrl({ url: disabledTopic.url }));
+        await act(async () => emitUrl(disabledTopic.url));
         await waitFor(() => expect(navigationRef.getCurrentRoute()?.name).toBe('Topic'));
         await act(() => previousConfirm());
         expect(commit).not.toHaveBeenCalled();
@@ -1354,13 +1282,7 @@ describe('content-source management navigation', () => {
 
   it('keeps a history entry when its delete tap arrives after a warm link opens a topic', async () => {
     mockRealListScreen = 'library';
-    jest
-      .mocked(useReaderDataActionsController)
-      .mockImplementation(
-        jest.requireActual<typeof import('@/features/library/useReaderDataActionsController')>(
-          '@/features/library/useReaderDataActionsController'
-        ).useReaderDataActionsController
-      );
+    mockUseRealReaderDataActions();
     const topic: Topic = {
       ...disabledTopic,
       source: 'v2ex',
@@ -1372,16 +1294,12 @@ describe('content-source management navigation', () => {
     });
     const commit = jest.mocked(libraryRuntimeWithSources.reader.commit);
     commit.mockClear();
-    const subscription = Linking.addEventListener('url', () => {});
-    const addEventListener = jest.fn<TestLinking['addEventListener']>(() => subscription);
-    const view = await render(<Navigator linking={{ addEventListener, getInitialURL: async () => null }} />);
+    const { emitUrl, view } = await renderNavigatorWithLinking();
     try {
-      await waitFor(() => expect(navigationRef.isReady()).toBe(true));
       await act(() => openLibraryRoute('history'));
       await waitFor(() => expect(view.getByLabelText('删除')).toBeTruthy());
-      const [[, onUrl]] = addEventListener.mock.calls;
       await act(async () => {
-        onUrl({ url: disabledTopic.url });
+        emitUrl(disabledTopic.url);
         expect(navigationRef.getCurrentRoute()?.name).toBe('Topic');
         await fireEvent.press(view.getByLabelText('删除', { includeHiddenElements: true }));
       });

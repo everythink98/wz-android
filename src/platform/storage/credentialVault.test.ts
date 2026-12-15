@@ -8,20 +8,10 @@ vi.mock('expo', () => ({
   }
 }));
 
-vi.mock('expo-secure-store', () => {
-  const store = new Map<string, string>();
-  return {
-    canUseBiometricAuthentication: vi.fn(() => true),
-    getItemAsync: vi.fn(async (key: string) => store.get(key) ?? null),
-    setItemAsync: vi.fn(async (key: string, value: string) => {
-      store.set(key, value);
-    }),
-    deleteItemAsync: vi.fn(async (key: string) => {
-      store.delete(key);
-    }),
-    __store: store
-  };
-});
+vi.mock('expo-secure-store', async () => ({
+  canUseBiometricAuthentication: vi.fn(() => true),
+  ...(await import('../../../tests/helpers/storageMocks')).memorySecureStore()
+}));
 
 import * as SecureStore from 'expo-secure-store';
 import { credentialVault } from './credentialVault';

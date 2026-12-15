@@ -5,10 +5,7 @@ import { getYaohuoTopicDirect } from '@/sources/yaohuo/reader';
 import { buildTopicOpeningContent } from '@/features/topic/model/topicOpeningPresentation';
 
 const store = vi.hoisted(() => new Map<string, string>());
-vi.mock('expo-secure-store', () => ({
-  getItemAsync: async (key: string) => store.get(key) ?? null,
-  setItemAsync: async (key: string, value: string) => store.set(key, value)
-}));
+vi.mock('expo-secure-store', async () => (await import('../helpers/storageMocks')).memorySecureStore(store));
 beforeEach(() => store.clear());
 it.each(['result', 'choices'] as const)('displays the recorded choice on a reloaded %s page', async (shape) => {
   await rememberYaohuoChoice('yaohuo:12', '42', { options: [{ id: '9', label: '甲' }] }, ['9']);

@@ -13,6 +13,7 @@ import { captureDiagnosticEvents } from '../../../tests/helpers/diagnosticEvents
 import { loadLinuxDoUploadRules } from './imageUpload';
 import { fetchLinuxDoPollCapabilities } from './pollCapabilities';
 import { loadLinuxDoTopicCreationContext } from './topicCreation';
+import { expectCalledOnce, expectNoCalls } from '../../../tests/unit/checks';
 
 vi.mock('expo-file-system', () => ({ File: class {} }));
 beforeEach(() => appQueryClient.clear());
@@ -290,17 +291,14 @@ it('rejects empty response.url on /latest instead of overriding same-origin /sit
     });
 
   await expect(readUploadRules(makeFetcher())).rejects.toThrow('其他站点');
-  expect(latestCommit).not.toHaveBeenCalled();
-  expect(siteCommit).not.toHaveBeenCalled();
-  expect(sessionCommit).not.toHaveBeenCalled();
+  expectNoCalls({ latestCommit, siteCommit, sessionCommit });
   expect(events.some((event) => event.recoveryDecision === 'accepted')).toBe(false);
   expect(appQueryClient.getQueryData(forumQueryKeys.linuxDoUploadRules('linuxdo:reader', 0))).toBeUndefined();
 
   const pollRules = await readPollCapabilities(makeFetcher());
   expect(pollRules.maxOptions).toBe(10);
   expect(latestCommit).not.toHaveBeenCalled();
-  expect(siteCommit).toHaveBeenCalledTimes(1);
-  expect(sessionCommit).toHaveBeenCalledTimes(1);
+  expectCalledOnce({ siteCommit, sessionCommit });
 });
 
 it.each([
@@ -343,16 +341,12 @@ it.each([
       });
 
     await expect(readUploadRules(makeFetcher())).rejects.toThrow('其他站点');
-    expect(siteCommit).not.toHaveBeenCalled();
-    expect(sessionCommit).not.toHaveBeenCalled();
-    expect(latestCommit).not.toHaveBeenCalled();
+    expectNoCalls({ siteCommit, sessionCommit, latestCommit });
     expect(events.some((event) => event.recoveryDecision === 'accepted')).toBe(false);
     expect(appQueryClient.getQueryData(forumQueryKeys.linuxDoUploadRules('linuxdo:reader', 0))).toBeUndefined();
 
     await expect(readPollCapabilities(makeFetcher())).rejects.toThrow('其他站点');
-    expect(siteCommit).not.toHaveBeenCalled();
-    expect(sessionCommit).not.toHaveBeenCalled();
-    expect(latestCommit).not.toHaveBeenCalled();
+    expectNoCalls({ siteCommit, sessionCommit, latestCommit });
     expect(events.some((event) => event.recoveryDecision === 'accepted')).toBe(false);
   }
 );
@@ -389,9 +383,7 @@ it('defers /site.json, /session/current.json, and /latest fallback acceptance un
     reason: 'account-recheck-required',
     loginRequired: true
   });
-  expect(siteCommit).not.toHaveBeenCalled();
-  expect(sessionCommit).not.toHaveBeenCalled();
-  expect(latestCommit).not.toHaveBeenCalled();
+  expectNoCalls({ siteCommit, sessionCommit, latestCommit });
   expect(events.some((event) => event.recoveryDecision === 'accepted')).toBe(false);
 });
 
@@ -442,18 +434,14 @@ it.each([
 
     await expect(readUploadRules(makeFetcher(badSessionUrl))).rejects.toThrow('其他页面');
     await expect(readPollCapabilities(makeFetcher(badSessionUrl))).rejects.toThrow('其他页面');
-    expect(siteCommit).not.toHaveBeenCalled();
-    expect(sessionCommit).not.toHaveBeenCalled();
-    expect(latestCommit).not.toHaveBeenCalled();
+    expectNoCalls({ siteCommit, sessionCommit, latestCommit });
     expect(events.some((event) => event.recoveryDecision === 'accepted')).toBe(false);
     expect(events.some((event) => event.recoveryDecision === 'rejected' && event.ordinal === 1)).toBe(true);
     expect(appQueryClient.getQueryData(forumQueryKeys.linuxDoUploadRules('linuxdo:reader', 0))).toBeUndefined();
 
     const uploadRules = await readUploadRules(makeFetcher('https://linux.do/session/current.json'));
     expect(uploadRules).toEqual({ allowedExtensions: ['jpg', 'png'], maxImageBytes: 4 * 1024 * 1024 });
-    expect(siteCommit).toHaveBeenCalledTimes(1);
-    expect(sessionCommit).toHaveBeenCalledTimes(1);
-    expect(latestCommit).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ siteCommit, sessionCommit, latestCommit });
 
     const pollRules = await readPollCapabilities(makeFetcher('https://linux.do/session/current.json'));
     expect(pollRules.canUseStaffResults).toBe(true);

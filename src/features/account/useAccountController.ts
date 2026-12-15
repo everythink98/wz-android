@@ -29,6 +29,13 @@ type LinuxDoLevelRequest = { epoch: number; readPlanScope: string } & (
   { kind: 'command'; resolve: (completed: boolean) => void } | { kind: 'verification'; recovery: ReadRecovery }
 );
 
+function isVerificationPendingIdentity(
+  request: LinuxDoLevelRequest | null,
+  blockReason: string | undefined
+): request is Extract<LinuxDoLevelRequest, { kind: 'verification' }> {
+  return request?.kind === 'verification' && blockReason === 'identity-pending';
+}
+
 export function useAccountController({
   checkingRequestIdRef,
   clearLoginState,
@@ -124,15 +131,14 @@ export function useAccountController({
       (screen !== 'more' ||
         request.epoch !== sessionEpochs.linuxdo ||
         (request.readPlanScope !== linuxDoLevelPlan.cacheScope &&
-          !(request.kind === 'verification' && levelBlockReason === 'identity-pending')))
+          !isVerificationPendingIdentity(request, levelBlockReason)))
     ) {
       cancelLinuxDoLevelRequest();
     }
   }, [cancelLinuxDoLevelRequest, levelBlockReason, linuxDoLevelPlan.cacheScope, screen, sessionEpochs.linuxdo]);
 
   useEffect(() => {
-    if (levelAllowed || (linuxDoLevelRequest?.kind === 'verification' && levelBlockReason === 'identity-pending'))
-      return;
+    if (levelAllowed || isVerificationPendingIdentity(linuxDoLevelRequest, levelBlockReason)) return;
     const queryKey = forumQueryKeys.levelProfilePrefix('linuxdo');
     void queryClient.cancelQueries({ queryKey });
     queryClient.removeQueries({ queryKey });
@@ -361,9 +367,7 @@ export function useAccountController({
 
   const clearLogin = useCallback(async () => {
     try {
-      if (!(await clearLoginState('nodeseek'))) {
-        return;
-      }
+      if (!(await clearLoginState('nodeseek'))) return;
       webViewRef.current?.reload();
       notify('已清除 NodeSeek 登录 Cookie，访问验证 Cookie 保持不变。');
     } catch (error) {
@@ -373,9 +377,7 @@ export function useAccountController({
 
   const clearLinuxDoCookie = useCallback(async () => {
     try {
-      if (!(await clearLoginState('linuxdo'))) {
-        return;
-      }
+      if (!(await clearLoginState('linuxdo'))) return;
       resetLinuxDoLevelState();
       resetLinuxDoWebView();
       notify('已清除 linux.do 登录 Cookie，访问验证 Cookie 保持不变。');
@@ -421,9 +423,8 @@ export function useAccountController({
 
   const cachedProfile = levelAllowed
     ? linuxDoLevelQuery.data
-    : linuxDoLevelRequest?.kind === 'verification' &&
-        linuxDoLevelRequest.epoch === sessionEpochs.linuxdo &&
-        levelBlockReason === 'identity-pending'
+    : isVerificationPendingIdentity(linuxDoLevelRequest, levelBlockReason) &&
+        linuxDoLevelRequest.epoch === sessionEpochs.linuxdo
       ? queryClient.getQueryData<NonNullable<typeof linuxDoLevelQuery.data>>(linuxDoLevelRequest.recovery.queryKey)
       : undefined;
   const queryError = levelAllowed ? linuxDoLevelQuery.error : null;

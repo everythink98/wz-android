@@ -7,13 +7,16 @@ import type { TopicListItemStateIndex } from '@/domain/forum/topicListItemState'
 import { topicKey } from '@/domain/reader/readerData';
 import { FeedScreen } from '@/features/feed/FeedScreen';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
+import {
+  ALL_VISUAL_SOURCES as sources,
+  createRenderedVisualScenario,
+  createVisualTopic,
+  noop,
+  noStyles
+} from '../../scenarioFixtures';
 import type { VisualScenarioDefinition } from '../../types';
 
 type FeedScenarioState = 'data' | 'disabled' | 'filtered' | 'loading' | 'pagination' | 'reading-favorite';
-
-const FIXED_TIME = '2026-08-29T08:00:00.000Z';
-const noop = () => undefined;
-const sources: readonly Source[] = ['v2ex', 'linuxdo', 'nodeseek', 'yaohuo'];
 
 function createCategories(): Category[] {
   return [
@@ -25,11 +28,10 @@ function createCategories(): Category[] {
 }
 
 function topic(source: Source, index: number, categories: Category[]): Topic {
-  return {
+  return createVisualTopic({
     author: `示例作者 ${index}`,
     authorLevelLabel: source === 'linuxdo' ? 'LV 2' : undefined,
     category: categories.find((candidate) => candidate.source === source)?.name,
-    createdAt: FIXED_TIME,
     excerpt: '固定摘要用于检查聚合列表在不同来源、标签和本机状态下的信息完整性。',
     id: `feed-${source}-${index}`,
     replyCount: 6 + index,
@@ -38,11 +40,11 @@ function topic(source: Source, index: number, categories: Category[]): Topic {
     title: `${source} 聚合首页主题 ${index}`,
     url: `https://visual.invalid/${source}/feed-${index}`,
     viewCount: 120 + index * 10
-  };
+  });
 }
 
 function FeedScenario({ state }: { state: FeedScenarioState }) {
-  const { settings } = useReaderThemeStyles(() => null);
+  const { settings } = useReaderThemeStyles(noStyles);
   const categories = useMemo(() => createCategories(), []);
   const feedSource: FeedSource = state === 'filtered' || state === 'pagination' ? 'linuxdo' : 'all';
   const readingFilter: ReadingFilter = state === 'reading-favorite' ? 'favorite' : 'all';
@@ -103,14 +105,7 @@ function scenario(
   capabilityIds: VisualScenarioDefinition['capabilityIds'],
   tags: readonly string[]
 ): VisualScenarioDefinition {
-  return {
-    capabilityIds,
-    id,
-    kind: 'rendered',
-    tags: ['feed', ...tags],
-    title,
-    render: () => <FeedScenario state={state} />
-  };
+  return createRenderedVisualScenario('feed', id, title, capabilityIds, tags, () => <FeedScenario state={state} />);
 }
 
 export const feedVisualScenarios: readonly VisualScenarioDefinition[] = [

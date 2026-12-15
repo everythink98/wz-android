@@ -52,6 +52,18 @@ function creditOpening(state: CreditAuthState['opening']) {
 function creditClosing(state: CreditAuthState['closing']) {
   return state.phase === 'settling' ? state : null;
 }
+function matchesTicketOwner(
+  runtime: SessionRuntimeSnapshot,
+  owner: Pick<AuthSurfaceTicket, 'identityKey' | 'sessionEpoch'>
+) {
+  return runtime.identityKey === owner.identityKey && runtime.sessionEpoch === owner.sessionEpoch;
+}
+function isConfirmedForumUser(runtime: SessionRuntimeSnapshot) {
+  return runtime.sourceEnabled !== false && runtime.authenticated && runtime.identityTrust === 'confirmed';
+}
+function attemptOwnerKey(runtime: Pick<SessionRuntimeSnapshot, 'identityKey' | 'sessionEpoch'>) {
+  return runtime.identityKey + ':' + runtime.sessionEpoch;
+}
 
 export function invalidateLinuxDoCreditQueries(refetchType: 'active' | 'none' = 'active') {
   for (const kind of creditQueryKinds) {
@@ -174,9 +186,8 @@ export function useLinuxDoCreditAuthController({
         if (
           creditOpening(authRef.current.opening) !== opening ||
           opening.controller.signal.aborted ||
-          runtime.identityKey !== opening.ticket.identityKey ||
-          runtime.sessionEpoch !== opening.ticket.sessionEpoch ||
-          runtime.sourceEnabled === false
+          runtime.sourceEnabled === false ||
+          !matchesTicketOwner(runtime, opening.ticket)
         )
           return;
         if (opening.originIsFocused?.() === false) {
@@ -240,19 +251,12 @@ export function useLinuxDoCreditAuthController({
         if (authRef.current.manualIntent !== closeIntent || originIsFocused?.() === false) return;
       }
       const runtime = readRuntime();
-      if (
-        !screenActiveRef.current ||
-        runtime.sourceEnabled === false ||
-        !runtime.authenticated ||
-        runtime.identityTrust !== 'confirmed' ||
-        runtime.identityKey !== expected.identityKey ||
-        runtime.sessionEpoch !== expected.sessionEpoch
-      ) {
+      if (!screenActiveRef.current || !isConfirmedForumUser(runtime) || !matchesTicketOwner(runtime, expected)) {
         notify('请先登录 linux.do，再连接 LDC。');
         return;
       }
       if (prepareSurfaceOpen() === false) return;
-      authRef.current.attempt = { phase: 'attempted', owner: runtime.identityKey + ':' + runtime.sessionEpoch };
+      authRef.current.attempt = { phase: 'attempted', owner: attemptOwnerKey(runtime) };
       await start('manual', originIsFocused).prepared;
     },
     [close, notify, prepareSurfaceOpen, readRuntime, screenActiveRef, start]
@@ -263,13 +267,11 @@ export function useLinuxDoCreditAuthController({
     const closing = creditClosing(authRef.current.closing);
     if (closing) return closing.promise;
     const runtime = readRuntime();
-    const owner = runtime.identityKey + ':' + runtime.sessionEpoch;
+    const owner = attemptOwnerKey(runtime);
     if (
       !appActiveRef.current ||
       !screenActiveRef.current ||
-      runtime.sourceEnabled === false ||
-      !runtime.authenticated ||
-      runtime.identityTrust !== 'confirmed' ||
+      !isConfirmedForumUser(runtime) ||
       runtime.authSurfaceOpen ||
       !canStartSilent() ||
       (authRef.current.attempt.phase === 'attempted' && authRef.current.attempt.owner === owner)
@@ -288,8 +290,7 @@ export function useLinuxDoCreditAuthController({
         !screenActiveRef.current ||
         !appActiveRef.current ||
         runtime.sourceEnabled === false ||
-        runtime.identityKey !== opening.ticket.identityKey ||
-        runtime.sessionEpoch !== opening.ticket.sessionEpoch
+        !matchesTicketOwner(runtime, opening.ticket)
       )
         return;
       const outcome = isLinuxDoCreditAuthMessage(event.nativeEvent.data, event.nativeEvent.url, opening.nonce.value);
@@ -327,11 +328,7 @@ export function useLinuxDoCreditAuthController({
       void close('cancel');
       return;
     }
-    if (
-      opening &&
-      (runtime.identityKey !== opening.ticket.identityKey || runtime.sessionEpoch !== opening.ticket.sessionEpoch)
-    )
-      void close('cancel');
+    if (opening && !matchesTicketOwner(runtime, opening.ticket)) void close('cancel');
   });
   useEffect(
     () => () => {

@@ -111,15 +111,17 @@ internal class ReadNetworkRuntimeGeneration(
 
   fun resetCronetMediaTransport(): CronetMediaTransportHandle? = synchronized(cronetLock) {
     mediaTransportRevision += 1
-    val previous = transportCache
-    transportCache = if (previous is TransportCache.Sealed) TransportCache.Sealed(null) else TransportCache.Empty
-    previous.handle
+    clearTransportCacheLocked()
   }
 
   fun retireCronetMediaTransport(): CronetMediaTransportHandle? = synchronized(cronetLock) {
+    clearTransportCacheLocked()
+  }
+
+  private fun clearTransportCacheLocked(): CronetMediaTransportHandle? {
     val previous = transportCache
     transportCache = if (previous is TransportCache.Sealed) TransportCache.Sealed(null) else TransportCache.Empty
-    previous.handle
+    return previous.handle
   }
 
   fun installCronetMediaTransportForTests(transport: CronetMediaTransportHandle): Boolean =
@@ -209,43 +211,35 @@ internal class ReadNetworkRuntimeGeneration(
     connectionPool: ConnectionPool,
     lane: String
   ): OkHttpClient.Builder {
-    val clientIdentity = Any()
     builder.cookieJar(cookieJar)
-    builder.proxySelector(proxySelector)
-    builder.connectionPool(connectionPool)
-    builder.dispatcher(dispatcher)
-    builder.eventListenerFactory(
-      ReadNetworkEventListenerFactory(
-        baseEventListenerFactory,
-        generation,
-        lane,
-        clientIdentity,
-        connectionPool,
-        dispatcher,
+      .proxySelector(proxySelector)
+      .connectionPool(connectionPool)
+      .dispatcher(dispatcher)
+      .eventListenerFactory(ReadNetworkEventListenerFactory(
+        baseEventListenerFactory, generation, lane, Any(), connectionPool, dispatcher,
         if (lane == "media") mediaHealth else null
-      )
-    )
-    builder.interceptors().removeAll { interceptor -> interceptor is ForumReadRequestInterceptor }
-    builder.interceptors().removeAll { interceptor -> interceptor is ForumMediaRequestInterceptor }
-    builder.interceptors().removeAll { interceptor -> interceptor is RequestDiagnosticInterceptor }
-    builder.interceptors().removeAll { interceptor -> interceptor is SingleShotUploadInterceptor }
+      ))
+    builder.interceptors().removeAll {
+      it is ForumReadRequestInterceptor || it is ForumMediaRequestInterceptor ||
+        it is RequestDiagnosticInterceptor || it is SingleShotUploadInterceptor ||
+        it is CookieResponseContextInterceptor
+    }
+    builder.networkInterceptors().removeAll {
+      it is CookieResponseInterceptor || it is ForumReadClearanceInterceptor ||
+        it === HoldYaohuoHistoryRedirect || it is SingleShotUploadNetworkGuard ||
+        it is ImageRuntimeGuardInterceptor
+    }
     builder.addInterceptor(RequestDiagnosticInterceptor())
-    builder.addInterceptor(ForumReadRequestInterceptor())
-    builder.addInterceptor(ForumMediaRequestInterceptor())
-    builder.interceptors().removeAll { it is CookieResponseContextInterceptor }
-    builder.networkInterceptors().removeAll { it is CookieResponseInterceptor }
-    builder.networkInterceptors().removeAll { it is ForumReadClearanceInterceptor }
-    builder.networkInterceptors().removeAll { it === HoldYaohuoHistoryRedirect }
-    builder.networkInterceptors().removeAll { it is SingleShotUploadNetworkGuard }
-    builder.addInterceptor(CookieResponseContextInterceptor(LinuxDoCookieResponses.store))
+      .addInterceptor(ForumReadRequestInterceptor())
+      .addInterceptor(ForumMediaRequestInterceptor())
+      .addInterceptor(CookieResponseContextInterceptor(LinuxDoCookieResponses.store))
     if (lane == "forum") builder.addInterceptor(SingleShotUploadInterceptor())
     builder.addNetworkInterceptor(ForumReadClearanceInterceptor())
     if (lane == "forum") {
       builder.addNetworkInterceptor(HoldYaohuoHistoryRedirect)
-      builder.addNetworkInterceptor(SingleShotUploadNetworkGuard())
+        .addNetworkInterceptor(SingleShotUploadNetworkGuard())
     }
     builder.addNetworkInterceptor(CookieResponseInterceptor(LinuxDoCookieResponses.store))
-    builder.networkInterceptors().removeAll { it is ImageRuntimeGuardInterceptor }
     if (lane == "media") builder.addNetworkInterceptor(ImageRuntimeGuardInterceptor(this))
     return builder
   }

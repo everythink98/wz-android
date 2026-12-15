@@ -9,20 +9,23 @@ import type { SearchGroup } from '@/features/search/listItems';
 import { SearchScreen } from '@/features/search/SearchScreen';
 import { createSearchStyles } from '@/features/search/styles';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
+import {
+  ALL_VISUAL_SOURCES as sources,
+  createRenderedVisualScenario,
+  createVisualTopic,
+  noop,
+  noStyles
+} from '../../scenarioFixtures';
 import type { VisualScenarioDefinition } from '../../types';
 
 type SearchScenarioState = 'aggregate' | 'auth' | 'empty' | 'external' | 'idle' | 'pagination-error' | 'partial';
 
-const FIXED_TIME = '2026-08-29T08:00:00.000Z';
-const noop = () => undefined;
 const emptyCandidates = async () => [];
-const sources: readonly Source[] = ['v2ex', 'linuxdo', 'nodeseek', 'yaohuo'];
 
 function topic(source: Source, index: number): Topic {
-  return {
+  return createVisualTopic({
     author: `搜索作者 ${index}`,
     category: source === 'v2ex' ? '问与答' : '开发交流',
-    createdAt: FIXED_TIME,
     displayTimeText: '2026-08-29',
     excerpt: '固定搜索摘要用于观察关键词高亮、分站标题与结果卡片层级。',
     id: `search-${source}-${index}`,
@@ -32,7 +35,7 @@ function topic(source: Source, index: number): Topic {
     title: `${source} Android 搜索结果 ${index}`,
     url: `https://visual.invalid/${source}/search-${index}`,
     viewCount: 80 + index
-  };
+  });
 }
 
 function filters(): SearchFilterState {
@@ -112,7 +115,7 @@ function groups(state: SearchScenarioState): SearchGroup[] {
 }
 
 function SearchScenario({ state }: { state: SearchScenarioState }) {
-  const { settings } = useReaderThemeStyles(() => null);
+  const { settings } = useReaderThemeStyles(noStyles);
   const query = state === 'idle' ? '' : 'Android';
   const searchSource = state === 'auth' ? 'yaohuo' : state === 'empty' || state === 'pagination-error' ? 'v2ex' : 'all';
   const expectedSearchSources =
@@ -217,14 +220,7 @@ function scenario(
   capabilityIds: VisualScenarioDefinition['capabilityIds'],
   tags: readonly string[]
 ): VisualScenarioDefinition {
-  return {
-    capabilityIds,
-    id,
-    kind: 'rendered',
-    tags: ['search', ...tags],
-    title,
-    render: () => <SearchScenario state={state} />
-  };
+  return createRenderedVisualScenario('search', id, title, capabilityIds, tags, () => <SearchScenario state={state} />);
 }
 
 export const searchVisualScenarios: readonly VisualScenarioDefinition[] = [

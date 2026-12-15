@@ -20,7 +20,7 @@ import {
   shouldLoadCategoriesForSource,
   shouldUseReadingFilter
 } from '@/domain/forum/feedOptions';
-import { applyFeedFilter, mergeCategories, TopicMerge } from '@/domain/forum/feed';
+import { applyFeedFilter, createTopicPageProjection, mergeCategories, TopicMerge } from '@/domain/forum/feed';
 import { mapChanged } from '@/domain/forum/mapChanged';
 import type { ReaderView } from '@/domain/reader/readerRecordState';
 import { applyFeedTopicUpdate } from '@/sources/feedRead';
@@ -167,15 +167,19 @@ function selectedLinuxDoTopicIds(pages: readonly FeedPage[]) {
   return ids;
 }
 
-function mergeFeedPages(pages: readonly FeedPage[], source: FeedSource) {
-  const merged = new TopicMerge(
-    [],
-    pages.map((page) => page.items)
-  );
+function mergeFeedPages(
+  pages: readonly FeedPage[],
+  source: FeedSource,
+  project: ReturnType<typeof createTopicPageProjection>
+) {
+  const rows = pages.map((page) => page.items);
   const errors: SourceErrors = {};
   for (const page of pages) Object.assign(errors, page.errors);
 
+  if (!pages.some((page) => page.topicUpdates?.length)) return { errors, items: project(rows) };
   // Updates may refer to a topic that arrives on a later page.
+  project([]);
+  const merged = new TopicMerge([], rows);
   let changed = false;
   for (const page of pages) {
     if (!page.topicUpdates) continue;
@@ -615,7 +619,8 @@ export function useFeedController({
     publishRefresh();
     return () => refreshIntent.invalidate();
   }, [feedActive, feedLayoutKey, feedQueryHash, feedSourceRequestEnabled, publishRefresh, refreshIntent]);
-  const mergedFeed = useMemo(() => mergeFeedPages(pages, feedSource), [feedSource, pages]);
+  const [projectPages] = useState(createTopicPageProjection);
+  const mergedFeed = useMemo(() => mergeFeedPages(pages, feedSource, projectPages), [feedSource, pages, projectPages]);
   const canRefreshInPlace = useLatestCallback(
     () =>
       feedEnabled &&

@@ -1,4 +1,4 @@
-import { jsonTextResponse } from '../../tests/helpers/jsonResponse';
+import { jsonTextResponse, withResponseUrl } from '../../tests/helpers/jsonResponse';
 import { describe, expect, it, vi } from 'vitest';
 
 const { emptySecureStore } = await vi.hoisted(() => import('../../tests/helpers/storageMocks'));
@@ -6,6 +6,46 @@ vi.mock('expo-secure-store', emptySecureStore);
 
 import { getUserDetails, getUserTopics, getUserReplies, type UserReadOptions } from './sourceRead';
 import type { UserDetails } from '@/domain/forum/models';
+import {
+  sourceDiagnosticSummary,
+  mergeSourceDiagnosticSummaries
+} from '@/platform/diagnostics/sourceDiagnosticSummary';
+import { expectExcludes } from '../../tests/unit/checks';
+import { testForumUser } from '../../tests/helpers/topicFixtures';
+
+const v2exProfile = (username = 'neo'): UserDetails => ({
+  source: 'v2ex',
+  id: username,
+  username,
+  url: `https://www.v2ex.com/member/${username}`
+});
+
+const yaohuoCursorUser: UserDetails = testForumUser('yaohuo', '7', '火友');
+
+function nodeSeekUserFetcher(discussions: readonly unknown[], comments?: readonly unknown[]) {
+  return vi.fn(async (input: string, _init?: RequestInit) => {
+    if (input.includes('nodeseek.com/api/account/getInfo/48872?readme=1')) {
+      return jsonTextResponse({ success: true, detail: { member_name: '我是ikun', member_id: 48872 } });
+    }
+    if (input.includes('nodeseek.com/api/content/list-discussions?uid=48872&page=1')) {
+      return jsonTextResponse({ success: true, discussions });
+    }
+    if (comments && input.includes('nodeseek.com/api/content/list-comments?uid=48872&page=1')) {
+      return jsonTextResponse({ success: true, comments });
+    }
+    throw new Error(`unexpected ${input}`);
+  });
+}
+
+async function withPreservedTz(run: () => Promise<void>) {
+  const previousTz = process.env.TZ;
+  try {
+    await run();
+  } finally {
+    if (previousTz === undefined) delete process.env.TZ;
+    else process.env.TZ = previousTz;
+  }
+}
 
 it('keeps Yaohuo user reads on the document transport with typed ordinary HTTP errors', async () => {
   const fetcher = vi.fn(async (_url: string, init?: RequestInit) => {
@@ -37,19 +77,9 @@ async function readProfileReplies(options: UserFixtureOptions) {
   const profile = await getUserDetails(options);
   return getUserReplies({ ...options, profile });
 }
-const yaohuoCursorUser: UserDetails = {
-  source: 'yaohuo',
-  id: '7',
-  username: '火友',
-  url: 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=7'
-};
-import {
-  sourceDiagnosticSummary,
-  mergeSourceDiagnosticSummaries
-} from '@/platform/diagnostics/sourceDiagnosticSummary';
 
 it('loads the page advertised by a LinuxDo member topic list and stops at a repeated page', async () => {
-  const profile: UserDetails = { source: 'linuxdo', id: 'alice', username: 'alice', url: 'https://linux.do/u/alice' };
+  const profile: UserDetails = testForumUser('linuxdo', 'alice', 'alice');
   const pages: string[] = [];
   const fetcher = async (input: string) => {
     const url = new URL(input);
@@ -102,9 +132,7 @@ describe('Yaohuo activity scan resources', () => {
   it('deduplicates repeated topics and stops when a resolved page returns to a visited continuation', async () => {
     const fetcher = vi.fn(async (input: string) => {
       if (new URL(input).pathname === '/bbs/userinfo.aspx') return new Response(profile);
-      const response = new Response(row(101) + `<a href="${listUrl}&page=2">下一页</a>`);
-      Object.defineProperty(response, 'url', { value: listUrl });
-      return response;
+      return withResponseUrl(new Response(row(101) + `<a href="${listUrl}&page=2">下一页</a>`), listUrl);
     });
     const result = await getUserTopics({ source: 'yaohuo', profile: yaohuoCursorUser, fetcher });
     expect(result.topics.map((topic) => topic.id)).toEqual(['101']);
@@ -130,13 +158,12 @@ describe('Yaohuo activity scan resources', () => {
 
   it('rejects a reply page redirected to a different user', async () => {
     const cursor = 'https://www.yaohuo.me/bbs/book_re_my.aspx?action=class&touserid=7&page=2';
-    const fetcher = vi.fn(async () => {
-      const response = new Response(
-        '<div>另一位火友 (8) #2 妖火回复内容。 2026-05-20 10:30 <a href="/bbs-66.html">查看</a></div>'
-      );
-      Object.defineProperty(response, 'url', { value: cursor.replace('touserid=7', 'touserid=8') });
-      return response;
-    });
+    const fetcher = vi.fn(async () =>
+      withResponseUrl(
+        new Response('<div>另一位火友 (8) #2 妖火回复内容。 2026-05-20 10:30 <a href="/bbs-66.html">查看</a></div>'),
+        cursor.replace('touserid=7', 'touserid=8')
+      )
+    );
 
     await expect(getUserReplies({ source: 'yaohuo', profile: yaohuoCursorUser, cursor, fetcher })).rejects.toThrow(
       '妖火活动页与当前用户不匹配'
@@ -145,15 +172,14 @@ describe('Yaohuo activity scan resources', () => {
 
   it('ends a redirected user reply cursor without appending the previous page twice', async () => {
     const cursor = 'https://www.yaohuo.me/bbs/book_re_my.aspx?action=class&touserid=7&page=2';
-    const fetcher = vi.fn(async () => {
-      const response = new Response(
-        '<div>火友 (7) #2 妖火回复内容。 2026-05-20 10:30 <a href="/bbs-66.html">查看</a></div><a href="' +
-          cursor +
-          '">下一页</a>'
-      );
-      Object.defineProperty(response, 'url', { value: cursor.replace('page=2', 'page=1') });
-      return response;
-    });
+    const fetcher = vi.fn(async () =>
+      withResponseUrl(
+        new Response(
+          `<div>火友 (7) #2 妖火回复内容。 2026-05-20 10:30 <a href="/bbs-66.html">查看</a></div><a href="${cursor}">下一页</a>`
+        ),
+        cursor.replace('page=2', 'page=1')
+      )
+    );
     const result = await getUserReplies({ source: 'yaohuo', profile: yaohuoCursorUser, cursor, fetcher });
     expect(result).toMatchObject({ replies: [], hasMoreReplies: false, nextRepliesCursor: null });
     expect(sourceDiagnosticSummary(result)).toMatchObject({ hasRepeatedCursor: true });
@@ -227,8 +253,7 @@ describe('source user read', () => {
       }
       throw new Error('Unexpected fixture request: ' + url);
     });
-    const profile: UserDetails = { source: 'v2ex', id: 'neo', username: 'neo', url: 'https://www.v2ex.com/member/neo' };
-    const result = await getUserTopics({ source: 'v2ex', profile, fetcher });
+    const result = await getUserTopics({ source: 'v2ex', profile: v2exProfile(), fetcher });
 
     expect(result.topics).toMatchObject([{ id: '123', excerpt }]);
     expect(fetcher).toHaveBeenCalledTimes(2);
@@ -241,8 +266,7 @@ describe('source user read', () => {
       if (url.endsWith('/feed/member/neo.xml')) return new Response('');
       throw new Error(`Unexpected fixture request: ${url}`);
     });
-    const profile: UserDetails = { source: 'v2ex', id: 'neo', username: 'neo', url: 'https://www.v2ex.com/member/neo' };
-    const result = await getUserTopics({ source: 'v2ex', profile, fetcher });
+    const result = await getUserTopics({ source: 'v2ex', profile: v2exProfile(), fetcher });
     expect(result).toMatchObject({ topics: [], hasMoreTopics: false, nextTopicsCursor: null });
     expect(sourceDiagnosticSummary(result)).toMatchObject({ parserVariant: 'atom-user-topics', isExpectedEmpty: true });
     expect(fetcher.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
@@ -256,8 +280,7 @@ describe('source user read', () => {
     const fetcher = vi.fn(async () => {
       throw failure;
     });
-    const profile: UserDetails = { source: 'v2ex', id: 'neo', username: 'neo', url: 'https://www.v2ex.com/member/neo' };
-    await expect(getUserTopics({ source: 'v2ex', profile, cursor: '2', fetcher })).rejects.toBe(failure);
+    await expect(getUserTopics({ source: 'v2ex', profile: v2exProfile(), cursor: '2', fetcher })).rejects.toBe(failure);
     expect(fetcher).toHaveBeenCalledExactlyOnceWith('https://www.v2ex.com/member/neo/topics?p=2', expect.anything());
   });
 
@@ -268,8 +291,7 @@ describe('source user read', () => {
       if (url.endsWith('/feed/member/neo.xml')) throw new Error('optional feed unavailable');
       throw new Error(`Unexpected fixture request: ${url}`);
     });
-    const profile: UserDetails = { source: 'v2ex', id: 'neo', username: 'neo', url: 'https://www.v2ex.com/member/neo' };
-    const result = await getUserTopics({ source: 'v2ex', profile, fetcher });
+    const result = await getUserTopics({ source: 'v2ex', profile: v2exProfile(), fetcher });
     expect(result).toMatchObject({ topics: [], hasMoreTopics: true, nextTopicsCursor: '2' });
     expect(sourceDiagnosticSummary(result)).toMatchObject({ parserVariant: 'html-user-topics', isExpectedEmpty: true });
     expect(fetcher).toHaveBeenCalledTimes(2);
@@ -371,11 +393,10 @@ describe('source user read', () => {
   );
 
   it('ignores a V2EX topic title date when the reply activity says it was minutes ago', async () => {
-    const profile: UserDetails = { source: 'v2ex', id: 'neo', username: 'neo', url: 'https://www.v2ex.com/member/neo' };
     const read = (title: string) =>
       getUserReplies({
         source: 'v2ex',
-        profile,
+        profile: v2exProfile(),
         fetcher: async () =>
           new Response(
             `<div class="dock_area">2 分钟前回复了 alice 创建的主题 › <a href="/t/123#reply5">${title}</a></div>` +
@@ -389,12 +410,7 @@ describe('source user read', () => {
   });
 
   it('preserves each V2EX activity row without inventing floors from topic reply counts', async () => {
-    const profile: UserDetails = {
-      source: 'v2ex',
-      id: 'neo',
-      username: 'neo',
-      url: 'https://www.v2ex.com/member/neo'
-    };
+    const profile = v2exProfile();
     let currentReplyCount = 7;
     let prefix = '';
     const row = (content: string, shell = 'inner') => `
@@ -433,12 +449,7 @@ describe('source user read', () => {
   });
 
   it.each(['topics', 'replies'] as const)('follows only the current V2EX member %s paginator', async (lane) => {
-    const profile: UserDetails = {
-      source: 'v2ex',
-      id: 'user2026',
-      username: 'user2026',
-      url: 'https://www.v2ex.com/member/user2026'
-    };
+    const profile = v2exProfile('user2026');
     const path = `${profile.url}/${lane}`;
     const fetcher = vi.fn(async (input: string) => {
       expect([path, `${path}?p=2`]).toContain(input);
@@ -482,7 +493,7 @@ describe('source user read', () => {
       vi.setSystemTime(new Date('2026-01-03T12:00:00Z'));
       const result = await getUserReplies({
         source: 'v2ex',
-        profile: { source: 'v2ex', id: 'alice', username: 'alice', url: 'https://www.v2ex.com/member/alice' },
+        profile: v2exProfile('alice'),
         fetcher: async () =>
           new Response(
             '<div class="dock_area">12 月 28 日回复了 alice 创建的主题 › <a href="/t/123#reply5">主题</a></div><div class="reply_content">回复</div>'
@@ -494,195 +505,150 @@ describe('source user read', () => {
     }
   });
 
-  it('keeps yearless V2EX activity stable across device timezones', async () => {
-    const profile: UserDetails = {
-      source: 'v2ex',
-      id: 'alice',
-      username: 'alice',
-      url: 'https://www.v2ex.com/member/alice'
-    };
-    const html = [
-      '<div class="dock_area">1 月 1 日回复了 bob 创建的主题 › 分享创造 › <a href="/t/201#reply3">新年主题</a></div>',
-      '<div class="inner"><div class="reply_content">新年第一条</div></div>',
-      '<div class="dock_area">12 月 31 日回复了 carol 创建的主题 › 问与答 › <a href="/t/200#reply9">跨年主题</a></div>',
-      '<div class="cell"><div class="reply_content">去年最后一条</div></div>'
-    ].join('');
-    const previousTz = process.env.TZ;
-    const idsByTimeZone: string[][] = [];
-    vi.useFakeTimers({ toFake: ['Date'] });
-    try {
-      vi.setSystemTime(new Date('2025-12-31T16:30:00Z'));
-      for (const timeZone of ['Asia/Shanghai', 'UTC', 'America/Los_Angeles']) {
-        process.env.TZ = timeZone;
+  it('keeps yearless V2EX activity stable across device timezones', async () =>
+    withPreservedTz(async () => {
+      const profile = v2exProfile('alice');
+      const html = [
+        '<div class="dock_area">1 月 1 日回复了 bob 创建的主题 › 分享创造 › <a href="/t/201#reply3">新年主题</a></div>',
+        '<div class="inner"><div class="reply_content">新年第一条</div></div>',
+        '<div class="dock_area">12 月 31 日回复了 carol 创建的主题 › 问与答 › <a href="/t/200#reply9">跨年主题</a></div>',
+        '<div class="cell"><div class="reply_content">去年最后一条</div></div>'
+      ].join('');
+      const idsByTimeZone: string[][] = [];
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date('2025-12-31T16:30:00Z'));
+        for (const timeZone of ['Asia/Shanghai', 'UTC', 'America/Los_Angeles']) {
+          process.env.TZ = timeZone;
+          const result = await getUserReplies({
+            source: 'v2ex',
+            profile,
+            fetcher: async () => new Response(html)
+          });
+          const replies = result.replies || [];
+          expect(
+            replies.map((reply) => ({
+              topicId: reply.topicId,
+              createdAt: reply.createdAt,
+              displayTimeText: reply.displayTimeText,
+              excerpt: reply.excerpt
+            })),
+            `device TZ=${timeZone}`
+          ).toEqual([
+            { topicId: '201', createdAt: undefined, displayTimeText: '1 月 1 日', excerpt: '新年第一条' },
+            { topicId: '200', createdAt: undefined, displayTimeText: '12 月 31 日', excerpt: '去年最后一条' }
+          ]);
+          idsByTimeZone.push(replies.map((reply) => reply.id));
+        }
+        expect(idsByTimeZone[1]).toEqual(idsByTimeZone[0]);
+        expect(idsByTimeZone[2]).toEqual(idsByTimeZone[0]);
+      } finally {
+        vi.useRealTimers();
+      }
+    }));
+
+  it('keeps yearless activity dates unknown at month-end and during leap years', async () =>
+    withPreservedTz(async () => {
+      const profile = v2exProfile('alice');
+      const row = (dateLabel: string, topicId: number, body: string) =>
+        `<div class="dock_area">${dateLabel}回复了 bob 创建的主题 › 分享创造 › <a href="/t/${topicId}#reply2">主题 ${topicId}</a></div>` +
+        `<div class="inner"><div class="reply_content">${body}</div></div>`;
+      const readAt = (iso: string, html: string) => {
+        vi.setSystemTime(new Date(iso));
+        return getUserReplies({ source: 'v2ex', profile, fetcher: async () => new Response(html) });
+      };
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        process.env.TZ = 'America/Los_Angeles';
+
+        // Normal month-end across UTC+8 midnight (2026-06-01 00:30 UTC+8, still 2026-05-31 in Los Angeles).
+        const monthEnd = await readAt(
+          '2026-05-31T16:30:00Z',
+          row('6 月 1 日', 301, '月初') + row('5 月 31 日', 302, '月末') + row('6 月 2 日', 303, '去年明日')
+        );
+        expect(monthEnd.replies?.map((reply) => [reply.topicId, reply.createdAt])).toEqual([
+          ['301', undefined],
+          ['302', undefined],
+          ['303', undefined]
+        ]);
+
+        // Leap day on 2024-02-29 00:30 UTC+8 (still 2024-02-28 in Los Angeles).
+        const onLeapDay = await readAt(
+          '2024-02-28T16:30:00Z',
+          row('2 月 29 日', 401, '闰日') + row('3 月 1 日', 402, '去年三月')
+        );
+        expect(onLeapDay.replies?.map((reply) => [reply.topicId, reply.createdAt])).toEqual([
+          ['401', undefined],
+          ['402', undefined]
+        ]);
+
+        // Reading in Jan 2025 sees previous leap year's Feb 29.
+        const previousLeapDay = await readAt('2025-01-15T00:00:00Z', row('2 月 29 日', 403, '去年闰日'));
+        expect(previousLeapDay.replies?.[0]?.createdAt).toBeUndefined();
+
+        // Non-leap year past Feb 28 rejects Feb 29 along with impossible calendar dates while keeping order & IDs.
+        const invalidDates = await readAt(
+          '2025-03-01T00:00:00Z',
+          row('2 月 29 日', 501, '平年闰日') +
+            row('2 月 30 日', 502, '二月三十') +
+            row('4 月 31 日', 503, '四月三十一') +
+            row('13 月 1 日', 504, '十三月') +
+            row('0 月 10 日', 505, '零月') +
+            row('1 月 0 日', 506, '零日') +
+            row('3 天前', 507, '相对时间')
+        );
+        const invalidReplies = invalidDates.replies || [];
+        expect(invalidReplies.map((reply) => reply.topicId)).toEqual(['501', '502', '503', '504', '505', '506', '507']);
+        expect(invalidReplies.every((reply) => reply.createdAt === undefined)).toBe(true);
+        expect(new Set(invalidReplies.map((reply) => reply.id)).size).toBe(7);
+      } finally {
+        vi.useRealTimers();
+      }
+    }));
+
+  it('keeps different same-content activity rows stable without reading the device clock', async () =>
+    withPreservedTz(async () => {
+      const html = [
+        '<div class="dock_area">1 月 1 日回复了 bob 创建的主题 › 分享创造 › <a href="/t/601#reply1">同页第一条</a></div>',
+        '<div class="inner"><div class="reply_content">相同内容</div></div>',
+        '<div class="dock_area">1 月 1 日回复了 bob 创建的主题 › 分享创造 › <a href="/t/601#reply1">同页第一条</a></div>',
+        '<div class="inner"><div class="reply_content">相同内容</div></div>'
+      ].join('');
+      const RealDate = Date;
+      let reads = 0;
+      const instants = [RealDate.parse('2025-12-31T15:59:59.999Z'), RealDate.parse('2025-12-31T16:00:00.001Z')];
+      const nextInstant = () => instants[Math.min(reads++, instants.length - 1)];
+      class SteppingDate extends RealDate {
+        constructor(...args: ConstructorParameters<typeof RealDate> | []) {
+          if (args.length === 0) super(nextInstant());
+          else super(...(args as [number]));
+        }
+        static override now() {
+          return nextInstant();
+        }
+      }
+      vi.stubGlobal('Date', SteppingDate);
+      try {
+        process.env.TZ = 'Asia/Shanghai';
         const result = await getUserReplies({
           source: 'v2ex',
-          profile,
+          profile: v2exProfile('alice'),
           fetcher: async () => new Response(html)
         });
         const replies = result.replies || [];
-        expect(
-          replies.map((reply) => ({
-            topicId: reply.topicId,
-            createdAt: reply.createdAt,
-            displayTimeText: reply.displayTimeText,
-            excerpt: reply.excerpt
-          })),
-          `device TZ=${timeZone}`
-        ).toEqual([
-          {
-            topicId: '201',
-            createdAt: undefined,
-            displayTimeText: '1 月 1 日',
-            excerpt: '新年第一条'
-          },
-          {
-            topicId: '200',
-            createdAt: undefined,
-            displayTimeText: '12 月 31 日',
-            excerpt: '去年最后一条'
-          }
-        ]);
-        idsByTimeZone.push(replies.map((reply) => reply.id));
+        expect(replies).toHaveLength(2);
+        expect(replies[0]?.createdAt).toBeUndefined();
+        expect(replies[1]?.createdAt).toBeUndefined();
+        expect(replies[0]?.id.endsWith(':0')).toBe(true);
+        expect(replies[1]?.id.endsWith(':1')).toBe(true);
+        expect(replies[0]?.id.slice(0, -2)).toBe(replies[1]?.id.slice(0, -2));
+      } finally {
+        vi.unstubAllGlobals();
       }
-      expect(idsByTimeZone[1]).toEqual(idsByTimeZone[0]);
-      expect(idsByTimeZone[2]).toEqual(idsByTimeZone[0]);
-    } finally {
-      vi.useRealTimers();
-      if (previousTz === undefined) delete process.env.TZ;
-      else process.env.TZ = previousTz;
-    }
-  });
-
-  it('keeps yearless activity dates unknown at month-end and during leap years', async () => {
-    const profile: UserDetails = {
-      source: 'v2ex',
-      id: 'alice',
-      username: 'alice',
-      url: 'https://www.v2ex.com/member/alice'
-    };
-    const row = (dateLabel: string, topicId: number, body: string) =>
-      `<div class="dock_area">${dateLabel}回复了 bob 创建的主题 › 分享创造 › <a href="/t/${topicId}#reply2">主题 ${topicId}</a></div>` +
-      `<div class="inner"><div class="reply_content">${body}</div></div>`;
-    const previousTz = process.env.TZ;
-    vi.useFakeTimers({ toFake: ['Date'] });
-    try {
-      process.env.TZ = 'America/Los_Angeles';
-
-      // Normal month-end across UTC+8 midnight (2026-06-01 00:30 UTC+8, still 2026-05-31 in Los Angeles).
-      vi.setSystemTime(new Date('2026-05-31T16:30:00Z'));
-      const monthEnd = await getUserReplies({
-        source: 'v2ex',
-        profile,
-        fetcher: async () =>
-          new Response(
-            row('6 月 1 日', 301, '月初') + row('5 月 31 日', 302, '月末') + row('6 月 2 日', 303, '去年明日')
-          )
-      });
-      expect(monthEnd.replies?.map((reply) => [reply.topicId, reply.createdAt])).toEqual([
-        ['301', undefined],
-        ['302', undefined],
-        ['303', undefined]
-      ]);
-
-      // Leap day on 2024-02-29 00:30 UTC+8 (still 2024-02-28 in Los Angeles).
-      vi.setSystemTime(new Date('2024-02-28T16:30:00Z'));
-      const onLeapDay = await getUserReplies({
-        source: 'v2ex',
-        profile,
-        fetcher: async () => new Response(row('2 月 29 日', 401, '闰日') + row('3 月 1 日', 402, '去年三月'))
-      });
-      expect(onLeapDay.replies?.map((reply) => [reply.topicId, reply.createdAt])).toEqual([
-        ['401', undefined],
-        ['402', undefined]
-      ]);
-
-      // Reading in Jan 2025 sees previous leap year's Feb 29.
-      vi.setSystemTime(new Date('2025-01-15T00:00:00Z'));
-      const previousLeapDay = await getUserReplies({
-        source: 'v2ex',
-        profile,
-        fetcher: async () => new Response(row('2 月 29 日', 403, '去年闰日'))
-      });
-      expect(previousLeapDay.replies?.[0]?.createdAt).toBeUndefined();
-
-      // Non-leap year past Feb 28 rejects Feb 29 along with impossible calendar dates while keeping order & IDs.
-      vi.setSystemTime(new Date('2025-03-01T00:00:00Z'));
-      const invalidDates = await getUserReplies({
-        source: 'v2ex',
-        profile,
-        fetcher: async () =>
-          new Response(
-            row('2 月 29 日', 501, '平年闰日') +
-              row('2 月 30 日', 502, '二月三十') +
-              row('4 月 31 日', 503, '四月三十一') +
-              row('13 月 1 日', 504, '十三月') +
-              row('0 月 10 日', 505, '零月') +
-              row('1 月 0 日', 506, '零日') +
-              row('3 天前', 507, '相对时间')
-          )
-      });
-      const invalidReplies = invalidDates.replies || [];
-      expect(invalidReplies.map((reply) => reply.topicId)).toEqual(['501', '502', '503', '504', '505', '506', '507']);
-      expect(invalidReplies.every((reply) => reply.createdAt === undefined)).toBe(true);
-      expect(new Set(invalidReplies.map((reply) => reply.id)).size).toBe(7);
-    } finally {
-      vi.useRealTimers();
-      if (previousTz === undefined) delete process.env.TZ;
-      else process.env.TZ = previousTz;
-    }
-  });
-
-  it('keeps different same-content activity rows stable without reading the device clock', async () => {
-    const profile: UserDetails = {
-      source: 'v2ex',
-      id: 'alice',
-      username: 'alice',
-      url: 'https://www.v2ex.com/member/alice'
-    };
-    const html = [
-      '<div class="dock_area">1 月 1 日回复了 bob 创建的主题 › 分享创造 › <a href="/t/601#reply1">同页第一条</a></div>',
-      '<div class="inner"><div class="reply_content">相同内容</div></div>',
-      '<div class="dock_area">1 月 1 日回复了 bob 创建的主题 › 分享创造 › <a href="/t/601#reply1">同页第一条</a></div>',
-      '<div class="inner"><div class="reply_content">相同内容</div></div>'
-    ].join('');
-    const previousTz = process.env.TZ;
-    const RealDate = Date;
-    let reads = 0;
-    const instants = [RealDate.parse('2025-12-31T15:59:59.999Z'), RealDate.parse('2025-12-31T16:00:00.001Z')];
-    const nextInstant = () => instants[Math.min(reads++, instants.length - 1)];
-    class SteppingDate extends RealDate {
-      constructor(...args: ConstructorParameters<typeof RealDate> | []) {
-        if (args.length === 0) super(nextInstant());
-        else super(...(args as [number]));
-      }
-      static override now() {
-        return nextInstant();
-      }
-    }
-    vi.stubGlobal('Date', SteppingDate);
-    try {
-      process.env.TZ = 'Asia/Shanghai';
-      const result = await getUserReplies({
-        source: 'v2ex',
-        profile,
-        fetcher: async () => new Response(html)
-      });
-      const replies = result.replies || [];
-      expect(replies).toHaveLength(2);
-      expect(replies[0]?.createdAt).toBeUndefined();
-      expect(replies[1]?.createdAt).toBeUndefined();
-      expect(replies[0]?.id.endsWith(':0')).toBe(true);
-      expect(replies[1]?.id.endsWith(':1')).toBe(true);
-      expect(replies[0]?.id.slice(0, -2)).toBe(replies[1]?.id.slice(0, -2));
-    } finally {
-      vi.unstubAllGlobals();
-      if (previousTz === undefined) delete process.env.TZ;
-      else process.env.TZ = previousTz;
-    }
-  });
+    }));
 
   it('preserves same-text V2EX replies across pages and deduplicates a repeated reply with an original anchor', async () => {
-    const profile: UserDetails = { source: 'v2ex', id: 'neo', username: 'neo', url: 'https://www.v2ex.com/member/neo' };
+    const profile = v2exProfile();
     const row = (date: string, anchor: string) =>
       `<div class="dock_area">${date}回复了 bob 创建的主题 › <a href="/t/601${anchor}">主题</a></div><div class="reply_content">相同内容</div>`;
     const pageOne =
@@ -707,7 +673,7 @@ describe('source user read', () => {
   it('does not turn an authored V2EX reply link into a member activity cursor', async () => {
     const result = await getUserReplies({
       source: 'v2ex',
-      profile: { source: 'v2ex', id: 'neo', username: 'neo', url: 'https://www.v2ex.com/member/neo' },
+      profile: v2exProfile(),
       cursor: '2',
       fetcher: async () =>
         new Response(`
@@ -1162,6 +1128,16 @@ describe('source user read', () => {
   });
 
   it('reads user profile topic times from all four Android sources', async () => {
+    const linuxTopics = [
+      {
+        id: 42,
+        title: 'linux topic',
+        slug: 'linux-topic',
+        created_at: '2026-05-20T00:00:00.000Z',
+        bumped_at: '2026-05-20T01:00:00.000Z',
+        posts_count: 2
+      }
+    ];
     const fetcher = vi.fn(async (input: string) => {
       if (input.includes('nodeseek.com/api/account/getInfo/48872?readme=1')) {
         return jsonTextResponse({ success: true, detail: { member_name: '我是ikun', member_id: 48872 } });
@@ -1169,14 +1145,7 @@ describe('source user read', () => {
       if (input.includes('nodeseek.com/api/content/list-discussions?uid=48872&page=1')) {
         return jsonTextResponse({
           success: true,
-          discussions: [
-            {
-              post_id: 101,
-              title: 'NodeSeek topic',
-              rank: 0,
-              created_at: '2026-05-22T16:06:25.000Z'
-            }
-          ]
+          discussions: [{ post_id: 101, title: 'NodeSeek topic', rank: 0, created_at: '2026-05-22T16:06:25.000Z' }]
         });
       }
       if (input.includes('nodeseek.com/api/content/list-comments?uid=48872&page=1')) {
@@ -1192,33 +1161,11 @@ describe('source user read', () => {
               avatar_template: '/user_avatar/linux.do/alice/{size}/1_2.png'
             }
           },
-          topics: [
-            {
-              id: 42,
-              title: 'linux topic',
-              slug: 'linux-topic',
-              created_at: '2026-05-20T00:00:00.000Z',
-              bumped_at: '2026-05-20T01:00:00.000Z',
-              posts_count: 2
-            }
-          ]
+          topics: linuxTopics
         });
       }
       if (input.includes('linux.do/topics/created-by/alice.json?page=0&per_page=30')) {
-        return jsonTextResponse({
-          topic_list: {
-            topics: [
-              {
-                id: 42,
-                title: 'linux topic',
-                slug: 'linux-topic',
-                created_at: '2026-05-20T00:00:00.000Z',
-                bumped_at: '2026-05-20T01:00:00.000Z',
-                posts_count: 2
-              }
-            ]
-          }
-        });
+        return jsonTextResponse({ topic_list: { topics: linuxTopics } });
       }
       if (input.includes('linux.do/user_actions.json') && input.includes('limit=31')) {
         return jsonTextResponse({ user_actions: [] });
@@ -1387,26 +1334,18 @@ describe('source user read', () => {
   });
 
   it('reads yaohuo user topics from the current profile post link and keeps pagination', async () => {
-    const firstRows = Array.from(
-      { length: 15 },
-      (_, index) => `
-      <li class="post-item" data-id="${1540797 + index}"><a class="topic-link post-title" href="/bbs-${1540797 + index}.html">妖火资源 ${index}</a>
-        <div class="post-meta"><span class="post-stat"><span class="post-author">李慕婉o</span>
-          <span class="post-count">/<a href="/bbs/book_re.aspx?siteid=1000&classid=201&id=${1540797 + index}">0</a>回/1阅</span>
-        </span><time class="post-time" title="2026-05-28 23:${String(index).padStart(2, '0')}:00">05-28 23:${String(index).padStart(2, '0')}</time></div>
-      </li>
-    `
-    ).join('');
-    const secondRows = Array.from(
-      { length: 15 },
-      (_, index) => `
-      <li class="post-item" data-id="${1540812 + index}"><a class="topic-link post-title" href="/bbs-${1540812 + index}.html">妖火资源 ${index + 15}</a>
-        <div class="post-meta"><span class="post-stat"><span class="post-author">李慕婉o</span>
-          <span class="post-count">/<a href="/bbs/book_re.aspx?siteid=1000&classid=201&id=${1540812 + index}">0</a>回/1阅</span>
-        </span><time class="post-time" title="2026-05-29 00:${String(index).padStart(2, '0')}:00">05-29 00:${String(index).padStart(2, '0')}</time></div>
-      </li>
-    `
-    ).join('');
+    const postRows = (startId: number, titleOffset: number, datePrefix: string) =>
+      Array.from({ length: 15 }, (_, index) => {
+        const id = startId + index;
+        const mm = String(index).padStart(2, '0');
+        return `<li class="post-item" data-id="${id}"><a class="topic-link post-title" href="/bbs-${id}.html">妖火资源 ${titleOffset + index}</a>
+          <div class="post-meta"><span class="post-stat"><span class="post-author">李慕婉o</span>
+            <span class="post-count">/<a href="/bbs/book_re.aspx?siteid=1000&classid=201&id=${id}">0</a>回/1阅</span>
+          </span><time class="post-time" title="2026-${datePrefix}:${mm}:00">${datePrefix}:${mm}</time></div>
+        </li>`;
+      }).join('');
+    const firstRows = postRows(1540797, 0, '05-28 23');
+    const secondRows = postRows(1540812, 15, '05-29 00');
     const fetcher = vi.fn(async (input: string) => {
       if (input === 'https://www.yaohuo.me/bbs/userinfo.aspx?touserid=36925&siteid=1000') {
         return new Response(`
@@ -1629,6 +1568,17 @@ describe('source user read', () => {
   });
 
   it('orders all user profile topic lists by created time newest first', async () => {
+    const linuxTopics = [
+      {
+        id: 41,
+        title: 'linux older',
+        slug: 'linux-older',
+        created_at: '2026-05-20T00:00:00.000Z',
+        bumped_at: '2026-05-23T00:00:00.000Z',
+        posts_count: 2
+      },
+      { id: 42, title: 'linux newer', slug: 'linux-newer', created_at: '2026-05-22T00:00:00.000Z', posts_count: 1 }
+    ];
     const fetcher = vi.fn(async (input: string) => {
       if (input.includes('nodeseek.com/api/account/getInfo/48872?readme=1')) {
         return jsonTextResponse({ success: true, detail: { member_name: '我是ikun', member_id: 48872 } });
@@ -1644,50 +1594,12 @@ describe('source user read', () => {
       }
       if (input.includes('linux.do/u/alice/summary.json')) {
         return jsonTextResponse({
-          user_summary: {
-            user: { id: 7, username: 'alice', name: 'Alice' }
-          },
-          topics: [
-            {
-              id: 41,
-              title: 'linux older',
-              slug: 'linux-older',
-              created_at: '2026-05-20T00:00:00.000Z',
-              bumped_at: '2026-05-23T00:00:00.000Z',
-              posts_count: 2
-            },
-            {
-              id: 42,
-              title: 'linux newer',
-              slug: 'linux-newer',
-              created_at: '2026-05-22T00:00:00.000Z',
-              posts_count: 1
-            }
-          ]
+          user_summary: { user: { id: 7, username: 'alice', name: 'Alice' } },
+          topics: linuxTopics
         });
       }
       if (input.includes('linux.do/topics/created-by/alice.json?page=0&per_page=30')) {
-        return jsonTextResponse({
-          topic_list: {
-            topics: [
-              {
-                id: 41,
-                title: 'linux older',
-                slug: 'linux-older',
-                created_at: '2026-05-20T00:00:00.000Z',
-                bumped_at: '2026-05-23T00:00:00.000Z',
-                posts_count: 2
-              },
-              {
-                id: 42,
-                title: 'linux newer',
-                slug: 'linux-newer',
-                created_at: '2026-05-22T00:00:00.000Z',
-                posts_count: 1
-              }
-            ]
-          }
-        });
+        return jsonTextResponse({ topic_list: { topics: linuxTopics } });
       }
       if (input.includes('linux.do/user_actions.json') && input.includes('limit=31')) {
         return jsonTextResponse({ user_actions: [] });
@@ -1729,29 +1641,15 @@ describe('source user read', () => {
   });
 
   it('keeps untimed NodeSeek profile reads free of vote-only headers', async () => {
-    const fetcher = vi.fn(async (input: string, _init?: RequestInit) => {
-      if (input.includes('nodeseek.com/api/account/getInfo/48872?readme=1')) {
-        return jsonTextResponse({ success: true, detail: { member_name: '我是ikun', member_id: 48872 } });
-      }
-      if (input.includes('nodeseek.com/api/content/list-discussions?uid=48872&page=1')) {
-        return jsonTextResponse({ success: true, discussions: [{ post_id: 101, title: 'NodeSeek topic', rank: 0 }] });
-      }
-      if (input.includes('nodeseek.com/api/content/list-comments?uid=48872&page=1')) {
-        return jsonTextResponse({ success: true, comments: [] });
-      }
-      throw new Error(`unexpected ${input}`);
-    });
+    const fetcher = nodeSeekUserFetcher([{ post_id: 101, title: 'NodeSeek topic', rank: 0 }], []);
 
     const nodeseek = await readProfileTopics({ source: 'nodeseek', id: '48872', username: '我是ikun', fetcher });
     const calls = fetcher.mock.calls.map((call) => call[0]).join('\n');
 
-    expect(nodeseek.topics[0]).toMatchObject({
-      id: '101'
-    });
+    expect(nodeseek.topics[0]).toMatchObject({ id: '101' });
     expect(nodeseek.topics[0].createdAt).toBe('');
     expect(nodeseek.topics[0].lastReplyAt).toBeUndefined();
-    expect(calls).not.toContain('nodeseek.com/post-101-1');
-    expect(calls).not.toContain('list-comments');
+    expectExcludes(calls, 'nodeseek.com/post-101-1', 'list-comments');
     expect(fetcher.mock.calls.every(([, init]) => new Headers(init?.headers).get('x-dynamic-sign') === null)).toBe(
       true
     );
@@ -1762,17 +1660,13 @@ describe('source user read', () => {
       if (input.includes('nodeseek.com/api/account/getInfo/15105?readme=1')) {
         return new Response(
           '<html><body><pre>{"success":true,"detail":{"member_name":"Bugs","member_id":15105}}</pre></body></html>',
-          {
-            headers: { 'content-type': 'text/html' }
-          }
+          { headers: { 'content-type': 'text/html' } }
         );
       }
       if (input.includes('nodeseek.com/api/content/list-discussions?uid=15105&page=1')) {
         return new Response(
           '<html><body>{"success":true,"discussions":[{"post_id":746779,"title":"NodeSeek topic","time":{"createdDate":"2026-05-25T03:34:00.000Z"}}]}</body></html>',
-          {
-            headers: { 'content-type': 'text/html' }
-          }
+          { headers: { 'content-type': 'text/html' } }
         );
       }
       throw new Error(`unexpected ${input}`);
@@ -1780,69 +1674,29 @@ describe('source user read', () => {
 
     const nodeseek = await readProfileTopics({ source: 'nodeseek', id: '15105', username: 'Bugs', fetcher });
 
-    expect(nodeseek).toMatchObject({
-      source: 'nodeseek',
-      id: '15105',
-      username: 'Bugs'
-    });
-    expect(nodeseek.topics[0]).toMatchObject({
-      id: '746779',
-      createdAt: '2026-05-25T03:34:00.000Z'
-    });
+    expect(nodeseek).toMatchObject({ source: 'nodeseek', id: '15105', username: 'Bugs' });
+    expect(nodeseek.topics[0]).toMatchObject({ id: '746779', createdAt: '2026-05-25T03:34:00.000Z' });
   });
 
   it('reads NodeSeek user profile post times directly from nested discussion time', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input.includes('nodeseek.com/api/account/getInfo/48872?readme=1')) {
-        return jsonTextResponse({ success: true, detail: { member_name: '我是ikun', member_id: 48872 } });
-      }
-      if (input.includes('nodeseek.com/api/content/list-discussions?uid=48872&page=1')) {
-        return jsonTextResponse({
-          success: true,
-          discussions: [
-            {
-              post_id: 101,
-              title: 'NodeSeek topic',
-              rank: 0,
-              time: { createdDate: '2026-05-22T16:06:25.000Z' }
-            }
-          ]
-        });
-      }
-      if (input.includes('nodeseek.com/api/content/list-comments?uid=48872&page=1')) {
-        return jsonTextResponse({ success: true, comments: [] });
-      }
-      throw new Error(`unexpected ${input}`);
-    });
+    const fetcher = nodeSeekUserFetcher(
+      [{ post_id: 101, title: 'NodeSeek topic', rank: 0, time: { createdDate: '2026-05-22T16:06:25.000Z' } }],
+      []
+    );
 
     const nodeseek = await readProfileTopics({ source: 'nodeseek', id: '48872', username: '我是ikun', fetcher });
     const calls = fetcher.mock.calls.map((call) => call[0]).join('\n');
 
-    expect(nodeseek.topics[0]).toMatchObject({
-      id: '101',
-      createdAt: '2026-05-22T16:06:25.000Z'
-    });
+    expect(nodeseek.topics[0]).toMatchObject({ id: '101', createdAt: '2026-05-22T16:06:25.000Z' });
     expect(nodeseek.topics[0].lastReplyAt).toBeUndefined();
-    expect(calls).not.toContain('nodeseek.com/post-101-1');
-    expect(calls).not.toContain('list-comments');
+    expectExcludes(calls, 'nodeseek.com/post-101-1', 'list-comments');
   });
 
   it('keeps untimed NodeSeek user profile posts in their original list order', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input.includes('nodeseek.com/api/account/getInfo/48872?readme=1')) {
-        return jsonTextResponse({ success: true, detail: { member_name: '我是ikun', member_id: 48872 } });
-      }
-      if (input.includes('nodeseek.com/api/content/list-discussions?uid=48872&page=1')) {
-        return jsonTextResponse({
-          success: true,
-          discussions: [
-            { post_id: 101, title: 'NodeSeek first' },
-            { post_id: 102, title: 'NodeSeek second' }
-          ]
-        });
-      }
-      throw new Error(`unexpected ${input}`);
-    });
+    const fetcher = nodeSeekUserFetcher([
+      { post_id: 101, title: 'NodeSeek first' },
+      { post_id: 102, title: 'NodeSeek second' }
+    ]);
 
     const nodeseek = await readProfileTopics({ source: 'nodeseek', id: '48872', username: '我是ikun', fetcher });
 
@@ -1851,23 +1705,12 @@ describe('source user read', () => {
   });
 
   it('sorts timed NodeSeek user profile posts while preserving untimed post order', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input.includes('nodeseek.com/api/account/getInfo/48872?readme=1')) {
-        return jsonTextResponse({ success: true, detail: { member_name: '我是ikun', member_id: 48872 } });
-      }
-      if (input.includes('nodeseek.com/api/content/list-discussions?uid=48872&page=1')) {
-        return jsonTextResponse({
-          success: true,
-          discussions: [
-            { post_id: 101, title: 'NodeSeek older', time: { createdDate: '2026-05-20T00:00:00.000Z' } },
-            { post_id: 102, title: 'NodeSeek untimed first' },
-            { post_id: 103, title: 'NodeSeek newer', time: { createdDate: '2026-05-22T00:00:00.000Z' } },
-            { post_id: 104, title: 'NodeSeek untimed second' }
-          ]
-        });
-      }
-      throw new Error(`unexpected ${input}`);
-    });
+    const fetcher = nodeSeekUserFetcher([
+      { post_id: 101, title: 'NodeSeek older', time: { createdDate: '2026-05-20T00:00:00.000Z' } },
+      { post_id: 102, title: 'NodeSeek untimed first' },
+      { post_id: 103, title: 'NodeSeek newer', time: { createdDate: '2026-05-22T00:00:00.000Z' } },
+      { post_id: 104, title: 'NodeSeek untimed second' }
+    ]);
 
     const nodeseek = await readProfileTopics({ source: 'nodeseek', id: '48872', username: '我是ikun', fetcher });
 
@@ -1876,44 +1719,26 @@ describe('source user read', () => {
   });
 
   it('maps linux.do user profile topic categories through site categories', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      if (input.includes('linux.do/site.json')) {
-        return jsonTextResponse({
-          categories: [{ id: 4, name: '开发调优' }]
-        });
+    const linuxTopics = [
+      {
+        id: 42,
+        title: 'linux topic',
+        slug: 'linux-topic',
+        category_id: 4,
+        created_at: '2026-05-20T00:00:00.000Z',
+        posts_count: 1
       }
+    ];
+    const fetcher = vi.fn(async (input: string) => {
+      if (input.includes('linux.do/site.json')) return jsonTextResponse({ categories: [{ id: 4, name: '开发调优' }] });
       if (input.includes('linux.do/u/alice/summary.json')) {
         return jsonTextResponse({
-          user_summary: {
-            user: { id: 7, username: 'alice', name: 'Alice' }
-          },
-          topics: [
-            {
-              id: 42,
-              title: 'linux topic',
-              slug: 'linux-topic',
-              category_id: 4,
-              created_at: '2026-05-20T00:00:00.000Z',
-              posts_count: 1
-            }
-          ]
+          user_summary: { user: { id: 7, username: 'alice', name: 'Alice' } },
+          topics: linuxTopics
         });
       }
       if (input.includes('linux.do/topics/created-by/alice.json?page=0&per_page=30')) {
-        return jsonTextResponse({
-          topic_list: {
-            topics: [
-              {
-                id: 42,
-                title: 'linux topic',
-                slug: 'linux-topic',
-                category_id: 4,
-                created_at: '2026-05-20T00:00:00.000Z',
-                posts_count: 1
-              }
-            ]
-          }
-        });
+        return jsonTextResponse({ topic_list: { topics: linuxTopics } });
       }
       if (input.includes('linux.do/user_actions.json') && input.includes('limit=31')) {
         return jsonTextResponse({ user_actions: [] });
@@ -1923,10 +1748,7 @@ describe('source user read', () => {
 
     const linuxdo = await readProfileTopics({ source: 'linuxdo', id: 'alice', username: 'alice', fetcher });
 
-    expect(linuxdo.topics[0]).toMatchObject({
-      categoryId: '4',
-      category: '开发调优'
-    });
+    expect(linuxdo.topics[0]).toMatchObject({ categoryId: '4', category: '开发调优' });
     expect(fetcher.mock.calls.map((call) => call[0]).join('\n')).toContain('https://linux.do/site.json');
   });
 });

@@ -15,6 +15,7 @@ import { prepareRequestToSend, withRequestBeforeSend } from '@/platform/network/
 import { runNodeSeekAction } from '@/sources/nodeseek/actionClient';
 import { buildNodeSeekPollCreateRequest } from '@/sources/nodeseek/actionRequest';
 import { materializePendingNodeSeekPolls, type PendingNodeSeekPollCreation } from './pendingNodeSeekPolls';
+import { expectCalledOnce, expectNoCalls } from '../../tests/unit/checks';
 
 const journal = vi.hoisted(() => new Map<string, { localId: string; fingerprint: string; remoteId: string | null }>());
 const journalMock = vi.hoisted(() => {
@@ -163,8 +164,7 @@ describe('shared pending NodeSeek poll preparation', () => {
       await expect(reopened.materializePendingNodeSeekPolls({ ...options, polls: [unchanged] })).resolves.toBe(
         'nsapp://vote?id=301'
       );
-      expect(options.confirmReplacement).not.toHaveBeenCalled();
-      expect(options.createPoll).not.toHaveBeenCalled();
+      expectNoCalls({ confirmReplacement: options.confirmReplacement, createPoll: options.createPoll });
 
       const edited = normalizePendingNodeSeekPoll({ ...poll, isPublic: true });
       const replacement = { ...options, polls: [edited] };
@@ -223,8 +223,7 @@ describe('shared pending NodeSeek poll preparation', () => {
       const reopened = await storage.reopen();
       await expect(reopened.materializePendingNodeSeekPolls(options)).rejects.toThrow('上次创建结果未知');
 
-      expect(transport).toHaveBeenCalledTimes(1);
-      expect(options.createPoll).toHaveBeenCalledTimes(1);
+      expectCalledOnce({ transport, createPoll: options.createPoll });
       expect(storage.outsideNetwork).not.toHaveBeenCalled();
     } finally {
       storage.dispose();

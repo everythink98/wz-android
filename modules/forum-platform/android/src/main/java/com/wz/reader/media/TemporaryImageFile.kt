@@ -1,7 +1,13 @@
 package com.wz.reader
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 private val imageTaskProcessStartedAt = System.currentTimeMillis()
@@ -87,5 +93,50 @@ internal class TemporaryImageOperation {
     cancel()
     file?.delete()
     file = null
+  }
+}
+
+internal class TemporaryImageOperationRegistry(private val missingMessage: String) {
+  private val operations = ConcurrentHashMap<String, TemporaryImageOperation>()
+
+  fun create(): String = UUID.randomUUID().toString().also { operations[it] = TemporaryImageOperation() }
+
+  fun cancel(id: String) {
+    operations[id]?.cancel()
+  }
+
+  fun release(id: String) {
+    operations.remove(id)?.release()
+  }
+
+  fun releaseAll() {
+    operations.values.forEach { it.release() }
+    operations.clear()
+  }
+
+  fun require(id: String): TemporaryImageOperation = requireNotNull(operations[id]) { missingMessage }
+
+  suspend fun <T> runIo(
+    state: TemporaryImageOperation,
+    prepare: () -> (() -> Unit)? = { null },
+    started: Boolean = false,
+    run: suspend (checkActive: () -> Unit) -> Pair<File, T>
+  ): T = withContext(Dispatchers.IO) {
+    if (!started) state.start(prepare())
+    val context = currentCoroutineContext()
+    val checkActive = {
+      context.ensureActive()
+      state.checkActive()
+    }
+    try {
+      checkActive()
+      val (file, value) = run(checkActive)
+      state.publish(file)
+      checkActive()
+      value
+    } catch (error: Throwable) {
+      state.release()
+      throw error
+    }
   }
 }

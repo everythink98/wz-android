@@ -378,6 +378,6 @@ export function useTopicSiteRequests(
   return { runNodeSeekRequest, materializeNodeSeekPolls, runYaohuoRequest, runLinuxDoRequest };
 }
 
-export type TopicSiteRequests = ReturnType<typeof useTopicSiteRequests>;
+type TopicSiteRequests = ReturnType<typeof useTopicSiteRequests>;
 
 export type TopicWriteContext = TopicActionContext & TopicSiteRequests;

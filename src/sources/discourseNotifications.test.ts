@@ -5,8 +5,61 @@ import { planChatReads, type ChatChannelHistory, type ChatThreadTail } from '@/d
 import type { NotificationAdapterAccess } from './notificationAdapter';
 import { linuxDoNotificationAdapter } from './discourseNotifications';
 import { sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
+import { informationNotification } from '../../tests/helpers/notificationFixtures';
 
-const reader = linuxDoNotificationAdapter.chatDelivery;
+const adapter = linuxDoNotificationAdapter;
+const reader = adapter.chatDelivery;
+
+function aliceAccess<T extends Record<string, unknown>>(fetcher: NotificationAdapterAccess['fetcher'], extra?: T) {
+  return { identityKey: 'linuxdo:alice', userId: 'alice', fetcher, ...extra };
+}
+
+function user7Access<T extends Record<string, unknown>>(fetcher: NotificationAdapterAccess['fetcher'], extra?: T) {
+  return { identityKey: 'linuxdo:7', userId: '7', fetcher, ...extra };
+}
+
+function listWithNotifications(
+  notifications: unknown[],
+  extra?: Omit<Parameters<typeof adapter.listPage>[0], 'identityKey' | 'userId' | 'fetcher'> & {
+    total?: number;
+    useAlice?: boolean;
+  }
+) {
+  const { total, useAlice, ...rest } = extra ?? {};
+  const payload = { notifications, ...(total !== undefined ? { total_rows_notifications: total } : {}) };
+  const base = useAlice ? aliceAccess : user7Access;
+  return adapter.listPage(base(async () => jsonResponse(payload), rest));
+}
+
+function privateMessageItem(overrides: Record<string, unknown> = {}) {
+  return {
+    source: 'linuxdo' as const,
+    id: 'private-topic:201',
+    kind: 'private-message' as const,
+    actor: { name: 'Bob' },
+    title: '私信',
+    createdAt: null as string | null,
+    unread: false,
+    target: { type: 'private-conversation' as const, conversationId: '201' },
+    ...overrides
+  };
+}
+
+function privateTopicResponse(posts: Record<string, unknown>[], extra: Record<string, unknown> = {}) {
+  return jsonResponse({
+    id: 201,
+    title: '私信主题',
+    archetype: 'private_message',
+    created_at: '2026-08-03T10:00:00Z',
+    posts_count: posts.length,
+    ...extra,
+    post_stream: { stream: posts.map((post) => post.id), posts }
+  });
+}
+
+function chatDirectoryResponse(direct_message_channels: unknown[], extra: Record<string, unknown> = {}) {
+  return jsonResponse({ direct_message_channels, public_channels: [], ...extra });
+}
 
 async function readChannelHistory(access: NotificationAdapterAccess) {
   const directory = await reader.readDirectory(access);
@@ -32,16 +85,14 @@ function chatDeliveryAccess(channel: Record<string, unknown>, messages: unknown[
   const fetcher = vi.fn(async (input: string) => {
     const path = new URL(input).pathname;
     if (path === '/chat/api/me/channels') {
-      return jsonResponse({
-        direct_message_channels: [{ id: 1, current_user_membership: { last_read_message_id: 0 }, ...channel }],
-        public_channels: [],
+      return chatDirectoryResponse([{ id: 1, current_user_membership: { last_read_message_id: 0 }, ...channel }], {
         tracking: { channel_tracking: { 1: { unread_count: 1 } } }
       });
     }
     expect(path).toBe('/chat/api/channels/1/messages');
     return jsonResponse({ messages, meta: { can_load_more_past: false } });
   });
-  return { identityKey: 'linuxdo:alice', userId: 'alice', fetcher };
+  return aliceAccess(fetcher);
 }
 
 describe('Discourse notifications', () => {
@@ -62,12 +113,11 @@ describe('Discourse notifications', () => {
   ])('only observes a valid notification response Date (%s)', async (date, expected) => {
     const now = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-04T08:02:00Z'));
     try {
-      const page = await linuxDoNotificationAdapter.listPage({
-        identityKey: 'linuxdo:alice',
-        userId: 'alice',
-        fetcher: async () =>
+      const page = await adapter.listPage(
+        aliceAccess(async () =>
           Response.json({ notifications: [], total_rows_notifications: 0 }, date ? { headers: { Date: date } } : {})
-      });
+        )
+      );
 
       expect(page.responseDateMs).toBe(expected ? Date.parse(expected) : undefined);
     } finally {
@@ -83,11 +133,9 @@ describe('Discourse notifications', () => {
     { body: '{}', status: 500 }
   ])('does not observe the Date of a rejected chat response ($status, $body)', async ({ body, status }) => {
     await expect(
-      reader.readDirectory({
-        identityKey: 'linuxdo:alice',
-        userId: 'alice',
-        fetcher: async () => new Response(body, { status, headers: { Date: 'Fri, 04 Dec 2026 08:02:00 GMT' } })
-      })
+      reader.readDirectory(
+        aliceAccess(async () => new Response(body, { status, headers: { Date: 'Fri, 04 Dec 2026 08:02:00 GMT' } }))
+      )
     ).rejects.toThrow();
   });
 
@@ -95,66 +143,49 @@ describe('Discourse notifications', () => {
     { notifications: [{ id: 1, notification_type: 2 }, {}], total_rows_notifications: 2 },
     { notifications: [], total_rows_notifications: 1 }
   ])('withholds the Date on incomplete notification pages (%o)', async (body) => {
-    const page = await linuxDoNotificationAdapter.listPage({
-      identityKey: 'linuxdo:alice',
-      userId: 'alice',
-      fetcher: async () => Response.json(body, { headers: { Date: 'Fri, 04 Dec 2026 08:02:00 GMT' } })
-    });
+    const page = await adapter.listPage(
+      aliceAccess(async () => Response.json(body, { headers: { Date: 'Fri, 04 Dec 2026 08:02:00 GMT' } }))
+    );
     expect(page).toMatchObject({ quality: 'partial' });
     expect(page).not.toHaveProperty('responseDateMs');
   });
 
   it('preserves inline words and separates blocks in fallback notification titles', async () => {
-    const page = await linuxDoNotificationAdapter.listPage({
-      identityKey: 'linuxdo:7',
-      userId: '7',
-      fetcher: async () =>
-        jsonResponse({
-          notifications: [{ id: 42, fancy_title: '<p>Linux<em>DO</em></p><p>Boards &copycat;</p>' }],
-          total_rows_notifications: 1
-        })
-    });
+    const page = await listWithNotifications(
+      [{ id: 42, fancy_title: '<p>Linux<em>DO</em></p><p>Boards &copycat;</p>' }],
+      { total: 1 }
+    );
 
     expect(page.items.map((item) => item.title)).toEqual(['LinuxDO Boards &copycat;']);
   });
 
   it('preserves plain notification titles and reads the emoji labels of HTML-only titles', async () => {
-    const page = await linuxDoNotificationAdapter.listPage({
-      identityKey: 'linuxdo:7',
-      userId: '7',
-      fetcher: async () =>
-        jsonResponse({
-          notifications: [
-            { id: 1, fancy_title: 'Old &amp; stale', data: { topic_title: 'Real <title>' } },
-            { id: 2, fancy_title: 'A &amp; <i>B</i>' },
-            { id: 3, fancy_title: '<img class="emoji" alt=":smile:" src="/smile.png">' }
-          ],
-          total_rows_notifications: 3
-        })
-    });
+    const page = await listWithNotifications(
+      [
+        { id: 1, fancy_title: 'Old &amp; stale', data: { topic_title: 'Real <title>' } },
+        { id: 2, fancy_title: 'A &amp; <i>B</i>' },
+        { id: 3, fancy_title: '<img class="emoji" alt=":smile:" src="/smile.png">' }
+      ],
+      { total: 3 }
+    );
     expect(page.items.map((item) => item.title)).toEqual(['Real <title>', 'A & B', ':smile:']);
   });
 
   it('retains spaceless comparisons, comments, and emoji alt labels in HTML-only notification titles', async () => {
-    const page = await linuxDoNotificationAdapter.listPage({
-      identityKey: 'linuxdo:7',
-      userId: '7',
-      fetcher: async () =>
-        jsonResponse({
-          notifications: [
-            { id: 1, fancy_title: "x<y, 'inline <b>keep</b>' <i>end</i>" },
-            { id: 2, fancy_title: "x<y 'inline <b>keep</b>' <i>end</i>" },
-            { id: 3, fancy_title: 'x<y <img class="emoji" alt=":smile:" src="/smile.png"> <i>end</i>' },
-            { id: 4, fancy_title: 'x<y \'quote\' <img class="emoji" alt=":smile:" src="/smile.png">' },
-            { id: 5, fancy_title: "<!-- don't --><b>keep</b>" },
-            { id: 6, fancy_title: '<!-- a > b --><b>keep</b>' },
-            { id: 7, fancy_title: '<img class="emoji" alt="1 > 0" src="/smile.png"> <a title="a > b">keep</a>' },
-            { id: 8, fancy_title: '<!-- don\'t --><img class="emoji" alt=":smile:" src="/smile.png"><b>keep</b>' },
-            { id: 9, fancy_title: '<a '.repeat(200) + '<img class="emoji" alt=":smile:" src="/smile.png"><b>keep</b>' }
-          ],
-          total_rows_notifications: 9
-        })
-    });
+    const page = await listWithNotifications(
+      [
+        { id: 1, fancy_title: "x<y, 'inline <b>keep</b>' <i>end</i>" },
+        { id: 2, fancy_title: "x<y 'inline <b>keep</b>' <i>end</i>" },
+        { id: 3, fancy_title: 'x<y <img class="emoji" alt=":smile:" src="/smile.png"> <i>end</i>' },
+        { id: 4, fancy_title: 'x<y \'quote\' <img class="emoji" alt=":smile:" src="/smile.png">' },
+        { id: 5, fancy_title: "<!-- don't --><b>keep</b>" },
+        { id: 6, fancy_title: '<!-- a > b --><b>keep</b>' },
+        { id: 7, fancy_title: '<img class="emoji" alt="1 > 0" src="/smile.png"> <a title="a > b">keep</a>' },
+        { id: 8, fancy_title: '<!-- don\'t --><img class="emoji" alt=":smile:" src="/smile.png"><b>keep</b>' },
+        { id: 9, fancy_title: '<a '.repeat(200) + '<img class="emoji" alt=":smile:" src="/smile.png"><b>keep</b>' }
+      ],
+      { total: 9 }
+    );
     expect(page.items.map((item) => item.title)).toEqual([
       "x<y, 'inline keep' end",
       "x<y 'inline keep' end",
@@ -169,37 +200,32 @@ describe('Discourse notifications', () => {
   });
 
   it('strips tags with Unicode or unquoted URL attributes and decodes image alt entities once in HTML-only titles', async () => {
-    const page = await linuxDoNotificationAdapter.listPage({
-      identityKey: 'linuxdo:7',
-      userId: '7',
-      fetcher: async () =>
-        jsonResponse({
-          notifications: [
-            { id: 1, fancy_title: '<span data-分类="x">分类标题</span>' },
-            { id: 2, fancy_title: '<div data-分类>标签标题</div>' },
-            { id: 3, fancy_title: '<a href=/search?q=boards>boards</a>' },
-            { id: 4, fancy_title: '<img class="emoji" alt="&hearts;" src="/heart.png">' },
-            { id: 5, fancy_title: '<img class="emoji" alt="&amp;hearts;" src="/heart.png">' },
-            {
-              id: 6,
-              fancy_title: '<img data-分类="x" src=/emoji?name=heart alt="&hearts;"> <span data-分类="1">标题</span>'
-            },
-            { id: 7, fancy_title: 'a<b && c>d <img alt="&hearts;" src="/heart.png">' },
-            {
-              id: 8,
-              title: 'How to type &copy; in HTML',
-              fancy_title: 'How to type &amp;copy; in HTML',
-              data: { excerpt: '<script>var x = "<!--";</script><p>visible &copy; &amp;copy;</p><!-- real comment -->' }
-            },
-            { id: 9, fancy_title: '<script>var x = "<!--";</script><b>visible</b><!-- real comment -->' },
-            {
-              id: 10,
-              fancy_title: '<style>/* <!-- */</style><img alt="&hearts;" src="/heart.png"><b>visible</b><!-- real -->'
-            }
-          ],
-          total_rows_notifications: 10
-        })
-    });
+    const page = await listWithNotifications(
+      [
+        { id: 1, fancy_title: '<span data-分类="x">分类标题</span>' },
+        { id: 2, fancy_title: '<div data-分类>标签标题</div>' },
+        { id: 3, fancy_title: '<a href=/search?q=boards>boards</a>' },
+        { id: 4, fancy_title: '<img class="emoji" alt="&hearts;" src="/heart.png">' },
+        { id: 5, fancy_title: '<img class="emoji" alt="&amp;hearts;" src="/heart.png">' },
+        {
+          id: 6,
+          fancy_title: '<img data-分类="x" src=/emoji?name=heart alt="&hearts;"> <span data-分类="1">标题</span>'
+        },
+        { id: 7, fancy_title: 'a<b && c>d <img alt="&hearts;" src="/heart.png">' },
+        {
+          id: 8,
+          title: 'How to type &copy; in HTML',
+          fancy_title: 'How to type &amp;copy; in HTML',
+          data: { excerpt: '<script>var x = "<!--";</script><p>visible &copy; &amp;copy;</p><!-- real comment -->' }
+        },
+        { id: 9, fancy_title: '<script>var x = "<!--";</script><b>visible</b><!-- real comment -->' },
+        {
+          id: 10,
+          fancy_title: '<style>/* <!-- */</style><img alt="&hearts;" src="/heart.png"><b>visible</b><!-- real -->'
+        }
+      ],
+      { total: 10 }
+    );
     expect(page.items.map((item) => item.title)).toEqual([
       '分类标题',
       '标签标题',
@@ -216,26 +242,17 @@ describe('Discourse notifications', () => {
   });
 
   it('preserves plain notification titles verbatim and decodes fancy_title HTML entities once via entities@8.0.0', async () => {
-    const page = await linuxDoNotificationAdapter.listPage({
-      identityKey: 'linuxdo:7',
-      userId: '7',
-      fetcher: async () =>
-        jsonResponse({
-          notifications: [
-            {
-              id: 101,
-              title: 'Literal &copy; &amp; &#128; &#x1F600',
-              fancy_title: 'Ignored &copy;'
-            },
-            {
-              id: 102,
-              fancy_title:
-                '&#128; &#0; &#x1F600 &Lt; &Gt; &unknownref; &amp;copy; <img class="emoji" alt="&amp;copy; &Lt;" src="/e.png">'
-            }
-          ],
-          total_rows_notifications: 2
-        })
-    });
+    const page = await listWithNotifications(
+      [
+        { id: 101, title: 'Literal &copy; &amp; &#128; &#x1F600', fancy_title: 'Ignored &copy;' },
+        {
+          id: 102,
+          fancy_title:
+            '&#128; &#0; &#x1F600 &Lt; &Gt; &unknownref; &amp;copy; <img class="emoji" alt="&amp;copy; &Lt;" src="/e.png">'
+        }
+      ],
+      { total: 2 }
+    );
     expect(page.items.map((item) => item.title)).toEqual([
       'Literal &copy; &amp; &#128; &#x1F600',
       '€ \uFFFD 😀 ≪ ≫ &unknownref; &copy; &copy; ≪'
@@ -244,24 +261,23 @@ describe('Discourse notifications', () => {
 
   it('advances by the server offset after inaccessible rows and stops at the actual total', async () => {
     const read = (offset: number) =>
-      linuxDoNotificationAdapter.listPage({
-        identityKey: 'linuxdo:7',
-        userId: '7',
-        limit: 3,
-        cursor: offset ? String(offset) : undefined,
-        fetcher: async () =>
-          jsonResponse({
-            notifications: [{ id: 1 }, { id: 2 }],
-            total_rows_notifications: 5,
-            load_more_notifications: `/notifications?offset=${offset + 3}&limit=3`
-          })
-      });
+      adapter.listPage(
+        user7Access(
+          async () =>
+            jsonResponse({
+              notifications: [{ id: 1 }, { id: 2 }],
+              total_rows_notifications: 5,
+              load_more_notifications: `/notifications?offset=${offset + 3}&limit=3`
+            }),
+          { limit: 3, cursor: offset ? String(offset) : undefined }
+        )
+      );
     const page = await read(0);
     expect(page.cursor).toBe('3');
     expect((await read(3)).hasMore).toBe(false);
   });
 
-  function conversationHistory(count: number) {
+  function conversationHistory(count: number, streamId: (id: number) => string | number = (id) => id) {
     let size = count;
     let failPosts = false;
     let missingAnchor: string | undefined;
@@ -291,23 +307,14 @@ describe('Discourse notifications', () => {
         archetype: 'private_message',
         posts_count: size,
         created_at: '2026-10-01T00:00:00Z',
-        post_stream: { stream: all.map((post) => post.id), posts: all.slice(0, 20) }
+        post_stream: { stream: all.map((post) => streamId(post.id)), posts: all.slice(0, 20) }
       });
     });
-    const item = {
-      source: 'linuxdo' as const,
-      id: 'pm:201',
-      kind: 'private-message' as const,
-      actor: { id: 'bob', name: 'Bob' },
-      title: '长私信',
-      createdAt: null,
-      unread: false,
-      target: { type: 'private-conversation' as const, conversationId: '201' }
-    };
+    const item = privateMessageItem({ id: 'pm:201', actor: { id: 'bob', name: 'Bob' }, title: '长私信' });
     return {
       item,
       fetcher,
-      access: { fetcher, identityKey: 'linuxdo:7', userId: '7', username: 'alice' },
+      access: user7Access(fetcher, { username: 'alice' }),
       setSize(value: number) {
         size = value;
       },
@@ -325,7 +332,7 @@ describe('Discourse notifications', () => {
 
   it('opens a thousand-message conversation with only the latest thirty messages and a bounded request count', async () => {
     const owner = conversationHistory(1001);
-    const detail = await linuxDoNotificationAdapter.loadDetail(owner.item, owner.access);
+    const detail = await adapter.loadDetail(owner.item, owner.access);
     expect(detail.messages?.map((message) => message.id)).toEqual(
       Array.from({ length: 30 }, (_, index) => String(1971 + index))
     );
@@ -335,20 +342,29 @@ describe('Discourse notifications', () => {
     expect(detail.messages?.at(-1)?.mine).toBe(false);
   });
 
+  it.each(['1001', '01000', 0, 2.5, Number.MAX_SAFE_INTEGER + 1])(
+    'rejects duplicate or noncanonical history ID %s outside the requested window',
+    async (first) => {
+      const owner = conversationHistory(65, (id) => (id === 1000 ? first : id));
+      await expect(adapter.loadDetail(owner.item, owner.access)).rejects.toThrow('私信历史列表不完整');
+      expect(owner.fetcher).toHaveBeenCalledTimes(1);
+    }
+  );
+
   it('loads one earlier batch from its stable post anchor even when newer messages arrive', async () => {
     const owner = conversationHistory(65);
-    const detail = await linuxDoNotificationAdapter.loadDetail(owner.item, owner.access);
+    const detail = await adapter.loadDetail(owner.item, owner.access);
     expect(detail.messageHistory?.olderCursor).toBe('1035');
     owner.setSize(85);
     owner.fetcher.mockClear();
-    const earlier = await linuxDoNotificationAdapter.loadEarlierMessages(owner.item, '1035', owner.access);
+    const earlier = await adapter.loadEarlierMessages(owner.item, '1035', owner.access);
     expect(earlier.messages.map((message) => message.id)).toEqual(
       Array.from({ length: 30 }, (_, index) => String(1005 + index))
     );
     expect(earlier.olderCursor).toBe('1005');
     expect(owner.fetcher).toHaveBeenCalledTimes(2);
     owner.fetcher.mockClear();
-    const first = await linuxDoNotificationAdapter.loadEarlierMessages(owner.item, '1005', owner.access);
+    const first = await adapter.loadEarlierMessages(owner.item, '1005', owner.access);
     expect(first.messages.map((message) => message.id)).toEqual(['1000', '1001', '1002', '1003', '1004']);
     expect(first.olderCursor).toBeNull();
     expect(owner.fetcher).toHaveBeenCalledTimes(1);
@@ -357,17 +373,15 @@ describe('Discourse notifications', () => {
 
   it('keeps an earlier-message cursor retryable after transport failure without mutating the shown window', async () => {
     const owner = conversationHistory(65);
-    const detail = await linuxDoNotificationAdapter.loadDetail(owner.item, owner.access);
+    const detail = await adapter.loadDetail(owner.item, owner.access);
     owner.failPosts(true);
-    await expect(linuxDoNotificationAdapter.loadEarlierMessages(owner.item, '1035', owner.access)).rejects.toThrow(
-      '历史读取失败'
-    );
+    await expect(adapter.loadEarlierMessages(owner.item, '1035', owner.access)).rejects.toThrow('历史读取失败');
     expect(detail.messages).toHaveLength(30);
     expect(detail.messageHistory?.olderCursor).toBe('1035');
     owner.failPosts(false);
-    await expect(
-      linuxDoNotificationAdapter.loadEarlierMessages(owner.item, '1035', owner.access)
-    ).resolves.toMatchObject({ olderCursor: '1005' });
+    await expect(adapter.loadEarlierMessages(owner.item, '1035', owner.access)).resolves.toMatchObject({
+      olderCursor: '1005'
+    });
   });
 
   it.each(['empty', 'removed'] as const)(
@@ -375,9 +389,7 @@ describe('Discourse notifications', () => {
     async (kind) => {
       const owner = conversationHistory(kind === 'empty' ? 0 : 65);
       if (kind === 'removed') owner.removeAnchor('1035');
-      await expect(linuxDoNotificationAdapter.loadEarlierMessages(owner.item, '1035', owner.access)).rejects.toThrow(
-        /历史|游标/
-      );
+      await expect(adapter.loadEarlierMessages(owner.item, '1035', owner.access)).rejects.toThrow(/历史|游标/);
       expect(owner.fetcher).toHaveBeenCalledTimes(1);
     }
   );
@@ -385,9 +397,7 @@ describe('Discourse notifications', () => {
   it('rejects an incomplete history response without advancing its stable cursor', async () => {
     const owner = conversationHistory(65);
     owner.incompletePosts();
-    await expect(linuxDoNotificationAdapter.loadEarlierMessages(owner.item, '1035', owner.access)).rejects.toThrow(
-      '私信历史内容不完整'
-    );
+    await expect(adapter.loadEarlierMessages(owner.item, '1035', owner.access)).rejects.toThrow('私信历史内容不完整');
     expect(owner.fetcher).toHaveBeenCalledTimes(2);
   });
 
@@ -395,26 +405,19 @@ describe('Discourse notifications', () => {
     'rejects invalid history cursor %s before transport',
     async (cursor) => {
       const owner = conversationHistory(65);
-      await expect(linuxDoNotificationAdapter.loadEarlierMessages(owner.item, cursor, owner.access)).rejects.toThrow(
-        '游标'
-      );
+      await expect(adapter.loadEarlierMessages(owner.item, cursor, owner.access)).rejects.toThrow('游标');
       expect(owner.fetcher).not.toHaveBeenCalled();
     }
   );
   it('uses only authoritative actor usernames for profile targets while retaining display labels', async () => {
-    const page = await linuxDoNotificationAdapter.listPage({
-      identityKey: 'linuxdo:7',
-      userId: '7',
-      fetcher: async () =>
-        jsonResponse({
-          notifications: [
-            { id: 1, data: { display_username: '显示名' } },
-            { id: 2, acting_user_name: '显示名', data: { username: 'actual_username' } },
-            { id: 3, acting_user_name: '只有昵称', data: {} }
-          ],
-          total_rows_notifications: 3
-        })
-    });
+    const page = await listWithNotifications(
+      [
+        { id: 1, data: { display_username: '显示名' } },
+        { id: 2, acting_user_name: '显示名', data: { username: 'actual_username' } },
+        { id: 3, acting_user_name: '只有昵称', data: {} }
+      ],
+      { total: 3 }
+    );
     expect(page.items.map((item) => item.actor)).toEqual([
       { name: '显示名' },
       { name: '显示名', id: 'actual_username' },
@@ -422,23 +425,16 @@ describe('Discourse notifications', () => {
     ]);
   });
   it('reports optional category-discovery degradation while keeping its existing fallback categories', async () => {
-    const categories = await linuxDoNotificationAdapter.getCategories({
-      identityKey: 'linuxdo:7',
-      userId: '7',
-      fetcher: async () => {
+    const categories = await adapter.getCategories(
+      user7Access(async () => {
         throw new Error('network unavailable');
-      }
-    });
+      })
+    );
     expect(categories.some((category) => category.id === 'chat')).toBe(true);
     expect(sourceDiagnosticSummary(categories)).toMatchObject({ partialErrorCount: 1, hasDegradation: true });
   });
   it('does not classify malformed rows as a normal unread filter', async () => {
-    const page = await linuxDoNotificationAdapter.listPage({
-      identityKey: 'linuxdo:7',
-      userId: '7',
-      unreadOnly: true,
-      fetcher: async () => jsonResponse({ notifications: [null], total_rows_notifications: 1 })
-    });
+    const page = await listWithNotifications([null], { total: 1, unreadOnly: true });
     expect(page.items).toEqual([]);
     expect(sourceDiagnosticSummary(page)).toMatchObject({
       candidateCount: 1,
@@ -452,24 +448,11 @@ describe('Discourse notifications', () => {
     const fetcher = vi.fn(async (input: string) => {
       expect(new URL(input).pathname).toBe('/site.json');
       return jsonResponse({
-        notification_types: {
-          mentioned: 1,
-          replied: 2,
-          liked: 5,
-          private_message: 6,
-          chat_message: 30
-        }
+        notification_types: { mentioned: 1, replied: 2, liked: 5, private_message: 6, chat_message: 30 }
       });
     });
 
-    await expect(
-      linuxDoNotificationAdapter.getCategories({
-        fetcher,
-        identityKey: 'linuxdo:7',
-        userId: '7',
-        username: 'alice'
-      })
-    ).resolves.toEqual([
+    await expect(adapter.getCategories(user7Access(fetcher, { username: 'alice' }))).resolves.toEqual([
       { id: 'all', label: '所有通知' },
       { id: 'replies', label: '回复' },
       { id: 'likes', label: '赞' },
@@ -500,8 +483,8 @@ describe('Discourse notifications', () => {
         }
       });
     });
-    const options = { categoryId: 'chat-conversations', identityKey: 'linuxdo:7', userId: '7', fetcher };
-    const page = await linuxDoNotificationAdapter.listPage(options);
+    const options = user7Access(fetcher, { categoryId: 'chat-conversations' });
+    const page = await adapter.listPage(options);
 
     expect(page).toMatchObject({
       quality: 'complete',
@@ -524,7 +507,7 @@ describe('Discourse notifications', () => {
         }
       ]
     });
-    const unreadPage = await linuxDoNotificationAdapter.listPage({ ...options, unreadOnly: true });
+    const unreadPage = await adapter.listPage({ ...options, unreadOnly: true });
     expect(unreadPage.quality).toBe('complete');
     expect(unreadPage.items.map((item) => item.id)).toEqual(['chat-channel:72']);
     expect(fetcher).toHaveBeenCalledTimes(2);
@@ -532,12 +515,9 @@ describe('Discourse notifications', () => {
 
   it('requires a chat directory response to declare its channel lists', async () => {
     await expect(
-      linuxDoNotificationAdapter.listPage({
-        categoryId: 'chat-conversations',
-        identityKey: 'linuxdo:7',
-        userId: '7',
-        fetcher: async () => jsonResponse({ notifications: [] })
-      })
+      adapter.listPage(
+        user7Access(async () => jsonResponse({ notifications: [] }), { categoryId: 'chat-conversations' })
+      )
     ).rejects.toThrow('linux.do 聊天室列表格式不正确');
   });
 
@@ -546,12 +526,9 @@ describe('Discourse notifications', () => {
     { channels: [{ id: 71 }, null], quality: 'partial', ids: ['chat-channel:71'] },
     { channels: [{ id: 'invalid' }], quality: 'invalid', ids: [] }
   ])('reports $quality for the corresponding chat directory rows', async ({ channels, quality, ids }) => {
-    const page = await linuxDoNotificationAdapter.listPage({
-      categoryId: 'chat-conversations',
-      identityKey: 'linuxdo:7',
-      userId: '7',
-      fetcher: async () => jsonResponse({ direct_message_channels: channels, public_channels: [] })
-    });
+    const page = await adapter.listPage(
+      user7Access(async () => chatDirectoryResponse(channels), { categoryId: 'chat-conversations' })
+    );
     expect(page.quality).toBe(quality);
     expect(page.items.map((item) => item.id)).toEqual(ids);
   });
@@ -568,13 +545,7 @@ describe('Discourse notifications', () => {
       return jsonResponse({ notifications: [{ id: 1, notification_type: 30, read: true, data: {} }] });
     });
 
-    const page = await linuxDoNotificationAdapter.listPage({
-      categoryId: 'chat',
-      cursor: '30',
-      identityKey: 'linuxdo:7',
-      userId: '7',
-      fetcher
-    });
+    const page = await adapter.listPage(user7Access(fetcher, { categoryId: 'chat', cursor: '30' }));
     expect(page.items.map((item) => item.id)).toEqual(['1']);
   });
 
@@ -603,10 +574,10 @@ describe('Discourse notifications', () => {
       });
     });
     const access = { categoryId: 'all', identityKey: 'linuxdo:alice', userId: '7', username: 'alice', fetcher };
-    const first = await linuxDoNotificationAdapter.listPage(access);
+    const first = await adapter.listPage(access);
     expect(first).toMatchObject({ cursor: expect.any(String), hasMore: true, quality: 'complete' });
     expect(first.items.map((item) => item.id)).toEqual(['42', 'chat-channel:71']);
-    const second = await linuxDoNotificationAdapter.listPage({ ...access, cursor: first.cursor });
+    const second = await adapter.listPage({ ...access, cursor: first.cursor });
     expect(second.items.map((item) => item.id)).toEqual(['43']);
     expect(second).toMatchObject({ cursor: null, hasMore: false, quality: 'complete' });
     expect(fetcher.mock.calls.filter(([url]) => new URL(url).pathname === '/chat/api/me/channels')).toHaveLength(1);
@@ -615,15 +586,10 @@ describe('Discourse notifications', () => {
   it('keeps All Notifications available when the chat directory cannot be read', async () => {
     const fetcher = async (input: string) =>
       new URL(input).pathname === '/chat/api/me/channels'
-        ? new Response(JSON.stringify({ errors: ['unavailable'] }), { status: 503 })
+        ? jsonResponse({ errors: ['unavailable'] }, { status: 503 })
         : jsonResponse({ notifications: [{ id: 42, notification_type: 2, read: true, data: {} }] });
 
-    const page = await linuxDoNotificationAdapter.listPage({
-      categoryId: 'all',
-      identityKey: 'linuxdo:7',
-      userId: '7',
-      fetcher
-    });
+    const page = await adapter.listPage(user7Access(fetcher, { categoryId: 'all' }));
     expect(page.items.map((item) => item.id)).toEqual(['42']);
     expect(page).toMatchObject({ quality: 'complete', historyNotice: expect.stringContaining('私聊') });
   });
@@ -634,12 +600,9 @@ describe('Discourse notifications', () => {
     '/notifications?before_created_at=2026-12-07T08%3A09%3A10Z&before_id=5'
   ])('marks unusable continuation %s as incomplete', async (link) => {
     const cursor = 'before_created_at=2026-12-07T08%3A09%3A10Z&before_id=5';
-    const page = await linuxDoNotificationAdapter.listPage({
-      identityKey: 'linuxdo:alice',
-      userId: 'alice',
-      cursor,
-      fetcher: async () => jsonResponse({ notifications: [{ id: 4 }], load_more_notifications: link })
-    });
+    const page = await adapter.listPage(
+      aliceAccess(async () => jsonResponse({ notifications: [{ id: 4 }], load_more_notifications: link }), { cursor })
+    );
 
     expect(page).toMatchObject({ items: [{ id: '4' }], cursor: null, hasMore: false, quality: 'partial' });
     expect(page).not.toHaveProperty('responseDateMs');
@@ -687,8 +650,8 @@ describe('Discourse notifications', () => {
         meta: { can_load_more_past: true }
       });
     });
-    const access = { identityKey: 'linuxdo:alice', userId: 'alice', username: 'alice', fetcher };
-    const detail = await linuxDoNotificationAdapter.loadDetail(chatConversation, access);
+    const access = aliceAccess(fetcher, { username: 'alice' });
+    const detail = await adapter.loadDetail(chatConversation, access);
     expect(detail).toMatchObject({
       title: 'Bob',
       reply: { format: 'plain-text' },
@@ -706,7 +669,7 @@ describe('Discourse notifications', () => {
         { id: '17', contentHtml: expect.stringContaining('https://linux.do/uploads/default/chat-photo.png') }
       ]
     });
-    const earlier = await linuxDoNotificationAdapter.loadEarlierMessages(chatConversation, '12', access);
+    const earlier = await adapter.loadEarlierMessages(chatConversation, '12', access);
     expect(earlier).toMatchObject({ messages: [{ id: '9', contentText: '更早的聊天' }], olderCursor: null });
   });
 
@@ -721,13 +684,7 @@ describe('Discourse notifications', () => {
       })
     );
 
-    await expect(
-      linuxDoNotificationAdapter.loadDetail(chatConversation, {
-        identityKey: 'linuxdo:alice',
-        userId: 'alice',
-        fetcher
-      })
-    ).rejects.toThrow(error);
+    await expect(adapter.loadDetail(chatConversation, aliceAccess(fetcher))).rejects.toThrow(error);
   });
 
   it.each(['alice', '12345'])('uses the LinuxDo username %s to classify and filter chat senders', async (username) => {
@@ -738,15 +695,13 @@ describe('Discourse notifications', () => {
     ];
     const fetcher = vi.fn(async (input: string) =>
       new URL(input).pathname === '/chat/api/me/channels'
-        ? jsonResponse({
-            direct_message_channels: [{ id: 71, current_user_membership: { last_read_message_id: 11 } }],
-            public_channels: [],
+        ? chatDirectoryResponse([{ id: 71, current_user_membership: { last_read_message_id: 11 } }], {
             tracking: { channel_tracking: { 71: { unread_count: 3 } } }
           })
         : jsonResponse({ messages, meta: { can_load_more_past: false } })
     );
     const access = { identityKey: `linuxdo:${username}`, userId: username, username, fetcher };
-    const detail = await linuxDoNotificationAdapter.loadDetail(chatConversation, access);
+    const detail = await adapter.loadDetail(chatConversation, access);
     expect(detail.messages?.map(({ id, mine }) => [id, mine])).toEqual([
       ['12', false],
       ['13', true],
@@ -782,7 +737,7 @@ describe('Discourse notifications', () => {
       const { messages, more } = pages[target ?? 'latest'];
       return jsonResponse({ messages, meta: { can_load_more_past: more } });
     });
-    return { identityKey: 'linuxdo:alice', userId: 'alice', fetcher };
+    return aliceAccess(fetcher);
   }
 
   const pagedMessage = (id: number, username = 'bob', created_at = '2026-12-04T08:00:00Z') => ({
@@ -817,7 +772,7 @@ describe('Discourse notifications', () => {
         }
       });
     });
-    const access = { identityKey: 'linuxdo:alice', userId: 'alice', fetcher };
+    const access = aliceAccess(fetcher);
 
     const directory = await reader.readDirectory(access);
     expect(directory.channels.filter(({ isRead }) => isRead).map(({ channelId }) => channelId)).toEqual(['5']);
@@ -830,11 +785,7 @@ describe('Discourse notifications', () => {
     ]);
     expect(directory.responseDateMs).toBeUndefined();
     expect(fetcher).toHaveBeenCalledTimes(1);
-    const page = await linuxDoNotificationAdapter.listPage({
-      ...access,
-      categoryId: 'chat-conversations',
-      unreadOnly: true
-    });
+    const page = await adapter.listPage({ ...access, categoryId: 'chat-conversations', unreadOnly: true });
     expect(page.items.map((item) => item.id)).toEqual([
       'chat-channel:1',
       'chat-channel:2',
@@ -851,43 +802,34 @@ describe('Discourse notifications', () => {
     { unread_thread_overview: { 1: [{ thread_id: '07' }] } }
   ])('rejects malformed thread overview $unread_thread_overview for delivery', async ({ unread_thread_overview }) => {
     await expect(
-      reader.readDirectory({
-        identityKey: 'linuxdo:alice',
-        userId: 'alice',
-        fetcher: async () =>
-          jsonResponse({
-            direct_message_channels: [{ id: 1, current_user_membership: {} }],
-            public_channels: [],
+      reader.readDirectory(
+        aliceAccess(async () =>
+          chatDirectoryResponse([{ id: 1, current_user_membership: {} }], {
             tracking: { channel_tracking: { 1: { unread_count: 0 } } },
             unread_thread_overview
           })
-      })
+        )
+      )
     ).rejects.toMatchObject({ reason: 'invalid_response' });
   });
 
   it('marks malformed thread tracking partial only on reads that depend on unread counts', async () => {
-    const access = {
-      identityKey: 'linuxdo:alice',
-      userId: 'alice',
-      fetcher: async (input: string) =>
-        new URL(input).pathname === '/session/current.json'
-          ? jsonResponse({ current_user: { username: 'alice', grouped_unread_notifications: {} } })
-          : jsonResponse({
-              direct_message_channels: [{ id: 1, current_user_membership: {} }],
-              public_channels: [],
-              tracking: { channel_tracking: { 1: { unread_count: 0 } } },
-              unread_thread_overview: { 1: { '07': null } }
-            })
-    };
-    await expect(
-      linuxDoNotificationAdapter.listPage({ ...access, categoryId: 'chat-conversations' })
-    ).resolves.toMatchObject({ quality: 'complete', items: [{ id: 'chat-channel:1' }] });
-    await expect(
-      linuxDoNotificationAdapter.listPage({ ...access, categoryId: 'chat-conversations', unreadOnly: true })
-    ).resolves.toMatchObject({ quality: 'partial' });
-    await expect(linuxDoNotificationAdapter.readUnreadSnapshot(access)).rejects.toMatchObject({
-      reason: 'invalid_response'
+    const access = aliceAccess(async (input: string) =>
+      new URL(input).pathname === '/session/current.json'
+        ? jsonResponse({ current_user: { username: 'alice', grouped_unread_notifications: {} } })
+        : chatDirectoryResponse([{ id: 1, current_user_membership: {} }], {
+            tracking: { channel_tracking: { 1: { unread_count: 0 } } },
+            unread_thread_overview: { 1: { '07': null } }
+          })
+    );
+    await expect(adapter.listPage({ ...access, categoryId: 'chat-conversations' })).resolves.toMatchObject({
+      quality: 'complete',
+      items: [{ id: 'chat-channel:1' }]
     });
+    await expect(
+      adapter.listPage({ ...access, categoryId: 'chat-conversations', unreadOnly: true })
+    ).resolves.toMatchObject({ quality: 'partial' });
+    await expect(adapter.readUnreadSnapshot(access)).rejects.toMatchObject({ reason: 'invalid_response' });
   });
 
   it('paginates chat delivery until it has 31 other-user unreads, even when a page already crosses the read watermark', async () => {
@@ -1082,11 +1024,7 @@ describe('Discourse notifications', () => {
     });
     const confirmation = reader.confirmThread(
       { kind: 'thread', channelId: '1', threadId: '7', messageId: 91 },
-      {
-        identityKey: 'linuxdo:alice',
-        userId: 'alice',
-        fetcher
-      }
+      aliceAccess(fetcher)
     );
 
     if (typeof expected === 'string') await expect(confirmation).rejects.toMatchObject({ reason: 'invalid_response' });
@@ -1149,9 +1087,7 @@ describe('Discourse notifications', () => {
     async ({ sender, current, author }) => {
       const fetcher = vi.fn(async (input: string) =>
         new URL(input).pathname === '/chat/api/me/channels'
-          ? jsonResponse({
-              direct_message_channels: [{ id: 71, current_user_membership: { last_read_message_id: 11 } }],
-              public_channels: [],
+          ? chatDirectoryResponse([{ id: 71, current_user_membership: { last_read_message_id: 11 } }], {
               tracking: { channel_tracking: { 71: { unread_count: 1 } } }
             })
           : jsonResponse({
@@ -1160,7 +1096,7 @@ describe('Discourse notifications', () => {
             })
       );
       const access = { identityKey: 'linuxdo:alice', userId: current, fetcher };
-      const detail = await linuxDoNotificationAdapter.loadDetail(chatConversation, access);
+      const detail = await adapter.loadDetail(chatConversation, access);
       expect(detail.messages?.[0]).not.toHaveProperty('mine');
       expect(detail.messages?.[0]?.author).toBe(author);
       await expect(readChannelHistory(access)).rejects.toMatchObject({ reason: 'invalid_response' });
@@ -1183,11 +1119,7 @@ describe('Discourse notifications', () => {
         return jsonResponse(response);
       });
       await expect(
-        linuxDoNotificationAdapter.replyToConversation(chatConversation, '收到，谢谢！', {
-          identityKey: 'linuxdo:7',
-          userId: '7',
-          fetcher
-        })
+        adapter.replyToConversation(chatConversation, '收到，谢谢！', user7Access(fetcher))
       ).resolves.toMatchObject({ confirmed });
       expect(fetcher).toHaveBeenCalledTimes(2);
     }
@@ -1207,13 +1139,9 @@ describe('Discourse notifications', () => {
       title: 'Bob',
       messages: [{ id: '18', author: 'Bob', createdAt: null }]
     };
-    await expect(
-      linuxDoNotificationAdapter.markRead(chatConversation, detail, {
-        identityKey: 'linuxdo:7',
-        userId: '7',
-        fetcher
-      })
-    ).resolves.toEqual({ confirmed: true });
+    await expect(adapter.markRead(chatConversation, detail, user7Access(fetcher))).resolves.toEqual({
+      confirmed: true
+    });
   });
 
   it.each(['anchored', 'empty', 'deleted anchor'] as const)(
@@ -1255,20 +1183,20 @@ describe('Discourse notifications', () => {
           meta: { can_load_more_past: true, can_load_more_future: true }
         });
       });
-      const access = { fetcher, identityKey: 'linuxdo:alice', userId: 'alice', username: 'alice' };
-      const page = await linuxDoNotificationAdapter.listPage(access);
+      const access = aliceAccess(fetcher, { username: 'alice' });
+      const page = await adapter.listPage(access);
       const [item, invalid] = page.items;
       expect(item?.target).toEqual({ type: 'chat-channel', channelId: '71' });
       expect(item).toMatchObject({ remoteReadId: '551', chatMessageId: '102' });
       expect(invalid?.target).toEqual({ type: 'information' });
       expect(invalid?.chatMessageId).toBeUndefined();
-      const detail = await linuxDoNotificationAdapter.loadDetail(item!, access);
+      const detail = await adapter.loadDetail(item!, access);
       if (history === 'anchored') {
         expect(detail).toMatchObject({
           messageAnchorId: '102',
           messageHistory: { olderCursor: '101', newerCursor: '103' }
         });
-        await expect(linuxDoNotificationAdapter.loadLaterMessages(item!, '103', access)).resolves.toMatchObject({
+        await expect(adapter.loadLaterMessages(item!, '103', access)).resolves.toMatchObject({
           messages: [{ id: '104', contentText: 'Later' }],
           newerCursor: null
         });
@@ -1276,7 +1204,7 @@ describe('Discourse notifications', () => {
         expect(detail.messages).toEqual([]);
         expect(detail.messageAnchorId).toBeUndefined();
       }
-      await expect(linuxDoNotificationAdapter.markRead(item!, detail, access)).resolves.toEqual({ confirmed: true });
+      await expect(adapter.markRead(item!, detail, access)).resolves.toEqual({ confirmed: true });
       expect(requests).toEqual([
         '102',
         ...(history === 'anchored' ? ['future'] : history === 'deleted anchor' ? ['latest'] : []),
@@ -1286,18 +1214,17 @@ describe('Discourse notifications', () => {
   );
 
   it.each([29, 30, 31, 33])('keeps a null chat thread ID on the regular target for type %i', async (type) => {
-    const fetcher = async () =>
-      jsonResponse({
-        notifications: [
-          {
-            id: 551,
-            notification_type: type,
-            ...(type === 33 ? { topic_id: 201, post_number: 4 } : {}),
-            data: { chat_channel_id: 71, chat_message_id: 102, chat_thread_id: null }
-          }
-        ]
-      });
-    const page = await linuxDoNotificationAdapter.listPage({ fetcher, identityKey: 'linuxdo:alice', userId: 'alice' });
+    const page = await listWithNotifications(
+      [
+        {
+          id: 551,
+          notification_type: type,
+          ...(type === 33 ? { topic_id: 201, post_number: 4 } : {}),
+          data: { chat_channel_id: 71, chat_message_id: 102, chat_thread_id: null }
+        }
+      ],
+      { useAlice: true }
+    );
 
     expect(page.items).toMatchObject([
       {
@@ -1333,21 +1260,19 @@ describe('Discourse notifications', () => {
         ]
       });
     });
-    const access = { identityKey: 'linuxdo:alice', userId: 'alice', fetcher };
-    const page = await linuxDoNotificationAdapter.listPage(access);
+    const access = aliceAccess(fetcher);
+    const page = await adapter.listPage(access);
     expect(page.quality).toBe('complete');
     expect(page.items).toHaveLength(1);
     const item = page.items[0]!;
     expect(item).toMatchObject({ remoteReadId: '551', chatMessageId: '102', unread: true });
     expect(item.target).toEqual({ type: 'chat-thread', channelId: '71', ...(threadId ? { threadId } : {}) });
-    const detail = await linuxDoNotificationAdapter.loadDetail(item, access);
+    const detail = await adapter.loadDetail(item, access);
     expect(detail).toEqual({ notification: item, title: item.title, contentText: 'Thread preview' });
-    await expect(linuxDoNotificationAdapter.loadEarlierMessages(item, '102', access)).rejects.toThrow();
-    await expect(linuxDoNotificationAdapter.loadLaterMessages(item, '102', access)).rejects.toThrow();
-    await expect(linuxDoNotificationAdapter.replyToConversation(item, 'reply', access)).resolves.toMatchObject({
-      confirmed: false
-    });
-    await expect(linuxDoNotificationAdapter.markRead(item, detail, access)).resolves.toEqual({ confirmed: false });
+    await expect(adapter.loadEarlierMessages(item, '102', access)).rejects.toThrow();
+    await expect(adapter.loadLaterMessages(item, '102', access)).rejects.toThrow();
+    await expect(adapter.replyToConversation(item, 'reply', access)).resolves.toMatchObject({ confirmed: false });
+    await expect(adapter.markRead(item, detail, access)).resolves.toEqual({ confirmed: false });
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
@@ -1368,18 +1293,12 @@ describe('Discourse notifications', () => {
           meta: { can_load_more_past: direction === 'future', can_load_more_future: direction === 'past' }
         });
       });
-      const access = { identityKey: 'linuxdo:alice', userId: 'alice', fetcher };
-      const load =
-        direction === 'past'
-          ? linuxDoNotificationAdapter.loadEarlierMessages
-          : linuxDoNotificationAdapter.loadLaterMessages;
+      const access = aliceAccess(fetcher);
+      const load = direction === 'past' ? adapter.loadEarlierMessages : adapter.loadLaterMessages;
       const cursor = direction === 'past' ? 'olderCursor' : 'newerCursor';
       await expect(load(chatConversation, '102', access)).resolves.toEqual({ messages: [], [cursor]: null });
       fetcher.mockResolvedValueOnce(
-        jsonResponse({
-          messages: [{ id: 102 }],
-          meta: { can_load_more_past: true, can_load_more_future: true }
-        })
+        jsonResponse({ messages: [{ id: 102 }], meta: { can_load_more_past: true, can_load_more_future: true } })
       );
       await expect(load(chatConversation, '102', access)).rejects.toThrow('聊天记录分页未前进');
     }
@@ -1406,23 +1325,9 @@ describe('Discourse notifications', () => {
       });
     });
 
-    const firstPage = await linuxDoNotificationAdapter.listPage({
-      categoryId: 'replies',
-      fetcher,
-      identityKey: 'linuxdo:7',
-      limit: 2,
-      userId: '7',
-      username: 'alice'
-    });
-    const secondPage = await linuxDoNotificationAdapter.listPage({
-      categoryId: 'replies',
-      cursor: firstPage.cursor,
-      fetcher,
-      identityKey: 'linuxdo:7',
-      limit: 2,
-      userId: '7',
-      username: 'alice'
-    });
+    const base = user7Access(fetcher, { categoryId: 'replies', limit: 2, username: 'alice' });
+    const firstPage = await adapter.listPage(base);
+    const secondPage = await adapter.listPage({ ...base, cursor: firstPage.cursor });
 
     const notificationUrls = fetcher.mock.calls
       .map(([input]) => new URL(String(input)))
@@ -1441,55 +1346,46 @@ describe('Discourse notifications', () => {
   });
 
   it('distinguishes invalid rows from unread and category filters in the same page', async () => {
-    const page = await linuxDoNotificationAdapter.listPage({
-      categoryId: 'replies',
-      identityKey: 'linuxdo:7',
-      userId: '7',
-      unreadOnly: true,
-      fetcher: async (input: string) =>
-        new URL(input).pathname === '/site.json'
-          ? jsonResponse({ notification_types: { replied: 2, liked: 5 } })
-          : jsonResponse({
-              notifications: [
-                { notification_type: 5, read: true },
-                { id: 1, notification_type: 2, read: true },
-                { id: 2, notification_type: 5, read: false },
-                { id: 3, notification_type: '2', read: false, topic_id: 7, post_number: 8 }
-              ]
-            })
-    });
+    const page = await adapter.listPage(
+      user7Access(
+        async (input: string) =>
+          new URL(input).pathname === '/site.json'
+            ? jsonResponse({ notification_types: { replied: 2, liked: 5 } })
+            : jsonResponse({
+                notifications: [
+                  { notification_type: 5, read: true },
+                  { id: 1, notification_type: 2, read: true },
+                  { id: 2, notification_type: 5, read: false },
+                  { id: 3, notification_type: '2', read: false, topic_id: 7, post_number: 8 }
+                ]
+              }),
+        { categoryId: 'replies', unreadOnly: true }
+      )
+    );
     expect(page.quality).toBe('partial');
     expect(page.items).toMatchObject([{ id: '3', target: { topicId: '7', postNumber: 8 } }]);
     expect(sourceDiagnosticSummary(page)).toMatchObject({ candidateCount: 4, validCount: 3, filteredCount: 2 });
   });
 
   it('derives Other from the notification types advertised by the server', async () => {
-    const fetcher = vi.fn(async (input: string) => {
-      const path = new URL(input).pathname;
-      if (path === '/site.json') {
-        return jsonResponse({
-          notification_types: {
-            mentioned: 1,
-            liked: 5,
-            private_message: 6,
-            bookmark_reminder: 24,
-            event_invitation: 28,
-            chat_message: 30,
-            badge_granted: 12,
-            future_notice: 99
-          }
-        });
-      }
-      return jsonResponse({ notifications: [] });
-    });
+    const fetcher = vi.fn(async (input: string) =>
+      new URL(input).pathname === '/site.json'
+        ? jsonResponse({
+            notification_types: {
+              mentioned: 1,
+              liked: 5,
+              private_message: 6,
+              bookmark_reminder: 24,
+              event_invitation: 28,
+              chat_message: 30,
+              badge_granted: 12,
+              future_notice: 99
+            }
+          })
+        : jsonResponse({ notifications: [] })
+    );
 
-    await linuxDoNotificationAdapter.listPage({
-      categoryId: 'other',
-      fetcher,
-      identityKey: 'linuxdo:7',
-      userId: '7',
-      username: 'alice'
-    });
+    await adapter.listPage(user7Access(fetcher, { categoryId: 'other', username: 'alice' }));
 
     const notificationUrl = new URL(String(fetcher.mock.calls.at(-1)?.[0]));
     expect(notificationUrl.pathname).toBe('/notifications');
@@ -1531,14 +1427,7 @@ describe('Discourse notifications', () => {
       })
     );
 
-    const page = await linuxDoNotificationAdapter.listPage({
-      categoryId: 'messages',
-      fetcher,
-      identityKey: 'linuxdo:7',
-      limit: 30,
-      userId: '7',
-      username: 'alice'
-    });
+    const page = await adapter.listPage(user7Access(fetcher, { categoryId: 'messages', limit: 30, username: 'alice' }));
 
     const url = new URL(fetcher.mock.calls[0]?.[0] || '');
     expect(url.pathname).toBe('/u/alice/user-menu-private-messages');
@@ -1567,43 +1456,42 @@ describe('Discourse notifications', () => {
   });
 
   it('uses last_poster display name and avatar on user-menu-private-messages topics when users/participants are absent (#17)', async () => {
-    const page = await linuxDoNotificationAdapter.listPage({
-      categoryId: 'messages',
-      identityKey: 'linuxdo:7',
-      userId: '7',
-      username: 'alice',
-      fetcher: async () =>
-        jsonResponse({
-          read_notifications: [],
-          unread_notifications: [],
-          topics: [
-            {
-              id: 201,
-              title: '私信主题',
-              bumped_at: '2026-08-03T10:00:00Z',
-              unread_posts: 2,
-              last_poster: {
-                id: 9,
-                username: 'bob',
-                name: 'Bob',
-                avatar_template: '/user_avatar/linux.do/bob/{size}/1.png'
+    const page = await adapter.listPage(
+      user7Access(
+        async () =>
+          jsonResponse({
+            read_notifications: [],
+            unread_notifications: [],
+            topics: [
+              {
+                id: 201,
+                title: '私信主题',
+                bumped_at: '2026-08-03T10:00:00Z',
+                unread_posts: 2,
+                last_poster: {
+                  id: 9,
+                  username: 'bob',
+                  name: 'Bob',
+                  avatar_template: '/user_avatar/linux.do/bob/{size}/1.png'
+                }
+              },
+              {
+                id: 202,
+                title: '自己回复的私信',
+                bumped_at: '2026-08-03T10:05:00Z',
+                unread_posts: 0,
+                last_poster: {
+                  id: 7,
+                  username: 'Alice',
+                  name: '本人',
+                  avatar_template: '/user_avatar/linux.do/alice/{size}/1.png'
+                }
               }
-            },
-            {
-              id: 202,
-              title: '自己回复的私信',
-              bumped_at: '2026-08-03T10:05:00Z',
-              unread_posts: 0,
-              last_poster: {
-                id: 7,
-                username: 'Alice',
-                name: '本人',
-                avatar_template: '/user_avatar/linux.do/alice/{size}/1.png'
-              }
-            }
-          ]
-        })
-    });
+            ]
+          }),
+        { categoryId: 'messages', username: 'alice' }
+      )
+    );
 
     expect(page.quality).toBe('complete');
     expect(page.items).toMatchObject([
@@ -1611,21 +1499,14 @@ describe('Discourse notifications', () => {
         kind: 'private-message',
         title: '私信主题',
         unread: true,
-        actor: {
-          id: 'bob',
-          name: 'Bob',
-          avatarUrl: 'https://linux.do/user_avatar/linux.do/bob/96/1.png'
-        },
+        actor: { id: 'bob', name: 'Bob', avatarUrl: 'https://linux.do/user_avatar/linux.do/bob/96/1.png' },
         target: { type: 'private-conversation', conversationId: '201' }
       },
       {
         kind: 'private-message',
         title: '自己回复的私信',
         unread: false,
-        actor: {
-          name: '本人',
-          avatarUrl: 'https://linux.do/user_avatar/linux.do/alice/96/1.png'
-        },
+        actor: { name: '本人', avatarUrl: 'https://linux.do/user_avatar/linux.do/alice/96/1.png' },
         target: { type: 'private-conversation', conversationId: '202' }
       }
     ]);
@@ -1640,23 +1521,22 @@ describe('Discourse notifications', () => {
     'retains the private conversation and identifies its contact only when certain ($scenario)',
     async ({ peerIds, lastPoster, expectedId }) => {
       const participants = [7, ...peerIds].map((id) => ({ user_id: id }));
-      const page = await linuxDoNotificationAdapter.listPage({
-        categoryId: 'messages',
-        identityKey: 'linuxdo:7',
-        userId: '7',
-        username: 'alice',
-        fetcher: async () =>
-          jsonResponse({
-            read_notifications: [],
-            unread_notifications: [],
-            topics: [{ id: 201, title: '私信主题', last_poster_username: lastPoster, participants }],
-            users: [
-              { id: 7, username: 'Alice', name: '本人' },
-              { id: 9, username: 'bob', display_username: 'Bob' },
-              { id: 10, username: 'carol', name: 'Carol' }
-            ]
-          })
-      });
+      const page = await adapter.listPage(
+        user7Access(
+          async () =>
+            jsonResponse({
+              read_notifications: [],
+              unread_notifications: [],
+              topics: [{ id: 201, title: '私信主题', last_poster_username: lastPoster, participants }],
+              users: [
+                { id: 7, username: 'Alice', name: '本人' },
+                { id: 9, username: 'bob', display_username: 'Bob' },
+                { id: 10, username: 'carol', name: 'Carol' }
+              ]
+            }),
+          { categoryId: 'messages', username: 'alice' }
+        )
+      );
       expect(page.quality).toBe('complete');
       expect(page.items).toMatchObject([
         {
@@ -1674,18 +1554,17 @@ describe('Discourse notifications', () => {
     'does not expose the current account as the private notification contact in %s',
     async (categoryId) => {
       const ownNotification = { id: 31, notification_type: 6, topic_id: 201, acting_user_name: 'Alice', data: {} };
-      const page = await linuxDoNotificationAdapter.listPage({
-        categoryId,
-        identityKey: 'linuxdo:7',
-        userId: '7',
-        username: 'alice',
-        fetcher: async () =>
-          jsonResponse(
-            categoryId === 'messages'
-              ? { topics: [], users: [], unread_notifications: [ownNotification], read_notifications: [] }
-              : { notifications: [ownNotification], total_rows_notifications: 1 }
-          )
-      });
+      const page = await adapter.listPage(
+        user7Access(
+          async () =>
+            jsonResponse(
+              categoryId === 'messages'
+                ? { topics: [], users: [], unread_notifications: [ownNotification], read_notifications: [] }
+                : { notifications: [ownNotification], total_rows_notifications: 1 }
+            ),
+          { categoryId, username: 'alice' }
+        )
+      );
       expect(page.items).toHaveLength(1);
       expect(page.items[0]?.actor.id).toBeUndefined();
       expect(page.items[0]?.target).toMatchObject({ type: 'private-conversation', conversationId: '201' });
@@ -1706,54 +1585,43 @@ describe('Discourse notifications', () => {
     };
     const fetcher = vi.fn(async (input: string) => {
       const path = new URL(input).pathname;
-      if (path === '/notifications') {
+      if (path === '/notifications')
         return jsonResponse({ notifications: [notification], total_rows_notifications: 1 });
-      }
       if (path === '/u/alice/user-menu-private-messages') {
         return jsonResponse({ read_notifications: [notification], unread_notifications: [], topics: [], users: [] });
       }
       if (path === '/t/202.json') {
-        return jsonResponse({
-          id: 202,
-          title: '与 discobot 的私信',
-          slug: 'discobot-message',
-          archetype: 'private_message',
-          details: { can_create_post: true },
-          created_at: '2026-08-03T10:00:00Z',
-          bumped_at: '2026-08-03T10:01:00Z',
-          posts_count: 2,
-          post_stream: {
-            stream: [100, 101],
-            posts: [
-              {
-                id: 100,
-                post_number: 1,
-                username: 'discobot',
-                cooked: '<p>欢迎私信</p>',
-                created_at: '2026-08-03T10:00:00Z'
-              },
-              {
-                id: 101,
-                post_number: 2,
-                username: 'alice',
-                cooked: '<p>谢谢</p>',
-                created_at: '2026-08-03T10:01:00Z'
-              }
-            ]
+        return privateTopicResponse(
+          [
+            {
+              id: 100,
+              post_number: 1,
+              username: 'discobot',
+              cooked: '<p>欢迎私信</p>',
+              created_at: '2026-08-03T10:00:00Z'
+            },
+            { id: 101, post_number: 2, username: 'alice', cooked: '<p>谢谢</p>', created_at: '2026-08-03T10:01:00Z' }
+          ],
+          {
+            id: 202,
+            title: '与 discobot 的私信',
+            slug: 'discobot-message',
+            details: { can_create_post: true },
+            bumped_at: '2026-08-03T10:01:00Z'
           }
-        });
+        );
       }
       throw new Error(`Unexpected Discourse path: ${path}`);
     });
-    const access = { fetcher, identityKey: 'linuxdo:7', userId: '7', username: 'alice' };
+    const access = user7Access(fetcher, { username: 'alice' });
 
-    const allItem = (await linuxDoNotificationAdapter.listPage({ ...access, categoryId: 'all' })).items[0]!;
-    const personalItem = (await linuxDoNotificationAdapter.listPage({ ...access, categoryId: 'messages' })).items[0]!;
+    const allItem = (await adapter.listPage({ ...access, categoryId: 'all' })).items[0]!;
+    const personalItem = (await adapter.listPage({ ...access, categoryId: 'messages' })).items[0]!;
 
     expect(allItem.kind).toBe('private-message');
     expect(personalItem.kind).toBe('private-message');
     expect(allItem.target).toEqual(personalItem.target);
-    await expect(linuxDoNotificationAdapter.loadDetail(allItem, access)).resolves.toMatchObject({
+    await expect(adapter.loadDetail(allItem, access)).resolves.toMatchObject({
       reply: { format: 'markdown' },
       messages: [
         expect.objectContaining({ author: 'discobot', contentHtml: '<p>欢迎私信</p>' }),
@@ -1763,21 +1631,12 @@ describe('Discourse notifications', () => {
   });
 
   it('preserves an authentication failure from the Discourse notifications endpoint', async () => {
-    const fetcher = vi.fn(
-      async () =>
-        new Response(JSON.stringify({ errors: ['You need to log in'] }), {
-          status: 401,
-          headers: { 'content-type': 'application/json' }
-        })
-    );
+    const fetcher = vi.fn(async () => jsonResponse({ errors: ['You need to log in'] }, { status: 401 }));
 
-    await expect(
-      linuxDoNotificationAdapter.listPage({
-        fetcher,
-        identityKey: 'linuxdo:alice',
-        userId: 'alice'
-      })
-    ).rejects.toMatchObject({ message: 'You need to log in', status: 401 });
+    await expect(adapter.listPage(aliceAccess(fetcher))).rejects.toMatchObject({
+      message: 'You need to log in',
+      status: 401
+    });
   });
 
   it('rejects malformed Discourse notification JSON instead of returning an empty page', async () => {
@@ -1785,57 +1644,35 @@ describe('Discourse notifications', () => {
       async () => new Response('{not-json', { status: 200, headers: { 'content-type': 'application/json' } })
     );
 
-    await expect(
-      linuxDoNotificationAdapter.listPage({
-        fetcher,
-        identityKey: 'linuxdo:alice',
-        userId: 'alice'
-      })
-    ).rejects.toThrow('linux.do 返回内容格式不正确');
+    await expect(adapter.listPage(aliceAccess(fetcher))).rejects.toThrow('linux.do 返回内容格式不正确');
   });
 
   it('rejects a structurally invalid Discourse notification payload instead of treating it as empty', async () => {
     const fetcher = vi.fn(async () => jsonResponse({ total_rows_notifications: 0 }));
 
-    await expect(
-      linuxDoNotificationAdapter.listPage({
-        fetcher,
-        identityKey: 'linuxdo:alice',
-        userId: 'alice'
-      })
-    ).rejects.toThrow('linux.do 消息返回内容格式不正确');
+    await expect(adapter.listPage(aliceAccess(fetcher))).rejects.toThrow('linux.do 消息返回内容格式不正确');
   });
 
   it('reads the official top-level notification serializer fields', async () => {
-    const fetcher = vi.fn(async (_input: string) =>
-      jsonResponse({
-        notifications: [
-          {
-            id: 30,
-            notification_type: 2,
-            read: false,
-            topic_id: 201,
-            fancy_title: '官方标题',
-            acting_user_name: 'Alice',
-            acting_user_avatar_template: '/user_avatar/linux.do/alice/{size}/1_2.png',
-            data: {}
-          }
-        ]
-      })
+    const page = await listWithNotifications(
+      [
+        {
+          id: 30,
+          notification_type: 2,
+          read: false,
+          topic_id: 201,
+          fancy_title: '官方标题',
+          acting_user_name: 'Alice',
+          acting_user_avatar_template: '/user_avatar/linux.do/alice/{size}/1_2.png',
+          data: {}
+        }
+      ],
+      { useAlice: true }
     );
-
-    const page = await linuxDoNotificationAdapter.listPage({
-      fetcher,
-      identityKey: 'linuxdo:alice',
-      userId: 'alice'
-    });
 
     expect(page.items[0]).toMatchObject({
       title: '官方标题',
-      actor: {
-        name: 'Alice',
-        avatarUrl: 'https://linux.do/user_avatar/linux.do/alice/96/1_2.png'
-      }
+      actor: { name: 'Alice', avatarUrl: 'https://linux.do/user_avatar/linux.do/alice/96/1_2.png' }
     });
   });
 
@@ -1873,12 +1710,7 @@ describe('Discourse notifications', () => {
       })
     );
 
-    const page = await linuxDoNotificationAdapter.listPage({
-      fetcher,
-      identityKey: 'linuxdo:alice',
-      userId: 'alice',
-      limit: 3
-    });
+    const page = await adapter.listPage(aliceAccess(fetcher, { limit: 3 }));
 
     expect(page).toMatchObject({ hasMore: true, cursor: '3' });
     expect(page.items).toEqual([
@@ -1892,32 +1724,23 @@ describe('Discourse notifications', () => {
   });
 
   it('marks one or all rows with linux.do cookie-authenticated PUT semantics', async () => {
-    const item = {
-      source: 'linuxdo' as const,
+    const item = informationNotification({
+      source: 'linuxdo',
       id: '31',
-      kind: 'mention' as const,
+      kind: 'mention',
       actor: { name: 'alice' },
       title: '主题',
-      createdAt: null,
       unread: true,
-      target: { type: 'information' as const },
       remoteReadId: '31'
-    };
+    });
     const detail = { notification: item, title: item.title };
     const linuxFetcher = vi.fn(async (url: string, _init?: RequestInit) =>
       new URL(url).pathname === '/session/csrf' ? jsonResponse({ csrf: 'token' }) : jsonResponse({ success: true })
     );
+    const access = aliceAccess(linuxFetcher);
 
-    await linuxDoNotificationAdapter.markRead(item, detail, {
-      fetcher: linuxFetcher,
-      identityKey: 'linuxdo:alice',
-      userId: 'alice'
-    });
-    await linuxDoNotificationAdapter.markAllRead({
-      fetcher: linuxFetcher,
-      identityKey: 'linuxdo:alice',
-      userId: 'alice'
-    });
+    await adapter.markRead(item, detail, access);
+    await adapter.markAllRead(access);
 
     const linuxWrites = linuxFetcher.mock.calls.filter(([, init]) => init?.method === 'PUT');
     expect(linuxWrites.map(([url, init]) => [new URL(url).pathname, init?.body])).toEqual([
@@ -1938,12 +1761,12 @@ describe('Discourse notifications', () => {
         });
       return jsonResponse(path === '/session/csrf' ? { csrf: 'test' } : receipt);
     });
-    const access = { fetcher, identityKey: 'linuxdo:alice', userId: 'alice' };
-    const [item] = (await linuxDoNotificationAdapter.listPage(access)).items;
+    const access = aliceAccess(fetcher);
+    const [item] = (await adapter.listPage(access)).items;
     expect(item?.target.type).toBe('private-conversation');
-    await expect(
-      linuxDoNotificationAdapter.markRead(item!, { notification: item!, title: item!.title }, access)
-    ).resolves.toMatchObject({ confirmed });
+    await expect(adapter.markRead(item!, { notification: item!, title: item!.title }, access)).resolves.toMatchObject({
+      confirmed
+    });
     expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'PUT').map(([, init]) => init?.body)).toEqual([
       'id=8315'
     ]);
@@ -1956,26 +1779,21 @@ describe('Discourse notifications', () => {
     [{ success: 'OK', errors: ['could not save'] }, false],
     [{}, false]
   ] as const)('requires a successful server receipt for single and bulk mark-read: %j', async (receipt, confirmed) => {
-    const access = {
-      fetcher: async (url: string) =>
-        jsonResponse(new URL(url).pathname === '/session/csrf' ? { csrf: 'test' } : receipt),
-      identityKey: 'linuxdo:alice',
-      userId: 'alice'
-    };
-    const item = {
+    const access = aliceAccess(async (url: string) =>
+      jsonResponse(new URL(url).pathname === '/session/csrf' ? { csrf: 'test' } : receipt)
+    );
+    const item = informationNotification({
       source: 'linuxdo',
       id: '31',
       kind: 'mention',
       actor: { name: 'Alice' },
       title: 'Topic',
-      createdAt: null,
-      unread: true,
-      target: { type: 'information' }
-    } as const;
-    await expect(
-      linuxDoNotificationAdapter.markRead(item, { notification: item, title: item.title }, access)
-    ).resolves.toMatchObject({ confirmed });
-    await expect(linuxDoNotificationAdapter.markAllRead(access)).resolves.toMatchObject({ confirmed });
+      unread: true
+    });
+    await expect(adapter.markRead(item, { notification: item, title: item.title }, access)).resolves.toMatchObject({
+      confirmed
+    });
+    await expect(adapter.markAllRead(access)).resolves.toMatchObject({ confirmed });
   });
 
   it('reads grouped unread counts independently of notification history', async () => {
@@ -1985,24 +1803,18 @@ describe('Discourse notifications', () => {
     });
 
     await expect(
-      linuxDoNotificationAdapter.readUnreadSnapshot({
-        fetcher,
-        identityKey: 'linuxdo:alice',
-        userId: '7',
-        username: 'alice'
-      })
+      adapter.readUnreadSnapshot({ fetcher, identityKey: 'linuxdo:alice', userId: '7', username: 'alice' })
     ).resolves.toMatchObject({ total: 4 });
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
   it('rejects an unread count from a different logged-in account', async () => {
     await expect(
-      linuxDoNotificationAdapter.readUnreadSnapshot({
-        fetcher: async () =>
-          jsonResponse({ current_user: { username: 'bob', grouped_unread_notifications: { 2: 3 } } }),
-        identityKey: 'linuxdo:alice',
-        userId: 'alice'
-      })
+      adapter.readUnreadSnapshot(
+        aliceAccess(async () =>
+          jsonResponse({ current_user: { username: 'bob', grouped_unread_notifications: { 2: 3 } } })
+        )
+      )
     ).rejects.toMatchObject({ reason: 'account-recheck-required' });
   });
 
@@ -2020,11 +1832,11 @@ describe('Discourse notifications', () => {
         unread_thread_overview: hasUnread ? { 72: { 91: '2026-12-04T05:00:00Z' } } : {}
       });
     });
-    const access = { fetcher, identityKey: 'linuxdo:7', userId: '7' };
+    const access = user7Access(fetcher);
 
-    await expect(linuxDoNotificationAdapter.readUnreadSnapshot(access)).resolves.toMatchObject({ total: 2 });
+    await expect(adapter.readUnreadSnapshot(access)).resolves.toMatchObject({ total: 2 });
     hasUnread = false;
-    await expect(linuxDoNotificationAdapter.readUnreadSnapshot(access)).resolves.toMatchObject({ total: 0 });
+    await expect(adapter.readUnreadSnapshot(access)).resolves.toMatchObject({ total: 0 });
   });
 
   it.each([
@@ -2040,22 +1852,21 @@ describe('Discourse notifications', () => {
       const fetcher = vi.fn(async (input: string) =>
         new URL(input).pathname === '/session/current.json'
           ? jsonResponse({ current_user: { username: 'alice', grouped_unread_notifications: {} } })
-          : jsonResponse({
-              direct_message_channels: [{ id: 71 }],
-              public_channels: [],
+          : chatDirectoryResponse([{ id: 71 }], {
               tracking: { channel_tracking: channelTracking },
               unread_thread_overview: { 71: { 91: '2026-12-04T05:00:00Z' } }
             })
       );
-      const access = { fetcher, identityKey: 'linuxdo:alice', userId: 'alice', username: 'alice' };
-      await expect(linuxDoNotificationAdapter.readUnreadSnapshot(access)).rejects.toMatchObject({ retryable: true });
+      const access = aliceAccess(fetcher, { username: 'alice' });
+      await expect(adapter.readUnreadSnapshot(access)).rejects.toMatchObject({ retryable: true });
       await expect(reader.readDirectory(access)).rejects.toMatchObject({ retryable: true });
       await expect(
-        linuxDoNotificationAdapter.listPage({ ...access, categoryId: 'chat-conversations', unreadOnly: true })
+        adapter.listPage({ ...access, categoryId: 'chat-conversations', unreadOnly: true })
       ).resolves.toMatchObject({ quality: 'partial' });
-      await expect(
-        linuxDoNotificationAdapter.listPage({ ...access, categoryId: 'chat-conversations' })
-      ).resolves.toMatchObject({ quality: 'complete', items: [{ id: 'chat-channel:71' }] });
+      await expect(adapter.listPage({ ...access, categoryId: 'chat-conversations' })).resolves.toMatchObject({
+        quality: 'complete',
+        items: [{ id: 'chat-channel:71' }]
+      });
     }
   );
 
@@ -2065,22 +1876,18 @@ describe('Discourse notifications', () => {
       if (path === '/session/current.json')
         return jsonResponse({ current_user: { username: 'alice', grouped_unread_notifications: {} } });
       expect(path).toBe('/chat/api/me/channels');
-      return jsonResponse({
-        direct_message_channels: [{ id: 71 }],
-        public_channels: [],
-        tracking: { channel_tracking: { [key]: { unread_count: 1 } } }
-      });
+      return chatDirectoryResponse([{ id: 71 }], { tracking: { channel_tracking: { [key]: { unread_count: 1 } } } });
     });
-    const access = { fetcher, identityKey: 'linuxdo:alice', userId: 'alice' };
+    const access = aliceAccess(fetcher);
 
     await expect(
-      Promise.allSettled([linuxDoNotificationAdapter.readUnreadSnapshot(access), reader.readDirectory(access)])
+      Promise.allSettled([adapter.readUnreadSnapshot(access), reader.readDirectory(access)])
     ).resolves.toMatchObject([
       { status: 'rejected', reason: { retryable: true } },
       { status: 'rejected', reason: { retryable: true } }
     ]);
     await expect(
-      linuxDoNotificationAdapter.listPage({ ...access, categoryId: 'chat-conversations', unreadOnly: true })
+      adapter.listPage({ ...access, categoryId: 'chat-conversations', unreadOnly: true })
     ).resolves.toMatchObject({ quality: 'partial' });
   });
 
@@ -2088,40 +1895,30 @@ describe('Discourse notifications', () => {
     const fetcher = vi.fn(async (input: string) => {
       const path = new URL(input).pathname;
       if (path === '/chat/api/me/channels') {
-        return jsonResponse({
-          direct_message_channels: [{ id: 71, current_user_membership: { last_read_message_id: 11 } }, { id: 72 }],
-          public_channels: [],
+        return chatDirectoryResponse([{ id: 71, current_user_membership: { last_read_message_id: 11 } }, { id: 72 }], {
           tracking: { channel_tracking: { 71: { unread_count: 1 } } }
         });
       }
       expect(path).toBe('/chat/api/channels/71/messages');
       return jsonResponse({ messages: [{ id: 12, user: { username: 'bob' } }], meta: { can_load_more_past: false } });
     });
-    const access = { fetcher, identityKey: 'linuxdo:alice', userId: 'alice' };
+    const access = aliceAccess(fetcher);
     await expect(readChannelHistory(access)).resolves.toMatchObject({ messages: [{ id: 12, status: 'unread' }] });
     await expect(
-      linuxDoNotificationAdapter.listPage({ ...access, categoryId: 'chat-conversations', unreadOnly: true })
+      adapter.listPage({ ...access, categoryId: 'chat-conversations', unreadOnly: true })
     ).resolves.toMatchObject({ quality: 'complete', items: [{ id: 'chat-channel:71' }] });
   });
 
   it('matches the current Discourse notification type contract', async () => {
-    const fetcher = vi.fn(async (_input: string) =>
-      jsonResponse({
-        notifications: [
-          { id: 1, notification_type: 9, read: false, data: {} },
-          { id: 2, notification_type: 19, read: false, data: {} },
-          { id: 3, notification_type: 27, read: false, data: {} },
-          { id: 4, notification_type: 29, read: false, data: {} },
-          { id: 5, notification_type: 999, read: false, data: {} }
-        ]
-      })
+    const page = await listWithNotifications(
+      [9, 19, 27, 29, 999].map((notification_type, index) => ({
+        id: index + 1,
+        notification_type,
+        read: false,
+        data: {}
+      })),
+      { useAlice: true }
     );
-
-    const page = await linuxDoNotificationAdapter.listPage({
-      fetcher,
-      identityKey: 'linuxdo:alice',
-      userId: 'alice'
-    });
 
     expect(page.items.map((item) => item.kind)).toEqual(['system', 'reaction', 'system', 'mention', 'other']);
   });
@@ -2142,30 +1939,18 @@ describe('Discourse notifications', () => {
         ]
       })
     );
-    const access = {
-      fetcher,
-      identityKey: 'linuxdo:alice',
-      userId: 'alice'
-    };
+    const access = aliceAccess(fetcher);
 
-    const page = await linuxDoNotificationAdapter.listPage(access);
+    const page = await adapter.listPage(access);
     const item = page.items[0]!;
 
     const requestCount = fetcher.mock.calls.length;
-    await expect(linuxDoNotificationAdapter.loadDetail(item, access)).resolves.toMatchObject({
+    await expect(adapter.loadDetail(item, access)).resolves.toMatchObject({
       title: '主题提醒',
       contentText: '这是主题级通知，不对应某一条回复。',
-      topic: {
-        source: 'linuxdo',
-        id: '201',
-        url: 'https://linux.do/t/topic-reminder/201'
-      }
+      topic: { source: 'linuxdo', id: '201', url: 'https://linux.do/t/topic-reminder/201' }
     });
-    expect(item.target).toEqual({
-      type: 'topic',
-      topicId: '201',
-      url: 'https://linux.do/t/topic-reminder/201'
-    });
+    expect(item.target).toEqual({ type: 'topic', topicId: '201', url: 'https://linux.do/t/topic-reminder/201' });
     expect(fetcher).toHaveBeenCalledTimes(requestCount);
   });
 
@@ -2203,11 +1988,7 @@ describe('Discourse notifications', () => {
       }
     };
 
-    const detail = await linuxDoNotificationAdapter.loadDetail(item, {
-      fetcher,
-      identityKey: 'linuxdo:alice',
-      userId: 'alice'
-    });
+    const detail = await adapter.loadDetail(item, aliceAccess(fetcher));
 
     expect(detail).toMatchObject({
       title: '主题一',
@@ -2225,44 +2006,21 @@ describe('Discourse notifications', () => {
 
   it('rejects a converted private topic before displaying its public posts or sending a reply', async () => {
     const fetcher = vi.fn(async (_input: string, _init?: RequestInit) =>
-      jsonResponse({
-        id: 201,
+      privateTopicResponse([{ id: 100, post_number: 1, username: 'alice', cooked: '<p>正文</p>' }], {
         title: '公开主题',
-        created_at: '2026-08-03T10:00:00Z',
         archetype: 'regular',
-        details: { can_create_post: true },
-        post_stream: { stream: [100], posts: [{ id: 100, post_number: 1, username: 'alice', cooked: '<p>正文</p>' }] }
+        details: { can_create_post: true }
       })
     );
-    const item = {
-      source: 'linuxdo' as const,
-      id: 'private-topic:201',
-      kind: 'private-message' as const,
-      actor: { name: 'Alice' },
-      title: '旧私信',
-      createdAt: null,
-      unread: true,
-      target: { type: 'private-conversation' as const, conversationId: '201' }
-    };
-    const access = { fetcher, identityKey: 'linuxdo:7', userId: '7', username: 'alice' };
-    await expect(linuxDoNotificationAdapter.loadDetail(item, access)).rejects.toThrow('已转为公开主题');
-    await expect(linuxDoNotificationAdapter.replyToConversation(item, '草稿', access)).rejects.toThrow(
-      '已转为公开主题'
-    );
+    const item = privateMessageItem({ actor: { name: 'Alice' }, title: '旧私信', unread: true });
+    const access = user7Access(fetcher, { username: 'alice' });
+    await expect(adapter.loadDetail(item, access)).rejects.toThrow('已转为公开主题');
+    await expect(adapter.replyToConversation(item, '草稿', access)).rejects.toThrow('已转为公开主题');
     expect(fetcher.mock.calls.every(([, init]) => (init?.method || 'GET') === 'GET')).toBe(true);
   });
 
   it('confirms only the visible section of a private topic after submitting its real post timings', async () => {
-    const item = {
-      source: 'linuxdo' as const,
-      id: 'private-topic:201',
-      kind: 'private-message' as const,
-      actor: { name: 'Alice' },
-      title: '私信',
-      createdAt: null,
-      unread: true,
-      target: { type: 'private-conversation' as const, conversationId: '201' }
-    };
+    const item = privateMessageItem({ actor: { name: 'Alice' }, unread: true });
     let lastRead = 1;
     const fetcher = vi.fn(async (input: string, init?: RequestInit) => {
       const path = new URL(input).pathname;
@@ -2278,94 +2036,62 @@ describe('Discourse notifications', () => {
         return new Response(null, { status: 204 });
       }
       expect(path).toBe('/t/201.json');
-      return jsonResponse({
-        id: 201,
-        title: '私信',
-        archetype: 'private_message',
-        details: {},
-        created_at: '2026-08-03T10:00:00Z',
-        last_read_post_number: lastRead,
-        highest_post_number: 3,
-        posts_count: 3,
-        post_stream: {
-          stream: [801, 820, 973],
-          posts: [801, 820, 973].map((id, index) => ({
-            id,
-            post_number: index + 1,
-            username: 'alice',
-            cooked: '<p>一条消息</p>'
-          }))
-        }
-      });
+      return privateTopicResponse(
+        [801, 820, 973].map((id, index) => ({
+          id,
+          post_number: index + 1,
+          username: 'alice',
+          cooked: '<p>一条消息</p>'
+        })),
+        { title: '私信', details: {}, last_read_post_number: lastRead, highest_post_number: 3 }
+      );
     });
-    const access = { fetcher, identityKey: 'linuxdo:7', userId: '7' };
-    const detail = await linuxDoNotificationAdapter.loadDetail(item, access);
+    const access = user7Access(fetcher);
+    const detail = await adapter.loadDetail(item, access);
     expect(detail.messages?.[1]).toMatchObject({ id: '820', postNumber: 2 });
     expect(detail.reply?.disabledReason).toBeTruthy();
-    await expect(linuxDoNotificationAdapter.replyToConversation(item, '保留草稿', access)).rejects.toThrow(
-      '没有此主题的回复权限'
-    );
-    await expect(
-      linuxDoNotificationAdapter.markRead(item, detail, access, {
-        topicTime: 1524,
-        timings: { 2: 1524 }
-      })
-    ).resolves.toEqual({ confirmed: true, remainingUnread: true });
+    await expect(adapter.replyToConversation(item, '保留草稿', access)).rejects.toThrow('没有此主题的回复权限');
+    await expect(adapter.markRead(item, detail, access, { topicTime: 1524, timings: { 2: 1524 } })).resolves.toEqual({
+      confirmed: true,
+      remainingUnread: true
+    });
     expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
     expect(new URL(fetcher.mock.calls.at(-1)![0]).pathname).toBe('/t/201.json');
   });
 
   it('loads a Discourse private topic as an ordered replyable conversation', async () => {
     const fetcher = vi.fn(async (_input: string, _init?: RequestInit) =>
-      jsonResponse({
-        id: 201,
-        title: '私信主题',
-        slug: 'secret-topic',
-        archetype: 'private_message',
-        details: { can_create_post: true },
-        created_at: '2026-08-03T10:00:00Z',
-        bumped_at: '2026-08-03T10:01:00Z',
-        posts_count: 2,
-        post_stream: {
-          stream: [100, 101],
-          posts: [
-            {
-              id: 100,
-              post_number: 1,
-              username: 'bob',
-              name: '同名用户',
-              cooked: '<p>第一条</p>',
-              created_at: '2026-08-03T10:00:00Z'
-            },
-            {
-              id: 101,
-              post_number: 2,
-              username: 'alice',
-              name: '同名用户',
-              cooked: '<p>第二条</p>',
-              created_at: '2026-08-03T10:01:00Z'
-            }
-          ]
-        }
-      })
+      privateTopicResponse(
+        [
+          {
+            id: 100,
+            post_number: 1,
+            username: 'bob',
+            name: '同名用户',
+            cooked: '<p>第一条</p>',
+            created_at: '2026-08-03T10:00:00Z'
+          },
+          {
+            id: 101,
+            post_number: 2,
+            username: 'alice',
+            name: '同名用户',
+            cooked: '<p>第二条</p>',
+            created_at: '2026-08-03T10:01:00Z'
+          }
+        ],
+        { slug: 'secret-topic', details: { can_create_post: true }, bumped_at: '2026-08-03T10:01:00Z' }
+      )
     );
-    const item = {
-      source: 'linuxdo' as const,
-      id: 'private-topic:201',
-      kind: 'private-message' as const,
+    const item = privateMessageItem({
       actor: { id: '9', name: 'Bob' },
       title: '私信主题',
       createdAt: '2026-08-03T10:01:00.000Z',
-      unread: true,
-      target: { type: 'private-conversation' as const, conversationId: '201' }
-    };
-
-    const detail = await linuxDoNotificationAdapter.loadDetail(item, {
-      fetcher,
-      identityKey: 'linuxdo:7',
-      userId: '7',
-      username: 'alice'
+      unread: true
     });
+    const access = user7Access(fetcher, { username: 'alice' });
+
+    const detail = await adapter.loadDetail(item, access);
 
     expect(detail.reply).toEqual({ format: 'markdown' });
     expect(detail.messages).toEqual([
@@ -2378,19 +2104,12 @@ describe('Discourse notifications', () => {
     expect(detailUrl.searchParams.has('forceLoad')).toBe(false);
     expect(detail.topic).toMatchObject({ isPrivateMessage: true });
     expect(new Headers(fetcher.mock.calls[0]?.[1]?.headers).has('Discourse-Track-View')).toBe(false);
-    await expect(
-      linuxDoNotificationAdapter.markRead(item, detail, {
-        fetcher,
-        identityKey: 'linuxdo:7',
-        userId: '7',
-        username: 'alice'
-      })
-    ).resolves.toEqual({ confirmed: false, message: '需要先阅读可见的私信楼层' });
+    await expect(adapter.markRead(item, detail, access)).resolves.toEqual({
+      confirmed: false,
+      message: '需要先阅读可见的私信楼层'
+    });
     expect(fetcher).toHaveBeenCalledTimes(1);
-    const ownActorDetail = await linuxDoNotificationAdapter.loadDetail(
-      { ...item, actor: { id: 'Alice', name: '本人' } },
-      { fetcher, identityKey: 'linuxdo:7', userId: '7', username: 'alice' }
-    );
+    const ownActorDetail = await adapter.loadDetail({ ...item, actor: { id: 'Alice', name: '本人' } }, access);
     expect(ownActorDetail.notification.actor.id).toBeUndefined();
   });
 
@@ -2429,34 +2148,14 @@ describe('Discourse notifications', () => {
             ? { post_type: 3, action_code: 'closed.enabled' }
             : {})
       };
-      const access = {
-        userId: 'alice',
-        username: 'alice',
-        identityKey: 'linuxdo:alice',
-        fetcher: async () =>
-          jsonResponse({
-            id: 201,
-            title: '私信',
-            archetype: 'private_message',
-            created_at: '2026-08-03T10:00:00Z',
-            posts_count: 2,
-            post_stream: {
-              stream: [100, 101],
-              posts: [{ id: 100, post_number: 1, username: 'bob', cooked: '<p>你好</p>' }, second]
-            }
-          })
-      };
-      const item = {
-        source: 'linuxdo' as const,
-        id: 'private-topic:201',
-        kind: 'private-message' as const,
-        actor: { name: 'Bob' },
-        title: '私信',
-        createdAt: null,
-        unread: false,
-        target: { type: 'private-conversation' as const, conversationId: '201' }
-      };
-      const detail = linuxDoNotificationAdapter.loadDetail(item, access);
+      const access = aliceAccess(
+        async () =>
+          privateTopicResponse([{ id: 100, post_number: 1, username: 'bob', cooked: '<p>你好</p>' }, second], {
+            title: '私信'
+          }),
+        { username: 'alice' }
+      );
+      const detail = adapter.loadDetail(privateMessageItem(), access);
       if (kind === 'blank') await expect(detail).rejects.toThrow('私信历史内容不完整');
       else {
         const messages = (await detail).messages;
@@ -2477,95 +2176,65 @@ describe('Discourse notifications', () => {
           ? jsonResponse({ csrf: 'token' })
           : jsonResponse({ id: 102, post_number: 3 })
     );
-    const item = {
-      source: 'linuxdo' as const,
-      id: 'private-topic:201',
-      kind: 'private-message' as const,
-      actor: { name: 'Bob' },
-      title: '私信主题',
-      createdAt: null,
-      unread: false,
-      target: { type: 'private-conversation' as const, conversationId: '201' }
-    };
+    const item = privateMessageItem({ title: '私信主题' });
+    const access = user7Access(fetcher, { username: 'alice' });
 
-    await expect(
-      linuxDoNotificationAdapter.replyToConversation(item, '    **收到**  \n', {
-        fetcher,
-        identityKey: 'linuxdo:7',
-        userId: '7',
-        username: 'alice'
-      })
-    ).resolves.toEqual({ confirmed: true });
+    await expect(adapter.replyToConversation(item, '    **收到**  \n', access)).resolves.toEqual({ confirmed: true });
 
     const [, init] = fetcher.mock.calls.find(([url]) => new URL(url).pathname === '/posts.json') || [];
     expect(init).toMatchObject({ method: 'POST', body: 'topic_id=201&raw=++++**%E6%94%B6%E5%88%B0**++%0A' });
     const calls = fetcher.mock.calls.length;
-    await expect(
-      linuxDoNotificationAdapter.replyToConversation(item, '\t\n', {
-        fetcher,
-        identityKey: 'linuxdo:7',
-        userId: '7',
-        username: 'alice'
-      })
-    ).rejects.toThrow('请输入回复内容');
+    await expect(adapter.replyToConversation(item, '\t\n', access)).rejects.toThrow('请输入回复内容');
     expect(fetcher).toHaveBeenCalledTimes(calls);
   });
 
   it('keeps topic-post placeholder replyCount undefined (#19) and maps boost_raw / live_invitation (P3-LD-3)', async () => {
-    const listPage = await linuxDoNotificationAdapter.listPage({
-      categoryId: 'all',
-      identityKey: 'linuxdo:7',
-      userId: '7',
-      username: 'alice',
-      fetcher: async (input: string) =>
-        new URL(input).pathname === '/chat/api/me/channels'
-          ? jsonResponse({ public_channels: [], direct_message_channels: [], tracking: { channel_tracking: {} } })
-          : jsonResponse({
-              notifications: [
-                {
-                  id: 5001,
-                  notification_type: 43,
-                  read: false,
-                  created_at: '2026-12-07T08:00:00Z',
-                  topic_id: 300,
-                  post_number: 2,
-                  data: {
-                    display_username: 'bob',
-                    boost_raw: '冲冲冲 <3 :rocket:',
-                    topic_title: '加电主题'
+    const listPage = await adapter.listPage(
+      user7Access(
+        async (input: string) =>
+          new URL(input).pathname === '/chat/api/me/channels'
+            ? chatDirectoryResponse([], { tracking: { channel_tracking: {} } })
+            : jsonResponse({
+                notifications: [
+                  {
+                    id: 5001,
+                    notification_type: 43,
+                    read: false,
+                    created_at: '2026-12-07T08:00:00Z',
+                    topic_id: 300,
+                    post_number: 2,
+                    data: { display_username: 'bob', boost_raw: '冲冲冲 <3 :rocket:', topic_title: '加电主题' }
+                  },
+                  {
+                    id: 5002,
+                    notification_type: 1000,
+                    read: false,
+                    created_at: '2026-12-07T08:01:00Z',
+                    data: { title: '直播邀请' }
                   }
-                },
-                {
-                  id: 5002,
-                  notification_type: 1000,
-                  read: false,
-                  created_at: '2026-12-07T08:01:00Z',
-                  data: { title: '直播邀请' }
-                }
-              ]
-            })
-    });
-    expect(listPage.items[0]).toMatchObject({
-      kind: 'system',
-      actor: { name: 'bob' },
-      preview: '冲冲冲 <3 :rocket:'
-    });
+                ]
+              }),
+        { categoryId: 'all', username: 'alice' }
+      )
+    );
+    expect(listPage.items[0]).toMatchObject({ kind: 'system', actor: { name: 'bob' }, preview: '冲冲冲 <3 :rocket:' });
     expect(listPage.items[1]).toMatchObject({ kind: 'system', title: '直播邀请' });
 
-    const detail = await linuxDoNotificationAdapter.loadDetail(listPage.items[0]!, {
-      identityKey: 'linuxdo:7',
-      userId: '7',
-      username: 'alice',
-      fetcher: async () =>
-        jsonResponse({
-          id: 300,
-          post_stream: {
-            posts: [
-              { id: 901, post_number: 2, username: 'bob', cooked: '<p>正文</p>', created_at: '2026-12-07T08:00:00Z' }
-            ]
-          }
-        })
-    });
+    const detail = await adapter.loadDetail(
+      listPage.items[0]!,
+      user7Access(
+        async () =>
+          jsonResponse({
+            id: 300,
+            post_stream: {
+              posts: [
+                { id: 901, post_number: 2, username: 'bob', cooked: '<p>正文</p>', created_at: '2026-12-07T08:00:00Z' }
+              ]
+            }
+          }),
+        { username: 'alice' }
+      )
+    );
     expect(detail.topic?.isSummaryPlaceholder).toBe(true);
     expect(detail.topic?.replyCount).toBeUndefined();
   });

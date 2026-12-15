@@ -1,37 +1,23 @@
-import { StyleSheet, StatusBar as NativeStatusBar } from 'react-native';
-import {
-  createUiTypography,
-  readerRadii,
-  type ReaderStyleSettings,
-  type ReaderTheme,
-  textSizeStyle
-} from '@/ui/theme/tokens';
+import { StatusBar as NativeStatusBar, StyleSheet } from 'react-native';
+import { absoluteTop, actionTarget, fillSpace, flexBody, floatingMenu, row, screenSurface } from '@/ui/theme/layout';
+import { createUiTypography, type ReaderStyleSettings, type ReaderTheme, textSizeStyle } from '@/ui/theme/tokens';
 
 export function createFeedStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
   const ui = createUiTypography(settings);
   return StyleSheet.create({
-    content: {
-      flex: 1,
-      backgroundColor: theme.surface
-    },
+    content: screenSurface(theme),
     feedFloatingActions: {
       position: 'absolute',
       right: 16,
       bottom: 92,
-      flexDirection: 'row',
-      justifyContent: 'flex-end',
-      alignItems: 'center',
-      gap: 8,
+      ...row(8, 'flex-end'),
       backgroundColor: 'transparent',
       zIndex: 4,
       elevation: 2
     },
     feedFixedHeader: {
       backgroundColor: theme.surface,
-      position: 'absolute',
-      top: 0,
-      left: 0,
-      right: 0,
+      ...absoluteTop,
       zIndex: 5,
       overflow: 'hidden',
       paddingHorizontal: 16,
@@ -45,11 +31,11 @@ export function createFeedStyles(theme: ReaderTheme, settings: ReaderStyleSettin
       borderBottomWidth: 0
     },
     feedSourceRail: { paddingRight: 0 },
-    feedSourceTab: { width: 'auto', minHeight: 48, padding: 0, paddingBottom: 6, justifyContent: 'center' },
+    feedSourceTab: { width: 'auto', ...actionTarget, padding: 0, paddingBottom: 6 },
     feedSourceLabel: {
       margin: 0,
       fontFamily: ui.fontFamily,
-      ...textSizeStyle(Math.round(14 * settings.uiFontScale)),
+      ...textSizeStyle(ui.size(14)),
       fontWeight: '600',
       textAlign: 'center'
     },
@@ -72,44 +58,24 @@ export function createFeedStyles(theme: ReaderTheme, settings: ReaderStyleSettin
       borderBottomColor: theme.dark ? '#2B2D30' : '#ECEEF0',
       borderBottomWidth: StyleSheet.hairlineWidth
     },
-    feedSecondaryRow: {
-      minHeight: 36,
-      alignItems: 'center',
-      flexDirection: 'row',
-      gap: 12
-    },
-    feedCategoryRailSlot: {
-      flex: 1,
-      minWidth: 0
-    },
+    feedSecondaryRow: { minHeight: 36, ...row(12) },
+    feedCategoryRailSlot: flexBody,
     linuxDoFilterButton: {
       minWidth: 48,
       maxWidth: '44%',
       minHeight: 48,
-      alignItems: 'center',
-      flexDirection: 'row',
+      ...row(5, 'flex-end'),
       flexShrink: 0,
-      justifyContent: 'flex-end',
-      gap: 5,
       paddingLeft: 6,
       paddingRight: 0,
       paddingVertical: 3
     },
-    linuxDoFilterButtonText: {
-      flexShrink: 1,
-      ...ui.weightedText('500', theme.dark ? theme.primary : theme.primaryStrong, 12, 17)
-    },
+    linuxDoFilterButtonText: { flexShrink: 1, ...ui.weightedText('500', theme.accent, 12, 17) },
     linuxDoFilterMenu: {
-      position: 'absolute',
+      ...floatingMenu(theme, 3),
       top: (NativeStatusBar.currentHeight ?? 0) + 96,
       right: 16,
-      minWidth: 132,
-      overflow: 'hidden',
-      backgroundColor: theme.surface,
-      borderColor: theme.line,
-      borderRadius: readerRadii.surface,
-      borderWidth: StyleSheet.hairlineWidth,
-      elevation: 3
+      minWidth: 132
     },
     linuxDoFilterMenuSectionText: {
       ...ui.weightedText('600', theme.muted, 11),
@@ -118,28 +84,30 @@ export function createFeedStyles(theme: ReaderTheme, settings: ReaderStyleSettin
       paddingTop: 6,
       paddingBottom: 2
     },
-    feedPager: {
-      flex: 1
+    feedPager: fillSpace,
+    feedListContentInner: { gap: 0, paddingHorizontal: 0, paddingTop: 0, paddingBottom: 96 },
+    feedListFooter: { alignItems: 'center', paddingHorizontal: 16, paddingVertical: 14 },
+    pageErrorText: { ...ui.text(theme.danger, 13, 19), textAlign: 'center' },
+    endOfListText: { ...ui.text(theme.muted, 12, 17), paddingVertical: 18, textAlign: 'center' }
+  });
+}
+
+export const DOTS_HEIGHT = 15;
+
+export function createNodeSeekFeedCarouselStyles(theme: ReaderTheme) {
+  return StyleSheet.create({
+    dots: {
+      position: 'absolute',
+      bottom: 0,
+      left: 0,
+      right: 0,
+      height: DOTS_HEIGHT,
+      flexDirection: 'row',
+      justifyContent: 'center',
+      gap: 6,
+      paddingTop: 3
     },
-    feedListContentInner: {
-      gap: 0,
-      paddingHorizontal: 0,
-      paddingTop: 0,
-      paddingBottom: 96
-    },
-    feedListFooter: {
-      alignItems: 'center',
-      paddingHorizontal: 16,
-      paddingVertical: 14
-    },
-    pageErrorText: {
-      ...ui.text(theme.danger, 13, 19),
-      textAlign: 'center'
-    },
-    endOfListText: {
-      ...ui.text(theme.muted, 12, 17),
-      paddingVertical: 18,
-      textAlign: 'center'
-    }
+    dot: { backgroundColor: theme.line, borderRadius: 3, height: 5, width: 5 },
+    selectedDot: { backgroundColor: theme.primary, width: 12 }
   });
 }

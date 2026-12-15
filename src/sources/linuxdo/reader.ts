@@ -1525,8 +1525,12 @@ async function fetchPosts(id: string, postIds: unknown[], options: LinuxDoOption
   return topicStreamState(data).embeddedPosts;
 }
 
-function isConversationPostId(value: string) {
-  return /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
+function conversationPostId(value: unknown) {
+  if (typeof value === 'number') return value > 0 && Number.isSafeInteger(value) ? value : undefined;
+  const text = String(value);
+  if (!/^[1-9]\d*$/.test(text)) return undefined;
+  const id = Number(text);
+  return Number.isSafeInteger(id) ? id : undefined;
 }
 
 export async function getLinuxDoConversationPage(
@@ -1534,20 +1538,23 @@ export async function getLinuxDoConversationPage(
   options: LinuxDoOptions & { beforePostId?: string } = {}
 ): Promise<{ topic: Topic; items: Reply[]; olderCursor: string | null; lastReadPostNumber?: number }> {
   const beforePostId = options.beforePostId;
-  if (beforePostId !== undefined && !isConversationPostId(beforePostId)) {
+  const cursor = beforePostId === undefined ? undefined : conversationPostId(beforePostId);
+  if (beforePostId !== undefined && cursor === undefined) {
     throw new Error('私信历史游标不正确');
   }
   options = withDefaultBrowserFetchIntent(options, 'topic', 'foreground');
   const data = await topicData(id, { ...options, expectPrivateMessage: true, trackVisit: false, trackView: false });
   const { stream: rawStream, embeddedPosts } = topicStreamState(data);
-  const seen = new Set<string>();
+  // Numeric stream IDs need no decimal round trip. Canonical string IDs share
+  // the same duplicate check, including IDs outside the displayed window.
+  const seen = new Set<number>();
   let end = beforePostId === undefined ? rawStream.length : -1;
   for (const rawId of rawStream) {
-    const postId = String(rawId);
-    if (!isConversationPostId(postId) || seen.has(postId)) {
+    const postId = conversationPostId(rawId);
+    if (postId === undefined || seen.has(postId)) {
       throw new Error('私信历史列表不完整，请刷新会话后重试');
     }
-    if (postId === beforePostId) end = seen.size;
+    if (postId === cursor) end = seen.size;
     seen.add(postId);
   }
   if (!seen.size) throw new Error('私信历史列表不完整，请刷新会话后重试');

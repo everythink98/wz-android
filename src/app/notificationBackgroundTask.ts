@@ -27,11 +27,20 @@ export async function runNotificationBackgroundTask(
   try {
     markDiagnosticStage(trace, 'persist', { state: 'state-load' });
     const work = settingsSession(async (readSettings) => {
+      let previous:
+        | {
+            settings: Awaited<ReturnType<typeof readSettings>>;
+            sources: ReturnType<typeof projectContentSourcePreferences>['notificationSources'];
+          }
+        | undefined;
       const loadEnabledNotificationSources = async () => {
         assertActive();
         const settings = await readSettings();
         assertActive();
-        return projectContentSourcePreferences(settings.contentSources).notificationSources;
+        if (settings === previous?.settings) return previous.sources;
+        const sources = projectContentSourcePreferences(settings.contentSources).notificationSources;
+        if (Object.isFrozen(settings.contentSources)) previous = { settings, sources };
+        return sources;
       };
       const sources = await loadEnabledNotificationSources();
       return runWorker({

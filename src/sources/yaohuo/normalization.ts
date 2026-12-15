@@ -152,10 +152,28 @@ export function yaohuoFallbackProfileName(value: unknown) {
   return /正在论坛|查看更多|动态|人气|留言板|我的地盘|小时前|分钟前|今天|昨天/.test(text) ? '' : text;
 }
 
+function markedTitle(content: string) {
+  const titles = /\[标题\]\s*/g;
+  const boundary = /\(阅|[\r\n\u2028\u2029]/g;
+  const nextLine = /\s*\(阅/y;
+  let failedThrough = -1;
+  while (titles.exec(content)) {
+    const start = titles.lastIndex;
+    // Later markers on a failed line share its end, unless padding skips to a new line.
+    if (start <= failedThrough) continue;
+    boundary.lastIndex = start;
+    const end = boundary.exec(content);
+    if (!end) break;
+    nextLine.lastIndex = end.index;
+    if (end[0] === '(阅' || nextLine.test(content)) return content.slice(start, end.index).trim();
+    failedThrough = end.index;
+  }
+  return '';
+}
+
 export function topicTitle(root: ReturnType<typeof parseHtml>, content: string) {
   return (
-    // Keep the title on one line and consume padding only once, even without a view count.
-    content.match(/\[标题\]\s*(?!\s)(.*?)(?:[\r\n\u2028\u2029]\s*)?\(阅/)?.[1]?.trim() ||
+    markedTitle(content) ||
     elementText(root.querySelector('title'))
       .replace(/\s*[-_|]\s*妖火(?:网|论坛)?\s*$/i, '')
       .trim()

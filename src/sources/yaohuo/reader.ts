@@ -2,7 +2,7 @@ import { fetchWithTimeout, withAbortableTimeout, type Fetcher } from '@/platform
 import { restoreYaohuoChoice } from '@/platform/storage/yaohuoPollChoice';
 import { resolveWebViewUserAgent } from '@/platform/android/resolveWebViewUserAgent';
 import { normalizeMediaReferrerPolicyHeader } from '@/domain/forum/mediaReferrer';
-import { elementText, forumNodeText, parseHtml, parsePositiveInteger } from '@/domain/forum/html';
+import { closestInPage, elementText, forumNodeText, parseHtml, parsePositiveInteger } from '@/domain/forum/html';
 import type {
   FeedResponse,
   CategoriesResponse,
@@ -276,8 +276,9 @@ export async function getYaohuoCategoriesDirect(
   const { page, root } = await fetchYaohuoDocument(YAOHUO_BBS_REFERER, yaohuoFetcher, options);
   if (new URL(page.url).pathname.toLowerCase() !== '/bbs/') throw new Error('妖火未返回浏览目录');
   const byId = new Map<string, Category>();
+  const excluded = closestInPage(root, '.listdata, .bbscontent, .recontent, blockquote');
   for (const link of root.querySelectorAll('a[href]')) {
-    if (link.closest('.listdata, .bbscontent, .recontent, blockquote')) continue;
+    if (excluded(link)) continue;
     const id = yaohuoBoardFromListLink(link.getAttribute('href') || '', page.url);
     const name = elementText(link).trim();
     if (id && name && !byId.has(id)) byId.set(id, { source: 'yaohuo', id, name });

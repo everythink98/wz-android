@@ -24,6 +24,7 @@ export interface ReaderTheme {
   lineStrong: string;
   ink: string;
   muted: string;
+  accent: string;
   primary: string;
   primaryStrong: string;
   primarySoft: string;
@@ -37,6 +38,10 @@ export interface ReaderTheme {
 }
 
 export const LINK_COLOR = '#1677FF';
+
+export function readerLinkColor(theme: ReaderTheme) {
+  return theme.dark ? theme.primary : LINK_COLOR;
+}
 
 export const readerRadii = {
   badge: 5,
@@ -63,10 +68,9 @@ export function textSizeStyle(fontSize: number, lineHeight = defaultLineHeight(f
   return { fontSize, lineHeight, includeFontPadding: false } as const;
 }
 
-export function createUiTypography(settings: Pick<ReaderStyleSettings, 'uiFontFamily' | 'uiFontScale'>) {
-  const fontFamily = fontFamilyValue(settings.uiFontFamily);
-  const size = createUiFontSizer(settings);
+export const tabularNumbers = { fontVariant: ['tabular-nums' as const] };
 
+function createTypography(fontFamily: string, size: (points: number) => number) {
   function text(color: string, points: number, lineHeight?: number) {
     const fontSize = size(points);
     return {
@@ -89,7 +93,21 @@ export function createUiTypography(settings: Pick<ReaderStyleSettings, 'uiFontFa
     return style;
   }
 
-  return { fontFamily, size, text, weightedText };
+  function numericText(color: string, points: number, lineHeight?: number, weight?: TextStyle['fontWeight']) {
+    const style =
+      weight === undefined ? text(color, points, lineHeight) : weightedText(weight, color, points, lineHeight);
+    return { ...style, ...tabularNumbers };
+  }
+
+  return { fontFamily, size, text, weightedText, numericText };
+}
+
+export function createUiTypography(settings: Pick<ReaderStyleSettings, 'uiFontFamily' | 'uiFontScale'>) {
+  return createTypography(fontFamilyValue(settings.uiFontFamily), createUiFontSizer(settings));
+}
+
+export function createReaderTypography(settings: Pick<ReadingTypography, 'fontFamily' | 'fontScale'>) {
+  return createTypography(fontFamilyValue(settings.fontFamily), createReaderFontSizer(settings));
 }
 
 export const topicListSpacing = {
@@ -133,6 +151,14 @@ export function alphaColor(hex: string, alpha: number) {
   const green = (value >> 8) & 255;
   const blue = value & 255;
   return `rgba(${red}, ${green}, ${blue}, ${alpha})`;
+}
+
+export function replyNeutralColors(theme: ReaderTheme) {
+  const base = theme.dark ? '#ffffff' : '#000000';
+  return {
+    backgroundColor: alphaColor(base, theme.dark ? 0.06 : 0.035),
+    borderColor: alphaColor(base, theme.dark ? 0.12 : 0.09)
+  };
 }
 
 type StatusBadgeTone = 'accent' | 'danger' | 'info' | 'neutral' | 'success' | 'warning';
@@ -224,6 +250,9 @@ export function sourceBadgeColorStyle(source: Source, theme: ReaderTheme): TextS
 
 export function createTheme(settings: Pick<ReaderStyleSettings, 'theme'>): ReaderTheme {
   const dark = settings.theme === 'dark';
+  const primary = dark ? '#5B9CFF' : '#1677FF';
+  const primaryStrong = dark ? '#1677FF' : '#0958D9';
+  const accent = dark ? primary : primaryStrong;
   const favorite = { light: '#facc15', dark: '#fde047' };
   if (dark) {
     return {
@@ -235,8 +264,9 @@ export function createTheme(settings: Pick<ReaderStyleSettings, 'theme'>): Reade
       lineStrong: '#43484E',
       ink: '#EDEEF0',
       muted: '#B0B4BA',
-      primary: '#5B9CFF',
-      primaryStrong: '#1677FF',
+      primary,
+      primaryStrong,
+      accent,
       primarySoft: 'rgba(22, 119, 255, 0.16)',
       mist: 'rgba(22, 119, 255, 0.16)',
       onPrimary: '#111113',
@@ -256,8 +286,9 @@ export function createTheme(settings: Pick<ReaderStyleSettings, 'theme'>): Reade
     lineStrong: '#CDCED6',
     ink: '#1C2024',
     muted: '#60646C',
-    primary: '#1677FF',
-    primaryStrong: '#0958D9',
+    primary,
+    primaryStrong,
+    accent,
     primarySoft: 'rgba(22, 119, 255, 0.10)',
     mist: 'rgba(22, 119, 255, 0.10)',
     onPrimary: '#FFFFFF',

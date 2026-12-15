@@ -14,7 +14,7 @@ import {
   type QueryKey,
   type QueryState
 } from '@tanstack/react-query';
-import { TopicMerge } from '@/domain/forum/feed';
+import { createTopicPageProjection, createUniquePageProjection } from '@/domain/forum/feed';
 import { beginDiagnosticTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { diagnosticRef, normalizeDiagnosticReason } from '@/platform/diagnostics/diagnosticPolicy';
 import type { ReaderView } from '@/domain/reader/readerRecordState';
@@ -64,28 +64,6 @@ class UserRefreshError extends Error {
     const failure = this.lanes[lane];
     return failure && failure.queryState === current ? failure : undefined;
   }
-}
-
-function mergeUserTopics(pages: UserActivityPage[]) {
-  return new TopicMerge(
-    [],
-    pages.map((page) => page.topics || [])
-  ).items;
-}
-
-function mergeUserReplies(pages: UserActivityPage[]) {
-  const sources: Partial<Record<Source, Set<string>>> = Object.create(null);
-  const replies: UserReplyActivity[] = [];
-  for (const page of pages) {
-    for (const reply of page.replies || []) {
-      const seen = (sources[reply.source] ??= new Set<string>());
-      const key = String(reply.id);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      replies.push(reply);
-    }
-  }
-  return replies;
 }
 
 export function userSourceRecoveryTarget(source: Source, error: SourceErrorInfo) {
@@ -311,8 +289,18 @@ export function useUserController({
   const replyData = repliesQuery.data;
   const topicPages = topicData?.pages;
   const replyPages = replyData?.pages;
-  const topics = useMemo(() => topicPages && mergeUserTopics(topicPages), [topicPages]);
-  const replies = useMemo(() => replyPages && mergeUserReplies(replyPages), [replyPages]);
+  const [projectTopics] = useState(() => createTopicPageProjection());
+  const [projectReplies] = useState(() =>
+    createUniquePageProjection<UserReplyActivity>((reply) => `${reply.source}:${reply.id}`)
+  );
+  const topics = useMemo(() => {
+    const result = projectTopics(topicPages?.map((page) => page.topics ?? []) ?? []);
+    return topicPages && result;
+  }, [topicPages, projectTopics]);
+  const replies = useMemo(() => {
+    const result = projectReplies(replyPages?.map((page) => page.replies ?? []) ?? []);
+    return replyPages && result;
+  }, [replyPages, projectReplies]);
   const nextTopicsCursor = topicData
     ? (nextUserActivityCursor(topicData.pages.at(-1), 'topics', topicData.pageParams) ?? null)
     : undefined;

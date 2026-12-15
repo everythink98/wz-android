@@ -57,8 +57,9 @@ function protocol(value: unknown): Protocol | null {
 
 function traceSample(body: string, status: number): Sample {
   if (body.length > BODY_LIMIT) return { result: 'invalid-response', failure: 'oversize', status };
-  const ips = body.split(/\r?\n/).filter((line) => line.startsWith('ip='));
-  const protocols = body.split(/\r?\n/).filter((line) => line.startsWith('http='));
+  const lines = body.split(/\r?\n/);
+  const ips = lines.filter((line) => line.startsWith('ip='));
+  const protocols = lines.filter((line) => line.startsWith('http='));
   const parsedAddress = ips.length === 1 ? address(ips[0].slice(3)) : null;
   const parsedProtocol = protocols.length === 1 ? protocol(protocols[0].slice(5)) : null;
   return parsedAddress && parsedProtocol
@@ -108,8 +109,9 @@ function probeScript(probeId: string | number, documentKey: string) {
         if (body.length > ${BODY_LIMIT}) {
           finish('invalid-response', { failure: 'oversize', status: response.status }); return;
         }
-        var ips = body.split(/\\r?\\n/).filter(function (line) { return line.indexOf('ip=') === 0; });
-        var protocols = body.split(/\\r?\\n/).filter(function (line) { return line.indexOf('http=') === 0; });
+        var lines = body.split(/\\r?\\n/);
+        var ips = lines.filter(function (line) { return line.indexOf('ip=') === 0; });
+        var protocols = lines.filter(function (line) { return line.indexOf('http=') === 0; });
         var ip = ips.length === 1 ? ips[0].slice(3) : '', http = protocols.length === 1 ? protocols[0].slice(5) : '';
         var validIp = /^(?:0|[1-9]\\d{0,2})(?:\\.(?:0|[1-9]\\d{0,2})){3}$/.test(ip) &&
           ip.split('.').every(function (part) { return Number(part) <= 255; });
@@ -148,30 +150,23 @@ export function startCloudflareEgressProbe({
     resolveSettled = resolve;
   });
   const elapsed = () => Math.max(0, Math.min(1_000_000_000, Date.now() - trace.startedAt));
+  const sampleFields = (prefix: 'Native' | 'WebView', sample?: Sample): DiagnosticFields =>
+    sample
+      ? ({
+          [`probe${prefix}Result`]: sample.result,
+          [`probe${prefix}Failure`]: sample.failure,
+          [`probe${prefix}DurationMs`]: sample.durationMs,
+          [`probe${prefix}Protocol`]: sample.protocol || 'unknown',
+          [`probe${prefix}AddressFamily`]: sample.family || 'unknown',
+          ...(sample.status === undefined ? {} : { [`probe${prefix}Status`]: sample.status })
+        } as DiagnosticFields)
+      : {};
   const fields = (): DiagnosticFields => {
     if (collection.phase === 'completed') return collection.fields;
     const { native, webView, cancelReason } = collection;
     return {
-      ...(native
-        ? {
-            probeNativeResult: native.result,
-            probeNativeFailure: native.failure,
-            probeNativeDurationMs: native.durationMs,
-            probeNativeProtocol: native.protocol || 'unknown',
-            probeNativeAddressFamily: native.family || 'unknown',
-            ...(native.status === undefined ? {} : { probeNativeStatus: native.status })
-          }
-        : {}),
-      ...(webView
-        ? {
-            probeWebViewResult: webView.result,
-            probeWebViewFailure: webView.failure,
-            probeWebViewDurationMs: webView.durationMs,
-            probeWebViewProtocol: webView.protocol || 'unknown',
-            probeWebViewAddressFamily: webView.family || 'unknown',
-            ...(webView.status === undefined ? {} : { probeWebViewStatus: webView.status })
-          }
-        : {}),
+      ...sampleFields('Native', native),
+      ...sampleFields('WebView', webView),
       ...(native?.result === 'success' && webView?.result === 'success'
         ? { isSameEgress: native.ip === webView.ip }
         : {}),
@@ -207,14 +202,21 @@ export function startCloudflareEgressProbe({
       }
     );
   };
-  const timer = setTimeout(() => {
+  const abortCollection = (
+    result: 'timeout' | 'canceled',
+    failure: 'deadline' | 'canceled',
+    cancelReason?: ProbeCancelReason
+  ) => {
     if (collection.phase !== 'collecting') return;
-    collection.native ||= { result: 'timeout', failure: 'deadline', durationMs: elapsed() };
-    collection.webView ||= { result: 'timeout', failure: 'deadline', durationMs: elapsed() };
+    if (cancelReason) collection.cancelReason = cancelReason;
+    const durationMs = elapsed();
+    collection.native ||= { result, failure, durationMs };
+    collection.webView ||= { result, failure, durationMs };
     controller.abort();
     cancelWebView();
     finish();
-  }, DEADLINE_MS);
+  };
+  const timer = setTimeout(() => abortCollection('timeout', 'deadline'), DEADLINE_MS);
   void Promise.resolve()
     .then(async () => {
       if (controller.signal.aborted) return { result: 'canceled', failure: 'canceled' } as Sample;
@@ -299,13 +301,7 @@ export function startCloudflareEgressProbe({
       return true;
     },
     cancel(reason?: ProbeCancelReason) {
-      if (collection.phase !== 'collecting') return;
-      collection.cancelReason = reason;
-      collection.native ||= { result: 'canceled', failure: 'canceled', durationMs: elapsed() };
-      collection.webView ||= { result: 'canceled', failure: 'canceled', durationMs: elapsed() };
-      controller.abort();
-      cancelWebView();
-      finish();
+      abortCollection('canceled', 'canceled', reason);
     }
   };
 }

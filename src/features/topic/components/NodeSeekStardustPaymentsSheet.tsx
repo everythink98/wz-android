@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FlatList, StyleSheet, Text, useWindowDimensions, View, type NativeScrollEvent } from 'react-native';
+import { FlatList, Text, useWindowDimensions, View, type NativeScrollEvent } from 'react-native';
 import { formatDateTime } from '@/domain/forum/presentation';
 import {
   summarizeNodeSeekStardustPaymentPages,
@@ -12,13 +12,7 @@ import { EmptyText, LoadingState } from '@/ui/controls/FeedbackStates';
 import { ModalSheetFrame, ModalSheetHeader } from '@/ui/controls/ModalSheetFrame';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import {
-  createUiFontSizer,
-  fontFamilyValue,
-  textSizeStyle,
-  type ReaderStyleSettings,
-  type ReaderTheme
-} from '@/ui/theme/tokens';
+import { createNodeSeekStardustPaymentsSheetStyles } from '../postStyles';
 
 export type StardustPaymentSheetStart =
   | { kind: 'page'; page: NodeSeekStardustPaymentPage }
@@ -45,36 +39,6 @@ export function formatStardustPaymentSummary({
   return parts.join(' · ');
 }
 
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const fontSize = createUiFontSizer(settings);
-  const fontFamily = fontFamilyValue(settings.uiFontFamily);
-  return StyleSheet.create({
-    list: { flexShrink: 1 },
-    row: {
-      flexDirection: 'row',
-      alignItems: 'flex-start',
-      gap: 8,
-      paddingVertical: 12,
-      borderTopColor: theme.line,
-      borderTopWidth: StyleSheet.hairlineWidth
-    },
-    payer: { flex: 1, minWidth: 0, gap: 4 },
-    text: { color: theme.ink, fontFamily, ...textSizeStyle(fontSize(14), fontSize(20)) },
-    meta: { color: theme.muted, fontFamily, ...textSizeStyle(fontSize(12), fontSize(17)) },
-    total: { color: theme.ink, fontFamily, ...textSizeStyle(fontSize(13), fontSize(19)), paddingBottom: 10 },
-    amount: {
-      color: theme.ink,
-      fontFamily,
-      ...textSizeStyle(fontSize(14), fontSize(20)),
-      fontVariant: ['tabular-nums'],
-      flexShrink: 1,
-      maxWidth: '50%',
-      textAlign: 'right'
-    },
-    footer: { paddingVertical: 10, alignItems: 'center', gap: 8 }
-  });
-}
-
 export function NodeSeekStardustPaymentsSheet({
   start,
   readPage,
@@ -84,7 +48,7 @@ export function NodeSeekStardustPaymentsSheet({
   readPage: (beforeId: number | undefined, signal: AbortSignal) => Promise<NodeSeekStardustPaymentPage>;
   onClose: () => void;
 }) {
-  const { styles } = useReaderThemeStyles(createStyles);
+  const { styles } = useReaderThemeStyles(createNodeSeekStardustPaymentsSheetStyles);
   const { height } = useWindowDimensions();
   const [snapshot, setSnapshot] = useState<PaymentList>(() => ({
     phase: 'ready',

@@ -1,13 +1,14 @@
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook, waitFor } from '@testing-library/react-native';
+import { actResolveAndWait } from '../../helpers/actAndWait';
 import { focusManager, onlineManager } from '@tanstack/react-query';
 import { createQueryTestWrapper } from '../QueryTestWrapper';
 import type { SessionSite } from '@/domain/session/siteSessionState';
-import { createSiteSessionStates } from '@/domain/session/siteSessionState';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { createAppQueryClient } from '@/platform/query/serverState';
 import { useAccountOverview, type AccountOverviewGateway } from '@/features/more/useAccountOverview';
-import { authenticatedReadPlan, projectTestAccountSessions } from '../../helpers/accountSessions';
+import { authenticatedReadPlan, createTestSiteSessionViewModel } from '../../helpers/accountSessions';
+import { expectCalledOnce } from '../checks';
 
 const clients: ReturnType<typeof createAppQueryClient>[] = [];
 afterEach(() => {
@@ -21,11 +22,7 @@ function profile(source: SessionSite, id: string) {
 }
 
 function session(site: SessionSite, id = '42') {
-  return projectTestAccountSessions(
-    createSiteSessionStates({
-      [site]: { site, status: 'logged-in', cookieSummary: [], isVerifying: false, currentUser: profile(site, id) }
-    })
-  )[site];
+  return createTestSiteSessionViewModel(site, { status: 'logged-in', currentUser: profile(site, id) });
 }
 
 function setup() {
@@ -91,8 +88,7 @@ describe('Account center cached reads', () => {
     expect(hook.result.current.overview).toMatchObject({ coin: 5 });
     expect(hook.result.current.profile).toMatchObject({ source: 'nodeseek', id: '42' });
     expect(getUserDetails.mock.calls.map(([request]) => request.source)).toEqual(['linuxdo']);
-    expect(getOverview).toHaveBeenCalledTimes(1);
-    expect(getBoard).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ getOverview, getBoard });
     await act(async () => hook.result.current.refresh());
     await waitFor(() => expect(hook.result.current.overview).toMatchObject({ coin: 8 }));
     expect(getUserDetails).toHaveBeenCalledTimes(1);
@@ -113,23 +109,16 @@ describe('Account center cached reads', () => {
     const pending = Promise.withResolvers<Awaited<ReturnType<AccountOverviewGateway['getNodeSeekAttendanceBoard']>>>();
     getBoard.mockReturnValueOnce(pending.promise);
     let retries: Promise<void>[] = [];
-    try {
-      await act(async () => {
-        retries = [hook.result.current.retryAttendance(), hook.result.current.retryAttendance()];
-      });
-      expect(getBoard).toHaveBeenCalledTimes(2);
-      expect(getOverview).toHaveBeenCalledTimes(1);
-      expect(getUserDetails).toHaveBeenCalledTimes(initialProfileReads);
-      const board = { source: 'nodeseek', userId: '42', list: [], record: null, order: null, total: 0 } as const;
-      await act(async () => {
-        pending.resolve({ ...board, list: [] });
-        await Promise.all(retries);
-      });
-      await waitFor(() => expect(hook.result.current.board).toMatchObject({ userId: '42', record: null }));
-      expect(hook.result.current.boardError).toBeNull();
-    } finally {
-      await hook.unmount();
-    }
+    await act(async () => {
+      retries = [hook.result.current.retryAttendance(), hook.result.current.retryAttendance()];
+    });
+    expect(getBoard).toHaveBeenCalledTimes(2);
+    expect(getOverview).toHaveBeenCalledTimes(1);
+    expect(getUserDetails).toHaveBeenCalledTimes(initialProfileReads);
+    const board = { source: 'nodeseek', userId: '42', list: [], record: null, order: null, total: 0 } as const;
+    await actResolveAndWait(pending, () => Promise.all(retries), { ...board, list: [] });
+    await waitFor(() => expect(hook.result.current.board).toMatchObject({ userId: '42', record: null }));
+    expect(hook.result.current.boardError).toBeNull();
   });
 
   it('retains private data after a long unmounted visit and honors explicit write invalidation', async () => {
@@ -146,8 +135,7 @@ describe('Account center cached reads', () => {
     const next = await render();
     expect(next.result.current.overview).toMatchObject({ coin: 5 });
     expect(getUserDetails).not.toHaveBeenCalled();
-    expect(getOverview).toHaveBeenCalledTimes(1);
-    expect(getBoard).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ getOverview, getBoard });
     await act(async () => client.invalidateQueries({ queryKey: ['forum', 'nodeseek', 'account-data', 'overview'] }));
     await waitFor(() => expect(next.result.current.overview).toMatchObject({ coin: 8 }));
     expect(getBoard).toHaveBeenCalledTimes(1);

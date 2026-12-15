@@ -2,17 +2,9 @@ import { expect, it, vi } from 'vitest';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { readComposerMode, readRecentYaohuoEmoji, rememberYaohuoEmoji, saveComposerMode } from './composerPreferences';
 
-vi.mock('@react-native-async-storage/async-storage', () => {
-  const values = new Map<string, string>();
-  return {
-    default: {
-      getItem: vi.fn(async (key: string) => values.get(key) ?? null),
-      setItem: vi.fn(async (key: string, value: string) => {
-        values.set(key, value);
-      })
-    }
-  };
-});
+vi.mock('@react-native-async-storage/async-storage', async () =>
+  (await import('../../../tests/helpers/storageMocks')).memoryAsyncStorage()
+);
 
 const emoji = (name: string) => ({ label: name, urls: [`https://img.example/${name}.png`] });
 

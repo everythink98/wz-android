@@ -429,4 +429,19 @@ class NetworkProxyProfileTest {
       }
     }
   }
+
+  @Test fun singlePassProxyRequestParsingEnforcesHeaderAndNonCanonicalIpv4Rules() {
+    val ok = parseLocalProxyRequest("GET http://linux.do/t/1 HTTP/1.1\r\nHost: linux.do\r\nContent-Length: 12\r\n\r\n")
+    assertEquals(12L, ok.contentLength)
+    assertEquals(ProxyTarget("linux.do", 80), ok.target)
+    org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+      parseLocalProxyRequest("GET http://linux.do/ HTTP/1.1\r\nHost: linux.do\r\nTransfer-Encoding: chunked\r\n\r\n")
+    }
+    org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+      parseLocalProxyRequest("GET http://linux.do/ HTTP/1.1\r\nHost: linux.do\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n")
+    }
+    org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+      parseLocalProxyRequest("CONNECT 0x7f.1:443 HTTP/1.1\r\nHost: 0x7f.1:443\r\n\r\n")
+    }
+  }
 }

@@ -1,79 +1,49 @@
 import type { FeedSource, SourceErrorInfo, SourceErrorKind, SourceErrors } from '@/domain/forum/models';
 import { isCanceledRequest } from '@/platform/network/errors';
 
-function unknownErrorMessage(error: unknown) {
-  return error && typeof error === 'object' && 'message' in error && typeof error.message === 'string'
-    ? error.message
-    : String(error || '读取失败');
-}
+const KNOWN_ERROR_KINDS = new Set<SourceErrorKind>([
+  'login-required',
+  'login-expired',
+  'verification-required',
+  'permission-denied',
+  'ordinary'
+]);
 
-function errorProperty(error: unknown, key: 'reason' | 'source' | 'status' | 'statusCode') {
-  return error && typeof error === 'object' ? (error as Record<string, unknown>)[key] : undefined;
-}
-
-function errorFlag(error: unknown, key: 'loginRequired' | 'verificationRequired') {
-  return Boolean(error && typeof error === 'object' && (error as Record<string, unknown>)[key]);
-}
+const errorField = (error: unknown, key: string) =>
+  error && typeof error === 'object' ? (error as Record<string, unknown>)[key] : undefined;
 
 export function errorRequiresAccountRecheck(error: unknown) {
-  return errorProperty(error, 'reason') === 'account-recheck-required';
-}
-
-function errorStatus(error: unknown) {
-  const status = errorProperty(error, 'status') ?? errorProperty(error, 'statusCode');
-  return typeof status === 'number' ? status : Number(status) || 0;
+  return errorField(error, 'reason') === 'account-recheck-required';
 }
 
 function classifiedKind(error: unknown): SourceErrorKind {
-  if (error && typeof error === 'object' && 'kind' in error) {
-    const kind = (error as { kind?: unknown }).kind;
-    if (
-      kind === 'login-required' ||
-      kind === 'login-expired' ||
-      kind === 'verification-required' ||
-      kind === 'permission-denied' ||
-      kind === 'ordinary'
-    ) {
-      return kind;
-    }
-  }
-  const reason = errorProperty(error, 'reason');
-  if (errorFlag(error, 'verificationRequired') || reason === 'cloudflare' || reason === 'verification') {
+  const kind = errorField(error, 'kind');
+  if (typeof kind === 'string' && KNOWN_ERROR_KINDS.has(kind as SourceErrorKind)) return kind as SourceErrorKind;
+  const reason = errorField(error, 'reason');
+  if (errorField(error, 'verificationRequired') || reason === 'cloudflare' || reason === 'verification')
     return 'verification-required';
-  }
-  if (errorFlag(error, 'loginRequired')) {
-    return reason === 'expired' ? 'login-expired' : 'login-required';
-  }
-  if (errorStatus(error) === 401) {
-    return 'login-expired';
-  }
-  if (errorStatus(error) === 403) {
-    return 'permission-denied';
-  }
+  if (errorField(error, 'loginRequired')) return reason === 'expired' ? 'login-expired' : 'login-required';
+  const rawStatus = errorField(error, 'status') ?? errorField(error, 'statusCode');
+  const status = typeof rawStatus === 'number' ? rawStatus : Number(rawStatus) || 0;
+  if (status === 401) return 'login-expired';
+  if (status === 403) return 'permission-denied';
   return 'ordinary';
 }
 
 export function sourceErrorFromUnknown(source: FeedSource, error: unknown): SourceErrorInfo {
-  const message = unknownErrorMessage(error);
-  const reason = errorProperty(error, 'reason');
-  const errorSource = errorProperty(error, 'source');
+  const rawMessage = errorField(error, 'message');
+  const message = typeof rawMessage === 'string' ? rawMessage : String(error || '读取失败');
+  const reason = errorField(error, 'reason');
   const kind = classifiedKind(error);
-  if (source === 'nodeseek' && errorSource === 'nodeseek' && reason === 'cloudflare') {
-    return {
-      message,
-      kind,
-      reason: 'cloudflare',
-      verificationRequired: true
-    };
+  if (source === 'nodeseek' && errorField(error, 'source') === 'nodeseek' && reason === 'cloudflare') {
+    return { message, kind, reason: 'cloudflare', verificationRequired: true };
   }
   return {
     message,
     kind,
     ...(typeof reason === 'string' ? { reason } : {}),
-    ...(errorFlag(error, 'loginRequired') ? { loginRequired: true } : {}),
-    ...(Boolean(error && typeof error === 'object' && (error as { retryable?: unknown }).retryable)
-      ? { retryable: true }
-      : {}),
+    ...(errorField(error, 'loginRequired') ? { loginRequired: true } : {}),
+    ...(errorField(error, 'retryable') ? { retryable: true } : {}),
     ...(kind === 'verification-required' ? { verificationRequired: true } : {})
   };
 }
@@ -88,28 +58,17 @@ export function sourceReadRecoveryOutcome(
   source: FeedSource,
   error: unknown
 ): 'failed' | 'verification-required' | 'stale' {
-  if (isCanceledRequest(error)) {
-    return 'stale';
-  }
+  if (isCanceledRequest(error)) return 'stale';
   return sourceErrorFromUnknown(source, error).kind === 'verification-required' ? 'verification-required' : 'failed';
 }
 
-function sourceErrorMessage(error?: SourceErrorInfo) {
-  return error?.message || '';
-}
-
-function sourceErrorRequiresVerification(error?: SourceErrorInfo) {
-  return error?.kind === 'verification-required';
-}
-
 export function yaohuoErrorRequiresLoginPanel(error?: SourceErrorInfo) {
-  const kind = error?.kind;
-  return kind === 'login-required' || kind === 'login-expired';
+  return error?.kind === 'login-required' || error?.kind === 'login-expired';
 }
 
 export function formatSourceErrorMessages(errors: SourceErrors, sourceLabel: (source: FeedSource) => string) {
   return Object.entries(errors)
-    .map(([sourceName, error]) => `${sourceLabel(sourceName as FeedSource)}：${sourceErrorMessage(error)}`)
+    .map(([sourceName, error]) => `${sourceLabel(sourceName as FeedSource)}：${error?.message || ''}`)
     .join('；');
 }
 
@@ -118,7 +77,7 @@ export function linuxDoVerificationNavigationMessage(
   errors: SourceErrors,
   fallback = 'linux.do 需要完成 Cloudflare 验证'
 ) {
-  return (source === 'all' || source === 'linuxdo') && sourceErrorRequiresVerification(errors.linuxdo)
-    ? sourceErrorMessage(errors.linuxdo) || fallback
+  return (source === 'all' || source === 'linuxdo') && errors.linuxdo?.kind === 'verification-required'
+    ? errors.linuxdo.message || fallback
     : '';
 }

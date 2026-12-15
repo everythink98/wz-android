@@ -28,7 +28,7 @@ import {
 import { createNativeStackNavigator, type NativeStackScreenProps } from '@react-navigation/native-stack';
 import { InnerScreen, ScreenContext } from 'react-native-screens';
 import DelayedFreeze from 'react-native-screens/src/components/helpers/DelayedFreeze';
-import { TabBarIcon, TabBarLabel, TabBarItemContent, tabNavItems } from '@/ui/navigation/NavBar';
+import { TabBarItemContent, tabNavItems } from '@/ui/navigation/NavBar';
 import { IconButton } from '@/ui/controls/ButtonControls';
 import { goBackFromFocusedRoute } from '@/ui/navigation/appRouteActions';
 import { NavigationBackdropProvider, NavigationBackdropTarget, NavigationGlass } from '@/ui/navigation/NavigationGlass';
@@ -98,11 +98,7 @@ function QuietTabBarButton(
       onLongPress={props.onLongPress}
       onPress={props.onPress}
     >
-      {Platform.OS === 'android' ? (
-        <TabBarItemContent focused={props['aria-selected'] === true} item={props.item} showBadge={props.showBadge} />
-      ) : (
-        props.children
-      )}
+      <TabBarItemContent focused={props['aria-selected'] === true} item={props.item} showBadge={props.showBadge} />
     </Pressable>
   );
 }
@@ -148,10 +144,7 @@ function MainTabsHost({
             headerTitleStyle: styles.headerTitle,
             headerTitleAllowFontScaling: true,
             tabBarLabelPosition: 'below-icon',
-            tabBarLabel:
-              Platform.OS === 'android'
-                ? undefined
-                : ({ focused }) => <TabBarLabel focused={focused} label={item.label} />,
+            tabBarLabel: undefined,
             tabBarStyle: [styles.nav, styles.navOverlay],
             tabBarBackground: () => (
               <View style={StyleSheet.absoluteFill} onLayout={onBottomTabBarLayout}>
@@ -167,12 +160,7 @@ function MainTabsHost({
                 : item.value === 'notifications' && (moreBadgeState === 'messages' || moreBadgeState === 'both')
                   ? '消息，有新消息'
                   : item.label,
-            tabBarIcon:
-              Platform.OS === 'android'
-                ? undefined
-                : ({ focused }: { focused: boolean }) => (
-                    <TabBarIcon focused={focused} icon={item.icon} showBadge={showBadge} />
-                  )
+            tabBarIcon: undefined
           };
         }}
       >

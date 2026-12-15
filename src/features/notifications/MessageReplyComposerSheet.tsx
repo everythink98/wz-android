@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ComponentRef, type Ref } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { Text, View } from 'react-native';
 import type { ForumNotification, NotificationDetail } from '@/domain/notifications/models';
 import type { DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
 import { YaohuoReplyComposer } from '@/ui/composer/YaohuoReplyComposer';
@@ -10,7 +10,6 @@ import { ComposerBottomSheet } from '@/ui/sheets/ComposerBottomSheet';
 import type { ComposerDismissal } from '@/ui/sheets/composerDismissal';
 import { type ComposerCloseRequest, useComposerDismissal } from '@/ui/sheets/useComposerDismissal';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { readerRadii, type ReaderStyleSettings, type ReaderTheme } from '@/ui/theme/tokens';
 import { StructuredReplyComposer, type StructuredReplyComposerHandle } from '@/ui/composer/StructuredReplyComposer';
 import type {
   ComposerPresentation,
@@ -20,23 +19,7 @@ import type {
 } from '@/domain/forum/structuredComposer';
 import type { LinuxDoComposerServices } from '@/ui/composer/useComposerHostActionBridge';
 import type { UploadProgressEvent } from '@/platform/network/request';
-
-function createStyles(theme: ReaderTheme, _settings: ReaderStyleSettings) {
-  return StyleSheet.create({
-    background: {
-      backgroundColor: theme.surface,
-      borderTopLeftRadius: readerRadii.sheet,
-      borderTopRightRadius: readerRadii.sheet
-    },
-    container: { zIndex: 30, elevation: 30 },
-    content: { alignItems: 'stretch', paddingHorizontal: 0, paddingTop: 0 },
-    chatEditor: { padding: 16, gap: 12 },
-    chatInput: { minHeight: 96, textAlignVertical: 'top' },
-    chatActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 8 },
-    chatError: { color: theme.danger },
-    chatStatus: { color: theme.muted }
-  });
-}
+import { createMessageReplyComposerSheetStyles } from './styles';
 
 function ChatReplyEditor({
   busy,
@@ -59,7 +42,7 @@ function ChatReplyEditor({
   onClose: () => void;
   onSubmit: () => unknown;
 }) {
-  const { styles } = useReaderThemeStyles(createStyles);
+  const { styles } = useReaderThemeStyles(createMessageReplyComposerSheetStyles);
   const input = useRef<ComponentRef<typeof AppTextInput>>(null);
   const editable = !busy && !disabledReason;
   const canSubmit = editable && Boolean(content.trim());
@@ -163,7 +146,7 @@ export function MessageReplyComposerSheet({
   dismissal: ComposerDismissal;
   routeActive: boolean;
 }) {
-  const { styles, theme } = useReaderThemeStyles(createStyles);
+  const { styles, theme } = useReaderThemeStyles(createMessageReplyComposerSheetStyles);
   const structured = format === 'markdown' && (source === 'linuxdo' || source === 'nodeseek');
   const structuredRef = useRef<StructuredReplyComposerHandle>(null);
   const openingKey = JSON.stringify([source, conversationId, format]);

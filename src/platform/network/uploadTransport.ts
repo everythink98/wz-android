@@ -5,13 +5,9 @@ import {
   RequestCanceledError,
   RequestTimeoutError,
   UPLOAD_SINGLE_SHOT_HEADER,
-  uploadTransportFromInit,
-  withUploadTransport,
   type UploadProgressEvent,
   type UploadTransportOptions
 } from './request';
-
-export { UPLOAD_SINGLE_SHOT_HEADER, uploadTransportFromInit, withUploadTransport, type UploadProgressEvent };
 
 const XHR_HEADERS_RECEIVED = 2;
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);

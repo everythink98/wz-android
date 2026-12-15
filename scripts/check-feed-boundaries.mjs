@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { androidGestureCommands, prepareDeviceEvidence } from './agent-device-runtime.mjs';
+import { adbForSerial, assertSettledFeedSourcePage } from './feed-gesture-helpers.mjs';
 
 const serial = process.env.ANDROID_SERIAL;
 const evidence = process.argv[2];
@@ -14,6 +14,7 @@ const railSource = process.argv[4];
 assert(!railSource || (mode === 'rail' && railSources.includes(railSource)), 'Select a supported rail source.');
 assert(serial && evidence, 'Set ANDROID_SERIAL and pass an ignored evidence directory.');
 prepareDeviceEvidence(evidence);
+const adb = adbForSerial(serial);
 const { run: device, snapshot } = androidGestureCommands(serial);
 const initial = snapshot();
 const tabs = initial.filter((n) => n.identifier?.startsWith('feed-source-')).sort((a, b) => a.rect.x - b.rect.x);
@@ -28,11 +29,7 @@ const pan = (x, y, dx, dy, ms = 800, ...extra) => device('gesture', 'pan', ...[x
 const results = [];
 async function check(name, expected) {
   await setTimeout(1000);
-  const nodes = snapshot();
-  const selected = nodes.find((n) => n.identifier?.startsWith('feed-source-') && n.label?.includes('已选择'));
-  assert.equal(selected?.identifier, expected, `${name}: selected source`);
-  const rect = nodes.find((n) => n.identifier === expected.replace('feed-source-', 'feed-secondary-'))?.rect;
-  assert(rect?.x === 0 && rect.width === rail.width, `${name}: full page and secondary rail`);
+  const rect = assertSettledFeedSourcePage(snapshot(), expected, rail.width, name);
   results.push({ name, source: expected, rect });
   writeFileSync(path.join(evidence, 'results.json'), JSON.stringify(results, null, 2));
   console.log(`PASS ${name}`);
@@ -137,14 +134,7 @@ if (mode === 'all') {
         [direction, tab.identifier, 'short-return-to-boundary']
       ]) {
         const x = px(dragDirection > 0 ? 0.2 : 0.8);
-        execFileSync('adb', [
-          '-s',
-          serial,
-          'shell',
-          'input',
-          'swipe',
-          ...[x, py(0.5), x + dragDirection * px(0.2), py(0.5), 120].map(String)
-        ]);
+        adb('shell', 'input', 'swipe', ...[x, py(0.5), x + dragDirection * px(0.2), py(0.5), 120].map(String));
         await check(`${name}-${direction}-${duration}`, expected);
       }
     }
@@ -200,13 +190,11 @@ assert(
   'Single-finger scrolling must actually move content after two-finger input.'
 );
 const target = tabs[0];
-execFileSync('adb', [
-  '-s',
-  serial,
+adb(
   'shell',
   `input swipe ${px(0.7)} ${py(0.8)} ${px(0.7)} ${py(0.2)} 120; ` +
     `input tap ${Math.round(target.rect.x + target.rect.width / 2)} ${Math.round(target.rect.y + target.rect.height / 2)}`
-]);
+);
 await check('fling-then-distant-tab', target.identifier);
 assert(
   snapshot().some((n) => n.label === '发帖'),

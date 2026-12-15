@@ -1,19 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { createSiteSessionViewModel, createSiteSessionStates } from '@/domain/session/siteSessionState';
+import { createTestSiteSessionViewModel } from '../../../../tests/helpers/accountSessions';
 import type { TopicDetail } from '@/domain/forum/models';
 import { prepareForumContentHtml } from '@/domain/forum/topicContentSplit';
 import { decideTopicAction, topicActionDecisionMessage } from './topicActionDecision';
+import { testForumUser } from '../../../../tests/helpers/topicFixtures';
 
 const topic = { source: 'linuxdo', id: '42', canCreatePost: true } as TopicDetail;
-const loggedIn = createSiteSessionViewModel({
-  ...createSiteSessionStates().linuxdo,
+const loggedIn = createTestSiteSessionViewModel('linuxdo', {
   status: 'logged-in',
-  currentUser: {
-    source: 'linuxdo',
-    id: '7',
-    username: 'alice',
-    url: 'https://linux.do/u/alice'
-  }
+  currentUser: testForumUser('linuxdo', '7', 'alice')
 });
 
 describe('topic action decision', () => {
@@ -65,15 +60,9 @@ describe('topic action decision', () => {
   });
 
   it('blocks non-admin reply edits on locked NodeSeek topics while preserving reactions and collection (#23)', () => {
-    const nsLoggedIn = createSiteSessionViewModel({
-      ...createSiteSessionStates().nodeseek,
+    const nsLoggedIn = createTestSiteSessionViewModel('nodeseek', {
       status: 'logged-in',
-      currentUser: {
-        source: 'nodeseek',
-        id: '42',
-        username: 'alice',
-        url: 'https://www.nodeseek.com/space/42'
-      }
+      currentUser: testForumUser('nodeseek', '42', 'alice')
     });
     const lockedNs: TopicDetail = {
       source: 'nodeseek',
@@ -106,7 +95,7 @@ describe('topic action decision', () => {
   });
   it.each([
     ['unsupported', { topic: { ...topic, source: 'v2ex' } }],
-    ['login-required', { account: createSiteSessionViewModel(createSiteSessionStates().linuxdo) }],
+    ['login-required', { account: createTestSiteSessionViewModel('linuxdo') }],
     ['identity-unavailable', { account: { ...loggedIn, canWrite: false, identityTrust: 'unknown' } }],
     ['object-forbidden', { account: loggedIn, objectAllowed: false }],
     ['missing-target', { account: loggedIn, targetPresent: false }],

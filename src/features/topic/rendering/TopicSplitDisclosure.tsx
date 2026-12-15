@@ -1,5 +1,6 @@
 import { createContext, type ReactNode, useCallback, use, useMemo, useState, useSyncExternalStore } from 'react';
 import type { CompiledForumContentRow, ForumContentAncestorFrame } from '@/domain/forum/topicContentSplit';
+import { createListenerSet } from '@/domain/shared/listenerSet';
 import {
   createTerminalReportPresentation,
   type TerminalDocument,
@@ -42,19 +43,14 @@ type TopicSplitDisclosureState = {
 
 function createGalleryPosition() {
   let index = 0;
-  const listeners = new Set<() => void>();
+  const listeners = createListenerSet();
   return {
     getSnapshot: () => index,
-    subscribe: (listener: () => void) => {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    },
+    subscribe: listeners.subscribe,
     select: (next: number) => {
       if (index === next) return;
       index = next;
-      listeners.forEach((listener) => listener());
+      listeners.notify();
     }
   };
 }

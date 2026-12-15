@@ -3,6 +3,7 @@ import { focusManager } from '@tanstack/react-query';
 import * as DocumentPicker from 'expo-document-picker';
 import { withPickedAttachmentCopies } from './pickedAttachmentCopies';
 import { RequestCanceledError } from '@/platform/network/request';
+import { expectNoCalls } from '../../../tests/unit/checks';
 
 const fsMock = vi.hoisted(() => ({
   files: new Set<string>(),
@@ -10,32 +11,28 @@ const fsMock = vi.hoisted(() => ({
 }));
 
 vi.mock('expo-document-picker', () => ({ getDocumentAsync: vi.fn() }));
-vi.mock('expo-file-system', () => ({
-  Paths: { cache: 'file:///cache' },
-  Directory: class {
-    readonly uri: string;
-    constructor(...parts: (string | { uri: string })[]) {
-      const joined = parts
-        .map((part, index) => {
-          const text = typeof part === 'string' ? part : part.uri;
-          return index === 0 ? text.replace(/\/+$/, '') : text.replace(/^\/+|\/+$/g, '');
-        })
-        .filter(Boolean)
-        .join('/');
-      this.uri = `${joined}/`;
+vi.mock('expo-file-system', async () => {
+  const { joinVirtualFileUri } = await import('../../../tests/helpers/expoFileSystemMock');
+  return {
+    Paths: { cache: 'file:///cache' },
+    Directory: class {
+      readonly uri: string;
+      constructor(...parts: (string | { uri: string })[]) {
+        this.uri = `${joinVirtualFileUri(parts)}/`;
+      }
+    },
+    File: class {
+      constructor(readonly uri: string) {}
+      get exists() {
+        return fsMock.files.has(this.uri);
+      }
+      delete() {
+        fsMock.delete(this.uri);
+        fsMock.files.delete(this.uri);
+      }
     }
-  },
-  File: class {
-    constructor(readonly uri: string) {}
-    get exists() {
-      return fsMock.files.has(this.uri);
-    }
-    delete() {
-      fsMock.delete(this.uri);
-      fsMock.files.delete(this.uri);
-    }
-  }
-}));
+  };
+});
 
 const copiedAsset: DocumentPicker.DocumentPickerAsset = {
   uri: 'file:///cache/DocumentPicker/12345678-1234-1234-1234-123456789abc.jpg',
@@ -96,9 +93,7 @@ describe('withPickedAttachmentCopies', () => {
     await expect(
       withPickedAttachmentCopies({ type: 'image/*', maxBytes: 1024, signal: controller.signal }, consume)
     ).rejects.toBeInstanceOf(RequestCanceledError);
-    expect(pick).not.toHaveBeenCalled();
-    expect(consume).not.toHaveBeenCalled();
-    expect(fsMock.delete).not.toHaveBeenCalled();
+    expectNoCalls({ pick, consume, delete: fsMock.delete });
     expect(vi.getTimerCount()).toBe(0);
   });
 

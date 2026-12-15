@@ -5,7 +5,8 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { beforeEach, afterEach, describe, expect, it, jest } from '@jest/globals';
 import * as DocumentPicker from 'expo-document-picker';
 import { cleanup, within } from '@testing-library/react-native';
-import { act, fireEvent, render, waitFor } from '../render';
+import { actAndWait } from '../../helpers/actAndWait';
+import { pressLabels, pressTexts, act, fireEvent, render, waitFor } from '../render';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { appQueryClient } from '@/platform/query/serverState';
 import { prepareRequestToSend } from '@/platform/network/request';
@@ -24,11 +25,17 @@ import { replyImageMarkupForSource } from '@/sources/imageUpload';
 import { MAX_COMPOSER_MARKDOWN_LENGTH, type ComposerSnapshot } from '@/domain/forum/structuredComposer';
 import { nonEmptyRichSnapshot } from './replySnapshot';
 
-jest.mock('react-native-reanimated', () => ({
-  ...jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated'),
-  __esModule: true,
-  useAnimatedReaction: () => {}
-}));
+jest.mock('react-native-reanimated', () => {
+  const actual = jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated');
+  return {
+    ...actual,
+    __esModule: true,
+    useAnimatedReaction: () => {},
+    // Shorten the 220ms sheet transition while keeping real Reanimated animation/cancellation semantics and close-window headroom under parallel load.
+    withTiming: (toValue: number, config?: Record<string, unknown>, callback?: (finished?: boolean) => void) =>
+      actual.withTiming(toValue, { ...config, duration: 24 }, callback)
+  };
+});
 // This owner tests the production submission wiring, not native sheet geometry.
 jest.mock('@/ui/hooks/useKeyboardHandoff', () => {
   const settled = async () => undefined;
@@ -242,8 +249,7 @@ describe('composer submission through the production controller and sheet', () =
     const view = await render(<TopicSubmissionFixture source={source} entry={entry} transport={transport} />, {
       wrapper: QueryTestWrapper
     });
-    await fireEvent.press(view.getByText('填入测试草稿'));
-    await fireEvent.press(view.getByText('打开测试回复'));
+    await pressTexts(view, '填入测试草稿', '打开测试回复');
     await ready(view);
     return { view, transport };
   }
@@ -643,22 +649,28 @@ describe('composer submission through the production controller and sheet', () =
     const { view, transport } = await open();
     const documentEpoch = composerHostMessages(view).findLast((message) => message.type === 'INIT')!.payload
       .documentEpoch;
-    await submit(view);
-    await waitFor(() => expect(composerProofState(view).visible).toBe(false));
-    await bridge(view, 'SNAPSHOT', {
-      documentEpoch,
-      snapshot: nonEmptyRichSnapshot(2, COMPOSER_DRAFT)
-    });
-    expect(composerProofState(view).content).toBe('');
-    await bridge(view, 'READY', { revision: 0 });
-    await fireEvent.press(view.getByText('打开测试回复'));
-    await bridge(view, 'SNAPSHOT', {
-      documentEpoch,
-      snapshot: nonEmptyRichSnapshot(3, COMPOSER_DRAFT)
-    });
-    expect(composerProofState(view).content).toBe('');
-    expect(transport.requests).toHaveLength(1);
-    await waitForEditorFocus(view);
+    // Deliver both late snapshots to the same WebView before the closing animation can unmount it.
+    jest.useFakeTimers();
+    try {
+      await submit(view);
+      await waitFor(() => expect(composerProofState(view).visible).toBe(false));
+      await bridge(view, 'SNAPSHOT', {
+        documentEpoch,
+        snapshot: nonEmptyRichSnapshot(2, COMPOSER_DRAFT)
+      });
+      expect(composerProofState(view).content).toBe('');
+      await bridge(view, 'READY', { revision: 0 });
+      await fireEvent.press(view.getByText('打开测试回复'));
+      await bridge(view, 'SNAPSHOT', {
+        documentEpoch,
+        snapshot: nonEmptyRichSnapshot(3, COMPOSER_DRAFT)
+      });
+      expect(composerProofState(view).content).toBe('');
+      expect(transport.requests).toHaveLength(1);
+      await waitForEditorFocus(view);
+    } finally {
+      jest.useRealTimers();
+    }
   });
   it('rejects an expired snapshot without sending and accepts a fresh retry', async () => {
     const { view, transport } = await open();
@@ -676,14 +688,14 @@ describe('composer submission through the production controller and sheet', () =
     await submit(view, COMPOSER_DRAFT, '收起回复');
     await waitFor(() => expect(composerProofState(view).visible).toBe(false));
     expect(composerProofState(view).content).toBe(COMPOSER_DRAFT);
+    await waitForSheetUnmount(view);
     await fireEvent.press(view.getByText('打开测试回复'));
-    await waitForEditorFocus(view);
+    await ready(view);
     expect(composerProofState(view).content).toBe(COMPOSER_DRAFT);
     expect(transport.requests).toHaveLength(0);
     const postMessage = view.getByTestId('structured-composer-webview', { includeHiddenElements: true }).props
       .postMessageMock;
-    await fireEvent.press(view.getByLabelText('全屏'));
-    await fireEvent.press(view.getByLabelText('源码'));
+    await pressLabels(view, '全屏', '源码');
     await bridge(view, 'STATE_CHANGED', { revision: 1, mode: 'source', isEmpty: false, canUndo: true, canRedo: false });
     await fireEvent.press(view.getByLabelText('退出全屏'));
     expect(view.getByTestId('structured-composer-webview', { includeHiddenElements: true }).props.postMessageMock).toBe(
@@ -812,9 +824,16 @@ describe('composer submission through the production controller and sheet', () =
   );
   it('retains the draft on snapshot timeout and ignores the late timed-out response', async () => {
     const { view, transport } = await open();
-    await fireEvent.press(view.getByLabelText('发送回复'));
-    const request = composerHostMessages(view).findLast((message) => message.type === 'REQUEST_SNAPSHOT');
-    await waitFor(() => expect(view.getByText('无法取得最新正文，草稿已保留')).toBeTruthy(), { timeout: 2500 });
+    jest.useFakeTimers();
+    let request: ReturnType<typeof composerHostMessages>[number] | undefined;
+    try {
+      await fireEvent.press(view.getByLabelText('发送回复'));
+      request = composerHostMessages(view).findLast((message) => message.type === 'REQUEST_SNAPSHOT');
+      await actAndWait(() => jest.advanceTimersByTimeAsync(1500));
+    } finally {
+      jest.useRealTimers();
+    }
+    expect(view.getByText('无法取得最新正文，草稿已保留')).toBeTruthy();
     await bridge(
       view,
       'SNAPSHOT',
@@ -964,8 +983,7 @@ describe('composer submission through the production controller and sheet', () =
     await submit(view);
     await waitFor(() => expect(transport.requests).toHaveLength(1));
     await view.rerender(<TopicSubmissionFixture transport={transport} topicId="43" />);
-    await fireEvent.press(view.getByText('填入测试草稿'));
-    await fireEvent.press(view.getByText('打开测试回复'));
+    await pressTexts(view, '填入测试草稿', '打开测试回复');
     await act(async () => transport.release());
     await waitFor(() => expect(composerProofState(view).busy).toBe(false));
     expect(composerProofState(view).visible).toBe(true);
@@ -1010,27 +1028,39 @@ describe('composer submission through the production controller and sheet', () =
     if (failure === 'error') {
       editWithoutSnapshot(view, 'a'.repeat(MAX_COMPOSER_MARKDOWN_LENGTH + 1));
     }
-    await act(async () => transport.release());
-    await waitFor(() =>
-      expect(
-        composerHostMessages(view).some((message) => message.type === 'REQUEST_SNAPSHOT' && message.payload?.submission)
-      ).toBe(true)
-    );
-    if (failure === 'error') {
-      const request = composerHostMessages(view).findLast((message) => message.type === 'REQUEST_SNAPSHOT');
-      await bridge(view, 'ERROR', {
-        requestId: request!.payload.requestId,
-        revision: 2,
-        code: 'too-long',
-        message: '正文超过允许长度'
-      });
+    if (failure === 'timeout') jest.useFakeTimers();
+    try {
+      await act(async () => transport.release());
+      if (failure === 'timeout') {
+        expect(
+          composerHostMessages(view).some(
+            (message) => message.type === 'REQUEST_SNAPSHOT' && message.payload?.submission
+          )
+        ).toBe(true);
+        await actAndWait(() => jest.advanceTimersByTimeAsync(1500));
+      } else {
+        await waitFor(() =>
+          expect(
+            composerHostMessages(view).some(
+              (message) => message.type === 'REQUEST_SNAPSHOT' && message.payload?.submission
+            )
+          ).toBe(true)
+        );
+        const request = composerHostMessages(view).findLast((message) => message.type === 'REQUEST_SNAPSHOT');
+        await bridge(view, 'ERROR', {
+          requestId: request!.payload.requestId,
+          revision: 2,
+          code: 'too-long',
+          message: '正文超过允许长度'
+        });
+      }
+    } finally {
+      if (failure === 'timeout') jest.useRealTimers();
     }
-    await waitFor(
-      () =>
-        expect(view.getByTestId('composer-proof-notice').props.children).toBe(
-          entry === 'reply' ? '回复已提交' : '回复已发送'
-        ),
-      { timeout: 2500 }
+    await waitFor(() =>
+      expect(view.getByTestId('composer-proof-notice').props.children).toBe(
+        entry === 'reply' ? '回复已提交' : '回复已发送'
+      )
     );
     expect(sheetOpen(view)).toBe(true);
     if (entry === 'reply')

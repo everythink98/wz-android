@@ -59,21 +59,37 @@ export function CleanAuthSubmitWebView({
     [callbacks, isCurrentDocument]
   );
 
-  useEffect(() => {
-    const { attemptId, site } = request;
-    const timer = setTimeout(() => {
+  const emitUncertain = useCallback(
+    (
+      target: Pick<CleanAuthSubmitRequest, 'site' | 'attemptId'>,
+      reason: Extract<Stage2ResultMessage, { outcome: 'uncertain' }>['reason'],
+      writeSent: boolean,
+      message?: string
+    ) => {
       emitOnce({
         type: 'stage2-result',
-        site,
-        attemptId,
+        site: target.site,
+        attemptId: target.attemptId,
         outcome: 'uncertain',
-        writeSent: injectedAttemptRef.current === attemptId,
-        reason: 'timeout',
-        message: '站点响应超时，正在核对登录状态。'
+        writeSent,
+        reason,
+        ...(message !== undefined ? { message } : {})
       });
+    },
+    [emitOnce]
+  );
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      emitUncertain(
+        request,
+        'timeout',
+        injectedAttemptRef.current === request.attemptId,
+        '站点响应超时，正在核对登录状态。'
+      );
     }, STAGE2_SHELL_TIMEOUT_MS);
     return () => clearTimeout(timer);
-  }, [emitOnce, request]);
+  }, [emitUncertain, request]);
 
   const handleMessage = (event: WebViewMessageEvent) => {
     if (!isCurrentDocument() || !webViewRef.current) return;
@@ -86,30 +102,19 @@ export function CleanAuthSubmitWebView({
       if (injectedAttemptRef.current === active.attemptId || settledAttemptRef.current === active.attemptId) return;
       const permission = callbacks.current.canSubmit?.(active);
       if (permission === false || permission === 'already-sent') {
-        emitOnce({
-          type: 'stage2-result',
-          site: active.site,
-          attemptId: active.attemptId,
-          outcome: 'uncertain',
-          writeSent: permission === 'already-sent',
-          reason: 'stale'
-        });
+        emitUncertain(active, 'stale', permission === 'already-sent');
         return;
       }
       injectedAttemptRef.current = active.attemptId;
       try {
         webViewRef.current.injectJavaScript(active.submitScript);
       } catch (error) {
-        const messageText = error instanceof Error ? error.message : '登录提交参数无效。';
-        emitOnce({
-          type: 'stage2-result',
-          site: active.site,
-          attemptId: active.attemptId,
-          outcome: 'uncertain',
-          writeSent: false,
-          reason: 'script-build-error',
-          message: messageText
-        });
+        emitUncertain(
+          active,
+          'script-build-error',
+          false,
+          error instanceof Error ? error.message : '登录提交参数无效。'
+        );
       }
       return;
     }
@@ -119,15 +124,7 @@ export function CleanAuthSubmitWebView({
 
   const handleWebViewFailure = (reason: 'webview-error' | 'renderer-gone', message: string) => {
     const active = requestRef.current;
-    emitOnce({
-      type: 'stage2-result',
-      site: active.site,
-      attemptId: active.attemptId,
-      outcome: 'uncertain',
-      writeSent: injectedAttemptRef.current === active.attemptId,
-      reason,
-      message
-    });
+    emitUncertain(active, reason, injectedAttemptRef.current === active.attemptId, message);
   };
 
   return (

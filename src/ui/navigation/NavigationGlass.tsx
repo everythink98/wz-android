@@ -15,7 +15,8 @@ import { findNodeHandle, Platform, StyleSheet, View, type ViewInstance } from 'r
 import { NavigationContext } from '@react-navigation/native';
 import { BlurTargetView, BlurView } from 'expo-blur';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { alphaColor, type ReaderTheme } from '@/ui/theme/tokens';
+import { alphaColor } from '@/ui/theme/tokens';
+import { createNavigationGlassStyles } from './styles';
 
 type NavigationBackdrop = { current: ViewInstance; androidTag: number | null };
 const NavigationBackdropContext = createContext<NavigationBackdrop | null>(null);
@@ -46,17 +47,23 @@ export function NavigationBackdropTarget({
   const target = useRef<ViewInstance | null>(null);
   const navigation = useContext(NavigationContext);
   const setTarget = useContext(SetNavigationBackdropContext);
-  const { theme } = useReaderThemeStyles(createStyles);
+  const { theme } = useReaderThemeStyles(createNavigationGlassStyles);
   // Suspense disconnects layout effects while a frozen route still owns its native blur target.
   useEffect(() => {
-    if (!setTarget && !setLocalTarget) return;
+    if (!setTarget) return;
     const view = target.current;
-    const clearIfCurrent = (current: ViewInstance | null) => (current === view ? null : current);
     return () => {
-      setTarget?.((current) => (current?.current === view ? null : current));
-      setLocalTarget?.(clearIfCurrent);
+      setTarget((current) => (current?.current === view ? null : current));
     };
-  }, [setLocalTarget, setTarget]);
+  }, [setTarget]);
+  // Replacing a local consumer must not detach the shared navigation backdrop.
+  useEffect(() => {
+    if (!setLocalTarget) return;
+    const view = target.current;
+    return () => {
+      setLocalTarget((current) => (current === view ? null : current));
+    };
+  }, [setLocalTarget]);
   useLayoutEffect(() => {
     if (!active || (!setTarget && !setLocalTarget)) return;
     const view = target.current;
@@ -112,7 +119,7 @@ export function NavigationGlass({
   const sharedTarget = sampleBackdrop && backdropView === undefined ? use(NavigationBackdropContext) : null;
   const localBlurTarget = useMemo(() => ({ current: backdropView ?? null }), [backdropView]);
   const blurTarget = backdropView === undefined ? sharedTarget : localBlurTarget;
-  const { styles, theme } = useReaderThemeStyles(createStyles);
+  const { styles, theme } = useReaderThemeStyles(createNavigationGlassStyles);
   const testID = variant === 'navigation' ? 'navigation-glass' : `navigation-glass-${variant}`;
   const fill = (
     <View
@@ -154,17 +161,4 @@ export function NavigationGlass({
       {fill}
     </BlurView>
   );
-}
-
-function createStyles(theme: ReaderTheme) {
-  return StyleSheet.create({
-    glass: {
-      ...StyleSheet.absoluteFill,
-      backgroundColor: alphaColor(theme.surface, theme.dark ? 0.52 : 0.34)
-    },
-    toolbar: { backgroundColor: alphaColor(theme.surface, theme.dark ? 0.72 : 0.65) },
-    surface: { backgroundColor: alphaColor(theme.surface, theme.dark ? 0.82 : 0.72) },
-    media: { backgroundColor: 'rgba(16, 17, 19, 0.52)' },
-    control: { backgroundColor: alphaColor(theme.surface, theme.dark ? 0.5 : 0.38) }
-  });
 }

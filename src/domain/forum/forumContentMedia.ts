@@ -9,6 +9,7 @@ import {
   forumElementReplacementNodes,
   htmlElementAttributes,
   isAllowedDataImageUrl,
+  nodeTagName,
   parseHtml,
   setHtmlElementAttribute,
   transformForumElements,
@@ -119,7 +120,7 @@ type ForumImageUrlAnalysis = {
   readonly placeholder: boolean;
 };
 
-type ForumImageUrlResolver = (value: string) => ForumImageUrlAnalysis;
+export type ForumImageUrlResolver = (value: string) => ForumImageUrlAnalysis;
 type ForumImageNodeAttributeResolver = (node: ParsedForumImageNode) => Record<string, string | undefined>;
 
 const EMPTY_FORUM_IMAGE_URL_ANALYSIS: ForumImageUrlAnalysis = {
@@ -160,9 +161,10 @@ function analyzeForumImageUrl(value: string) {
   return analyzeNormalizedForumImageUrl(normalizeForumImageUrl(value));
 }
 
-function createForumImageUrlResolver(): ForumImageUrlResolver {
+export function createForumImageUrlResolver(): ForumImageUrlResolver {
   const analyses = new Map<string, ForumImageUrlAnalysis>();
   return (value) => {
+    if (!value) return EMPTY_FORUM_IMAGE_URL_ANALYSIS;
     const normalized = normalizeForumImageUrl(value);
     if (!normalized) return EMPTY_FORUM_IMAGE_URL_ANALYSIS;
     const cached = analyses.get(normalized);
@@ -191,29 +193,19 @@ type IndexedForumImage = {
   readonly lightboxHref: string;
 };
 
-type ForumContentMediaIndex = {
-  readonly breakParents: Set<HTMLElement>;
-  readonly divsByAside: Map<ParsedForumImageNode, ParsedForumImageNode[]>;
-  readonly explicitImages: Set<ParsedForumImageNode>;
-  readonly flowImagesByContainer: Map<ParsedForumImageNode, Set<ParsedForumImageNode>>;
-  readonly images: IndexedForumImage[];
-  readonly quoteAsides: ParsedForumImageNode[];
-  readonly stickerParagraphs: Set<ParsedForumImageNode>;
-};
-
 function collectForumContentMediaIndex(
   root: ParsedForumImageNode,
   resolveImageUrl: ForumImageUrlResolver,
   resolveNodeAttributes: ForumImageNodeAttributeResolver
-): ForumContentMediaIndex {
-  const index: ForumContentMediaIndex = {
-    breakParents: new Set(),
-    divsByAside: new Map(),
-    explicitImages: new Set(),
-    flowImagesByContainer: new Map(),
-    images: [],
-    quoteAsides: [],
-    stickerParagraphs: new Set()
+) {
+  const index = {
+    breakParents: new Set<HTMLElement>(),
+    divsByAside: new Map<ParsedForumImageNode, ParsedForumImageNode[]>(),
+    explicitImages: new Set<ParsedForumImageNode>(),
+    flowImagesByContainer: new Map<ParsedForumImageNode, Set<ParsedForumImageNode>>(),
+    images: [] as IndexedForumImage[],
+    quoteAsides: [] as ParsedForumImageNode[],
+    stickerParagraphs: new Set<ParsedForumImageNode>()
   };
   const pending: {
     node: unknown;
@@ -231,7 +223,7 @@ function collectForumContentMediaIndex(
     const { node, context } = pending.pop()!;
     if (!node || typeof node !== 'object') continue;
     const element = node as ParsedForumImageNode;
-    const tagName = forumImageTagName(element);
+    const tagName = nodeTagName(element);
     if (tagName === 'br' && element !== root && element.parentNode instanceof HTMLElement) {
       index.breakParents.add(element.parentNode);
     }
@@ -266,7 +258,8 @@ function collectForumContentMediaIndex(
     }
     const children = element.childNodes || [];
     const childCount = children.length;
-    if (!childCount) continue;
+    // Text is inspected when deciding if a flow image stands alone, not while indexing media.
+    if (!childCount || (childCount === 1 && children[0] instanceof TextNode)) continue;
     const classes = tagName ? element.classNames : '';
     const className = String(classes === undefined ? resolveNodeAttributes(element).class || '' : classes || '');
     const lightbox = tagName === 'a' && /(^|\s)lightbox(\s|$)/i.test(className);
@@ -291,7 +284,8 @@ function collectForumContentMediaIndex(
       paragraph: tagName === 'p' ? element : context.paragraph
     };
     for (let index = childCount - 1; index >= 0; index--) {
-      pending.push({ node: children[index], context: nextContext });
+      const child = children[index];
+      if (!(child instanceof TextNode)) pending.push({ node: child, context: nextContext });
     }
   }
   return index;
@@ -317,7 +311,7 @@ function markStandaloneForumFlowImages(
     const node = pending.pop();
     if (!node || typeof node !== 'object') continue;
     const element = node as ParsedForumImageNode & { rawText?: unknown; text?: unknown };
-    const tagName = forumImageTagName(element);
+    const tagName = nodeTagName(element);
     if (tagName === 'br') {
       breakLine();
       continue;
@@ -390,39 +384,31 @@ function removeRedundantBlockImageBreaks(root: ForumContentMediaRoot, parents: R
 export function normalizeForumContentMediaNodes(root: ForumContentMediaRoot) {
   const resolveImageUrl = createForumImageUrlResolver();
   const resolveNodeAttributes = createForumImageNodeAttributeResolver();
-  const mediaIndex = collectForumContentMediaIndex(
-    root as ParsedForumImageNode,
-    resolveImageUrl,
-    resolveNodeAttributes
-  );
-  for (const [container, candidates] of mediaIndex.flowImagesByContainer) {
+  const { images, breakParents, divsByAside, explicitImages, flowImagesByContainer, quoteAsides, stickerParagraphs } =
+    collectForumContentMediaIndex(root as ParsedForumImageNode, resolveImageUrl, resolveNodeAttributes);
+  for (const [container, candidates] of flowImagesByContainer) {
     markStandaloneForumFlowImages(container, candidates, resolveNodeAttributes);
   }
-  const previewImages = upgradeBlockImageSources(mediaIndex.images, resolveImageUrl);
-  flowQuoteTitleAvatars(
-    mediaIndex.quoteAsides,
-    mediaIndex.divsByAside,
-    mediaIndex.explicitImages,
-    resolveNodeAttributes
-  );
+  const previewImages = upgradeBlockImageSources(images, resolveImageUrl);
+  flowQuoteTitleAvatars(quoteAsides, divsByAside, explicitImages, resolveNodeAttributes);
   const stickers: IndexedForumImage[] = [];
-  for (const image of mediaIndex.images) {
-    if (mediaIndex.explicitImages.has(image.node)) continue;
+  for (const image of images) {
+    if (explicitImages.has(image.node)) continue;
     if (image.attributes[FORUM_FLOW_IMAGE_CONTEXT_ATTRIBUTE] === 'standalone') continue;
     if (image.kind === 'sticker') stickers.push(image);
     else flowForumImageNode(image.node, image.attributes);
   }
   const replacedParagraphs = upgradeForumStickerParagraphs(
     root,
-    [...mediaIndex.stickerParagraphs].filter((node) => node instanceof HTMLElement),
+    [...stickerParagraphs].filter((node) => node instanceof HTMLElement),
     (image) => flowForumImageNode(image, resolveNodeAttributes(image))
   );
   for (const sticker of stickers) flowForumImageNode(sticker.node, sticker.attributes);
-  if (mediaIndex.images.length > 1) {
+  if (images.length > 1) {
     // Replaced paragraphs can contain newly parsed breaks with different parents.
     const parents = replacedParagraphs
       ? new Set(root.querySelectorAll('br').map((node) => node.parentNode))
-      : mediaIndex.breakParents;
+      : breakParents;
     removeRedundantBlockImageBreaks(root, parents);
   }
   return { previewImages };
@@ -440,10 +426,12 @@ export function normalizeForumStickerMediaHtml(html: string) {
 }
 
 export function forumImageAttributeValue(attributes: Record<string, string | undefined>, name: string) {
-  return String(attributes[name] || attributes[name.toLowerCase()] || '').trim();
+  const value = attributes[name] || attributes[name.toLowerCase()];
+  return value ? String(value).trim() : '';
 }
 
 export function parseForumImageDimension(value: string) {
+  if (!value) return 0;
   const match = value.match(/^\d+(?:\.\d+)?/);
   return match ? Number(match[0]) : 0;
 }
@@ -483,12 +471,6 @@ export function forumImagePreviewDescriptorsFromHtmlFallback(html: string): Foru
     return descriptors;
   }
   return descriptors;
-}
-
-function forumImageTagName(value: unknown) {
-  if (!value || typeof value !== 'object') return '';
-  const element = value as { rawTagName?: string | null; tagName?: string };
-  return String(element.rawTagName || element.tagName || '').toLowerCase();
 }
 
 export function isForumStickerImage(attributes: Record<string, string | undefined>) {
@@ -582,19 +564,14 @@ function upgradeBlockImageSources(images: readonly IndexedForumImage[], resolveI
       attributes[DISPLAY_CANDIDATE_KIND_ATTR] = displaySource.candidateKind;
       attributes.src = displaySource.uri;
     }
-    const descriptor = forumImagePreviewDescriptorFromAttributes(
-      attributes,
-      lightboxHref,
-      resolveImageUrl,
-      displaySource
-    );
+    const descriptor = forumImagePreviewDescriptorFromAttributes(attributes, lightboxHref, undefined, displaySource);
     if (descriptor) descriptors.push(descriptor);
   }
   return descriptors;
 }
 
 function descriptorUrl(value: string, resolve?: ForumImageUrlResolver) {
-  return resolve === undefined ? normalizeForumImageUrl(value) : resolve(value).normalized;
+  return resolve ? resolve(value).normalized : normalizeForumImageUrl(value);
 }
 
 export function forumImagePreviewDescriptorFromAttributes(
@@ -616,18 +593,17 @@ export function forumImagePreviewDescriptorFromAttributes(
   if (!source && !sourceSet && !dataSource && !dataOriginal && !originalSource && !normalizedLightboxOriginal) {
     return null;
   }
-  return {
-    source,
-    ...(alt ? { alt } : {}),
-    ...(sourceSet ? { sourceSet } : {}),
-    ...(dataSource ? { dataSource } : {}),
-    ...(dataOriginal ? { dataOriginal } : {}),
-    ...(originalSource ? { originalSource } : {}),
-    ...(normalizedLightboxOriginal ? { lightboxOriginal: normalizedLightboxOriginal } : {}),
-    ...(width ? { width } : {}),
-    ...(height ? { height } : {}),
-    ...(referrerPolicy ? { referrerPolicy } : {})
-  };
+  const descriptor: { -readonly [K in keyof ForumImagePreviewDescriptor]: ForumImagePreviewDescriptor[K] } = { source };
+  if (alt) descriptor.alt = alt;
+  if (sourceSet) descriptor.sourceSet = sourceSet;
+  if (dataSource) descriptor.dataSource = dataSource;
+  if (dataOriginal) descriptor.dataOriginal = dataOriginal;
+  if (originalSource) descriptor.originalSource = originalSource;
+  if (normalizedLightboxOriginal) descriptor.lightboxOriginal = normalizedLightboxOriginal;
+  if (width) descriptor.width = width;
+  if (height) descriptor.height = height;
+  if (referrerPolicy) descriptor.referrerPolicy = referrerPolicy;
+  return descriptor;
 }
 
 export function fallbackForumBodyImageSource(
@@ -636,12 +612,13 @@ export function fallbackForumBodyImageSource(
 ) {
   const src = resolveImageUrl(forumImageAttributeValue(attributes, 'src'));
   if (src.allowed && !src.placeholder) {
-    const preservedKind = (['data-src', 'data-original'] as const).find(
-      (candidateKind) =>
-        forumImageAttributeValue(attributes, DISPLAY_CANDIDATE_KIND_ATTR) === candidateKind &&
-        resolveImageUrl(forumImageAttributeValue(attributes, candidateKind)).normalized === src.normalized
-    );
-    return { uri: src.normalized, candidateKind: preservedKind || ('src' as const) };
+    const kind = forumImageAttributeValue(attributes, DISPLAY_CANDIDATE_KIND_ATTR);
+    if (
+      (kind === 'data-src' || kind === 'data-original') &&
+      resolveImageUrl(forumImageAttributeValue(attributes, kind)).normalized === src.normalized
+    )
+      return { uri: src.normalized, candidateKind: kind } as const;
+    return { uri: src.normalized, candidateKind: 'src' } as const;
   }
   for (const candidateKind of ['data-src', 'data-original'] as const) {
     const uri = resolveImageUrl(forumImageAttributeValue(attributes, candidateKind));
@@ -655,34 +632,19 @@ export function selectImageOriginalSource(
   linkedUrl = '',
   resolveImageUrl: ForumImageUrlResolver = analyzeForumImageUrl
 ) {
-  const explicit = firstAllowedForumImageSource(
-    [
-      linkedUrl,
-      forumImageAttributeValue(attributes, ORIGINAL_IMAGE_SOURCE_ATTR),
-      forumImageAttributeValue(attributes, 'data-original')
-    ],
-    resolveImageUrl
-  );
+  const allowed = (value: string) => {
+    const candidate = resolveImageUrl(value);
+    return candidate.allowed && !candidate.placeholder ? candidate.normalized : '';
+  };
+  const fromAttribute = (name: string) => allowed(String(attributes[name] || '').trim());
+  const explicit = allowed(linkedUrl) || fromAttribute(ORIGINAL_IMAGE_SOURCE_ATTR) || fromAttribute('data-original');
   if (explicit) return explicit;
-  return firstAllowedForumImageSource(
-    [
-      bestSrcsetImageUrlFromCandidates(parseSrcsetCandidates(forumImageAttributeValue(attributes, 'srcset')), (url) => {
-        const candidate = resolveImageUrl(url);
-        return candidate.allowed && !candidate.placeholder;
-      }),
-      forumImageAttributeValue(attributes, 'data-src'),
-      forumImageAttributeValue(attributes, 'src')
-    ],
-    resolveImageUrl
-  );
-}
-
-function firstAllowedForumImageSource(values: string[], resolveImageUrl: ForumImageUrlResolver = analyzeForumImageUrl) {
-  for (const value of values) {
-    const analysis = resolveImageUrl(value);
-    if (analysis.allowed && !analysis.placeholder) return analysis.normalized;
+  const srcset = forumImageAttributeValue(attributes, 'srcset');
+  if (srcset) {
+    const best = bestSrcsetImageUrlFromCandidates(parseSrcsetCandidates(srcset), (url) => !!allowed(url));
+    if (best) return allowed(best);
   }
-  return '';
+  return fromAttribute('data-src') || fromAttribute('src');
 }
 
 export function bestSrcsetImageUrlFromCandidates(candidates: readonly string[], isAllowed: (url: string) => boolean) {
@@ -792,7 +754,7 @@ function flowQuoteTitleAvatars(
       if (/(^|\s)title(\s|$)/i.test(containerClass)) {
         addQuoteTitleUsername(aside, container, resolveNodeAttributes);
         (container.childNodes || []).forEach((child) => {
-          if (forumImageTagName(child) !== 'img') return;
+          if (!child || nodeTagName(child) !== 'img') return;
           const image = child as ParsedForumImageNode;
           const attributes = resolveNodeAttributes(image);
           if (!explicitImages.has(image) && isForumAvatarImage(attributes)) flowForumImageNode(image, attributes);
@@ -875,7 +837,7 @@ function stickerRowHtmlFromParagraph(paragraph: HTMLElement) {
     output.push(formatted || `<p>${inlineHtml}</p>`);
   };
   for (const child of paragraph.childNodes) {
-    const tag = forumImageTagName(child);
+    const tag = nodeTagName(child);
     if (tag === 'br' || blockMediaTags.has(tag)) {
       flush();
       if (tag !== 'br') output.push(child.toString());
@@ -905,7 +867,7 @@ function splitLargeStickerMediaFromTextHtml(nodes: readonly Node[]) {
   const containers = new Set<HTMLElement>();
   for (const node of nodes) {
     if (!(node instanceof HTMLElement)) continue;
-    const tag = forumImageTagName(node);
+    const tag = nodeTagName(node);
     const media =
       tag === 'img' || tag === FORUM_VIDEO_STICKER_TAG
         ? [node]
@@ -913,7 +875,7 @@ function splitLargeStickerMediaFromTextHtml(nodes: readonly Node[]) {
     for (const image of media) {
       const attributes = htmlElementAttributes(image);
       if (
-        !(forumImageTagName(image) === FORUM_VIDEO_STICKER_TAG || isForumStickerImage(attributes)) ||
+        !(nodeTagName(image) === FORUM_VIDEO_STICKER_TAG || isForumStickerImage(attributes)) ||
         stickerDimension(attributes) <= INLINE_STICKER_MAX_SIZE
       )
         continue;
@@ -928,32 +890,38 @@ function splitLargeStickerMediaFromTextHtml(nodes: readonly Node[]) {
   }
   if (!large.size) return '';
   type StickerPart = { large: boolean; html: string };
-  const splitNodes = (children: readonly Node[]): StickerPart[] => {
-    const parts: StickerPart[] = [];
-    for (const child of children) {
-      let pieces: StickerPart[];
-      if (child instanceof HTMLElement && containers.has(child)) {
-        const tag = child.rawTagName;
-        const start = escapeQuotedHtmlTagDelimiters(`<${tag}${child.rawAttrs ? ' ' + child.rawAttrs : ''}>`);
-        pieces = splitNodes(child.childNodes);
-        for (const piece of pieces) piece.html = start + piece.html + `</${tag}>`;
-      } else {
-        pieces = [
-          {
-            large: child instanceof HTMLElement && large.has(child),
-            html: escapeQuotedHtmlTagDelimiters(child.toString())
-          }
-        ];
-      }
-      for (const piece of pieces) {
-        const previous = parts.at(-1);
-        if (previous && previous.large === piece.large) previous.html += (piece.large ? ' ' : '') + piece.html;
-        else parts.push(piece);
-      }
-    }
-    return parts;
+  const appendPart = (parts: StickerPart[], part: StickerPart) => {
+    const previous = parts.at(-1);
+    if (previous && previous.large === part.large) previous.html += (part.large ? ' ' : '') + part.html;
+    else parts.push(part);
   };
-  for (const { large: standalone, html } of splitNodes(nodes)) {
+  // Media splitting runs before the content planner bounds the document depth.
+  type Frame = { children: readonly Node[]; next: number; parts: StickerPart[]; wrapper?: HTMLElement };
+  const root: Frame = { children: nodes, next: 0, parts: [] };
+  const stack = [root];
+  while (stack.length) {
+    const frame = stack[stack.length - 1]!;
+    const child = frame.children[frame.next++];
+    if (!child) {
+      stack.pop();
+      if (!frame.wrapper) break;
+      const { rawTagName: tag, rawAttrs } = frame.wrapper;
+      const start = escapeQuotedHtmlTagDelimiters(`<${tag}${rawAttrs ? ' ' + rawAttrs : ''}>`);
+      const parent = stack[stack.length - 1]!;
+      for (const piece of frame.parts) {
+        piece.html = start + piece.html + `</${tag}>`;
+        appendPart(parent.parts, piece);
+      }
+    } else if (child instanceof HTMLElement && containers.has(child)) {
+      stack.push({ children: child.childNodes, next: 0, parts: [], wrapper: child });
+    } else {
+      appendPart(frame.parts, {
+        large: child instanceof HTMLElement && large.has(child),
+        html: escapeQuotedHtmlTagDelimiters(child.toString())
+      });
+    }
+  }
+  for (const { large: standalone, html } of root.parts) {
     if (standalone) {
       flushInlineBuffer();
       rowItems.push(stickerRowMediaHtml(html).trim());

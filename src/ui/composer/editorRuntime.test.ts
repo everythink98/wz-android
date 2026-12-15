@@ -1,6 +1,7 @@
+import { casePairs } from '../../../tests/helpers/casePairs';
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { readFileSync } from 'node:fs';
+import editorCss from './editorRuntime.less?inline';
 import { Editor } from '@tiptap/core';
 import { GapCursor } from '@tiptap/pm/gapcursor';
 import { Node as ProseMirrorNode } from '@tiptap/pm/model';
@@ -31,6 +32,7 @@ import {
   nodeSeekPendingPollToken,
   normalizePendingNodeSeekPoll
 } from '@/domain/forum/structuredComposer';
+import { expectExcludes, expectIncludes } from '../../../tests/unit/checks';
 
 const TEST_THEME = {
   dark: false,
@@ -139,7 +141,7 @@ async function mountRuntime({
   if (runtimeStyle) {
     const style = document.createElement('style');
     style.dataset.editorRuntimeTestStyle = '';
-    style.textContent = readFileSync('src/ui/composer/editorRuntime.css', 'utf8');
+    style.textContent = editorCss;
     document.head.append(style);
   }
   const host = document.createElement('div');
@@ -272,8 +274,41 @@ async function expectVisibleBodyFocus(body: HTMLElement, pane: HTMLElement, acti
 
 describe('Composer editor runtime codec', () => {
   const resizeCallbacks = new Map<Element, () => void>();
+  let nextFrameId = 1;
+  let scheduledFrameFlush: NodeJS.Immediate | null = null;
+  const queuedFrames = new Map<number, FrameRequestCallback>();
+  const clearQueuedFrames = () => {
+    if (scheduledFrameFlush !== null) {
+      clearImmediate(scheduledFrameFlush);
+      scheduledFrameFlush = null;
+    }
+    queuedFrames.clear();
+  };
   beforeEach(() => {
     resizeCallbacks.clear();
+    clearQueuedFrames();
+    window.getSelection()?.removeAllRanges();
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+      const id = nextFrameId++;
+      queuedFrames.set(id, callback);
+      if (scheduledFrameFlush === null) {
+        scheduledFrameFlush = setImmediate(() => {
+          scheduledFrameFlush = null;
+          const batch = [...queuedFrames.values()];
+          queuedFrames.clear();
+          const now = performance.now();
+          for (const frame of batch) frame(now);
+        });
+      }
+      return id;
+    });
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+      queuedFrames.delete(id);
+      if (queuedFrames.size === 0 && scheduledFrameFlush !== null) {
+        clearImmediate(scheduledFrameFlush);
+        scheduledFrameFlush = null;
+      }
+    });
     vi.stubGlobal(
       'ResizeObserver',
       class {
@@ -301,6 +336,8 @@ describe('Composer editor runtime codec', () => {
       host.remove();
     }
     delete window.ReactNativeWebView;
+    clearQueuedFrames();
+    window.getSelection()?.removeAllRanges();
     vi.restoreAllMocks();
     vi.useRealTimers();
     vi.unstubAllGlobals();
@@ -1046,8 +1083,7 @@ describe('Composer editor runtime codec', () => {
   });
 
   it('uses the active theme surface for attachment chips', async () => {
-    const css = readFileSync('src/ui/composer/editorRuntime.css', 'utf8');
-    const variable = css.match(/a\.composer-attachment\s*\{[^}]*background:\s*var\((--[\w-]+)\)/)![1]!;
+    const variable = editorCss.match(/a\.composer-attachment\s*\{[^}]*background:\s*var\((--[\w-]+)\)/)![1]!;
     for (const color of ['#eeeeee', '#222222']) {
       await mountRuntime({ theme: { ...TEST_THEME, surface2: color } });
       expect(document.documentElement.style.getPropertyValue(variable)).toBe(color);
@@ -1120,15 +1156,25 @@ describe('Composer editor runtime codec', () => {
     { site: 'yaohuo', markdown: '\r\n[img]https://example.invalid/a.png[/img]' }
   ] as const)('reports $site rich draft content and history after undo and redo', async ({ site, markdown }) => {
     const { posted, command, requestSnapshot } = await mountRuntime({ site, markdown: ' \t' });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const state = () => posted().findLast((event) => event.type === 'STATE_CHANGED')?.payload;
     const edited = { isEmpty: false, canUndo: true, canRedo: false };
     expect(state()).toMatchObject({ isEmpty: true, canUndo: false, canRedo: false });
     await command({ name: 'insert-markdown', markdown });
-    await vi.waitFor(() => expect(state()).toMatchObject(edited));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150);
+    });
+    expect(state()).toMatchObject(edited);
     await command({ name: 'undo' });
-    await vi.waitFor(() => expect(state()).toMatchObject({ isEmpty: true, canUndo: false, canRedo: true }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150);
+    });
+    expect(state()).toMatchObject({ isEmpty: true, canUndo: false, canRedo: true });
     await command({ name: 'redo' });
-    await vi.waitFor(() => expect(state()).toMatchObject(edited));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150);
+    });
+    expect(state()).toMatchObject(edited);
     expect((await requestSnapshot('redone')).payload.snapshot.markdown).toContain(markdown);
   });
 
@@ -1199,6 +1245,8 @@ describe('Composer editor runtime codec', () => {
         send({ type: 'REQUEST_SNAPSHOT', payload: { requestId, closeDocumentEpoch } });
       await act(async () => {
         input.focus();
+        // Let CodeMirror's 10ms updateForFocusChange timer settle before starting composition under fast rAF.
+        if (mode === 'source') await new Promise((resolve) => window.setTimeout(resolve, 20));
         input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '拼' }));
       });
       await close('in-composition', 7);
@@ -1379,6 +1427,20 @@ describe('Composer editor runtime codec', () => {
     expect(doc.child(1).type.name).toBe('table');
     expect(doc.child(1).lastChild!.textContent).toBe('12');
     expect(doc.child(2).attrs).toMatchObject({ type: 'A', start: 27 });
+  });
+
+  it.each([
+    '[spoiler][答案](https://example.org)[/spoiler]',
+    '[details=展开][链接](https://example.org)[/details]',
+    '[spoiler](答案)[/spoiler]'
+  ])('preserves a paired block starting with a link or parentheses across mode switches: %s', async (markdown) => {
+    const { send, requestSnapshot } = await mountRuntime({ site: 'linuxdo', mode: 'source', markdown });
+    await send(modeMessage('rich'));
+    const rich = (await requestSnapshot('rich')).payload.snapshot;
+    expect(rich.markdown.trim()).toBe(markdown);
+    expect(rich.validationIssues).toEqual([]);
+    await send(modeMessage('source'));
+    expect((await requestSnapshot('back')).payload.snapshot.markdown.trim()).toBe(markdown);
   });
 
   it('keeps a block that interrupts a paragraph intact across blank lines when leaving source mode', async () => {
@@ -1767,8 +1829,7 @@ describe('Composer editor runtime codec', () => {
       .filter((reply) => reply.type === 'EDIT_RECOVERY' && reply.payload.requestId === 'poll-copy')
       .map((reply) => reply.payload.text)
       .join('');
-    expect(recoveredPolls).toContain('新增投票');
-    expect(recoveredPolls).toContain('投票 19');
+    expectIncludes(recoveredPolls, '新增投票', '投票 19');
     expect(composerEditorMessageSchema.safeParse(error).success).toBe(true);
     expect(
       sourceView(host)
@@ -2543,8 +2604,7 @@ describe('Composer editor runtime codec', () => {
         markdown: expect.stringContaining('甲**乙**丙')
       });
       await toolbarAction('more');
-      expect(host.textContent).not.toContain('帖子选项');
-      expect(host.textContent).not.toContain('附件与草稿');
+      expectExcludes(host.textContent, '帖子选项', '附件与草稿');
       await click('预览');
       const request = posted().findLast((event) => event.type === 'REQUEST_HOST_ACTION');
       expect(request.payload.action).toBe('preview-topic');
@@ -2766,9 +2826,7 @@ describe('Composer editor runtime codec', () => {
         expect(visibleImageFrames).not.toContain(false);
       }
       const snapshot = (await requestSnapshot('native-upload')).payload.snapshot;
-      expect(snapshot.markdown).toContain('新增');
-      expect(snapshot.markdown).toContain('原文');
-      expect(snapshot.markdown).toContain('![图](https://example.com/a.png)');
+      expectIncludes(snapshot.markdown, '新增', '原文', '![图](https://example.com/a.png)');
       await command({ name: 'begin-image-upload', uploadId: 'stale', documentEpoch: 0 });
       await send(initMessage({ documentEpoch: 1, intentKind: 'create-topic', markdown: '新草稿', mode }));
       await command({ name: 'finish-image-upload', uploadId: 'stale', documentEpoch: 0, markdown: '错误图片' });
@@ -3018,12 +3076,7 @@ describe('Composer editor runtime codec', () => {
       expect(getComputedStyle(selectedImage()).outline).toContain('2px');
     }
   );
-  it.each([
-    ['rich', true],
-    ['source', true],
-    ['rich', false],
-    ['source', false]
-  ] as const)(
+  it.each(casePairs(['rich', 'source'], [true, false], 'second'))(
     'keeps a replacement %s document unchanged when an old upload completes (activated: %s)',
     async (mode, activated) => {
       const alert = vi.spyOn(window, 'alert').mockImplementation(() => undefined);
@@ -3058,54 +3111,56 @@ describe('Composer editor runtime codec', () => {
       expect(input.getAttribute('virtualkeyboardpolicy')).toBeNull();
       await respondTo(currentRequest, { result: { markdown: '![新图片](https://example.com/new.png)' } });
       const currentSnapshot = (await requestSnapshot('current-after-upload')).payload.snapshot;
-      expect(currentSnapshot.markdown).toContain('新文档必须完整保留');
-      expect(currentSnapshot.markdown).toContain('![新图片](https://example.com/new.png)');
+      expectIncludes(currentSnapshot.markdown, '新文档必须完整保留', '![新图片](https://example.com/new.png)');
       expect(currentSnapshot.markdown).not.toContain('旧图片');
       expect(toolbarState().imageBusy).toBe(false);
     }
   );
 
-  it.each([
-    ['rich', 'destroy'],
-    ['source', 'destroy'],
-    ['rich', 'unmount'],
-    ['source', 'unmount']
-  ] as const)('restores the %s input policy when pending upload ends by %s', async (mode, cleanup) => {
-    const { host, root, postMessage, posted, send, command, toolbarAction } = await mountRuntime({
-      mode,
-      markdown: '保留正文'
-    });
-    const input = host.querySelector<HTMLElement>(mode === 'rich' ? '.composer-document' : '.cm-content')!;
-    input.setAttribute('virtualkeyboardpolicy', 'auto');
-    await command({ name: 'focus' });
-    await toolbarAction('upload-image');
-    expect(input.getAttribute('virtualkeyboardpolicy')).toBe('manual');
-    if (cleanup === 'destroy') await send({ type: 'DESTROY' });
-    else {
-      const schedule = vi.spyOn(window, 'setTimeout');
-      const clear = vi.spyOn(window, 'clearTimeout');
-      await act(async () => {
-        if (mode === 'rich') {
-          const editor = editorDocument(host).editor;
-          editor.view.dispatch(editor.state.tr.insertText('待保存输入', 1));
-        } else {
-          const view = sourceView(host);
-          view.dispatch({ changes: { from: view.state.doc.length, insert: '待保存输入' } });
-        }
+  it.each(casePairs(['rich', 'source'], ['destroy', 'unmount'], 'second'))(
+    'restores the %s input policy when pending upload ends by %s',
+    async (mode, cleanup) => {
+      const { host, root, postMessage, posted, send, command, toolbarAction } = await mountRuntime({
+        mode,
+        markdown: '保留正文'
       });
-      const pendingTimers = [100, 600].map((delay) => {
-        const index = schedule.mock.calls.findLastIndex(([, milliseconds]) => milliseconds === delay);
-        expect(index).toBeGreaterThanOrEqual(0);
-        return schedule.mock.results[index]!.value;
-      });
-      await act(async () => root.unmount());
-      pendingTimers.forEach((timer) => expect(clear).toHaveBeenCalledWith(timer));
-      const since = postMessage.mock.calls.length;
-      await act(async () => new Promise((resolve) => window.setTimeout(resolve, 650)));
-      expect(posted(since).filter((event) => event.type === 'SNAPSHOT' || event.type === 'STATE_CHANGED')).toEqual([]);
+      const input = host.querySelector<HTMLElement>(mode === 'rich' ? '.composer-document' : '.cm-content')!;
+      input.setAttribute('virtualkeyboardpolicy', 'auto');
+      await command({ name: 'focus' });
+      await toolbarAction('upload-image');
+      expect(input.getAttribute('virtualkeyboardpolicy')).toBe('manual');
+      if (cleanup === 'destroy') await send({ type: 'DESTROY' });
+      else {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        const schedule = vi.spyOn(window, 'setTimeout');
+        const clear = vi.spyOn(window, 'clearTimeout');
+        await act(async () => {
+          if (mode === 'rich') {
+            const editor = editorDocument(host).editor;
+            editor.view.dispatch(editor.state.tr.insertText('待保存输入', 1));
+          } else {
+            const view = sourceView(host);
+            view.dispatch({ changes: { from: view.state.doc.length, insert: '待保存输入' } });
+          }
+        });
+        const pendingTimers = [100, 600].map((delay) => {
+          const index = schedule.mock.calls.findLastIndex(([, milliseconds]) => milliseconds === delay);
+          expect(index).toBeGreaterThanOrEqual(0);
+          return schedule.mock.results[index]!.value;
+        });
+        await act(async () => root.unmount());
+        pendingTimers.forEach((timer) => expect(clear).toHaveBeenCalledWith(timer));
+        const since = postMessage.mock.calls.length;
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(650);
+        });
+        expect(posted(since).filter((event) => event.type === 'SNAPSHOT' || event.type === 'STATE_CHANGED')).toEqual(
+          []
+        );
+      }
+      expect(input.getAttribute('virtualkeyboardpolicy')).toBe('auto');
     }
-    expect(input.getAttribute('virtualkeyboardpolicy')).toBe('auto');
-  });
+  );
 
   it('keeps replacement template loading independent of cancelled document requests', async () => {
     const { host, posted, requestsFor, send, command, toolbarAction } = await mountRuntime();
@@ -3135,8 +3190,7 @@ describe('Composer editor runtime codec', () => {
       result: { templates: [{ id: 'new', title: '新模板', content: '新正文' }] }
     });
     expect(host.textContent).toContain('新模板');
-    expect(host.textContent).not.toContain('正在读取模板…');
-    expect(host.textContent).not.toContain('旧模板');
+    expectExcludes(host.textContent, '正在读取模板…', '旧模板');
   });
 
   it.each(
@@ -3262,21 +3316,23 @@ describe('Composer editor runtime codec', () => {
     expect(snapshot.markdown.trim()).toBe(markdown);
   });
 
-  it.each([
-    ['nodeseek', 'rich'],
-    ['linuxdo', 'rich'],
-    ['nodeseek', 'source'],
-    ['linuxdo', 'source']
-  ] as const)('clears the submitted %s %s document before the next reply', async (site, mode) => {
-    const { host, posted, send, command, requestSnapshot } = await mountRuntime({ site, mode, markdown: '已发送正文' });
-    await command({ name: 'insert-markdown', markdown: '补充内容' });
-    await send(initMessage({ documentEpoch: 7, site, mode, discourseEmoji: [] }));
-    expect(host.querySelector('.ProseMirror')?.textContent).toBe('');
-    expect(host.querySelector('.cm-content')?.textContent || '').toBe('');
-    expect(posted().findLast((event) => event.type === 'READY').payload.documentEpoch).toBe(7);
-    const snapshot = (await requestSnapshot('next-reply')).payload.snapshot;
-    expect(snapshot).toMatchObject({ markdown: '', isEmpty: true, pendingNodeSeekPolls: [] });
-  });
+  it.each(casePairs(['nodeseek', 'linuxdo'], ['rich', 'source'], 'second'))(
+    'clears the submitted %s %s document before the next reply',
+    async (site, mode) => {
+      const { host, posted, send, command, requestSnapshot } = await mountRuntime({
+        site,
+        mode,
+        markdown: '已发送正文'
+      });
+      await command({ name: 'insert-markdown', markdown: '补充内容' });
+      await send(initMessage({ documentEpoch: 7, site, mode, discourseEmoji: [] }));
+      expect(host.querySelector('.ProseMirror')?.textContent).toBe('');
+      expect(host.querySelector('.cm-content')?.textContent || '').toBe('');
+      expect(posted().findLast((event) => event.type === 'READY').payload.documentEpoch).toBe(7);
+      const snapshot = (await requestSnapshot('next-reply')).payload.snapshot;
+      expect(snapshot).toMatchObject({ markdown: '', isEmpty: true, pendingNodeSeekPolls: [] });
+    }
+  );
 
   it('reports trusted input without treating programmatic editor updates as activity', async () => {
     const add = vi.spyOn(document, 'addEventListener');
@@ -4053,17 +4109,18 @@ describe('Composer editor runtime codec', () => {
     expect(output).toMatch(/\| 名称\s+\| 数量\s+\|/);
     expect(output).toContain('Emoji :grinning_face:');
     expect(output).not.toContain(':grinning\\_face:');
-    expect(output).toContain('| A\\|B');
-    expect(output).toContain('future="keep me"');
-    expect(output).toContain(
-      'nsapp://stardust-receive?unknown=keep&member_id=42&ref_id=7&description=Pay&diff=5&onetime=true'
+    expectIncludes(
+      output,
+      '| A\\|B',
+      'future="keep me"',
+      'nsapp://stardust-receive?unknown=keep&member_id=42&ref_id=7&description=Pay&diff=5&onetime=true',
+      '```mermaid\ngraph TD\n  A --> B\n```',
+      '++下划线++',
+      '[date=2026-08-25 time=17:00 timezone="Asia/Shanghai"]',
+      '脚注[^note]',
+      '[^note]: 保留脚注内容',
+      '[future-block mode="keep"]\n未知正文\n[/future-block]'
     );
-    expect(output).toContain('```mermaid\ngraph TD\n  A --> B\n```');
-    expect(output).toContain('++下划线++');
-    expect(output).toContain('[date=2026-08-25 time=17:00 timezone="Asia/Shanghai"]');
-    expect(output).toContain('脚注[^note]');
-    expect(output).toContain('[^note]: 保留脚注内容');
-    expect(output).toContain('[future-block mode="keep"]\n未知正文\n[/future-block]');
     expect(output.indexOf('正文前')).toBeLessThan(output.indexOf('[poll'));
     expect(output.indexOf('[poll')).toBeLessThan(output.indexOf('正文后'));
 
@@ -5031,8 +5088,7 @@ describe('Composer editor runtime codec', () => {
     expect(blocks).toHaveLength(1);
     expect(blocks[0]?.textContent).toContain('Existing');
     const updated = composer.editor.state.doc.firstChild?.attrs.raw;
-    expect(updated).toContain('results=staff_only');
-    expect(updated).toContain('chartType=bar');
+    expectIncludes(updated, 'results=staff_only', 'chartType=bar');
     expect(host.querySelector('[role="dialog"][aria-label="LinuxDo 投票"]')).toBeNull();
   });
 
@@ -5109,8 +5165,7 @@ describe('Composer editor runtime codec', () => {
       await respond(1);
     }
     expect(host.textContent).toContain('最新模板');
-    expect(host.textContent).not.toContain('正在读取模板…');
-    expect(host.textContent).not.toContain('早一轮模板');
+    expectExcludes(host.textContent, '正在读取模板…', '早一轮模板');
     expect(host.querySelector('.error')).toBeNull();
   });
 
@@ -5148,6 +5203,7 @@ describe('Composer editor runtime codec', () => {
         restore();
       }
       expect(failed).toBe(true);
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       const since = postMessage.mock.calls.length;
       const inactiveMarkdown = source ? source.state.doc.toString() : editor.getMarkdown();
       if (source)
@@ -5157,7 +5213,9 @@ describe('Composer editor runtime codec', () => {
       else await act(async () => editor.view.dispatch(editor.state.tr.insertText('失效文档期间输入', 2)));
       expect.soft(source ? source.state.doc.toString() : editor.getMarkdown()).toBe(inactiveMarkdown);
       await send(snapshotMessage('inactive-document'));
-      await act(async () => new Promise((resolve) => window.setTimeout(resolve, 650)));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(650);
+      });
       const afterFailure = posted(since);
       expect.soft(afterFailure.filter((event) => event.type === 'SNAPSHOT')).toEqual([]);
       expect.soft(afterFailure.filter((event) => event.type === 'READY')).toHaveLength(0);
@@ -5180,6 +5238,7 @@ describe('Composer editor runtime codec', () => {
       markdown: '原正文',
       documentEpoch: 1
     });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const source = sourceView(host);
     const schedule = vi.spyOn(window, 'setTimeout');
     const clear = vi.spyOn(window, 'clearTimeout');
@@ -5199,11 +5258,15 @@ describe('Composer editor runtime codec', () => {
         if (typeof callback === 'function') callback();
       });
     });
-    await act(async () => new Promise((resolve) => window.setTimeout(resolve, 650)));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(650);
+    });
     const inherited = posted(since);
     expect(inherited.filter((event) => event.type === 'SNAPSHOT' || event.type === 'STATE_CHANGED')).toEqual([]);
     await act(async () => source.dispatch({ changes: { from: source.state.doc.length, insert: '新输入' } }));
-    await act(async () => new Promise((resolve) => window.setTimeout(resolve, 650)));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(650);
+    });
     const current = posted(since).findLast((event) => event.type === 'SNAPSHOT');
     expect(current.payload).toMatchObject({ documentEpoch: 2, snapshot: { markdown: '替换正文新输入', revision: 1 } });
   });

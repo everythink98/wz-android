@@ -3,9 +3,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
+import { projectRootFromScript, readAndroidAppConfig, runAdbCommand } from './adb-runtime.mjs';
 import {
   assertAgentDeviceVersion,
   assertCompleteDeviceReplay,
@@ -14,12 +14,12 @@ import {
 } from './agent-device-runtime.mjs';
 import { isSensitiveReplay, isWithinCanonicalDirectory, runSensitiveReplay } from './sensitive-replay.mjs';
 
-const scriptPath = fileURLToPath(import.meta.url);
-const rootDir = path.resolve(path.dirname(scriptPath), '..');
-const appConfig = JSON.parse(readFileSync(path.join(rootDir, 'app.json'), 'utf8'));
-const appPackage = appConfig.expo.android.package;
-const expectedVersionName = appConfig.expo.version;
-const expectedVersionCode = appConfig.expo.android.versionCode;
+const rootDir = projectRootFromScript(import.meta.url);
+const {
+  appPackage,
+  versionName: expectedVersionName,
+  versionCode: expectedVersionCode
+} = readAndroidAppConfig(rootDir);
 
 export function parseAgentDeviceList(output) {
   const parsed = JSON.parse(output);
@@ -40,20 +40,7 @@ function sha256(filePath) {
 }
 
 function runAdb(args) {
-  const result = spawnSync('adb', args, {
-    cwd: rootDir,
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe']
-  });
-  if (result.error) {
-    throw new Error(`adb 启动失败：${result.error.message}`);
-  }
-  if (result.status !== 0) {
-    throw new Error(
-      `adb ${args.join(' ')} 失败：${String(result.stderr || '').trim() || `退出码 ${result.status ?? 'unknown'}`}`
-    );
-  }
-  return String(result.stdout || '');
+  return runAdbCommand(args, { cwd: rootDir });
 }
 
 function parseAndroidAgentDeviceRecorders(output) {

@@ -1,4 +1,5 @@
 import { act, renderHook, waitFor } from '@testing-library/react-native';
+import { actAndWait } from '../../helpers/actAndWait';
 import type { ReadGateway } from '@/sources/readGateway';
 import { useForumCatalogRuntime } from '@/app/useForumCatalogRuntime';
 import { QueryTestWrapper } from '../QueryTestWrapper';
@@ -43,14 +44,10 @@ describe('forum catalog runtime', () => {
       { wrapper: QueryTestWrapper }
     );
     try {
-      await act(async () => {
-        await jest.advanceTimersByTimeAsync(7_400);
-      });
+      await actAndWait(() => jest.advanceTimersByTimeAsync(7_400));
       expect(requestSignal?.aborted).toBe(false);
       expect(onSettled).toHaveBeenLastCalledWith(false);
-      await act(async () => {
-        await jest.advanceTimersByTimeAsync(4_001);
-      });
+      await actAndWait(() => jest.advanceTimersByTimeAsync(4_001));
       expect(hook.result.current.categories).toEqual([{ source: 'v2ex', id: 'tech', name: '技术' }]);
       expect(onSettled).toHaveBeenLastCalledWith(true);
     } finally {

@@ -1,10 +1,9 @@
 // @vitest-environment node
-import type { FileUriPart } from '../../../tests/helpers/expoFileUri';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
-import { basename, dirname, join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { TopicDraft } from '@/domain/forum/topicComposer';
 const harness = vi.hoisted(() => ({ directory: '', failCopy: false, connections: [] as { close(): void }[] }));
@@ -15,63 +14,14 @@ vi.mock('expo-sqlite', async () => {
   };
 });
 vi.mock('expo-file-system', async () => {
-  const fs = await import('node:fs');
-  const { fileURLToPath, pathToFileURL } = await import('node:url');
-  const { fileUriFor } = await import('../../../tests/helpers/expoFileUri');
-  class Directory {
-    uri: string;
-    constructor(...parts: FileUriPart[]) {
-      this.uri = fileUriFor(parts) + '/';
-    }
-    create() {
-      fs.mkdirSync(fileURLToPath(this.uri), { recursive: true });
-    }
-    get exists() {
-      return fs.existsSync(fileURLToPath(this.uri));
-    }
-    get name() {
-      return basename(fileURLToPath(this.uri));
-    }
-    list(): (Directory | File)[] {
-      return fs
-        .readdirSync(fileURLToPath(this.uri), { withFileTypes: true })
-        .map((entry) => (entry.isDirectory() ? new Directory(this, entry.name) : new File(this, entry.name)));
-    }
-  }
-  class File {
-    uri: string;
-    constructor(...parts: FileUriPart[]) {
-      this.uri = fileUriFor(parts);
-    }
-    get exists() {
-      return fs.existsSync(fileURLToPath(this.uri));
-    }
-    get size() {
-      return fs.statSync(fileURLToPath(this.uri)).size;
-    }
-    get name() {
-      return basename(fileURLToPath(this.uri));
-    }
-    copy(target: File) {
-      if (harness.failCopy) {
-        fs.writeFileSync(fileURLToPath(target.uri), 'partial');
-        throw new Error('disk full');
-      }
-      fs.copyFileSync(fileURLToPath(this.uri), fileURLToPath(target.uri));
-    }
-    delete() {
-      fs.unlinkSync(fileURLToPath(this.uri));
-    }
-  }
-  return {
-    Directory,
-    File,
-    Paths: {
-      get document() {
-        return pathToFileURL(harness.directory).href + '/';
-      }
-    }
-  };
+  const { createNodeExpoFileSystemMock } = await import('../../../tests/helpers/expoFileSystemMock');
+  return createNodeExpoFileSystemMock({
+    getDirectory: () => harness.directory,
+    rootKey: 'document',
+    trailingSlash: true,
+    asyncCopy: false,
+    shouldFailCopy: () => harness.failCopy
+  });
 });
 
 const draft: TopicDraft = {

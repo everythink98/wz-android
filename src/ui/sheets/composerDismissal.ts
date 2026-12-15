@@ -1,3 +1,5 @@
+import { createListenerSet } from '@/domain/shared/listenerSet';
+
 type Request = { controller: AbortController; next?: () => void };
 type ClosePhase =
   | { kind: 'idle' }
@@ -8,11 +10,11 @@ const idle: ClosePhase = { kind: 'idle' };
 
 export function createComposerDismissal() {
   let phase: ClosePhase = idle;
-  const listeners = new Set<() => void>();
+  const listeners = createListenerSet();
   const publish = (next: ClosePhase) => {
     if (phase === next) return;
     phase = next;
-    listeners.forEach((listener) => listener());
+    listeners.notify();
   };
   const currentRequest = () => (phase.kind === 'saving' || phase.kind === 'saved' ? phase.request : undefined);
   const reset = () => {
@@ -23,10 +25,7 @@ export function createComposerDismissal() {
   return {
     snapshot: () => phase,
     isClosing: () => composerIsClosing(phase),
-    subscribe(listener: () => void) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
+    subscribe: listeners.subscribe,
     reset,
     close(
       save: ((signal: AbortSignal) => Promise<unknown>) | undefined,

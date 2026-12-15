@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, render, renderHook, waitFor } from '@testing-library/react-native';
-import { actResolveAndWait } from '../../helpers/actAndWait';
+import { actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 import { lazy, Suspense, useLayoutEffect } from 'react';
 import { Text } from 'react-native';
 import { createRoot } from 'test-renderer';
@@ -9,6 +9,7 @@ import { exportReaderBackupJson, MAX_BACKUP_JSON_BYTES, parseReaderBackupJson } 
 import { useBackupStatusController } from '@/features/more/useBackupStatusController';
 import { useDiagnosticLogController } from '@/features/more/useDiagnosticLogController';
 import * as diagnosticFiles from '@/platform/diagnostics/diagnosticFileStore';
+import { expectCalledOnce, expectNoCalls } from '../checks';
 
 const mockGetDocumentAsync = jest.fn<
   (...args: unknown[]) => Promise<{
@@ -194,9 +195,7 @@ describe('Backup status controller', () => {
         expect(setups).toBe(2);
         expect(controller.backupOperation).toBe('export');
         expect(mockSaveBackupDocument).toHaveBeenCalledTimes(1);
-        await act(async () => {
-          await controller.importBackupFile();
-        });
+        await actAndWait(() => controller.importBackupFile());
         expect(mockGetDocumentAsync).not.toHaveBeenCalled();
         await act(async () => root.render(<Harness notice={latestNotify} />));
         await act(async () => {
@@ -204,8 +203,7 @@ describe('Backup status controller', () => {
           else pending.reject(new Error('current backup failure'));
           await result;
         });
-        expect(exportBackup).toHaveBeenCalledTimes(1);
-        expect(latestNotify).toHaveBeenCalledTimes(1);
+        expectCalledOnce({ exportBackup, latestNotify });
         expect(latestNotify).toHaveBeenCalledWith(
           outcome === 'success' ? '备份已保存到所选位置' : 'current backup failure'
         );
@@ -238,8 +236,7 @@ describe('Backup status controller', () => {
           else pending.reject(new Error('retired import failure'));
           await result;
         });
-        expect(mockDeleteAsync).not.toHaveBeenCalled();
-        expect(notify).not.toHaveBeenCalled();
+        expectNoCalls({ mockDeleteAsync, notify });
       } finally {
         pending.resolve();
       }
@@ -283,9 +280,7 @@ describe('Backup status controller', () => {
     const hook = await renderHook(() =>
       useBackupStatusController({ notify, importBackup, exportBackup: async () => '{}' })
     );
-    await act(async () => {
-      await hook.result.current.importBackupFile();
-    });
+    await actAndWait(() => hook.result.current.importBackupFile());
     expect(mockGetDocumentAsync).toHaveBeenCalledWith(expect.objectContaining({ copyToCacheDirectory: false }));
     expect(importBackup).not.toHaveBeenCalled();
     expect(notify).toHaveBeenCalledWith(expect.stringContaining('备份文件过大'));
@@ -299,9 +294,7 @@ describe('Backup status controller', () => {
     const hook = await renderHook(() =>
       useBackupStatusController({ notify, importBackup, exportBackup: async () => '{}' })
     );
-    await act(async () => {
-      await hook.result.current.importBackupFile();
-    });
+    await actAndWait(() => hook.result.current.importBackupFile());
     expect(importBackup).toHaveBeenCalledWith('{broken');
     expect(notify).toHaveBeenCalledWith('备份格式不兼容');
     expect(mockDeleteAsync).not.toHaveBeenCalled();
@@ -314,12 +307,8 @@ describe('Backup status controller', () => {
     const hook = await renderHook(() =>
       useBackupStatusController({ notify, importBackup, exportBackup: async () => '{}' })
     );
-    await act(async () => {
-      await hook.result.current.importBackupFile();
-    });
-    expect(importBackup).not.toHaveBeenCalled();
-    expect(notify).not.toHaveBeenCalled();
-    expect(mockDeleteAsync).not.toHaveBeenCalled();
+    await actAndWait(() => hook.result.current.importBackupFile());
+    expectNoCalls({ importBackup, notify, mockDeleteAsync });
   });
   it('hands the complete file to the storage owner for merge against latest committed data', async () => {
     const json = exportReaderBackupJson(createEmptyReaderData());
@@ -329,9 +318,7 @@ describe('Backup status controller', () => {
     const hook = await renderHook(() =>
       useBackupStatusController({ notify, importBackup, exportBackup: async () => '{}' })
     );
-    await act(async () => {
-      await hook.result.current.importBackupFile();
-    });
+    await actAndWait(() => hook.result.current.importBackupFile());
     expect(importBackup).toHaveBeenCalledWith(json);
     expect(notify).toHaveBeenCalledWith('备份已恢复，本机资料已合并');
   });
@@ -346,14 +333,11 @@ describe('Backup status controller', () => {
     await act(async () => {
       result = hook.result.current.exportBackupFile();
     });
-    expect(mockWriteAsStringAsync).not.toHaveBeenCalled();
-    expect(mockIsSharingAvailableAsync).not.toHaveBeenCalled();
+    expectNoCalls({ mockWriteAsStringAsync, mockIsSharingAvailableAsync });
     await actResolveAndWait(exported, () => result, '{}');
     expect(exportBackup).toHaveBeenCalledTimes(1);
     expect(mockSaveBackupDocument).toHaveBeenCalledWith(expect.stringMatching(/\.json$/), '{}');
-    expect(mockWriteAsStringAsync).not.toHaveBeenCalled();
-    expect(mockShareAsync).not.toHaveBeenCalled();
-    expect(mockDeleteAsync).not.toHaveBeenCalled();
+    expectNoCalls({ mockWriteAsStringAsync, mockShareAsync, mockDeleteAsync });
     expect(notify).toHaveBeenCalledWith('备份已保存到所选位置');
   });
   it('does not report a canceled document picker as a saved backup', async () => {
@@ -362,11 +346,8 @@ describe('Backup status controller', () => {
     const hook = await renderHook(() =>
       useBackupStatusController({ notify, importBackup: async () => undefined, exportBackup: async () => '{}' })
     );
-    await act(async () => {
-      await hook.result.current.exportBackupFile();
-    });
-    expect(notify).not.toHaveBeenCalled();
-    expect(mockShareAsync).not.toHaveBeenCalled();
+    await actAndWait(() => hook.result.current.exportBackupFile());
+    expectNoCalls({ notify, mockShareAsync });
     expect(hook.result.current.backupOperation).toBe('idle');
   });
   it('reports document-write failures without a silent sharing fallback', async () => {
@@ -375,9 +356,7 @@ describe('Backup status controller', () => {
     const hook = await renderHook(() =>
       useBackupStatusController({ notify, importBackup: async () => undefined, exportBackup: async () => '{}' })
     );
-    await act(async () => {
-      await hook.result.current.exportBackupFile();
-    });
+    await actAndWait(() => hook.result.current.exportBackupFile());
     expect(notify).toHaveBeenCalledWith('备份写入失败');
     expect(mockShareAsync).not.toHaveBeenCalled();
     expect(hook.result.current.backupOperation).toBe('idle');

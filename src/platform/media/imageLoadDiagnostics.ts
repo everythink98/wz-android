@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import type { ImageURISource } from 'react-native';
 import { createTrace, finishDiagnosticTrace, markDiagnosticStage } from '@/platform/diagnostics/diagnostics';
 import { diagnosticRef, type DiagnosticFields } from '@/platform/diagnostics/diagnosticPolicy';
@@ -79,6 +79,30 @@ const inactiveImageEvents = {
   start: ignoreImageEvent
 };
 
+function serializeCanonicalJsonValue(value: unknown): string | undefined {
+  if (value === null) return 'null';
+  const kind = typeof value;
+  if (kind === 'string' || kind === 'boolean') return JSON.stringify(value);
+  if (kind === 'number') return Number.isFinite(value) ? String(value) : 'null';
+  if (kind !== 'object') return undefined;
+  const withToJson = value as { toJSON?: () => unknown };
+  if (typeof withToJson.toJSON === 'function') return serializeCanonicalJsonValue(withToJson.toJSON());
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => serializeCanonicalJsonValue(item) ?? 'null').join(',')}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (keys.length > 1) keys.sort();
+  let result = '{';
+  for (const key of keys) {
+    const serialized = serializeCanonicalJsonValue(record[key]);
+    if (serialized === undefined) continue;
+    if (result.length > 1) result += ',';
+    result += `${JSON.stringify(key)}:${serialized}`;
+  }
+  return result + '}';
+}
+
 export function useImageLoadDiagnostics(
   source: ImageURISource,
   attemptIdentity: string | number,
@@ -87,22 +111,22 @@ export function useImageLoadDiagnostics(
   mediaUri = source.uri
 ) {
   // Native sources are JSON records. Equal values must not rotate the trace header and reload the image.
-  const sourceKey = useMemo(
-    () =>
-      enabled
-        ? JSON.stringify(source, (_key, value) =>
-            value && typeof value === 'object' && !Array.isArray(value)
-              ? Object.fromEntries(Object.entries(value).sort(([left], [right]) => left.localeCompare(right)))
-              : value
-          )
-        : null,
-    [enabled, source]
-  );
+  const sourceKey = useMemo(() => (enabled ? (serializeCanonicalJsonValue(source) ?? null) : null), [enabled, source]);
+  const stableSourceRef = useRef<{ key: string | null; snapshot: ImageURISource | null }>({
+    key: null,
+    snapshot: null
+  });
+  if (stableSourceRef.current.key !== sourceKey) {
+    stableSourceRef.current = {
+      key: sourceKey,
+      snapshot: sourceKey === null ? null : (JSON.parse(sourceKey) as ImageURISource)
+    };
+  }
+  const stableSource = stableSourceRef.current.snapshot;
   const diagnostic = useMemo(() => {
     void attemptIdentity;
-    if (sourceKey === null) return null;
-    return imageLoadDiagnosticAttempt(JSON.parse(sourceKey) as ImageURISource, imageConsumer, mediaUri);
-  }, [attemptIdentity, imageConsumer, mediaUri, sourceKey]);
+    return stableSource ? imageLoadDiagnosticAttempt(stableSource, imageConsumer, mediaUri) : null;
+  }, [attemptIdentity, imageConsumer, mediaUri, stableSource]);
   useEffect(() => {
     if (!diagnostic) return;
     diagnostic.start();

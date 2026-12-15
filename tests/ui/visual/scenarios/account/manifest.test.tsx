@@ -4,6 +4,7 @@ import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
 import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
 import { accountVisualScenarios } from './manifest';
+import { expectTexts } from '../../../checks';
 
 describe('account visual scenarios', () => {
   it('classifies every Account capability without rendering external authentication surfaces', () => {
@@ -46,20 +47,14 @@ describe('account visual scenarios', () => {
         disabled: state === 'checking'
       });
       if (state === 'result') {
-        expect(view.getByText('检测结果')).toBeTruthy();
-        expect(view.getByText('已恢复')).toBeTruthy();
-        expect(view.getByText('请求已过期，请返回原页面重试。')).toBeTruthy();
+        expectTexts(view, '检测结果', '已恢复', '请求已过期，请返回原页面重试。');
       } else if (state === 'completed') {
-        expect(view.getByText('验证已完成')).toBeTruthy();
-        expect(view.getByText('已恢复')).toBeTruthy();
-        expect(view.getByText('已同步')).toBeTruthy();
+        expectTexts(view, '验证已完成', '已恢复', '已同步');
       } else if (state === 'blocked') {
-        expect(view.getByText('还需要一次验证')).toBeTruthy();
-        expect(view.getByText('仍被站点拦截')).toBeTruthy();
+        expectTexts(view, '还需要一次验证', '仍被站点拦截');
       }
       await fireEvent.press(view.getByRole('button', { name: '关闭' }));
       expect(view.queryByText('linux.do 安全验证')).toBeNull();
-      await view.unmount();
     }
   );
 
@@ -86,7 +81,6 @@ describe('account visual scenarios', () => {
     expect(view.queryByTestId('mock-webview')).toBeNull();
     await fireEvent.press(view.getByRole('button', { name: '关闭' }));
     expect(view.queryByText(title)).toBeNull();
-    await view.unmount();
   });
 
   it.each([
@@ -107,7 +101,6 @@ describe('account visual scenarios', () => {
     expect(view.getByRole('button', { name: new RegExp(`^${action}`) })).toBeTruthy();
     expect(view.getByRole('button', { name: '关闭' })).toBeTruthy();
     expect(view.queryByTestId('inline-turnstile-webview')).toBeNull();
-    await view.unmount();
   });
 
   it('reflows verifier choices when a narrow window uses larger text', async () => {

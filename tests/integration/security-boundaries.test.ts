@@ -5,6 +5,7 @@ import { buildExternalForumSearchUrl, isExternalForumSearchUrl } from '@/domain/
 import { isYaohuoRequestUrl, requireYaohuoRequestUrl } from '@/sources/yaohuo/protocol';
 import { isLinuxDoRequestUrl, isLinuxDoBrowserRequestPair } from '@/sources/linuxdo/browserFallback';
 import { isNodeSeekRequestUrl, isNodeSeekBrowserRequestPair } from '@/sources/nodeseek/browserFallback';
+import { expectExcludes } from '../unit/checks';
 
 const fakeSecret = 'fixed-fake-secret-do-not-leak';
 
@@ -93,14 +94,17 @@ describe('Android App security review guards', () => {
     });
 
     expect(exported).not.toContain(fakeSecret);
-    expect(exported).not.toContain('token');
-    expect(exported).not.toContain('authToken');
-    expect(exported).not.toContain('sessionId');
-    expect(exported).not.toContain('csrfToken');
-    expect(exported).not.toContain('access-token');
-    expect(exported).not.toContain('connect.sid');
-    expect(exported).not.toContain('password');
-    expect(exported).not.toContain('sidyaohuo');
+    expectExcludes(
+      exported,
+      'token',
+      'authToken',
+      'sessionId',
+      'csrfToken',
+      'access-token',
+      'connect.sid',
+      'password',
+      'sidyaohuo'
+    );
     expect(exported).toContain('https://www.nodeseek.com/post-1-1');
   });
 
@@ -125,11 +129,7 @@ describe('Android App security review guards', () => {
       'network-proxy-settings': fakeSecret
     });
 
-    expect(exported).not.toContain('networkProxy');
-    expect(exported).not.toContain('network-proxy-settings');
-    expect(exported).not.toContain('proxy.example.com');
-    expect(exported).not.toContain('1080');
-    expect(exported).not.toContain('demo-user');
+    expectExcludes(exported, 'networkProxy', 'network-proxy-settings', 'proxy.example.com', '1080', 'demo-user');
     expect(exported).not.toContain(fakeSecret);
   });
 });

@@ -107,6 +107,13 @@ export function prepareTopicShareContent(topic: TopicDetail): { html: string; im
   });
   normalizeForumContentMediaNodes(root);
   const includedPolls = new Set<TopicPoll>();
+  const byId = new Map<string, TopicPoll>();
+  const byName = new Map<string, TopicPoll>();
+  for (const poll of topic.polls ?? []) {
+    const { id, name } = poll;
+    if (id && !byId.has(id)) byId.set(id, poll);
+    if (name && !byName.has(name)) byName.set(name, poll);
+  }
   for (const node of root.querySelectorAll('*').reverse()) {
     changes.apply(node);
     const tag = node.rawTagName.toLowerCase();
@@ -145,7 +152,7 @@ export function prepareTopicShareContent(topic: TopicDetail): { html: string; im
     } else if (tag === FORUM_DISCOURSE_POLL_TAG || tag === FORUM_NODESEEK_POLL_TAG) {
       const field = tag === FORUM_NODESEEK_POLL_TAG ? 'id' : 'name';
       const value = attribute(field);
-      const poll = value && topic.polls?.find((candidate) => candidate[field] === value);
+      const poll = value && (field === 'id' ? byId : byName).get(value);
       if (poll) includedPolls.add(poll);
       changes.replace(node, poll ? pollHtml(poll) : linkedNotice('投票', ''));
     } else if (tag === 'forum-math-block' || tag === 'forum-math-inline') {

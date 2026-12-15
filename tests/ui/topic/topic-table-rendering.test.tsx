@@ -20,6 +20,7 @@ import {
   useTopicSplitDisclosureStore
 } from '@/features/topic/rendering/TopicSplitDisclosure';
 import { fireEvent, render, within } from '../render';
+import { expectCalledOnce, expectNoCalls } from '../checks';
 
 type MockPanGesture = {
   config: Record<string, unknown>;
@@ -164,32 +165,27 @@ jest.mock('react-native-reanimated', () => {
   ) {
     return ReactModule.createElement(Native.ScrollView, { ...props, ref });
   });
-  return {
-    ...actual,
-    default: { ...(actual.default || {}), ScrollView: AnimatedScrollView },
-    cancelAnimation: jest.fn(),
-    makeMutable: sharedValue,
-    scrollTo: (...args: unknown[]) => mockAnimatedScrollTo(...args),
-    useAnimatedReaction: (prepare: () => unknown, react: (value: unknown, previous: unknown) => void) => {
-      const previous = ReactModule.useRef<unknown>(null);
-      ReactModule.useEffect(() => {
-        const run = () => {
-          const value = prepare();
-          react(value, previous.current);
-          previous.current = value;
-        };
+  return require('../reanimatedMock').createReanimatedMock({
+    base: 'mock',
+    overrides: {
+      default: { ...(actual.default || {}), ScrollView: AnimatedScrollView },
+      cancelAnimation: jest.fn(),
+      makeMutable: sharedValue,
+      scrollTo: (...args: unknown[]) => mockAnimatedScrollTo(...args),
+      useAnimatedRef: () => ReactModule.useRef(null),
+      withDecay: (options: { clamp: [number, number]; velocity: number }) => mockWithDecay(options)
+    },
+    sharedValue,
+    trackAnimatedReactions: {
+      register: (run: () => void) => {
         mockAnimatedReactionRunners.push(run);
-        run();
         return () => {
           mockAnimatedReactionRunners = mockAnimatedReactionRunners.filter((candidate) => candidate !== run);
         };
-      }, [prepare, react]);
+      }
     },
-    useAnimatedRef: () => ReactModule.useRef(null),
-    useEvent: (handler: (event: unknown) => void) => (event: { nativeEvent: unknown }) => handler(event.nativeEvent),
-    useSharedValue: <Value,>(initialValue: Value) => ReactModule.useRef(sharedValue(initialValue)).current,
-    withDecay: (options: { clamp: [number, number]; velocity: number }) => mockWithDecay(options)
-  };
+    useEvent: true
+  });
 });
 
 jest.mock('react-native-worklets', () => ({
@@ -821,8 +817,7 @@ describe('native topic structured rendering', () => {
       horizontalState
     );
 
-    expect(horizontalState.activate).toHaveBeenCalledTimes(1);
-    expect(mockCancelNativeSelection).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ activate: horizontalState.activate, mockCancelNativeSelection });
     expect(mockPanGestures[0]?.config.block).toBe(mockNativeGestures[0]);
 
     const verticalState = { activate: jest.fn(), fail: jest.fn() };
@@ -835,8 +830,7 @@ describe('native topic structured rendering', () => {
       verticalState
     );
 
-    expect(verticalState.fail).toHaveBeenCalledTimes(1);
-    expect(mockCancelNativeSelection).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ fail: verticalState.fail, mockCancelNativeSelection });
   });
 
   it('claims a deliberate horizontal drag before native text selection can own it', async () => {
@@ -880,8 +874,7 @@ describe('native topic structured rendering', () => {
     const belowLock = { activate: jest.fn(), fail: jest.fn() };
     scroll.props.onTouchesDown?.({ allTouches: [{ absoluteX: 100, absoluteY: 200 }], numberOfTouches: 1 }, belowLock);
     scroll.props.onTouchesMove?.({ allTouches: [{ absoluteX: 103, absoluteY: 203 }], numberOfTouches: 1 }, belowLock);
-    expect(belowLock.activate).not.toHaveBeenCalled();
-    expect(belowLock.fail).not.toHaveBeenCalled();
+    expectNoCalls({ activate: belowLock.activate, fail: belowLock.fail });
 
     for (const { x, y } of [
       { x: 102, y: 205 },
@@ -933,8 +926,7 @@ describe('native topic structured rendering', () => {
         { allTouches: [{ absoluteX: 105, absoluteY: 201 }], numberOfTouches: 1 },
         invalidStartOwner
       );
-      expect(invalidStartOwner.activate).toHaveBeenCalledTimes(1);
-      expect(invalidStartOwner.fail).toHaveBeenCalledTimes(1);
+      expectCalledOnce({ activate: invalidStartOwner.activate, fail: invalidStartOwner.fail });
     }
 
     const missingMove = { activate: jest.fn(), fail: jest.fn() };
@@ -956,8 +948,7 @@ describe('native topic structured rendering', () => {
       },
       latePointer
     );
-    expect(latePointer.activate).toHaveBeenCalledTimes(1);
-    expect(latePointer.fail).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ activate: latePointer.activate, fail: latePointer.fail });
     scroll.props.onTouchesMove?.({ allTouches: [{ absoluteX: 105, absoluteY: 201 }], numberOfTouches: 1 }, latePointer);
     expect(latePointer.activate).toHaveBeenCalledTimes(2);
     expect(latePointer.fail).toHaveBeenCalledTimes(1);

@@ -124,21 +124,26 @@ function isIpv6Literal(literal: string) {
   );
 }
 
-function cleanProfile(value: unknown): NetworkProxyProfile | null {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return null;
-  }
-  const input = value as Partial<NetworkProxyProfile>;
-  const profile = {
-    id: cleanText(input.id),
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function normalizeProfileFields(input: Partial<NetworkProxyProfile>, allowEmptyPassword: boolean) {
+  return {
     name: cleanText(input.name),
     protocol: cleanProtocol(input.protocol),
     host: cleanText(input.host),
     port: cleanPort(input.port),
     username: cleanText(input.username) || undefined,
-    password: typeof input.password === 'string' ? input.password : undefined
+    password: typeof input.password === 'string' && (allowEmptyPassword || input.password) ? input.password : undefined
   };
-  return profile.id ? profile : null;
+}
+
+function cleanProfile(value: unknown): NetworkProxyProfile | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const input = value as Partial<NetworkProxyProfile>;
+  const id = cleanText(input.id);
+  return id ? { id, ...normalizeProfileFields(input, true) } : null;
 }
 
 export function normalizeNetworkProxyState(value: unknown): NetworkProxyState {
@@ -383,17 +388,11 @@ export function recoverReadNetworkRuntime(
   options: ReadNetworkRuntimeRecoveryOptions = {}
 ) {
   const currentGeneration = getReadNetworkRuntimeSnapshot().generation;
-  const trace =
-    options.trace ||
-    beginDiagnosticTrace('network', 'rotate-read-runtime', {
-      source
-    });
-  if (!Number.isSafeInteger(expectedGeneration) || expectedGeneration < 0 || expectedGeneration > currentGeneration) {
-    finishDiagnosticTrace(trace, 'failure', {
-      source,
-      generation: currentGeneration,
-      reason: 'invalid_generation'
-    });
+  const trace = options.trace || beginDiagnosticTrace('network', 'rotate-read-runtime', { source });
+  const failTrace = (reason: 'invalid_generation' | 'unsupported' | 'invalid_response', generation: number) =>
+    finishDiagnosticTrace(trace, 'failure', { source, generation, reason });
+  if (!isNonNegativeSafeInt(expectedGeneration) || expectedGeneration > currentGeneration) {
+    failTrace('invalid_generation', currentGeneration);
     return Promise.reject(new Error('读取网络运行时 generation 无效'));
   }
   const active = readNetworkRuntimeRecoveries.get(expectedGeneration);
@@ -404,7 +403,7 @@ export function recoverReadNetworkRuntime(
   const module = options.module || networkProxyNativeModule();
   const acknowledgeReadNetworkRuntimeApply = module?.acknowledgeReadNetworkRuntimeApply;
   if (!module?.recoverForumReadChannel || !acknowledgeReadNetworkRuntimeApply) {
-    finishDiagnosticTrace(trace, 'failure', { source, reason: 'unsupported', generation: expectedGeneration });
+    failTrace('unsupported', expectedGeneration);
     return Promise.reject(new Error('当前安装包不支持读取网络运行时自愈。'));
   }
   const recovery = module
@@ -417,11 +416,7 @@ export function recoverReadNetworkRuntime(
         !Number.isSafeInteger(result.generation) ||
         result.generation <= expectedGeneration
       ) {
-        finishDiagnosticTrace(trace, 'failure', {
-          source,
-          generation: expectedGeneration,
-          reason: 'invalid_response'
-        });
+        failTrace('invalid_response', expectedGeneration);
         throw new Error('读取网络运行时自愈失败');
       }
       publishReadNetworkRuntimeRotation(result.generation, source);
@@ -440,13 +435,7 @@ export function recoverReadNetworkRuntime(
           result.previousGeneration,
           result.generation
         ).catch(() => false);
-        if (!acknowledged) {
-          finishDiagnosticTrace(trace, 'failure', {
-            source,
-            generation: result.generation,
-            reason: 'invalid_response'
-          });
-        }
+        if (!acknowledged) failTrace('invalid_response', result.generation);
       }
       return result;
     })
@@ -460,14 +449,13 @@ export function recoverReadNetworkRuntime(
 }
 
 export async function retainReadNetworkRuntimeGeneration(generation: number, module = networkProxyNativeModule()) {
-  if (!Number.isSafeInteger(generation) || generation < 0 || !module?.retainReadNetworkGeneration) {
+  if (!isNonNegativeSafeInt(generation) || !module?.retainReadNetworkGeneration) {
     return null;
   }
   const lease = await module.retainReadNetworkGeneration(generation);
   if (
     typeof lease?.retained !== 'boolean' ||
-    !Number.isSafeInteger(lease.generation) ||
-    lease.generation < 0 ||
+    !isNonNegativeSafeInt(lease.generation) ||
     (lease.retained && lease.generation !== generation)
   ) {
     return null;
@@ -476,7 +464,7 @@ export async function retainReadNetworkRuntimeGeneration(generation: number, mod
 }
 
 export async function releaseReadNetworkRuntimeGeneration(generation: number, module = networkProxyNativeModule()) {
-  if (!Number.isSafeInteger(generation) || generation < 0 || !module?.releaseReadNetworkGeneration) {
+  if (!isNonNegativeSafeInt(generation) || !module?.releaseReadNetworkGeneration) {
     return false;
   }
   return module.releaseReadNetworkGeneration(generation);
@@ -485,11 +473,6 @@ export async function releaseReadNetworkRuntimeGeneration(generation: number, mo
 export function createNetworkProxyProfile(input: Partial<NetworkProxyProfile>): NetworkProxyProfile {
   return {
     id: input.id || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-    name: cleanText(input.name),
-    protocol: cleanProtocol(input.protocol),
-    host: cleanText(input.host),
-    port: cleanPort(input.port),
-    username: cleanText(input.username) || undefined,
-    password: typeof input.password === 'string' && input.password ? input.password : undefined
+    ...normalizeProfileFields(input, false)
   };
 }

@@ -1,4 +1,10 @@
-import { projectTestAccountSessions, testAccountUser } from '../../../tests/helpers/accountSessions';
+import {
+  createTestSiteSession,
+  createLoggedInSession,
+  projectTestAccountSessions,
+  testAccountUser,
+  createSiteSessionStates
+} from '../../../tests/helpers/accountSessions';
 import { describe, expect, it } from 'vitest';
 import {
   accountSessionAccess,
@@ -8,13 +14,13 @@ import {
   createAccountSessionViewModel,
   nodeSeekUserIdForSession,
   reduceSiteSessionState,
-  createSiteSessionStates,
   isSiteLoggedIn,
   isSiteVerificationReady,
   siteSessionIdentityKey,
   type SiteSessionState
 } from './siteSessionState';
 import type { UserIdentity } from '@/domain/forum/models';
+import { testForumUser } from '../../../tests/helpers/topicFixtures';
 
 describe('site session state', () => {
   it('keeps an uncertain logout across cookie events and releases it on confirmed identity events', () => {
@@ -83,18 +89,10 @@ describe('site session state', () => {
   it('keeps identity facts and trust in one normalized account snapshot', () => {
     const initial = createAccountSessionSnapshot('linuxdo');
     const confirmed = accountSessionSnapshotFromObservation(initial, {
-      session: {
-        site: 'linuxdo',
-        status: 'logged-in',
+      session: createLoggedInSession('linuxdo', {
         cookieSummary: ['_t'],
-        isVerifying: false,
-        currentUser: {
-          source: 'linuxdo',
-          id: '42',
-          username: 'alice',
-          url: 'https://linux.do/u/alice'
-        }
-      }
+        currentUser: testForumUser('linuxdo', '42', 'alice')
+      })
     });
 
     expect(createAccountSessionViewModel(confirmed)).toMatchObject({
@@ -112,12 +110,7 @@ describe('site session state', () => {
     });
 
     const malformed = accountSessionSnapshotFromObservation(confirmed, {
-      session: {
-        site: 'linuxdo',
-        status: 'logged-in',
-        cookieSummary: [],
-        isVerifying: false
-      }
+      session: createTestSiteSession('linuxdo', { status: 'logged-in' })
     });
     expect(createAccountSessionViewModel(malformed)).toMatchObject({
       status: 'logged-in',
@@ -128,12 +121,7 @@ describe('site session state', () => {
     });
 
     const anonymous = accountSessionSnapshotFromObservation(confirmed, {
-      session: {
-        site: 'linuxdo',
-        status: 'anonymous',
-        cookieSummary: [],
-        isVerifying: false
-      }
+      session: createTestSiteSession('linuxdo')
     });
     expect(createAccountSessionViewModel(anonymous)).toMatchObject({
       status: 'anonymous',
@@ -146,18 +134,14 @@ describe('site session state', () => {
 
   it('keeps workflow and recovery events on the same account snapshot without revoking confirmed identity', () => {
     const confirmed = accountSessionSnapshotFromObservation(createAccountSessionSnapshot('linuxdo'), {
-      session: {
-        site: 'linuxdo',
-        status: 'logged-in',
-        cookieSummary: [],
-        isVerifying: false,
+      session: createLoggedInSession('linuxdo', {
         currentUser: {
           source: 'linuxdo',
           id: '7',
           username: 'bob',
           url: 'https://www.linux.do/user/7'
         }
-      }
+      })
     });
 
     const checking = accountSessionSnapshotFromEvent(confirmed, { type: 'authorization-started' });
@@ -192,13 +176,11 @@ describe('site session state', () => {
   });
 
   it('keeps verification and login transitions explicit', () => {
-    const initial: SiteSessionState = {
-      site: 'linuxdo',
+    const initial: SiteSessionState = createTestSiteSession('linuxdo', {
       status: 'verified',
       cookieSummary: ['cf_clearance'],
-      isVerifying: false,
       lastVerifiedAt: '2026-06-06T01:00:00.000Z'
-    };
+    });
 
     const required = reduceSiteSessionState(initial, {
       type: 'verification-required',
@@ -237,24 +219,9 @@ describe('site session state', () => {
 
   it('distinguishes verified browser access from confirmed account login', () => {
     const states = createSiteSessionStates({
-      nodeseek: {
-        site: 'nodeseek',
-        status: 'verified',
-        cookieSummary: ['cf_clearance'],
-        isVerifying: false
-      },
-      linuxdo: {
-        site: 'linuxdo',
-        status: 'logged-in',
-        cookieSummary: ['cf_clearance', '_t'],
-        isVerifying: false
-      },
-      yaohuo: {
-        site: 'yaohuo',
-        status: 'logged-in',
-        cookieSummary: ['sidyaohuo'],
-        isVerifying: false
-      }
+      nodeseek: createTestSiteSession('nodeseek', { status: 'verified', cookieSummary: ['cf_clearance'] }),
+      linuxdo: createTestSiteSession('linuxdo', { status: 'logged-in', cookieSummary: ['cf_clearance', '_t'] }),
+      yaohuo: createTestSiteSession('yaohuo', { status: 'logged-in', cookieSummary: ['sidyaohuo'] })
     });
 
     expect(isSiteVerificationReady(states.nodeseek)).toBe(true);
@@ -310,26 +277,13 @@ describe('site session state', () => {
   it('builds verified, logged-in, and expired UI labels from session status', () => {
     const viewModels = projectTestAccountSessions(
       createSiteSessionStates({
-        nodeseek: {
-          site: 'nodeseek',
-          status: 'verified',
-          cookieSummary: ['cf_clearance'],
-          isVerifying: false
-        },
-        linuxdo: {
-          currentUser: testAccountUser('linuxdo'),
-          site: 'linuxdo',
-          status: 'logged-in',
-          cookieSummary: ['cf_clearance', '_t'],
-          isVerifying: false
-        },
-        yaohuo: {
-          site: 'yaohuo',
+        nodeseek: createTestSiteSession('nodeseek', { status: 'verified', cookieSummary: ['cf_clearance'] }),
+        linuxdo: createLoggedInSession('linuxdo', { cookieSummary: ['cf_clearance', '_t'] }),
+        yaohuo: createTestSiteSession('yaohuo', {
           status: 'expired',
           cookieSummary: ['sidyaohuo'],
-          isVerifying: false,
           lastError: '妖火登录已失效'
-        }
+        })
       })
     );
 
@@ -362,25 +316,9 @@ describe('site session state', () => {
   it('uses readable account summaries instead of cookie names', () => {
     const sessions = projectTestAccountSessions(
       createSiteSessionStates({
-        nodeseek: {
-          currentUser: testAccountUser('nodeseek'),
-          site: 'nodeseek',
-          status: 'logged-in',
-          cookieSummary: ['session'],
-          isVerifying: false
-        },
-        linuxdo: {
-          site: 'linuxdo',
-          status: 'anonymous',
-          cookieSummary: [],
-          isVerifying: false
-        },
-        yaohuo: {
-          site: 'yaohuo',
-          status: 'expired',
-          cookieSummary: ['sidyaohuo'],
-          isVerifying: false
-        }
+        nodeseek: createLoggedInSession('nodeseek', { cookieSummary: ['session'] }),
+        linuxdo: createTestSiteSession('linuxdo'),
+        yaohuo: createTestSiteSession('yaohuo', { status: 'expired', cookieSummary: ['sidyaohuo'] })
       })
     );
 
@@ -402,12 +340,7 @@ describe('site session state', () => {
       {
         status: 'logged-in',
         cookieSummary: ['session'],
-        currentUser: {
-          source: 'nodeseek',
-          id: '48872',
-          username: '当前账号',
-          url: 'https://www.nodeseek.com/space/48872'
-        }
+        currentUser: testForumUser('nodeseek', '48872', '当前账号')
       },
       48872
     ],
@@ -478,13 +411,11 @@ describe('site session state', () => {
   });
 
   it('keeps the previous session when an account check fails', () => {
-    const initial: SiteSessionState = {
-      site: 'linuxdo',
+    const initial: SiteSessionState = createTestSiteSession('linuxdo', {
       status: 'logged-in',
       cookieSummary: ['cf_clearance', '_t'],
-      isVerifying: false,
       lastVerifiedAt: '2026-06-06T02:01:00.000Z'
-    };
+    });
 
     const checked = reduceSiteSessionState(initial, {
       type: 'check-failed',
@@ -500,12 +431,7 @@ describe('site session state', () => {
   });
 
   it('keeps a confirmed identity while a challenged read recovery is retried', () => {
-    const currentUser: UserIdentity = {
-      source: 'linuxdo',
-      id: '42',
-      username: 'alice',
-      url: 'https://linux.do/u/alice'
-    };
+    const currentUser: UserIdentity = testForumUser('linuxdo', '42', 'alice');
     const loggedIn = reduceSiteSessionState(createSiteSessionStates().linuxdo, {
       type: 'cookie-loaded',
       cookieSummary: ['cf_clearance', '_t'],

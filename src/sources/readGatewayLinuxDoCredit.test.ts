@@ -4,26 +4,19 @@ import type { Fetcher } from '@/platform/network/request';
 import { LinuxDoCreditError } from '@/domain/forum/linuxDoCredit';
 import { LinuxDoCloudflareError } from '@/platform/network/cloudflareChallenge';
 
-vi.mock('expo-secure-store', () => ({
-  getItemAsync: vi.fn(async () => null),
-  setItemAsync: vi.fn(),
-  deleteItemAsync: vi.fn()
-}));
+vi.mock('expo-secure-store', async () => (await import('../../tests/helpers/storageMocks')).emptySecureStore());
 vi.mock('@/platform/network/networkProxy', () => ({ recoverReadNetworkRuntime: vi.fn() }));
+import { createSessionRuntimeSnapshot } from '../../tests/helpers/accountSessions';
 import { createReadGateway } from './readGateway';
 
-function session(overrides: Partial<SessionRuntimeSnapshot> = {}): SessionRuntimeSnapshot {
-  return {
-    source: 'linuxdo',
+const session = (overrides: Partial<SessionRuntimeSnapshot> = {}) =>
+  createSessionRuntimeSnapshot('linuxdo', {
     authenticated: true,
-    authSurfaceOpen: false,
     identityKey: 'linuxdo:alice',
     identityTrust: 'confirmed',
     sessionEpoch: 4,
-    sourceEnabled: true,
     ...overrides
-  };
-}
+  });
 const account = {
   error_msg: '',
   data: { id: '7', username: 'alice', available_balance: '123456789012345.67', pending_balance: '1.20' }

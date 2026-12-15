@@ -17,6 +17,20 @@ describe('startup module evaluation', () => {
       '@/features/notifications/NotificationSettingsRoute',
       '@/ui/composer/generated/editorDocument.js',
       '@/features/topic/rendering/mathJaxSvg',
+      '@/sources/discourseNotifications',
+      '@/sources/nodeseek/notifications',
+      '@/sources/yaohuo/notifications',
+      '@/sources/searchRead',
+      '@/sources/linuxdo/search',
+      '@/sources/linuxdo/level',
+      '@/sources/linuxdo/interactionConfig',
+      '@/sources/linuxdo/topicCreation',
+      '@/sources/linuxdo/topicEditing',
+      '@/sources/nodeseek/topicEditing',
+      '@/sources/yaohuo/topicEditing',
+      '@/sources/yaohuo/accountData',
+      '@/sources/v2ex/account',
+      '@/sources/yaohuo/user',
       'expo-sharing'
     ];
     const loads = modules.map(() => jest.fn(() => ({})));
@@ -28,7 +42,7 @@ describe('startup module evaluation', () => {
       const constants = require('expo-constants');
       expect(constants.default.executionEnvironment).toBe(constants.ExecutionEnvironment.Bare);
       expect(require('expo').isRunningInExpoGo()).toBe(false);
-      loads.forEach((load) => expect(load).not.toHaveBeenCalled());
+      expect(modules.filter((_, index) => loads[index].mock.calls.length > 0)).toEqual([]);
     });
     modules.forEach((name) => jest.dontMock(name));
   });
@@ -43,7 +57,7 @@ describe('startup module evaluation', () => {
     jest.isolateModules(() => {
       modules.forEach((name, index) => jest.doMock(name, loads[index]));
       require('@/features/notifications/NotificationRoute');
-      loads.forEach((load) => expect(load).not.toHaveBeenCalled());
+      expect(modules.filter((_, index) => loads[index].mock.calls.length > 0)).toEqual([]);
     });
     modules.forEach((name) => jest.dontMock(name));
   });

@@ -5,10 +5,10 @@ import { Animated, Dimensions, StyleSheet, Vibration, View } from 'react-native'
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import { ThumbsUp } from 'lucide-react-native';
 import { act, fireEvent, render, waitFor, within } from '../render';
+import { actResolveAndWait } from '../../helpers/actAndWait';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { testLinuxDoInteractionConfig, testPostInteractionReads } from '../topicInteractionFixture';
-import { projectTestAccountSessions, testAccountUser } from '../../helpers/accountSessions';
-import { createSiteSessionStates } from '@/domain/session/siteSessionState';
+import { projectTestAccountSessions, testAccountUser, createSiteSessionStates } from '../../helpers/accountSessions';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import type { DiscourseBoost, Reply, TopicDetail } from '@/domain/forum/models';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
@@ -26,23 +26,24 @@ import {
 } from '@/features/topic/components/LinuxDoPostInteractions';
 import { createTopicStyles } from '@/features/topic/styles';
 import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
+import { layoutEvent } from '../../helpers/nativeEvents';
 
 const mockBoostKeyboard = { height: { value: 0 }, state: { value: 4 } };
 jest.mock('react-native-keyboard-controller', () => ({
   ...require('../keyboardControllerMock').default,
   useAnimatedKeyboard: () => mockBoostKeyboard
 }));
-jest.mock('react-native-reanimated', () => ({
-  ...jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated'),
-  __esModule: true,
-  default: jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated').default,
-
-  withTiming: (target: number, _config: unknown, callback?: (finished: boolean) => void) => {
-    callback?.(true);
-    return target;
-  },
-  runOnJS: (callback: (...args: unknown[]) => unknown) => callback
-}));
+jest.mock('react-native-reanimated', () =>
+  require('../reanimatedMock').createReanimatedMock({
+    directRunners: true,
+    overrides: {
+      withTiming: (target: number, _config: unknown, callback?: (finished: boolean) => void) => {
+        callback?.(true);
+        return target;
+      }
+    }
+  })
+);
 
 const reply: Reply = {
   author: 'alice',
@@ -258,9 +259,7 @@ function sixBoosts(): DiscourseBoost[] {
 async function measureBoostContainer(view: Awaited<ReturnType<typeof render>>, postId: number) {
   const bubbles = view.getByTestId(`post-boost-viewport-${postId}`).children[0];
   if (typeof bubbles === 'string') throw new Error('Expected the boost layout container');
-  await fireEvent(bubbles, 'layout', {
-    nativeEvent: { layout: { x: 0, y: 0, width: 320, height: 192 } }
-  });
+  await fireEvent(bubbles, 'layout', layoutEvent(320, 192));
   return bubbles;
 }
 
@@ -364,18 +363,14 @@ describe('LinuxDo native post interactions', () => {
       expect(within(actions).getByLabelText('添加加电')).toBeTruthy();
       expect(view.queryByLabelText('加电 第6条')).toBeNull();
 
-      await fireEvent(bubbles, 'layout', {
-        nativeEvent: { layout: { x: 0, y: 0, width: 200, height: 192 } }
-      });
+      await fireEvent(bubbles, 'layout', layoutEvent(200, 192));
       expect(StyleSheet.flatten(view.getByTestId(`post-boost-actions-${postId}`).props.style).position).not.toBe(
         'absolute'
       );
       expect(view.getByLabelText('加电 第5条')).toBeTruthy();
       expect(view.queryByLabelText('加电 第6条')).toBeNull();
 
-      await fireEvent(bubbles, 'layout', {
-        nativeEvent: { layout: { x: 0, y: 0, width: 320, height: 192 } }
-      });
+      await fireEvent(bubbles, 'layout', layoutEvent(320, 192));
       expect(view.getByTestId(`post-boost-actions-${postId}`)).toHaveStyle({
         position: 'absolute',
         left: 126,
@@ -398,9 +393,7 @@ describe('LinuxDo native post interactions', () => {
       expect(view.queryByLabelText('查看全部 6 条加电')).toBeNull();
       expect(view.getByLabelText('加电 第6条')).toBeTruthy();
 
-      await fireEvent(view.getByTestId(`post-boost-${postId}-25`), 'layout', {
-        nativeEvent: { layout: { x: 0, y: 160, width: 120, height: 32 } }
-      });
+      await fireEvent(view.getByTestId(`post-boost-${postId}-25`), 'layout', layoutEvent(120, 32, 160));
       for (const index of [1, 2, 3, 4, 5]) {
         expect(view.getByLabelText(`加电 第${index}条`)).toBeTruthy();
       }
@@ -628,10 +621,7 @@ describe('LinuxDo native post interactions', () => {
       expect(view.queryByLabelText('加电内容')).toBeNull();
       expect(fetcher).not.toHaveBeenCalled();
     } finally {
-      await act(async () => {
-        config.resolve(testLinuxDoInteractionConfig);
-        await config.promise;
-      });
+      await actResolveAndWait(config, () => config.promise, testLinuxDoInteractionConfig);
       await waitFor(() => expect(appQueryClient.isFetching({ queryKey: forumQueryKeys.interactionConfig(0) })).toBe(0));
       await view.unmount();
     }

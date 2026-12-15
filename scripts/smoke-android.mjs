@@ -1,10 +1,9 @@
-import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
+import { projectRootFromScript, readAndroidAppConfig, runAdbCommand } from './adb-runtime.mjs';
 import {
   assertAgentDeviceVersion,
   deviceSelectionArgs,
@@ -14,10 +13,8 @@ import {
 import { inspectDeviceApk, installDeviceApk } from './device-apk-install.mjs';
 import { matchingAndroidDevices, parseAgentDeviceList, runDeviceReplay } from './run-device-replay.mjs';
 
-const scriptPath = fileURLToPath(import.meta.url);
-const rootDir = path.resolve(path.dirname(scriptPath), '..');
-const appConfig = JSON.parse(readFileSync(path.join(rootDir, 'app.json'), 'utf8'));
-const appPackage = appConfig.expo.android.package;
+const rootDir = projectRootFromScript(import.meta.url);
+const { appPackage } = readAndroidAppConfig(rootDir);
 const defaultApkPath = path.join(
   rootDir,
   'android',
@@ -92,21 +89,7 @@ function verifyLogWindow(runAgentDeviceCommand = runAgentDevice) {
 }
 
 function runAdb(args, { allowFailure = false } = {}) {
-  const result = spawnSync('adb', args, {
-    cwd: rootDir,
-    encoding: 'utf8',
-    maxBuffer: 16 * 1024 * 1024,
-    stdio: ['ignore', 'pipe', 'pipe']
-  });
-  if (result.error) {
-    throw new Error(`adb 启动失败：${result.error.message}`);
-  }
-  if (result.status !== 0 && !allowFailure) {
-    throw new Error(
-      `adb ${args.join(' ')} 失败：${String(result.stderr || '').trim() || `退出码 ${result.status ?? 'unknown'}`}`
-    );
-  }
-  return String(result.stdout || '');
+  return runAdbCommand(args, { cwd: rootDir, allowFailure, maxBuffer: 16 * 1024 * 1024 });
 }
 
 function escapeRegex(value) {

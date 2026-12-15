@@ -82,7 +82,7 @@ function NotificationListPlaceholder({ animating, label }: { animating: boolean;
     <ContentLoadingPlaceholder animating={animating} label={label} style={styles.rowSurface}>
       {(['87%', '74%', '92%'] as const).map((width) => (
         <View key={width} style={styles.row}>
-          <SkeletonBlock style={{ width: 32, height: 32, borderRadius: 16 }} />
+          <SkeletonBlock style={styles.placeholderAvatar} />
           <View style={styles.rowBody}>
             <SkeletonBlock style={{ width: '39%', height: styles.actorText.fontSize }} />
             <SkeletonBlock style={{ width, height: styles.title.fontSize }} />

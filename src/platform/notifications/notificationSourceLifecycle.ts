@@ -1,4 +1,5 @@
 import { notificationSources, type NotificationSource } from '@/domain/forum/sourceCatalog';
+import { createListenerSet } from '@/domain/shared/listenerSet';
 
 export type NotificationSourceLifecycle =
   | { phase: 'clean' | 'cleanup-required' }
@@ -11,20 +12,15 @@ export function createNotificationSourceLifecycleRegistry() {
   let snapshot = Object.fromEntries(
     notificationSources.map((source) => [source, { phase: 'clean' }])
   ) as SourceLifecycles;
-  const listeners = new Set<() => void>();
+  const listeners = createListenerSet();
   const publish = (next: SourceLifecycles) => {
     snapshot = next;
-    for (const listener of listeners) listener();
+    listeners.notify();
   };
 
   return {
     getSnapshot: () => snapshot,
-    subscribe(listener: () => void) {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    },
+    subscribe: listeners.subscribe,
     markCleaning(sources: readonly NotificationSource[]) {
       let next = snapshot;
       for (const source of sources) {

@@ -1,3 +1,4 @@
+import webStyles from '@/platform/web/styles.generated.json';
 import { safeInjectedJson } from '@/domain/network/scriptEncoding';
 import { LINUXDO_URL, NODESEEK_URL, YAOHUO_URL } from '@/domain/forum/sourceUrls';
 import type {
@@ -143,15 +144,16 @@ const STAGE1_SUBFRAME_ORIGINS: Record<Stage1CaptchaProvider, readonly string[]> 
   aliyun: ['https://*.alicdn.com', 'https://*.aliyuncs.com', 'https://*.aliyun.com', 'about:blank', 'about:srcdoc']
 };
 
+function buildStage1Csp(hosts: string, includeFontSrc = true): string {
+  const fontSrc = includeFontSrc ? ` font-src ${hosts} data:;` : '';
+  return `default-src 'none'; script-src 'unsafe-inline' ${hosts}; style-src 'unsafe-inline' ${hosts}; img-src ${hosts} data: blob:;${fontSrc} connect-src ${hosts}; frame-src ${hosts}; form-action 'none'; frame-ancestors 'none'`;
+}
+
 const STAGE1_CSPS: Record<Stage1CaptchaProvider, string> = {
-  turnstile:
-    "default-src 'none'; script-src 'unsafe-inline' https://challenges.cloudflare.com; style-src 'unsafe-inline' https://challenges.cloudflare.com; img-src https://challenges.cloudflare.com data: blob:; connect-src https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; form-action 'none'; frame-ancestors 'none'",
-  hcaptcha:
-    "default-src 'none'; script-src 'unsafe-inline' https://hcaptcha.com https://*.hcaptcha.com; style-src 'unsafe-inline' https://hcaptcha.com https://*.hcaptcha.com; img-src https://hcaptcha.com https://*.hcaptcha.com data: blob:; font-src https://hcaptcha.com https://*.hcaptcha.com data:; connect-src https://hcaptcha.com https://*.hcaptcha.com; frame-src https://hcaptcha.com https://*.hcaptcha.com; form-action 'none'; frame-ancestors 'none'",
-  engagelab:
-    "default-src 'none'; script-src 'unsafe-inline' https://*.engagelab.com; style-src 'unsafe-inline' https://*.engagelab.com; img-src https://*.engagelab.com data: blob:; font-src https://*.engagelab.com data:; connect-src https://*.engagelab.com; frame-src https://*.engagelab.com; form-action 'none'; frame-ancestors 'none'",
-  aliyun:
-    "default-src 'none'; script-src 'unsafe-inline' https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com; style-src 'unsafe-inline' https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com; img-src https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com data: blob:; font-src https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com data:; connect-src https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com; frame-src https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com; form-action 'none'; frame-ancestors 'none'"
+  turnstile: buildStage1Csp('https://challenges.cloudflare.com', false),
+  hcaptcha: buildStage1Csp('https://hcaptcha.com https://*.hcaptcha.com'),
+  engagelab: buildStage1Csp('https://*.engagelab.com'),
+  aliyun: buildStage1Csp('https://*.alicdn.com https://*.aliyuncs.com https://*.aliyun.com')
 };
 
 const SITE_ORIGINS: Record<CustomLoginSite, string> = {
@@ -199,44 +201,26 @@ export function getStage1AllowedSubframeOrigins(provider: Stage1CaptchaProvider)
   return STAGE1_SUBFRAME_ORIGINS[provider];
 }
 
+function isPositiveFinite(value?: number): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
 export function computeTurnstileScale(containerWidth?: number): number {
-  if (typeof containerWidth !== 'number' || !Number.isFinite(containerWidth) || containerWidth <= 0) {
-    return 1;
-  }
-  if (containerWidth >= 304) return 1;
+  if (!isPositiveFinite(containerWidth) || containerWidth >= 304) return 1;
   return Number(Math.max(0.72, Math.min(1, containerWidth / 304)).toFixed(4));
 }
 
 export function computeHCaptchaSize(containerWidth?: number): 'compact' | 'normal' {
-  if (
-    typeof containerWidth === 'number' &&
-    Number.isFinite(containerWidth) &&
-    containerWidth > 0 &&
-    containerWidth < 304
-  ) {
-    return 'compact';
-  }
-  return 'normal';
+  return isPositiveFinite(containerWidth) && containerWidth < 304 ? 'compact' : 'normal';
 }
 
 export function computeAliyunCaptchaRem(containerWidth?: number): number {
-  if (typeof containerWidth !== 'number' || !Number.isFinite(containerWidth) || containerWidth <= 0) {
-    return 1;
-  }
-  if (containerWidth >= 380) return 1;
+  if (!isPositiveFinite(containerWidth) || containerWidth >= 380) return 1;
   return Number(Math.max(0.8, Math.min(1, (containerWidth - 24) / 344)).toFixed(3));
 }
 
 export function isStage1CaptchaPayloadExpired(payload: Stage1CaptchaPayload, now = Date.now()): boolean {
-  const ttlMs =
-    payload.provider === 'engagelab'
-      ? STAGE1_CAPTCHA_DEFAULTS.engagelab.clientTtlMs
-      : payload.provider === 'aliyun'
-        ? STAGE1_CAPTCHA_DEFAULTS.aliyun.clientTtlMs
-        : payload.provider === 'hcaptcha'
-          ? STAGE1_CAPTCHA_DEFAULTS.hcaptcha.clientTtlMs
-          : STAGE1_CAPTCHA_DEFAULTS.turnstile.clientTtlMs;
-  return now - payload.obtainedAt >= ttlMs;
+  return now - payload.obtainedAt >= STAGE1_CAPTCHA_DEFAULTS[payload.provider].clientTtlMs;
 }
 
 export function isTrustedCustomLoginMessageOrigin(site: CustomLoginSite, nativeUrl: string): boolean {
@@ -273,10 +257,7 @@ function stage1HtmlDocument(csp: string, bodyStyles: string, bodyMarkup: string,
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
 <meta http-equiv="Content-Security-Policy" content="${escapeHtmlAttribute(csp)}" />
-<style>
-html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: transparent; overflow-x: hidden; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-${bodyStyles}
-</style>
+<style>${bodyStyles}</style>
 </head>
 <body>
 ${bodyMarkup}
@@ -285,6 +266,70 @@ ${scriptBody}
 </script>
 </body>
 </html>`;
+}
+
+function stage1BridgeSetupJs(
+  site: Stage1CaptchaHtmlOptions['site'],
+  provider: Stage1CaptchaHtmlOptions['provider'],
+  nonce: string,
+  guardCleanedPost = false
+) {
+  return `if (window.top !== window || !window.ReactNativeWebView) return;
+  const site = ${safeInjectedJson(site)};
+  const provider = ${safeInjectedJson(provider)};
+  const nonce = ${safeInjectedJson(nonce)};
+  const post = (payload) => {
+    if (${guardCleanedPost ? 'cleaned || ' : ''}!window.ReactNativeWebView) return;
+    window.ReactNativeWebView.postMessage(JSON.stringify({ site, provider, nonce, ...payload }));
+  };`;
+}
+
+function stage1TimersJs(names: readonly string[]) {
+  return `${names.map((name) => `let ${name} = null;`).join('\n  ')}
+  const clearTimers = () => {
+    ${names.map((name) => `if (${name} !== null) { clearTimeout(${name}); ${name} = null; }`).join('\n    ')}
+  };`;
+}
+
+function stage1BindCleanupJs(cleanupExpr: string) {
+  return `window.__wzCaptchaCleanup = ${cleanupExpr};
+  window.addEventListener('pagehide', window.__wzCaptchaCleanup, { once: true });`;
+}
+
+function stage1SettledFailJs(cleanupCall = 'clearTimers()', allowExtra = false) {
+  const extraParam = allowExtra ? ', extra' : '';
+  const extraSpread = allowExtra ? ', ...extra' : '';
+  return `const fail = (reason, message${extraParam}) => {
+    if (settled) return;
+    settled = true;
+    ${cleanupCall};
+    post({ type: 'stage1-error', reason, message${extraSpread} });
+  };`;
+}
+
+function stage1ScriptLoaderJs({
+  src,
+  readyCheck,
+  onReady,
+  defer = false,
+  onLoad,
+  onError
+}: {
+  src: string;
+  readyCheck?: string;
+  onReady?: string;
+  defer?: boolean;
+  onLoad?: string;
+  onError: string;
+}) {
+  const readyBranch = readyCheck && onReady ? `if (${readyCheck}) { ${onReady}; return; }\n  ` : '';
+  return `${readyBranch}const script = document.createElement('script');
+  script.src = ${safeInjectedJson(src)};
+  script.async = true;${defer ? '\n  script.defer = true;' : ''}${onLoad ? `\n  script.onload = ${onLoad};` : ''}
+  script.onerror = () => {
+    ${onError}
+  };
+  document.head.appendChild(script);`;
 }
 
 function buildTurnstileStage1Html(options: Stage1CaptchaHtmlOptions) {
@@ -301,17 +346,9 @@ function buildTurnstileStage1Html(options: Stage1CaptchaHtmlOptions) {
   const scale = computeTurnstileScale(options.containerWidth);
   const csp = getStage1ContentSecurityPolicy('turnstile');
 
-  const bodyStyles = `
-body { display: flex; align-items: flex-start; justify-content: center; }
-#turnstile-wrap { width: 100%; display: flex; justify-content: center; transform: scale(${scale}); transform-origin: top center; }
-#turnstile-slot { min-width: 300px; min-height: 65px; display: flex; justify-content: center; align-items: center; }`;
-
   const scriptBody = `
 (() => {
-  if (window.top !== window || !window.ReactNativeWebView) return;
-  const site = ${safeInjectedJson(options.site)};
-  const provider = 'turnstile';
-  const nonce = ${safeInjectedJson(safeNonce)};
+  ${stage1BridgeSetupJs(options.site, 'turnstile', safeNonce, true)}
   const sitekey = ${safeInjectedJson(siteKey)};
   const action = ${safeInjectedJson(action || null)};
   const theme = ${safeInjectedJson(theme)};
@@ -320,17 +357,7 @@ body { display: flex; align-items: flex-start; justify-content: center; }
   const timeoutMs = ${STAGE1_CAPTCHA_DEFAULTS.turnstile.timeoutMs};
   let widgetId = null;
   let cleaned = false;
-  let slowTimer = null;
-  let timeoutTimer = null;
-
-  const post = (payload) => {
-    if (cleaned || !window.ReactNativeWebView) return;
-    window.ReactNativeWebView.postMessage(JSON.stringify({ site, provider, nonce, ...payload }));
-  };
-  const clearTimers = () => {
-    if (slowTimer !== null) { clearTimeout(slowTimer); slowTimer = null; }
-    if (timeoutTimer !== null) { clearTimeout(timeoutTimer); timeoutTimer = null; }
-  };
+  ${stage1TimersJs(['slowTimer', 'timeoutTimer'])}
   const armTimers = () => {
     clearTimers();
     slowTimer = setTimeout(() => {
@@ -395,36 +422,30 @@ body { display: flex; align-items: flex-start; justify-content: center; }
     armTimers();
     renderWidget();
   };
-  window.__wzCaptchaCleanup = () => {
+  ${stage1BindCleanupJs(`() => {
     cleaned = true;
     clearTimers();
     if (window.turnstile && widgetId !== null && typeof window.turnstile.remove === 'function') {
       try { window.turnstile.remove(widgetId); } catch {}
     }
     widgetId = null;
-  };
-  window.addEventListener('pagehide', window.__wzCaptchaCleanup, { once: true });
+  }`)}
   window.__wzTurnstileOnLoad = () => renderWidget();
   post({ type: 'stage1-status', status: 'loading' });
   armTimers();
-  if (window.turnstile && typeof window.turnstile.render === 'function') {
-    renderWidget();
-    return;
-  }
-  const script = document.createElement('script');
-  script.src = ${safeInjectedJson(STAGE1_CAPTCHA_DEFAULTS.turnstile.scriptUrl)};
-  script.async = true;
-  script.defer = true;
-  script.onerror = () => {
-    clearTimers();
-    post({ type: 'stage1-error', reason: 'sdk-error', message: 'Cloudflare 验证脚本加载失败，请检查网络或切换验证方式。' });
-  };
-  document.head.appendChild(script);
+  ${stage1ScriptLoaderJs({
+    src: STAGE1_CAPTCHA_DEFAULTS.turnstile.scriptUrl,
+    readyCheck: "window.turnstile && typeof window.turnstile.render === 'function'",
+    onReady: 'renderWidget()',
+    defer: true,
+    onError:
+      "clearTimers();\n    post({ type: 'stage1-error', reason: 'sdk-error', message: 'Cloudflare 验证脚本加载失败，请检查网络或切换验证方式。' });"
+  })}
 })();`;
 
   return stage1HtmlDocument(
     csp,
-    bodyStyles,
+    webStyles.turnstile.replace('var(--captcha-scale)', String(scale)),
     '<div id="turnstile-wrap"><div id="turnstile-slot"></div></div>',
     scriptBody
   );
@@ -437,47 +458,27 @@ function buildHCaptchaStage1Html(options: Stage1CaptchaHtmlOptions) {
   const size = computeHCaptchaSize(options.containerWidth);
   const csp = getStage1ContentSecurityPolicy('hcaptcha');
 
-  const bodyStyles = `
-body { display: flex; align-items: center; justify-content: center; padding: 16px 0; box-sizing: border-box; }
-#hcaptcha-slot { display: flex; justify-content: center; align-items: center; }`;
-
   const scriptBody = `
 (() => {
-  if (window.top !== window || !window.ReactNativeWebView) return;
-  const site = ${safeInjectedJson(options.site)};
-  const provider = 'hcaptcha';
-  const nonce = ${safeInjectedJson(safeNonce)};
+  ${stage1BridgeSetupJs(options.site, 'hcaptcha', safeNonce)}
   const sitekey = ${safeInjectedJson(siteKey)};
   const theme = ${safeInjectedJson(theme)};
   const size = ${safeInjectedJson(size)};
   const timeoutMs = ${STAGE1_CAPTCHA_DEFAULTS.hcaptcha.timeoutMs};
   let widgetId = null;
   let settled = false;
-  let timeoutTimer = null;
-
-  const post = (payload) => {
-    if (!window.ReactNativeWebView) return;
-    window.ReactNativeWebView.postMessage(JSON.stringify({ site, provider, nonce, ...payload }));
-  };
-  const clearTimers = () => {
-    if (timeoutTimer !== null) { clearTimeout(timeoutTimer); timeoutTimer = null; }
-  };
-  const cleanup = () => {
+  ${stage1TimersJs(['timeoutTimer'])}
+  ${stage1SettledFailJs('clearTimers()', true)}
+  ${stage1BindCleanupJs(`() => {
     settled = true;
     clearTimers();
     if (window.hcaptcha && widgetId !== null && typeof window.hcaptcha.remove === 'function') {
       try { window.hcaptcha.remove(widgetId); } catch {}
     }
     widgetId = null;
-  };
-  window.__wzCaptchaCleanup = cleanup;
-  window.addEventListener('pagehide', cleanup, { once: true });
+  }`)}
 
-  timeoutTimer = setTimeout(() => {
-    if (settled) return;
-    settled = true;
-    post({ type: 'stage1-error', reason: 'verify-timeout', message: 'hCaptcha 人机验证超时，请重试。' });
-  }, timeoutMs);
+  timeoutTimer = setTimeout(() => fail('verify-timeout', 'hCaptcha 人机验证超时，请重试。'), timeoutMs);
 
   window.__wzHCaptchaOnLoad = () => {
     if (settled || !window.hcaptcha || typeof window.hcaptcha.render !== 'function') return;
@@ -504,46 +505,26 @@ body { display: flex; align-items: center; justify-content: center; padding: 16p
         'close-callback': () => {
           if (!settled) post({ type: 'stage1-challenge', open: false });
         },
-        'error-callback': (code) => {
-          if (settled) return;
-          settled = true;
-          clearTimers();
-          post({
-            type: 'stage1-error',
-            reason: 'widget-error',
-            code: code != null ? String(code) : undefined,
-            message: 'hCaptcha 验证失败，请重试。'
-          });
-        }
+        'error-callback': (code) =>
+          fail('widget-error', 'hCaptcha 验证失败，请重试。', { code: code != null ? String(code) : undefined })
       });
       post({ type: 'stage1-status', status: 'ready' });
     } catch {
-      if (settled) return;
-      settled = true;
-      clearTimers();
-      post({ type: 'stage1-error', reason: 'sdk-error', message: 'hCaptcha 初始化失败，请重试。' });
+      fail('sdk-error', 'hCaptcha 初始化失败，请重试。');
     }
   };
 
   post({ type: 'stage1-status', status: 'loading' });
-  if (window.hcaptcha && typeof window.hcaptcha.render === 'function') {
-    window.__wzHCaptchaOnLoad();
-    return;
-  }
-  const script = document.createElement('script');
-  script.src = ${safeInjectedJson(STAGE1_CAPTCHA_DEFAULTS.hcaptcha.scriptUrl)};
-  script.async = true;
-  script.defer = true;
-  script.onerror = () => {
-    if (settled) return;
-    settled = true;
-    clearTimers();
-    post({ type: 'stage1-error', reason: 'sdk-error', message: 'hCaptcha 脚本加载失败，请检查网络后重试。' });
-  };
-  document.head.appendChild(script);
+  ${stage1ScriptLoaderJs({
+    src: STAGE1_CAPTCHA_DEFAULTS.hcaptcha.scriptUrl,
+    readyCheck: "window.hcaptcha && typeof window.hcaptcha.render === 'function'",
+    onReady: 'window.__wzHCaptchaOnLoad()',
+    defer: true,
+    onError: "fail('sdk-error', 'hCaptcha 脚本加载失败，请检查网络后重试。');"
+  })}
 })();`;
 
-  return stage1HtmlDocument(csp, bodyStyles, '<div id="hcaptcha-slot"></div>', scriptBody);
+  return stage1HtmlDocument(csp, webStyles.hcaptcha, '<div id="hcaptcha-slot"></div>', scriptBody);
 }
 
 function buildEngageLabStage1Html(options: Stage1CaptchaHtmlOptions) {
@@ -551,16 +532,9 @@ function buildEngageLabStage1Html(options: Stage1CaptchaHtmlOptions) {
   const captchaId = options.siteKey?.trim() || STAGE1_CAPTCHA_DEFAULTS.engagelab.captchaId;
   const csp = getStage1ContentSecurityPolicy('engagelab');
 
-  const bodyStyles = `
-body { display: flex; align-items: center; justify-content: center; }
-#engagelab-slot { width: 100%; min-height: 60px; }`;
-
   const scriptBody = `
 (() => {
-  if (window.top !== window || !window.ReactNativeWebView) return;
-  const site = ${safeInjectedJson(options.site)};
-  const provider = 'engagelab';
-  const nonce = ${safeInjectedJson(safeNonce)};
+  ${stage1BridgeSetupJs(options.site, 'engagelab', safeNonce)}
   const captchaId = ${safeInjectedJson(captchaId)};
   const apiServers = ${safeInjectedJson(STAGE1_CAPTCHA_DEFAULTS.engagelab.apiServers)};
   const staticServers = ${safeInjectedJson(STAGE1_CAPTCHA_DEFAULTS.engagelab.staticServers)};
@@ -569,19 +543,7 @@ body { display: flex; align-items: center; justify-content: center; }
   const verifyTimeoutMs = ${STAGE1_CAPTCHA_DEFAULTS.engagelab.verifyTimeoutMs};
   let captchaObj = null;
   let settled = false;
-  let sdkTimer = null;
-  let readyTimer = null;
-  let verifyTimer = null;
-
-  const post = (payload) => {
-    if (!window.ReactNativeWebView) return;
-    window.ReactNativeWebView.postMessage(JSON.stringify({ site, provider, nonce, ...payload }));
-  };
-  const clearTimers = () => {
-    if (sdkTimer !== null) { clearTimeout(sdkTimer); sdkTimer = null; }
-    if (readyTimer !== null) { clearTimeout(readyTimer); readyTimer = null; }
-    if (verifyTimer !== null) { clearTimeout(verifyTimer); verifyTimer = null; }
-  };
+  ${stage1TimersJs(['sdkTimer', 'readyTimer', 'verifyTimer'])}
   const destroyInstance = () => {
     clearTimers();
     if (captchaObj && typeof captchaObj.destroy === 'function') {
@@ -589,18 +551,11 @@ body { display: flex; align-items: center; justify-content: center; }
     }
     captchaObj = null;
   };
-  window.__wzCaptchaCleanup = () => {
+  ${stage1BindCleanupJs(`() => {
     settled = true;
     destroyInstance();
-  };
-  window.addEventListener('pagehide', window.__wzCaptchaCleanup, { once: true });
-
-  const fail = (reason, message) => {
-    if (settled) return;
-    settled = true;
-    destroyInstance();
-    post({ type: 'stage1-error', reason, message });
-  };
+  }`)}
+  ${stage1SettledFailJs('destroyInstance()')}
 
   const initEngageLab = () => {
     if (settled) return;
@@ -699,22 +654,16 @@ body { display: flex; align-items: center; justify-content: center; }
   sdkTimer = setTimeout(() => {
     fail('load-timeout', 'EngageLab 验证脚本加载超时，请检查网络或切换其他验证方式。');
   }, sdkTimeoutMs);
-
-  if (typeof window.initGeetest === 'function') {
-    initEngageLab();
-    return;
-  }
-  const script = document.createElement('script');
-  script.src = ${safeInjectedJson(STAGE1_CAPTCHA_DEFAULTS.engagelab.scriptUrl)};
-  script.async = true;
-  script.onload = () => initEngageLab();
-  script.onerror = () => {
-    fail('sdk-error', 'EngageLab 验证脚本加载失败，请检查网络或切换其他验证方式。');
-  };
-  document.head.appendChild(script);
+  ${stage1ScriptLoaderJs({
+    src: STAGE1_CAPTCHA_DEFAULTS.engagelab.scriptUrl,
+    readyCheck: "typeof window.initGeetest === 'function'",
+    onReady: 'initEngageLab()',
+    onLoad: '() => initEngageLab()',
+    onError: "fail('sdk-error', 'EngageLab 验证脚本加载失败，请检查网络或切换其他验证方式。');"
+  })}
 })();`;
 
-  return stage1HtmlDocument(csp, bodyStyles, '<div id="engagelab-slot"></div>', scriptBody);
+  return stage1HtmlDocument(csp, webStyles.engagelab, '<div id="engagelab-slot"></div>', scriptBody);
 }
 
 function buildAliyunStage1Html(options: Stage1CaptchaHtmlOptions) {
@@ -724,17 +673,10 @@ function buildAliyunStage1Html(options: Stage1CaptchaHtmlOptions) {
   const csp = getStage1ContentSecurityPolicy('aliyun');
 
   // Keep Aliyun Captcha 2.0 bitmap colors unmodified in dark mode (never apply filter: invert).
-  const bodyStyles = `
-body { display: flex; align-items: center; justify-content: center; color-scheme: light; }
-#aliyun-captcha-element { color-scheme: light; filter: none !important; }
-#aliyun-captcha-btn { display: none; }`;
 
   const scriptBody = `
 (() => {
-  if (window.top !== window || !window.ReactNativeWebView) return;
-  const site = ${safeInjectedJson(options.site)};
-  const provider = 'aliyun';
-  const nonce = ${safeInjectedJson(safeNonce)};
+  ${stage1BridgeSetupJs(options.site, 'aliyun', safeNonce)}
   const sceneId = ${safeInjectedJson(sceneId)};
   const region = ${safeInjectedJson(STAGE1_CAPTCHA_DEFAULTS.aliyun.region)};
   const prefix = ${safeInjectedJson(STAGE1_CAPTCHA_DEFAULTS.aliyun.prefix)};
@@ -743,36 +685,24 @@ body { display: flex; align-items: center; justify-content: center; color-scheme
   const loadTimeoutMs = ${STAGE1_CAPTCHA_DEFAULTS.aliyun.loadTimeoutMs};
   let instance = null;
   let settled = false;
-  let loadTimer = null;
-  let showTimer = null;
-
-  const post = (payload) => {
-    if (!window.ReactNativeWebView) return;
-    window.ReactNativeWebView.postMessage(JSON.stringify({ site, provider, nonce, ...payload }));
-  };
-  const clearTimers = () => {
-    if (loadTimer !== null) { clearTimeout(loadTimer); loadTimer = null; }
-    if (showTimer !== null) { clearTimeout(showTimer); showTimer = null; }
-  };
+  ${stage1TimersJs(['loadTimer', 'showTimer'])}
   const hideInstance = () => {
     if (instance && typeof instance.hide === 'function') {
       try { instance.hide(); } catch {}
     }
   };
-  window.__wzCaptchaCleanup = () => {
+  ${stage1SettledFailJs()}
+  ${stage1BindCleanupJs(`() => {
     settled = true;
     clearTimers();
     hideInstance();
     instance = null;
-  };
-  window.addEventListener('pagehide', window.__wzCaptchaCleanup, { once: true });
+  }`)}
 
   const initAliyun = () => {
     if (settled) return;
     if (typeof window.initAliyunCaptcha !== 'function') {
-      settled = true;
-      clearTimers();
-      post({ type: 'stage1-error', reason: 'sdk-error', message: '阿里云验证组件不可用，请切换其他验证方式。' });
+      fail('sdk-error', '阿里云验证组件不可用，请切换其他验证方式。');
       return;
     }
     try {
@@ -827,16 +757,7 @@ body { display: flex; align-items: center; justify-content: center; color-scheme
             }
           }, showDelayMs);
         },
-        onError: () => {
-          if (settled) return;
-          settled = true;
-          clearTimers();
-          post({
-            type: 'stage1-error',
-            reason: 'sdk-error',
-            message: '阿里云验证组件加载失败，请检查网络或切换其他验证方式。'
-          });
-        },
+        onError: () => fail('sdk-error', '阿里云验证组件加载失败，请检查网络或切换其他验证方式。'),
         onClose: (reason) => {
           if (settled) return;
           if (!reason || reason === 'userDismiss') {
@@ -853,50 +774,27 @@ body { display: flex; align-items: center; justify-content: center; color-scheme
         rem
       });
     } catch {
-      if (settled) return;
-      settled = true;
-      clearTimers();
-      post({ type: 'stage1-error', reason: 'sdk-error', message: '阿里云验证初始化失败，请重试。' });
+      fail('sdk-error', '阿里云验证初始化失败，请重试。');
     }
   };
 
   window.AliyunCaptchaConfig = { region, prefix };
   post({ type: 'stage1-status', status: 'loading' });
   loadTimer = setTimeout(() => {
-    if (settled || instance) return;
-    settled = true;
-    clearTimers();
-    post({
-      type: 'stage1-error',
-      reason: 'load-timeout',
-      message: '阿里云验证组件加载超时，请重试或切换其他验证方式。'
-    });
+    if (!instance) fail('load-timeout', '阿里云验证组件加载超时，请重试或切换其他验证方式。');
   }, loadTimeoutMs);
-
-  if (typeof window.initAliyunCaptcha === 'function') {
-    initAliyun();
-    return;
-  }
-  const script = document.createElement('script');
-  script.src = ${safeInjectedJson(STAGE1_CAPTCHA_DEFAULTS.aliyun.scriptUrl)};
-  script.async = true;
-  script.onload = () => initAliyun();
-  script.onerror = () => {
-    if (settled) return;
-    settled = true;
-    clearTimers();
-    post({
-      type: 'stage1-error',
-      reason: 'sdk-error',
-      message: '阿里云验证脚本加载失败，请检查网络或切换其他验证方式。'
-    });
-  };
-  document.head.appendChild(script);
+  ${stage1ScriptLoaderJs({
+    src: STAGE1_CAPTCHA_DEFAULTS.aliyun.scriptUrl,
+    readyCheck: "typeof window.initAliyunCaptcha === 'function'",
+    onReady: 'initAliyun()',
+    onLoad: '() => initAliyun()',
+    onError: "fail('sdk-error', '阿里云验证脚本加载失败，请检查网络或切换其他验证方式。');"
+  })}
 })();`;
 
   return stage1HtmlDocument(
     csp,
-    bodyStyles,
+    webStyles.aliyun,
     '<div id="aliyun-captcha-element"></div><button type="button" id="aliyun-captcha-btn"></button>',
     scriptBody
   );
@@ -988,31 +886,29 @@ function stage2CommonPreamble(site: CustomLoginSite, attemptId: string) {
     return body.startsWith('<') && (/<(?:form|div)\\b[^>]*\\bid=["'](?:challenge-form|cf-challenge-running|challenge-stage)["']/i.test(body) ||
       /<script\\b[^>]*>[\\s\\S]*?window\\._cf_chl_opt\\s*=/i.test(body) ||
       (response.status >= 400 && /<title[^>]*>\\s*(?:just a moment|checking your browser|请稍候)[. …！!]*<\\/title>/i.test(body)));
+  };
+  const trimStr = (value) => (typeof value === 'string' ? value.trim() : '');
+  const isObject = (value) => Boolean(value && typeof value === 'object');
+  const parseJson = (rawText) => {
+    try { return rawText ? JSON.parse(rawText) : null; } catch { return null; }
+  };
+  const readJsonResponse = async (res) => {
+    const rawText = await res.text().catch(() => '');
+    return { rawText, data: parseJson(rawText) };
   };`;
 }
 
 function discourseSessionResponseParserJs() {
   return `
   const handleDiscourseSessionResponse = async (res) => {
-    const rawText = await res.text().catch(() => '');
-    let data = null;
-    try {
-      data = rawText ? JSON.parse(rawText) : null;
-    } catch {
-      data = null;
-    }
-    if (res.status === 200 && data && typeof data === 'object') {
-      if (data.user && data.user.id != null && typeof data.user.username === 'string' && data.user.username.trim()) {
-        post({
-          outcome: 'discourse-session',
-          writeSent: true,
-          userId: String(data.user.id).trim(),
-          username: data.user.username.trim()
-        });
-        return;
+    const { rawText, data } = await readJsonResponse(res);
+    if (res.status === 200 && isObject(data)) {
+      const username = isObject(data.user) ? trimStr(data.user.username) : '';
+      if (isObject(data.user) && data.user.id != null && username) {
+        return post({ outcome: 'discourse-session', writeSent: true, userId: String(data.user.id).trim(), username });
       }
       if (typeof data.reason === 'string' && data.reason.startsWith('invalid_second_factor')) {
-        post({
+        return post({
           outcome: 'require-2fa',
           writeSent: true,
           reason: data.reason,
@@ -1022,35 +918,32 @@ function discourseSessionResponseParserJs() {
           securityKeyEnabled: Boolean(data.security_key_enabled),
           hCaptchaTempExpiresAt: Date.now() + 120000
         });
-        return;
       }
-      if (typeof data.error === 'string' && data.error.trim()) {
-        post({
+      const errorMessage = trimStr(data.error);
+      if (errorMessage) {
+        return post({
           outcome: 'rejected',
           writeSent: true,
-          message: data.error.trim(),
+          message: errorMessage,
           reason: typeof data.reason === 'string' ? data.reason : undefined,
           status: res.status
         });
-        return;
       }
-      post({ outcome: 'uncertain', writeSent: true, reason: 'unexpected-json', status: res.status });
-      return;
+      return post({ outcome: 'uncertain', writeSent: true, reason: 'unexpected-json', status: res.status });
     }
     if (/bad csrf/i.test(rawText)) {
-      post({ outcome: 'uncertain', writeSent: true, reason: 'bad-csrf', status: res.status });
-      return;
+      return post({ outcome: 'uncertain', writeSent: true, reason: 'bad-csrf', status: res.status });
     }
     if (isCloudflareChallengeBody(res, rawText)) {
-      post({ outcome: 'uncertain', writeSent: true, reason: 'cf-challenge', status: res.status });
-      return;
+      return post({ outcome: 'uncertain', writeSent: true, reason: 'cf-challenge', status: res.status });
     }
     post({ outcome: 'uncertain', writeSent: true, reason: data ? 'http-error' : 'non-json', status: res.status });
   };`;
 }
 
 // Each login step marks writeSent just before dispatch so a lost response remains distinguishable from a failed preflight.
-function loginSubmissionScript(setup: string, submit: string) {
+function loginSubmissionScript(setup: string, submit: string, includeErrorMessage = true) {
+  const errorMessageField = includeErrorMessage ? ",\n        message: String((error && error.message) || '')" : '';
   return `(() => {
 ${setup}
   (async () => {
@@ -1061,8 +954,7 @@ ${submit}
       post({
         outcome: 'uncertain',
         writeSent,
-        reason: error && error.name === 'AbortError' ? 'timeout' : 'network-error',
-        message: String((error && error.message) || '')
+        reason: error && error.name === 'AbortError' ? 'timeout' : 'network-error'${errorMessageField}
       });
     }
   })();
@@ -1082,13 +974,11 @@ function linuxDoCsrfJs(step: keyof typeof csrfChallengeMessages) {
         credentials: 'include',
         headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' }
       });
-      const csrfText = await csrfRes.text().catch(() => '');
-      let csrfJson = null;
-      try { csrfJson = csrfText ? JSON.parse(csrfText) : null; } catch { csrfJson = null; }
-      const csrfToken = csrfJson && typeof csrfJson.csrf === 'string' ? csrfJson.csrf.trim() : '';
+      const { rawText: csrfText, data: csrfJson } = await readJsonResponse(csrfRes);
+      const csrfToken = isObject(csrfJson) ? trimStr(csrfJson.csrf) : '';
       if (!csrfRes.ok || !csrfToken) {
         if (isCloudflareChallengeBody(csrfRes, csrfText)) {
-          post({
+          return post({
             outcome: 'redirect-legacy',
             writeSent: false,
             reason: 'cf-challenge',
@@ -1096,11 +986,14 @@ function linuxDoCsrfJs(step: keyof typeof csrfChallengeMessages) {
             captchaUnused: true,
             message: '${csrfChallengeMessages[step]}'
           });
-          return;
         }
-        post({ outcome: 'uncertain', writeSent: false, reason: csrfRes.status === 429 ? 'rate-limited' : 'csrf-unavailable', status: csrfRes.status,
-          message: csrfRes.status === 429 ? '原站限制了请求频率，请稍后再试。' : '暂时无法取得登录凭据，请稍后重试。' });
-        return;
+        return post({
+          outcome: 'uncertain',
+          writeSent: false,
+          reason: csrfRes.status === 429 ? 'rate-limited' : 'csrf-unavailable',
+          status: csrfRes.status,
+          message: csrfRes.status === 429 ? '原站限制了请求频率，请稍后再试。' : '暂时无法取得登录凭据，请稍后重试。'
+        });
       }`;
 }
 
@@ -1153,32 +1046,32 @@ ${discourseSessionResponseParserJs()}
           body: captchaBody
         });
       }
-      const captchaText = await captchaRes.text().catch(() => '');
-      let captchaJson = null;
-      try { captchaJson = captchaText ? JSON.parse(captchaText) : null; } catch { captchaJson = null; }
+      const { rawText: captchaText, data: captchaJson } = await readJsonResponse(captchaRes);
       const captchaSoftFailed =
-        Boolean(captchaJson && typeof captchaJson === 'object' && (captchaJson.failed === 'FAILED' || typeof captchaJson.error === 'string' && captchaJson.error.trim()));
+        Boolean(isObject(captchaJson) && (captchaJson.failed === 'FAILED' || trimStr(captchaJson.error)));
       if (isCloudflareChallengeBody(captchaRes, captchaText)) {
-        post({
+        return post({
           outcome: 'redirect-legacy',
           writeSent: false,
           reason: 'cf-challenge',
           status: captchaRes.status,
           message: '人机验证提交时触发安全校验，请完成后重试。'
         });
-        return;
       }
       if (!captchaRes.ok || captchaSoftFailed) {
         const captchaError =
-          (captchaJson && typeof captchaJson.error === 'string' && captchaJson.error.trim()) ||
-          (captchaJson && Array.isArray(captchaJson.errors) && typeof captchaJson.errors[0] === 'string' && captchaJson.errors[0].trim());
+          (isObject(captchaJson) && trimStr(captchaJson.error)) ||
+          (isObject(captchaJson) && Array.isArray(captchaJson.errors) && trimStr(captchaJson.errors[0]));
         if (captchaError) {
-          post({ outcome: 'rejected', writeSent: false, message: captchaError, status: captchaRes.status });
-          return;
+          return post({ outcome: 'rejected', writeSent: false, message: captchaError, status: captchaRes.status });
         }
-        post({ outcome: 'uncertain', writeSent: false, reason: captchaRes.status === 429 ? 'rate-limited' : 'hcaptcha-create-failed', status: captchaRes.status,
-          message: captchaRes.status === 429 ? '原站限制了请求频率，请稍后再试。' : '原站未确认人机验证，请重新验证。' });
-        return;
+        return post({
+          outcome: 'uncertain',
+          writeSent: false,
+          reason: captchaRes.status === 429 ? 'rate-limited' : 'hcaptcha-create-failed',
+          status: captchaRes.status,
+          message: captchaRes.status === 429 ? '原站限制了请求频率，请稍后再试。' : '原站未确认人机验证，请重新验证。'
+        });
       }
 
       const bodyParams = new URLSearchParams();
@@ -1236,17 +1129,14 @@ export function buildLinuxDoOtpRedeemScript(attemptId: string, otp: string): str
         body: ''
       });
       if (otpRes.type === 'opaqueredirect') {
-        post({ outcome: 'otp-redirected', writeSent: true });
-        return;
+        return post({ outcome: 'otp-redirected', writeSent: true });
       }
       const rawText = await otpRes.text().catch(() => '');
       if (/bad csrf/i.test(rawText)) {
-        post({ outcome: 'uncertain', writeSent: true, reason: 'bad-csrf', status: otpRes.status });
-        return;
+        return post({ outcome: 'uncertain', writeSent: true, reason: 'bad-csrf', status: otpRes.status });
       }
       if (isCloudflareChallengeBody(otpRes, rawText)) {
-        post({ outcome: 'uncertain', writeSent: true, reason: 'cf-challenge', status: otpRes.status });
-        return;
+        return post({ outcome: 'uncertain', writeSent: true, reason: 'cf-challenge', status: otpRes.status });
       }
       if (otpRes.status === 200) {
         let alertText = '';
@@ -1256,16 +1146,14 @@ export function buildLinuxDoOtpRedeemScript(attemptId: string, otp: string): str
           alertText = alertNode ? String(alertNode.textContent || '').replace(/\\s+/g, ' ').trim() : '';
         } catch {}
         if (alertText || /alert-error|invalid_token|one_time_password|失效|无效|过期|expired|invalid/i.test(rawText)) {
-          post({
+          return post({
             outcome: 'rejected',
             writeSent: true,
             message: alertText || '浏览器授权一次性凭证已失效，请重新发起授权。',
             status: otpRes.status
           });
-          return;
         }
-        post({ outcome: 'uncertain', writeSent: true, reason: 'unexpected-html', status: otpRes.status });
-        return;
+        return post({ outcome: 'uncertain', writeSent: true, reason: 'unexpected-html', status: otpRes.status });
       }
       post({ outcome: 'uncertain', writeSent: true, reason: 'http-error', status: otpRes.status });`
   );
@@ -1275,90 +1163,63 @@ function nodeSeekSignInResponseHandlerJs() {
   return `
   const persistSecurityToken = (res, data) => {
     try {
-      const fromHeader = res && res.headers && typeof res.headers.get === 'function' ? res.headers.get('x-security-token') : null;
-      const fromBody =
-        data && typeof data === 'object'
-          ? (typeof data.security_token === 'string' && data.security_token.trim()) ||
-            (typeof data.securityToken === 'string' && data.securityToken.trim()) ||
-            ''
-          : '';
-      const nextToken = (fromBody || (typeof fromHeader === 'string' ? fromHeader.trim() : '')).trim();
+      const fromHeader = trimStr(res?.headers?.get?.('x-security-token'));
+      const fromBody = isObject(data) ? trimStr(data.security_token) || trimStr(data.securityToken) : '';
+      const nextToken = (fromBody || fromHeader).trim();
       if (nextToken && window.localStorage) {
         window.localStorage.setItem('security_token', nextToken);
       }
     } catch {}
   };
   const handleNodeSeekResponse = async (res) => {
-    const rawText = await res.text().catch(() => '');
-    let data = null;
-    try { data = rawText ? JSON.parse(rawText) : null; } catch { data = null; }
+    const { rawText, data } = await readJsonResponse(res);
     persistSecurityToken(res, data);
-    const bodyMessage = data && typeof data.message === 'string' ? data.message.trim() : '';
-    const isHighRisk = /high risk action/i.test(bodyMessage) || /high risk action/i.test(rawText);
+    const bodyMessage = isObject(data) ? trimStr(data.message) : '';
     if (isCloudflareChallengeBody(res, rawText)) {
-      post({ outcome: 'redirect-legacy', writeSent: true, reason: 'cf-challenge', status: res.status });
-      return;
+      return post({ outcome: 'redirect-legacy', writeSent: true, reason: 'cf-challenge', status: res.status });
     }
-    if (isHighRisk) {
-      post({
+    if (/high risk action/i.test(bodyMessage) || /high risk action/i.test(rawText)) {
+      return post({
         outcome: 'redirect-legacy',
         writeSent: true,
         reason: 'nodeseek-risk-403',
         status: res.status,
         message: bodyMessage || 'NodeSeek 触发风控限制，请改用原站网页登录。'
       });
-      return;
     }
-    if (res.ok && data && typeof data === 'object') {
-      if (data.success === true) {
-        if (typeof data.redirect === 'string' && data.redirect.trim()) {
-          try {
-            const resolved = new URL(data.redirect.trim(), expectedOrigin + '/');
-            if (resolved.origin === expectedOrigin && resolved.pathname.toLowerCase() === '/emailsignin.html') {
-              post({
-                outcome: 'redirect-legacy',
-                writeSent: true,
-                reason: 'nodeseek-email-signin',
-                targetUrl: resolved.href,
-                message: '需要完成邮箱验证，正在跳转验证页面。'
-              });
-              return;
-            }
-          } catch {}
-        }
-        if (data.need2FA === true && typeof data.otpSession === 'string' && data.otpSession.trim()) {
-          post({
-            outcome: 'require-2fa',
-            writeSent: true,
-            otpSession: data.otpSession.trim()
-          });
-          return;
-        }
-        post({ outcome: 'credential-submit', writeSent: true });
-        return;
+    if (res.ok && isObject(data) && data.success === true) {
+      const redirect = trimStr(data.redirect);
+      if (redirect) {
+        try {
+          const resolved = new URL(redirect, expectedOrigin + '/');
+          if (resolved.origin === expectedOrigin && resolved.pathname.toLowerCase() === '/emailsignin.html') {
+            return post({
+              outcome: 'redirect-legacy',
+              writeSent: true,
+              reason: 'nodeseek-email-signin',
+              targetUrl: resolved.href,
+              message: '需要完成邮箱验证，正在跳转验证页面。'
+            });
+          }
+        } catch {}
       }
-      if (data.success === false) {
-        post({
-          outcome: 'rejected',
-          writeSent: true,
-          message: bodyMessage || '登录失败，请检查账号或密码后重试。',
-          code: typeof data.code === 'string' ? data.code : undefined,
-          status: res.status
-        });
-        return;
+      const otpSession = trimStr(data.otpSession);
+      if (data.need2FA === true && otpSession) {
+        return post({ outcome: 'require-2fa', writeSent: true, otpSession });
       }
-      post({ outcome: 'uncertain', writeSent: true, reason: 'unexpected-json', status: res.status });
-      return;
+      return post({ outcome: 'credential-submit', writeSent: true });
     }
-    if (data && data.success === false && bodyMessage) {
-      post({
+    if (isObject(data) && data.success === false && (res.ok || bodyMessage)) {
+      return post({
         outcome: 'rejected',
         writeSent: true,
-        message: bodyMessage,
+        message: bodyMessage || '登录失败，请检查账号或密码后重试。',
         code: typeof data.code === 'string' ? data.code : undefined,
         status: res.status
       });
-      return;
+    }
+    if (res.ok && isObject(data)) {
+      return post({ outcome: 'uncertain', writeSent: true, reason: 'unexpected-json', status: res.status });
     }
     post({ outcome: 'uncertain', writeSent: true, reason: data ? 'http-error' : 'non-json', status: res.status });
   };`;
@@ -1420,6 +1281,15 @@ ${nodeSeekSignInResponseHandlerJs()}
   );
 }
 
+const EMPTY_YAOHUO_CAPTCHA_FIELDS = {
+  'cf-turnstile-response': '',
+  aliyunCaptchaVerifyParam: '',
+  elLotNumber: '',
+  elCaptchaOutput: '',
+  elPassToken: '',
+  elGenTime: ''
+};
+
 export function buildYaohuoCredentialSubmitScript(
   attemptId: string,
   account: string,
@@ -1427,41 +1297,23 @@ export function buildYaohuoCredentialSubmitScript(
   engine: YaohuoCaptchaEngine,
   captchaPayload: TurnstileCaptchaPayload | EngageLabCaptchaPayload | AliyunCaptchaPayload
 ): string {
-  const captchaFields =
+  const specificFields =
     engine === 'cloudflare' && captchaPayload.provider === 'turnstile'
-      ? {
-          captchaProvider: 'cloudflare',
-          'cf-turnstile-response': captchaPayload.token,
-          aliyunCaptchaVerifyParam: '',
-          elLotNumber: '',
-          elCaptchaOutput: '',
-          elPassToken: '',
-          elGenTime: ''
-        }
+      ? { 'cf-turnstile-response': captchaPayload.token }
       : engine === 'engagelab' && captchaPayload.provider === 'engagelab'
         ? {
-            captchaProvider: 'engagelab',
             elLotNumber: captchaPayload.lotNumber,
             elCaptchaOutput: captchaPayload.captchaOutput,
             elPassToken: captchaPayload.passToken,
-            elGenTime: captchaPayload.genTime,
-            aliyunCaptchaVerifyParam: '',
-            'cf-turnstile-response': ''
+            elGenTime: captchaPayload.genTime
           }
         : engine === 'aliyun' && captchaPayload.provider === 'aliyun'
-          ? {
-              captchaProvider: 'aliyun',
-              aliyunCaptchaVerifyParam: captchaPayload.captchaVerifyParam,
-              elLotNumber: '',
-              elCaptchaOutput: '',
-              elPassToken: '',
-              elGenTime: '',
-              'cf-turnstile-response': ''
-            }
+          ? { aliyunCaptchaVerifyParam: captchaPayload.captchaVerifyParam }
           : null;
-  if (!captchaFields) {
+  if (!specificFields) {
     throw new Error(`Yaohuo engine "${engine}" does not match captcha payload provider "${captchaPayload.provider}"`);
   }
+  const captchaFields = { ...EMPTY_YAOHUO_CAPTCHA_FIELDS, captchaProvider: engine, ...specificFields };
 
   return loginSubmissionScript(
     `${stage2CommonPreamble('yaohuo', attemptId)}
@@ -1513,18 +1365,16 @@ export function buildYaohuoCredentialSubmitScript(
       });
       const getHtml = await getRes.text().catch(() => '');
       if (isCloudflareChallengeBody(getRes, getHtml)) {
-        post({ outcome: 'redirect-legacy', writeSent: false, reason: 'cf-challenge', captchaUnused: true, status: getRes.status });
-        return;
+        return post({ outcome: 'redirect-legacy', writeSent: false, reason: 'cf-challenge', captchaUnused: true, status: getRes.status });
       }
       if (!getRes.ok) {
-        post({
+        return post({
           outcome: 'rejected',
           writeSent: false,
           reason: 'preflight-http-error',
           status: getRes.status,
           message: '妖火登录页返回 HTTP ' + getRes.status + '，本次未发送登录请求。'
         });
-        return;
       }
       const getDoc = new DOMParser().parseFromString(getHtml, 'text/html');
       const form =
@@ -1534,17 +1384,15 @@ export function buildYaohuoCredentialSubmitScript(
         );
       if (!form) {
         if (isRiskPage(getHtml)) {
-          post({
+          return post({
             outcome: 'redirect-legacy',
             writeSent: false,
             reason: 'yaohuo-risk',
             status: getRes.status,
             message: '妖火登录页触发访问验证，请改用原站网页登录。'
           });
-          return;
         }
-        post({ outcome: 'uncertain', writeSent: false, reason: 'missing-login-form', status: getRes.status });
-        return;
+        return post({ outcome: 'uncertain', writeSent: false, reason: 'missing-login-form', status: getRes.status });
       }
 
       const params = new URLSearchParams();
@@ -1586,16 +1434,13 @@ export function buildYaohuoCredentialSubmitScript(
       });
       const postHtml = await postRes.text().catch(() => '');
       if (isCloudflareChallengeBody(postRes, postHtml)) {
-        post({ outcome: 'redirect-legacy', writeSent: true, reason: 'cf-challenge', status: postRes.status });
-        return;
+        return post({ outcome: 'redirect-legacy', writeSent: true, reason: 'cf-challenge', status: postRes.status });
       }
       if (!postRes.ok) {
-        post({ outcome: 'uncertain', writeSent: true, reason: 'http-error', status: postRes.status });
-        return;
+        return post({ outcome: 'uncertain', writeSent: true, reason: 'http-error', status: postRes.status });
       }
       if (!postHtml.trim()) {
-        post({ outcome: 'uncertain', writeSent: true, reason: 'empty-html', status: postRes.status });
-        return;
+        return post({ outcome: 'uncertain', writeSent: true, reason: 'empty-html', status: postRes.status });
       }
       const postDoc = new DOMParser().parseFromString(postHtml, 'text/html');
       const hasLoginForm = Boolean(
@@ -1603,14 +1448,13 @@ export function buildYaohuoCredentialSubmitScript(
           postDoc.querySelector('form[name="login"] input[name="logpass"]')
       );
       if (!hasLoginForm && isRiskPage(postHtml)) {
-        post({
+        return post({
           outcome: 'redirect-legacy',
           writeSent: true,
           reason: 'yaohuo-risk',
           status: postRes.status,
           message: '妖火触发访问验证，请改用原站网页登录完成验证。'
         });
-        return;
       }
       const tipTexts = Array.from(postDoc.querySelectorAll('.tip'))
         .filter((node) => !node.closest(tipExcludedSelector))
@@ -1618,23 +1462,20 @@ export function buildYaohuoCredentialSubmitScript(
         .filter(Boolean);
       const tipText = tipTexts.find((text) => /登录成功/.test(text)) || tipTexts[0] || '';
       if (tipText && /登录成功/.test(tipText)) {
-        post({ outcome: 'credential-submit', writeSent: true, status: postRes.status });
-        return;
+        return post({ outcome: 'credential-submit', writeSent: true, status: postRes.status });
       }
       const selfNav = parseSelfNav(postDoc);
       if (selfNav) {
-        post({
+        return post({
           outcome: 'credential-submit',
           writeSent: true,
           status: postRes.status,
           ...(selfNav.userId ? { userId: selfNav.userId } : {}),
           ...(selfNav.username ? { username: selfNav.username } : {})
         });
-        return;
       }
       if (tipText) {
-        post({ outcome: 'rejected', writeSent: true, status: postRes.status, message: tipText });
-        return;
+        return post({ outcome: 'rejected', writeSent: true, status: postRes.status, message: tipText });
       }
       let leftLoginPath = false;
       try {
@@ -1648,8 +1489,7 @@ export function buildYaohuoCredentialSubmitScript(
         !hasContentSurface(postHtml) &&
         (/身份失效了，请重新登录网站|请先登录网站/.test(postHtml) || /请先\\s+登录/.test(visibleText));
       if (!hasLoginForm && !loginRequiredPrompt && (leftLoginPath || /登录成功/.test(visibleText))) {
-        post({ outcome: 'credential-submit', writeSent: true, status: postRes.status });
-        return;
+        return post({ outcome: 'credential-submit', writeSent: true, status: postRes.status });
       }
       post({
         outcome: 'uncertain',
@@ -1661,14 +1501,11 @@ export function buildYaohuoCredentialSubmitScript(
 }
 
 export function buildSiteLogoutScript(site: CustomLoginSite, attemptId: string, username: string): string {
-  return `(() => {
-${stage2CommonPreamble(site, attemptId)}
+  return loginSubmissionScript(
+    `${stage2CommonPreamble(site, attemptId)}
   const username = ${safeInjectedJson(username)};
-  const ajaxHeaders = { Accept: 'application/json, text/javascript, */*; q=0.01', 'X-Requested-With': 'XMLHttpRequest' };
-  (async () => {
-    let writeSent = false;
-    try {
-      const denied = (response, text) => {
+  const ajaxHeaders = { Accept: 'application/json, text/javascript, */*; q=0.01', 'X-Requested-With': 'XMLHttpRequest' };`,
+    `      const denied = (response, text) => {
         const challenge = isCloudflareChallengeBody(response, text);
         if (!challenge && response.ok) return false;
         const reason = challenge ? 'cf-challenge' : response.status === 429 ? 'rate-limited' : 'http-error';
@@ -1685,11 +1522,9 @@ ${stage2CommonPreamble(site, attemptId)}
         const csrfResponse = await fetchWithTimeout('/session/csrf', { credentials: 'include', headers: ajaxHeaders });
         const text = await csrfResponse.text();
         if (denied(csrfResponse, text)) return;
-        let csrf;
-        try { csrf = JSON.parse(text)?.csrf?.trim(); } catch { csrf = null; }
-        if (typeof csrf !== 'string' || !csrf || !username || username === '.' || username === '..') {
-          post({ outcome: 'rejected', writeSent, status: csrfResponse.status, reason: 'csrf-unavailable', message: '未取得退出凭据，本次未发送退出请求，请稍后重试。' });
-          return;
+        const csrf = trimStr(parseJson(text)?.csrf);
+        if (!csrf || !username || username === '.' || username === '..') {
+          return post({ outcome: 'rejected', writeSent, status: csrfResponse.status, reason: 'csrf-unavailable', message: '未取得退出凭据，本次未发送退出请求，请稍后重试。' });
         }
         path = '/session/' + encodeURIComponent(username);
         request = { method: 'DELETE', headers: { ...ajaxHeaders, 'X-CSRF-Token': csrf, 'Discourse-Logged-In': 'true', 'Discourse-Present': 'true' } };
@@ -1709,8 +1544,7 @@ ${stage2CommonPreamble(site, attemptId)}
         if (!formAction || formAction.origin !== expectedOrigin || formAction.pathname !== '/myfile.aspx' ||
           formAction.search !== '?siteid=1000' || (submit.getAttribute('formmethod') || form.method).toLowerCase() !== 'post' ||
           !isGo || typeof isGo.value !== 'string' || !csrf || !csrf.value) {
-          post({ outcome: 'rejected', writeSent, message: '未找到可提交的妖火原站退出表单。' });
-          return;
+          return post({ outcome: 'rejected', writeSent, message: '未找到可提交的妖火原站退出表单。' });
         }
         path = formAction.pathname + formAction.search;
         request = {
@@ -1727,28 +1561,44 @@ ${stage2CommonPreamble(site, attemptId)}
       const finalUrl = response.url ? new URL(response.url) : null;
       let receipt;
       if (response.status === 200 && finalUrl && finalUrl.origin === expectedOrigin) {
-          const exactEndpoint = !response.redirected && finalUrl.href === new URL(path, expectedOrigin).href;
-          if (site === 'linuxdo' && exactEndpoint && /application\\/json/i.test(response.headers.get('content-type') || '')) {
-            let data;
-            try { data = JSON.parse(text); } catch {}
-            if (data && typeof data.redirect_url === 'string' && data.redirect_url.trim() && !('error' in data) && !('errors' in data)) receipt = 'discourse-logout';
-          } else if (site === 'nodeseek' && exactEndpoint) {
-            receipt = 'nodeseek-response';
-          } else if (site === 'yaohuo' && finalUrl.pathname.toLowerCase() === '/waplogin.aspx' &&
-                     finalUrl.searchParams.getAll('siteid').length === 1 && finalUrl.searchParams.get('siteid') === '1000') {
-            const form = new DOMParser().parseFromString(text, 'text/html').querySelector('form[name="login"]');
-            if (form?.method.toLowerCase() === 'post' && new URL(form.getAttribute('action') || finalUrl.href, finalUrl).origin === expectedOrigin && form.querySelector('#logname[name="logname"]') &&
-                form.querySelector('#password[name="logpass"]')) receipt = 'yaohuo-login-form';
-          }
+        const exactEndpoint = !response.redirected && finalUrl.href === new URL(path, expectedOrigin).href;
+        if (site === 'linuxdo' && exactEndpoint && /application\\/json/i.test(response.headers.get('content-type') || '')) {
+          const data = parseJson(text);
+          if (isObject(data) && trimStr(data.redirect_url) && !('error' in data) && !('errors' in data)) receipt = 'discourse-logout';
+        } else if (site === 'nodeseek' && exactEndpoint) {
+          receipt = 'nodeseek-response';
+        } else if (site === 'yaohuo' && finalUrl.pathname.toLowerCase() === '/waplogin.aspx' &&
+                   finalUrl.searchParams.getAll('siteid').length === 1 && finalUrl.searchParams.get('siteid') === '1000') {
+          const form = new DOMParser().parseFromString(text, 'text/html').querySelector('form[name="login"]');
+          if (form?.method.toLowerCase() === 'post' && new URL(form.getAttribute('action') || finalUrl.href, finalUrl).origin === expectedOrigin && form.querySelector('#logname[name="logname"]') &&
+              form.querySelector('#password[name="logpass"]')) receipt = 'yaohuo-login-form';
+        }
       }
-      post({ outcome: 'logout-submit', writeSent, status: response.status, receipt });
-    } catch (error) {
-      post({ outcome: 'uncertain', writeSent, reason: error && error.name === 'AbortError' ? 'timeout' : 'network-error' });
-    }
-  })();
-})();
-true;`;
+      post({ outcome: 'logout-submit', writeSent, status: response.status, receipt });`,
+    false
+  );
 }
+
+const STAGE1_ERROR_REASONS = new Set<Extract<Stage1BridgeMessage, { type: 'stage1-error' }>['reason']>([
+  'load-timeout',
+  'ready-timeout',
+  'verify-timeout',
+  'sdk-error',
+  'verify-failed',
+  'widget-error'
+]);
+const STAGE2_LEGACY_REDIRECT_REASONS = new Set<Stage2LegacyRedirectReason>([
+  'nodeseek-email-signin',
+  'nodeseek-risk-403',
+  'yaohuo-risk',
+  'cf-challenge'
+]);
+const STAGE2_LOGOUT_RECEIPTS: Record<CustomLoginSite, 'discourse-logout' | 'nodeseek-response' | 'yaohuo-login-form'> =
+  {
+    linuxdo: 'discourse-logout',
+    nodeseek: 'nodeseek-response',
+    yaohuo: 'yaohuo-login-form'
+  };
 
 function isCustomLoginSite(value: unknown): value is CustomLoginSite {
   return value === 'linuxdo' || value === 'nodeseek' || value === 'yaohuo';
@@ -1762,105 +1612,88 @@ function nonEmptyString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function parseBridgePayload(
+  data: unknown,
+  expectedSite?: CustomLoginSite
+): (Record<string, unknown> & { site: CustomLoginSite }) | null {
+  try {
+    const raw = typeof data === 'string' ? JSON.parse(data) : data;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const msg = raw as Record<string, unknown>;
+    if (!isCustomLoginSite(msg.site) || (expectedSite && msg.site !== expectedSite)) return null;
+    return msg as Record<string, unknown> & { site: CustomLoginSite };
+  } catch {
+    return null;
+  }
+}
+
 export function parseStage1BridgeMessage(
   data: unknown,
   expectedSite?: CustomLoginSite,
   expectedNonce?: string
 ): Stage1BridgeMessage | null {
-  try {
-    const raw = typeof data === 'string' ? JSON.parse(data) : data;
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-    const msg = raw as Record<string, unknown>;
-    if (!isCustomLoginSite(msg.site) || !isStage1Provider(msg.provider)) return null;
-    const nonce = nonEmptyString(msg.nonce);
-    if (!nonce) return null;
-    if (expectedSite && msg.site !== expectedSite) return null;
-    if (expectedNonce && nonce !== expectedNonce) return null;
+  const msg = parseBridgePayload(data, expectedSite);
+  if (!msg || !isStage1Provider(msg.provider)) return null;
+  const nonce = nonEmptyString(msg.nonce);
+  if (!nonce || (expectedNonce && nonce !== expectedNonce)) return null;
+  const base = { site: msg.site, provider: msg.provider, nonce };
 
-    if (msg.type === 'stage1-status') {
-      if (msg.status !== 'loading' && msg.status !== 'ready' && msg.status !== 'slow') return null;
-      return { type: 'stage1-status', site: msg.site, provider: msg.provider, nonce, status: msg.status };
-    }
-    if (msg.type === 'stage1-challenge') {
-      if (msg.site !== 'linuxdo' || msg.provider !== 'hcaptcha' || typeof msg.open !== 'boolean') return null;
-      return { type: 'stage1-challenge', site: msg.site, provider: msg.provider, nonce, open: msg.open };
-    }
-    if (msg.type === 'stage1-expired') {
-      return { type: 'stage1-expired', site: msg.site, provider: msg.provider, nonce };
-    }
-    if (msg.type === 'stage1-close') {
-      if (msg.reason !== 'userDismiss') return null;
-      return { type: 'stage1-close', site: msg.site, provider: msg.provider, nonce, reason: 'userDismiss' };
-    }
-    if (msg.type === 'stage1-error') {
-      const reason = msg.reason;
-      if (
-        reason !== 'load-timeout' &&
-        reason !== 'ready-timeout' &&
-        reason !== 'verify-timeout' &&
-        reason !== 'sdk-error' &&
-        reason !== 'verify-failed' &&
-        reason !== 'widget-error'
-      ) {
-        return null;
-      }
-      const message = nonEmptyString(msg.message) || '人机验证失败，请重试。';
+  switch (msg.type) {
+    case 'stage1-status':
+      return msg.status === 'loading' || msg.status === 'ready' || msg.status === 'slow'
+        ? { ...base, type: 'stage1-status', status: msg.status }
+        : null;
+    case 'stage1-challenge':
+      return msg.site === 'linuxdo' && msg.provider === 'hcaptcha' && typeof msg.open === 'boolean'
+        ? { type: 'stage1-challenge', site: 'linuxdo', provider: 'hcaptcha', nonce, open: msg.open }
+        : null;
+    case 'stage1-expired':
+      return { ...base, type: 'stage1-expired' };
+    case 'stage1-close':
+      return msg.reason === 'userDismiss' ? { ...base, type: 'stage1-close', reason: 'userDismiss' } : null;
+    case 'stage1-error': {
+      if (typeof msg.reason !== 'string' || !STAGE1_ERROR_REASONS.has(msg.reason as never)) return null;
       const code = nonEmptyString(msg.code);
       return {
+        ...base,
         type: 'stage1-error',
-        site: msg.site,
-        provider: msg.provider,
-        nonce,
-        reason,
-        message,
+        reason: msg.reason as Extract<Stage1BridgeMessage, { type: 'stage1-error' }>['reason'],
+        message: nonEmptyString(msg.message) || '人机验证失败，请重试。',
         ...(code ? { code } : {})
       };
     }
-    if (msg.type === 'stage1-token') {
-      const obtainedAt =
-        typeof msg.obtainedAt === 'number' && Number.isFinite(msg.obtainedAt) && msg.obtainedAt > 0
-          ? msg.obtainedAt
-          : Date.now();
+    case 'stage1-token': {
+      const obtainedAt = isPositiveFinite(msg.obtainedAt as number | undefined)
+        ? (msg.obtainedAt as number)
+        : Date.now();
       if (msg.provider === 'turnstile' || msg.provider === 'hcaptcha') {
         const token = nonEmptyString(msg.token);
-        if (!token) return null;
-        return {
-          type: 'stage1-token',
-          site: msg.site,
-          provider: msg.provider,
-          nonce,
-          payload: { provider: msg.provider, token, obtainedAt }
-        };
+        return token ? { ...base, type: 'stage1-token', payload: { provider: msg.provider, token, obtainedAt } } : null;
       }
       if (msg.provider === 'engagelab') {
         const lotNumber = nonEmptyString(msg.lotNumber);
         const captchaOutput = nonEmptyString(msg.captchaOutput);
         const passToken = nonEmptyString(msg.passToken);
         const genTime = nonEmptyString(msg.genTime);
-        if (!lotNumber || !captchaOutput || !passToken || !genTime) return null;
-        return {
-          type: 'stage1-token',
-          site: msg.site,
-          provider: 'engagelab',
-          nonce,
-          payload: { provider: 'engagelab', lotNumber, captchaOutput, passToken, genTime, obtainedAt }
-        };
+        return lotNumber && captchaOutput && passToken && genTime
+          ? {
+              ...base,
+              type: 'stage1-token',
+              payload: { provider: 'engagelab', lotNumber, captchaOutput, passToken, genTime, obtainedAt }
+            }
+          : null;
       }
-      if (msg.provider === 'aliyun') {
-        const captchaVerifyParam = nonEmptyString(msg.captchaVerifyParam);
-        if (!captchaVerifyParam) return null;
-        return {
-          type: 'stage1-token',
-          site: msg.site,
-          provider: 'aliyun',
-          nonce,
-          payload: { provider: 'aliyun', captchaVerifyParam, obtainedAt }
-        };
-      }
+      const captchaVerifyParam = nonEmptyString(msg.captchaVerifyParam);
+      return captchaVerifyParam
+        ? { ...base, type: 'stage1-token', payload: { provider: 'aliyun', captchaVerifyParam, obtainedAt } }
+        : null;
     }
-    return null;
-  } catch {
-    return null;
+    default:
+      return null;
   }
 }
 
@@ -1869,37 +1702,27 @@ export function parseStage2BridgeMessage(
   expectedSite?: CustomLoginSite,
   expectedAttemptId?: string
 ): Stage2BridgeMessage | null {
-  try {
-    const raw = typeof data === 'string' ? JSON.parse(data) : data;
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-    const msg = raw as Record<string, unknown>;
-    if (!isCustomLoginSite(msg.site)) return null;
-    const attemptId = nonEmptyString(msg.attemptId);
-    if (!attemptId) return null;
-    if (expectedSite && msg.site !== expectedSite) return null;
-    if (expectedAttemptId && attemptId !== expectedAttemptId) return null;
+  const msg = parseBridgePayload(data, expectedSite);
+  if (!msg) return null;
+  const attemptId = nonEmptyString(msg.attemptId);
+  if (!attemptId || (expectedAttemptId && attemptId !== expectedAttemptId)) return null;
 
-    if (msg.type === 'stage2-ready') {
-      return { type: 'stage2-ready', site: msg.site, attemptId };
-    }
-    if (msg.type !== 'stage2-result') return null;
-    if (typeof msg.writeSent !== 'boolean') return null;
-    const writeSent = msg.writeSent;
-    const status = typeof msg.status === 'number' && Number.isFinite(msg.status) ? msg.status : undefined;
+  if (msg.type === 'stage2-ready') return { type: 'stage2-ready', site: msg.site, attemptId };
+  if (msg.type !== 'stage2-result' || typeof msg.writeSent !== 'boolean') return null;
 
-    if (msg.outcome === 'logout-submit') {
-      const receipt =
-        status === 200 &&
-        ((msg.site === 'linuxdo' && msg.receipt === 'discourse-logout') ||
-          (msg.site === 'yaohuo' && msg.receipt === 'yaohuo-login-form') ||
-          (msg.site === 'nodeseek' && msg.receipt === 'nodeseek-response'))
-          ? msg.receipt
-          : undefined;
-      return writeSent
-        ? { type: 'stage2-result', site: msg.site, attemptId, outcome: 'logout-submit', writeSent, status, receipt }
-        : null;
+  const { writeSent } = msg;
+  const status = finiteNumber(msg.status);
+  const statusField = status !== undefined ? { status } : {};
+  const base = { type: 'stage2-result' as const, site: msg.site, attemptId, writeSent };
+
+  switch (msg.outcome) {
+    case 'logout-submit': {
+      if (!writeSent) return null;
+      const expectedReceipt = STAGE2_LOGOUT_RECEIPTS[msg.site];
+      const receipt = status === 200 && msg.receipt === expectedReceipt ? expectedReceipt : undefined;
+      return { ...base, outcome: 'logout-submit', writeSent: true, status, receipt };
     }
-    if (msg.outcome === 'discourse-session') {
+    case 'discourse-session': {
       const userId = nonEmptyString(msg.userId);
       const username = nonEmptyString(msg.username);
       if (msg.site !== 'linuxdo' || !writeSent || !userId || !username) return null;
@@ -1913,53 +1736,41 @@ export function parseStage2BridgeMessage(
         username
       };
     }
-    if (msg.outcome === 'otp-redirected') {
-      if (msg.site !== 'linuxdo' || !writeSent) return null;
-      return { type: 'stage2-result', site: 'linuxdo', attemptId, outcome: 'otp-redirected', writeSent: true };
-    }
-    if (msg.outcome === 'credential-submit') {
+    case 'otp-redirected':
+      return msg.site === 'linuxdo' && writeSent
+        ? { type: 'stage2-result', site: 'linuxdo', attemptId, outcome: 'otp-redirected', writeSent: true }
+        : null;
+    case 'credential-submit': {
       if (!writeSent) return null;
       const userId = nonEmptyString(msg.userId);
       const username = nonEmptyString(msg.username);
       return {
-        type: 'stage2-result',
-        site: msg.site,
-        attemptId,
+        ...base,
         outcome: 'credential-submit',
         writeSent: true,
-        ...(status !== undefined ? { status } : {}),
+        ...statusField,
         ...(userId ? { userId } : {}),
         ...(username ? { username } : {})
       };
     }
-    if (msg.outcome === 'require-2fa') {
+    case 'require-2fa': {
       if (!writeSent) return null;
       if (msg.site === 'nodeseek') {
         const otpSession = nonEmptyString(msg.otpSession);
-        if (!otpSession) return null;
-        return {
-          type: 'stage2-result',
-          site: 'nodeseek',
-          attemptId,
-          outcome: 'require-2fa',
-          writeSent: true,
-          otpSession
-        };
+        return otpSession
+          ? { type: 'stage2-result', site: 'nodeseek', attemptId, outcome: 'require-2fa', writeSent: true, otpSession }
+          : null;
       }
       if (msg.site === 'linuxdo') {
-        const reason = nonEmptyString(msg.reason) || 'invalid_second_factor';
         const error = nonEmptyString(msg.error);
-        const hCaptchaTempExpiresAt =
-          typeof msg.hCaptchaTempExpiresAt === 'number' && Number.isFinite(msg.hCaptchaTempExpiresAt)
-            ? msg.hCaptchaTempExpiresAt
-            : undefined;
+        const hCaptchaTempExpiresAt = finiteNumber(msg.hCaptchaTempExpiresAt);
         return {
           type: 'stage2-result',
           site: 'linuxdo',
           attemptId,
           outcome: 'require-2fa',
           writeSent: true,
-          reason,
+          reason: nonEmptyString(msg.reason) || 'invalid_second_factor',
           ...(error ? { error } : {}),
           ...(typeof msg.totpEnabled === 'boolean' ? { totpEnabled: msg.totpEnabled } : {}),
           ...(typeof msg.backupEnabled === 'boolean' ? { backupEnabled: msg.backupEnabled } : {}),
@@ -1969,75 +1780,56 @@ export function parseStage2BridgeMessage(
       }
       return null;
     }
-    if (msg.outcome === 'redirect-legacy') {
-      const reason = msg.reason;
-      if (
-        reason !== 'nodeseek-email-signin' &&
-        reason !== 'nodeseek-risk-403' &&
-        reason !== 'yaohuo-risk' &&
-        reason !== 'cf-challenge'
-      ) {
-        return null;
-      }
+    case 'redirect-legacy': {
+      if (typeof msg.reason !== 'string' || !STAGE2_LEGACY_REDIRECT_REASONS.has(msg.reason as never)) return null;
+      const reason = msg.reason as Stage2LegacyRedirectReason;
       const rawTargetUrl = nonEmptyString(msg.targetUrl);
-      const targetUrl =
-        reason === 'nodeseek-email-signin'
-          ? rawTargetUrl
-            ? (validateSameOriginRedirectUrl('nodeseek', rawTargetUrl, '/emailSignIn.html') ?? undefined)
-            : undefined
-          : rawTargetUrl
-            ? (validateSameOriginRedirectUrl(msg.site, rawTargetUrl) ?? undefined)
-            : undefined;
+      const targetUrl = rawTargetUrl
+        ? (validateSameOriginRedirectUrl(
+            reason === 'nodeseek-email-signin' ? 'nodeseek' : msg.site,
+            rawTargetUrl,
+            reason === 'nodeseek-email-signin' ? '/emailSignIn.html' : undefined
+          ) ?? undefined)
+        : undefined;
       if (reason === 'nodeseek-email-signin' && !targetUrl) return null;
       const message = nonEmptyString(msg.message);
       return {
-        type: 'stage2-result',
-        site: msg.site,
-        attemptId,
+        ...base,
         outcome: 'redirect-legacy',
-        writeSent,
         reason,
         ...(!writeSent && reason === 'cf-challenge' && msg.captchaUnused === true
           ? { captchaUnused: true as const }
           : {}),
         ...(targetUrl ? { targetUrl } : {}),
         ...(message ? { message } : {}),
-        ...(status !== undefined ? { status } : {})
+        ...statusField
       };
     }
-    if (msg.outcome === 'rejected') {
+    case 'rejected': {
       const message = nonEmptyString(msg.message);
       if (!message) return null;
       const code = nonEmptyString(msg.code);
       const reason = nonEmptyString(msg.reason);
       return {
-        type: 'stage2-result',
-        site: msg.site,
-        attemptId,
+        ...base,
         outcome: 'rejected',
-        writeSent,
         message,
         ...(code ? { code } : {}),
         ...(reason ? { reason } : {}),
-        ...(status !== undefined ? { status } : {})
+        ...statusField
       };
     }
-    if (msg.outcome === 'uncertain') {
-      const reason = nonEmptyString(msg.reason) || 'unknown';
+    case 'uncertain': {
       const message = nonEmptyString(msg.message);
       return {
-        type: 'stage2-result',
-        site: msg.site,
-        attemptId,
+        ...base,
         outcome: 'uncertain',
-        writeSent,
-        reason,
+        reason: nonEmptyString(msg.reason) || 'unknown',
         ...(message ? { message } : {}),
-        ...(status !== undefined ? { status } : {})
+        ...statusField
       };
     }
-    return null;
-  } catch {
-    return null;
+    default:
+      return null;
   }
 }

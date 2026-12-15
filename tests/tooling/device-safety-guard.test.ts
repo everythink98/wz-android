@@ -1,17 +1,11 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
+import { temporaryDirectory } from './temporaryDirectory';
 
 const rootDir = path.resolve(__dirname, '../..');
-const temporaryDirectories: string[] = [];
-
-afterEach(() => {
-  for (const directory of temporaryDirectories.splice(0)) {
-    rmSync(directory, { force: true, recursive: true });
-  }
-});
 
 const ALLOWED_CONNECTED_ANDROID_TEST_FILES = new Map([
   ['scripts/run-forum-selection-native-tests.mjs', '-Pandroid.experimental.testOptions.uninstallIncompatibleApks=false']
@@ -168,8 +162,7 @@ describe('device safety guards for scripts and replay journeys', () => {
   });
 
   it('checks tracked and new replay scripts across directories while excluding ignored local files', () => {
-    const fixtureRoot = mkdtempSync(path.join(tmpdir(), 'wz-device-safety-'));
-    temporaryDirectories.push(fixtureRoot);
+    const fixtureRoot = temporaryDirectory('wz-device-safety-');
     const write = (relativeFile: string, content: string) => {
       const target = path.join(fixtureRoot, relativeFile);
       mkdirSync(path.dirname(target), { recursive: true });

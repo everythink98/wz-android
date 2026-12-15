@@ -14,6 +14,7 @@ import {
   REQUEST_CANCELED_MESSAGE,
   RequestTimeoutError
 } from './request';
+import { textFetcher } from '../../../tests/helpers/textFetcher';
 
 const REQUEST_TIMEOUT_MESSAGE = '请求超时，请稍后重试';
 
@@ -93,10 +94,7 @@ describe('Android request helpers', () => {
 
   it('rejects a raw HTTP 401 only for the request forum origin', async () => {
     const forumUrl = 'https://www.nodeseek.com/api/issue-42';
-    const unauthorized = rejectUnauthorizedResponse(
-      'nodeseek',
-      vi.fn(async () => new Response('<html>login</html>', { status: 401 }))
-    );
+    const unauthorized = rejectUnauthorizedResponse('nodeseek', textFetcher('<html>login</html>', { status: 401 }));
 
     await expect(unauthorized(forumUrl)).rejects.toMatchObject({
       status: 401,
@@ -138,7 +136,7 @@ describe('Android request helpers', () => {
   });
 
   it('always enables the native read-only cookie jar without changing the request', async () => {
-    const fetcher = vi.fn(async () => new Response('{}'));
+    const fetcher = textFetcher('{}');
 
     await fetchWithTimeout(
       'https://example.com/account',
@@ -164,7 +162,7 @@ describe('Android request helpers', () => {
   });
 
   it('passes an abort signal to the fetcher', async () => {
-    const fetcher = vi.fn(async () => new Response('{}'));
+    const fetcher = textFetcher('{}');
 
     await fetchWithTimeout('https://example.com/feed.json', { headers: { accept: 'application/json' } }, { fetcher });
 
@@ -180,7 +178,7 @@ describe('Android request helpers', () => {
   it.each(['omit', 'same-origin'] as const)(
     'keeps explicit %s credential policy through the timeout boundary',
     async (credentials) => {
-      const fetcher = vi.fn(async () => new Response(null));
+      const fetcher = textFetcher(null);
       await fetchWithTimeout('https://example.invalid/resource', { credentials }, { fetcher });
       expect(fetcher).toHaveBeenCalledWith(
         'https://example.invalid/resource',
@@ -292,7 +290,7 @@ describe('Android request helpers', () => {
 
   it.each(['before-call', 'before-dispatch'] as const)('does not start a canceled fetch: %s', async (timing) => {
     const parent = new AbortController();
-    const fetcher = vi.fn(async () => new Response('unused'));
+    const fetcher = textFetcher('unused');
     if (timing === 'before-call') parent.abort();
     const request = fetchWithTimeout('https://example.invalid', {}, { fetcher, signal: parent.signal });
     if (timing === 'before-dispatch') parent.abort();

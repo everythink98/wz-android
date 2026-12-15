@@ -321,7 +321,7 @@ export const TopicScreen = memo(function TopicScreen({
               onPress={() => commands.composer.toggle(true)}
             >
               <NavigationGlass accent cropToViewport pauseWhenHidden />
-              <SquarePen size={20} color={theme.dark ? theme.primary : theme.primaryStrong} strokeWidth={1.8} />
+              <SquarePen size={20} color={theme.accent} strokeWidth={1.8} />
               <Text style={styles.replyActionText}>回复</Text>
             </Pressable>
           ) : null}

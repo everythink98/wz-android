@@ -430,12 +430,12 @@ export function importReaderDataBackup(json: string, recovery = false) {
   });
 }
 
-async function readSettings(db: SQLiteDatabase) {
+async function readSettings(db: SQLiteDatabase, parse = parseStoredReaderSettings) {
   assertUsable();
   const meta = await readReaderMeta(db);
   if (meta) {
     if (!['ready', 'cleanup_pending'].includes(meta.status)) throw new Error('本机资料状态不完整。');
-    return parseStoredReaderSettings(meta.settings);
+    return parse(meta.settings);
   }
   const legacy = await readLegacySettings();
   // Before migration commits, only a saved source preference authorizes background access.
@@ -445,11 +445,17 @@ async function readSettings(db: SQLiteDatabase) {
   };
 }
 
-export function loadReaderSettings() {
+function currentSettings(parse: typeof parseStoredReaderSettings) {
   // Headless startup borrows retained authority or owns a temporary connection, without migrating payloads.
   return enqueue(() =>
-    connection.kind === 'retained' ? readSettings(connection.db) : withTemporaryDatabase(readSettings)
+    connection.kind === 'retained'
+      ? readSettings(connection.db, parse)
+      : withTemporaryDatabase((db) => readSettings(db, parse))
   );
+}
+
+export function loadReaderSettings() {
+  return currentSettings(parseStoredReaderSettings);
 }
 
 export async function withReaderSettings<T>(run: (read: () => Promise<ReaderSettings>) => Promise<T>): Promise<T> {
@@ -458,11 +464,21 @@ export async function withReaderSettings<T>(run: (read: () => Promise<ReaderSett
     const { db } = await connect();
     return { kind: 'temporary' as const, db };
   });
-  if (owner.kind === 'retained') return run(loadReaderSettings);
+  // Keep every guard read ordered with foreground writes. Only reuse the decoded immutable value.
+  let previous: { raw: string; settings: ReaderSettings } | undefined;
+  const parse = (raw: string) => {
+    if (previous?.raw === raw) return previous.settings;
+    const settings = parseStoredReaderSettings(raw);
+    for (const source of settings.contentSources) Object.freeze(source);
+    Object.freeze(settings.contentSources);
+    previous = { raw, settings: Object.freeze(settings) };
+    return previous.settings;
+  };
+  if (owner.kind === 'retained') return run(() => currentSettings(parse));
   // Queue each read separately so foreground settings writes can run while the worker waits on the network.
   let result: T;
   try {
-    result = await run(() => enqueue(() => readSettings(owner.db)));
+    result = await run(() => enqueue(() => readSettings(owner.db, parse)));
   } catch (error) {
     return enqueue(() => closeAfterFailure(owner.db, error));
   }

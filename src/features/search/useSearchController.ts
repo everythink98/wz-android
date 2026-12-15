@@ -16,7 +16,7 @@ import {
   type DiscourseSource,
   type SessionSource
 } from '@/domain/forum/sourceCatalog';
-import { mergeTopics, TopicMerge, type SearchSort } from '@/domain/forum/feed';
+import { mergeTopics, createTopicPageProjection, type SearchSort } from '@/domain/forum/feed';
 import {
   buildDiscourseSearchQuery,
   DEFAULT_SEARCH_FILTERS,
@@ -223,16 +223,15 @@ function searchGroupForError(source: Source, error: unknown): SearchGroup {
   };
 }
 
-function mergeSearchPages(pages: RemoteSearchSourceResult[]): SearchGroup | null {
+function mergeSearchPages(
+  pages: RemoteSearchSourceResult[],
+  project: ReturnType<typeof createTopicPageProjection>
+): SearchGroup | null {
+  const items = project(pages.map(({ group }) => group.items));
   if (!pages.length) return null;
-  // Preserve distinct first-page hits for the same topic, but let any hit refine its access notice.
-  const merged = new TopicMerge(
-    pages[0].group.items,
-    pages.map(({ group }) => group.items)
-  );
   let authNotice: SearchGroup['authNotice'];
   for (const { group } of pages) authNotice = group.authNotice || authNotice;
-  return { ...pages.at(-1)!.group, items: merged.items, authNotice };
+  return { ...pages.at(-1)!.group, items, authNotice };
 }
 
 function externalSearchUrlForPlan(plan: ForumReadPlan, query: string) {
@@ -681,9 +680,11 @@ export function useSearchController({
       submittedSearch?.source
     ]
   );
+  // First-page hits can refer to different matches within a single topic.
+  const [projectPages] = useState(() => createTopicPageProjection(true));
   const mergedSinglePages = useMemo(
-    () => mergeSearchPages(singleSearchQuery.data?.pages || []),
-    [singleSearchQuery.data?.pages]
+    () => mergeSearchPages(singleSearchQuery.data?.pages || [], projectPages),
+    [singleSearchQuery.data?.pages, projectPages]
   );
   const singleGroup = useMemo<SearchGroup | null>(() => {
     if (!submittedSearchSourceIncluded) return null;

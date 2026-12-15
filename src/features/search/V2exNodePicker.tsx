@@ -44,14 +44,17 @@ export function V2exNodePicker({
   useEffect(() => {
     list.current?.scrollToOffset({ offset: 0, animated: false });
   }, [query]);
-  const options = useMemo(() => {
-    const term = query.trim().toLowerCase();
+  const indexed = useMemo(() => {
     const current = selected && (nodes.find((node) => node.id === selected) ?? { id: selected, name: selected });
     const ordered = current ? [current, ...nodes.filter((node) => node.id !== selected)] : nodes;
-    return term
-      ? ordered.filter(({ id, name }) => name.toLowerCase().includes(term) || id.toLowerCase().includes(term))
-      : ordered;
-  }, [nodes, query, selected]);
+    return ordered.map((node) => ({ node, id: node.id.toLowerCase(), name: node.name.toLowerCase() }));
+  }, [nodes, selected]);
+  const options = useMemo(() => {
+    const term = query.trim().toLowerCase();
+    const matches = [];
+    for (const { node, id, name } of indexed) if (!term || name.includes(term) || id.includes(term)) matches.push(node);
+    return matches;
+  }, [indexed, query]);
 
   return (
     <FlatList

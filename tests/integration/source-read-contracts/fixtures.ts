@@ -1,4 +1,5 @@
 import { encodeNodeSeekPayload } from '../../helpers/nodeSeekPayload';
+import { withResponseUrl } from '../../helpers/jsonResponse';
 import { vi } from 'vitest';
 import type { SessionSource } from '@/domain/forum/sourceCatalog';
 import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
@@ -34,10 +35,12 @@ export function html(value: string) {
   });
 }
 
+export function htmlFetcher(body: string) {
+  return vi.fn(async () => html(body));
+}
+
 export function htmlAt(value: string, url: string) {
-  const response = html(value);
-  Object.defineProperty(response, 'url', { value: url });
-  return response;
+  return withResponseUrl(html(value), url);
 }
 
 type Route = readonly [

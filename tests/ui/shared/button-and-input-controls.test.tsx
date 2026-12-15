@@ -188,15 +188,6 @@ describe('Shared action and form controls', () => {
     }
   );
 
-  it('prevents repeated floating actions while loading', async () => {
-    const onPress = jest.fn();
-    const view = await render(<FloatingIconButton icon={Search} label="打开查询" loading onPress={onPress} />);
-    const action = view.getByRole('button', { name: '打开查询' });
-    expect(action.props.accessibilityState).toMatchObject({ busy: true, disabled: true });
-    await fireEvent.press(action);
-    expect(onPress).not.toHaveBeenCalled();
-  });
-
   it('preserves controlled form values and disabled editing', async () => {
     const changed = jest.fn();
     function Form() {

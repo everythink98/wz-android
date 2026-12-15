@@ -1,6 +1,7 @@
+import { testForumUser, createTestTopic } from '../../helpers/topicFixtures';
 import { nativeHostMocks } from '../nativeHostMocks';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { act, fireEvent, render, within } from '../render';
+import { pressTestIds, act, fireEvent, render, within } from '../render';
 import React, { useMemo, useState } from 'react';
 import { Alert, Dimensions, Platform, StyleSheet, View, type ViewInstance } from 'react-native';
 import type { LibraryTab } from '@/domain/forum/feed';
@@ -16,6 +17,7 @@ import { useRecyclerViewController } from '@shopify/flash-list/dist/recyclerview
 import { createNativeScrollAnchor } from '../shared/nativeScrollAnchor';
 import { RecyclerViewManager } from '@shopify/flash-list/dist/recyclerview/RecyclerViewManager';
 import type { LibraryListItem } from '@/features/library/libraryScreenItems';
+import { expectNoCalls, expectNoTexts, expectTexts } from '../checks';
 
 let mockFlashListMountCount = 0;
 let mockFlashListUnmountCount = 0;
@@ -30,40 +32,16 @@ jest.mock('@shopify/flash-list', () => {
     require('@shopify/flash-list/dist/recyclerview/RecyclerViewManager') as typeof import('@shopify/flash-list/dist/recyclerview/RecyclerViewManager');
   const { ScrollAnchor } =
     require('@shopify/flash-list/dist/recyclerview/components/ScrollAnchor') as typeof import('@shopify/flash-list/dist/recyclerview/components/ScrollAnchor');
-  return {
-    FlashList: ReactModule.forwardRef(function FlashList(
-      {
-        data = [],
-        contentContainerStyle,
-        drawDistance,
-        keyExtractor,
-        ListEmptyComponent,
-        ListHeaderComponent,
-        maintainVisibleContentPosition,
-        onLoad,
-        renderItem,
-        staggerInitialLayout,
-        testID
-      }: {
-        data?: unknown[];
-        contentContainerStyle?: React.ComponentProps<typeof NativeView>['style'];
-        drawDistance?: number;
-        keyExtractor?: (item: unknown, index: number) => string;
-        ListEmptyComponent?: React.ReactNode;
-        ListHeaderComponent?: React.ReactNode;
-        maintainVisibleContentPosition?: { disabled?: boolean };
-        onLoad?: (info: { elapsedTimeInMs: number }) => void;
-        renderItem?: (info: { item: unknown; index: number }) => React.ReactNode;
-        staggerInitialLayout?: boolean;
-        testID?: string;
-      },
-      ref: React.ForwardedRef<{ scrollToOffset: (options: { animated: boolean; offset: number }) => void }>
-    ) {
+  return require('../flashListMock').createFlashListMock({
+    getHandle: () => ({ scrollToOffset: mockFlashListScrollToOffset }),
+    includeMappingHelper: false,
+    onRender: (props: Record<string, any>) => {
+      const data: unknown[] = props.data ?? [];
       const managerProps = {
         data,
-        keyExtractor,
-        maintainVisibleContentPosition,
-        renderItem
+        keyExtractor: props.keyExtractor,
+        maintainVisibleContentPosition: props.maintainVisibleContentPosition,
+        renderItem: props.renderItem
       } as unknown as ConstructorParameters<typeof RecyclerViewManager>[0];
       const [manager] = ReactModule.useState(() => new RecyclerViewManager(managerProps));
       manager.updateProps(managerProps);
@@ -82,24 +60,15 @@ jest.mock('@shopify/flash-list', () => {
       mockFlashListRenders.push({
         data,
         dataLength: data.length,
-        positionEnabled: !maintainVisibleContentPosition?.disabled,
-        testID
+        positionEnabled: !props.maintainVisibleContentPosition?.disabled,
+        testID: props.testID
       });
-      if (onLoad) mockFlashListOnLoadByData.set(data, onLoad);
-      ReactModule.useImperativeHandle(ref, () => ({ scrollToOffset: mockFlashListScrollToOffset }));
-      return ReactModule.createElement(
-        NativeView,
-        {
-          contentContainerStyle,
-          drawDistance,
-          maintainVisibleContentPosition,
-          staggerInitialLayout,
-          testID
-        } as React.ComponentProps<typeof NativeView>,
-        manager.shouldMaintainVisibleContentPosition()
+      if (props.onLoad) mockFlashListOnLoadByData.set(data, props.onLoad);
+      return {
+        beforeHeader: manager.shouldMaintainVisibleContentPosition()
           ? ReactModule.createElement(
               NativeView,
-              { testID: `${testID}-native-anchor` },
+              { testID: `${props.testID}-native-anchor` },
               ReactModule.createElement(ScrollAnchor, {
                 horizontal: false,
                 scrollAnchorRef: anchorRef,
@@ -107,25 +76,17 @@ jest.mock('@shopify/flash-list', () => {
               })
             )
           : null,
-        ListHeaderComponent,
-        ...data.map((item, index) =>
-          ReactModule.createElement(
-            NativeView,
-            { key: keyExtractor?.(item, index) ?? index },
-            renderItem?.({ item, index })
-          )
-        ),
-        data.length ? null : ListEmptyComponent
-      );
-    })
-  };
+        containerProps: {
+          contentContainerStyle: props.contentContainerStyle,
+          drawDistance: props.drawDistance,
+          maintainVisibleContentPosition: props.maintainVisibleContentPosition,
+          staggerInitialLayout: props.staggerInitialLayout,
+          testID: props.testID
+        }
+      };
+    }
+  });
 });
-
-jest.mock('lucide-react-native', () => ({
-  ChevronDown: () => null,
-  Star: () => null,
-  Trash2: () => null
-}));
 
 jest.mock('@/ui/topic/TopicCard', () => {
   const ReactModule = require('react') as typeof React;
@@ -169,9 +130,7 @@ const categories: Category[] = [
 ];
 
 function topic(source: Topic['source'], id: string, title: string, categoryId: string, category: string): Topic {
-  return {
-    source,
-    id,
+  return createTestTopic(source, id, {
     title,
     author: 'author',
     categoryId,
@@ -179,7 +138,7 @@ function topic(source: Topic['source'], id: string, title: string, categoryId: s
     url: `https://example.com/${id}`,
     createdAt: '2026-07-14T00:00:00.000Z',
     replyCount: 0
-  };
+  });
 }
 
 const records: TopicRecord[] = [
@@ -189,25 +148,11 @@ const records: TopicRecord[] = [
 ];
 const followedUsers: FollowedUserRecord[] = [
   {
-    user: {
-      source: 'v2ex',
-      id: 'neo',
-      username: 'neo',
-      displayName: 'Neo',
-      url: 'https://www.v2ex.com/member/neo',
-      topics: []
-    },
+    user: { ...testForumUser('v2ex', 'neo', 'neo'), displayName: 'Neo', topics: [] },
     followedAt: '2026-07-14T00:00:00.000Z'
   },
   {
-    user: {
-      source: 'linuxdo',
-      id: 'alice',
-      username: 'alice',
-      displayName: 'Alice',
-      url: 'https://linux.do/u/alice',
-      topics: []
-    },
+    user: { ...testForumUser('linuxdo', 'alice', 'alice'), displayName: 'Alice', topics: [] },
     followedAt: '2026-07-14T00:00:00.000Z'
   }
 ];
@@ -314,9 +259,7 @@ describe('Library presentation', () => {
       const saved = [{ ...records[0], savedAt: now.toISOString() }];
       const view = await render(<LibraryHarness favoriteRecords={saved} />);
       expect(view.getByText('今天')).toBeTruthy();
-      await act(async () => {
-        jest.advanceTimersByTime(1100);
-      });
+      await act(async () => jest.advanceTimersByTime(1100));
       expect(view.getByText('近 7 天')).toBeTruthy();
       expect(view.queryByText('今天')).toBeNull();
       await view.unmount();
@@ -345,8 +288,7 @@ describe('Library presentation', () => {
     const placeholder = view.getByRole('status', { name: '加载中', busy: true });
     expect(placeholder).toBeVisible();
     expect(placeholder.children).toHaveLength(3);
-    expect(view.queryByText('加载中')).toBeNull();
-    expect(view.queryByText('0 条')).toBeNull();
+    expectNoTexts(view, '加载中', '0 条');
   });
 
   it('fills the Android history viewport with at most two extra rows in the opening window', async () => {
@@ -399,8 +341,7 @@ describe('Library presentation', () => {
     await fireEvent.press(view.getByRole('menuitem', { name: 'NodeSeek · Dev' }));
     expect(view.getByLabelText('分类：NodeSeek · Dev')).toBeTruthy();
 
-    await fireEvent.press(view.getByTestId('library-source-nodeseek'));
-    await fireEvent.press(view.getByTestId('library-category-menu-button'));
+    await pressTestIds(view, 'library-source-nodeseek', 'library-category-menu-button');
     await fireEvent.press(view.getByRole('menuitem', { name: 'Dev' }));
     expect(view.getByLabelText('分类：Dev')).toBeTruthy();
   });
@@ -409,8 +350,7 @@ describe('Library presentation', () => {
     const measurements: Parameters<ViewInstance['measureInWindow']>[0][] = [];
     jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => measurements.push(callback));
     const view = await render(<LibraryHarness />);
-    await fireEvent.press(view.getByTestId('library-source-v2ex'));
-    await fireEvent.press(view.getByTestId('library-category-menu-button'));
+    await pressTestIds(view, 'library-source-v2ex', 'library-category-menu-button');
 
     expect(measurements).toHaveLength(1);
     expect(view.queryByLabelText('关闭分类菜单')).toBeNull();
@@ -433,8 +373,7 @@ describe('Library presentation', () => {
         .spyOn(nativeHostMocks.view, 'measureInWindow')
         .mockImplementation((callback) => callback(triggerX, 200, 52, 48));
       const view = await render(<LibraryHarness />);
-      await fireEvent.press(view.getByTestId('library-source-v2ex'));
-      await fireEvent.press(view.getByTestId('library-category-menu-button'));
+      await pressTestIds(view, 'library-source-v2ex', 'library-category-menu-button');
       expect(view.getByLabelText('关闭分类菜单').parent?.children[1]).toHaveStyle({
         left,
         minWidth: menuWidth,
@@ -452,8 +391,7 @@ describe('Library presentation', () => {
       const measurements: Parameters<ViewInstance['measureInWindow']>[0][] = [];
       jest.spyOn(nativeHostMocks.view, 'measureInWindow').mockImplementation((callback) => measurements.push(callback));
       const view = await render(<LibraryHarness />);
-      await fireEvent.press(view.getByTestId('library-source-v2ex'));
-      await fireEvent.press(view.getByTestId('library-category-menu-button'));
+      await pressTestIds(view, 'library-source-v2ex', 'library-category-menu-button');
 
       if (change === 'source') await fireEvent.press(view.getByTestId('library-source-linuxdo'));
       else if (change === 'tab') await fireEvent.press(view.getByTestId('library-tab-history'));
@@ -497,17 +435,14 @@ describe('Library presentation', () => {
     expect(view.getByText('linux.do 开发主题')).toBeTruthy();
 
     await view.rerender(<LibraryHarness enabledSources={['v2ex', 'linuxdo']} />);
-    expect(view.getByText('V2EX 问答主题')).toBeTruthy();
-    expect(view.getByText('V2EX 工作主题')).toBeTruthy();
-    expect(view.getByText('linux.do 开发主题')).toBeTruthy();
+    expectTexts(view, 'V2EX 问答主题', 'V2EX 工作主题', 'linux.do 开发主题');
 
     await fireEvent.press(view.getByTestId('library-tab-users'));
     await view.rerender(<LibraryHarness enabledSources={['linuxdo']} followedUsers={[followedUsers[1]]} />);
     expect(view.queryByText('Neo')).toBeNull();
     expect(view.getByText('Alice')).toBeTruthy();
     await view.rerender(<LibraryHarness enabledSources={['linuxdo', 'v2ex']} />);
-    expect(view.getByText('Neo')).toBeTruthy();
-    expect(view.getByText('Alice')).toBeTruthy();
+    expectTexts(view, 'Neo', 'Alice');
   });
 
   it('reorders the rail without changing selection, category or local data actions', async () => {
@@ -522,8 +457,7 @@ describe('Library presentation', () => {
         onRemoveUser={onRemoveUser}
       />
     );
-    await fireEvent.press(view.getByTestId('library-source-v2ex'));
-    await fireEvent.press(view.getByTestId('library-category-menu-button'));
+    await pressTestIds(view, 'library-source-v2ex', 'library-category-menu-button');
     await fireEvent.press(view.getByRole('menuitem', { name: '问与答' }));
 
     await view.rerender(
@@ -542,15 +476,12 @@ describe('Library presentation', () => {
         .map((button) => button.props.testID)
         .filter((testID) => String(testID).startsWith('library-source-'))
     ).toEqual(['library-source-all', 'library-source-linuxdo', 'library-source-v2ex']);
-    expect(onClearHistory).not.toHaveBeenCalled();
-    expect(onRemove).not.toHaveBeenCalled();
-    expect(onRemoveUser).not.toHaveBeenCalled();
+    expectNoCalls({ onClearHistory, onRemove, onRemoveUser });
   });
 
   it('resets unavailable source and category controls without restoring stale selections', async () => {
     const view = await render(<LibraryHarness enabledSources={['v2ex', 'linuxdo']} />);
-    await fireEvent.press(view.getByTestId('library-source-v2ex'));
-    await fireEvent.press(view.getByTestId('library-category-menu-button'));
+    await pressTestIds(view, 'library-source-v2ex', 'library-category-menu-button');
     await fireEvent.press(view.getByRole('menuitem', { name: '问与答' }));
     expect(view.getByLabelText('分类：问与答')).toBeTruthy();
 
@@ -562,8 +493,7 @@ describe('Library presentation', () => {
 
     await view.rerender(<LibraryHarness enabledSources={['linuxdo', 'v2ex']} />);
     expect(view.getByTestId('library-source-all').props.accessibilityState.selected).toBe(true);
-    expect(view.getByText('V2EX 问答主题')).toBeTruthy();
-    expect(view.getByText('V2EX 工作主题')).toBeTruthy();
+    expectTexts(view, 'V2EX 问答主题', 'V2EX 工作主题');
   });
 
   it('shows management guidance with no destructive action when every source is disabled', async () => {
@@ -599,9 +529,7 @@ describe('Library presentation', () => {
     await fireEvent.press(view.getByTestId('library-tab-history'));
     expect(view.getByText('尚未启用内容源')).toBeTruthy();
     expect(view.queryByLabelText('清空历史')).toBeNull();
-    expect(onClearHistory).not.toHaveBeenCalled();
-    expect(onRemove).not.toHaveBeenCalled();
-    expect(onRemoveUser).not.toHaveBeenCalled();
+    expectNoCalls({ onClearHistory, onRemove, onRemoveUser });
   });
 
   it('gives each tab one stable viewport while Library stays focused', async () => {
@@ -609,9 +537,7 @@ describe('Library presentation', () => {
     const view = await render(<LibraryHarness />);
 
     expect(mockFlashListMountCount).toBe(1);
-    await fireEvent.press(view.getByTestId('library-tab-users'));
-    await fireEvent.press(view.getByTestId('library-tab-history'));
-    await fireEvent.press(view.getByTestId('library-tab-favorites'));
+    await pressTestIds(view, 'library-tab-users', 'library-tab-history', 'library-tab-favorites');
 
     expect(mockFlashListMountCount).toBe(3);
   });
@@ -641,8 +567,7 @@ describe('Library presentation', () => {
     const firstHistoryData = mockFlashListRenders.find(
       (renderState) => renderState.testID === 'library-history-ready'
     )?.data;
-    await fireEvent.press(view.getByTestId('library-tab-favorites'));
-    await fireEvent.press(view.getByTestId('library-tab-history'));
+    await pressTestIds(view, 'library-tab-favorites', 'library-tab-history');
 
     expect(
       mockFlashListRenders.filter((renderState) => renderState.testID === 'library-favorites-ready').at(-1)?.data
@@ -654,9 +579,7 @@ describe('Library presentation', () => {
 
   it('changes viewport visibility without reordering or rendering any populated FlashList again', async () => {
     const view = await render(<LibraryHarness />);
-    await fireEvent.press(view.getByTestId('library-tab-history'));
-    await fireEvent.press(view.getByTestId('library-tab-users'));
-    await fireEvent.press(view.getByTestId('library-tab-favorites'));
+    await pressTestIds(view, 'library-tab-history', 'library-tab-users', 'library-tab-favorites');
     mockFlashListRenders.length = 0;
     const viewportOrder = () =>
       ['favorites', 'history', 'users'].map(
@@ -734,8 +657,7 @@ describe('Library presentation', () => {
 
   it('enters the next tab with source and category filters already reset', async () => {
     const view = await render(<LibraryHarness />);
-    await fireEvent.press(view.getByTestId('library-source-v2ex'));
-    await fireEvent.press(view.getByTestId('library-category-menu-button'));
+    await pressTestIds(view, 'library-source-v2ex', 'library-category-menu-button');
     await fireEvent.press(view.getByRole('menuitem', { name: '问与答' }));
     mockFlashListRenders.length = 0;
 
@@ -771,8 +693,7 @@ describe('Library presentation', () => {
 
   it('leaves filters and position unchanged when the selected tab is pressed again', async () => {
     const view = await render(<LibraryHarness favoriteRecords={[records[0]]} />);
-    await fireEvent.press(view.getByTestId('library-source-v2ex'));
-    await fireEvent.press(view.getByTestId('library-category-menu-button'));
+    await pressTestIds(view, 'library-source-v2ex', 'library-category-menu-button');
     await fireEvent.press(view.getByRole('menuitem', { name: '问与答' }));
     mockFlashListScrollToOffset.mockClear();
 

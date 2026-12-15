@@ -1,15 +1,8 @@
-import { StyleSheet } from 'react-native';
-import { type createUiTypography, readerRadii, type ReaderTheme } from './tokens';
+import { outlinedSurface } from './layout';
+import type { createUiTypography, ReaderTheme } from './tokens';
 
 export function noticeBoxStyle(theme: ReaderTheme) {
-  return {
-    gap: 8,
-    backgroundColor: theme.surface2,
-    borderColor: theme.line,
-    borderRadius: readerRadii.surface,
-    borderWidth: StyleSheet.hairlineWidth,
-    padding: 12
-  };
+  return { ...outlinedSurface(theme, 'surface', 'surface2'), gap: 8, padding: 12 };
 }
 
 export function inlineErrorStyles(theme: ReaderTheme, ui: ReturnType<typeof createUiTypography>) {

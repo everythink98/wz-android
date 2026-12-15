@@ -52,7 +52,7 @@ function createNodeSeekMarkdownRenderer(html: boolean) {
   return md;
 }
 
-const md = createNodeSeekMarkdownRenderer(false);
+let md: ReturnType<typeof createNodeSeekMarkdownRenderer> | undefined;
 let markdownInHtml: ReturnType<typeof createNodeSeekMarkdownRenderer> | undefined;
 
 export function nodeSeekMarkdownCandidateHtml(markdown: unknown, allowHtmlBlock = false) {
@@ -62,7 +62,9 @@ export function nodeSeekMarkdownCandidateHtml(markdown: unknown, allowHtmlBlock 
     (input.length * 3 > MAX_NODESEEK_MARKDOWN_BYTES &&
       new TextEncoder().encode(input).byteLength > MAX_NODESEEK_MARKDOWN_BYTES);
   if (oversized) return OVERSIZED_MARKDOWN_NOTICE;
-  const renderer = allowHtmlBlock ? (markdownInHtml ??= createNodeSeekMarkdownRenderer(true)) : md;
+  const renderer = allowHtmlBlock
+    ? (markdownInHtml ??= createNodeSeekMarkdownRenderer(true))
+    : (md ??= createNodeSeekMarkdownRenderer(false));
   return renderer.render(input);
 }
 

@@ -1,3 +1,4 @@
+import { createTestSiteSessionViewModel } from '../../helpers/accountSessions';
 import { nativeHostMocks, presetNativeTag } from '../nativeHostMocks';
 import { postedMessages } from '../composerHostMessages';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
@@ -5,6 +6,7 @@ import { NavigationContainer } from '@react-navigation/native';
 import { parseForumTopicLink } from '@/domain/forum/links';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { cleanup } from '@testing-library/react-native';
+import { actStart, actAndWait } from '../../helpers/actAndWait';
 import { createContext, createRef, useRef, useState, type ComponentProps, type Ref } from 'react';
 import { Dimensions, StatusBar as NativeStatusBar, StyleSheet, Text } from 'react-native';
 import * as ReactNative from 'react-native';
@@ -26,11 +28,10 @@ import {
 import {
   createAccountSessionSnapshot,
   createAccountSessionViewModel,
-  createSiteSessionViewModel,
   type SiteSessionViewModels
 } from '@/domain/session/siteSessionState';
 import type { StructuredReplyComposer, StructuredReplyComposerHandle } from '@/ui/composer/StructuredReplyComposer';
-import type { ComposerSnapshot } from '@/domain/forum/structuredComposer';
+
 import type { ComposerHostMessage } from '@/ui/composer/structuredComposerBridge';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
@@ -39,6 +40,8 @@ import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
 import { focusManager } from '@tanstack/react-query';
 import { act, fireEvent, render, waitFor, within } from '../render';
 import { QueryTestWrapper } from '../QueryTestWrapper';
+import { webViewMessage } from '../../helpers/nativeEvents';
+import { expectLabels, expectNoLabels, expectNoTexts, expectTexts } from '../checks';
 
 type Controller = ComponentProps<typeof TopicComposerScreen>['controller'];
 const mockComposerAppActive = createContext(true);
@@ -123,52 +126,36 @@ jest.mock('react-native-keyboard-controller', () => ({
     return keyboard;
   }
 }));
-jest.mock('react-native-reanimated', () => ({
-  __esModule: true,
-  ...jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated'),
-  default: {
-    ...jest.requireActual<typeof import('react-native-reanimated')>('react-native-reanimated').default,
-    View: require('react-native').View,
-    createAnimatedComponent: (component: unknown) => component
-  },
-
-  useSharedValue: (value: number) =>
-    (require('react') as typeof import('react')).useRef({
-      value,
-      set(next: number) {
-        this.value = next;
-      }
-    }).current,
-  useAnimatedStyle: (factory: () => { paddingBottom?: number; maxHeight?: number | string }) => {
-    const style = factory();
-    mockKeyboardStyles.set(style, factory);
-    return style;
-  },
-  useEvent: (handler: (event: object) => void) => (event: { nativeEvent: object }) => handler(event.nativeEvent),
-  runOnUI: (callback: (...args: unknown[]) => unknown) => callback,
-  runOnJS:
-    <T extends unknown[]>(callback: (...args: T) => unknown) =>
-    (...args: T) => {
-      if (mockQueuedJS) mockQueuedJS.push(() => callback(...args));
-      else callback(...args);
+jest.mock('react-native-reanimated', () =>
+  require('../reanimatedMock').createReanimatedMock({
+    directRunners: {
+      runOnJS:
+        <T extends unknown[]>(callback: (...args: T) => unknown) =>
+        (...args: T) => {
+          if (mockQueuedJS) mockQueuedJS.push(() => callback(...args));
+          else callback(...args);
+        }
     },
-  useAnimatedReaction: <T,>(prepare: () => T, react: (value: T, previous: T | null) => void) => {
-    const ReactModule = require('react') as typeof import('react');
-    const previous = ReactModule.useRef<T | null>(null);
-    ReactModule.useEffect(() => {
-      const frame = () => {
-        const value = prepare();
-        react(value, previous.current);
-        previous.current = value;
-      };
-      mockKeyboardFrames.add(frame);
-      frame();
-      return () => {
-        mockKeyboardFrames.delete(frame);
-      };
-    }, [prepare, react]);
-  }
-}));
+    overrides: {
+      useAnimatedStyle: (factory: () => { paddingBottom?: number; maxHeight?: number | string }) => {
+        const style = factory();
+        mockKeyboardStyles.set(style, factory);
+        return style;
+      }
+    },
+    plainComponents: true,
+    sharedValue: 'setter',
+    trackAnimatedReactions: {
+      register: (frame: () => void) => {
+        mockKeyboardFrames.add(frame);
+        return () => {
+          mockKeyboardFrames.delete(frame);
+        };
+      }
+    },
+    useEvent: true
+  })
+);
 
 function acknowledgeKeyboardHidesSince(firstCommand: number) {
   for (const [tag, command, args] of jest
@@ -192,7 +179,11 @@ async function completeKeyboardAction(action: () => unknown) {
     // Native completion resumes the handoff before it queues its UI-frame check.
     await Promise.resolve();
     // Programmatic keyboard handoff settles on the following UI frame.
-    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    const frame = new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    if ('clock' in globalThis.setTimeout) {
+      await jest.advanceTimersByTimeAsync(16);
+    }
+    await frame;
     await pending;
   });
 }
@@ -215,11 +206,8 @@ function keyboardPaddingReader(view: Awaited<ReturnType<typeof render>>) {
 }
 
 function session(source: TopicCreationSource) {
-  return createSiteSessionViewModel({
-    site: source,
+  return createTestSiteSessionViewModel(source, {
     status: 'logged-in',
-    cookieSummary: [],
-    isVerifying: false,
     currentUser: { source, id: '7', username: `${source}-writer`, url: `https://example.com/${source}` }
   });
 }
@@ -385,16 +373,34 @@ function Harness({
   );
 }
 
+function draftScreen(initialDraft: TopicDraft, overrides?: Partial<Controller>) {
+  return <Harness initialDraft={initialDraft} overrides={overrides} />;
+}
+
+function renderDraft(initialDraft: TopicDraft, overrides?: Partial<Controller>) {
+  return render(draftScreen(initialDraft, overrides));
+}
+
 describe('Create topic screen', () => {
   afterEach(async () => {
+    jest.useRealTimers();
     try {
       await cleanup();
     } finally {
       restoreNativeKeyboardFixture();
     }
   });
+
+  async function withTagSearchFakeTimers<T>(run: () => Promise<T>) {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'requestAnimationFrame', 'cancelAnimationFrame'] });
+    try {
+      return await run();
+    } finally {
+      jest.useRealTimers();
+    }
+  }
   it('leaves sheet header spacing to the frame instead of adding a second inset', async () => {
-    const view = await render(<Harness initialDraft={draftFor('nodeseek')} />);
+    const view = await renderDraft(draftFor('nodeseek'));
     await openTopicMore(view);
     let heading = view.getByLabelText('关闭发帖选项');
     while (!within(heading).queryByText('附件与草稿')) heading = heading.parent!;
@@ -415,9 +421,7 @@ describe('Create topic screen', () => {
       rules: contextFor('linuxdo'),
       permissions: { title: false, body: false, categoryId: false, tags: true, rank: false, additionalReward: false }
     };
-    const view = await render(
-      <Harness initialDraft={draft} overrides={{ editing: true, editContext, hasChanges: false }} />
-    );
+    const view = await renderDraft(draft, { editing: true, editContext, hasChanges: false });
     expect(view.queryByRole('button', { name: '切换发帖网站' })).toBeNull();
     expect(view.queryByLabelText('切换发帖网站')).toBeNull();
     expect(view.getByLabelText('帖子标题').props.editable).toBe(false);
@@ -431,11 +435,11 @@ describe('Create topic screen', () => {
 
   it('locks structured body input and tools while leaving and restores them when staying', async () => {
     const draft = draftFor('linuxdo');
-    const view = await render(<Harness initialDraft={draft} overrides={{ traveling: true }} />);
+    const view = await renderDraft(draft, { traveling: true });
     expect(view.getByLabelText('帖子标题').props.editable).toBe(false);
     expect(mockStructuredProps.readOnly).toBe(true);
     expect(mockStructuredProps.actionBusy).toBe(true);
-    await view.rerender(<Harness initialDraft={draft} overrides={{ traveling: false }} />);
+    await view.rerender(draftScreen(draft, { traveling: false }));
     expect(mockStructuredProps.readOnly).toBe(false);
     expect(mockStructuredProps.actionBusy).toBe(false);
   });
@@ -443,7 +447,7 @@ describe('Create topic screen', () => {
   it('shows read-only title metadata without locking the body tools', async () => {
     const rights = { title: false, body: true, categoryId: true, tags: true, rank: false, additionalReward: false };
     const { draft, editContext } = draftForEdit('linuxdo', rights);
-    const view = await render(<Harness initialDraft={draft} overrides={{ editing: true, editContext }} />);
+    const view = await renderDraft(draft, { editing: true, editContext });
     await act(() => mockStructuredProps.onPanelChange?.(true));
     await fireEvent.press(view.getByLabelText('查看标题与标签'));
     expect(view.getByLabelText('帖子标题').props.editable).toBe(false);
@@ -455,15 +459,11 @@ describe('Create topic screen', () => {
     const rights = { title: false, body: true, categoryId: false, tags: false, rank: false, additionalReward: false };
     const { draft, editContext } = draftForEdit('linuxdo', rights);
     const submit = jest.fn<Controller['submit']>();
-    const view = await render(
-      <Harness initialDraft={draft} overrides={{ editing: true, editContext, hasChanges: false, submit }} />
-    );
+    const view = await renderDraft(draft, { editing: true, editContext, hasChanges: false, submit });
     const web = view.getByTestId('structured-composer-webview');
     await fireEvent(web, 'loadEnd');
     const emit = (type: string, payload: object) =>
-      fireEvent(web, 'message', {
-        nativeEvent: { data: JSON.stringify({ type, payload: { documentEpoch: 0, ...payload } }) }
-      });
+      fireEvent(web, 'message', webViewMessage({ type, payload: { documentEpoch: 0, ...payload } }));
     await emit('READY', { revision: 0 });
     expect(view.getByRole('button', { name: '保存修改' })).toBeDisabled();
     await emit('STATE_CHANGED', { revision: 1, mode: 'rich', isEmpty: false, canUndo: true, canRedo: false });
@@ -497,19 +497,14 @@ describe('Create topic screen', () => {
       result: { status: 'conflict', message: '原站内容已变化' }
     } as const;
     const rebaseEdit = jest.fn<Controller['rebaseEdit']>(async () => false);
-    const view = await render(
-      <Harness
-        initialDraft={draft}
-        overrides={{
-          editing: true,
-          editContext,
-          attempt,
-          error: attempt.result.message,
-          rebaseEdit,
-          reviewLatest: async () => editContext.original
-        }}
-      />
-    );
+    const view = await renderDraft(draft, {
+      editing: true,
+      editContext,
+      attempt,
+      error: attempt.result.message,
+      rebaseEdit,
+      reviewLatest: async () => editContext.original
+    });
     await press(view.getByLabelText('核对原站最新内容'));
     await waitFor(() => expect(view.getByLabelText('保留本机修改继续')).toBeTruthy());
     await fireEvent.press(view.getByLabelText('保留本机修改继续'));
@@ -520,24 +515,19 @@ describe('Create topic screen', () => {
   it('offers only additional reward for Yaohuo edits and no new post type controls', async () => {
     const rights = { title: true, body: true, categoryId: false, tags: false, rank: false, additionalReward: true };
     const { draft, editContext } = draftForEdit('yaohuo', rights);
-    const view = await render(
-      <Harness initialDraft={draft} overrides={{ editing: true, editContext, hasChanges: true }} />
-    );
+    const view = await renderDraft(draft, { editing: true, editContext, hasChanges: true });
     await press(view.getByLabelText('帖子设置'));
     expect(view.getByLabelText('追加悬赏妖晶（选填）')).toBeTruthy();
     expect(view.queryByRole('radio', { name: '派币' })).toBeNull();
     expect(view.queryByLabelText('悬赏妖晶（选填，至少 1000）')).toBeNull();
     await press(view.getByLabelText('关闭发帖选项'));
     await view.rerender(
-      <Harness
-        initialDraft={draft}
-        overrides={{
-          editing: true,
-          editContext,
-          hasChanges: true,
-          errors: { additionalReward: '追加悬赏金额无效' }
-        }}
-      />
+      draftScreen(draft, {
+        editing: true,
+        editContext,
+        hasChanges: true,
+        errors: { additionalReward: '追加悬赏金额无效' }
+      })
     );
     expect(view.getByText('追加悬赏金额无效')).toBeTruthy();
     expect(view.getByLabelText('追加悬赏妖晶（选填）')).toBeTruthy();
@@ -553,10 +543,9 @@ describe('Create topic screen', () => {
       startedAt: 1,
       status: 'sending' as const
     };
-    const view = await render(<Harness initialDraft={draft} overrides={{ busy: true, attempt }} />);
+    const view = await renderDraft(draft, { busy: true, attempt });
     expect(view.getByRole('button', { name: '发布' })).toBeDisabled();
-    expect(view.queryByText('上次发布结果尚未确认，请先到原站核对。')).toBeNull();
-    expect(view.queryByText('已核对，未发布')).toBeNull();
+    expectNoTexts(view, '上次发布结果尚未确认，请先到原站核对。', '已核对，未发布');
     const onOpenOriginal = jest.fn();
     const onOpenAccount = jest.fn<ComponentProps<typeof TopicComposerScreen>['onOpenAccount']>();
     await view.rerender(
@@ -631,17 +620,14 @@ describe('Create topic screen', () => {
       permissions: { title: true, body: true, categoryId: false, tags: false, rank: true, additionalReward: false }
     };
     await view.rerender(
-      <Harness
-        initialDraft={draft}
-        overrides={{
-          editing: true,
-          context: contextFor('nodeseek'),
-          editContext,
-          hasChanges: true,
-          saveStatus: '已保存到本机',
-          attempt
-        }}
-      />
+      draftScreen(draft, {
+        editing: true,
+        context: contextFor('nodeseek'),
+        editContext,
+        hasChanges: true,
+        saveStatus: '已保存到本机',
+        attempt
+      })
     );
     expect(view.getByText('上次保存结果尚未确认，请先到原站核对。')).toBeTruthy();
     expect(view.getByRole('button', { name: '保存修改' })).toBeDisabled();
@@ -649,10 +635,10 @@ describe('Create topic screen', () => {
 
   it('shows attachment operation errors inside the open panel', async () => {
     const draft = draftFor('linuxdo');
-    const view = await render(<Harness initialDraft={draft} />);
+    const view = await renderDraft(draft);
     await openTopicMore(view);
     await press(view.getByLabelText('附件'));
-    await view.rerender(<Harness initialDraft={draft} overrides={{ error: '文件不可读取，请重新选择' }} />);
+    await view.rerender(draftScreen(draft, { error: '文件不可读取，请重新选择' }));
     let panel = view.getByLabelText('关闭发帖选项').parent;
     while (panel && panel.type !== 'Modal') panel = panel.parent;
     expect(panel).not.toBeNull();
@@ -662,8 +648,7 @@ describe('Create topic screen', () => {
   it('shows the topic fields before mounting the editor and preserves early title input', async () => {
     const draft = draftFor('linuxdo');
     const view = await render(<Harness initialDraft={draft} editorEnabled={false} />);
-    expect(view.getByLabelText('切换发帖网站')).toBeTruthy();
-    expect(view.getByLabelText('帖子标题')).toBeTruthy();
+    expectLabels(view, '切换发帖网站', '帖子标题');
     expect(view.queryByTestId('topic-rich-editor')).toBeNull();
     expect(view.getByRole('status', { name: '准备正文中', busy: true })).toBeTruthy();
     await fireEvent.changeText(view.getByLabelText('帖子标题'), '页面进入后立即输入');
@@ -860,7 +845,7 @@ describe('Create topic screen', () => {
       try {
         const webView = view.getByTestId('structured-composer-webview');
         const emit = (type: string, payload: object) =>
-          fireEvent(webView, 'message', { nativeEvent: { data: JSON.stringify({ type, payload }) } });
+          fireEvent(webView, 'message', webViewMessage({ type, payload }));
         const sent = (): ComposerHostMessage[] => postedMessages(webView);
         const setAppForeground = async (active: boolean) => {
           const next = active ? 'active' : 'background';
@@ -1045,12 +1030,9 @@ describe('Create topic screen', () => {
     const overrides: Partial<Controller> = {
       isAttachmentUploadInProgress: () => inProgress
     };
-    const view = await render(<Harness initialDraft={draft} overrides={overrides} />);
+    const view = await renderDraft(draft, overrides);
     const webView = view.getByTestId('structured-composer-webview');
-    const emit = (type: string, payload: object) =>
-      fireEvent(webView, 'message', {
-        nativeEvent: { data: JSON.stringify({ type, payload }) }
-      });
+    const emit = (type: string, payload: object) => fireEvent(webView, 'message', webViewMessage({ type, payload }));
     await fireEvent(webView, 'loadEnd');
     await emit('READY', { documentEpoch: 0, revision: 0 });
     await emit('TOOLBAR_STATE', {
@@ -1114,22 +1096,22 @@ describe('Create topic screen', () => {
       }
     });
 
-    await view.rerender(<Harness initialDraft={draft} overrides={{ ...overrides, attachmentPhase: 'uploading' }} />);
+    await view.rerender(draftScreen(draft, { ...overrides, attachmentPhase: 'uploading' }));
     expect(view.getByLabelText('图片')).toBeDisabled();
     expect(mockStructuredProps.readOnly).toBe(false);
     inProgress = false;
-    await view.rerender(<Harness initialDraft={draft} overrides={overrides} />);
+    await view.rerender(draftScreen(draft, overrides));
     expect(view.getByLabelText('图片')).toBeEnabled();
 
     await openTopicMore(view);
     inProgress = true;
-    await view.rerender(<Harness initialDraft={draft} overrides={{ ...overrides, attachmentPhase: 'picking' }} />);
+    await view.rerender(draftScreen(draft, { ...overrides, attachmentPhase: 'picking' }));
     await press(view.getByLabelText('关闭发帖选项'));
     expect(view.getByLabelText('图片')).toBeDisabled();
     expect(mockStructuredProps.readOnly).toBe(false);
 
     inProgress = false;
-    await view.rerender(<Harness initialDraft={draft} overrides={overrides} />);
+    await view.rerender(draftScreen(draft, overrides));
     expect(view.getByLabelText('图片')).toBeEnabled();
     await view.unmount();
   });
@@ -1145,10 +1127,9 @@ describe('Create topic screen', () => {
       isAttachmentUploadInProgress: () => true,
       editorServices: { ...controllerFor(draft).editorServices, resolveUpload }
     };
-    const view = await render(<Harness initialDraft={draft} overrides={overrides} />);
+    const view = await renderDraft(draft, overrides);
     const webView = view.getByTestId('structured-composer-webview');
-    const emit = (type: string, payload: object) =>
-      fireEvent(webView, 'message', { nativeEvent: { data: JSON.stringify({ type, payload }) } });
+    const emit = (type: string, payload: object) => fireEvent(webView, 'message', webViewMessage({ type, payload }));
     await fireEvent(webView, 'loadEnd');
     await emit('READY', { documentEpoch: 0, revision: 0 });
     await emit('REQUEST_HOST_ACTION', {
@@ -1168,12 +1149,9 @@ describe('Create topic screen', () => {
     mockUseRealEditor = true;
     const draft = draftFor('yaohuo');
     const pickAttachments = jest.fn<Controller['pickAttachments']>();
-    const view = await render(<Harness initialDraft={draft} overrides={{ context: null, pickAttachments }} />);
+    const view = await renderDraft(draft, { context: null, pickAttachments });
     const webView = view.getByTestId('structured-composer-webview');
-    const emit = (type: string, payload: object) =>
-      fireEvent(webView, 'message', {
-        nativeEvent: { data: JSON.stringify({ type, payload }) }
-      });
+    const emit = (type: string, payload: object) => fireEvent(webView, 'message', webViewMessage({ type, payload }));
     await fireEvent(webView, 'loadEnd');
     await emit('READY', { documentEpoch: 0, revision: 0 });
     webView.props.postMessageMock.mockClear();
@@ -1206,7 +1184,7 @@ describe('Create topic screen', () => {
   });
 
   it('places posting options before the title and body', async () => {
-    const view = await render(<Harness initialDraft={draftFor('yaohuo')} />);
+    const view = await renderDraft(draftFor('yaohuo'));
     const fields = view.getAllByLabelText(/^(日常交流|帖子标题|帖子正文)$/);
     const labels = fields.map((node) => node.props.accessibilityLabel);
     expect(labels).toEqual(['日常交流', '帖子标题', '帖子正文']);
@@ -1218,7 +1196,7 @@ describe('Create topic screen', () => {
   ] satisfies [TopicCreationSource, string, string][])(
     'opens %s settings directly from the page with the current value visible',
     async (source, value, field) => {
-      const view = await render(<Harness initialDraft={draftFor(source)} />);
+      const view = await renderDraft(draftFor(source));
       const settings = view.getByRole('button', { name: '帖子设置' });
       expect(within(settings).getByText(value)).toBeTruthy();
       await press(settings);
@@ -1228,7 +1206,7 @@ describe('Create topic screen', () => {
     }
   );
   it('positions the page viewport from the current IME frame before reactions run', async () => {
-    const view = await render(<Harness initialDraft={draftFor('linuxdo')} />);
+    const view = await renderDraft(draftFor('linuxdo'));
     const padding = keyboardPaddingReader(view);
     expect(mockKeyboardStreams.size).toBe(1);
     expect(padding()).toBe(0);
@@ -1246,7 +1224,7 @@ describe('Create topic screen', () => {
     }
   });
   it('applies keyboard closing frames without waiting for a React render', async () => {
-    const view = await render(<Harness initialDraft={draftFor('nodeseek')} />);
+    const view = await renderDraft(draftFor('nodeseek'));
     await keyboardFrame(336);
     const [keyboard] = mockKeyboardStreams;
     const styles = [view.getByTestId('create-topic-keyboard-viewport').props.style].flat(Infinity);
@@ -1275,7 +1253,7 @@ describe('Create topic screen', () => {
     expect(closingFrames).toEqual([116, 0]);
   });
   it('follows a fresh keyboard cycle after window focus returns even if its window inset events lag', async () => {
-    const view = await render(<Harness initialDraft={draftFor('nodeseek')} />);
+    const view = await renderDraft(draftFor('nodeseek'));
     const padding = keyboardPaddingReader(view);
     const windowInsets = (focusEpoch: number, focused: boolean, keyboardBottom: number) =>
       fireEvent(view.getByTestId('topic-keyboard-host'), 'imeInsets', {
@@ -1313,12 +1291,10 @@ describe('Create topic screen', () => {
 
   it('releases the page keyboard viewport while a modal or another activity owns input', async () => {
     mockUseRealEditor = true;
-    const view = await render(<Harness initialDraft={draftFor('nodeseek')} />);
+    const view = await renderDraft(draftFor('nodeseek'));
     const webView = view.getByTestId('structured-composer-webview');
     await fireEvent(webView, 'loadEnd');
-    await fireEvent(webView, 'message', {
-      nativeEvent: { data: JSON.stringify({ type: 'READY', payload: { documentEpoch: 0, revision: 0 } }) }
-    });
+    await fireEvent(webView, 'message', webViewMessage({ type: 'READY', payload: { documentEpoch: 0, revision: 0 } }));
     const messages = () => postedMessages(webView);
     const padding = keyboardPaddingReader(view);
     expect(mockKeyboardStreams.size).toBe(1);
@@ -1362,12 +1338,12 @@ describe('Create topic screen', () => {
     await view.rerender(<Harness active={false} initialDraft={draftFor('nodeseek')} />);
     expect(mockKeyboardStreams.size).toBe(0);
     expect(padding()).toBe(0);
-    await view.rerender(<Harness initialDraft={draftFor('nodeseek')} />);
+    await view.rerender(draftScreen(draftFor('nodeseek')));
     expect(mockKeyboardStreams.size).toBe(1);
     expect(padding()).toBe(0);
   });
   it('closes the Yaohuo UBB panel when opening settings and retains the body on return', async () => {
-    const view = await render(<Harness initialDraft={draftFor('yaohuo')} />);
+    const view = await renderDraft(draftFor('yaohuo'));
     expect(mockStructuredProps.intent.site).toBe('yaohuo');
     await act(() => mockStructuredProps.onPanelChange?.(true));
     expect(view.getByLabelText('查看标题与标签')).toBeTruthy();
@@ -1381,7 +1357,7 @@ describe('Create topic screen', () => {
   });
 
   it('lets title editing take focus from the Yaohuo UBB panel', async () => {
-    const view = await render(<Harness initialDraft={draftFor('yaohuo')} />);
+    const view = await renderDraft(draftFor('yaohuo'));
     await act(() => mockStructuredProps.onPanelChange?.(true));
     expect(view.queryByLabelText('帖子标题')).toBeNull();
     const focus = jest.spyOn(nativeHostMocks.textInput, 'focus');
@@ -1403,7 +1379,7 @@ describe('Create topic screen', () => {
       return frames.length;
     });
     try {
-      const view = await render(<Harness initialDraft={draftFor('nodeseek')} />);
+      const view = await renderDraft(draftFor('nodeseek'));
       const keyboardFrame = async (height: number, state: number) =>
         act(() => {
           mockKeyboardStreams.forEach((keyboard) => {
@@ -1435,7 +1411,7 @@ describe('Create topic screen', () => {
     const original = Dimensions.get('window');
     Dimensions.set({ window: { width: 343, height: 609, scale: 2.625, fontScale: 1.4 } });
     try {
-      const view = await render(<Harness initialDraft={draftFor('linuxdo')} />);
+      const view = await renderDraft(draftFor('linuxdo'));
       const metadata = () => {
         let node = view.getByLabelText('帖子标题', { includeHiddenElements: true }).parent;
         while (node && node.props.accessibilityElementsHidden === undefined) node = node.parent;
@@ -1488,11 +1464,11 @@ describe('Create topic screen', () => {
   });
   it('keeps metadata compact while a tools-to-body return waits for its first native keyboard frame', async () => {
     mockUseRealEditor = true;
-    const view = await render(<Harness initialDraft={draftFor('linuxdo')} />);
+    const view = await renderDraft(draftFor('linuxdo'));
     const webView = view.getByTestId('structured-composer-webview');
     const source = webView.props.source;
     const send = async (type: string, payload: object) => {
-      await fireEvent(webView, 'message', { nativeEvent: { data: JSON.stringify({ type, payload }) } });
+      await fireEvent(webView, 'message', webViewMessage({ type, payload }));
     };
     await send('READY', { documentEpoch: 0, revision: 0 });
     await send('PANEL_CHANGED', { documentEpoch: 0, open: true });
@@ -1516,10 +1492,10 @@ describe('Create topic screen', () => {
   });
   it('does not retain a handoff when the body already owns an open keyboard without a tools panel', async () => {
     mockUseRealEditor = true;
-    const view = await render(<Harness initialDraft={draftFor('linuxdo')} />);
+    const view = await renderDraft(draftFor('linuxdo'));
     const editor = view.getByTestId('structured-composer-webview');
     const send = async (type: string, payload: object) => {
-      await fireEvent(editor, 'message', { nativeEvent: { data: JSON.stringify({ type, payload }) } });
+      await fireEvent(editor, 'message', webViewMessage({ type, payload }));
     };
     await send('READY', { documentEpoch: 0, revision: 0 });
     await keyboardFrame(283, KeyboardState.OPEN);
@@ -1539,10 +1515,10 @@ describe('Create topic screen', () => {
     'keeps the $source return pending through an older keyboard hide (finishesHide=$finishesHide)',
     async ({ source, finishesHide }) => {
       mockUseRealEditor = true;
-      const view = await render(<Harness initialDraft={draftFor(source)} />);
+      const view = await renderDraft(draftFor(source));
       const editor = view.getByTestId('structured-composer-webview');
       const send = async (type: string, payload: object) => {
-        await fireEvent(editor, 'message', { nativeEvent: { data: JSON.stringify({ type, payload }) } });
+        await fireEvent(editor, 'message', webViewMessage({ type, payload }));
       };
       await send('READY', { documentEpoch: 0, revision: 0 });
       await keyboardFrame(283, KeyboardState.OPEN);
@@ -1572,7 +1548,7 @@ describe('Create topic screen', () => {
     }
   );
   it('keeps metadata compact when the UBB panel returns focus before the first keyboard frame', async () => {
-    const view = await render(<Harness initialDraft={draftFor('yaohuo')} />);
+    const view = await renderDraft(draftFor('yaohuo'));
     await act(() => mockStructuredProps.onPanelChange?.(true));
     expect(view.getByLabelText('查看标题与标签')).toBeTruthy();
     await act(() => {
@@ -1590,10 +1566,10 @@ describe('Create topic screen', () => {
     async (owner) => {
       mockUseRealEditor = true;
       const draft = draftFor('linuxdo');
-      const view = await render(<Harness initialDraft={draft} />);
+      const view = await renderDraft(draft);
       const webView = view.getByTestId('structured-composer-webview');
       const send = async (type: string, payload: object) => {
-        await fireEvent(webView, 'message', { nativeEvent: { data: JSON.stringify({ type, payload }) } });
+        await fireEvent(webView, 'message', webViewMessage({ type, payload }));
       };
       await send('READY', { documentEpoch: 0, revision: 0 });
       await send('PANEL_CHANGED', { documentEpoch: 0, open: true });
@@ -1606,12 +1582,12 @@ describe('Create topic screen', () => {
         await fireEvent(title, 'blur');
       } else if (owner === 'inactive') {
         await view.rerender(<Harness initialDraft={draft} active={false} />);
-        await view.rerender(<Harness initialDraft={draft} />);
+        await view.rerender(draftScreen(draft));
       } else if (owner === 'read-only') {
-        await view.rerender(<Harness initialDraft={draft} overrides={{ busy: true }} />);
-        await view.rerender(<Harness initialDraft={draft} />);
+        await view.rerender(draftScreen(draft, { busy: true }));
+        await view.rerender(draftScreen(draft));
       } else if (owner === 'new-draft') {
-        await view.rerender(<Harness initialDraft={draft} overrides={{ draft: { ...draft, id: 'replacement' } }} />);
+        await view.rerender(draftScreen(draft, { draft: { ...draft, id: 'replacement' } }));
       } else if (owner === 'panel') {
         await send('PANEL_CHANGED', { documentEpoch: 0, open: true });
         await send('PANEL_CHANGED', { documentEpoch: 0, open: false });
@@ -1644,11 +1620,10 @@ describe('Create topic screen', () => {
   it('keeps the account and one editor action bar visible while moving draft deletion into more', async () => {
     mockUseRealEditor = true;
     const discard = jest.fn<Controller['discard']>(async () => undefined);
-    const view = await render(<Harness initialDraft={draftFor('nodeseek')} overrides={{ discard }} />);
+    const view = await renderDraft(draftFor('nodeseek'), { discard });
     expect(view.getByLabelText('切换发帖网站').props.accessibilityHint).toContain('nodeseek-writer');
     expect(view.queryByTestId('structured-composer-footer')).toBeNull();
-    expect(view.queryByLabelText('附件')).toBeNull();
-    expect(view.queryByLabelText('丢弃草稿')).toBeNull();
+    expectNoLabels(view, '附件', '丢弃草稿');
     await openTopicMore(view);
     expect(view.getAllByRole('button', { name: '帖子设置' })).toHaveLength(1);
     await press(view.getByLabelText('丢弃草稿'));
@@ -1660,7 +1635,7 @@ describe('Create topic screen', () => {
     async (source) => {
       const pickAttachments = jest.fn<Controller['pickAttachments']>(async () => undefined);
       const context = source === 'linuxdo' ? { ...linuxdoContext, canUploadAttachments: false } : contextFor(source);
-      const view = await render(<Harness initialDraft={draftFor(source)} overrides={{ context, pickAttachments }} />);
+      const view = await renderDraft(draftFor(source), { context, pickAttachments });
       if (source === 'linuxdo') {
         await openTopicMore(view);
         await press(view.getByLabelText('附件'));
@@ -1675,9 +1650,7 @@ describe('Create topic screen', () => {
       const label = source === 'yaohuo' ? '图片与视频上传记录' : '图片上传记录';
       await press(view.getByLabelText(label));
       expect(view.getByText('还没有' + label)).toBeTruthy();
-      expect(view.queryByLabelText('选择附件')).toBeNull();
-      expect(view.queryByLabelText('选择本地文件')).toBeNull();
-      expect(view.queryByLabelText('选择图片')).toBeNull();
+      expectNoLabels(view, '选择附件', '选择本地文件', '选择图片');
     }
   );
 
@@ -1685,7 +1658,7 @@ describe('Create topic screen', () => {
     const draft = draftFor('yaohuo');
     const markup = '[movie]https://example.com/video.mp4[/movie]';
     const pickAttachments = jest.fn<Controller['pickAttachments']>(async () => markup);
-    await render(<Harness initialDraft={draft} overrides={{ pickAttachments }} />);
+    await renderDraft(draft, { pickAttachments });
     const onPickerOpening = jest.fn();
     expect(await mockStructuredProps.onUploadVideo?.(onPickerOpening)).toBe(markup);
     expect(pickAttachments).toHaveBeenCalledWith('video', true, onPickerOpening);
@@ -1707,7 +1680,7 @@ describe('Create topic screen', () => {
         markup: '[a.txt|attachment](upload://a.txt)'
       }
     ];
-    const view = await render(<Harness initialDraft={draft} />);
+    const view = await renderDraft(draft);
     await openTopicMore(view);
     await press(view.getByLabelText('附件 1'));
     expect(view.getByText('a.txt')).toBeTruthy();
@@ -1747,13 +1720,13 @@ describe('Create topic screen', () => {
       if (kind === 'unknown-file') {
         draft.attachments[0]!.status = 'queued';
         draft.attachments[1]!.status = 'unknown';
-        const view = await render(<Harness initialDraft={draft} />);
+        const view = await renderDraft(draft);
         await press(view.getByRole('button', { name: '上传结果待核对，查看记录' }));
         expect(view.getByText('a.pdf')).toBeTruthy();
         return;
       }
       const errors = { attachments: '附件格式或大小不符合当前站点限制' };
-      const view = await render(<Harness initialDraft={draft} overrides={{ context, errors }} />);
+      const view = await renderDraft(draft, { context, errors });
       expect(view.getByText(kind === 'file-mixed' ? 'a.pdf' : 'photo.png')).toBeTruthy();
       expect(view.queryByText(kind === 'file-mixed' ? 'photo.png' : 'a.pdf')).toBeNull();
       if (kind !== 'image-only') {
@@ -1765,11 +1738,11 @@ describe('Create topic screen', () => {
 
   it('reveals the editor when an upload starts and lets the user reopen its progress panel', async () => {
     const draft = draftFor('linuxdo');
-    const view = await render(<Harness initialDraft={draft} />);
+    const view = await renderDraft(draft);
     await openTopicMore(view);
     await press(view.getByLabelText('图片上传记录'));
     expect(view.getByText('还没有图片上传记录')).toBeTruthy();
-    await view.rerender(<Harness initialDraft={draft} overrides={{ attachmentPhase: 'uploading' }} />);
+    await view.rerender(draftScreen(draft, { attachmentPhase: 'uploading' }));
     expect(view.queryByText('还没有图片上传记录')).toBeNull();
     await openTopicMore(view);
     await press(view.getByLabelText('图片上传记录'));
@@ -1780,26 +1753,23 @@ describe('Create topic screen', () => {
     const draft = draftFor('linuxdo');
     draft.attachments = [photoAttachment('file:///photo.png', 'failed')];
     const errors = { attachments: '请先完成附件上传，或移除未完成的附件' };
-    const view = await render(<Harness initialDraft={draft} overrides={{ errors }} />);
+    const view = await renderDraft(draft, { errors });
     expect(view.getByText('图片上传记录')).toBeTruthy();
-    await view.rerender(<Harness initialDraft={draft} overrides={{ errors, attachmentPhase: 'uploading' }} />);
+    await view.rerender(draftScreen(draft, { errors, attachmentPhase: 'uploading' }));
     expect(view.queryByLabelText('关闭发帖选项')).toBeNull();
     await view.rerender(
-      <Harness
-        initialDraft={draft}
-        overrides={{
-          errors,
-          attachmentPhase: 'idle',
-          draft: {
-            ...draft,
-            attachments: draft.attachments.map((file) => ({
-              ...file,
-              status: 'uploaded',
-              markup: '![photo](upload://photo.png)'
-            }))
-          }
-        }}
-      />
+      draftScreen(draft, {
+        errors,
+        attachmentPhase: 'idle',
+        draft: {
+          ...draft,
+          attachments: draft.attachments.map((file) => ({
+            ...file,
+            status: 'uploaded',
+            markup: '![photo](upload://photo.png)'
+          }))
+        }
+      })
     );
     expect(view.queryByLabelText('关闭发帖选项')).toBeNull();
   });
@@ -1818,13 +1788,12 @@ describe('Create topic screen', () => {
       ...(status === 'uploaded' ? { markup: '![image](https://example.com/image.png)' } : {})
     }));
     const uploadFiles = jest.fn<Controller['uploadFiles']>(async () => undefined);
-    const view = await render(<Harness initialDraft={draft} overrides={{ uploadFiles }} />);
+    const view = await renderDraft(draft, { uploadFiles });
     await openTopicMore(view);
     await press(view.getByLabelText('图片上传记录'));
     expect(view.getByLabelText('queued.png 缩略图').props.source).toEqual({ uri: 'file:///draft/queued.png' });
     expect(view.getByLabelText('插入正文 uploaded.png')).toBeTruthy();
-    expect(view.queryByLabelText('上传并插入 uploaded.png')).toBeNull();
-    expect(view.queryByLabelText('上传并插入 uploading.png')).toBeNull();
+    expectNoLabels(view, '上传并插入 uploaded.png', '上传并插入 uploading.png');
     expect(view.getByLabelText('重试上传 failed.png')).toBeTruthy();
     expect(view.getAllByText(/上传结果待核对/)).toHaveLength(2);
     await press(view.getByLabelText('核对后重传 unknown.png'));
@@ -1933,17 +1902,16 @@ describe('Create topic screen', () => {
       mockUseRealEditor = true;
       const draft = draftFor(source);
       const editorRef = createRef<StructuredReplyComposerHandle>();
-      const view = await render(<Harness initialDraft={draft} overrides={{ editorRef }} />);
+      const view = await renderDraft(draft, { editorRef });
       const webView = view.getByTestId('structured-composer-webview');
       const postMessage = webView.props.postMessageMock;
       await fireEvent(webView, 'loadEnd');
-      await fireEvent(webView, 'message', {
-        nativeEvent: { data: JSON.stringify({ type: 'READY', payload: { revision: 0, documentEpoch: 0 } }) }
-      });
-      let pending: Promise<ComposerSnapshot>;
-      await act(() => {
-        pending = editorRef.current!.requestSnapshot();
-      });
+      await fireEvent(
+        webView,
+        'message',
+        webViewMessage({ type: 'READY', payload: { revision: 0, documentEpoch: 0 } })
+      );
+      const { pending } = await act(() => ({ pending: editorRef.current!.requestSnapshot() }));
       const request = postMessage.mock.calls
         .map(([raw]: [string]) => JSON.parse(raw))
         .findLast((event: { type: string }) => event.type === 'REQUEST_SNAPSHOT');
@@ -1971,14 +1939,14 @@ describe('Create topic screen', () => {
         validationIssues: [],
         pendingNodeSeekPolls: []
       };
-      await fireEvent(webView, 'message', {
-        nativeEvent: {
-          data: JSON.stringify({
-            type: 'SNAPSHOT',
-            payload: { requestId: request.payload.requestId, documentEpoch: 0, snapshot: latest }
-          })
-        }
-      });
+      await fireEvent(
+        webView,
+        'message',
+        webViewMessage({
+          type: 'SNAPSHOT',
+          payload: { requestId: request.payload.requestId, documentEpoch: 0, snapshot: latest }
+        })
+      );
       await expect(pending!).resolves.toEqual(latest);
       expect(
         postMessage.mock.calls
@@ -2018,103 +1986,85 @@ describe('Create topic screen', () => {
     const draft = draftFor('nodeseek');
     if (draft.source !== 'nodeseek') throw new Error('Unexpected fixture');
     draft.rank = 5;
-    const view = await render(
-      <Harness
-        initialDraft={draft}
-        overrides={{
-          context: {
-            source: 'nodeseek',
-            categories: [{ id: '1', name: '日常交流', canCreate: false }],
-            ranks: [0, 1],
-            insideFee: 5
-          }
-        }}
-      />
-    );
-    expect(view.getByText('请选择可发帖的版块')).toBeTruthy();
-    expect(view.getByText('当前账号不能使用这个阅读权限')).toBeTruthy();
+    const view = await renderDraft(draft, {
+      context: {
+        source: 'nodeseek',
+        categories: [{ id: '1', name: '日常交流', canCreate: false }],
+        ranks: [0, 1],
+        insideFee: 5
+      }
+    });
+    expectTexts(view, '请选择可发帖的版块', '当前账号不能使用这个阅读权限');
     expect(within(view.getByRole('button', { name: '帖子设置' })).getByText('Lv5')).toBeTruthy();
     await press(view.getByLabelText('日常交流'));
     expect(view.getByLabelText('选择版块 日常交流')).toBeDisabled();
     expect(JSON.parse(view.getByTestId('draft-state', { includeHiddenElements: true }).props.children).rank).toBe(5);
   });
 
-  it('shows the current required tag group before publication', async () => {
-    const context: TopicCreationContext = {
-      ...linuxdoContext,
-      categories: [
-        { id: '1', name: '日常交流', requiredTagGroups: [{ name: '领域', minCount: 1, tagNames: ['技术'] }] }
-      ]
-    };
-    const view = await render(
-      <Harness
-        initialDraft={draftFor('linuxdo')}
-        overrides={{
-          context,
-          searchTags: async () => ({ tags: [{ id: 1, name: '技术' }], requiredGroup: { name: '领域', minCount: 1 } })
-        }}
-      />
-    );
-    expect(view.getByLabelText('选择标签').props.accessibilityHint).toBe('请从领域选择至少 1 个标签');
-    expect(view.queryByText('请从领域选择至少 1 个标签')).toBeNull();
-    await press(view.getByLabelText('选择标签'));
-    await waitFor(() => expect(view.getByRole('checkbox', { name: '标签 技术' })).toBeTruthy());
-    expect(view.getAllByText(/请从\s*领域\s*选择至少 1 个标签/)).toHaveLength(1);
-    expect(view.getByText('请从领域选择至少 1 个标签')).toBeTruthy();
-    expect(StyleSheet.flatten(view.getByText('请从领域选择至少 1 个标签').props.style).color).not.toBe(
-      createTheme(createEmptyReaderData().settings).danger
-    );
-    await press(view.getByRole('checkbox', { name: '标签 技术' }));
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 350));
-    });
-    expect(view.queryByText(/请从\s*领域\s*选择至少 1 个标签/)).toBeNull();
-  });
+  it('shows the current required tag group before publication', async () =>
+    withTagSearchFakeTimers(async () => {
+      const context: TopicCreationContext = {
+        ...linuxdoContext,
+        categories: [
+          { id: '1', name: '日常交流', requiredTagGroups: [{ name: '领域', minCount: 1, tagNames: ['技术'] }] }
+        ]
+      };
+      const view = await renderDraft(draftFor('linuxdo'), {
+        context,
+        searchTags: async () => ({ tags: [{ id: 1, name: '技术' }], requiredGroup: { name: '领域', minCount: 1 } })
+      });
+      expect(view.getByLabelText('选择标签').props.accessibilityHint).toBe('请从领域选择至少 1 个标签');
+      expect(view.queryByText('请从领域选择至少 1 个标签')).toBeNull();
+      await press(view.getByLabelText('选择标签'));
+      await waitFor(() => expect(view.getByRole('checkbox', { name: '标签 技术' })).toBeTruthy());
+      expect(view.getAllByText(/请从\s*领域\s*选择至少 1 个标签/)).toHaveLength(1);
+      expect(view.getByText('请从领域选择至少 1 个标签')).toBeTruthy();
+      expect(StyleSheet.flatten(view.getByText('请从领域选择至少 1 个标签').props.style).color).not.toBe(
+        createTheme(createEmptyReaderData().settings).danger
+      );
+      await press(view.getByRole('checkbox', { name: '标签 技术' }));
+      await actAndWait(() => jest.advanceTimersByTimeAsync(350));
+      expect(view.queryByText(/请从\s*领域\s*选择至少 1 个标签/)).toBeNull();
+    }));
 
-  it('requires a category before searching tags and resumes after category selection', async () => {
-    const draft = { ...draftFor('linuxdo'), categoryId: '' };
-    const searchTags = jest.fn(async () => ({ tags: [{ id: 1, name: '技术' }] }));
-    const changeCategory = jest.fn(async (_categoryId: string) => undefined);
-    const view = await render(<Harness initialDraft={draft} overrides={{ searchTags, changeCategory }} />);
+  it('requires a category before searching tags and resumes after category selection', async () =>
+    withTagSearchFakeTimers(async () => {
+      const draft = { ...draftFor('linuxdo'), categoryId: '' };
+      const searchTags = jest.fn(async () => ({ tags: [{ id: 1, name: '技术' }] }));
+      const changeCategory = jest.fn(async (_categoryId: string) => undefined);
+      const view = await renderDraft(draft, { searchTags, changeCategory });
 
-    await press(view.getByLabelText('选择标签'));
-    expect(view.getByText('请先选择版块，再选择标签')).toBeTruthy();
-    expect(view.queryByLabelText('搜索标签')).toBeNull();
-    expect(view.queryByText('正在读取可用标签…')).toBeNull();
-    await act(async () => new Promise((resolve) => setTimeout(resolve, 350)));
-    expect(searchTags).not.toHaveBeenCalled();
-    expect(view.queryByText('标签读取失败，请重试')).toBeNull();
+      await press(view.getByLabelText('选择标签'));
+      expect(view.getByText('请先选择版块，再选择标签')).toBeTruthy();
+      expect(view.queryByLabelText('搜索标签')).toBeNull();
+      expect(view.queryByText('正在读取可用标签…')).toBeNull();
+      await actAndWait(() => jest.advanceTimersByTimeAsync(350));
+      expect(searchTags).not.toHaveBeenCalled();
+      expect(view.queryByText('标签读取失败，请重试')).toBeNull();
 
-    await press(view.getByRole('button', { name: '先选择版块' }));
-    await press(view.getByLabelText('选择版块 日常交流'));
-    expect(changeCategory).toHaveBeenCalledWith('1');
-    await view.rerender(
-      <Harness initialDraft={draft} overrides={{ draft: { ...draft, categoryId: '1' }, searchTags }} />
-    );
-    await press(view.getByLabelText('选择标签'));
-    await waitFor(() => expect(view.getByRole('checkbox', { name: '标签 技术' })).toBeTruthy());
-    expect(searchTags).toHaveBeenCalledTimes(1);
-  });
+      await press(view.getByRole('button', { name: '先选择版块' }));
+      await press(view.getByLabelText('选择版块 日常交流'));
+      expect(changeCategory).toHaveBeenCalledWith('1');
+      await view.rerender(draftScreen(draft, { draft: { ...draft, categoryId: '1' }, searchTags }));
+      await press(view.getByLabelText('选择标签'));
+      await waitFor(() => expect(view.getByRole('checkbox', { name: '标签 技术' })).toBeTruthy());
+      expect(searchTags).toHaveBeenCalledTimes(1);
+    }));
 
   it('searches categories by name or parent and clears the search without changing the draft', async () => {
     const changeCategory = jest.fn<Controller['changeCategory']>(async () => undefined);
-    const view = await render(
-      <Harness
-        initialDraft={draftFor('linuxdo')}
-        overrides={{
-          changeCategory,
-          context: {
-            ...linuxdoContext,
-            categories: [
-              ...categories,
-              { id: '2', name: '技术' },
-              { id: '3', name: 'Dev', parentId: '2' },
-              { id: '4', name: '受限', canCreate: false }
-            ]
-          }
-        }}
-      />
-    );
+    const view = await renderDraft(draftFor('linuxdo'), {
+      changeCategory,
+      context: {
+        ...linuxdoContext,
+        categories: [
+          ...categories,
+          { id: '2', name: '技术' },
+          { id: '3', name: 'Dev', parentId: '2' },
+          { id: '4', name: '受限', canCreate: false }
+        ]
+      }
+    });
     await press(view.getByLabelText('日常交流'));
     expect(view.getByRole('radio', { name: '选择版块 日常交流' })).toBeChecked();
     await fireEvent.changeText(view.getByLabelText('搜索版块'), '技术');
@@ -2132,233 +2082,221 @@ describe('Create topic screen', () => {
     expect(view.getByLabelText('帖子标题').props.value).toBe('草稿标题');
   });
 
-  it('keeps selected tags removable at the limit and retains them when finishing the panel', async () => {
-    const draft = draftFor('linuxdo');
-    if (draft.source !== 'linuxdo') throw new Error('Unexpected fixture');
-    draft.tags = [{ id: 1, name: '技术' }];
-    const searchTags = jest.fn<Controller['searchTags']>(async () => ({
-      tags: [
-        { id: 1, name: '技术' },
+  it('keeps selected tags removable at the limit and retains them when finishing the panel', async () =>
+    withTagSearchFakeTimers(async () => {
+      const draft = draftFor('linuxdo');
+      if (draft.source !== 'linuxdo') throw new Error('Unexpected fixture');
+      draft.tags = [{ id: 1, name: '技术' }];
+      const searchTags = jest.fn<Controller['searchTags']>(async () => ({
+        tags: [
+          { id: 1, name: '技术' },
+          { id: 2, name: '交流' }
+        ]
+      }));
+      const view = await renderDraft(draft, { searchTags, context: { ...linuxdoContext, maxTags: 1 } });
+      await press(view.getByLabelText('标签 1'));
+      await waitFor(() => expect(view.getByRole('checkbox', { name: '标签 技术' })).toBeChecked());
+      const selectedTag = within(view.getByLabelText('移除标签 技术')).getByText('技术');
+      expect(StyleSheet.flatten(selectedTag.props.style).marginRight).toBeGreaterThanOrEqual(48);
+      expect(view.getByRole('checkbox', { name: '标签 交流' })).toBeDisabled();
+      await press(view.getByLabelText('移除标签 技术'));
+      await waitFor(() => expect(view.getByRole('checkbox', { name: '标签 交流' })).toBeEnabled());
+      await press(view.getByRole('checkbox', { name: '标签 交流' }));
+      expect(view.getByLabelText('移除标签 交流')).toBeTruthy();
+      await press(view.getByRole('button', { name: '完成' }));
+      expect(view.queryByLabelText('搜索标签')).toBeNull();
+      expect(JSON.parse(view.getByTestId('draft-state', { includeHiddenElements: true }).props.children).tags).toEqual([
         { id: 2, name: '交流' }
-      ]
+      ]);
     }));
-    const view = await render(
-      <Harness initialDraft={draft} overrides={{ searchTags, context: { ...linuxdoContext, maxTags: 1 } }} />
-    );
-    await press(view.getByLabelText('标签 1'));
-    await waitFor(() => expect(view.getByRole('checkbox', { name: '标签 技术' })).toBeChecked());
-    const selectedTag = within(view.getByLabelText('移除标签 技术')).getByText('技术');
-    expect(StyleSheet.flatten(selectedTag.props.style).marginRight).toBeGreaterThanOrEqual(48);
-    expect(view.getByRole('checkbox', { name: '标签 交流' })).toBeDisabled();
-    await press(view.getByLabelText('移除标签 技术'));
-    await waitFor(() => expect(view.getByRole('checkbox', { name: '标签 交流' })).toBeEnabled());
-    await press(view.getByRole('checkbox', { name: '标签 交流' }));
-    expect(view.getByLabelText('移除标签 交流')).toBeTruthy();
-    await press(view.getByRole('button', { name: '完成' }));
-    expect(view.queryByLabelText('搜索标签')).toBeNull();
-    expect(JSON.parse(view.getByTestId('draft-state', { includeHiddenElements: true }).props.children).tags).toEqual([
-      { id: 2, name: '交流' }
-    ]);
-  });
 
   it.each([
     { selected: false, serverTags: [{ id: 10, name: 'Infra', disabled: true, disabledReason: '此版块不可用' }] },
     { selected: true, serverTags: [] }
   ])(
     'does not create infra when a result or the selection already contains Infra (selected $selected)',
-    async ({ selected, serverTags }) => {
-      const draft = draftFor('linuxdo');
-      if (draft.source !== 'linuxdo') throw new Error('Unexpected fixture');
-      if (selected) draft.tags = [{ id: 10, name: 'Infra' }];
-      const searchTags = jest.fn<Controller['searchTags']>(async () => ({ tags: serverTags }));
-      const view = await render(<Harness initialDraft={draft} overrides={{ searchTags }} />);
-      await press(view.getByLabelText(selected ? '标签 1' : '选择标签'));
-      await fireEvent.changeText(view.getByLabelText('搜索标签'), 'infra');
-      await waitFor(() => expect(searchTags.mock.calls.some(([query]) => query === 'infra')).toBe(true));
-      if (!selected) expect(await view.findByRole('checkbox', { name: '标签 Infra' })).toBeDisabled();
-      expect(view.queryByLabelText('创建标签“infra”')).toBeNull();
-    }
+    async ({ selected, serverTags }) =>
+      withTagSearchFakeTimers(async () => {
+        const draft = draftFor('linuxdo');
+        if (draft.source !== 'linuxdo') throw new Error('Unexpected fixture');
+        if (selected) draft.tags = [{ id: 10, name: 'Infra' }];
+        const searchTags = jest.fn<Controller['searchTags']>(async () => ({ tags: serverTags }));
+        const view = await renderDraft(draft, { searchTags });
+        await press(view.getByLabelText(selected ? '标签 1' : '选择标签'));
+        await fireEvent.changeText(view.getByLabelText('搜索标签'), 'infra');
+        await waitFor(() => expect(searchTags.mock.calls.some(([query]) => query === 'infra')).toBe(true));
+        if (!selected) expect(await view.findByRole('checkbox', { name: '标签 Infra' })).toBeDisabled();
+        expect(view.queryByLabelText('创建标签“infra”')).toBeNull();
+      })
   );
 
-  it('treats two result IDs with the same tag name as one selection', async () => {
-    const draft = draftFor('linuxdo');
-    if (draft.source !== 'linuxdo') throw new Error('Unexpected fixture');
-    draft.tags = [{ id: 10, name: 'Infra' }];
-    const searchTags = jest.fn<Controller['searchTags']>(async () => ({ tags: [{ id: 20, name: 'infra' }] }));
-    const view = await render(<Harness initialDraft={draft} overrides={{ searchTags }} />);
-    await press(view.getByLabelText('标签 1'));
-    expect(await view.findByRole('checkbox', { name: '标签 infra' })).toBeChecked();
-    await press(view.getByRole('checkbox', { name: '标签 infra' }));
-    expect(view.queryByLabelText('移除标签 infra')).toBeNull();
-    expect(view.queryByLabelText('移除标签 Infra')).toBeNull();
-  });
+  it('treats two result IDs with the same tag name as one selection', async () =>
+    withTagSearchFakeTimers(async () => {
+      const draft = draftFor('linuxdo');
+      if (draft.source !== 'linuxdo') throw new Error('Unexpected fixture');
+      draft.tags = [{ id: 10, name: 'Infra' }];
+      const searchTags = jest.fn<Controller['searchTags']>(async () => ({ tags: [{ id: 20, name: 'infra' }] }));
+      const view = await renderDraft(draft, { searchTags });
+      await press(view.getByLabelText('标签 1'));
+      expect(await view.findByRole('checkbox', { name: '标签 infra' })).toBeChecked();
+      await press(view.getByRole('checkbox', { name: '标签 infra' }));
+      expectNoLabels(view, '移除标签 infra', '移除标签 Infra');
+    }));
 
-  it('selects tags locally and refreshes stale rules once when reopening', async () => {
-    const candidates = {
-      tags: [
-        { id: 1, name: '技术' },
-        { id: 2, name: '交流' }
-      ]
-    };
-    const searchTags = jest
-      .fn<Controller['searchTags']>()
-      .mockResolvedValueOnce(candidates)
-      .mockResolvedValue(candidates);
-    const view = await render(<Harness initialDraft={draftFor('linuxdo')} overrides={{ searchTags }} />);
-    await press(view.getByLabelText('选择标签'));
-    expect(view.getByText('正在读取可用标签…')).toBeTruthy();
-    await waitFor(() => expect(view.getByRole('checkbox', { name: '标签 技术' })).toBeTruthy());
-    await press(view.getByRole('checkbox', { name: '标签 技术' }));
-    expect(view.getByRole('checkbox', { name: '标签 技术' })).toBeChecked();
-    expect(view.getByRole('checkbox', { name: '标签 交流' })).toBeEnabled();
-    await press(view.getByRole('checkbox', { name: '标签 交流' }));
-    expect(view.getByRole('checkbox', { name: '标签 交流' })).toBeChecked();
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 350));
-    });
-    expect(searchTags).toHaveBeenCalledTimes(1);
-    expect(view.getByRole('checkbox', { name: '标签 技术' })).toBeChecked();
-    await press(view.getByLabelText('移除标签 技术'));
-    expect(view.getByRole('checkbox', { name: '标签 技术' })).not.toBeChecked();
-    await press(view.getByRole('button', { name: '完成' }));
-    await press(view.getByLabelText('标签 1'));
-    expect(view.getByRole('checkbox', { name: '标签 交流' })).toBeChecked();
-    await waitFor(() => expect(searchTags).toHaveBeenCalledTimes(2));
-    await press(view.getByRole('button', { name: '完成' }));
-    await press(view.getByLabelText('标签 1'));
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 350));
-    });
-    expect(searchTags).toHaveBeenCalledTimes(2);
-  });
+  it('selects tags locally and refreshes stale rules once when reopening', async () =>
+    withTagSearchFakeTimers(async () => {
+      const candidates = {
+        tags: [
+          { id: 1, name: '技术' },
+          { id: 2, name: '交流' }
+        ]
+      };
+      const searchTags = jest
+        .fn<Controller['searchTags']>()
+        .mockResolvedValueOnce(candidates)
+        .mockResolvedValue(candidates);
+      const view = await renderDraft(draftFor('linuxdo'), { searchTags });
+      await press(view.getByLabelText('选择标签'));
+      expect(view.getByText('正在读取可用标签…')).toBeTruthy();
+      await waitFor(() => expect(view.getByRole('checkbox', { name: '标签 技术' })).toBeTruthy());
+      await press(view.getByRole('checkbox', { name: '标签 技术' }));
+      expect(view.getByRole('checkbox', { name: '标签 技术' })).toBeChecked();
+      expect(view.getByRole('checkbox', { name: '标签 交流' })).toBeEnabled();
+      await press(view.getByRole('checkbox', { name: '标签 交流' }));
+      expect(view.getByRole('checkbox', { name: '标签 交流' })).toBeChecked();
+      await actAndWait(() => jest.advanceTimersByTimeAsync(350));
+      expect(searchTags).toHaveBeenCalledTimes(1);
+      expect(view.getByRole('checkbox', { name: '标签 技术' })).toBeChecked();
+      await press(view.getByLabelText('移除标签 技术'));
+      expect(view.getByRole('checkbox', { name: '标签 技术' })).not.toBeChecked();
+      await press(view.getByRole('button', { name: '完成' }));
+      await press(view.getByLabelText('标签 1'));
+      expect(view.getByRole('checkbox', { name: '标签 交流' })).toBeChecked();
+      await waitFor(() => expect(searchTags).toHaveBeenCalledTimes(2));
+      await press(view.getByRole('button', { name: '完成' }));
+      await press(view.getByLabelText('标签 1'));
+      await actAndWait(() => jest.advanceTimersByTimeAsync(350));
+      expect(searchTags).toHaveBeenCalledTimes(2);
+    }));
 
   it('shows loading at disabled category and tag controls, then enables them before optional emoji loading finishes', async () => {
     const draft = draftFor('linuxdo');
-    const view = await render(<Harness initialDraft={draft} overrides={{ context: null, contextLoading: true }} />);
+    const view = await renderDraft(draft, { context: null, contextLoading: true });
     expect(view.getByRole('button', { name: '正在加载版块' })).toBeDisabled();
     expect(view.getByRole('button', { name: '正在加载标签规则' })).toBeDisabled();
-    expect(view.getByText('加载版块…')).toBeTruthy();
-    expect(view.getByText('加载标签…')).toBeTruthy();
+    expectTexts(view, '加载版块…', '加载标签…');
     expect(view.getByLabelText('帖子标题')).toBeEnabled();
-    await view.rerender(<Harness initialDraft={draft} overrides={{ context: linuxdoContext, contextLoading: true }} />);
+    await view.rerender(draftScreen(draft, { context: linuxdoContext, contextLoading: true }));
     expect(view.getByLabelText('日常交流')).toBeEnabled();
     expect(view.getByLabelText('选择标签')).toBeEnabled();
     expect(view.queryByText('正在读取原站发帖规则…')).toBeNull();
   });
 
-  it('does not cancel or repeat an in-flight search when removing a selected tag', async () => {
-    let resolveSearch!: (result: TopicTagSearchResult) => void;
-    const draft = draftFor('linuxdo');
-    if (draft.source !== 'linuxdo') throw new Error('Unexpected fixture');
-    draft.tags = [{ id: 1, name: '技术' }];
-    const searchTags = jest
-      .fn<Controller['searchTags']>()
-      .mockResolvedValueOnce({ tags: [{ id: 2, name: '交流' }] })
-      .mockImplementationOnce(() => new Promise((resolve) => (resolveSearch = resolve)));
-    const view = await render(<Harness initialDraft={draft} overrides={{ searchTags }} />);
-    await press(view.getByLabelText('标签 1'));
-    await waitFor(() => expect(view.getByRole('checkbox', { name: '标签 交流' })).toBeTruthy());
-    await fireEvent.changeText(view.getByLabelText('搜索标签'), '新标签');
-    await waitFor(() => expect(searchTags).toHaveBeenCalledTimes(2));
-    const signal = searchTags.mock.calls[1][1];
-    await press(view.getByLabelText('移除标签 技术'));
-    expect(signal?.aborted).toBe(false);
-    await act(async () =>
-      resolveSearch({ tags: [{ id: 3, name: '新候选' }], requiredGroup: { name: '旧规则', minCount: 1 } })
-    );
-    expect(view.getByRole('checkbox', { name: '标签 新候选' })).toBeTruthy();
-    expect(view.queryByText(/旧规则/)).toBeNull();
-    expect(view.queryByLabelText('创建标签“新标签”')).toBeNull();
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 350));
-    });
-    expect(searchTags).toHaveBeenCalledTimes(2);
-  });
+  it('does not cancel or repeat an in-flight search when removing a selected tag', async () =>
+    withTagSearchFakeTimers(async () => {
+      let resolveSearch!: (result: TopicTagSearchResult) => void;
+      const draft = draftFor('linuxdo');
+      if (draft.source !== 'linuxdo') throw new Error('Unexpected fixture');
+      draft.tags = [{ id: 1, name: '技术' }];
+      const searchTags = jest
+        .fn<Controller['searchTags']>()
+        .mockResolvedValueOnce({ tags: [{ id: 2, name: '交流' }] })
+        .mockImplementationOnce(() => new Promise((resolve) => (resolveSearch = resolve)));
+      const view = await renderDraft(draft, { searchTags });
+      await press(view.getByLabelText('标签 1'));
+      await waitFor(() => expect(view.getByRole('checkbox', { name: '标签 交流' })).toBeTruthy());
+      await fireEvent.changeText(view.getByLabelText('搜索标签'), '新标签');
+      await waitFor(() => expect(searchTags).toHaveBeenCalledTimes(2));
+      const signal = searchTags.mock.calls[1][1];
+      await press(view.getByLabelText('移除标签 技术'));
+      expect(signal?.aborted).toBe(false);
+      await act(async () =>
+        resolveSearch({ tags: [{ id: 3, name: '新候选' }], requiredGroup: { name: '旧规则', minCount: 1 } })
+      );
+      expect(view.getByRole('checkbox', { name: '标签 新候选' })).toBeTruthy();
+      expect(view.queryByText(/旧规则/)).toBeNull();
+      expect(view.queryByLabelText('创建标签“新标签”')).toBeNull();
+      await actAndWait(() => jest.advanceTimersByTimeAsync(350));
+      expect(searchTags).toHaveBeenCalledTimes(2);
+    }));
 
   it.each(['closed', 'inactive'] as const)(
     'cancels a %s tag panel search and never reuses candidates across categories',
-    async (hidden) => {
-      let resolveOld!: (result: TopicTagSearchResult) => void;
-      const searchTags = jest
-        .fn<Controller['searchTags']>()
-        .mockResolvedValueOnce({ tags: [{ name: '原版块候选' }] })
-        .mockImplementationOnce(
-          () =>
-            new Promise((resolve) => {
-              resolveOld = resolve;
-            })
-        )
-        .mockResolvedValue({ tags: [{ name: '新版块候选' }] });
-      const initialDraft = draftFor('linuxdo');
-      const view = await render(<Harness initialDraft={initialDraft} overrides={{ searchTags }} />);
-      await press(view.getByLabelText('选择标签'));
-      await waitFor(() => expect(view.getByLabelText('标签 原版块候选')).toBeTruthy());
-      await view.rerender(
-        <Harness initialDraft={initialDraft} overrides={{ searchTags, draft: { ...initialDraft, categoryId: '2' } }} />
-      );
-      expect(view.queryByLabelText('标签 原版块候选')).toBeNull();
-      await waitFor(() => expect(searchTags).toHaveBeenCalledTimes(2));
-      const signal = searchTags.mock.calls[1][1];
-      if (hidden === 'closed') await press(view.getByRole('button', { name: '完成' }));
-      else
-        await view.rerender(
-          <Harness
-            active={false}
-            initialDraft={initialDraft}
-            overrides={{ searchTags, draft: { ...initialDraft, categoryId: '2' } }}
-          />
-        );
-      expect(signal?.aborted).toBe(true);
-      await act(async () => resolveOld({ tags: [{ name: '取消的候选' }] }));
-      if (hidden === 'closed') await press(view.getByLabelText('选择标签'));
-      else
-        await view.rerender(
-          <Harness
-            initialDraft={initialDraft}
-            overrides={{ searchTags, draft: { ...initialDraft, categoryId: '2' } }}
-          />
-        );
-      expect(view.queryByLabelText('标签 取消的候选')).toBeNull();
-      await waitFor(() => expect(view.getByLabelText('标签 新版块候选')).toBeTruthy());
-    }
+    async (hidden) =>
+      withTagSearchFakeTimers(async () => {
+        let resolveOld!: (result: TopicTagSearchResult) => void;
+        const searchTags = jest
+          .fn<Controller['searchTags']>()
+          .mockResolvedValueOnce({ tags: [{ name: '原版块候选' }] })
+          .mockImplementationOnce(
+            () =>
+              new Promise((resolve) => {
+                resolveOld = resolve;
+              })
+          )
+          .mockResolvedValue({ tags: [{ name: '新版块候选' }] });
+        const initialDraft = draftFor('linuxdo');
+        const view = await renderDraft(initialDraft, { searchTags });
+        await press(view.getByLabelText('选择标签'));
+        await waitFor(() => expect(view.getByLabelText('标签 原版块候选')).toBeTruthy());
+        await view.rerender(draftScreen(initialDraft, { searchTags, draft: { ...initialDraft, categoryId: '2' } }));
+        expect(view.queryByLabelText('标签 原版块候选')).toBeNull();
+        await waitFor(() => expect(searchTags).toHaveBeenCalledTimes(2));
+        const signal = searchTags.mock.calls[1][1];
+        if (hidden === 'closed') await press(view.getByRole('button', { name: '完成' }));
+        else
+          await view.rerender(
+            <Harness
+              active={false}
+              initialDraft={initialDraft}
+              overrides={{ searchTags, draft: { ...initialDraft, categoryId: '2' } }}
+            />
+          );
+        expect(signal?.aborted).toBe(true);
+        await act(async () => resolveOld({ tags: [{ name: '取消的候选' }] }));
+        if (hidden === 'closed') await press(view.getByLabelText('选择标签'));
+        else
+          await view.rerender(draftScreen(initialDraft, { searchTags, draft: { ...initialDraft, categoryId: '2' } }));
+        expect(view.queryByLabelText('标签 取消的候选')).toBeNull();
+        await waitFor(() => expect(view.getByLabelText('标签 新版块候选')).toBeTruthy());
+      })
   );
 
-  it('ignores late tag results after query changes and retries a failed search', async () => {
-    let resolveOld: ((result: TopicTagSearchResult) => void) | undefined;
-    const searchTags = jest.fn<Controller['searchTags']>(async (query) => {
-      if (query === 'old')
-        return new Promise((resolve) => {
-          resolveOld = resolve;
-        });
-      throw new Error('标签连接暂时不可用');
-    });
-    const view = await render(<Harness initialDraft={draftFor('linuxdo')} overrides={{ searchTags }} />);
-    await press(view.getByLabelText('选择标签'));
-    await fireEvent.changeText(view.getByLabelText('搜索标签'), 'old');
-    await waitFor(() => expect(resolveOld).toBeDefined());
-    await fireEvent.changeText(view.getByLabelText('搜索标签'), 'new');
-    await waitFor(() => expect(view.getByRole('button', { name: '重试读取标签' })).toBeTruthy());
-    expect(view.getByText('标签连接暂时不可用')).toBeTruthy();
-    await act(async () => resolveOld!({ tags: [{ name: '旧结果' }] }));
-    expect(view.queryByLabelText('标签 旧结果')).toBeNull();
-    searchTags.mockResolvedValue({ tags: [{ name: '新结果' }] });
-    await press(view.getByRole('button', { name: '重试读取标签' }));
-    await waitFor(() => expect(view.getByRole('checkbox', { name: '标签 新结果' })).toBeTruthy());
-    expect(view.getByLabelText('搜索标签').props.value).toBe('new');
-  });
+  it('ignores late tag results after query changes and retries a failed search', async () =>
+    withTagSearchFakeTimers(async () => {
+      let resolveOld: ((result: TopicTagSearchResult) => void) | undefined;
+      const searchTags = jest.fn<Controller['searchTags']>(async (query) => {
+        if (query === 'old')
+          return new Promise((resolve) => {
+            resolveOld = resolve;
+          });
+        throw new Error('标签连接暂时不可用');
+      });
+      const view = await renderDraft(draftFor('linuxdo'), { searchTags });
+      await press(view.getByLabelText('选择标签'));
+      await fireEvent.changeText(view.getByLabelText('搜索标签'), 'old');
+      await waitFor(() => expect(resolveOld).toBeDefined());
+      await fireEvent.changeText(view.getByLabelText('搜索标签'), 'new');
+      await waitFor(() => expect(view.getByRole('button', { name: '重试读取标签' })).toBeTruthy());
+      expect(view.getByText('标签连接暂时不可用')).toBeTruthy();
+      await act(async () => resolveOld!({ tags: [{ name: '旧结果' }] }));
+      expect(view.queryByLabelText('标签 旧结果')).toBeNull();
+      searchTags.mockResolvedValue({ tags: [{ name: '新结果' }] });
+      await press(view.getByRole('button', { name: '重试读取标签' }));
+      await waitFor(() => expect(view.getByRole('checkbox', { name: '标签 新结果' })).toBeTruthy());
+      expect(view.getByLabelText('搜索标签').props.value).toBe('new');
+    }));
 
   it('reserves missing-category errors for submission but reports revoked selections immediately', async () => {
     const draft = { ...draftFor('linuxdo'), categoryId: '' };
-    const view = await render(<Harness initialDraft={draft} />);
+    const view = await renderDraft(draft);
     expect(view.getByLabelText('选择版块')).toBeTruthy();
     expect(view.queryByText('请选择可发帖的版块')).toBeNull();
-    await view.rerender(<Harness initialDraft={draft} overrides={{ errors: { categoryId: '请选择可发帖的版块' } }} />);
+    await view.rerender(draftScreen(draft, { errors: { categoryId: '请选择可发帖的版块' } }));
     expect(view.getAllByText('请选择可发帖的版块').length).toBeGreaterThan(0);
     const selected = draftFor('linuxdo');
     await view.unmount();
-    const revoked = await render(
-      <Harness initialDraft={selected} overrides={{ context: { ...linuxdoContext, categories: [] } }} />
-    );
+    const revoked = await renderDraft(selected, { context: { ...linuxdoContext, categories: [] } });
     expect(revoked.getByText('请选择可发帖的版块')).toBeTruthy();
   });
 
@@ -2385,7 +2323,7 @@ describe('Create topic screen', () => {
       mimeType: 'application/pdf'
     });
     const pickAttachments = jest.fn<Controller['pickAttachments']>(async () => undefined);
-    const view = await render(<Harness initialDraft={draft} overrides={{ pickAttachments }} />);
+    const view = await renderDraft(draft, { pickAttachments });
     await openTopicMore(view);
     await press(view.getByLabelText('文件 2'));
     expect(view.getAllByText(/^随帖文件 · .* · 发布时上传$/)).toHaveLength(2);
@@ -2409,10 +2347,10 @@ describe('Create topic screen', () => {
   it('keeps routine saving feedback in the header and exposes save failures with retry', async () => {
     const draft = draftFor('nodeseek');
     const flush = jest.fn<Controller['flush']>(async () => draft);
-    const view = await render(<Harness initialDraft={draft} overrides={{ flush }} />);
+    const view = await renderDraft(draft, { flush });
     expect(view.getByText(/已保存/)).toBeTruthy();
     expect(view.queryByText('已保存')).toBeNull();
-    await view.rerender(<Harness initialDraft={draft} overrides={{ flush, saveStatus: '保存失败：磁盘不可写' }} />);
+    await view.rerender(draftScreen(draft, { flush, saveStatus: '保存失败：磁盘不可写' }));
     await act(() => mockStructuredProps.onPanelChange?.(true));
     expect(view.queryByLabelText('帖子标题')).toBeNull();
     expect(view.getByLabelText('查看标题与标签')).toBeTruthy();
@@ -2456,9 +2394,9 @@ describe('Create topic screen', () => {
 
   it('locks title, body and special settings during publication', async () => {
     const initialDraft = draftFor('yaohuo');
-    const view = await render(<Harness initialDraft={initialDraft} />);
+    const view = await renderDraft(initialDraft);
     await press(view.getByLabelText('帖子设置'));
-    await view.rerender(<Harness initialDraft={initialDraft} overrides={{ busy: true }} />);
+    await view.rerender(draftScreen(initialDraft, { busy: true }));
     expect(view.getByLabelText('悬赏妖晶（选填，至少 1000）').props.editable).toBe(false);
     expect(view.getByRole('radio', { name: '派币' })).toBeDisabled();
     expect(view.getByLabelText('帖子标题', { includeHiddenElements: true }).props.editable).toBe(false);
@@ -2468,11 +2406,11 @@ describe('Create topic screen', () => {
 
   it('keeps editing enabled during uploads, restores preview afterward and locks the editor during publication', async () => {
     const draft = draftFor('linuxdo');
-    const view = await render(<Harness initialDraft={draft} overrides={{ attachmentPhase: 'uploading' }} />);
+    const view = await renderDraft(draft, { attachmentPhase: 'uploading' });
     expect(view.getByLabelText('预览')).toBeDisabled();
     await press(view.getByLabelText('预览'));
     expect(mockStructuredProps.readOnly).toBe(false);
-    await view.rerender(<Harness initialDraft={draft} />);
+    await view.rerender(draftScreen(draft));
     expect(view.getByLabelText('预览')).toBeEnabled();
     expect(mockStructuredProps.readOnly).toBe(false);
     await press(view.getByLabelText('预览'));
@@ -2480,7 +2418,7 @@ describe('Create topic screen', () => {
     expect(mockStructuredProps.initialMode).toBe(draft.mode);
     await press(view.getByLabelText('继续编辑'));
     expect(mockStructuredProps.readOnly).toBe(false);
-    await view.rerender(<Harness initialDraft={draft} overrides={{ busy: true }} />);
+    await view.rerender(draftScreen(draft, { busy: true }));
     expect(mockStructuredProps.readOnly).toBe(true);
     expect(view.getByLabelText('预览')).toBeDisabled();
   });
@@ -2488,7 +2426,7 @@ describe('Create topic screen', () => {
   it.each(['picking', 'reviewing'] as const)(
     'blocks publication and discard during attachment %s',
     async (attachmentPhase) => {
-      const view = await render(<Harness initialDraft={draftFor('linuxdo')} overrides={{ attachmentPhase }} />);
+      const view = await renderDraft(draftFor('linuxdo'), { attachmentPhase });
       expect(view.getByRole('button', { name: '发布' })).toBeDisabled();
       await openTopicMore(view);
       expect(view.getByLabelText('丢弃草稿')).toBeDisabled();
@@ -2499,7 +2437,7 @@ describe('Create topic screen', () => {
     const pickAttachments = jest.fn<Controller['pickAttachments']>(async () => {
       expect(mockStructuredProps.readOnly).toBe(false);
     });
-    const view = await render(<Harness initialDraft={draftFor('linuxdo')} overrides={{ pickAttachments }} />);
+    const view = await renderDraft(draftFor('linuxdo'), { pickAttachments });
     await press(view.getByLabelText('预览'));
     expect(mockStructuredProps.readOnly).toBe(true);
     await openTopicMore(view);
@@ -2525,12 +2463,9 @@ describe('Create topic screen', () => {
     const drawFrame = () => frames.splice(0).forEach((callback) => callback(performance.now()));
     const pickAttachments = jest.fn<Controller['pickAttachments']>(async () => undefined);
     try {
-      const view = await render(<Harness initialDraft={draftFor('linuxdo')} overrides={{ pickAttachments }} />);
+      const view = await renderDraft(draftFor('linuxdo'), { pickAttachments });
       const begin = async (label: string) => {
-        let done!: Promise<void>;
-        await act(async () => {
-          done = fireEvent.press(view.getByLabelText(label));
-        });
+        const { pending: done } = await actStart(() => fireEvent.press(view.getByLabelText(label)));
         return { done };
       };
       const more = await begin('附件与草稿');
@@ -2570,7 +2505,7 @@ describe('Create topic screen', () => {
   it('does not open an old draft panel after its keyboard handoff completes', async () => {
     const original = draftFor('linuxdo');
     const replacement = { ...original, id: `${original.id}-replacement` };
-    const view = await render(<Harness initialDraft={original} />);
+    const view = await renderDraft(original);
     const frames: FrameRequestCallback[] = [];
     const frame = jest.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((callback) => {
       frames.push(callback);
@@ -2584,7 +2519,7 @@ describe('Create topic screen', () => {
       });
       await act(() => acknowledgeKeyboardHidesSince(firstCommand));
       expect(frames.length).toBeGreaterThan(0);
-      await view.rerender(<Harness initialDraft={original} overrides={{ draft: replacement }} />);
+      await view.rerender(draftScreen(original, { draft: replacement }));
       await act(async () => {
         frames.splice(0).forEach((callback) => callback(0));
         await opening;
@@ -2597,28 +2532,29 @@ describe('Create topic screen', () => {
     }
   });
 
-  it('waits for the current tag search and respects both forbidden fields', async () => {
-    let resolveSearch: ((result: TopicTagSearchResult) => void) | undefined;
-    const searchTags = jest.fn<Controller['searchTags']>(
-      () =>
-        new Promise((resolve) => {
-          resolveSearch = resolve;
-        })
-    );
-    const view = await render(<Harness initialDraft={draftFor('linuxdo')} overrides={{ searchTags }} />);
-    await press(view.getByLabelText('选择标签'));
-    await fireEvent.changeText(view.getByLabelText('搜索标签'), 'blocked');
-    expect(view.queryByLabelText('创建标签“blocked”')).toBeNull();
-    await waitFor(() => expect(searchTags).toHaveBeenCalledWith('blocked', expect.any(AbortSignal)));
-    await act(async () => resolveSearch!({ tags: [], forbidden: 'blocked', forbiddenMessage: '原站禁止创建此标签' }));
-    expect(view.getByText('原站禁止创建此标签')).toBeTruthy();
-    expect(view.queryByLabelText('创建标签“blocked”')).toBeNull();
-    await fireEvent.changeText(view.getByLabelText('搜索标签'), 'allowed');
-    await waitFor(() => expect(searchTags).toHaveBeenCalledWith('allowed', expect.any(AbortSignal)));
-    await act(async () => resolveSearch!({ tags: [] }));
-    await press(view.getByLabelText('创建标签“allowed”'));
-    expect(view.getByLabelText('移除标签 allowed')).toBeTruthy();
-  });
+  it('waits for the current tag search and respects both forbidden fields', async () =>
+    withTagSearchFakeTimers(async () => {
+      let resolveSearch: ((result: TopicTagSearchResult) => void) | undefined;
+      const searchTags = jest.fn<Controller['searchTags']>(
+        () =>
+          new Promise((resolve) => {
+            resolveSearch = resolve;
+          })
+      );
+      const view = await renderDraft(draftFor('linuxdo'), { searchTags });
+      await press(view.getByLabelText('选择标签'));
+      await fireEvent.changeText(view.getByLabelText('搜索标签'), 'blocked');
+      expect(view.queryByLabelText('创建标签“blocked”')).toBeNull();
+      await waitFor(() => expect(searchTags).toHaveBeenCalledWith('blocked', expect.any(AbortSignal)));
+      await act(async () => resolveSearch!({ tags: [], forbidden: 'blocked', forbiddenMessage: '原站禁止创建此标签' }));
+      expect(view.getByText('原站禁止创建此标签')).toBeTruthy();
+      expect(view.queryByLabelText('创建标签“blocked”')).toBeNull();
+      await fireEvent.changeText(view.getByLabelText('搜索标签'), 'allowed');
+      await waitFor(() => expect(searchTags).toHaveBeenCalledWith('allowed', expect.any(AbortSignal)));
+      await act(async () => resolveSearch!({ tags: [] }));
+      await press(view.getByLabelText('创建标签“allowed”'));
+      expect(view.getByLabelText('移除标签 allowed')).toBeTruthy();
+    }));
 
   it('opens the failing field panel and retains its file on insertion failure', async () => {
     const initialDraft = draftFor('linuxdo');
@@ -2639,14 +2575,12 @@ describe('Create topic screen', () => {
     const insertMarkup = jest.fn<Controller['insertMarkup']>(async () => {
       throw new Error('编辑器尚未就绪');
     });
-    const view = await render(
-      <Harness
-        initialDraft={initialDraft}
-        overrides={{ errors: { attachments: '请核对附件' }, insertMarkup, removeAttachment }}
-      />
-    );
-    expect(view.getByText('附件')).toBeTruthy();
-    expect(view.getByText('请核对附件')).toBeTruthy();
+    const view = await renderDraft(initialDraft, {
+      errors: { attachments: '请核对附件' },
+      insertMarkup,
+      removeAttachment
+    });
+    expectTexts(view, '附件', '请核对附件');
     await press(view.getByLabelText('插入正文 a.pdf'));
     await waitFor(() => expect(view.getByText('编辑器尚未就绪')).toBeTruthy());
     expect(view.getByText('a.pdf')).toBeTruthy();
@@ -2656,12 +2590,7 @@ describe('Create topic screen', () => {
 
   it('shows source, account and draft state and leaves unavailable publishing disabled', async () => {
     const switchSource = jest.fn<Controller['switchSource']>(async () => undefined);
-    const view = await render(
-      <Harness
-        initialDraft={draftFor('nodeseek')}
-        overrides={{ context: null, draftSites: { yaohuo: true }, switchSource }}
-      />
-    );
+    const view = await renderDraft(draftFor('nodeseek'), { context: null, draftSites: { yaohuo: true }, switchSource });
     expect(view.getByText(/nodeseek-writer/)).toBeTruthy();
     expect(view.getByLabelText('发布')).toBeDisabled();
     await press(view.getByLabelText('切换发帖网站'));
@@ -2672,9 +2601,7 @@ describe('Create topic screen', () => {
 
   it('allows switching away from a disabled source while its retained draft remains hidden', async () => {
     const switchSource = jest.fn<Controller['switchSource']>(async () => undefined);
-    const view = await render(
-      <Harness initialDraft={draftFor('nodeseek')} overrides={{ enabled: false, switchSource }} />
-    );
+    const view = await renderDraft(draftFor('nodeseek'), { enabled: false, switchSource });
     expect(view.queryByLabelText('帖子标题')).toBeNull();
     await press(view.getByLabelText('切换发帖网站'));
     await press(view.getByLabelText('选择 妖火'));

@@ -1,5 +1,7 @@
+import { casePairs } from '../../helpers/casePairs';
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook, waitFor } from '@testing-library/react-native';
+import { actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 import { useLayoutEffect, useState, type ReactNode } from 'react';
 import { PixelRatio } from 'react-native';
 import * as MediaLibrary from 'expo-media-library';
@@ -10,6 +12,7 @@ import { useImagePreviewController as useRawImagePreviewController } from '@/fea
 import { imagePreviewItemAt } from '@/platform/media/imagePreviewCatalog';
 import { ForumSessionEpochProvider } from '@/platform/media/mediaSessionEpoch';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
+import { expectCalledOnce, expectNoCalls } from '../checks';
 
 type SaveImage = typeof import('@/platform/media/imageSave').saveImageUriToLibrary;
 const mockSaveImageUriToLibrary = jest.fn<SaveImage>();
@@ -82,8 +85,7 @@ describe('Image preview controller', () => {
     await act(() => hook.result.current.openImagePreview(cover));
     await act(() => hook.result.current.savePreviewImage());
     await act(() => hook.result.current.savePreviewImage({ cover: cover + '?different', readPng }));
-    expect(mockSaveImageUriToLibrary).not.toHaveBeenCalled();
-    expect(readPng).not.toHaveBeenCalled();
+    expectNoCalls({ mockSaveImageUriToLibrary, readPng });
     await act(() => hook.result.current.savePreviewImage({ cover, readPng }));
     expect(readPng).toHaveBeenCalledTimes(1);
     expect(mockSaveImageUriToLibrary.mock.calls.map(([uri]) => uri)).toEqual([png]);
@@ -113,8 +115,7 @@ describe('Image preview controller', () => {
     expect(mockSaveImageUriToLibrary).toHaveBeenCalledWith(embedded, expect.anything(), expect.anything());
     await act(() => hook.result.current.openImagePreview(remote));
     await act(async () => hook.result.current.savePreviewImage());
-    expect(beforeSave).toHaveBeenCalledTimes(1);
-    expect(mockSaveImageUriToLibrary).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ beforeSave, mockSaveImageUriToLibrary });
     expect(notify).toHaveBeenCalledWith('代理未就绪');
   });
 
@@ -147,9 +148,7 @@ describe('Image preview controller', () => {
     expect(mockSaveImageUriToLibrary).toHaveBeenCalledTimes(1);
 
     finishSave?.();
-    await act(async () => {
-      await Promise.all([firstSave, secondSave]);
-    });
+    await actAndWait(() => Promise.all([firstSave, secondSave]));
     expect(notify).toHaveBeenCalledTimes(1);
     expect(notify).toHaveBeenCalledWith('图片已保存');
   });
@@ -237,10 +236,7 @@ describe('Image preview controller', () => {
       expect(oldOptions.signal?.aborted).toBe(true);
       expect(oldOptions.assertCurrent).toThrow('取消');
       expect(mockImageDownload.cancelDownload.mock.calls).toEqual([['old-save']]);
-      await act(async () => {
-        response.resolve(downloaded);
-        await pending;
-      });
+      await actResolveAndWait(response, () => pending, downloaded);
       expect(MediaLibrary.Asset.create).not.toHaveBeenCalled();
       expect(mockImageDownload.releaseDownload.mock.calls).toEqual([['old-save']]);
       expect(notify).not.toHaveBeenCalled();
@@ -325,9 +321,7 @@ describe('Image preview controller', () => {
       originalUri: imageUrl,
       displaySize: { width: 640, height: 360 }
     });
-    await act(async () => {
-      await hook.result.current.savePreviewImage();
-    });
+    await actAndWait(() => hook.result.current.savePreviewImage());
 
     expect(mockSaveImageUriToLibrary).toHaveBeenCalledWith(
       imageUrl,
@@ -371,9 +365,7 @@ describe('Image preview controller', () => {
       referrerPolicy: 'no-referrer'
     });
 
-    await act(async () => {
-      await hook.result.current.savePreviewImage();
-    });
+    await actAndWait(() => hook.result.current.savePreviewImage());
     expect(mockSaveImageUriToLibrary).toHaveBeenCalledWith(
       imageUrl,
       {
@@ -465,57 +457,60 @@ describe('Image preview controller', () => {
     expect(hook.result.current.imagePreview?.index).toBe(1_380);
   });
 
-  it.each<['prepend' | 'append', number]>([
-    ['prepend', 300],
-    ['prepend', 1000],
-    ['append', 300],
-    ['append', 1000]
-  ])('prepares only the thirty new reply images on %s after %i loaded replies', async (edge, count) => {
-    const makeReply = (floor: number) =>
-      prepareReplyContent(
-        {
-          author: 'reader',
-          commentId: floor,
-          floor,
-          createdAt: '',
-          contentHtml: `<img src="https://images.invalid/${floor}.webp" srcset="https://images.invalid/${floor}-small.webp 400w, https://images.invalid/${floor}.webp 1000w">`
-        },
-        'linuxdo'
+  it.each(casePairs(['prepend', 'append'], [300, 1000]))(
+    'prepares only the thirty new reply images on %s after %i loaded replies',
+    async (edge, count) => {
+      const makeReply = (floor: number) =>
+        prepareReplyContent(
+          {
+            author: 'reader',
+            commentId: floor,
+            floor,
+            createdAt: '',
+            contentHtml: `<img src="https://images.invalid/${floor}.webp" srcset="https://images.invalid/${floor}-small.webp 400w, https://images.invalid/${floor}.webp 1000w">`
+          },
+          'linuxdo'
+        );
+      const previous = Array.from({ length: count }, (_, index) => makeReply(index + 100));
+      const added = Array.from({ length: 30 }, (_, index) =>
+        makeReply(edge === 'prepend' ? index + 70 : index + 100 + count)
       );
-    const previous = Array.from({ length: count }, (_, index) => makeReply(index + 100));
-    const added = Array.from({ length: 30 }, (_, index) =>
-      makeReply(edge === 'prepend' ? index + 70 : index + 100 + count)
-    );
-    const next = edge === 'prepend' ? [...added, ...previous] : [...previous, ...added];
-    const hook = await renderHook(() =>
-      useRawImagePreviewController({ contentSource: 'linuxdo', contentWidth: 360, notify: jest.fn(), scope: 'fixture' })
-    );
-    const parse = jest.spyOn(forumContentMedia, 'parseSrcsetCandidates');
-    try {
-      await act(() =>
-        hook.result.current.registerImagePreviewDescriptors(
-          imagePreviewDescriptorsForReplies(previous, 'linuxdo', '42')
-        )
+      const next = edge === 'prepend' ? [...added, ...previous] : [...previous, ...added];
+      const hook = await renderHook(() =>
+        useRawImagePreviewController({
+          contentSource: 'linuxdo',
+          contentWidth: 360,
+          notify: jest.fn(),
+          scope: 'fixture'
+        })
       );
-      parse.mockClear();
-      await act(() =>
-        hook.result.current.registerImagePreviewDescriptors(imagePreviewDescriptorsForReplies(next, 'linuxdo', '42'))
-      );
-      expect(parse).toHaveBeenCalledTimes(30);
-      await act(() => hook.result.current.openImagePreview('https://images.invalid/100.webp'));
-      expect(hook.result.current.imagePreview?.items).toHaveLength(count + 30);
-      expect(hook.result.current.imagePreview?.index).toBe(edge === 'prepend' ? 30 : 0);
-      expect(imagePreviewItemAt(hook.result.current.imagePreview!, edge === 'prepend' ? 30 : 0)?.readingOrigin).toEqual(
-        {
+      const parse = jest.spyOn(forumContentMedia, 'parseSrcsetCandidates');
+      try {
+        await act(() =>
+          hook.result.current.registerImagePreviewDescriptors(
+            imagePreviewDescriptorsForReplies(previous, 'linuxdo', '42')
+          )
+        );
+        parse.mockClear();
+        await act(() =>
+          hook.result.current.registerImagePreviewDescriptors(imagePreviewDescriptorsForReplies(next, 'linuxdo', '42'))
+        );
+        expect(parse).toHaveBeenCalledTimes(30);
+        await act(() => hook.result.current.openImagePreview('https://images.invalid/100.webp'));
+        expect(hook.result.current.imagePreview?.items).toHaveLength(count + 30);
+        expect(hook.result.current.imagePreview?.index).toBe(edge === 'prepend' ? 30 : 0);
+        expect(
+          imagePreviewItemAt(hook.result.current.imagePreview!, edge === 'prepend' ? 30 : 0)?.readingOrigin
+        ).toEqual({
           topicId: '42',
           floor: 100
-        }
-      );
-    } finally {
-      parse.mockRestore();
-      await hook.unmount();
+        });
+      } finally {
+        parse.mockRestore();
+        await hook.unmount();
+      }
     }
-  });
+  );
 
   it('keeps equivalent registrations and invalidates semantic catalog inputs', async () => {
     let pixelRatio = 2;

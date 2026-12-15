@@ -1,6 +1,8 @@
+import { casePairs } from '../../../tests/helpers/casePairs';
 import { HTMLElement } from 'node-html-parser';
 import { describe, expect, it, vi } from 'vitest';
 import { parseForumContentHtml } from '@/domain/forum/html';
+import { forumContentRowPlainText } from '@/domain/forum/topicContentSplit';
 import { ACCESS_REQUIREMENT_NOTICE_PATTERN_SOURCE } from '@/domain/forum/accessRequirements';
 import { parseNodeSeekPageDocument } from './protocol';
 import { withHtmlDecodedInputBudget, withHtmlWorkBudget } from '../../../tests/helpers/htmlWorkBudget';
@@ -14,6 +16,17 @@ import {
 } from './topicParser';
 
 describe('rendered nested reply rows', () => {
+  it('retains text on both sides of an extremely deep large sticker', () => {
+    const html =
+      '<p>before' +
+      '<b>'.repeat(32_000) +
+      '<img class="sticker" height="160" width="160" src="https://x.invalid/image.png">' +
+      '</b>'.repeat(32_000) +
+      '</p><p>after</p>';
+    const { contentPlan } = prepareNodeSeekForumContent(html, { role: 'reply' });
+    expect(contentPlan.rows.map(forumContentRowPlainText).join('')).toMatch(/before[\s\S]*after/);
+  });
+
   it('matches by ID before floor and never borrows Markdown from a conflicting ID', () => {
     const row = { author: 'a', contentHtml: '<p>body</p>', createdAt: '' };
     const merged = mergeRenderedNodeSeekReplies(
@@ -487,14 +500,13 @@ describe('NodeSeek rendered restricted notices', () => {
     expect(parseRenderedNodeSeekTopicHtml(document, '42')).toBeNull();
   });
 
-  it.each([
-    ['script', '权限不足'],
-    ['style', '权限不足'],
-    ['script', '&#26435;&#38480;&#19981;&#36275;'],
-    ['style', '&#26435;&#38480;&#19981;&#36275;'],
-    ['script', '&lt;script&gt;权限不足&lt;/script&gt;'],
-    ['style', '&lt;script&gt;权限不足&lt;/script&gt;']
-  ])('ignores permission words inside an actual %s element: %s', (tag, content) => {
+  it.each(
+    casePairs(
+      ['script', 'style'],
+      ['权限不足', '&#26435;&#38480;&#19981;&#36275;', '&lt;script&gt;权限不足&lt;/script&gt;'],
+      'second'
+    )
+  )('ignores permission words inside an actual %s element: %s', (tag, content) => {
     const document = parseNodeSeekPageDocument(
       `<title>NodeSeek</title><div id="nsk-body"><div class="notice"><${tag}>${content}</${tag}>ordinary</div></div>`
     );

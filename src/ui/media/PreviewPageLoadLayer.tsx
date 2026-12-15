@@ -7,6 +7,7 @@ import { compatibleImageRequestIdentity, type CompatibleSvgArtifact } from '@/pl
 import type { ImagePreviewItem } from '@/platform/media/imagePreviewCatalog';
 import { useImageLoadDiagnostics } from '@/platform/media/imageLoadDiagnostics';
 import { type PreviewBitmapDecodeTarget, withPreviewBitmapDecodeTarget } from '@/platform/media/previewBitmapBudget';
+import { previewLoadStyles as styles } from './styles';
 
 export function PreviewPageLoadLayer({
   active,
@@ -147,9 +148,3 @@ export function PreviewPageLoadLayer({
     </>
   );
 }
-
-const styles = StyleSheet.create({
-  hiddenMedia: {
-    opacity: 0
-  }
-});

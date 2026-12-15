@@ -113,10 +113,6 @@ export async function readYaohuoJsonResponse(
   return data;
 }
 
-export function parseYaohuoCurrentUserHtml(html: string, url?: string): UserIdentity | null {
-  return yaohuoLoginRequirementReason(html, url) ? null : currentUserFromDocument(parseHtml(html));
-}
-
 function currentUserFromDocument(root: HTMLElement): UserIdentity | null {
   for (const contextNode of root.querySelectorAll('div.top2')) {
     const links = contextNode.querySelectorAll('a[href]').map((link) => {

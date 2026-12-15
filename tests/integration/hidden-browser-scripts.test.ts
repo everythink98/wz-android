@@ -26,6 +26,24 @@ import {
 } from '@/features/account/browserFetchQueue';
 import type { BrowserFetchOwner } from '@/platform/network/browserFetchIntent';
 import { nodeSeekSearchRejectionHtml } from '../fixtures/nodeSeekSearchEvidence';
+import { expectCalledOnce, expectExcludes, expectIncludes, expectNoCalls } from '../unit/checks';
+
+type BrowserMessages = { mock: { calls: readonly (readonly string[])[] } };
+
+function singleBrowserMessage(postMessage: BrowserMessages) {
+  expect(postMessage).toHaveBeenCalledTimes(1);
+  return JSON.parse(postMessage.mock.calls[0][0]);
+}
+
+function expectBrowserResponse(
+  postMessage: BrowserMessages,
+  site: 'nodeseek' | 'linuxdo',
+  fields: Record<string, unknown>
+) {
+  const payload = singleBrowserMessage(postMessage);
+  expect(payload).toMatchObject({ type: `${site}-browser-fetch`, id: site === 'nodeseek' ? 7 : 9, ...fields });
+  return payload;
+}
 
 function runNodeSeekBrowserFetchScript(
   url: string,
@@ -89,8 +107,7 @@ describe('hidden browser fetch scripts', () => {
       const body =
         '<main>Connect 账号信息</main><script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>';
       const { postMessage } = runLinuxDoBrowserFetchScript('https://connect.linux.do/', body, undefined, '请稍候');
-      expect(postMessage).toHaveBeenCalledTimes(1);
-      expect(JSON.parse(postMessage.mock.calls[0]![0])).toMatchObject({
+      expect(singleBrowserMessage(postMessage)).toMatchObject({
         challenge: false,
         body: expect.stringContaining('Connect 账号信息')
       });
@@ -132,8 +149,7 @@ describe('hidden browser fetch scripts', () => {
       Object.defineProperty(page, 'ReactNativeWebView', { value: { postMessage } });
       try {
         page.eval(script);
-        expect(postMessage).toHaveBeenCalledTimes(1);
-        const payload = JSON.parse(postMessage.mock.calls[0]![0]);
+        const payload = singleBrowserMessage(postMessage);
         if (type === 'nodeseek-login') {
           expect(payload).toMatchObject({ type, status: 'logged-out', hasChallengeMarker: false });
         } else {
@@ -181,8 +197,7 @@ describe('hidden browser fetch scripts', () => {
         const nodeSeek = runNodeSeekBrowserFetchScript('/', 'challenge', undefined, title);
         const linuxDo = runLinuxDoBrowserFetchScript('/latest', 'challenge', undefined, title);
         for (const { postMessage } of [nodeSeek, linuxDo]) {
-          expect(postMessage).toHaveBeenCalledTimes(1);
-          expect(JSON.parse(postMessage.mock.calls[0]![0])).toMatchObject({ challenge: true });
+          expect(singleBrowserMessage(postMessage)).toMatchObject({ challenge: true });
         }
       } finally {
         vi.clearAllTimers();
@@ -216,13 +231,7 @@ describe('hidden browser fetch scripts', () => {
     `
     );
 
-    expect(postMessage).toHaveBeenCalledTimes(1);
-    const payload = JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
-    expect(payload).toMatchObject({
-      type: 'nodeseek-browser-fetch',
-      id: 7,
-      challenge: false
-    });
+    const payload = expectBrowserResponse(postMessage, 'nodeseek', { challenge: false });
     expect(payload.html).toContain('没有找到相关帖子');
     expect(stop).toHaveBeenCalled();
   });
@@ -254,10 +263,8 @@ describe('hidden browser fetch scripts', () => {
       `;
       vi.advanceTimersByTime(500);
 
-      expect(postMessage).toHaveBeenCalledTimes(1);
-      const payload = JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
-      expect(payload.html).toContain('/signIn.html');
-      expect(payload.html).toContain('/register.html');
+      const payload = singleBrowserMessage(postMessage);
+      expectIncludes(payload.html, '/signIn.html', '/register.html');
       const fetcher = vi.fn(async () => forumBrowserResponse(payload.html, payload.challenge, undefined, payload.url));
       await expect(
         getCurrentUserIdentity({ source: 'nodeseek', fetcher, nodeSeekAuthenticated: true })
@@ -282,8 +289,7 @@ describe('hidden browser fetch scripts', () => {
       );
       expect(postMessage).not.toHaveBeenCalled();
       vi.advanceTimersByTime(15_000);
-      expect(postMessage).toHaveBeenCalledTimes(1);
-      const payload = JSON.parse(postMessage.mock.calls[0]![0]);
+      const payload = singleBrowserMessage(postMessage);
       const fetcher = vi.fn(async (url: string) =>
         new URL(url).pathname === '/'
           ? forumBrowserResponse(payload.html, payload.challenge, undefined, payload.url)
@@ -380,8 +386,7 @@ describe('hidden browser fetch scripts', () => {
       'account'
     );
 
-    expect(postMessage).toHaveBeenCalledTimes(1);
-    const payload = JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
+    const payload = singleBrowserMessage(postMessage);
     expect(payload.html).toContain('nodeseekAccountState');
     expect(payload.html).not.toContain('Public topic');
     expect(payload.html.length).toBeLessThan(1000);
@@ -446,8 +451,7 @@ describe('hidden browser fetch scripts', () => {
       'account-overview'
     );
 
-    expect(postMessage).toHaveBeenCalledTimes(1);
-    const payload = JSON.parse(postMessage.mock.calls[0]![0]);
+    const payload = singleBrowserMessage(postMessage);
     const fetcher = async () => forumBrowserResponse(payload.html, payload.challenge, undefined, payload.url);
     await expect(getNodeSeekPageAccountOverview({ userId: '7', fetcher })).resolves.toMatchObject({
       userId: '7',
@@ -482,8 +486,7 @@ describe('hidden browser fetch scripts', () => {
       }, 500);
       await vi.advanceTimersByTimeAsync(1000);
 
-      expect(postMessage).toHaveBeenCalledTimes(1);
-      const payload = JSON.parse(postMessage.mock.calls[0]![0]);
+      const payload = singleBrowserMessage(postMessage);
       await expect(
         getNodeSeekPageAccountOverview({
           userId: '7',
@@ -512,8 +515,7 @@ describe('hidden browser fetch scripts', () => {
       );
       await vi.advanceTimersByTimeAsync(15000);
 
-      expect(postMessage).toHaveBeenCalledTimes(1);
-      const payload = JSON.parse(postMessage.mock.calls[0]![0]);
+      const payload = singleBrowserMessage(postMessage);
       await expect(
         getNodeSeekPageAccountOverview({
           userId: '7',
@@ -537,8 +539,7 @@ describe('hidden browser fetch scripts', () => {
       '<li class="post-list-item"><a href="/post-832584-1">Public homepage</a></li>',
       'feed'
     );
-    expect(postMessage).toHaveBeenCalledTimes(1);
-    const payload = JSON.parse(postMessage.mock.calls[0]![0]);
+    const payload = singleBrowserMessage(postMessage);
     expect(parseHtmlTopics(parseNodeSeekPageDocument(payload.html))).toEqual([
       expect.objectContaining({ id: '832584', title: 'Public homepage' })
     ]);
@@ -552,8 +553,7 @@ describe('hidden browser fetch scripts', () => {
       'account-overview',
       'Just a moment...'
     );
-    expect(postMessage).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(postMessage.mock.calls[0]![0])).toMatchObject({ challenge: true, html: '' });
+    expect(singleBrowserMessage(postMessage)).toMatchObject({ challenge: true, html: '' });
   });
 
   it.each([
@@ -578,8 +578,7 @@ describe('hidden browser fetch scripts', () => {
   ] as const)('keeps a strong $marker as verification-required for $owner', async ({ owner, title, html }) => {
     Object.defineProperty(window, '__config__', { configurable: true, value: { user: null } });
     const { evaluateAgain, postMessage } = runNodeSeekBrowserFetchScript('/', html, owner, title);
-    expect(postMessage).toHaveBeenCalledTimes(1);
-    const payload = JSON.parse(postMessage.mock.calls[0]![0]);
+    const payload = singleBrowserMessage(postMessage);
     expect(payload).toMatchObject({ challenge: true, html: '' });
     await expect(
       getCurrentUserIdentity({
@@ -599,8 +598,7 @@ describe('hidden browser fetch scripts', () => {
       const body = nodeSeekSearchRejectionHtml(message);
       const { postMessage } = runNodeSeekBrowserFetchScript('/search?q=3+%E6%8A%98', body, 'search', 'NodeSeek');
 
-      expect(postMessage).toHaveBeenCalledTimes(1);
-      const payload = JSON.parse(postMessage.mock.calls[0]![0]);
+      const payload = singleBrowserMessage(postMessage);
       expect(payload).toMatchObject({ challenge: false, html: expect.stringContaining(message) });
       // Android can deliver the page before the HTTP error event reaches the bridge.
       await expect(
@@ -619,8 +617,7 @@ describe('hidden browser fetch scripts', () => {
     const body = nodeSeekSearchRejectionHtml('无合理搜索词字段😭');
     const { postMessage } = runNodeSeekBrowserFetchScript('/search?q=3+%E6%8A%98', body, 'search', 'Just a moment...');
 
-    expect(postMessage).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(postMessage.mock.calls[0]![0])).toMatchObject({ challenge: true, html: '' });
+    expect(singleBrowserMessage(postMessage)).toMatchObject({ challenge: true, html: '' });
   });
 
   it('waits for NodeSeek search results instead of returning the bare search form', () => {
@@ -676,11 +673,7 @@ describe('hidden browser fetch scripts', () => {
 
       vi.advanceTimersByTime(15000);
 
-      expect(postMessage).toHaveBeenCalledTimes(1);
-      const payload = JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
-      expect(payload).toMatchObject({
-        type: 'nodeseek-browser-fetch',
-        id: 7,
+      const payload = expectBrowserResponse(postMessage, 'nodeseek', {
         error: 'NodeSeek 搜索页结果没有加载完成，请重试'
       });
       expect(payload.html).toBeUndefined();
@@ -700,15 +693,13 @@ describe('hidden browser fetch scripts', () => {
         'NodeSeek | security check'
       );
       vi.advanceTimersByTime(4000);
-      expect(postMessage).not.toHaveBeenCalled();
-      expect(stop).not.toHaveBeenCalled();
+      expectNoCalls({ postMessage, stop });
 
       document.title = 'Recovered topic';
       document.body.innerHTML = '<article class="post-content"><p>Recovered body</p></article>';
       vi.advanceTimersByTime(500);
 
-      expect(postMessage).toHaveBeenCalledTimes(1);
-      expect(JSON.parse(postMessage.mock.calls[0]![0])).toMatchObject({ challenge: false });
+      expect(singleBrowserMessage(postMessage)).toMatchObject({ challenge: false });
       expect(JSON.parse(postMessage.mock.calls[0]![0]).html).toContain('Recovered body');
       expect(stop).toHaveBeenCalledTimes(1);
     } finally {
@@ -728,13 +719,7 @@ describe('hidden browser fetch scripts', () => {
     `
     );
 
-    expect(postMessage).toHaveBeenCalledTimes(1);
-    const payload = JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
-    expect(payload).toMatchObject({
-      type: 'nodeseek-browser-fetch',
-      id: 7,
-      challenge: true
-    });
+    const payload = expectBrowserResponse(postMessage, 'nodeseek', { challenge: true });
     expect(payload.html).toBe('');
     expect(stop).toHaveBeenCalled();
   });
@@ -748,11 +733,9 @@ describe('hidden browser fetch scripts', () => {
         'topic'
       );
       vi.advanceTimersByTime(14500);
-      expect(postMessage).not.toHaveBeenCalled();
-      expect(stop).not.toHaveBeenCalled();
+      expectNoCalls({ postMessage, stop });
       vi.advanceTimersByTime(500);
-      expect(postMessage).toHaveBeenCalledTimes(1);
-      const payload = JSON.parse(postMessage.mock.calls[0]![0]);
+      const payload = singleBrowserMessage(postMessage);
       expect(forumBrowserResponse(payload.html, payload.challenge).status).toBe(403);
       expect(payload).toMatchObject({ challenge: true, html: '' });
       expect(stop).toHaveBeenCalledTimes(1);
@@ -773,14 +756,7 @@ describe('hidden browser fetch scripts', () => {
         owner
       );
 
-      expect(postMessage).toHaveBeenCalledTimes(1);
-      const payload = JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
-      expect(payload).toMatchObject({
-        type: 'nodeseek-browser-fetch',
-        id: 7,
-        challenge: false,
-        html: '{"csrf":"dynamic-token"}'
-      });
+      expectBrowserResponse(postMessage, 'nodeseek', { challenge: false, html: '{"csrf":"dynamic-token"}' });
       expect(stop).toHaveBeenCalled();
       expect(vi.getTimerCount()).toBe(0);
     } finally {
@@ -793,14 +769,7 @@ describe('hidden browser fetch scripts', () => {
     const body = JSON.stringify({ message: 'ordinary cf-turnstile challenge-platform data' });
     const { postMessage, stop } = runNodeSeekBrowserFetchScript('/api/account/status', `<pre>${body}</pre>`);
 
-    expect(postMessage).toHaveBeenCalledTimes(1);
-    const payload = JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
-    expect(payload).toMatchObject({
-      type: 'nodeseek-browser-fetch',
-      id: 7,
-      challenge: false,
-      html: body
-    });
+    expectBrowserResponse(postMessage, 'nodeseek', { challenge: false, html: body });
     expect(stop).toHaveBeenCalled();
   });
 
@@ -809,8 +778,7 @@ describe('hidden browser fetch scripts', () => {
     const body = JSON.stringify({ message: '文'.repeat(size) });
     const { postMessage, evaluateAgain } = runNodeSeekBrowserFetchScript('/api/account/status', `<pre>${body}</pre>`);
     evaluateAgain();
-    expect(postMessage).toHaveBeenCalledTimes(1);
-    const payload = JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
+    const payload = singleBrowserMessage(postMessage);
     expect(payload.error).toBeUndefined();
     expect(payload.challenge).toBe(false);
     expect(JSON.parse(payload.html)).toEqual(JSON.parse(body));
@@ -820,8 +788,7 @@ describe('hidden browser fetch scripts', () => {
     const body = JSON.stringify({ message: 'x'.repeat(900000) });
     const { postMessage, evaluateAgain } = runNodeSeekBrowserFetchScript('/api/account/status', `<pre>${body}</pre>`);
     evaluateAgain();
-    expect(postMessage).toHaveBeenCalledTimes(1);
-    const payload = JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
+    const payload = singleBrowserMessage(postMessage);
     expect(payload.error).toBe('NodeSeek 页面内容过大，已停止读取');
     expect(payload.html).toBeUndefined();
   });
@@ -840,15 +807,8 @@ describe('hidden browser fetch scripts', () => {
 
     expect(document.readyState).toBe('interactive');
     expect(document.images[0]?.complete).toBe(false);
-    expect(postMessage).toHaveBeenCalledTimes(1);
-    const payload = JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
-    expect(payload).toMatchObject({
-      type: 'nodeseek-browser-fetch',
-      id: 7,
-      challenge: false
-    });
-    expect(payload.html).toContain('正常正文');
-    expect(payload.html).toContain('https://images.example/pending.jpg');
+    const payload = expectBrowserResponse(postMessage, 'nodeseek', { challenge: false });
+    expectIncludes(payload.html, '正常正文', 'https://images.example/pending.jpg');
     expect(stop).toHaveBeenCalled();
   });
 
@@ -866,13 +826,7 @@ describe('hidden browser fetch scripts', () => {
     `
     );
 
-    expect(postMessage).toHaveBeenCalledTimes(1);
-    const payload = JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
-    expect(payload).toMatchObject({
-      type: 'nodeseek-browser-fetch',
-      id: 7,
-      challenge: false
-    });
+    const payload = expectBrowserResponse(postMessage, 'nodeseek', { challenge: false });
     expect(payload.html).toContain('本帖已经被用户设为私有');
     expect(stop).toHaveBeenCalled();
   });
@@ -887,13 +841,7 @@ describe('hidden browser fetch scripts', () => {
     `
     );
 
-    expect(postMessage).toHaveBeenCalledTimes(1);
-    const payload = JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
-    expect(payload).toMatchObject({
-      type: 'nodeseek-browser-fetch',
-      id: 7,
-      error: 'NodeSeek 页面内容过大，已停止读取'
-    });
+    const payload = expectBrowserResponse(postMessage, 'nodeseek', { error: 'NodeSeek 页面内容过大，已停止读取' });
     expect(payload.html).toBeUndefined();
   });
 
@@ -908,13 +856,7 @@ describe('hidden browser fetch scripts', () => {
     `
     );
 
-    expect(postMessage).toHaveBeenCalledTimes(1);
-    const payload = JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
-    expect(payload).toMatchObject({
-      type: 'nodeseek-browser-fetch',
-      id: 7,
-      challenge: false
-    });
+    const payload = expectBrowserResponse(postMessage, 'nodeseek', { challenge: false });
     expect(payload.html).toContain('id="temp-script"');
     expect(payload.html.length).toBeLessThan(1000);
     expect(stop).toHaveBeenCalled();
@@ -961,8 +903,7 @@ describe('hidden browser fetch scripts', () => {
     `
     );
 
-    expect(postMessage).toHaveBeenCalledTimes(1);
-    expect(encode).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ postMessage, encode });
     const payload = JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
     expect(payload.html).toContain('id="temp-script"');
     const encoded = payload.html.match(/<script[^>]*id="temp-script"[^>]*>([\s\S]*?)<\/script>/)?.[1] || '';
@@ -1092,8 +1033,7 @@ describe('hidden browser fetch scripts', () => {
       )
       .join('');
     const { postMessage } = runNodeSeekBrowserFetchScript('/post-123-1', html);
-    expect(postMessage).toHaveBeenCalledTimes(1);
-    const payload = JSON.parse(postMessage.mock.calls[0][0]);
+    const payload = singleBrowserMessage(postMessage);
     const encoded = payload.html.match(/id="temp-script"[^>]*>([\s\S]*?)<\/script>/)[1];
     const data = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8')).postData;
     expect(data.comments).toEqual(
@@ -1122,8 +1062,7 @@ describe('hidden browser fetch scripts', () => {
     `
     );
 
-    expect(postMessage).toHaveBeenCalledTimes(1);
-    const payload = JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
+    const payload = singleBrowserMessage(postMessage);
     expect(payload.html).toContain('id="temp-script"');
     expect(stop).toHaveBeenCalled();
   });
@@ -1138,8 +1077,7 @@ describe('hidden browser fetch scripts', () => {
       </div>`,
       'topic'
     );
-    expect(postMessage).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(postMessage.mock.calls[0]![0])).toMatchObject({
+    expect(singleBrowserMessage(postMessage)).toMatchObject({
       challenge: false,
       html: expect.stringContaining('选项甲')
     });
@@ -1210,8 +1148,7 @@ describe('hidden browser fetch scripts', () => {
         )
         .join('')
     );
-    expect(postMessage).toHaveBeenCalledTimes(1);
-    expect(stop).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ postMessage, stop });
     const payload = JSON.parse(postMessage.mock.calls[0][0]);
     const encoded = payload.html.match(/<script[^>]*>([\s\S]*?)<\/script>/)[1];
     const data = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
@@ -1327,11 +1264,7 @@ describe('hidden browser fetch scripts', () => {
 
       vi.advanceTimersByTime(15000);
 
-      expect(postMessage).toHaveBeenCalledTimes(1);
-      const payload = JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
-      expect(payload).toMatchObject({
-        type: 'nodeseek-browser-fetch',
-        id: 7,
+      expectBrowserResponse(postMessage, 'nodeseek', {
         challenge: false,
         error: 'NodeSeek 搜索页结果没有加载完成，请重试'
       });
@@ -1352,13 +1285,7 @@ describe('hidden browser fetch scripts', () => {
     `
     );
 
-    expect(postMessage).toHaveBeenCalledTimes(1);
-    const payload = JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
-    expect(payload).toMatchObject({
-      type: 'linuxdo-browser-fetch',
-      id: 9,
-      challenge: true
-    });
+    const payload = expectBrowserResponse(postMessage, 'linuxdo', { challenge: true });
     expect(payload.body).toBe('');
   });
 
@@ -1391,9 +1318,7 @@ describe('hidden browser fetch scripts', () => {
       expect(postMessage).toHaveBeenCalledTimes(1);
       const message = postMessage.mock.calls[0]![0] as string;
       expect(message.length).toBeLessThan(900_000);
-      expect(message).not.toContain('private-user');
-      expect(message).not.toContain('private-token');
-      expect(message).not.toContain('private site content');
+      expectExcludes(message, 'private-user', 'private-token', 'private site content');
       const payload = JSON.parse(message);
       expect(payload).toMatchObject({ type: 'linuxdo-browser-fetch', id: 9, challenge: false });
       const fetcher = vi.fn(async (url: string) => {
@@ -1424,14 +1349,7 @@ describe('hidden browser fetch scripts', () => {
     const body = JSON.stringify({ items: ['x'.repeat(13000)] });
     const { postMessage } = runLinuxDoBrowserFetchJson('/latest.json', body);
 
-    expect(postMessage).toHaveBeenCalledTimes(1);
-    const payload = JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
-    expect(payload).toMatchObject({
-      type: 'linuxdo-browser-fetch',
-      id: 9,
-      challenge: false,
-      body
-    });
+    expectBrowserResponse(postMessage, 'linuxdo', { challenge: false, body });
   });
 
   it('preserves a linux.do JSON endpoint body even when its DOM includes preloaded rules', () => {
@@ -1441,22 +1359,14 @@ describe('hidden browser fetch scripts', () => {
       '<script id="data-preloaded" type="application/json">{"siteSettings":{"authorized_extensions":"png"}}</script>',
       body
     );
-    expect(postMessage).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(postMessage.mock.calls[0]![0])).toMatchObject({ body, challenge: false });
+    expect(singleBrowserMessage(postMessage)).toMatchObject({ body, challenge: false });
   });
 
   it('keeps Cloudflare marker text inside linux.do browser-fetched JSON as data', () => {
     const body = JSON.stringify({ items: ['ordinary cf-turnstile challenge-platform data'] });
     const { postMessage } = runLinuxDoBrowserFetchJson('/search.json', body);
 
-    expect(postMessage).toHaveBeenCalledTimes(1);
-    const payload = JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
-    expect(payload).toMatchObject({
-      type: 'linuxdo-browser-fetch',
-      id: 9,
-      challenge: false,
-      body
-    });
+    expectBrowserResponse(postMessage, 'linuxdo', { challenge: false, body });
   });
 
   it('does not turn marker text on an ordinary linux.do HTML page into a challenge', () => {
@@ -1471,13 +1381,7 @@ describe('hidden browser fetch scripts', () => {
 
       vi.advanceTimersByTime(8000);
 
-      expect(postMessage).toHaveBeenCalledTimes(1);
-      const payload = JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
-      expect(payload).toMatchObject({
-        type: 'linuxdo-browser-fetch',
-        id: 9,
-        challenge: false
-      });
+      const payload = expectBrowserResponse(postMessage, 'linuxdo', { challenge: false });
       expect(payload.body).toContain('普通页面文字');
     } finally {
       vi.clearAllTimers();
@@ -1489,11 +1393,7 @@ describe('hidden browser fetch scripts', () => {
     const body = JSON.stringify({ items: ['x'.repeat(950000)] });
     const { postMessage } = runLinuxDoBrowserFetchJson('/latest.json', body);
 
-    expect(postMessage).toHaveBeenCalledTimes(1);
-    const payload = JSON.parse(postMessage.mock.calls[0]?.[0] || '{}');
-    expect(payload).toMatchObject({
-      type: 'linuxdo-browser-fetch',
-      id: 9,
+    const payload = expectBrowserResponse(postMessage, 'linuxdo', {
       challenge: false,
       failureReason: 'content-too-large',
       error: 'linux.do 页面内容过大，已停止读取'

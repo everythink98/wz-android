@@ -41,7 +41,7 @@ import { siteSessionIdentityKey } from '@/domain/session/siteSessionState';
 import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 
-export type NodeImageAuthDocument = {
+type NodeImageAuthDocument = {
   injectedJavaScript: string;
   key: string;
   url: string;
@@ -143,30 +143,38 @@ function nodeImageAuthOwnerIsCurrent(
 }
 
 function nodeImageAuthDocumentForFlow(flow: ActiveNodeImageAuthFlow, mountAttempt = 0): NodeImageAuthDocument | null {
-  const state = flow.state;
-  const keySuffix = mountAttempt > 0 ? `:${mountAttempt}` : '';
-  switch (state.phase) {
-    case 'nodeimage-session':
-      return {
-        injectedJavaScript: nodeImageSessionScript(flow.nonce),
-        key: `${flow.surfaceGeneration}:${state.phase}${keySuffix}`,
-        url: NODEIMAGE_URL
-      };
-    case 'nodeseek-cauth':
-      return {
-        injectedJavaScript: nodeSeekNodeImageAuthScript(flow.nonce),
-        key: `${flow.surfaceGeneration}:${state.phase}${keySuffix}`,
-        url: NODEIMAGE_AUTH_URL
-      };
-    case 'nodeimage-verify':
-      return {
-        injectedJavaScript: nodeImageAuthPayloadScript(flow.nonce, state.payload),
-        key: `${flow.surfaceGeneration}:${state.phase}${keySuffix}`,
-        url: NODEIMAGE_URL
-      };
-    case 'terminal':
-      return null;
+  const { state } = flow;
+  if (state.phase === 'terminal') return null;
+  const key = `${flow.surfaceGeneration}:${state.phase}${mountAttempt > 0 ? `:${mountAttempt}` : ''}`;
+  if (state.phase === 'nodeimage-session') {
+    return { injectedJavaScript: nodeImageSessionScript(flow.nonce), key, url: NODEIMAGE_URL };
   }
+  if (state.phase === 'nodeseek-cauth') {
+    return { injectedJavaScript: nodeSeekNodeImageAuthScript(flow.nonce), key, url: NODEIMAGE_AUTH_URL };
+  }
+  return { injectedJavaScript: nodeImageAuthPayloadScript(flow.nonce, state.payload), key, url: NODEIMAGE_URL };
+}
+
+function isRuntimeMatchingOwner(
+  runtime: SessionRuntimeSnapshot,
+  owner: Pick<NodeImageAuthOwner, 'identityKey' | 'sessionEpoch'>,
+  requireNoAuthSurface = false
+) {
+  return (
+    runtime.sourceEnabled !== false &&
+    (!requireNoAuthSurface || !runtime.authSurfaceOpen) &&
+    runtime.identityTrust === 'confirmed' &&
+    runtime.identityKey === owner.identityKey &&
+    runtime.sessionEpoch === owner.sessionEpoch
+  );
+}
+
+function terminateActiveHost(host: NodeImageHostState) {
+  if (host.phase === 'document' || host.phase === 'pending-mount') terminateNodeImageAuthFlow(host.flow);
+}
+
+function nodeImageSaveRejectionMessage(prefix: string, revokedReason: string | null, sourceEnabled?: boolean) {
+  return `${prefix}：${revokedReason === 'source-disabled' || sourceEnabled === false ? 'NodeSeek 来源已停用' : 'NodeSeek 身份或会话已变化'}`;
 }
 
 export function useNodeImageAuthController({
@@ -207,6 +215,11 @@ export function useNodeImageAuthController({
     keyRef.current = next;
     if (hostRef.current.phase !== 'disposed') setKeyState(next);
   }, []);
+  const publishSummary = useCallback(
+    (credential: Pick<NodeImageApiKeyCredential, 'ownership'> | null) =>
+      publishKey({ ...keyRef.current, summary: credential ? { ownership: credential.ownership } : null }),
+    [publishKey]
+  );
   const keyOperationIsCurrent = useCallback(
     (operation: Exclude<KeyOperation, { phase: 'idle' }>) => keyRef.current.operation === operation,
     []
@@ -224,19 +237,13 @@ export function useNodeImageAuthController({
     }
   }, []);
   const canCommitAuthorization = useCallback(
-    (flow: NodeImageAuthRequest, owner: NodeImageAuthOwner, settledIdentityKey: string) => {
-      if (flow.revokedReason !== null) return false;
-      if (!requestIsCurrent(flow) || hostLifetime(hostRef.current) !== flow.lifetime) return false;
-      if (currentNodeImageApiKeyGeneration() !== flow.credentialGeneration) return false;
-      const runtime = readRuntime();
-      return (
-        runtime.sourceEnabled !== false &&
-        runtime.identityTrust === 'confirmed' &&
-        runtime.identityKey === owner.identityKey &&
-        settledIdentityKey === owner.identityKey &&
-        runtime.sessionEpoch === owner.sessionEpoch
-      );
-    },
+    (flow: NodeImageAuthRequest, owner: NodeImageAuthOwner, settledIdentityKey: string) =>
+      flow.revokedReason === null &&
+      requestIsCurrent(flow) &&
+      hostLifetime(hostRef.current) === flow.lifetime &&
+      currentNodeImageApiKeyGeneration() === flow.credentialGeneration &&
+      settledIdentityKey === owner.identityKey &&
+      isRuntimeMatchingOwner(readRuntime(), owner),
     [readRuntime, requestIsCurrent]
   );
 
@@ -245,7 +252,7 @@ export function useNodeImageAuthController({
       const current = hostRef.current;
       if (!('flow' in current) || current.flow !== flow || current.phase === 'settling' || current.phase === 'failed')
         return;
-      if (current.phase === 'document' || current.phase === 'pending-mount') terminateNodeImageAuthFlow(current.flow);
+      terminateActiveHost(current);
       webViewRef.current?.stopLoading();
       publishHost({ phase: 'failed', flow, error: message });
       markDiagnosticStage(flow.trace, 'guard', { state: reason === 'timeout' ? 'timeout' : 'failed' });
@@ -353,13 +360,11 @@ export function useNodeImageAuthController({
     const generation = currentNodeImageApiKeyGeneration();
     loadNodeImageApiKeyCredential()
       .then((credential) => {
-        if (!pending.signal.aborted && generation === currentNodeImageApiKeyGeneration()) {
-          publishKey({ ...keyRef.current, summary: credential ? { ownership: credential.ownership } : null });
-        }
+        if (!pending.signal.aborted && generation === currentNodeImageApiKeyGeneration()) publishSummary(credential);
       })
       .catch(() => undefined);
     return () => pending.abort();
-  }, [publishKey]);
+  }, [publishSummary]);
 
   const save = useCallback(
     async (value: string) => {
@@ -386,28 +391,17 @@ export function useNodeImageAuthController({
         revokedReason: null
       };
       publishKey({ ...keyRef.current, operation });
-      const canCommitSave = () => {
-        if (operation.revokedReason !== null) return false;
-        if (hostLifetime(hostRef.current) !== operation.lifetime) return false;
-        if (!keyOperationIsCurrent(operation)) return false;
-        if (currentNodeImageApiKeyGeneration() !== operation.generation) return false;
-        const current = readRuntime();
-        return (
-          current.sourceEnabled !== false &&
-          !current.authSurfaceOpen &&
-          current.identityTrust === 'confirmed' &&
-          current.identityKey === operation.owner.identityKey &&
-          current.sessionEpoch === operation.owner.sessionEpoch
-        );
-      };
+      const canCommitSave = () =>
+        operation.revokedReason === null &&
+        hostLifetime(hostRef.current) === operation.lifetime &&
+        keyOperationIsCurrent(operation) &&
+        currentNodeImageApiKeyGeneration() === operation.generation &&
+        isRuntimeMatchingOwner(readRuntime(), operation.owner, true);
       let committedApiKey: string | null = null;
       const commitSaved = (apiKey: string) => {
         if (!canCommitSave()) return false;
         committedApiKey = apiKey;
-        publishKey({
-          ...keyRef.current,
-          summary: { ownership: { kind: 'verified', identityKey: operation.owner.identityKey } }
-        });
+        publishSummary({ ownership: { kind: 'verified', identityKey: operation.owner.identityKey } });
         notify('NodeImage API Key 已保存');
         return true;
       };
@@ -422,16 +416,17 @@ export function useNodeImageAuthController({
               commitSaved
             )
           : undefined;
-        if (!committedApiKey && saved) {
-          commitSaved(saved);
-        }
+        if (!committedApiKey && saved) commitSaved(saved);
         if (!committedApiKey) {
-          if (hostLifetime(hostRef.current) === operation.lifetime)
+          if (hostLifetime(hostRef.current) === operation.lifetime) {
             notify(
-              operation.revokedReason === 'source-disabled' || readRuntime().sourceEnabled === false
-                ? 'NodeImage API Key 未保存：NodeSeek 来源已停用'
-                : 'NodeImage API Key 未保存：NodeSeek 身份或会话已变化'
+              nodeImageSaveRejectionMessage(
+                'NodeImage API Key 未保存',
+                operation.revokedReason,
+                readRuntime().sourceEnabled
+              )
             );
+          }
           return false;
         }
         return true;
@@ -442,7 +437,7 @@ export function useNodeImageAuthController({
         if (keyOperationIsCurrent(operation)) publishKey({ ...keyRef.current, operation: { phase: 'idle' } });
       }
     },
-    [keyOperationIsCurrent, notify, publishKey, readRuntime]
+    [keyOperationIsCurrent, notify, publishKey, publishSummary, readRuntime]
   );
 
   const clear = useCallback(async () => {
@@ -466,7 +461,7 @@ export function useNodeImageAuthController({
     async (flow: NodeImageAuthRequest, conclusion: NodeImageAuthConclusion) => {
       const current = hostRef.current;
       if (!requestIsCurrent(flow) || current.phase === 'settling') return;
-      if (current.phase === 'document' || current.phase === 'pending-mount') terminateNodeImageAuthFlow(current.flow);
+      terminateActiveHost(current);
       publishHost({ phase: 'settling', flow });
       webViewRef.current?.stopLoading();
       if (conclusion.kind === 'canceled' && flow.revokedReason === null) invalidateNodeImageApiKeyAuthorization();
@@ -481,10 +476,7 @@ export function useNodeImageAuthController({
           const commitSaved = (apiKey: string) => {
             if (!canCommit()) return false;
             usableApiKey = apiKey;
-            publishKey({
-              ...keyRef.current,
-              summary: { ownership: { kind: 'verified', identityKey: settledIdentityKey } }
-            });
+            publishSummary({ ownership: { kind: 'verified', identityKey: settledIdentityKey } });
             markDiagnosticStage(flow.trace, 'persist', { state: 'key-saved' });
             finishDiagnosticTrace(flow.trace, 'success');
             notify('NodeImage API Key 已保存');
@@ -499,9 +491,7 @@ export function useNodeImageAuthController({
               canCommit,
               commitSaved
             );
-            if (!usableApiKey && saved) {
-              commitSaved(saved);
-            }
+            if (!usableApiKey && saved) commitSaved(saved);
           }
         }
         if (!usableApiKey) {
@@ -511,9 +501,11 @@ export function useNodeImageAuthController({
               (flow.revokedGeneration !== null && currentNodeImageApiKeyGeneration() !== flow.revokedGeneration);
             if (hostLifetime(hostRef.current) === flow.lifetime && !supersededByNewerAction)
               notify(
-                flow.revokedReason === 'source-disabled' || readRuntime().sourceEnabled === false
-                  ? 'NodeImage 授权结果未保存：NodeSeek 来源已停用'
-                  : 'NodeImage 授权结果未保存：NodeSeek 身份或会话已变化'
+                nodeImageSaveRejectionMessage(
+                  'NodeImage 授权结果未保存',
+                  flow.revokedReason,
+                  readRuntime().sourceEnabled
+                )
               );
             markDiagnosticStage(flow.trace, 'guard', { state: 'failed' });
             finishDiagnosticTrace(flow.trace, 'failure');
@@ -523,7 +515,7 @@ export function useNodeImageAuthController({
           const generation = currentNodeImageApiKeyGeneration();
           const credential = await loadNodeImageApiKeyCredential();
           if (hostLifetime(hostRef.current) === flow.lifetime && generation === currentNodeImageApiKeyGeneration())
-            publishKey({ ...keyRef.current, summary: credential ? { ownership: credential.ownership } : null });
+            publishSummary(credential);
         }
       } catch (finishError) {
         markDiagnosticStage(flow.trace, 'persist', { state: 'failed' });
@@ -535,7 +527,7 @@ export function useNodeImageAuthController({
         flow.resolve(usableApiKey);
       }
     },
-    [canCommitAuthorization, finishSurface, notify, publishHost, publishKey, readRuntime, requestIsCurrent]
+    [canCommitAuthorization, finishSurface, notify, publishHost, publishSummary, readRuntime, requestIsCurrent]
   );
 
   const close = useCallback(
@@ -647,19 +639,16 @@ export function useNodeImageAuthController({
     const current = readRuntime();
     if (
       hostLifetime(hostRef.current) !== lifetime ||
-      current.identityKey !== before.identityKey ||
-      current.sessionEpoch !== before.sessionEpoch ||
-      current.identityTrust !== 'confirmed' ||
-      current.sourceEnabled === false ||
+      !isRuntimeMatchingOwner(current, before) ||
       generation !== currentNodeImageApiKeyGeneration()
     )
       return null;
     if (credential && nodeImageApiKeyUseStatus(credential, current.identityKey) === 'usable') {
-      publishKey({ ...keyRef.current, summary: { ownership: credential.ownership } });
+      publishSummary(credential);
       return credential.apiKey;
     }
     return null;
-  }, [publishKey, readRuntime]);
+  }, [publishSummary, readRuntime]);
 
   const authorize = useCallback(() => {
     const lifetime = hostLifetime(hostRef.current);
@@ -724,7 +713,7 @@ export function useNodeImageAuthController({
       hostRef.current = { phase: 'disposed' };
       cancelNodeImageAuthOpening(openingRef);
       if ('flow' in current) {
-        if (current.phase === 'document' || current.phase === 'pending-mount') terminateNodeImageAuthFlow(current.flow);
+        terminateActiveHost(current);
         invalidateNodeImageApiKeyAuthorization();
         current.flow.resolve(null);
       }

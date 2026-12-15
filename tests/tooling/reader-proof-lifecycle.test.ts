@@ -4,7 +4,6 @@ import type { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { sqliteParameters } from '../helpers/sqliteParameters';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 
 type Connection = { db: DatabaseSync; proof: boolean; closeAttempts: number };
@@ -19,6 +18,7 @@ const harness = vi.hoisted(() => ({
 
 vi.mock('expo-sqlite', async () => {
   const { DatabaseSync } = await import('node:sqlite');
+  const { wrapSqliteDatabaseSync } = await import('../helpers/fileBackedSqlite');
   return {
     openDatabaseAsync: async (name: string) => {
       const connection = {
@@ -42,51 +42,30 @@ vi.mock('expo-sqlite', async () => {
         harness.faults.shift();
         return fault;
       };
-      return {
-        execAsync: async (sql: string) => {
-          const fault = faultFor(sql);
-          if (fault?.afterExecution) connection.db.exec(sql);
-          if (fault) throw fault.error;
-          connection.db.exec(sql);
-        },
-        runAsync: async (sql: string, ...args: unknown[]) => {
+      return wrapSqliteDatabaseSync(connection.db, {
+        beforeStatement: (sql) => {
           const fault = faultFor(sql);
           if (fault) throw fault.error;
-          return connection.db.prepare(sql).run(...sqliteParameters(args));
         },
-        getFirstAsync: async (sql: string, ...args: unknown[]) => {
+        onExec: (db, sql) => {
           const fault = faultFor(sql);
+          if (fault?.afterExecution) db.exec(sql);
           if (fault) throw fault.error;
-          return connection.db.prepare(sql).get(...sqliteParameters(args)) ?? null;
+          db.exec(sql);
         },
-        getAllAsync: async (sql: string, ...args: unknown[]) => {
-          const fault = faultFor(sql);
-          if (fault) throw fault.error;
-          return connection.db.prepare(sql).all(...sqliteParameters(args));
-        },
-        closeAsync: async () => {
+        onClose: (db) => {
           connection.closeAttempts++;
           const fault = faultFor('close');
           if (fault) throw fault.error;
-          connection.db.close();
+          db.close();
         }
-      };
+      });
     }
   };
 });
-vi.mock('@react-native-async-storage/async-storage', () => ({
-  default: {
-    getItem: async (key: string) => harness.legacy.get(key) ?? null,
-    setItem: async (key: string, value: string) => {
-      harness.legacy.set(key, value);
-    },
-    removeItem: async (key: string) => {
-      harness.legacy.delete(key);
-    },
-    getAllKeys: async () => [...harness.legacy.keys()],
-    removeMany: async (keys: string[]) => keys.forEach((key) => harness.legacy.delete(key))
-  }
-}));
+vi.mock('@react-native-async-storage/async-storage', async () =>
+  (await import('../helpers/storageMocks')).createMemoryAsyncStorage(harness.legacy)
+);
 
 beforeEach(() => {
   vi.resetModules();

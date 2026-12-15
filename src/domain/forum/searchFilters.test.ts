@@ -8,16 +8,15 @@ import {
   searchFilterSummary
 } from './searchFilters';
 import type { Category, SearchTopic } from './models';
+import { createTestTopic } from '../../../tests/helpers/topicFixtures';
 
-const topic: SearchTopic = {
-  source: 'linuxdo',
-  id: '1',
+const topic: SearchTopic = createTestTopic('linuxdo', '1', {
   title: 'Hello VPS',
   author: '山月',
   authorId: 'reader_one',
   url: 'https://example.com/1',
   createdAt: '2026-05-20T00:00:00.000Z'
-};
+});
 
 const categories: Category[] = [
   { source: 'linuxdo', id: '4', name: '开发调优', slug: 'dev' },

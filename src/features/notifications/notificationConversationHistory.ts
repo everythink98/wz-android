@@ -66,6 +66,17 @@ function mergeMessageWindow(
 export function createNotificationConversationHistory() {
   let history: History | undefined;
   let committed: History | undefined;
+  // Only extend the index for disjoint pages. Overlaps still need first position / last value semantics.
+  let messageIds: Set<string> | undefined;
+  function extend(current: NotificationMessage[], page: NotificationMessage[], kind: PageRequest['kind']) {
+    messageIds ??= new Set(current.map((message) => message.id));
+    const size = messageIds.size;
+    for (const message of page) messageIds.add(message.id);
+    const [left, right] = kind === 'earlier' ? [page, current] : [current, page];
+    return size === current.length && messageIds.size === size + page.length
+      ? left.concat(right)
+      : uniqueMessages(left, right);
+  }
   let work: Work = { kind: 'idle' };
   let error = '';
   let snapshot: Snapshot = { history, busy: false, error };
@@ -104,8 +115,7 @@ export function createNotificationConversationHistory() {
     const cursor = repeated ? request.cursor : nextCursor;
     history = {
       ...history,
-      messages:
-        kind === 'earlier' ? uniqueMessages(messages, history.messages) : uniqueMessages(history.messages, messages),
+      messages: extend(history.messages, messages, kind),
       [kind]: { cursor, consumedCursors, blocked: repeated }
     };
     work = { kind: 'awaiting-commit', request };
@@ -135,6 +145,7 @@ export function createNotificationConversationHistory() {
     },
     resetScope() {
       cancel();
+      messageIds = undefined;
       history = undefined;
       committed = undefined;
       error = '';
@@ -145,6 +156,7 @@ export function createNotificationConversationHistory() {
       olderCursor: string | null,
       newerCursor?: string | null
     ) {
+      messageIds = undefined;
       const current = history?.sessionEpoch === sessionEpoch ? history : undefined;
       const resetting = work.kind !== 'idle' && work.request.kind === 'reset';
       const start = current?.messages.findIndex((message) => message.id === messages[0]?.id) ?? -1;
@@ -204,6 +216,7 @@ export function createNotificationConversationHistory() {
       newerCursor?: string | null
     ) {
       if (!owns(controller)) return;
+      messageIds = undefined;
       history = initialHistory(sessionEpoch, messages, olderCursor, newerCursor);
       error = '';
     },

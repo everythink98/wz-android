@@ -560,6 +560,7 @@ export async function runYaohuoAction({
     const formUrl = `${YAOHUO_BASE_URL}${formPath}`;
     const formResponse = await readUncachedActionPage(formPath, access);
     const voteIds = body.getAll('vid');
+    const selected = new Set(voteIds);
     const root = parseHtml(formResponse.html);
     if (root.querySelector('body')?.getAttribute('data-has-voted') === 'true')
       throw new Error('无法读取妖火投票验证信息，请刷新后重试');
@@ -578,16 +579,17 @@ export async function runYaohuoAction({
             !token
           )
             return null;
-          const buttons = container
-            .querySelectorAll('.vote-button')
-            .filter((button) => voteIds.includes(button.getAttribute('data-vid') || ''));
+          const found = new Set<string>();
+          const buttons = [];
+          for (const button of container.querySelectorAll('.vote-button')) {
+            const id = button.getAttribute('data-vid') || '';
+            if (!selected.has(id)) continue;
+            if (found.has(id)) return null;
+            found.add(id);
+            buttons.push(button);
+          }
           const first = buttons[0];
-          if (
-            !first ||
-            buttons.length !== voteIds.length ||
-            voteIds.some((id) => buttons.filter((button) => button.getAttribute('data-vid') === id).length !== 1)
-          )
-            return null;
+          if (!first || buttons.length !== voteIds.length) return null;
           const fields = {
             classid: first.getAttribute('data-classid') || '',
             vpage: first.getAttribute('data-vpage') || '',

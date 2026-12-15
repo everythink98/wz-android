@@ -1,6 +1,6 @@
 import { recordUserInteraction } from '@/platform/network/userPresence';
 import { useEffect, useRef, useState } from 'react';
-import { StyleSheet, Text, type TextInputInstance, View } from 'react-native';
+import { Text, type TextInputInstance, View } from 'react-native';
 import { Activity, CalendarCheck, Check, Dices, Image } from 'lucide-react-native';
 import { Menu } from 'react-native-paper';
 import type { NodeSeekAttendanceBoard, NodeSeekCheckInState } from '@/domain/forum/accountData';
@@ -12,16 +12,7 @@ import type { MoreScreenStyles } from '../styles';
 import { createSettingsStyles } from '../settingsStyles';
 import { useCloseOnBack } from '../useCloseOnBack';
 import { SettingsAction, SiteSettingRow } from './SettingsControls';
-
-function createAttendanceStyles(theme: ReaderTheme) {
-  return StyleSheet.create({
-    section: { gap: 4, paddingVertical: 6 },
-    statusRow: { alignItems: 'center', flexDirection: 'row', gap: 6, minHeight: 24 },
-    status: { flex: 1, minWidth: 0 },
-    signed: { color: theme.ink },
-    actions: { flexDirection: 'row', gap: 8 }
-  });
-}
+import { createAttendanceStyles } from '../accountStyles';
 
 type DisclosureState = 'unopened' | 'expanded' | 'collapsed';
 

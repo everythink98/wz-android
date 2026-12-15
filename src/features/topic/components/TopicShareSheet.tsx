@@ -14,10 +14,7 @@ import {
 import {
   AccessibilityInfo,
   Modal,
-  PixelRatio,
-  Platform,
   ScrollView,
-  StyleSheet,
   Text,
   useWindowDimensions,
   View,
@@ -54,19 +51,11 @@ import { buildHtmlRenderingStyles, HTML_ALLOWED_INLINE_STYLES, useForumHtmlFonts
 import { createForumStickerRenderers } from '@/ui/content/ForumStickerContent';
 import { ForumContentWidthBoundary, useForumContentWidth } from '@/ui/content/ForumContentWidth';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import {
-  createReaderFontSizer,
-  createUiFontSizer,
-  createTheme,
-  fontFamilyValue,
-  readerRadii,
-  type ReaderStyleSettings,
-  type ReaderTheme,
-  textSizeStyle
-} from '@/ui/theme/tokens';
+import { createTheme } from '@/ui/theme/tokens';
 import { createHtmlCustomElementModels } from '../rendering/htmlElementModels';
 import { prepareTopicShareContent } from '../topicShareContent';
 import { shareTopicImageFile } from '../shareTopicImageFile';
+import { createTopicShareSheetStyles } from '../shareStyles';
 
 type ShareImageOptions = {
   decodeSize: { maxWidth: number; maxHeight: number };
@@ -105,7 +94,7 @@ async function decodeShareImage(
   signal: AbortSignal
 ): Promise<ShareImageAsset> {
   let artifact = cachedCompatibleSvgArtifact(source);
-  if (!artifact && declaredSvg && Platform.OS === 'android') {
+  if (!artifact && declaredSvg) {
     artifact = await recoverCompatibleSvgArtifact(source, { signal }).catch(() => null);
     if (signal.aborted) throw new Error('图片加载已取消');
     if (!artifact && isLinuxDoPacketCover(source.uri)) throw new Error('无法读取最新的红包封面');
@@ -114,7 +103,7 @@ async function decodeShareImage(
     try {
       return { image: await Image.loadAsync(source, decodeSize) };
     } catch (error) {
-      if (signal.aborted || declaredSvg || Platform.OS !== 'android') throw error;
+      if (signal.aborted || declaredSvg) throw error;
       artifact = await recoverCompatibleSvgArtifact(source, { signal });
       if (!artifact || signal.aborted) throw error;
     }
@@ -355,7 +344,7 @@ export function TopicShareSheet({
   onClose: () => void;
   onBack?: () => void;
 }) {
-  const { styles, theme, settings } = useReaderThemeStyles(createStyles);
+  const { styles, theme, settings } = useReaderThemeStyles(createTopicShareSheetStyles);
   const { width: windowWidth, fontScale: systemFontScale } = useWindowDimensions();
   const { fontFamily, fontScale, lineHeight } = settings;
   const forumHtmlFonts = useForumHtmlFonts(fontFamily);
@@ -472,18 +461,9 @@ export function TopicShareSheet({
     return () => clearTimeout(timeout);
   }, [attempt, capture, completed.size, imageCount, imageProblem]);
 
-  const density = PixelRatio.get();
-  // Android always redraws at export resolution; view-shot retains the full native bitmap on other platforms.
-  const needsBoundedCapture = width * height * density * density > 24_000_000 || height * density > 32_000;
-  const tooLarge = Platform.OS !== 'android' && needsBoundedCapture;
   const imageError =
     imageProblem === 'failed' ? '有图片未能加载，请重试。' : imageProblem === 'timeout' ? '图片加载超时，请重试。' : '';
-  const error =
-    document.kind === 'error'
-      ? document.message
-      : tooLarge
-        ? '正文过长，无法安全生成单张图片，请使用链接分享。'
-        : imageError;
+  const error = document.kind === 'error' ? document.message : imageError;
   const ready = !error && height > 0 && completed.size === imageCount;
   capture.observeReady(ready);
   useEffect(() => {
@@ -517,22 +497,9 @@ export function TopicShareSheet({
       // Wait for the layout after the final decoded image before reading native pixels.
       await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
       if (!capture.canCapture(run)) return;
-      if (Platform.OS === 'android') {
-        const captured = await captureLongTopicImage(scrollRef.current, run.signal);
-        uri = captured.uri;
-        release = captured.release;
-      } else {
-        // Keep the native module outside the read-only Topic import path, including older development APKs.
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        const viewShot: typeof import('react-native-view-shot') = require('react-native-view-shot');
-        uri = await viewShot.captureRef(scrollRef, {
-          format: 'png',
-          result: 'tmpfile',
-          snapshotContentContainer: true
-        });
-        const capturedUri = uri;
-        release = () => viewShot.releaseCapture(capturedUri);
-      }
+      const captured = await captureLongTopicImage(scrollRef.current, run.signal);
+      uri = captured.uri;
+      release = captured.release;
       if (!capture.owns(run)) return;
       if (action === 'share') await shareTopicImageFile(uri, topic.title, () => capture.owns(run));
       else {
@@ -560,7 +527,7 @@ export function TopicShareSheet({
       <NavigationBackdropProvider>
         <SafeAreaView style={styles.root}>
           <View
-            style={[styles.toolbar, { zIndex: 1 }]}
+            style={[styles.toolbar, styles.toolbarLayer]}
             onLayout={(event) => setTopBarHeight(event.nativeEvent.layout.height)}
           >
             <IconButton
@@ -584,7 +551,7 @@ export function TopicShareSheet({
           </View>
           <NavigationBackdropTarget active testID="share-glass-content" topInset={topBarHeight}>
             <View style={styles.preview}>
-              {document.kind === 'ready' && !tooLarge ? (
+              {document.kind === 'ready' ? (
                 <ScrollView
                   overScrollMode="never"
                   key={attempt}
@@ -644,7 +611,7 @@ export function TopicShareSheet({
                 <Text accessibilityRole="alert" style={styles.error}>
                   {error || shareError}
                 </Text>
-                {imageError && !tooLarge ? <AppButton compact label="重新加载图片" onPress={retry} /> : null}
+                {imageError ? <AppButton compact label="重新加载图片" onPress={retry} /> : null}
               </View>
             ) : null}
             <View style={[styles.actionRow, stackActions && styles.stackedActions]}>
@@ -675,78 +642,4 @@ export function TopicShareSheet({
       </NavigationBackdropProvider>
     </Modal>
   );
-}
-
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const font = createReaderFontSizer(settings);
-  const fontFamily = fontFamilyValue(settings.fontFamily);
-  const uiFont = createUiFontSizer(settings);
-  const uiFontFamily = fontFamilyValue(settings.uiFontFamily);
-  return StyleSheet.create({
-    root: { flex: 1, backgroundColor: theme.surface },
-    toolbar: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'space-between',
-      paddingHorizontal: 12,
-      paddingVertical: 8,
-      gap: 8
-    },
-    headingGroup: { flex: 1, gap: 2, alignItems: 'center' },
-    heading: { fontFamily: uiFontFamily, color: theme.ink, ...textSizeStyle(uiFont(17)), fontWeight: '600' },
-    subtitle: { fontFamily: uiFontFamily, color: theme.muted, ...textSizeStyle(uiFont(12)) },
-    headerSpacer: { width: 48 },
-    preview: { flex: 1, backgroundColor: theme.background, paddingVertical: 16 },
-    paper: { flex: 1, alignSelf: 'center', borderRadius: readerRadii.surface, backgroundColor: '#ffffff' },
-    card: { padding: 24, backgroundColor: '#ffffff' },
-    brandRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 12 },
-    brand: { fontFamily, ...textSizeStyle(font(12)), fontWeight: '700', color: '#65717b', letterSpacing: 2 },
-    source: { fontFamily, color: '#52606c', ...textSizeStyle(font(13), font(20)) },
-    title: {
-      fontFamily,
-      color: '#20252b',
-      ...textSizeStyle(font(22), font(31)),
-      fontWeight: '700',
-      marginTop: 16,
-      marginBottom: 10
-    },
-    date: { fontFamily, color: '#65717b', ...textSizeStyle(font(12), font(19)), marginBottom: 24 },
-    footer: { marginTop: 20, borderTopWidth: 1, borderTopColor: '#e3e7eb', paddingTop: 16, gap: 6 },
-    link: { fontFamily, color: '#285f86', ...textSizeStyle(font(12), font(18)) },
-    actions: {
-      paddingHorizontal: 16,
-      paddingTop: 12,
-      paddingBottom: 12,
-      gap: 10,
-      borderTopWidth: StyleSheet.hairlineWidth,
-      borderColor: theme.line
-    },
-    actionRow: { flexDirection: 'row', gap: 12 },
-    stackedActions: { flexDirection: 'column' },
-    actionSlot: { flex: 1 },
-    stackedButton: { flex: 0 },
-    errorRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' },
-    statusOverlay: {
-      position: 'absolute',
-      bottom: 16,
-      alignSelf: 'center',
-      flexDirection: 'row',
-      gap: 8,
-      alignItems: 'center',
-      backgroundColor: theme.surface,
-      borderColor: theme.line,
-      borderRadius: readerRadii.pill,
-      borderWidth: StyleSheet.hairlineWidth,
-      paddingHorizontal: 12,
-      paddingVertical: 6
-    },
-    status: {
-      flexShrink: 1,
-      fontFamily: uiFontFamily,
-      color: theme.muted,
-      ...textSizeStyle(uiFont(12), uiFont(18)),
-      fontVariant: ['tabular-nums']
-    },
-    error: { flex: 1, fontFamily: uiFontFamily, color: theme.danger, ...textSizeStyle(uiFont(13), uiFont(19)) }
-  });
 }

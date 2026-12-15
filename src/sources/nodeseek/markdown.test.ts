@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { MAX_NODESEEK_MARKDOWN_BYTES, nodeSeekMarkdownCandidateHtml, nodeSeekMarkdownToHtml } from './markdown';
+import { expectIncludes } from '../../../tests/unit/checks';
 
 describe('NodeSeek Markdown', () => {
   it('preserves a reference link named x at the beginning of a list item', () => {
@@ -11,8 +12,7 @@ describe('NodeSeek Markdown', () => {
   it('keeps ordinary Markdown and linkify rendering enabled', () => {
     const html = nodeSeekMarkdownToHtml('**正文** https://example.com/path');
 
-    expect(html).toContain('<strong>正文</strong>');
-    expect(html).toContain('<a href="https://example.com/path">');
+    expectIncludes(html, '<strong>正文</strong>', '<a href="https://example.com/path">');
   });
 
   it('linkifies bare domains and complete authenticated URLs', () => {
@@ -40,11 +40,9 @@ describe('NodeSeek Markdown', () => {
       '~~删除线~~\n\n++下划线++\n\n- [ ] 未完成\n- [x] 已完成\n\n| 左 | 中 | 右 |\n| :-- | :-: | --: |\n| A | B | C |'
     );
 
-    expect(html).toContain('<s>删除线</s>');
-    expect(html).toContain('++下划线++');
+    expectIncludes(html, '<s>删除线</s>', '++下划线++');
     expect(html).not.toContain('<ins>');
-    expect(html).toContain('☐');
-    expect(html).toContain('☑');
+    expectIncludes(html, '☐', '☑');
     expect(html).not.toContain('<input');
     expect(html).toContain('style="text-align: left"');
     expect(html).toContain('style="text-align: center"');
@@ -76,13 +74,16 @@ describe('NodeSeek Markdown', () => {
   it('renders known NodeSeek sticker shortcodes without rewriting code literals', () => {
     const html = nodeSeekMarkdownToHtml('**私信正文** :ac04: `:ac04:` :unknown:\n\n```text\n:ac04:\n```');
 
-    expect(html).toContain('<strong>私信正文</strong>');
-    expect(html).toContain('class="sticker"');
-    expect(html).toContain('src="https://www.nodeseek.com/static/image/sticker/ac/04.png"');
-    expect(html).toContain('alt="ac04"');
-    expect(html).toContain('<code>:ac04:</code>');
-    expect(html).toContain('<pre><code class="language-text">:ac04:\n</code></pre>');
-    expect(html).toContain(':unknown:');
+    expectIncludes(
+      html,
+      '<strong>私信正文</strong>',
+      'class="sticker"',
+      'src="https://www.nodeseek.com/static/image/sticker/ac/04.png"',
+      'alt="ac04"',
+      '<code>:ac04:</code>',
+      '<pre><code class="language-text">:ac04:\n</code></pre>',
+      ':unknown:'
+    );
     expect(html.match(/static\/image\/sticker\/ac\/04\.png/g)).toHaveLength(1);
   });
 

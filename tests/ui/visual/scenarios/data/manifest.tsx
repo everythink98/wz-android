@@ -1,49 +1,18 @@
-import { MoreUtilityPanels, type MoreUtilityCapabilities } from '@/features/more/components/MoreUtilityPanels';
-import { createEmptyReaderData } from '@/domain/reader/readerData';
+import { MoreUtilityPanels } from '@/features/more/components/MoreUtilityPanels';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { createSafeAreaMetrics, createVisualMoreUtilityCapabilities, noop, noStyles } from '../../scenarioFixtures';
 import type { VisualScenarioDefinition } from '../../types';
-
-const noop = () => undefined;
-const noStyles = () => null;
-
-function createSafeAreaMetrics() {
-  return {
-    frame: { x: 0, y: 0, width: 390, height: 844 },
-    insets: { top: 0, right: 0, bottom: 0, left: 0 }
-  };
-}
 
 function BackupScenario() {
   const { settings } = useReaderThemeStyles(noStyles);
-  const runtime: MoreUtilityCapabilities = {
-    library: {
-      open: noop
-    },
-    backup: {
-      readerStatus: 'ready',
-      operation: 'idle',
-      exportFile: noop,
-      importFile: noop
-    },
-    diagnostics: {
-      busy: false,
-      exportLog: noop
-    },
-    proxy: {
-      summary: '跟随系统',
-      open: noop
-    },
-    settings: {
-      value: { ...createEmptyReaderData().settings, ...settings },
-      visible: false,
-      changeVisible: noop,
-      update: noop
-    }
-  };
   return (
     <SafeAreaProvider initialMetrics={createSafeAreaMetrics()}>
-      <MoreUtilityPanels runtime={runtime} contentSourcesExpanded={false} onContentSourcesExpandedChange={noop} />
+      <MoreUtilityPanels
+        runtime={createVisualMoreUtilityCapabilities(settings)}
+        contentSourcesExpanded={false}
+        onContentSourcesExpandedChange={noop}
+      />
     </SafeAreaProvider>
   );
 }

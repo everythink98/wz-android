@@ -9,8 +9,6 @@ import {
 } from 'react';
 import {
   findNodeHandle,
-  Keyboard,
-  Platform,
   requireNativeComponent,
   UIManager,
   type NativeSyntheticEvent,
@@ -35,7 +33,6 @@ type NativeHostProps = ViewProps & {
   dismissOnDisable?: boolean;
   hiddenLayoutHeight?: number;
   trackImeInsets?: boolean;
-  autoShowIme?: boolean;
   onImeInsets?: (event: ComposerImeInsetsEvent) => void;
   onImeBack?: () => void;
 };
@@ -92,10 +89,6 @@ export const ComposerKeyboardHost = forwardRef<ComposerKeyboardHostHandle, HostP
         if (!mounted.current || !currentEnabled.current || signal?.aborted)
           return Promise.reject(new Error('编辑器已关闭，请重新选择'));
         if (pending.current) return Promise.reject(new Error('正在收起键盘，请稍候'));
-        if (Platform.OS !== 'android') {
-          Keyboard.dismiss();
-          return Promise.resolve();
-        }
         const tag = findNodeHandle(nativeRef.current);
         if (tag == null) return Promise.reject(new Error('键盘容器尚未准备好，请重试'));
         const id = ++sequence.current;
@@ -119,7 +112,6 @@ export const ComposerKeyboardHost = forwardRef<ComposerKeyboardHostHandle, HostP
     }),
     [currentEnabled, finish]
   );
-  if (Platform.OS !== 'android') return <Animated.View {...props} />;
   return (
     <AnimatedNativeHost
       {...props}

@@ -21,19 +21,13 @@ const mockWithTiming = jest.fn((value: number | string, _config: unknown) =>
         : value * mockProgress
 );
 
-jest.mock('react-native-reanimated', () => ({
-  ...jest.requireActual<Record<string, unknown>>('react-native-reanimated/mock'),
-  useSharedValue: (initial: number) => {
-    const { useRef } = jest.requireActual<typeof import('react')>('react');
-    return useRef({
-      value: initial,
-      set(value: number) {
-        this.value = value;
-      }
-    }).current;
-  },
-  withTiming: (value: number, config: unknown) => mockWithTiming(value, config)
-}));
+jest.mock('react-native-reanimated', () =>
+  require('../reanimatedMock').createReanimatedMock({
+    base: 'mock',
+    overrides: { withTiming: (value: number, config: unknown) => mockWithTiming(value, config) },
+    sharedValue: 'setter'
+  })
+);
 
 jest.mock('lucide-react-native', () => {
   const React = jest.requireActual<typeof import('react')>('react');
@@ -314,12 +308,11 @@ describe('ExpandablePanel', () => {
     }
   );
 
-  it('announces the expanded state of nested disclosure buttons', async () => {
+  it('announces the expanded state of disclosure menu buttons', async () => {
     function Menu() {
       const [expanded, setExpanded] = useState(false);
       return (
         <MenuButton
-          nested
           icon={ChevronDown}
           label="等级详情"
           value="LV 2"

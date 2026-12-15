@@ -3,9 +3,10 @@ import { sha256Hex } from '@/domain/network/sha256';
 import { yaohuoProfileName } from '@/domain/forum/userNavigation';
 import {
   absoluteUrl,
-  createClosestElementLookup,
+  closestInPage,
   elementText,
   forumNodeText,
+  hasHtmlClass,
   parseHtml,
   sortTopicsByCreatedAt,
   textExcerptFromPlainText
@@ -26,10 +27,6 @@ import {
   yaohuoTrailingTimeText,
   yaohuoProfileLevelLabel
 } from './normalization';
-
-function closestInPage(root: ReturnType<typeof parseHtml>, selector: string) {
-  return createClosestElementLookup(root.parentNode ? selector : root.querySelectorAll(selector));
-}
 
 export function parseYaohuoProfileFields(
   root: ReturnType<typeof parseHtml>,
@@ -162,13 +159,6 @@ export function parseYaohuoUserRepliesDocument(
       viewLinks.set(parent, viewLinks.has(parent) ? null : link);
     }
   }
-  const matches = (selector: string) => {
-    const nodes = new Set(modern ? root.querySelectorAll(selector) : []);
-    return (child: typeof root) => nodes.has(child);
-  };
-  const isMeta = matches('.reply-meta');
-  const isHeader = matches('.reply-item-header');
-  const isBody = matches('.reply-content, .retext');
   let candidateCount = 0;
   const replies: UserReplyActivity[] = [];
   const namedAuthor = `(?:${escapedAuthor}|${escapedId})(?=\\s|\\(|#|$)\\s*(?:\\(${escapedId}\\)\\s*)?`;
@@ -180,7 +170,7 @@ export function parseYaohuoUserRepliesDocument(
   let authorUrl: string | undefined;
   for (const [index, row] of rows.entries()) {
     const children = modern ? row.children : undefined;
-    const meta = children?.find(isMeta);
+    const meta = children?.find((child) => hasHtmlClass(child, 'reply-meta'));
     const viewLink = viewLinks.get(meta ?? row);
     if (!viewLink) continue;
     candidateCount++;
@@ -195,14 +185,18 @@ export function parseYaohuoUserRepliesDocument(
     let floorNumber: number;
     let contentText: string;
     if (children) {
-      const header = elementText(children.find(isHeader));
+      const header = elementText(children.find((child) => hasHtmlClass(child, 'reply-item-header')));
       const explicitUid = header.match(/\((\d+)\)/)?.[1];
       if (explicitUid && explicitUid !== id) continue;
       const authorMatch = header.match(authorPrefix);
       if (!authorMatch) continue;
       floorNumber = Number(header.slice(authorMatch[0].length).match(/^#\s*(\d+)\b/)?.[1]);
-      contentText = elementText(children.find(isBody));
-      dateText = elementText(meta?.querySelector('.reply-date')) || yaohuoTrailingTimeText(textWithoutLink());
+      contentText = elementText(
+        children.find((child) => hasHtmlClass(child, 'reply-content') || hasHtmlClass(child, 'retext'))
+      );
+      dateText =
+        elementText(meta?.getElementsByTagName('*').find((child) => hasHtmlClass(child, 'reply-date'))) ||
+        yaohuoTrailingTimeText(textWithoutLink());
     } else {
       const text = textWithoutLink();
       dateText = yaohuoTrailingTimeText(text);

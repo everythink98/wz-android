@@ -1,17 +1,12 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, writeFileSync } from 'node:fs';
+
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
+import { temporaryDirectory } from './temporaryDirectory';
+import { expectExcludes, expectIncludes } from '../unit/checks';
 
 const rootDir = path.resolve(__dirname, '../..');
-const temporaryDirectories: string[] = [];
-
-afterEach(() => {
-  for (const directory of temporaryDirectories.splice(0)) {
-    rmSync(directory, { force: true, recursive: true });
-  }
-});
 
 const FORBIDDEN_TRACKED_PATTERNS: readonly { name: string; pattern: RegExp }[] = [
   { name: 'keystore', pattern: /\.(?:keystore|jks)$/iu },
@@ -105,8 +100,7 @@ describe('repository git hygiene and secret-artifact boundaries', () => {
   });
 
   it('catches tracked Chinese database files under default git core.quotepath while keeping .gitignore isolation intact', () => {
-    const fixtureRoot = mkdtempSync(path.join(tmpdir(), 'wz-repo-hygiene-cjk-'));
-    temporaryDirectories.push(fixtureRoot);
+    const fixtureRoot = temporaryDirectory('wz-repo-hygiene-cjk-');
     mkdirSync(path.join(fixtureRoot, 'src'), { recursive: true });
     writeFileSync(path.join(fixtureRoot, '.gitignore'), '*.sqlite\n本地日志.log\n');
     writeFileSync(path.join(fixtureRoot, 'src', '正常模块.ts'), 'export const ok = true;\n');
@@ -123,10 +117,8 @@ describe('repository git hygiene and secret-artifact boundaries', () => {
     });
 
     const trackedFiles = listTrackedFiles(fixtureRoot);
-    expect(trackedFiles).toContain('阅读记录.db');
-    expect(trackedFiles).toContain('src/正常模块.ts');
-    expect(trackedFiles).not.toContain('本地缓存.sqlite');
-    expect(trackedFiles).not.toContain('本地日志.log');
+    expectIncludes(trackedFiles, '阅读记录.db', 'src/正常模块.ts');
+    expectExcludes(trackedFiles, '本地缓存.sqlite', '本地日志.log');
     expect(findForbiddenTrackedFiles(trackedFiles)).toEqual(['阅读记录.db (sqlite-database)']);
     expect(listContradictedTrackedFiles(fixtureRoot)).toEqual([]);
     expect(listIgnoredPaths(fixtureRoot, ['本地缓存.sqlite', '本地日志.log', '阅读记录.db'])).toEqual(

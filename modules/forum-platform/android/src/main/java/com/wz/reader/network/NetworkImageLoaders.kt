@@ -1,7 +1,6 @@
 package com.wz.reader
 
 import android.content.Context
-import android.os.Handler
 import android.os.Looper
 import com.bumptech.glide.Glide
 import com.bumptech.glide.Priority
@@ -295,7 +294,7 @@ internal fun installNetworkImageLoaders(context: Context, frescoCallFactory: Cal
   FrescoModule.setNetworkFetcherFactory(frescoCallFactory, imageCancellationExecutor)
   awaitImageLoaderInstallation(
     Looper.myLooper() == Looper.getMainLooper(),
-    postToMainThread = { action -> Handler(Looper.getMainLooper()).post(action) },
+    postToMainThread = { action -> mainLooperHandler.post(action) },
     publish = { installExpoImageClient(context, imageCallFactory) }
   )
 }

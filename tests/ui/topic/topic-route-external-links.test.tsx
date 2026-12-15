@@ -1,3 +1,4 @@
+import { casePairs } from '../../helpers/casePairs';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import type { ComponentProps, ReactNode } from 'react';
 import { NavigationContainer } from '@react-navigation/native';
@@ -22,8 +23,7 @@ import { useTopicSessionController } from '@/features/topic/useTopicSessionContr
 import type { TopicScreen } from '@/features/topic/TopicScreen';
 import { ForumSessionEpochProvider } from '@/platform/media/mediaSessionEpoch';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
-import { createSiteSessionStates } from '@/domain/session/siteSessionState';
-import { projectTestAccountSessions } from '../../helpers/accountSessions';
+import { projectTestAccountSessions, createSiteSessionStates } from '../../helpers/accountSessions';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import { LinuxDoPacketCover } from '@/ui/content/LinuxDoPacketCover';
 import { ImagePreviewModal } from '@/ui/media/ImagePreviewModal';
@@ -31,6 +31,9 @@ import { saveImageUriToLibrary } from '@/platform/media/imageSave';
 import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { createTheme } from '@/ui/theme/tokens';
 import { act, fireEvent, render, waitFor } from '../render';
+import { actRejectAndWait } from '../../helpers/actAndWait';
+import { expectNoCalls } from '../checks';
+import { createTestTopic } from '../../helpers/topicFixtures';
 
 const mockTopicScreen = jest.fn<(_props: ComponentProps<typeof TopicScreen>) => ReactNode>(() => null);
 let mockFocused = true;
@@ -53,20 +56,12 @@ jest.mock('@/ui/media/ImagePreviewModal', () => ({ ImagePreviewModal: jest.fn(()
 jest.mock('@/platform/media/imageSave', () => ({ saveImageUriToLibrary: jest.fn(async () => undefined) }));
 jest.mock('expo-media-library', () => ({ requestPermissionsAsync: jest.fn(), saveToLibraryAsync: jest.fn() }));
 jest.mock('@shopify/flash-list', () => ({ useRecyclingState: (initialValue: unknown) => [initialValue, jest.fn()] }));
-jest.mock('expo-video', () => ({
-  VideoView: () => null,
-  useVideoPlayer: () => ({ pause: jest.fn(), play: jest.fn(), playing: false })
-}));
 
-const topic: Topic = {
-  source: 'nodeseek',
-  id: '42',
+const topic: Topic = createTestTopic('nodeseek', '42', {
   title: 'External link topic',
-  author: 'alice',
-  url: 'https://www.nodeseek.com/post-42-1',
   createdAt: '2026-08-20T00:00:00.000Z',
   replyCount: 0
-};
+});
 
 const detail: TopicDetail = {
   ...topic,
@@ -291,23 +286,19 @@ describe('Topic Route external links', () => {
     const { view, onUrl } = await renderWarmTopic(opening, ({ html }) => (
       <RenderHTML contentWidth={360} source={{ html: opening.contentHtml }} renderersProps={html.htmlRenderersProps} />
     ));
-    try {
-      await fireEvent.press(view.getByText(linkTitle));
-      const before = navigationRef.getRootState()?.routes[0]?.params;
-      expect(before).toMatchObject({ location: { kind: 'reply', target: { floor: 3 } }, locationRequestId: 1 });
-      await act(async () => {
-        onUrl({ url: 'https://linux.do/t/176543' });
-        expect(navigationRef.getCurrentRoute()?.params).toMatchObject({ topic: { id: '176543' } });
-        await fireEvent.press(view.getByText(linkTitle, { includeHiddenElements: true }));
-      });
-      expect(navigationRef.getRootState()?.routes[0]?.params).toEqual(before);
+    await fireEvent.press(view.getByText(linkTitle));
+    const before = navigationRef.getRootState()?.routes[0]?.params;
+    expect(before).toMatchObject({ location: { kind: 'reply', target: { floor: 3 } }, locationRequestId: 1 });
+    await act(async () => {
+      onUrl({ url: 'https://linux.do/t/176543' });
+      expect(navigationRef.getCurrentRoute()?.params).toMatchObject({ topic: { id: '176543' } });
+      await fireEvent.press(view.getByText(linkTitle, { includeHiddenElements: true }));
+    });
+    expect(navigationRef.getRootState()?.routes[0]?.params).toEqual(before);
 
-      await act(() => navigationRef.goBack());
-      await fireEvent.press(view.getByText(linkTitle));
-      expect(navigationRef.getCurrentRoute()?.params).toMatchObject({ locationRequestId: 2 });
-    } finally {
-      await view.unmount();
-    }
+    await act(() => navigationRef.goBack());
+    await fireEvent.press(view.getByText(linkTitle));
+    expect(navigationRef.getCurrentRoute()?.params).toMatchObject({ locationRequestId: 2 });
   });
 
   it.each(['分享链接', '复制链接'] as const)(
@@ -322,32 +313,27 @@ describe('Topic Route external links', () => {
           <Text>打开分享</Text>
         </Pressable>
       ));
-      try {
-        await fireEvent.press(view.getByRole('button', { name: '打开分享' }));
-        expect(view.getByRole('button', { name: label })).toBeTruthy();
-        await act(async () => {
-          onUrl({ url: 'https://linux.do/t/176543' });
-          expect(navigationRef.getCurrentRoute()?.params).toMatchObject({ topic: { id: '176543' } });
-          await fireEvent.press(view.getByRole('button', { name: label, includeHiddenElements: true }));
-        });
-        expect(share).not.toHaveBeenCalled();
-        expect(copy).not.toHaveBeenCalled();
-        expect(view.queryByText('链接已复制', { includeHiddenElements: true })).toBeNull();
+      await fireEvent.press(view.getByRole('button', { name: '打开分享' }));
+      expect(view.getByRole('button', { name: label })).toBeTruthy();
+      await act(async () => {
+        onUrl({ url: 'https://linux.do/t/176543' });
+        expect(navigationRef.getCurrentRoute()?.params).toMatchObject({ topic: { id: '176543' } });
+        await fireEvent.press(view.getByRole('button', { name: label, includeHiddenElements: true }));
+      });
+      expectNoCalls({ share, copy });
+      expect(view.queryByText('链接已复制', { includeHiddenElements: true })).toBeNull();
 
-        await act(() => navigationRef.goBack());
-        await fireEvent.press(view.getByRole('button', { name: '打开分享' }));
-        await fireEvent.press(view.getByRole('button', { name: label }));
-        if (label === '分享链接') {
-          expect(share.mock.calls).toEqual([
-            [{ title: detail.title, message: `${detail.title}\n${detail.url}`, url: detail.url }]
-          ]);
-          expect(copy).not.toHaveBeenCalled();
-        } else {
-          expect(copy.mock.calls).toEqual([[detail.url]]);
-          expect(share).not.toHaveBeenCalled();
-        }
-      } finally {
-        await view.unmount();
+      await act(() => navigationRef.goBack());
+      await fireEvent.press(view.getByRole('button', { name: '打开分享' }));
+      await fireEvent.press(view.getByRole('button', { name: label }));
+      if (label === '分享链接') {
+        expect(share.mock.calls).toEqual([
+          [{ title: detail.title, message: `${detail.title}\n${detail.url}`, url: detail.url }]
+        ]);
+        expect(copy).not.toHaveBeenCalled();
+      } else {
+        expect(copy.mock.calls).toEqual([[detail.url]]);
+        expect(share).not.toHaveBeenCalled();
       }
     }
   );
@@ -740,10 +726,7 @@ describe('Topic Route sharing', () => {
     const subscription = subscribe.mock.results.at(-1);
     if (subscription?.type !== 'return') throw new Error('Missing failed chooser subscription');
     const remove = jest.spyOn(subscription.value, 'remove');
-    await act(async () => {
-      pending.reject(new Error('share unavailable'));
-      await pending.promise.catch(() => undefined);
-    });
+    await actRejectAndWait(pending, () => pending.promise.catch(() => undefined), new Error('share unavailable'));
     expect(remove).toHaveBeenCalledTimes(1);
     expect(copy).toHaveBeenCalledWith(detail.url);
     expect(notify).toHaveBeenCalledWith('链接已复制');
@@ -768,13 +751,9 @@ describe('Topic Route sharing', () => {
 
     await view.unmount();
     expect(remove).toHaveBeenCalledTimes(1);
-    await act(async () => {
-      pending.reject(new Error('late chooser failure'));
-      await pending.promise.catch(() => undefined);
-    });
+    await actRejectAndWait(pending, () => pending.promise.catch(() => undefined), new Error('late chooser failure'));
     expect(remove).toHaveBeenCalledTimes(1);
-    expect(copy).not.toHaveBeenCalled();
-    expect(notify).not.toHaveBeenCalled();
+    expectNoCalls({ copy, notify });
   });
 
   it('opens sharing choices, copies and shares the current link, and returns from or closes the image preview', async () => {
@@ -788,8 +767,7 @@ describe('Topic Route sharing', () => {
     await act(() => latestScreen().chrome.share!());
     expect(view.getByRole('header', { name: '分享帖子' })).toBeTruthy();
     expect(view.queryByRole('header', { name: '正文长图' })).toBeNull();
-    expect(share).not.toHaveBeenCalled();
-    expect(copy).not.toHaveBeenCalled();
+    expectNoCalls({ share, copy });
 
     await fireEvent.press(view.getByRole('button', { name: '复制链接' }));
     expect(copy).toHaveBeenCalledWith(detail.url);
@@ -892,40 +870,34 @@ describe('Topic Route sharing', () => {
     expect(view.queryByText('刷新后的正文')).toBeNull();
   });
 
-  it.each([
-    ['choices', 'focus'],
-    ['image', 'focus'],
-    ['choices', 'session'],
-    ['image', 'session'],
-    ['choices', 'topic'],
-    ['image', 'topic'],
-    ['choices', 'source'],
-    ['image', 'source']
-  ])('dismisses %s after %s changes and never restores the old share surface', async (surface, change) => {
-    const { element, runtime } = setup(detail);
-    const view = await render(element());
-    await act(() => latestScreen().chrome.share!());
-    if (surface === 'image') await fireEvent.press(view.getByRole('button', { name: '生成长图' }));
-    const title = surface === 'image' ? '正文长图' : '分享帖子';
-    expect(view.getByRole('header', { name: title })).toBeTruthy();
+  it.each(casePairs(['choices', 'image'], ['focus', 'session', 'topic', 'source'], 'second'))(
+    'dismisses %s after %s changes and never restores the old share surface',
+    async (surface, change) => {
+      const { element, runtime } = setup(detail);
+      const view = await render(element());
+      await act(() => latestScreen().chrome.share!());
+      if (surface === 'image') await fireEvent.press(view.getByRole('button', { name: '生成长图' }));
+      const title = surface === 'image' ? '正文长图' : '分享帖子';
+      expect(view.getByRole('header', { name: title })).toBeTruthy();
 
-    mockFocused = change !== 'focus';
-    const nextTopic =
-      change === 'topic'
-        ? { ...topic, id: 'another-topic' }
-        : change === 'source'
-          ? { ...topic, source: 'v2ex' as const, url: 'https://www.v2ex.com/t/42' }
-          : topic;
-    const epochs = change === 'session' ? { ...initialForumSessionEpochs, nodeseek: 1 } : initialForumSessionEpochs;
-    await view.rerender(element(runtime, nextTopic, epochs));
-    expect(view.queryByRole('header', { name: title, includeHiddenElements: true })).toBeNull();
+      mockFocused = change !== 'focus';
+      const nextTopic =
+        change === 'topic'
+          ? { ...topic, id: 'another-topic' }
+          : change === 'source'
+            ? { ...topic, source: 'v2ex' as const, url: 'https://www.v2ex.com/t/42' }
+            : topic;
+      const epochs = change === 'session' ? { ...initialForumSessionEpochs, nodeseek: 1 } : initialForumSessionEpochs;
+      await view.rerender(element(runtime, nextTopic, epochs));
+      expect(view.queryByRole('header', { name: title, includeHiddenElements: true })).toBeNull();
 
-    mockFocused = true;
-    await view.rerender(element());
-    expect(view.queryByRole('header', { name: '分享帖子', includeHiddenElements: true })).toBeNull();
-    expect(view.queryByRole('header', { name: '正文长图', includeHiddenElements: true })).toBeNull();
-    expect(latestScreen().bodyMediaPaused).toBe(false);
-  });
+      mockFocused = true;
+      await view.rerender(element());
+      expect(view.queryByRole('header', { name: '分享帖子', includeHiddenElements: true })).toBeNull();
+      expect(view.queryByRole('header', { name: '正文长图', includeHiddenElements: true })).toBeNull();
+      expect(latestScreen().bodyMediaPaused).toBe(false);
+    }
+  );
 
   it.each(['choices', 'image'])(
     'retains %s across an app background transition while the route stays focused',

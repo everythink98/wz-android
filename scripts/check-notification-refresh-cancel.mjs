@@ -1,9 +1,7 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { setTimeout } from 'node:timers/promises';
-import { captureDeviceScreenshot } from './device-screenshot.mjs';
-
 import { androidGestureCommands, prepareDeviceEvidence } from './agent-device-runtime.mjs';
+import { captureRefreshIndicatorBlue, sendMotionEvents } from './feed-gesture-helpers.mjs';
 
 // Light theme, aggregate notification list at the top. Does not open messages or mark them read.
 const serial = process.env.ANDROID_SERIAL;
@@ -23,18 +21,7 @@ const nodes = snapshot();
 const list = nodes.find((node) => /^notification-outcome-(data|empty|partial)-all$/.test(node.identifier || ''))?.rect;
 assert(list?.x === 0 && list.height > 0, 'Start on a full, settled notification list.');
 
-function capture(name) {
-  const { width, height, data } = captureDeviceScreenshot(serial, evidence, name);
-  let blue = 0;
-  // Error notices can move the list and its native refresh indicator below the header.
-  for (let y = list.y; y < Math.min(height, list.y + list.height * 0.3); y++) {
-    for (let x = Math.round(width * 0.44); x < width * 0.56; x++) {
-      const i = (y * width + x) * 4;
-      if (data[i + 2] > 160 && data[i + 2] - data[i] > 35 && data[i + 2] - data[i + 1] > 15) blue++;
-    }
-  }
-  return { width, height, blue };
-}
+const capture = (name) => captureRefreshIndicatorBlue(serial, evidence, name, list);
 
 const baseline = capture('before');
 const x = Math.round(baseline.width * 0.51);
@@ -42,17 +29,16 @@ const y = Math.round(baseline.height * 0.4);
 const end = Math.round(baseline.height * 0.78);
 assert(y > list.y && end < list.y + list.height, 'The existing pull trajectory must stay inside the list.');
 try {
-  execFileSync('adb', [
-    '-s',
-    serial,
-    'shell',
-    `input motionevent DOWN ${x} ${y}; input motionevent MOVE ${x} ${y + 200}; input motionevent MOVE ${x} ${end}`
+  sendMotionEvents(serial, [
+    ['DOWN', x, y],
+    ['MOVE', x, y + 200],
+    ['MOVE', x, end]
   ]);
   await setTimeout(500);
   const pulling = capture('pulling');
   assert(pulling.blue > baseline.blue + 80, 'Must visibly pull out the refresh indicator before cancelling.');
 } finally {
-  execFileSync('adb', ['-s', serial, 'shell', `input motionevent CANCEL ${x} ${end}`]);
+  sendMotionEvents(serial, [['CANCEL', x, end]]);
 }
 await setTimeout(1000);
 const cancelled = capture('cancelled');

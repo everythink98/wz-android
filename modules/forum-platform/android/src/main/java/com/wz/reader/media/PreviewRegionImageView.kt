@@ -9,8 +9,6 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.media.ExifInterface
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.system.Os
 import android.system.OsConstants
@@ -33,33 +31,20 @@ import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 
-internal data class NormalizedViewport(
-  val x: Double,
-  val y: Double,
-  val width: Double,
-  val height: Double,
-)
-
+internal data class NormalizedViewport(val x: Double, val y: Double, val width: Double, val height: Double)
 internal data class PixelPoint(val x: Double, val y: Double)
-
 internal data class PixelRect(val left: Int, val top: Int, val right: Int, val bottom: Int) {
   val width: Int get() = right - left
   val height: Int get() = bottom - top
 }
-
 internal data class PixelSize(val width: Int, val height: Int)
 
 private const val EVENT_SOURCE_SIZE = "topSourceSize"
 
-private class SourceSizeEvent(
-  surfaceId: Int,
-  viewTag: Int,
-  private val size: PixelSize,
-) : Event<SourceSizeEvent>(surfaceId, viewTag) {
+private class SourceSizeEvent(surfaceId: Int, viewTag: Int, private val size: PixelSize) :
+  Event<SourceSizeEvent>(surfaceId, viewTag) {
   override fun getEventName(): String = EVENT_SOURCE_SIZE
-
   override fun canCoalesce(): Boolean = false
-
   override fun getEventData() = Arguments.createMap().apply {
     putInt("width", size.width)
     putInt("height", size.height)
@@ -72,23 +57,20 @@ internal object PreviewRegionMath {
     val y = unit(viewport.y)
     val right = unit(x + positive(viewport.width, 1.0))
     val bottom = unit(y + positive(viewport.height, 1.0))
-    if (right <= x || bottom <= y) {
-      return NormalizedViewport(0.0, 0.0, 1.0, 1.0)
-    }
+    if (right <= x || bottom <= y) return NormalizedViewport(0.0, 0.0, 1.0, 1.0)
     return NormalizedViewport(x, y, right - x, bottom - y)
   }
 
-  fun encodedPoint(u: Double, v: Double, orientation: Int): PixelPoint =
-    when (validOrientation(orientation)) {
-      2 -> PixelPoint(1.0 - u, v)
-      3 -> PixelPoint(1.0 - u, 1.0 - v)
-      4 -> PixelPoint(u, 1.0 - v)
-      5 -> PixelPoint(v, u)
-      6 -> PixelPoint(v, 1.0 - u)
-      7 -> PixelPoint(1.0 - v, 1.0 - u)
-      8 -> PixelPoint(1.0 - v, u)
-      else -> PixelPoint(u, v)
-    }
+  fun encodedPoint(u: Double, v: Double, orientation: Int): PixelPoint = when (validOrientation(orientation)) {
+    2 -> PixelPoint(1.0 - u, v)
+    3 -> PixelPoint(1.0 - u, 1.0 - v)
+    4 -> PixelPoint(u, 1.0 - v)
+    5 -> PixelPoint(v, u)
+    6 -> PixelPoint(v, 1.0 - u)
+    7 -> PixelPoint(1.0 - v, 1.0 - u)
+    8 -> PixelPoint(1.0 - v, u)
+    else -> PixelPoint(u, v)
+  }
 
   fun uprightPoint(
     encodedX: Double,
@@ -99,17 +81,16 @@ internal object PreviewRegionMath {
   ): PixelPoint {
     val x = encodedX / sourceWidth
     val y = encodedY / sourceHeight
-    val normalized =
-      when (validOrientation(orientation)) {
-        2 -> PixelPoint(1.0 - x, y)
-        3 -> PixelPoint(1.0 - x, 1.0 - y)
-        4 -> PixelPoint(x, 1.0 - y)
-        5 -> PixelPoint(y, x)
-        6 -> PixelPoint(1.0 - y, x)
-        7 -> PixelPoint(1.0 - y, 1.0 - x)
-        8 -> PixelPoint(y, 1.0 - x)
-        else -> PixelPoint(x, y)
-      }
+    val normalized = when (validOrientation(orientation)) {
+      2 -> PixelPoint(1.0 - x, y)
+      3 -> PixelPoint(1.0 - x, 1.0 - y)
+      4 -> PixelPoint(x, 1.0 - y)
+      5 -> PixelPoint(y, x)
+      6 -> PixelPoint(1.0 - y, x)
+      7 -> PixelPoint(1.0 - y, 1.0 - x)
+      8 -> PixelPoint(y, 1.0 - x)
+      else -> PixelPoint(x, y)
+    }
     val size = uprightSize(sourceWidth, sourceHeight, orientation)
     return PixelPoint(normalized.x * size.width, normalized.y * size.height)
   }
@@ -123,45 +104,28 @@ internal object PreviewRegionMath {
     val viewport = normalize(rawViewport)
     val right = viewport.x + viewport.width
     val bottom = viewport.y + viewport.height
-    val points =
-      arrayOf(
-        encodedPoint(viewport.x, viewport.y, orientation),
-        encodedPoint(right, viewport.y, orientation),
-        encodedPoint(viewport.x, bottom, orientation),
-        encodedPoint(right, bottom, orientation),
-      )
-    val left =
-      floor(points.minOf { it.x } * sourceWidth + EDGE_EPSILON).toInt().coerceIn(0, sourceWidth - 1)
-    val top =
-      floor(points.minOf { it.y } * sourceHeight + EDGE_EPSILON).toInt().coerceIn(0, sourceHeight - 1)
-    val encodedRight =
-      ceil(points.maxOf { it.x } * sourceWidth - EDGE_EPSILON).toInt().coerceIn(left + 1, sourceWidth)
-    val encodedBottom =
-      ceil(points.maxOf { it.y } * sourceHeight - EDGE_EPSILON).toInt().coerceIn(top + 1, sourceHeight)
+    val p0 = encodedPoint(viewport.x, viewport.y, orientation)
+    val p1 = encodedPoint(right, viewport.y, orientation)
+    val p2 = encodedPoint(viewport.x, bottom, orientation)
+    val p3 = encodedPoint(right, bottom, orientation)
+    val minX = min(min(p0.x, p1.x), min(p2.x, p3.x))
+    val maxX = max(max(p0.x, p1.x), max(p2.x, p3.x))
+    val minY = min(min(p0.y, p1.y), min(p2.y, p3.y))
+    val maxY = max(max(p0.y, p1.y), max(p2.y, p3.y))
+    val left = floor(minX * sourceWidth + EDGE_EPSILON).toInt().coerceIn(0, sourceWidth - 1)
+    val top = floor(minY * sourceHeight + EDGE_EPSILON).toInt().coerceIn(0, sourceHeight - 1)
+    val encodedRight = ceil(maxX * sourceWidth - EDGE_EPSILON).toInt().coerceIn(left + 1, sourceWidth)
+    val encodedBottom = ceil(maxY * sourceHeight - EDGE_EPSILON).toInt().coerceIn(top + 1, sourceHeight)
     return PixelRect(left, top, encodedRight, encodedBottom)
   }
 
   fun expand(rect: PixelRect, sourceWidth: Int, sourceHeight: Int): PixelRect =
-    PixelRect(
-      max(0, rect.left - 1),
-      max(0, rect.top - 1),
-      min(sourceWidth, rect.right + 1),
-      min(sourceHeight, rect.bottom + 1),
-    )
+    PixelRect(max(0, rect.left - 1), max(0, rect.top - 1), min(sourceWidth, rect.right + 1), min(sourceHeight, rect.bottom + 1))
 
   fun uprightSize(sourceWidth: Int, sourceHeight: Int, orientation: Int): PixelSize =
-    if (validOrientation(orientation) in 5..8) {
-      PixelSize(sourceHeight, sourceWidth)
-    } else {
-      PixelSize(sourceWidth, sourceHeight)
-    }
+    if (validOrientation(orientation) in 5..8) PixelSize(sourceHeight, sourceWidth) else PixelSize(sourceWidth, sourceHeight)
 
-  fun sampleSize(
-    region: PixelRect,
-    orientation: Int,
-    targetWidth: Double,
-    targetHeight: Double,
-  ): Int {
+  fun sampleSize(region: PixelRect, orientation: Int, targetWidth: Double, targetHeight: Double): Int {
     if (targetWidth <= 0.0 || targetHeight <= 0.0) return 1
     val swapped = validOrientation(orientation) in 5..8
     val regionWidth = if (swapped) region.height else region.width
@@ -169,22 +133,16 @@ internal object PreviewRegionMath {
     var sample = 1
     while (sample <= (1 shl 29)) {
       val next = sample * 2
-      if (regionWidth / next.toDouble() < targetWidth || regionHeight / next.toDouble() < targetHeight) {
-        break
-      }
+      if (regionWidth / next.toDouble() < targetWidth || regionHeight / next.toDouble() < targetHeight) break
       sample = next
     }
     return sample
   }
 
   fun validOrientation(orientation: Int): Int = if (orientation in 1..8) orientation else 1
-
   private const val EDGE_EPSILON = 0.000_000_1
-
   private fun unit(value: Double): Double = if (value.isFinite()) value.coerceIn(0.0, 1.0) else 0.0
-
-  private fun positive(value: Double, fallback: Double): Double =
-    if (value.isFinite() && value > 0.0) value else fallback
+  private fun positive(value: Double, fallback: Double): Double = if (value.isFinite() && value > 0.0) value else fallback
 }
 
 internal class PreviewRegionGeneration {
@@ -220,8 +178,6 @@ private data class DecodedRegion(
 )
 
 class PreviewRegionImageView(private val reactContext: ThemedReactContext) : View(reactContext) {
-  private data class DisplayedRegion(val bitmap: Bitmap, val matrix: Matrix?)
-
   private class OpenedDecoder(val descriptor: ParcelFileDescriptor) {
     private val file = Os.fstat(descriptor.fileDescriptor)
     val orientation = readOrientation(descriptor.fileDescriptor)
@@ -271,18 +227,21 @@ class PreviewRegionImageView(private val reactContext: ThemedReactContext) : Vie
 
   private val generation = PreviewRegionGeneration()
   private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.FILTER_BITMAP_FLAG)
-  private var displayedRegion: DisplayedRegion? = null
+  private val drawMatrix = Matrix()
+  private val srcPoly = FloatArray(6)
+  private val dstPoly = FloatArray(6)
+  private var displayedBitmap: Bitmap? = null
+  private var hasDrawMatrix = false
   private var decodePosted = false
   private var fileSource: RegionSource? = null
   private var reportedSize: PixelSize? = null
   private var scale = 1.0
   private var suspended = false
   private var viewport = NormalizedViewport(0.0, 0.0, 1.0, 1.0)
-  private val decodeRunnable =
-    Runnable {
-      decodePosted = false
-      startDecode()
-    }
+  private val decodeRunnable = Runnable {
+    decodePosted = false
+    startDecode()
+  }
 
   init {
     setWillNotDraw(false)
@@ -342,50 +301,27 @@ class PreviewRegionImageView(private val reactContext: ThemedReactContext) : Vie
 
   override fun onDraw(canvas: Canvas) {
     super.onDraw(canvas)
-    val region = displayedRegion ?: return
-    val matrix = region.matrix ?: return
-    canvas.drawBitmap(region.bitmap, matrix, paint)
+    val bitmap = displayedBitmap ?: return
+    if (hasDrawMatrix) canvas.drawBitmap(bitmap, drawMatrix, paint)
   }
 
-  private fun drawMatrixFor(region: DecodedRegion): Matrix? {
+  private fun updateDrawMatrix(region: DecodedRegion): Boolean {
     val rect = region.encodedRect
-    val source =
-      floatArrayOf(
-        0f,
-        0f,
-        region.bitmap.width.toFloat(),
-        0f,
-        0f,
-        region.bitmap.height.toFloat(),
-      )
-    val topLeft = uprightDestination(rect.left, rect.top, region)
-    val topRight = uprightDestination(rect.right, rect.top, region)
-    val bottomLeft = uprightDestination(rect.left, rect.bottom, region)
-    val destination =
-      floatArrayOf(
-        topLeft.x.toFloat(),
-        topLeft.y.toFloat(),
-        topRight.x.toFloat(),
-        topRight.y.toFloat(),
-        bottomLeft.x.toFloat(),
-        bottomLeft.y.toFloat(),
-      )
-    return Matrix().takeIf { it.setPolyToPoly(source, 0, destination, 0, 3) }
+    srcPoly[0] = 0f; srcPoly[1] = 0f
+    srcPoly[2] = region.bitmap.width.toFloat(); srcPoly[3] = 0f
+    srcPoly[4] = 0f; srcPoly[5] = region.bitmap.height.toFloat()
+    writeUprightDestination(0, rect.left, rect.top, region)
+    writeUprightDestination(2, rect.right, rect.top, region)
+    writeUprightDestination(4, rect.left, rect.bottom, region)
+    return drawMatrix.setPolyToPoly(srcPoly, 0, dstPoly, 0, 3)
   }
 
-  private fun uprightDestination(x: Int, y: Int, region: DecodedRegion): PixelPoint {
-    val point =
-      PreviewRegionMath.uprightPoint(
-        x.toDouble(),
-        y.toDouble(),
-        region.sourceWidth,
-        region.sourceHeight,
-        region.orientation,
-      )
-    return PixelPoint(
-      point.x * width / region.uprightSize.width,
-      point.y * height / region.uprightSize.height,
+  private fun writeUprightDestination(offset: Int, x: Int, y: Int, region: DecodedRegion) {
+    val point = PreviewRegionMath.uprightPoint(
+      x.toDouble(), y.toDouble(), region.sourceWidth, region.sourceHeight, region.orientation
     )
+    dstPoly[offset] = (point.x * width / region.uprightSize.width).toFloat()
+    dstPoly[offset + 1] = (point.y * height / region.uprightSize.height).toFloat()
   }
 
   private fun requestDecode(clear: Boolean) {
@@ -401,15 +337,7 @@ class PreviewRegionImageView(private val reactContext: ThemedReactContext) : Vie
     if (!isAttachedToWindow || suspended || width <= 0 || height <= 0) return
     val ticket = generation.current()
     val metrics = resources.displayMetrics
-    val request =
-      DecodeRequest(
-        viewport,
-        scale,
-        width,
-        height,
-        metrics.widthPixels,
-        metrics.heightPixels,
-      )
+    val request = DecodeRequest(viewport, scale, width, height, metrics.widthPixels, metrics.heightPixels)
     decoderExecutor.execute {
       generation.runIfCurrent(ticket) {
         val result = decode(source, request)
@@ -417,30 +345,30 @@ class PreviewRegionImageView(private val reactContext: ThemedReactContext) : Vie
           result?.bitmap?.recycle()
           return@runIfCurrent
         }
-        val posted =
-          mainHandler.post {
-            if (!generation.owns(ticket) || !isAttachedToWindow || suspended) {
-              result?.bitmap?.recycle()
-              return@post
-            }
-            replaceDecodedRegion(result)
-            result?.uprightSize?.let { size ->
-              if (reportedSize != size) {
-                reportedSize = size
-                emitSourceSize(size)
-              }
+        val posted = mainLooperHandler.post {
+          if (!generation.owns(ticket) || !isAttachedToWindow || suspended) {
+            result?.bitmap?.recycle()
+            return@post
+          }
+          replaceDecodedRegion(result)
+          result?.uprightSize?.let { size ->
+            if (reportedSize != size) {
+              reportedSize = size
+              emitSourceSize(size)
             }
           }
+        }
         if (!posted) result?.bitmap?.recycle()
       }
     }
   }
 
   private fun replaceDecodedRegion(next: DecodedRegion?) {
-    val previous = displayedRegion
+    val previous = displayedBitmap
     if (previous == null && next == null) return
-    displayedRegion = next?.let { DisplayedRegion(it.bitmap, drawMatrixFor(it)) }
-    if (previous?.bitmap !== next?.bitmap) previous?.bitmap?.recycle()
+    displayedBitmap = next?.bitmap
+    hasDrawMatrix = next != null && updateDrawMatrix(next)
+    if (previous !== next?.bitmap) previous?.recycle()
     invalidate()
   }
 
@@ -451,85 +379,73 @@ class PreviewRegionImageView(private val reactContext: ThemedReactContext) : Vie
   }
 
   companion object {
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val decoderExecutor =
-      Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "WzPreviewRegionDecoder").apply { isDaemon = true }
-      }
+    private val decoderExecutor = Executors.newSingleThreadExecutor { runnable ->
+      Thread(runnable, "WzPreviewRegionDecoder").apply { isDaemon = true }
+    }
+    // Single-threaded decoderExecutor owns these scratch objects exclusively.
+    private val decodeRect = Rect()
+    private val decodeOptions = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
 
-    private fun decode(source: RegionSource, request: DecodeRequest): DecodedRegion? {
-      return try {
-        val opened = source.open()
-        val orientation = opened.orientation
-        val decoder = opened.decoder
-        val sourceWidth = decoder.width
-        val sourceHeight = decoder.height
-        if (sourceWidth <= 0 || sourceHeight <= 0) {
-          source.close()
-          return null
-        }
+    private fun decode(source: RegionSource, request: DecodeRequest): DecodedRegion? = try {
+      val opened = source.open()
+      val orientation = opened.orientation
+      val decoder = opened.decoder
+      val sourceWidth = decoder.width
+      val sourceHeight = decoder.height
+      if (sourceWidth <= 0 || sourceHeight <= 0) {
+        source.close()
+        null
+      } else {
         val uprightSize = PreviewRegionMath.uprightSize(sourceWidth, sourceHeight, orientation)
-        val encodedRect =
-          PreviewRegionMath.expand(
-            PreviewRegionMath.encodedRect(sourceWidth, sourceHeight, orientation, request.viewport),
-            sourceWidth,
-            sourceHeight,
-          )
+        val encodedRect = PreviewRegionMath.expand(
+          PreviewRegionMath.encodedRect(sourceWidth, sourceHeight, orientation, request.viewport),
+          sourceWidth,
+          sourceHeight
+        )
         val swapped = orientation in 5..8
         val orientedRegionWidth = if (swapped) encodedRect.height else encodedRect.width
         val orientedRegionHeight = if (swapped) encodedRect.width else encodedRect.height
-        val targetWidth =
-          min(
-            request.maxDecodeWidth.toDouble(),
-            request.viewWidth * orientedRegionWidth.toDouble() / uprightSize.width * request.scale,
-          ).coerceAtLeast(1.0)
-        val targetHeight =
-          min(
-            request.maxDecodeHeight.toDouble(),
-            request.viewHeight * orientedRegionHeight.toDouble() / uprightSize.height * request.scale,
-          ).coerceAtLeast(1.0)
-        val options =
-          BitmapFactory.Options().apply {
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-            inSampleSize = PreviewRegionMath.sampleSize(encodedRect, orientation, targetWidth, targetHeight)
-          }
-        val bitmap =
-          decoder.decodeRegion(
-            Rect(encodedRect.left, encodedRect.top, encodedRect.right, encodedRect.bottom),
-            options,
-          ) ?: run {
-            source.close()
-            return null
-          }
-        DecodedRegion(bitmap, encodedRect, orientation, sourceWidth, sourceHeight, uprightSize)
-      } catch (_: Exception) {
-        source.close()
-        null
-      } catch (_: OutOfMemoryError) {
-        source.close()
-        null
+        val targetWidth = min(
+          request.maxDecodeWidth.toDouble(),
+          request.viewWidth * orientedRegionWidth.toDouble() / uprightSize.width * request.scale
+        ).coerceAtLeast(1.0)
+        val targetHeight = min(
+          request.maxDecodeHeight.toDouble(),
+          request.viewHeight * orientedRegionHeight.toDouble() / uprightSize.height * request.scale
+        ).coerceAtLeast(1.0)
+        decodeOptions.inSampleSize = PreviewRegionMath.sampleSize(encodedRect, orientation, targetWidth, targetHeight)
+        decodeRect.set(encodedRect.left, encodedRect.top, encodedRect.right, encodedRect.bottom)
+        val bitmap = decoder.decodeRegion(decodeRect, decodeOptions)
+        if (bitmap == null) {
+          source.close()
+          null
+        } else {
+          DecodedRegion(bitmap, encodedRect, orientation, sourceWidth, sourceHeight, uprightSize)
+        }
       }
+    } catch (_: Exception) {
+      source.close()
+      null
+    } catch (_: OutOfMemoryError) {
+      source.close()
+      null
     }
 
     private fun createDecoder(descriptor: ParcelFileDescriptor): BitmapRegionDecoder =
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        BitmapRegionDecoder.newInstance(descriptor)
-      } else {
-        createLegacyDecoder(descriptor.fileDescriptor)
-      }
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) BitmapRegionDecoder.newInstance(descriptor)
+      else createLegacyDecoder(descriptor.fileDescriptor)
 
     @Suppress("DEPRECATION")
     private fun createLegacyDecoder(descriptor: FileDescriptor): BitmapRegionDecoder =
       BitmapRegionDecoder.newInstance(descriptor, false)
 
-    private fun readOrientation(file: FileDescriptor): Int =
-      try {
-        PreviewRegionMath.validOrientation(
-          ExifInterface(file).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-        )
-      } catch (_: Exception) {
-        ExifInterface.ORIENTATION_NORMAL
-      }
+    private fun readOrientation(file: FileDescriptor): Int = try {
+      PreviewRegionMath.validOrientation(
+        ExifInterface(file).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+      )
+    } catch (_: Exception) {
+      ExifInterface.ORIENTATION_NORMAL
+    }
   }
 }
 

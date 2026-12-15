@@ -604,48 +604,41 @@ export function evaluateLoginOutcome(
 
 export function formatLoginOutcomeNotice(outcome: LoginOutcomeEvaluation): CustomLoginNotice | null {
   if (outcome.confirmed) return null;
-  if (outcome.kind === 'still-previous-account') {
-    const accountLabel = outcome.actualUser ? `@${outcome.actualUser.username}` : '原账号';
-    return {
-      tone: 'warning',
-      message: `当前登录账号仍为 ${accountLabel}，尚未确认切换到新账号，请检查后重试。`
-    };
+  switch (outcome.kind) {
+    case 'still-previous-account':
+      return {
+        tone: 'warning',
+        message: `当前登录账号仍为 ${outcome.actualUser ? `@${outcome.actualUser.username}` : '原账号'}，尚未确认切换到新账号，请检查后重试。`
+      };
+    case 'ambiguous-baseline-account':
+      return {
+        tone: 'warning',
+        message: `当前读取到的账号为 ${outcome.actualUser ? `@${outcome.actualUser.username}` : '未知账号'}。由于登录前基线未能核实，请确认这是你要使用的账号，或重新登录。`
+      };
+    case 'still-logged-out':
+      return { tone: 'warning', message: '站点尚未确认登录状态，请检查凭据或重新完成验证后重试。' };
+    default:
+      if (outcome.actualUser) {
+        return {
+          tone: 'warning',
+          message: `站点返回身份与当前读取到的 @${outcome.actualUser.username} 不一致，请稍后重试。`
+        };
+      }
+      return {
+        tone: 'warning',
+        message:
+          outcome.reason && outcome.reason !== 'stale' && outcome.reason !== 'site-mismatch'
+            ? `暂时无法确认登录状态：${outcome.reason}`
+            : '暂时无法确认登录状态，请稍后重试。'
+      };
   }
-  if (outcome.kind === 'ambiguous-baseline-account') {
-    const accountLabel = outcome.actualUser ? `@${outcome.actualUser.username}` : '未知账号';
-    return {
-      tone: 'warning',
-      message: `当前读取到的账号为 ${accountLabel}。由于登录前基线未能核实，请确认这是你要使用的账号，或重新登录。`
-    };
-  }
-  if (outcome.kind === 'still-logged-out') {
-    return {
-      tone: 'warning',
-      message: '站点尚未确认登录状态，请检查凭据或重新完成验证后重试。'
-    };
-  }
-  if (outcome.actualUser) {
-    return {
-      tone: 'warning',
-      message: `站点返回身份与当前读取到的 @${outcome.actualUser.username} 不一致，请稍后重试。`
-    };
-  }
-  return {
-    tone: 'warning',
-    message:
-      outcome.reason && outcome.reason !== 'stale' && outcome.reason !== 'site-mismatch'
-        ? `暂时无法确认登录状态：${outcome.reason}`
-        : '暂时无法确认登录状态，请稍后重试。'
-  };
 }
 
 export function getCustomLoginInlineProvider(
   site: CustomLoginSite,
   yaohuoEngine: YaohuoCaptchaEngine
 ): 'turnstile' | null {
-  if (site === 'nodeseek') return 'turnstile';
-  if (site === 'yaohuo' && yaohuoEngine === 'cloudflare') return 'turnstile';
-  return null;
+  return site === 'nodeseek' || (site === 'yaohuo' && yaohuoEngine === 'cloudflare') ? 'turnstile' : null;
 }
 
 export function getCustomLoginPopupProvider(
@@ -653,17 +646,15 @@ export function getCustomLoginPopupProvider(
   yaohuoEngine: YaohuoCaptchaEngine
 ): Exclude<Stage1CaptchaProvider, 'turnstile'> | null {
   if (site === 'linuxdo') return 'hcaptcha';
-  if (site === 'yaohuo') {
-    if (yaohuoEngine === 'engagelab') return 'engagelab';
-    if (yaohuoEngine === 'aliyun') return 'aliyun';
-  }
-  return null;
+  return site === 'yaohuo' && yaohuoEngine !== 'cloudflare' ? yaohuoEngine : null;
 }
 
 export function canSubmitCustomLoginForm(state: CustomLoginState): boolean {
   if (state.phase !== 'custom_form') return false;
-  if (getCustomLoginPopupProvider(state.site, state.yaohuoEngine)) return true;
-  return state.formSubstate === 'inline_ready' && state.inlineCaptcha !== null;
+  return (
+    Boolean(getCustomLoginPopupProvider(state.site, state.yaohuoEngine)) ||
+    (state.formSubstate === 'inline_ready' && state.inlineCaptcha !== null)
+  );
 }
 
 export function getCustomLoginPrimaryButtonLabel(state: CustomLoginState): string {
@@ -674,9 +665,7 @@ export function getCustomLoginPrimaryButtonLabel(state: CustomLoginState): strin
 }
 
 export function isCustomLoginAttemptCurrent(state: CustomLoginState, sessionId: string, attemptId?: string): boolean {
-  if (state.sessionId !== sessionId) return false;
-  if (attemptId !== undefined && state.attemptId !== attemptId) return false;
-  return true;
+  return state.sessionId === sessionId && (attemptId === undefined || state.attemptId === attemptId);
 }
 
 export function createCustomLoginState({
@@ -765,6 +754,97 @@ function beginReceiptVerification(
   };
 }
 
+function beginSubmissionVerification(
+  state: CustomLoginStage2State | CustomLoginBrowserOtpRedeemState,
+  receipt: CredentialSubmitReceipt | UncertainReceipt
+) {
+  const challenged = state.site === 'linuxdo' && receipt.kind === 'uncertain' && receipt.reason === 'cf-challenge';
+  const initializeSession = challenged || (state.site === 'linuxdo' && state.linuxDoInitialization === 'pending');
+  return beginReceiptVerification(
+    state,
+    receipt,
+    initializeSession ? { phase: 'session_init', challengeVisible: challenged } : { phase: 'verifying' }
+  );
+}
+
+function defaultLegacyReason(entryMode: CustomLoginEntryMode): LegacyWebViewReason {
+  return entryMode === 'cf-recovery' ? 'cf-recovery' : 'user-fallback';
+}
+
+function resolveBaseline(state: CustomLoginBaseState, restoredBaseline?: InitialAuthBaseline): InitialAuthBaseline {
+  return restoredBaseline?.site === state.site ? restoredBaseline : state.baseline;
+}
+
+function toLegacyWebView(
+  state: CustomLoginBaseState,
+  options: {
+    attemptId: string;
+    legacyReason: LegacyWebViewReason;
+    baseline?: InitialAuthBaseline;
+    targetUrl?: string;
+    notice?: CustomLoginNotice | null;
+    lastOutcome?: LoginOutcomeEvaluation | null;
+  }
+): CustomLoginLegacyWebViewState {
+  return {
+    ...baseFields(state),
+    phase: 'legacy_webview',
+    attemptId: options.attemptId,
+    legacyReason: options.legacyReason,
+    ...(options.baseline ? { baseline: options.baseline } : {}),
+    ...(options.targetUrl ? { targetUrl: options.targetUrl } : {}),
+    ...(options.notice !== undefined ? { notice: options.notice } : {}),
+    ...(options.lastOutcome !== undefined ? { lastOutcome: options.lastOutcome } : {})
+  };
+}
+
+function toCleanSubmitStage2(
+  state: CustomLoginBaseState,
+  options: {
+    attemptId: string;
+    submitKind: 'credentials' | 'two-factor';
+    enteredAccount: string;
+    captchaPayload: Stage1CaptchaPayload | null;
+    twoFactorChallenge: SecondFactorChallenge | null;
+    stageStatusText: string;
+    selectedSecondFactorMethod?: DiscourseSecondFactorMethod;
+    bumpInlineGeneration?: boolean;
+    clearLastOutcome?: boolean;
+  }
+): CustomLoginStage2State {
+  return {
+    ...baseFields(state),
+    phase: 'clean_submit_stage2',
+    attemptId: options.attemptId,
+    ...(options.bumpInlineGeneration ? { inlineCaptchaGeneration: state.inlineCaptchaGeneration + 1 } : {}),
+    submitKind: options.submitKind,
+    enteredAccount: options.enteredAccount,
+    captchaPayload: options.captchaPayload,
+    twoFactorChallenge: options.twoFactorChallenge,
+    ...(options.selectedSecondFactorMethod !== undefined
+      ? { selectedSecondFactorMethod: options.selectedSecondFactorMethod }
+      : {}),
+    stageStatusText: options.stageStatusText,
+    notice: null,
+    ...(options.clearLastOutcome ? { lastOutcome: null } : {})
+  };
+}
+
+function toBrowserOtpPrepare(
+  state: CustomLoginBaseState,
+  attemptId: string,
+  options?: { baseline?: InitialAuthBaseline; notice?: CustomLoginNotice | null }
+): CustomLoginBrowserOtpPrepareState {
+  return {
+    ...baseFields(state),
+    phase: 'browser_otp_prepare',
+    substage: 'preparing-redemption',
+    attemptId,
+    ...(options?.baseline ? { baseline: options.baseline } : {}),
+    ...(options?.notice !== undefined ? { notice: options.notice } : {})
+  };
+}
+
 function verificationFields(state: CustomLoginBaseState & LoginVerification): CustomLoginBaseState & LoginVerification {
   const fields: CustomLoginBaseState & LoginVerification = {
     ...baseFields(state),
@@ -800,8 +880,8 @@ function toCustomForm(
   };
 }
 
-function matchesAttempt(state: CustomLoginState, attemptId: string | undefined) {
-  return Boolean(attemptId) && state.attemptId === attemptId;
+function matchesEventAttempt(state: CustomLoginState, event: CustomLoginEvent) {
+  return 'attemptId' in event && Boolean(event.attemptId) && state.attemptId === event.attemptId;
 }
 
 export function reduceCustomLoginState(state: CustomLoginState, event: CustomLoginEvent): CustomLoginState {
@@ -818,16 +898,10 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
   }
 
   if (event.type === 'otp-revoke-settled') {
-    if (state.phase === 'cancelled') return state;
-    return {
-      ...state,
-      revokeStatus: event.revokeStatus
-    };
+    return state.phase === 'cancelled' ? state : { ...state, revokeStatus: event.revokeStatus };
   }
 
-  if (state.phase === 'confirmed' || state.phase === 'cancelled') {
-    return state;
-  }
+  if (state.phase === 'confirmed' || state.phase === 'cancelled') return state;
 
   if (event.type === 'cancel') {
     return {
@@ -838,10 +912,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
     };
   }
 
-  if (event.type === 'dismiss-notice') {
-    if (!state.notice) return state;
-    return { ...state, notice: null };
-  }
+  if (event.type === 'dismiss-notice') return state.notice ? { ...state, notice: null } : state;
 
   if (event.type === 'retry-ambiguous-account') {
     if (state.phase !== 'custom_form' || state.lastOutcome?.kind !== 'ambiguous-baseline-account') return state;
@@ -853,22 +924,20 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
     const attemptId = trimNonEmpty(event.attemptId);
     if (!attemptId) return state;
     const fromForm = state.phase === 'custom_form';
-    return {
-      ...baseFields(state),
-      phase: 'legacy_webview',
+    return toLegacyWebView(state, {
       attemptId,
       legacyReason: event.reason ?? (fromForm ? 'user-fallback' : 'two-factor-fallback'),
-      ...(event.targetUrl ? { targetUrl: event.targetUrl } : {}),
+      targetUrl: event.targetUrl,
       notice: event.notice ?? null,
       lastOutcome: fromForm ? null : state.lastOutcome
-    };
+    });
   }
 
   if (event.type === 'login-webview-session') {
     if (
       (state.site !== 'linuxdo' && event.status !== 'navigated') ||
       (state.phase !== 'legacy_webview' && state.phase !== 'github_oauth') ||
-      !matchesAttempt(state, event.attemptId)
+      !matchesEventAttempt(state, event)
     )
       return state;
 
@@ -881,12 +950,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
     }
 
     if (!state.lastOutcome && !state.lastReceipt) return state;
-    return {
-      ...state,
-      notice: state.lastOutcome ? null : state.notice,
-      lastOutcome: null,
-      lastReceipt: null
-    };
+    return { ...state, notice: state.lastOutcome ? null : state.notice, lastOutcome: null, lastReceipt: null };
   }
 
   if (
@@ -919,7 +983,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
     case 'preparing': {
       if (state.preparationError) return state;
       if (event.type === 'prepare-ready') {
-        const baseline = event.restoredBaseline?.site === state.site ? event.restoredBaseline : state.baseline;
+        const baseline = resolveBaseline(state, event.restoredBaseline);
         const target =
           event.target ??
           (state.entryMode === 'cf-recovery'
@@ -930,28 +994,20 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
         if (target === 'legacy_webview') {
           const attemptId = trimNonEmpty(event.attemptId);
           if (!attemptId) return state;
-          return {
-            ...baseFields(state),
-            phase: 'legacy_webview',
-            baseline,
+          return toLegacyWebView(state, {
             attemptId,
-            legacyReason: event.legacyReason ?? (state.entryMode === 'cf-recovery' ? 'cf-recovery' : 'user-fallback'),
-            ...(event.targetUrl ? { targetUrl: event.targetUrl } : {}),
+            baseline,
+            legacyReason: event.legacyReason ?? defaultLegacyReason(state.entryMode),
+            targetUrl: event.targetUrl,
             notice: event.notice !== undefined ? event.notice : state.notice
-          };
+          });
         }
         if (target === 'browser_otp_prepare' || target === 'browser_otp_redeem') {
           const attemptId = trimNonEmpty(event.attemptId);
           if (state.site !== 'linuxdo' || !attemptId) return state;
-          return {
-            ...baseFields(state),
-            ...(target === 'browser_otp_prepare'
-              ? { phase: target, substage: 'preparing-redemption' }
-              : { phase: target }),
-            baseline,
-            attemptId,
-            notice: event.notice ?? null
-          };
+          return target === 'browser_otp_prepare'
+            ? toBrowserOtpPrepare(state, attemptId, { baseline, notice: event.notice ?? null })
+            : { ...baseFields(state), phase: target, baseline, attemptId, notice: event.notice ?? null };
         }
         return toCustomForm(state, { baseline, notice: event.notice });
       }
@@ -959,14 +1015,9 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
         const notice: CustomLoginNotice = { tone: 'error', message: event.message };
         if (event.fallbackTarget === 'legacy_webview') {
           const attemptId = trimNonEmpty(event.attemptId);
-          if (!attemptId) return { ...state, preparationError: event.message };
-          return {
-            ...baseFields(state),
-            phase: 'legacy_webview',
-            attemptId,
-            legacyReason: state.entryMode === 'cf-recovery' ? 'cf-recovery' : 'user-fallback',
-            notice
-          };
+          return attemptId
+            ? toLegacyWebView(state, { attemptId, legacyReason: defaultLegacyReason(state.entryMode), notice })
+            : { ...state, preparationError: event.message };
         }
         return event.fallbackTarget === 'custom_form'
           ? toCustomForm(state, { notice })
@@ -977,9 +1028,12 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
 
     case 'custom_form': {
       if (event.type === 'inline-captcha-ready') {
-        if (!getCustomLoginInlineProvider(state.site, state.yaohuoEngine)) return state;
-        if (event.inlineGeneration !== state.inlineCaptchaGeneration) return state;
-        if (!trimNonEmpty(event.captcha.token)) return state;
+        if (
+          !getCustomLoginInlineProvider(state.site, state.yaohuoEngine) ||
+          event.inlineGeneration !== state.inlineCaptchaGeneration ||
+          !trimNonEmpty(event.captcha.token)
+        )
+          return state;
         // LIVE-ACCOUNT-02: Inline Turnstile ready NEVER auto-transitions to submit.
         return {
           ...state,
@@ -1029,35 +1083,23 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
           };
         }
         if (state.formSubstate !== 'inline_ready' || !state.inlineCaptcha) {
-          return {
-            ...state,
-            notice: { tone: 'warning', message: '请先完成人机验证后再点击登录。' }
-          };
+          return { ...state, notice: { tone: 'warning', message: '请先完成人机验证后再点击登录。' } };
         }
-        return {
-          ...baseFields(state),
-          phase: 'clean_submit_stage2',
+        return toCleanSubmitStage2(state, {
           attemptId,
-          inlineCaptchaGeneration: state.inlineCaptchaGeneration + 1,
           submitKind: 'credentials',
           enteredAccount,
           captchaPayload: state.inlineCaptcha,
           twoFactorChallenge: null,
           stageStatusText: '已取得验证参数，正在等待站点确认…',
-          notice: null,
-          lastOutcome: null
-        };
+          bumpInlineGeneration: true,
+          clearLastOutcome: true
+        });
       }
       if (event.type === 'start-github-oauth') {
         const attemptId = trimNonEmpty(event.attemptId);
         if (state.site !== 'linuxdo' || !attemptId) return state;
-        return {
-          ...baseFields(state),
-          phase: 'github_oauth',
-          attemptId,
-          notice: null,
-          lastOutcome: null
-        };
+        return { ...baseFields(state), phase: 'github_oauth', attemptId, notice: null, lastOutcome: null };
       }
       if (event.type === 'start-browser-otp') {
         const attemptId = trimNonEmpty(event.attemptId);
@@ -1085,34 +1127,27 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
     }
 
     case 'captcha_popup_stage1': {
-      if (!('attemptId' in event) || !matchesAttempt(state, event.attemptId)) return state;
+      if (!matchesEventAttempt(state, event)) return state;
       if (event.type === 'captcha-popup-succeeded') {
         if (event.captchaPayload.provider !== state.provider) return state;
-        return {
-          ...baseFields(state),
-          phase: 'clean_submit_stage2',
+        return toCleanSubmitStage2(state, {
           attemptId: state.attemptId,
           submitKind: 'credentials',
           enteredAccount: state.enteredAccount,
           captchaPayload: event.captchaPayload,
           twoFactorChallenge: null,
-          stageStatusText: '已取得验证参数，正在等待站点确认…',
-          notice: null
-        };
-      }
-      if (event.type === 'captcha-popup-dismissed') {
-        return toCustomForm(state, { notice: null });
-      }
-      if (event.type === 'captcha-popup-failed') {
-        return toCustomForm(state, {
-          notice: { tone: event.tone ?? 'warning', message: event.message }
+          stageStatusText: '已取得验证参数，正在等待站点确认…'
         });
+      }
+      if (event.type === 'captcha-popup-dismissed') return toCustomForm(state, { notice: null });
+      if (event.type === 'captcha-popup-failed') {
+        return toCustomForm(state, { notice: { tone: event.tone ?? 'warning', message: event.message } });
       }
       return state;
     }
 
     case 'clean_submit_stage2': {
-      if (!('attemptId' in event) || !matchesAttempt(state, event.attemptId)) return state;
+      if (!matchesEventAttempt(state, event)) return state;
       if (event.type === 'stage2-require-2fa') {
         if (event.challenge.site !== state.site) return state;
         return {
@@ -1160,28 +1195,20 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
         };
       }
       if (event.type === 'stage2-redirect-legacy') {
-        return {
-          ...baseFields(state),
-          phase: 'legacy_webview',
+        return toLegacyWebView(state, {
           attemptId: state.attemptId,
           legacyReason: event.reason,
-          ...(event.targetUrl ? { targetUrl: event.targetUrl } : {}),
+          targetUrl: event.targetUrl,
           notice: event.message ? { tone: 'info', message: event.message } : null
-        };
+        });
       }
       if (event.type === 'stage2-discourse-session-ok') {
-        if (state.site !== 'linuxdo') return state;
-        return beginReceiptVerification(state, event.receipt, { phase: 'session_init' });
+        return state.site === 'linuxdo'
+          ? beginReceiptVerification(state, event.receipt, { phase: 'session_init' })
+          : state;
       }
       if (event.type === 'stage2-submit-completed') {
-        const challenged =
-          state.site === 'linuxdo' && event.receipt.kind === 'uncertain' && event.receipt.reason === 'cf-challenge';
-        const initializeSession = challenged || (state.site === 'linuxdo' && state.linuxDoInitialization === 'pending');
-        return beginReceiptVerification(
-          state,
-          event.receipt,
-          initializeSession ? { phase: 'session_init', challengeVisible: challenged } : { phase: 'verifying' }
-        );
+        return beginSubmissionVerification(state, event.receipt);
       }
       return state;
     }
@@ -1190,32 +1217,27 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
       if (event.type === 'select-two-factor-method') {
         if (state.challenge.site !== 'linuxdo') return state;
         if (state.challenge.availableMethods && !state.challenge.availableMethods.includes(event.method)) return state;
-        return {
-          ...state,
-          selectedMethod: event.method
-        };
+        return { ...state, selectedMethod: event.method };
       }
       if (event.type === 'submit-two-factor') {
         const attemptId = trimNonEmpty(event.attemptId);
         if (!attemptId) return state;
+        const selectedMethod = state.selectedMethod ?? 1;
         if (
           state.challenge.site === 'linuxdo' &&
           state.challenge.availableMethods &&
-          !state.challenge.availableMethods.includes(state.selectedMethod ?? 1)
+          !state.challenge.availableMethods.includes(selectedMethod)
         )
           return state;
-        return {
-          ...baseFields(state),
-          phase: 'clean_submit_stage2',
+        return toCleanSubmitStage2(state, {
           attemptId,
           submitKind: 'two-factor',
           enteredAccount: state.challenge.enteredAccount,
           captchaPayload: null,
           twoFactorChallenge: state.challenge,
-          ...(state.challenge.site === 'linuxdo' ? { selectedSecondFactorMethod: state.selectedMethod ?? 1 } : {}),
-          stageStatusText: '正在提交二步验证…',
-          notice: null
-        };
+          selectedSecondFactorMethod: state.challenge.site === 'linuxdo' ? selectedMethod : undefined,
+          stageStatusText: '正在提交二步验证…'
+        });
       }
       if (event.type === 'two-factor-back-to-form') {
         return toCustomForm(state, { notice: event.notice ?? null, bumpInlineGeneration: true });
@@ -1225,7 +1247,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
 
     case 'github_oauth': {
       if (event.type === 'github-oauth-landed') {
-        if (!matchesAttempt(state, event.attemptId)) return state;
+        if (!matchesEventAttempt(state, event)) return state;
         return beginReceiptVerification(
           state,
           { kind: 'uncertain', site: 'linuxdo', reason: 'github-oauth' },
@@ -1242,43 +1264,23 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
 
     case 'browser_otp_wait': {
       if (event.type === 'browser-otp-foreground-timeout') {
-        if (!matchesAttempt(state, event.attemptId)) return state;
-        return {
-          ...state,
-          fallbackVisible: true
-        };
+        return matchesEventAttempt(state, event) ? { ...state, fallbackVisible: true } : state;
       }
       if (event.type === 'browser-otp-reopen') {
         const attemptId = trimNonEmpty(event.attemptId);
-        if (!attemptId) return state;
-        return {
-          ...state,
-          attemptId,
-          fallbackVisible: false,
-          notice: null
-        };
+        return attemptId ? { ...state, attemptId, fallbackVisible: false, notice: null } : state;
       }
       if (event.type === 'browser-otp-claimed') {
-        if (!matchesAttempt(state, event.attemptId)) return state;
-        const baseline = event.restoredBaseline?.site === state.site ? event.restoredBaseline : state.baseline;
-        return {
-          ...baseFields(state),
-          phase: 'browser_otp_prepare',
-          substage: 'preparing-redemption',
-          baseline,
-          attemptId: state.attemptId,
-          notice: null
-        };
+        return matchesEventAttempt(state, event)
+          ? toBrowserOtpPrepare(state, state.attemptId, {
+              baseline: resolveBaseline(state, event.restoredBaseline),
+              notice: null
+            })
+          : state;
       }
       if (event.type === 'browser-otp-switch-github') {
         const attemptId = trimNonEmpty(event.attemptId);
-        if (!attemptId) return state;
-        return {
-          ...baseFields(state),
-          phase: 'github_oauth',
-          attemptId,
-          notice: null
-        };
+        return attemptId ? { ...baseFields(state), phase: 'github_oauth', attemptId, notice: null } : state;
       }
       if (event.type === 'browser-otp-cancel-wait') {
         return toCustomForm(state, { notice: event.notice ?? null });
@@ -1287,14 +1289,9 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
     }
 
     case 'browser_otp_prepare': {
-      if (!('attemptId' in event) || !matchesAttempt(state, event.attemptId)) return state;
+      if (!matchesEventAttempt(state, event)) return state;
       if (event.type === 'browser-otp-prepare-ready') {
-        return {
-          ...baseFields(state),
-          phase: 'browser_otp_redeem',
-          attemptId: state.attemptId,
-          notice: null
-        };
+        return { ...baseFields(state), phase: 'browser_otp_redeem', attemptId: state.attemptId, notice: null };
       }
       if (event.type === 'browser-otp-prepare-failed') {
         return event.fallbackToForm
@@ -1305,7 +1302,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
     }
 
     case 'browser_otp_redeem': {
-      if (!('attemptId' in event) || !matchesAttempt(state, event.attemptId)) return state;
+      if (!matchesEventAttempt(state, event)) return state;
       if (event.type === 'browser-otp-preflight-challenge') {
         return {
           ...baseFields(state),
@@ -1319,29 +1316,17 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
         return beginReceiptVerification(state, { kind: 'otp-redirected', site: 'linuxdo' }, { phase: 'session_init' });
       }
       if (event.type === 'browser-otp-uncertain') {
-        const receipt: UncertainReceipt = {
+        return beginSubmissionVerification(state, {
           kind: 'uncertain',
           site: 'linuxdo',
           ...(event.reason ? { reason: event.reason } : {}),
           ...(event.message ? { message: event.message } : {})
-        };
-        const challenged = event.reason === 'cf-challenge';
-        const initializeSession = challenged || state.linuxDoInitialization === 'pending';
-        return beginReceiptVerification(
-          state,
-          receipt,
-          initializeSession ? { phase: 'session_init', challengeVisible: challenged } : { phase: 'verifying' }
-        );
+        });
       }
       if (event.type === 'browser-otp-rejected') {
-        const receipt: RejectedReceipt = {
-          kind: 'rejected',
-          site: 'linuxdo',
-          message: event.message
-        };
         return toCustomForm(state, {
           notice: { tone: 'error', message: event.message },
-          lastReceipt: receipt
+          lastReceipt: { kind: 'rejected', site: 'linuxdo', message: event.message }
         });
       }
       return state;
@@ -1358,15 +1343,16 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
           bumpInlineGeneration: true
         });
       }
-      if (!('attemptId' in event) || !matchesAttempt(state, event.attemptId)) return state;
+      if (!matchesEventAttempt(state, event)) return state;
       const next = state.continuation;
       if (event.type === 'continue-after-challenge' && (next.kind === 'submit' || next.kind === 'two-factor')) {
-        if (event.expired)
+        if (event.expired) {
           return toCustomForm(state, {
             bumpInlineGeneration: true,
             notice: { tone: 'warning', message: '上次人机验证已过期，请重新验证。' }
           });
-        if (next.kind === 'two-factor')
+        }
+        if (next.kind === 'two-factor') {
           return {
             ...baseFields(state),
             phase: 'two_factor',
@@ -1375,18 +1361,16 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
             selectedMethod: next.method,
             notice: null
           };
+        }
         if (!event.nextAttemptId || event.nextAttemptId === state.attemptId) return state;
-        return {
-          ...baseFields(state),
-          phase: 'clean_submit_stage2',
+        return toCleanSubmitStage2(state, {
           attemptId: event.nextAttemptId,
           submitKind: 'credentials',
           enteredAccount: next.enteredAccount,
           captchaPayload: next.payload,
           twoFactorChallenge: null,
-          stageStatusText: '正在提交登录…',
-          notice: null
-        };
+          stageStatusText: '正在提交登录…'
+        });
       }
       if (event.type !== 'check-after-challenge' || next.kind !== 'check') return state;
       return {
@@ -1404,7 +1388,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
 
     case 'legacy_webview': {
       if (event.type === 'legacy-webview-login-cleared') {
-        if (!matchesAttempt(state, event.attemptId)) return state;
+        if (!matchesEventAttempt(state, event)) return state;
         return {
           ...state,
           baseline: createInitialAuthBaseline({ site: state.site, status: 'anonymous', identityTrust: 'none' }),
@@ -1415,7 +1399,7 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
         };
       }
       if (event.type === 'legacy-webview-login-detected') {
-        if (!matchesAttempt(state, event.attemptId)) return state;
+        if (!matchesEventAttempt(state, event)) return state;
         return beginReceiptVerification(
           state,
           { kind: 'uncertain', site: state.site, reason: 'legacy-webview' },
@@ -1432,59 +1416,57 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
     }
 
     case 'session_init': {
-      if (!('attemptId' in event) || !matchesAttempt(state, event.attemptId)) return state;
+      if (!matchesEventAttempt(state, event)) return state;
       if (event.type === 'session-init-challenge' || event.type === 'session-init-challenge-cleared') {
         const challengeVisible = event.type === 'session-init-challenge';
         return Boolean(state.challengeVisible) === challengeVisible ? state : { ...state, challengeVisible };
       }
       if (state.resumeOtp) {
-        if (event.type === 'browser-otp-continue' && !state.challengeVisible)
-          return {
-            ...baseFields(state),
-            phase: 'browser_otp_prepare',
-            substage: 'preparing-redemption',
-            attemptId: state.attemptId
-          };
-        if (event.type === 'session-init-failed')
+        if (event.type === 'browser-otp-continue' && !state.challengeVisible) {
+          return toBrowserOtpPrepare(state, state.attemptId);
+        }
+        if (event.type === 'session-init-failed') {
           return toCustomForm(state, { notice: { tone: 'warning', message: event.message } });
+        }
         return state;
       }
       if (event.type === 'session-init-completed') {
-        return {
-          ...verificationFields(state),
-          phase: 'verifying',
-          linuxDoInitialization: undefined,
-          notice: null
-        };
+        return { ...verificationFields(state), phase: 'verifying', linuxDoInitialization: undefined, notice: null };
       }
       if (event.type === 'session-init-failed') {
-        const notice: CustomLoginNotice = { tone: 'warning', message: event.message };
-        return { ...verificationFields(state), phase: 'confirmation_pending', retryPhase: 'session_init', notice };
+        return {
+          ...verificationFields(state),
+          phase: 'confirmation_pending',
+          retryPhase: 'session_init',
+          notice: { tone: 'warning', message: event.message }
+        };
       }
       return state;
     }
 
     case 'confirmation_pending': {
-      if (!('attemptId' in event) || !matchesAttempt(state, event.attemptId)) return state;
-      if (event.type === 'retry-confirmation')
+      if (!matchesEventAttempt(state, event)) return state;
+      if (event.type === 'retry-confirmation') {
         return {
           ...verificationFields(state),
           ...(state.retryPhase === 'session_init' ? { phase: 'session_init' } : { phase: 'verifying' }),
           notice: null
         };
+      }
       if (event.type === 'restart-login') return toCustomForm(state, { notice: null, bumpInlineGeneration: true });
       return state;
     }
 
     case 'verifying': {
-      if (event.type !== 'verify-resolved' || !matchesAttempt(state, event.attemptId)) return state;
-      if (event.reopenError)
+      if (event.type !== 'verify-resolved' || !matchesEventAttempt(state, event)) return state;
+      if (event.reopenError) {
         return {
           ...state,
           phase: 'confirmation_pending',
           retryPhase: 'verifying',
           notice: { tone: 'warning', message: event.reopenError }
         };
+      }
       let outcome = evaluateLoginOutcome(state.baseline, state.pendingReceipt, event.reconciled);
       if (
         state.approvedUserId &&
@@ -1545,24 +1527,14 @@ export function reduceCustomLoginState(state: CustomLoginState, event: CustomLog
       // Keep the candidate on the native form once inspected, so it cannot outlive a WebView account change.
       const confirmWithoutWebView = state.site === 'linuxdo' && outcome.kind === 'ambiguous-baseline-account';
       if ((state.returnPhaseOnUnconfirmed === 'legacy_webview' && !confirmWithoutWebView) || needsYaohuoVerification) {
-        return {
-          ...baseFields(state),
-          phase: 'legacy_webview',
+        return toLegacyWebView(state, {
           attemptId: state.attemptId,
-          legacyReason: needsYaohuoVerification
-            ? 'yaohuo-risk'
-            : state.entryMode === 'cf-recovery'
-              ? 'cf-recovery'
-              : 'user-fallback',
+          legacyReason: needsYaohuoVerification ? 'yaohuo-risk' : defaultLegacyReason(state.entryMode),
           notice,
           lastOutcome: outcome
-        };
+        });
       }
-      return toCustomForm(state, {
-        notice,
-        lastOutcome: outcome,
-        bumpInlineGeneration: true
-      });
+      return toCustomForm(state, { notice, lastOutcome: outcome, bumpInlineGeneration: true });
     }
   }
 }

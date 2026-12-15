@@ -8,3 +8,13 @@ export function captureDiagnosticEvents() {
   });
   return events;
 }
+
+export async function withCapturedDiagnosticEvents(run: () => Promise<void> | void) {
+  const events = captureDiagnosticEvents();
+  try {
+    await run();
+  } finally {
+    setDiagnosticWriter(null);
+  }
+  return events;
+}

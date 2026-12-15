@@ -5,15 +5,14 @@ import type { Topic } from '@/domain/forum/models';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { createAppQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { createTopicEntryPrefetch } from './topicEntryQuery';
+import { createTestTopic } from '../../../../tests/helpers/topicFixtures';
 
-const topic: Topic = {
-  source: 'linuxdo',
-  id: '123',
+const topic: Topic = createTestTopic('linuxdo', '123', {
   title: 'Fixture',
   author: 'fixture',
   createdAt: '2026-01-01T00:00:00Z',
   url: 'https://linux.do/t/topic/123'
-};
+});
 const plan: ForumReadPlan = {
   source: 'linuxdo',
   operation: 'topic',

@@ -51,16 +51,13 @@ import {
   type NodeSeekPageDocument
 } from './protocol';
 import {
-  embeddedTopics,
   isIncompleteNodeSeekSearchPage,
   listPath,
   mergeNodeSeekCategories,
-  mergeRenderedTopicsWithEmbedded,
   nextSearchPath,
   normalizeCategories,
-  nodeSeekListRows,
   parseHtmlCategories,
-  parseHtmlTopics,
+  parseNodeSeekList,
   parseNodeSeekSearchTopics,
   nodeSeekCarouselTopics,
   searchPath
@@ -112,6 +109,8 @@ export interface NodeSeekOptions extends RequestOptions {
   verification?: { userId: string; commentId?: number };
 }
 
+const MAX_POLL_READS_PER_PAGE = 4;
+
 async function readNodeSeekPollsFromVoteLinks(
   ids: readonly string[],
   options: NodeSeekOptions,
@@ -124,29 +123,34 @@ async function readNodeSeekPollsFromVoteLinks(
   if (!missingIds.size) {
     return { partialErrorCount: 0, polls: undefined };
   }
-  let partialErrorCount = 0;
-  const polls = (
-    await Promise.all(
-      [...missingIds].map(async (id) => {
-        try {
-          const { response, text } = await fetchNodeSeekTextResult(
-            `/api/vote/info/${encodeURIComponent(id)}`,
-            options,
-            NODESEEK_VOTE_API_HEADERS
-          );
-          return await proveForumReadResponse(response, () => {
-            const poll = normalizeNodeSeekVoteInfo(parseNodeSeekJsonText(text), id);
-            if (!poll || poll.id !== id) throw new Error('NodeSeek 未返回对应投票');
-            return poll;
-          });
-        } catch {
-          if (options.signal?.aborted) throw new RequestCanceledError();
-          partialErrorCount += 1;
-          return null;
-        }
-      })
-    )
-  ).filter((poll): poll is TopicPoll => Boolean(poll));
+  const pending = [...missingIds];
+  const loaded: TopicPoll[] = [];
+  let next = 0;
+  async function readPending() {
+    while (next < pending.length) {
+      if (options.signal?.aborted) throw new RequestCanceledError();
+      const index = next++;
+      const id = pending[index]!;
+      try {
+        const { response, text } = await fetchNodeSeekTextResult(
+          `/api/vote/info/${encodeURIComponent(id)}`,
+          options,
+          NODESEEK_VOTE_API_HEADERS
+        );
+        loaded[index] = await proveForumReadResponse(response, () => {
+          const poll = normalizeNodeSeekVoteInfo(parseNodeSeekJsonText(text), id);
+          if (!poll || poll.id !== id) throw new Error('NodeSeek 未返回对应投票');
+          return poll;
+        });
+      } catch {
+        if (options.signal?.aborted) throw new RequestCanceledError();
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(pending.length, MAX_POLL_READS_PER_PAGE) }, readPending));
+  if (options.signal?.aborted) throw new RequestCanceledError();
+  const polls = loaded.filter(Boolean);
+  const partialErrorCount = pending.length - polls.length;
   return {
     partialErrorCount,
     polls: polls.length ? polls : undefined
@@ -302,12 +306,7 @@ export async function getNodeSeekFeed(
     text: html
   } = await fetchNodeSeekTextResult(listPath(page, options.category, feedFilter), requestOptions);
   const document = pageDocument ?? parseNodeSeekPageDocument(html);
-  const embedded = document.embedded;
-  const rows = nodeSeekListRows(document);
-  const renderedItems = parseHtmlTopics(document, rows);
-  const upstreamItems = embedded ? embeddedTopics(embedded) : [];
-  const useRendered = renderedItems.length > 0 || Boolean(rows);
-  const items = useRendered ? mergeRenderedTopicsWithEmbedded(renderedItems, upstreamItems) : upstreamItems;
+  const { candidateCount, items, useRendered } = parseNodeSeekList(document, 'feed', html);
   const carouselTopics = page === 1 && useRendered ? mergeTopics([], nodeSeekCarouselTopics(document)) : [];
   const filtered = options.category
     ? items.filter(
@@ -323,19 +322,6 @@ export async function getNodeSeekFeed(
     hasMore,
     nextPage: nextPage || null
   };
-  const embeddedCandidateCount = embedded
-    ? arrayField(embedded.rotateTopics).length +
-      arrayField(embedded.topicList).length +
-      arrayField(embedded.posts).length
-    : 0;
-  const candidateCount =
-    rows?.length ??
-    (useRendered
-      ? Math.max(
-          (html.match(/<li\b[^>]*\bpost-list-item\b/gi) || []).length,
-          (html.match(/<a\b[^>]*href=["'][^"']*post-/gi) || []).length
-        )
-      : embeddedCandidateCount);
   const parsed = annotateSourceDiagnosticSummary(result, {
     parserVariant: useRendered ? 'rendered-list' : 'embedded-list',
     candidateCount,

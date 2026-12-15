@@ -1,6 +1,6 @@
 import { useWebViewDocumentMount } from './useWebViewDocumentMount';
 import { useEffect, useMemo, useRef } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { View } from 'react-native';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import type { CustomLoginSite, Stage1CaptchaPayload, Stage1CaptchaProvider } from '@/domain/session/customLoginMachine';
 import {
@@ -14,7 +14,7 @@ import {
 } from '@/platform/network/customLoginScripts';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import type { ReaderTheme } from '@/ui/theme/tokens';
+import { createCaptchaOnlyWebViewStyles } from '../loginStyles';
 
 const ALLOW_ALL_ORIGINS = ['*'] as const;
 
@@ -28,7 +28,7 @@ export type CaptchaOnlyErrorReason =
   | 'renderer-gone'
   | 'webview-error';
 
-export type CaptchaOnlyError = {
+type CaptchaOnlyError = {
   reason: CaptchaOnlyErrorReason;
   message: string;
   code?: string;
@@ -57,25 +57,6 @@ export type CaptchaOnlyWebViewProps = {
   onWebViewMount?: () => () => void;
 };
 
-function createStyles(theme: ReaderTheme) {
-  return StyleSheet.create({
-    inlineHost: {
-      width: '100%',
-      backgroundColor: 'transparent',
-      overflow: 'hidden'
-    },
-    popupHost: {
-      flex: 1,
-      width: '100%',
-      backgroundColor: theme.surface
-    },
-    webView: {
-      flex: 1,
-      backgroundColor: 'transparent'
-    }
-  });
-}
-
 export function CaptchaOnlyWebView({
   userAgent,
   site,
@@ -98,7 +79,7 @@ export function CaptchaOnlyWebView({
   onError,
   onWebViewMount
 }: CaptchaOnlyWebViewProps) {
-  const { styles } = useReaderThemeStyles(createStyles);
+  const { styles } = useReaderThemeStyles(createCaptchaOnlyWebViewStyles);
   const webViewRef = useRef<WebView | null>(null);
   const initialResetRef = useRef(resetTrigger);
   const callbacks = useCommittedRef({
@@ -145,47 +126,33 @@ export function CaptchaOnlyWebView({
     const message = parseStage1BridgeMessage(event.nativeEvent.data, site, nonce);
     if (!message || message.provider !== provider) return;
 
-    if (message.type === 'stage1-status') {
-      callbacks.current.onStatus?.(message.status);
-      return;
+    switch (message.type) {
+      case 'stage1-status':
+        callbacks.current.onStatus?.(message.status);
+        return;
+      case 'stage1-challenge':
+        callbacks.current.onChallengeChange?.(message.open);
+        return;
+      case 'stage1-token':
+        callbacks.current.onToken(message.payload);
+        return;
+      case 'stage1-expired':
+        callbacks.current.onExpired?.();
+        return;
+      case 'stage1-close':
+        callbacks.current.onClose?.(message.reason);
+        return;
+      case 'stage1-error':
+        callbacks.current.onError?.({
+          reason: message.reason,
+          message: message.message,
+          ...(message.code ? { code: message.code } : {})
+        });
     }
-    if (message.type === 'stage1-challenge') {
-      callbacks.current.onChallengeChange?.(message.open);
-      return;
-    }
-    if (message.type === 'stage1-token') {
-      callbacks.current.onToken(message.payload);
-      return;
-    }
-    if (message.type === 'stage1-expired') {
-      callbacks.current.onExpired?.();
-      return;
-    }
-    if (message.type === 'stage1-close') {
-      callbacks.current.onClose?.(message.reason);
-      return;
-    }
-    callbacks.current.onError?.({
-      reason: message.reason,
-      message: message.message,
-      ...(message.code ? { code: message.code } : {})
-    });
   };
 
-  const handleWebViewError = () => {
-    if (!isCurrentDocument()) return;
-    callbacks.current.onError?.({
-      reason: 'webview-error',
-      message: '人机验证组件加载失败，请重试。'
-    });
-  };
-
-  const handleRenderProcessGone = () => {
-    if (!isCurrentDocument()) return;
-    callbacks.current.onError?.({
-      reason: 'renderer-gone',
-      message: '人机验证组件已停止，请重试。'
-    });
+  const emitWebViewError = (reason: 'webview-error' | 'renderer-gone', message: string) => {
+    if (isCurrentDocument()) callbacks.current.onError?.({ reason, message });
   };
 
   const containerStyle = fillContainer ? styles.popupHost : [styles.inlineHost, { height }];
@@ -214,8 +181,8 @@ export function CaptchaOnlyWebView({
         nestedScrollEnabled={fillContainer}
         overScrollMode="never"
         onMessage={handleMessage}
-        onError={handleWebViewError}
-        onRenderProcessGone={handleRenderProcessGone}
+        onError={() => emitWebViewError('webview-error', '人机验证组件加载失败，请重试。')}
+        onRenderProcessGone={() => emitWebViewError('renderer-gone', '人机验证组件已停止，请重试。')}
         style={styles.webView}
         renderError={() => <View style={styles.webView} />}
       />

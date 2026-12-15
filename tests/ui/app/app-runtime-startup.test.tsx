@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook as renderNativeHook, waitFor } from '@testing-library/react-native';
+import { actStart, actAndWait } from '../../helpers/actAndWait';
 import { createRoot } from 'test-renderer';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { useAppRuntime } from '@/app/useAppRuntime';
@@ -42,6 +43,9 @@ import { notificationPermissionGranted } from '@/platform/notifications/notifica
 import { render, fireEvent, within } from '../render';
 import { accountQueryKeys, appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { formatAppUpdateDownloadProgress, type AppUpdateDownloadProgress } from '@/platform/update/appUpdate';
+import { webViewMessage } from '../../helpers/nativeEvents';
+import { expectCalledOnce, expectNoCalls } from '../checks';
+import { createTestTopic, testForumUser } from '../../helpers/topicFixtures';
 
 const mockUseAccountRuntime = jest.fn();
 const mockShowLinuxDoVerification = jest.fn<(_message?: string, _recovery?: ReadRecovery) => Promise<boolean>>(
@@ -299,16 +303,7 @@ jest.mock('expo-notifications', () => ({
   getLastNotificationResponse: jest.fn(() => null)
 }));
 
-jest.mock('react-native-webview', () => {
-  const ReactModule = require('react') as typeof React;
-  const { View } = require('react-native') as typeof import('react-native');
-  return {
-    WebView: ReactModule.forwardRef(function MockWebView(props: Record<string, unknown>, ref) {
-      ReactModule.useImperativeHandle(ref, () => ({ stopLoading: jest.fn(), injectJavaScript: jest.fn() }), []);
-      return ReactModule.createElement(View, { ...props, testID: 'mock-webview' });
-    })
-  };
-});
+jest.mock('react-native-webview', () => require('../webViewMock').createWebViewMock({ testID: 'mock-webview' }));
 
 jest.mock('@/app/useAppDiagnosticsRuntime', () => ({ useAppDiagnosticsRuntime: () => ({ metadata: {} }) }));
 jest.mock('@/app/AppNavigator', () => ({ AppNavigator: jest.fn(() => null) }));
@@ -479,7 +474,6 @@ describe('app runtime startup', () => {
     });
     await waitFor(() => expect(hook.result.current.routes!.moreRouteRuntime.account).not.toBe(original.account));
     expect(hook.result.current.routes!.moreRouteRuntime.account.read.sessions.linuxdo.status).toBe('expired');
-    await hook.unmount();
   });
 
   it.each([
@@ -528,9 +522,7 @@ describe('app runtime startup', () => {
       if (entry === 'notifications') {
         await fireEvent.press(await view.findByRole('button', { name: /^去登录 / }));
       } else {
-        await act(async () => {
-          await runtime.routes!.topicComposerRouteRuntime.openAccount(site);
-        });
+        await actAndWait(() => runtime.routes!.topicComposerRouteRuntime.openAccount(site));
       }
       expect(await view.findByTestId('custom-login-account-input')).toBeTruthy();
       expect(view.getByText(title)).toBeTruthy();
@@ -558,7 +550,7 @@ describe('app runtime startup', () => {
       accountSessionSnapshotFromEvent(createAccountSessionSnapshot('nodeseek'), {
         type: 'session-updated',
         loggedIn: true,
-        currentUser: { source: 'nodeseek', id: '42', username: 'alice', url: 'https://www.nodeseek.com/space/42' }
+        currentUser: testForumUser('nodeseek', '42', 'alice')
       })
     );
     const userAgentRead = jest.spyOn(SecureStore, 'getItemAsync').mockResolvedValue(null);
@@ -579,41 +571,38 @@ describe('app runtime startup', () => {
       runtime = useAppRuntime();
       return runtime.accountHost;
     }
-    let view!: Awaited<ReturnType<typeof render>>;
-    await act(async () => {
-      view = await render(<Harness />, { wrapper: QueryTestWrapper });
-    });
-    await act(async () => {
-      permissionChecks.forEach((check) => check.resolve(false));
-    });
+    const view = await act(async () => await render(<Harness />, { wrapper: QueryTestWrapper }));
+    await act(async () => permissionChecks.forEach((check) => check.resolve(false)));
     const completeDocument = async (path: string, data: unknown) => {
       const url = `https://www.nodeseek.com${path}`;
       await waitFor(() => expect(nativeRequests.at(-1)?.url).toBe(url));
-      await act(async () => {
+      await act(async () =>
         nativeRequests.at(-1)!.response.resolve(
           new Response('<html><title>NodeSeek | security check</title><body>Checking your browser</body></html>', {
             status: 403,
             headers: { 'content-type': 'text/html' }
           })
-        );
-      });
+        )
+      );
       await waitFor(() => expect(view.getByTestId('mock-webview').props.source.uri).toBe(url));
       const browser = view.getByTestId('mock-webview');
       const requestId = Number(
         /const requestId = (\d+);/.exec(browser.props.injectedJavaScriptBeforeContentLoaded)?.[1]
       );
       expect(Number.isSafeInteger(requestId) && requestId > 0).toBe(true);
-      await fireEvent(browser, 'message', {
-        nativeEvent: {
-          url: browser.props.source.uri,
-          data: JSON.stringify({
+      await fireEvent(
+        browser,
+        'message',
+        webViewMessage(
+          {
             type: 'nodeseek-browser-fetch',
             id: requestId,
             url: browser.props.source.uri,
             html: JSON.stringify(data)
-          })
-        }
-      });
+          },
+          browser.props.source.uri
+        )
+      );
     };
     try {
       await waitFor(() =>
@@ -625,13 +614,12 @@ describe('app runtime startup', () => {
       await completeDocument('/api/notification/unread-count', { atMe: 1, reply: 2, message: 0 });
       await waitFor(() => expect(runtime.routes!.notificationRouteRuntime.unreadTotal).toBe(3));
       expect(runtime.routes!.moreBadgeState).toBe('messages');
-      let list!: ReturnType<NonNullable<typeof runtime.routes>['notificationRouteRuntime']['gateway']['listPage']>;
-      await act(async () => {
-        list = runtime.routes!.notificationRouteRuntime.gateway.listPage('nodeseek', {
+      const { pending: list } = await actStart(() =>
+        runtime.routes!.notificationRouteRuntime.gateway.listPage('nodeseek', {
           categoryId: 'mentions',
           expectedIdentityKey: 'nodeseek:42'
-        });
-      });
+        })
+      );
       await completeDocument('/api/notification/at-me/list', {
         atList: [{ id: 13, post_id: 832584, commenter_id: 7, commenter_name: 'bob', post_title: 'Recovered mention' }],
         hasMore: false
@@ -645,14 +633,9 @@ describe('app runtime startup', () => {
         'https://www.nodeseek.com/api/notification/at-me/list'
       ]);
       expect(view.queryByTestId('mock-webview')).toBeNull();
-      let refresh!: ReturnType<NonNullable<typeof runtime.routes>['notificationRouteRuntime']['refreshSnapshots']>;
-      await act(async () => {
-        refresh = runtime.routes!.notificationRouteRuntime.refreshSnapshots();
-      });
+      const { pending: refresh } = await actStart(() => runtime.routes!.notificationRouteRuntime.refreshSnapshots());
       await completeDocument('/api/notification/unread-count', { atMe: 0, reply: 0, message: 0 });
-      await act(async () => {
-        await refresh;
-      });
+      await actAndWait(() => refresh);
       await waitFor(() => expect(runtime.routes!.notificationRouteRuntime.unreadTotal).toBe(0));
       expect(runtime.routes!.moreBadgeState).toBe('none');
       const notificationFetcher = mockUseNotificationsRuntime.mock.calls.at(-1)![0].fetcher;
@@ -718,25 +701,18 @@ describe('app runtime startup', () => {
       const libraryState = hook.result.current.routes!.libraryRouteRuntime.reader.data;
       const historyCacheKey = ['reader-library', 'history', 'nodeseek', 'all', 'all'];
       appQueryClient.setQueryData(historyCacheKey, { pages: [], pageParams: [] });
-      const topic = {
-        source: 'nodeseek' as const,
-        id: '1',
-        title: 'Already read',
-        author: 'alice',
-        url: 'https://www.nodeseek.com/post-1-1',
-        createdAt: '2026-01-01T00:00:00Z'
-      };
+      const topic = createTestTopic('nodeseek', '1', { title: 'Already read', createdAt: '2026-01-01T00:00:00Z' });
       const command: ReaderCommand = type === 'visit' ? { type, topic, at: '2026-09-30T00:00:00Z' } : { type, topic };
       await act(async () => hook.result.current.routes!.topicRouteRuntime.reader.commit(command));
       expect(mockCommitReader).toHaveBeenCalledWith(command);
       expect(views().map((view, index) => view === before[index])).toEqual([true, true, true]);
-      await act(async () => {
+      await act(async () =>
         saved.resolve({
           membership: [{ collection: 'history', key: 'nodeseek:1', present: true }],
           counts: { history: 1 },
           changed: ['history']
-        });
-      });
+        })
+      );
       expect(hook.result.current.routes!.libraryRouteRuntime.reader.data).toBe(libraryState);
       expect(appQueryClient.getQueryState(historyCacheKey)?.isInvalidated).toBe(true);
       expect(hook.result.current.routes!.topicRouteRuntime.reader.dataRef.current).toBe(
@@ -794,14 +770,13 @@ describe('app runtime startup', () => {
       }
     };
     appQueryClient.setQueryData(key, initial);
-    const topics: Topic[] = ['482293', '482294'].map((id) => ({
-      source: 'linuxdo',
-      id,
-      title: 'Reading ' + id,
-      author: 'alice',
-      url: 'https://linux.do/t/topic/' + id,
-      createdAt: '2026-10-17T00:00:00Z'
-    }));
+    const topics: Topic[] = ['482293', '482294'].map((id) =>
+      createTestTopic('linuxdo', id, {
+        title: 'Reading ' + id,
+        url: 'https://linux.do/t/topic/' + id,
+        createdAt: '2026-10-17T00:00:00Z'
+      })
+    );
     const feedCommits = jest.fn<React.ProfilerOnRenderCallback>();
     const searchCommits = jest.fn<React.ProfilerOnRenderCallback>();
     const openTopic = () => undefined;
@@ -1009,21 +984,16 @@ describe('app runtime startup', () => {
       expect.objectContaining({ active: false, enabledFeedSources: [] })
     );
     mockImportReader.mockRejectedValueOnce(new Error('bad backup'));
-    await act(async () => {
-      await expect(routes.moreRouteRuntime.reader.importBackup('bad')).rejects.toThrow('bad backup');
-    });
+    await actAndWait(() => expect(routes.moreRouteRuntime.reader.importBackup('bad')).rejects.toThrow('bad backup'));
     expect(hook.result.current.routes!.feedRouteRuntime.enabledSources).toEqual([]);
-    expect(mockReadGateway.getFeed).not.toHaveBeenCalled();
-    expect(mockReadGateway.getCategories).not.toHaveBeenCalled();
+    expectNoCalls({ getFeed: mockReadGateway.getFeed, getCategories: mockReadGateway.getCategories });
     const restored = createEmptyReaderState();
     restored.settings.contentSources = restored.settings.contentSources.map((entry) => ({
       ...entry,
       enabled: entry.source === 'nodeseek'
     }));
     mockImportReader.mockResolvedValueOnce(restored);
-    await act(async () => {
-      await routes.moreRouteRuntime.reader.importBackup('backup');
-    });
+    await actAndWait(() => routes.moreRouteRuntime.reader.importBackup('backup'));
     expect(hook.result.current.routes!.moreRouteRuntime.reader.status).toBe('ready');
     expect(hook.result.current.routes!.feedRouteRuntime.enabledSources).toEqual(['nodeseek']);
     expect(mockUseNotificationsRuntime).toHaveBeenLastCalledWith(
@@ -1102,8 +1072,7 @@ describe('app runtime startup', () => {
 
     expect(hook.result.current.routes!.onReady).toBe(onReady);
     onReady();
-    expect(mockNotificationNavigationReady).toHaveBeenCalledTimes(1);
-    expect(mockHandleNavigationReady).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ mockNotificationNavigationReady, mockHandleNavigationReady });
     expect(mockNotificationNavigationReady.mock.invocationCallOrder[0]).toBeLessThan(
       mockHandleNavigationReady.mock.invocationCallOrder[0]!
     );

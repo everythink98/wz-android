@@ -101,44 +101,31 @@ export function recoverCompatibleSvgArtifact(
   source: ImageURISource,
   options: CompatibleSvgArtifactOptions = {}
 ): Promise<CompatibleSvgArtifact | null> {
-  if (options.signal?.aborted) {
-    return Promise.resolve(null);
-  }
+  if (options.signal?.aborted) return Promise.resolve(null);
   const requestIdentity = compatibleImageRequestIdentity(source);
   const cached = promoteCachedCompatibleSvgArtifact(requestIdentity);
-  if (cached) {
-    return Promise.resolve(cached);
-  }
-  const { subscription, request, promise, remove } = startCompatibleSvgRequest(
+  if (cached) return Promise.resolve(cached);
+  return runCompatibleSvgRequest(
     compatibleSvgArtifactRequests,
     requestIdentity,
     options.signal,
     () => null,
-    (deadlineAt, signal) => loadCompatibleSvgArtifact(source, requestIdentity, options, deadlineAt, signal)
+    (deadlineAt, signal) => loadCompatibleSvgArtifact(source, requestIdentity, options, deadlineAt, signal),
+    (artifact, request) => {
+      if (artifact && request.consumers.size > 0 && compatibleSvgArtifactRequests.get(requestIdentity) === request) {
+        rememberCompatibleSvgArtifact(requestIdentity, artifact);
+      }
+      return artifact;
+    }
   );
-  if (!request) return subscription;
-  void promise
-    .then(
-      (artifact) => {
-        if (artifact && request.consumers.size > 0 && compatibleSvgArtifactRequests.get(requestIdentity) === request) {
-          rememberCompatibleSvgArtifact(requestIdentity, artifact);
-        }
-        settleCompatibleSvgRequest(request, { value: artifact });
-      },
-      (error: unknown) => settleCompatibleSvgRequest(request, { error })
-    )
-    .finally(remove);
-  return subscription;
 }
 
 export function refreshCompatibleSvgPoster(
   artifact: CompatibleSvgArtifact,
   options: Pick<CompatibleSvgArtifactOptions, 'renderPoster' | 'signal'> = {}
 ): Promise<CompatibleSvgArtifact> {
-  if (options.signal?.aborted) {
-    return Promise.reject(new Error('SVG 海报重建已取消'));
-  }
-  const { subscription, request, promise, remove } = startCompatibleSvgRequest(
+  if (options.signal?.aborted) return Promise.reject(new Error('SVG 海报重建已取消'));
+  return runCompatibleSvgRequest(
     compatibleSvgPosterRefreshes,
     artifact,
     options.signal,
@@ -156,38 +143,27 @@ export function refreshCompatibleSvgPoster(
         remainingMs
       );
       return artifactWithPoster(artifact, poster);
-    }
-  );
-  if (!request) return subscription;
-  void promise
-    .then((refreshed) => {
-      if (!refreshed) {
-        throw new Error('SVG 海报重建超时');
-      }
+    },
+    (refreshed, request) => {
+      if (!refreshed) throw new Error('SVG 海报重建超时');
       if (request.consumers.size > 0 && compatibleSvgArtifactCache.peek(artifact.requestIdentity) === artifact) {
         rememberCompatibleSvgArtifact(artifact.requestIdentity, refreshed);
       }
       return refreshed;
-    })
-    .then(
-      (refreshed) => settleCompatibleSvgRequest(request, { value: refreshed }),
-      (error: unknown) => settleCompatibleSvgRequest(request, { error })
-    )
-    .finally(remove);
-  return subscription;
+    }
+  );
 }
 
-function startCompatibleSvgRequest<Key, T>(
+function runCompatibleSvgRequest<Key, T>(
   requests: Map<Key, CompatibleSvgSharedRequest<T>>,
   key: Key,
   signal: AbortSignal | undefined,
   canceledValue: () => NoInfer<T>,
-  run: CompatibleSvgWorkItem['run']
+  run: CompatibleSvgWorkItem['run'],
+  onResult: (result: CompatibleSvgArtifact | null, request: CompatibleSvgSharedRequest<T>) => T
 ) {
   const pending = requests.get(key);
-  if (pending && !pending.settled) {
-    return { subscription: subscribeCompatibleSvgRequest(pending, signal, canceledValue) };
-  }
+  if (pending && !pending.settled) return subscribeCompatibleSvgRequest(pending, signal, canceledValue);
   const remove = () => {
     if (requests.get(key) === request) requests.delete(key);
   };
@@ -206,7 +182,14 @@ function startCompatibleSvgRequest<Key, T>(
   const work = scheduleCompatibleSvgWork(run);
   cancelWork = work.cancel;
   if (!request.consumers.size) request.onEmpty();
-  return { subscription, request, promise: work.promise, remove };
+  void work.promise
+    .then((result) => onResult(result, request))
+    .then(
+      (value) => settleCompatibleSvgRequest(request, { value }),
+      (error: unknown) => settleCompatibleSvgRequest(request, { error })
+    )
+    .finally(remove);
+  return subscription;
 }
 
 async function loadCompatibleSvgArtifact(

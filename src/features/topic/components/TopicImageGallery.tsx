@@ -1,5 +1,5 @@
 import { useMemo, useRef } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { Text, View } from 'react-native';
 import { Carousel, type CarouselRef } from 'react-native-reanimated-carousel';
 import { RenderHTMLSource } from 'react-native-render-html';
 import { ChevronLeft, ChevronRight } from 'lucide-react-native';
@@ -7,16 +7,10 @@ import type { CompiledForumContentRow } from '@/domain/forum/topicContentSplit';
 import { OriginalImageUpgradeBoundary } from '@/platform/media/originalImageLoading';
 import { IconButton } from '@/ui/controls/ButtonControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import {
-  fontFamilyValue,
-  readerRadii,
-  type ReaderStyleSettings,
-  type ReaderTheme,
-  textSizeStyle
-} from '@/ui/theme/tokens';
 import { TopicContentPresentationProvider } from '../rendering/TopicContentPresentation';
 import { useTopicImageGallery, useTopicSplitDisclosureScopeKey } from '../rendering/TopicSplitDisclosure';
 import { useTopicSelectionCancel } from '../selection/TopicSelectionSurface';
+import { createTopicImageGalleryStyles } from '../postStyles';
 
 const MAX_GALLERY_DOTS = 7;
 
@@ -27,7 +21,7 @@ export function TopicImageGallery({
   contentWidth: number;
   row: Extract<CompiledForumContentRow, { type: 'imageGallery' }>;
 }) {
-  const { styles } = useReaderThemeStyles(createStyles);
+  const { styles } = useReaderThemeStyles(createTopicImageGalleryStyles);
   const { index, select } = useTopicImageGallery(row.semanticId);
   const scopeKey = useTopicSplitDisclosureScopeKey();
   const current = Math.min(index, row.slides.length - 1);
@@ -104,61 +98,4 @@ export function TopicImageGallery({
       ) : null}
     </View>
   );
-}
-
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const fontFamily = fontFamilyValue(settings.uiFontFamily);
-  return StyleSheet.create({
-    gallery: { gap: 8, marginBottom: 10, marginTop: 6 },
-    viewport: {
-      backgroundColor: theme.surface2,
-      borderColor: theme.line,
-      borderRadius: readerRadii.content,
-      borderWidth: StyleSheet.hairlineWidth,
-      overflow: 'hidden'
-    },
-    slide: { alignItems: 'center', justifyContent: 'center' },
-    controlsRow: {
-      alignItems: 'center',
-      justifyContent: 'center'
-    },
-    stepper: {
-      alignItems: 'center',
-      backgroundColor: theme.surface2,
-      borderColor: theme.line,
-      borderRadius: readerRadii.pill,
-      borderWidth: StyleSheet.hairlineWidth,
-      flexDirection: 'row',
-      gap: 2,
-      paddingHorizontal: 2
-    },
-    indicatorGroup: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      gap: 8,
-      paddingHorizontal: 6
-    },
-    dots: {
-      alignItems: 'center',
-      flexDirection: 'row',
-      gap: 4
-    },
-    dot: {
-      backgroundColor: theme.lineStrong,
-      borderRadius: readerRadii.pill,
-      height: 5,
-      width: 5
-    },
-    dotActive: {
-      backgroundColor: theme.primary,
-      width: 14
-    },
-    counter: {
-      color: theme.muted,
-      fontFamily,
-      ...textSizeStyle(Math.round(12 * settings.uiFontScale)),
-      fontVariant: ['tabular-nums'],
-      fontWeight: '600'
-    }
-  });
 }

@@ -12,10 +12,11 @@ export default defineConfig({
     }
   },
   test: {
+    css: { include: [/editorRuntime\.less\?inline$/] },
     setupFiles: [fileURLToPath(new URL('./tests/unit/setup.ts', import.meta.url))],
     environment: 'node',
-    pool: 'forks',
-    maxWorkers: 2,
+    pool: 'threads',
+    maxWorkers: '50%',
     server: {
       deps: {
         inline: ['@react-native-async-storage/async-storage']

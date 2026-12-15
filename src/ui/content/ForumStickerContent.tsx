@@ -1,5 +1,5 @@
 import { useState, type ComponentProps, type ReactNode } from 'react';
-import { StyleSheet, Text, View, type ImageStyle, type StyleProp, type TextStyle, type ViewStyle } from 'react-native';
+import { Text, View, type ImageStyle, type StyleProp, type TextStyle, type ViewStyle } from 'react-native';
 import { Image as ExpoImage } from 'expo-image';
 import type RenderHTML from 'react-native-render-html';
 import { TChildrenRenderer, type CustomBlockRenderer, type TNode } from 'react-native-render-html';
@@ -15,6 +15,7 @@ import { compatibleImageRequestIdentity } from '@/platform/media/compatibleImage
 import type { ForumMediaRequestContext } from '@/platform/media/mediaRequestContext';
 import { normalizeMediaReferrerPolicy, type MediaReferrerPolicy } from '@/domain/forum/mediaReferrer';
 import { useForumContentWidth } from './ForumContentWidth';
+import { stickerStyles as styles } from './styles';
 
 export type ForumStickerImageRenderProps = {
   accessibilityLabel?: string;
@@ -132,23 +133,3 @@ export function createForumStickerRenderers({
     [FORUM_STICKER_TAG]: ForumStickerRenderer
   } satisfies NonNullable<ComponentProps<typeof RenderHTML>['renderers']>;
 }
-
-const styles = StyleSheet.create({
-  image: {
-    marginHorizontal: 2
-  },
-  inlineMediaLine: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    flexWrap: 'wrap'
-  },
-  stickerRow: {
-    alignItems: 'center',
-    alignSelf: 'flex-start',
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    marginBottom: 10,
-    marginTop: 8,
-    rowGap: 6
-  }
-});

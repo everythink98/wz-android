@@ -131,11 +131,8 @@ internal class ForumSelectionPlatformActions(
 
   private fun startExternalActivity(intent: Intent): Boolean = try {
     val activity = activityProvider() ?: (context as? Activity)
-    if (activity != null) {
-      activity.startActivity(intent)
-    } else {
-      context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-    }
+    if (activity != null) activity.startActivity(intent)
+    else context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     true
   } catch (error: RuntimeException) {
     Log.w(LOG_TAG, "system text action could not start", error)
@@ -164,11 +161,10 @@ internal object TextClassifierApi28 {
     hostView: View,
     classification: TextClassification,
     startExternalActivity: (Intent) -> Boolean
-  ): List<ForumSelectionSystemAction> {
-    if (classification.actions.isEmpty()) {
-      return fromLegacyClassification(hostView, classification, startExternalActivity)
-    }
-    return fromRemoteActions(hostView, classification.actions)
+  ): List<ForumSelectionSystemAction> = if (classification.actions.isEmpty()) {
+    fromLegacyClassification(hostView, classification, startExternalActivity)
+  } else {
+    fromRemoteActions(hostView, classification.actions)
   }
 
   @Suppress("DEPRECATION")
@@ -193,12 +189,8 @@ internal object TextClassifierApi28 {
         showAsAction = MenuItem.SHOW_AS_ACTION_ALWAYS,
         finishSelectionOnSuccess = true,
         invoke = {
-          if (clickListener != null) {
-            clickListener.onClick(hostView)
-            true
-          } else {
-            intent?.let(startExternalActivity) == true
-          }
+          if (clickListener != null) { clickListener.onClick(hostView); true }
+          else intent?.let(startExternalActivity) == true
         }
       )
     )
@@ -209,25 +201,15 @@ internal object TextClassifierApi28 {
     remoteActions: List<android.app.RemoteAction>
   ): List<ForumSelectionSystemAction> {
     val context = hostView.context
-    val actions = remoteActions
-      .filter { it.isEnabled }
-      .distinctBy { it.actionIntent }
+    val actions = remoteActions.filter { it.isEnabled }.distinctBy { it.actionIntent }
     return actions.mapIndexed { index, action ->
       ForumSelectionSystemAction(
         key = "smart:$index",
         title = action.title,
         contentDescription = action.contentDescription,
-        icon = if (action.shouldShowIcon()) {
-          runCatching { action.icon.loadDrawable(context) }.getOrNull()
-        } else {
-          null
-        },
+        icon = if (action.shouldShowIcon()) runCatching { action.icon.loadDrawable(context) }.getOrNull() else null,
         enabled = true,
-        order = if (index == 0) {
-          SYSTEM_ACTION_ORDER_ASSIST
-        } else {
-          SYSTEM_ACTION_ORDER_SECONDARY_ASSIST + index - 1
-        },
+        order = if (index == 0) SYSTEM_ACTION_ORDER_ASSIST else SYSTEM_ACTION_ORDER_SECONDARY_ASSIST + index - 1,
         showAsAction = if (index == 0) MenuItem.SHOW_AS_ACTION_ALWAYS else MenuItem.SHOW_AS_ACTION_NEVER,
         finishSelectionOnSuccess = true,
         invoke = {

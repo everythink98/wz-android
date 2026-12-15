@@ -111,6 +111,19 @@ function failDocument(document: CreditDocumentRecord, description: string) {
   document.error = `LDC 页面加载失败：${description || '请检查网络后重试。'}`;
 }
 
+function replaceDocument(
+  doc: CreditWebViewDocumentState,
+  url: string,
+  phase: CreditDocumentRecord['phase'],
+  progress: CreditDocumentRecord['progress'],
+  failure?: string
+) {
+  const record: CreditDocumentRecord = { url, phase, progress };
+  if (failure !== undefined) failDocument(record, failure);
+  doc.current = record;
+  doc.pending = null;
+}
+
 type CreditAuthModalProps = {
   panel: ReturnType<typeof useLinuxDoCreditAuthController>['panel'];
   styles: AccountHostStyles;
@@ -192,19 +205,17 @@ function ManualCreditAuthModal({ panel, styles, webViewBlockMessage }: CreditAut
     const page = currentPage();
     return page?.kind === 'document' ? page : null;
   };
+  const reopenPage = (key: number, error: string) => {
+    const next = { kind: 'reopen' as const, key: key + 1, error };
+    activePage.current = next;
+    setSnapshot(projectCreditPage(next));
+  };
   const updateDeadline = useWebViewLoadDeadline({
     enabled: mounted && snapshot.kind === 'document',
     loading: snapshot.loading,
     webViewKey: snapshot.key,
     onTimeout: (key) => {
-      if (activePage.current?.key !== key) return;
-      const next = {
-        kind: 'reopen' as const,
-        key: key + 1,
-        error: 'LDC 页面打开超时：请检查网络后重新打开。'
-      };
-      activePage.current = next;
-      setSnapshot(projectCreditPage(next));
+      if (activePage.current?.key === key) reopenPage(key, 'LDC 页面打开超时：请检查网络后重新打开。');
     }
   });
   const publishPage = (page: CreditWebViewPage) => {
@@ -292,14 +303,13 @@ function ManualCreditAuthModal({ panel, styles, webViewBlockMessage }: CreditAut
               panel.webViewRef.current?.stopLoading();
               retireDocument(doc);
               retirePending(doc);
-              const current: CreditDocumentRecord = {
-                url: doc.current?.url || doc.sourceUri,
-                phase: 'failed',
-                progress: 'started'
-              };
-              failDocument(current, '无法在应用内确认此验证页面，请重试或打开官网。');
-              doc.current = current;
-              doc.pending = null;
+              replaceDocument(
+                doc,
+                doc.current?.url || doc.sourceUri,
+                'failed',
+                'started',
+                '无法在应用内确认此验证页面，请重试或打开官网。'
+              );
               publishPage(doc);
               return;
             }
@@ -322,12 +332,13 @@ function ManualCreditAuthModal({ panel, styles, webViewBlockMessage }: CreditAut
             doc.deferredHttpError = null;
             retireDocument(doc);
             if (doc.pending !== nextUrl) retirePending(doc);
-            const url = nextUrl || doc.pending || doc.current?.url || doc.sourceUri;
-            doc.current = { url, phase: 'loading', progress: 'started' };
-            doc.pending = null;
-            if (matchedDeferredHttpError) {
-              failDocument(doc.current, `HTTP ${matchedDeferredHttpError.statusCode}`);
-            }
+            replaceDocument(
+              doc,
+              nextUrl || doc.pending || doc.current?.url || doc.sourceUri,
+              'loading',
+              'started',
+              matchedDeferredHttpError ? `HTTP ${matchedDeferredHttpError.statusCode}` : undefined
+            );
             publishPage(doc);
           }}
           // Android onLoadStart is backed by doUpdateVisitedHistory and must not advance main-frame state or clear errors.
@@ -342,17 +353,16 @@ function ManualCreditAuthModal({ panel, styles, webViewBlockMessage }: CreditAut
             const deferred = doc.deferredHttpError;
             if (!failed && deferred && eventUrl === deferred.url && (!doc.pending || matchesPending)) {
               if (!matchesCurrent) retireDocument(doc);
-              doc.current = {
-                url: eventUrl,
-                phase: 'failed',
-                progress:
-                  matchesCurrent && doc.current && hasMainFrameStarted(doc.current)
-                    ? 'finished'
-                    : 'finished-before-start'
-              };
-              doc.pending = null;
+              replaceDocument(
+                doc,
+                eventUrl,
+                'failed',
+                matchesCurrent && doc.current && hasMainFrameStarted(doc.current)
+                  ? 'finished'
+                  : 'finished-before-start',
+                `HTTP ${deferred.statusCode}`
+              );
               doc.deferredHttpError = null;
-              failDocument(doc.current, `HTTP ${deferred.statusCode}`);
               publishPage(doc);
               return;
             }
@@ -366,12 +376,7 @@ function ManualCreditAuthModal({ panel, styles, webViewBlockMessage }: CreditAut
             if (matchesPending && doc.pending) {
               if (failed || !doc.current) {
                 retireDocument(doc);
-                doc.current = {
-                  url: eventUrl || doc.pending,
-                  phase: failed ? 'failed' : 'settled',
-                  progress: 'finished-before-start'
-                };
-                doc.pending = null;
+                replaceDocument(doc, eventUrl || doc.pending, failed ? 'failed' : 'settled', 'finished-before-start');
                 doc.deferredHttpError = null;
                 publishPage(doc);
               }
@@ -385,11 +390,7 @@ function ManualCreditAuthModal({ panel, styles, webViewBlockMessage }: CreditAut
               creditNavigationAllowed(event.nativeEvent)
             ) {
               retireDocument(doc);
-              doc.current = {
-                url: eventUrl,
-                phase: 'settled',
-                progress: 'finished-before-start'
-              };
+              replaceDocument(doc, eventUrl, 'settled', 'finished-before-start');
               publishPage(doc);
             }
           }}
@@ -417,26 +418,22 @@ function ManualCreditAuthModal({ panel, styles, webViewBlockMessage }: CreditAut
             doc.deferredHttpError = null;
             if (matchesPending && doc.pending) {
               retireDocument(doc);
-              doc.current = {
-                url: eventUrl,
-                phase: 'failed',
-                progress: 'awaiting-start'
-              };
-              doc.pending = null;
+              replaceDocument(doc, eventUrl, 'failed', 'awaiting-start', event.nativeEvent.description);
             } else if (matchesCurrent && doc.current) {
               if (!eventUrl) doc.pending = null;
               if (hasLoadEnded(doc.current)) doc.current.progress = 'finished-before-start';
+              failDocument(doc.current, event.nativeEvent.description);
             } else {
               retireDocument(doc);
               if (doc.pending !== eventUrl) retirePending(doc);
-              doc.current = {
-                url: eventUrl || doc.pending || doc.sourceUri,
-                phase: 'failed',
-                progress: 'awaiting-start'
-              };
-              doc.pending = null;
+              replaceDocument(
+                doc,
+                eventUrl || doc.pending || doc.sourceUri,
+                'failed',
+                'awaiting-start',
+                event.nativeEvent.description
+              );
             }
-            failDocument(doc.current, event.nativeEvent.description);
             publishPage(doc);
           }}
           onHttpError={(event) => {
@@ -450,8 +447,7 @@ function ManualCreditAuthModal({ panel, styles, webViewBlockMessage }: CreditAut
             if (eventUrl === CREDIT_HOME_URL && statusCode === 403) {
               if (matchesPending && doc.pending) {
                 if (doc.current && doc.current.url !== eventUrl) retireDocument(doc);
-                doc.current = { url: eventUrl, phase: 'loading', progress: 'awaiting-start' };
-                doc.pending = null;
+                replaceDocument(doc, eventUrl, 'loading', 'awaiting-start');
               }
               doc.deferredHttpError = null;
               publishPage(doc);
@@ -459,10 +455,8 @@ function ManualCreditAuthModal({ panel, styles, webViewBlockMessage }: CreditAut
             }
             if (matchesPending && doc.pending) {
               retireDocument(doc);
-              doc.current = { url: eventUrl, phase: 'failed', progress: 'awaiting-start' };
-              doc.pending = null;
+              replaceDocument(doc, eventUrl, 'failed', 'awaiting-start', `HTTP ${statusCode}`);
               doc.deferredHttpError = null;
-              failDocument(doc.current, `HTTP ${statusCode}`);
               publishPage(doc);
               return;
             }
@@ -478,9 +472,7 @@ function ManualCreditAuthModal({ panel, styles, webViewBlockMessage }: CreditAut
             const doc = currentDocument();
             if (!doc) return;
             updateDeadline(doc.key, false);
-            const next = { kind: 'reopen' as const, key: doc.key + 1, error: 'LDC 登录页面已停止，请刷新页面重试。' };
-            activePage.current = next;
-            setSnapshot(projectCreditPage(next));
+            reopenPage(doc.key, 'LDC 登录页面已停止，请刷新页面重试。');
           }}
           renderError={() => <View style={styles.webView} />}
         />

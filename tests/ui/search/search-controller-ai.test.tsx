@@ -1,9 +1,14 @@
 import { lastTopicPage, verificationRequiredPage } from '../../helpers/topicPage';
 import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
-import { projectTestAccountSessions, testAccountUser } from '../../helpers/accountSessions';
+import {
+  createLoggedInSession,
+  createSessionRuntimeSnapshot,
+  createSiteSessionStates,
+  projectTestAccountSessions
+} from '../../helpers/accountSessions';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { act, renderHook, waitFor } from '@testing-library/react-native';
-import { actAndWait } from '../../helpers/actAndWait';
+import { actRejectAndWait, actStart, actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 import { useLayoutEffect } from 'react';
 import { useSearchCandidateQueries } from '@/features/search/DiscourseFilterPickers';
 import { useSearchController } from '@/features/search/useSearchController';
@@ -11,11 +16,10 @@ import type { AccountReconcileResult } from '@/domain/session/sessionContracts';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { DEFAULT_SEARCH_FILTERS, type SearchFilterState } from '@/domain/forum/searchFilters';
-import { createSiteSessionStates } from '@/domain/session/siteSessionState';
 import type { SiteSessionState, SiteSessionViewModels } from '@/domain/session/siteSessionState';
 import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { createReadGateway, type ReadGateway } from '@/sources/readGateway';
-import type { SearchResponse, Source, Topic } from '@/domain/forum/models';
+import type { FeedSource, SearchResponse, Source, Topic } from '@/domain/forum/models';
 import { isSessionSource, type SessionSource } from '@/domain/forum/sourceCatalog';
 import { projectContentSourcePreferences } from '@/domain/reader/contentSourcePreferences';
 import { resolveForumReadPlan, type ForumReadOperation } from '@/domain/forum/readPlan';
@@ -23,28 +27,33 @@ import { appQueryClient, forumQueryKeys } from '@/platform/query/serverState';
 import { initialForumSessionEpochs, type ForumSessionEpochs } from '@/platform/query/sessionEpochs';
 import { resetForumSourceQueries } from '@/features/account/sessionQueryOwnership';
 import { QueryTestWrapper } from '../QueryTestWrapper';
+import { expectCalledOnce, expectNoCalls } from '../checks';
+import { createTestTopic } from '../../helpers/topicFixtures';
 
 const mockStorageGetItem = jest.fn<(key: string) => Promise<string | null>>(async () => null);
 const mockStorageSetItem = jest.fn<(key: string, value: string) => Promise<void>>(async () => undefined);
 
-jest.mock('@react-native-async-storage/async-storage', () => ({
-  __esModule: true,
-  default: {
+jest.mock('@react-native-async-storage/async-storage', () =>
+  require('../storageMock').createEmptyAsyncStorageMock({
     getItem: (key: string) => mockStorageGetItem(key),
     setItem: (key: string, value: string) => mockStorageSetItem(key, value)
-  }
-}));
+  })
+);
+
+type Deferred<T> = ReturnType<typeof Promise.withResolvers<T>>;
+type DiagnosticEvents = ReturnType<typeof captureDiagnosticEvents>;
 
 const defaultSearchSources = projectContentSourcePreferences(undefined).enabledSources;
-const standardTopic: Topic = {
-  source: 'linuxdo',
-  id: '1',
+const DEFAULT_CATEGORIES: Parameters<typeof useSearchController>[0]['categories'] = [
+  { source: 'linuxdo', id: '4', name: '开发调优', slug: 'dev' }
+];
+const EMPTY_CATEGORIES: Parameters<typeof useSearchController>[0]['categories'] = [];
+
+const standardTopic: Topic = createTestTopic('linuxdo', '1', {
   title: '普通结果',
-  author: 'alice',
-  url: 'https://linux.do/t/1',
   createdAt: '2026-07-17T00:00:00.000Z',
   replyCount: 1
-};
+});
 
 const aiOnlyTopic: Topic = {
   ...standardTopic,
@@ -54,20 +63,34 @@ const aiOnlyTopic: Topic = {
   isAiGenerated: true
 };
 
+const SOURCE_TOPIC_URLS: Record<Source, (id: string) => string> = {
+  linuxdo: (id) => `https://linux.do/t/${id}`,
+  v2ex: (id) => `https://www.v2ex.com/t/${id}`,
+  nodeseek: (id) => `https://www.nodeseek.com/post-${id}-1`,
+  yaohuo: (id) => `https://www.yaohuo.me/bbs-${id}.html`
+};
+
+function topicFor(source: Source, id = '1', overrides: Partial<Topic> = {}): Topic {
+  return { ...standardTopic, source, id, url: SOURCE_TOPIC_URLS[source](id), ...overrides };
+}
+
 const LINUXDO_RELEVANCE_FILTERS: SearchFilterState = {
   ...DEFAULT_SEARCH_FILTERS,
   linuxdo: { ...DEFAULT_SEARCH_FILTERS.linuxdo, order: 'relevance' }
 };
 
+const LINUXDO_LATEST_FILTERS: SearchFilterState = {
+  ...DEFAULT_SEARCH_FILTERS,
+  linuxdo: { ...DEFAULT_SEARCH_FILTERS.linuxdo, order: 'latest' }
+};
+
+const ORDINARY_EMPTY_PAGE = { ...lastTopicPage([]), noMatches: true as const };
+
 function loggedInSession(site: SessionSource): SiteSessionState {
-  return {
-    currentUser: testAccountUser(site),
-    site,
-    status: 'logged-in',
-    cookieSummary: ['session-present'],
-    isVerifying: false
-  };
+  return createLoggedInSession(site, { cookieSummary: ['session-present'] });
 }
+
+const anonymousSessions = projectTestAccountSessions(createSiteSessionStates());
 
 const loggedInSessions = projectTestAccountSessions(
   createSiteSessionStates({
@@ -81,10 +104,7 @@ const loggedInYaohuoSessions = projectTestAccountSessions(
     linuxdo: loggedInSession('linuxdo'),
     nodeseek: loggedInSession('nodeseek'),
     yaohuo: {
-      site: 'yaohuo',
-      status: 'logged-in',
-      cookieSummary: ['session-present'],
-      isVerifying: false,
+      ...loggedInSession('yaohuo'),
       currentUser: {
         source: 'yaohuo',
         id: '7',
@@ -95,161 +115,373 @@ const loggedInYaohuoSessions = projectTestAccountSessions(
   })
 );
 
-function createGateway({
-  searchSemanticTopics,
-  searchTopics
-}: {
-  searchSemanticTopics?: ReadGateway['searchSemanticTopics'];
-  searchTopics: ReadGateway['searchTopics'];
-}) {
+function sessionsWithUnknownIdentity(site: SessionSource, summaryLabel = '账号状态尚未核对'): SiteSessionViewModels {
   return {
-    getReadPlan: (source: Source, operation: ForumReadOperation) =>
-      resolveForumReadPlan(
-        source,
-        operation,
-        true,
-        isSessionSource(source)
-          ? {
-              source,
-              authenticated: true,
-              authSurfaceOpen: false,
-              identityKey: `${source}:test`,
-              identityTrust: 'confirmed',
-              sessionEpoch: 0,
-              sourceEnabled: true
-            }
-          : undefined
-      ),
-    searchSemanticTopics:
-      searchSemanticTopics ?? jest.fn<ReadGateway['searchSemanticTopics']>(async () => lastTopicPage([])),
-    searchTagOptions: jest.fn(async () => []),
-    searchUserOptions: jest.fn(async () => []),
-    searchTopics
-  } as unknown as ReadGateway;
-}
-
-function createGatewayWithBareSemanticMock(searchTopics: ReadGateway['searchTopics']) {
-  return createGateway({ searchSemanticTopics: jest.fn<ReadGateway['searchSemanticTopics']>(), searchTopics });
-}
-
-function firstSearchPage(items: Topic[]) {
-  return { items, errors: {}, hasMore: true, nextPage: 2 };
-}
-
-async function reconcileSameIdentity(source: SessionSource): Promise<AccountReconcileResult> {
-  return {
-    status: 'same',
-    session: loggedInSession(source)
+    ...loggedInSessions,
+    [site]: { ...loggedInSessions[site], canWrite: false, identityTrust: 'unknown', summaryLabel }
   };
 }
 
-type SearchTestOptions = Partial<
-  Pick<
-    Parameters<typeof useSearchController>[0],
-    | 'notify'
-    | 'showLinuxDoVerification'
-    | 'showNodeSeekVerification'
-    | 'showYaohuoLogin'
-    | 'sessionViewModels'
-    | 'reconcileIdentityStatus'
-    | 'onOpenExternalSearch'
-  >
-> & {
-  getSessionEpochs?: () => ForumSessionEpochs;
-  getEnabledSearchSources?: () => readonly Source[];
-  getAuthSurfaceOpen?: (source: SessionSource) => boolean;
-};
+function firstSearchPage(items: Topic[], nextPage = 2) {
+  return { items, errors: {}, hasMore: true, nextPage };
+}
 
-function renderSearchController(
-  readGateway: ReadGateway,
-  {
-    notify = jest.fn(),
-    showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>(),
-    getSessionEpochs = () => initialForumSessionEpochs,
-    sessionViewModels = loggedInSessions,
-    showNodeSeekVerification = jest.fn(),
-    showYaohuoLogin = jest.fn(),
-    getEnabledSearchSources = () => defaultSearchSources,
-    reconcileIdentityStatus = jest.fn(reconcileSameIdentity),
-    onOpenExternalSearch = jest.fn<(url: string) => void>(),
-    getAuthSurfaceOpen = () => false
-  }: SearchTestOptions = {}
-) {
-  appQueryClient.clear();
-  const getReadPlan = (source: Source, operation: ForumReadOperation) =>
-    resolveForumReadPlan(
+function timedOutPage(items: Topic[] = []): SearchResponse {
+  return { ...lastTopicPage(items), timedOut: true };
+}
+
+function ordinaryErrorPage(source: Source, message: string, overrides: Partial<SearchResponse> = {}): SearchResponse {
+  return { ...lastTopicPage([]), errors: { [source]: { kind: 'ordinary', message } }, ...overrides };
+}
+
+function parseEmptyPage(nextPage: number): SearchResponse {
+  return annotateSourceDiagnosticSummary(firstSearchPage([], nextPage), {
+    parserVariant: 'discourse-search',
+    candidateCount: 2,
+    validCount: 0,
+    droppedCount: 2,
+    isExpectedEmpty: false
+  });
+}
+
+function loginRequiredError(message = '妖火需要登录') {
+  return Object.assign(new Error(message), { kind: 'login-required' as const });
+}
+
+function rateLimitError(message = '您执行此操作的次数过多，请稍后再试。') {
+  return Object.assign(new Error(message), { status: 429 });
+}
+
+function mockSearchTopics(impl?: ReadGateway['searchTopics']) {
+  return impl ? jest.fn<ReadGateway['searchTopics']>(impl) : jest.fn<ReadGateway['searchTopics']>();
+}
+
+function mockSemanticTopics(impl?: ReadGateway['searchSemanticTopics']) {
+  return impl ? jest.fn<ReadGateway['searchSemanticTopics']>(impl) : jest.fn<ReadGateway['searchSemanticTopics']>();
+}
+
+function abortablePromise<T>(signal?: AbortSignal, message = 'aborted'): Promise<T> {
+  return new Promise<T>((_resolve, reject) => {
+    signal?.addEventListener('abort', () => reject(new Error(message)), { once: true });
+  });
+}
+
+function abortFirstCallThen<T>(fallback: T) {
+  const signals: AbortSignal[] = [];
+  const fn = jest.fn(async ({ signal }: { signal?: AbortSignal }) => {
+    if (signal) signals.push(signal);
+    return signals.length === 1 ? abortablePromise<T>(signal) : fallback;
+  });
+  return { fn, signals };
+}
+
+function buildReadPlan({
+  getEnabledSources = () => defaultSearchSources,
+  getSessions = () => loggedInYaohuoSessions,
+  getSessionEpochs = () => initialForumSessionEpochs,
+  getAuthSurfaceOpen = () => false,
+  getForegroundReadDuringHandoff = () => false
+}: {
+  getEnabledSources?: () => readonly Source[];
+  getSessions?: () => SiteSessionViewModels;
+  getSessionEpochs?: () => ForumSessionEpochs;
+  getAuthSurfaceOpen?: (source: SessionSource) => boolean;
+  getForegroundReadDuringHandoff?: (source: SessionSource) => boolean;
+} = {}): ReadGateway['getReadPlan'] {
+  return (source: Source, operation: ForumReadOperation) => {
+    const session = isSessionSource(source) ? getSessions()[source] : undefined;
+    return resolveForumReadPlan(
       source,
       operation,
-      getEnabledSearchSources().includes(source),
-      isSessionSource(source)
+      getEnabledSources().includes(source),
+      session && isSessionSource(source)
         ? {
             source,
-            authenticated: sessionViewModels[source].isLoggedIn,
+            authenticated: session.isLoggedIn,
             authSurfaceOpen: getAuthSurfaceOpen(source),
-            identityKey: `${source}:test`,
-            identityTrust: sessionViewModels[source].identityTrust,
+            identityKey: session.isLoggedIn ? `${source}:test` : `${source}:anonymous`,
+            identityTrust: session.identityTrust,
             sessionEpoch: getSessionEpochs()[source],
-            sourceEnabled: true
+            sourceEnabled: true,
+            ...(getForegroundReadDuringHandoff(source) ? { foregroundReadDuringHandoff: true } : {})
           }
         : undefined
     );
-  const readGatewayWithPlans = {
-    ...readGateway,
-    getReadPlan,
-    searchTopics: async (
-      request: Parameters<ReadGateway['searchTopics']>[0],
-      context?: Parameters<ReadGateway['searchTopics']>[1]
-    ) => {
-      const plan = getReadPlan(request.source, 'search');
-      if (plan.state === 'blocked') {
-        const loginRequired = plan.reason === 'login-required';
-        throw Object.assign(new Error(loginRequired ? '请先登录该内容源' : '登录状态核对失败，请重试'), {
-          kind: loginRequired ? ('login-required' as const) : ('ordinary' as const),
-          reason: plan.reason,
-          retryable: !loginRequired,
-          source: request.source
-        });
-      }
-      return readGateway.searchTopics(request, context);
-    }
-  } as ReadGateway;
-  return renderHook(
-    () =>
-      useSearchController({
-        categories: [{ source: 'linuxdo', id: '4', name: '开发调优', slug: 'dev' }],
-        enabledSearchSources: getEnabledSearchSources(),
-        sessionEpochs: getSessionEpochs(),
-        linuxDoVerificationActive: false,
-        notify,
-        onOpenExternalSearch,
-        reconcileIdentityStatus,
-        active: true,
-        sessionViewModels,
-        showLinuxDoVerification,
-        showNodeSeekVerification,
-        showYaohuoLogin,
-        readGateway: readGatewayWithPlans
-      }),
-    { wrapper: QueryTestWrapper }
-  );
+  };
 }
 
-function runSearch(
-  hook: Awaited<ReturnType<typeof renderSearchController>>,
-  options: Parameters<typeof hook.result.current.runSearch>[0]
+function asMock<F extends (...args: never[]) => unknown>(fn: F | undefined, fallback: F): jest.Mock<F> {
+  return fn && jest.isMockFunction(fn) ? (fn as jest.Mock<F>) : jest.fn<F>(fn ?? fallback);
+}
+
+async function reconcileSameIdentity(source: SessionSource): Promise<AccountReconcileResult> {
+  return { status: 'same', session: loggedInSession(source) };
+}
+
+type RenderSearchOptions = {
+  gateway?: ReadGateway;
+  searchTopics?: ReadGateway['searchTopics'];
+  searchSemanticTopics?: ReadGateway['searchSemanticTopics'];
+  bareSemantic?: boolean;
+  searchTagOptions?: ReadGateway['searchTagOptions'];
+  searchUserOptions?: ReadGateway['searchUserOptions'];
+  preserveGatewayReadPlan?: boolean;
+  categories?: Parameters<typeof useSearchController>[0]['categories'];
+  enabledSearchSources?: readonly Source[];
+  sessionViewModels?: SiteSessionViewModels;
+  reconcileIdentityStatus?: (source: SessionSource) => Promise<AccountReconcileResult>;
+  showYaohuoLogin?: (message?: string, recovery?: ReadRecovery) => void;
+  getActive?: () => boolean;
+  getLinuxDoVerificationActive?: () => boolean;
+  getSessionViewModels?: () => SiteSessionViewModels;
+  getSessionEpochs?: () => ForumSessionEpochs;
+  getEnabledSearchSources?: () => readonly Source[];
+  getAuthSurfaceOpen?: (source: SessionSource) => boolean;
+  getForegroundReadDuringHandoff?: (source: SessionSource) => boolean;
+  onRender?: (controller: ReturnType<typeof useSearchController>) => void;
+};
+
+async function renderSearch({
+  gateway,
+  searchTopics,
+  searchSemanticTopics,
+  bareSemantic = false,
+  searchTagOptions,
+  searchUserOptions,
+  preserveGatewayReadPlan = false,
+  categories = DEFAULT_CATEGORIES,
+  enabledSearchSources = defaultSearchSources,
+  sessionViewModels = loggedInSessions,
+  reconcileIdentityStatus,
+  showYaohuoLogin,
+  getActive = () => true,
+  getLinuxDoVerificationActive = () => false,
+  getSessionViewModels = () => sessionViewModels,
+  getSessionEpochs = () => initialForumSessionEpochs,
+  getEnabledSearchSources = () => enabledSearchSources,
+  getAuthSurfaceOpen = () => false,
+  getForegroundReadDuringHandoff = () => false,
+  onRender
+}: RenderSearchOptions = {}) {
+  appQueryClient.clear();
+  const notify = jest.fn<(message: string) => void>();
+  const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
+  const showNodeSeekVerification = jest.fn<(message: string, recovery: ReadRecovery) => void>();
+  const showYaohuoLoginMock = showYaohuoLogin
+    ? jest.fn<(message?: string, recovery?: ReadRecovery) => void>(showYaohuoLogin)
+    : jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
+  const onOpenExternalSearch = jest.fn<(url: string) => void>();
+  const reconcileIdentityStatusMock = asMock(reconcileIdentityStatus, reconcileSameIdentity);
+  const emptyPage = async () => lastTopicPage([]);
+  const searchTopicsMock = asMock<ReadGateway['searchTopics']>(searchTopics, emptyPage);
+  const searchSemanticTopicsMock = bareSemantic
+    ? mockSemanticTopics()
+    : asMock<ReadGateway['searchSemanticTopics']>(searchSemanticTopics, emptyPage);
+  const searchTagOptionsMock = asMock<ReadGateway['searchTagOptions']>(searchTagOptions, async () => []);
+  const searchUserOptionsMock = asMock<ReadGateway['searchUserOptions']>(searchUserOptions, async () => []);
+  const baseGateway =
+    gateway ??
+    ({
+      getReadPlan: buildReadPlan(),
+      searchTopics: searchTopicsMock,
+      searchSemanticTopics: searchSemanticTopicsMock,
+      searchTagOptions: searchTagOptionsMock,
+      searchUserOptions: searchUserOptionsMock
+    } as unknown as ReadGateway);
+  const getReadPlan = buildReadPlan({
+    getEnabledSources: getEnabledSearchSources,
+    getSessions: getSessionViewModels,
+    getSessionEpochs,
+    getAuthSurfaceOpen,
+    getForegroundReadDuringHandoff
+  });
+  const readGateway = preserveGatewayReadPlan
+    ? baseGateway
+    : ({
+        ...baseGateway,
+        getReadPlan,
+        searchTopics: async (
+          request: Parameters<ReadGateway['searchTopics']>[0],
+          context?: Parameters<ReadGateway['searchTopics']>[1]
+        ) => {
+          const plan = getReadPlan(request.source, 'search');
+          if (plan.state === 'blocked') {
+            const loginRequired = plan.reason === 'login-required';
+            throw Object.assign(new Error(loginRequired ? '请先登录该内容源' : '登录状态核对失败，请重试'), {
+              kind: loginRequired ? ('login-required' as const) : ('ordinary' as const),
+              reason: plan.reason,
+              retryable: !loginRequired,
+              source: request.source
+            });
+          }
+          return baseGateway.searchTopics(request, context);
+        }
+      } as ReadGateway);
+  const hook = await renderHook(
+    () => {
+      const controller = useSearchController({
+        categories,
+        enabledSearchSources: getEnabledSearchSources(),
+        sessionEpochs: getSessionEpochs(),
+        linuxDoVerificationActive: getLinuxDoVerificationActive(),
+        notify,
+        onOpenExternalSearch,
+        reconcileIdentityStatus: reconcileIdentityStatusMock,
+        active: getActive(),
+        sessionViewModels: getSessionViewModels(),
+        showLinuxDoVerification,
+        showNodeSeekVerification,
+        showYaohuoLogin: showYaohuoLoginMock,
+        readGateway
+      });
+      onRender?.(controller);
+      return controller;
+    },
+    { wrapper: QueryTestWrapper }
+  );
+  return {
+    hook,
+    gateway: baseGateway,
+    searchTopics: searchTopicsMock,
+    searchSemanticTopics: searchSemanticTopicsMock,
+    searchTagOptions: searchTagOptionsMock,
+    searchUserOptions: searchUserOptionsMock,
+    notify,
+    showLinuxDoVerification,
+    showNodeSeekVerification,
+    showYaohuoLogin: showYaohuoLoginMock,
+    onOpenExternalSearch,
+    reconcileIdentityStatus: reconcileIdentityStatusMock
+  };
+}
+
+type SearchHook = Awaited<ReturnType<typeof renderSearch>>['hook'];
+
+function waitForFirstGroup(
+  hook: SearchHook,
+  ids: string[],
+  expected: Partial<Omit<SearchHook['result']['current']['searchGroups'][number], 'items' | 'error'>> & {
+    error?: string | ReturnType<typeof expect.stringContaining>;
+  }
 ) {
+  const items = ids.map((id) => expect.objectContaining({ id }));
+  return waitFor(() => expect(hook.result.current.searchGroups[0]).toMatchObject({ items, ...expected }));
+}
+
+function runSearch(hook: SearchHook, options?: Parameters<SearchHook['result']['current']['runSearch']>[0]) {
   return actAndWait(() => hook.result.current.runSearch(options));
 }
 
-async function prepareLinuxDoSearch(hook: Awaited<ReturnType<typeof renderSearchController>>, query: string) {
+async function prepareSearch(hook: SearchHook, query: string, source?: FeedSource) {
   await act(async () => {
-    hook.result.current.setSearchSource('linuxdo');
+    if (source) hook.result.current.setSearchSource(source);
     hook.result.current.setSearchQuery(query);
   });
   await waitFor(() => {
-    expect(hook.result.current.searchSource).toBe('linuxdo');
+    if (source) expect(hook.result.current.searchSource).toBe(source);
     expect(hook.result.current.searchQuery).toBe(query);
   });
+}
+
+function setSearchSource(hook: SearchHook, source: FeedSource) {
+  return act(async () => {
+    hook.result.current.setSearchSource(source);
+  });
+}
+
+function loadMore(hook: SearchHook, source: Source, page: number, retry?: boolean) {
+  return actAndWait(() => hook.result.current.loadMoreSearchSource(source, page, retry));
+}
+
+function retrySource(hook: SearchHook, source: Source) {
+  return act(async () => {
+    hook.result.current.retrySearchSource(source);
+  });
+}
+
+function groupOf(hook: SearchHook, source: Source) {
+  return hook.result.current.searchGroups.find((group) => group.source === source);
+}
+
+function itemIds(hook: SearchHook) {
+  return hook.result.current.searchGroups[0]?.items.map(({ id }) => id);
+}
+
+function requestedPages(searchTopics: jest.Mock<ReadGateway['searchTopics']>) {
+  return searchTopics.mock.calls.map(([request]) => request.page);
+}
+
+function resolveDeferred<T>(deferred: Deferred<T>, value: T) {
+  return actResolveAndWait(deferred, () => deferred.promise, value);
+}
+
+function rejectDeferred<T>(deferred: Deferred<T>, error: Error) {
+  return actAndWait(() => {
+    deferred.reject(error);
+    return Promise.allSettled([deferred.promise]);
+  });
+}
+
+async function loadFirstPageAndMore(
+  hook: SearchHook,
+  source: Source,
+  query = 'codex',
+  filters: SearchFilterState = DEFAULT_SEARCH_FILTERS
+) {
+  await prepareSearch(hook, query, source);
+  await runSearch(hook, { query, source, filters });
+  await waitFor(() => expect(hook.result.current.searchGroups[0]?.nextPage).toBe(2));
+  const firstPageItems = hook.result.current.searchGroups[0]!.items;
+  await loadMore(hook, source, 2);
+  return firstPageItems;
+}
+
+function mockHistoryStorage(initial: string[] = [], { blockFirstWrite = false } = {}) {
+  const disk = new Map([['reader-search-history', JSON.stringify(initial)]]);
+  const pending = Promise.withResolvers<void>();
+  const writes: Promise<void>[] = [];
+  mockStorageGetItem.mockImplementation(async (key) => disk.get(key) ?? null);
+  mockStorageSetItem.mockImplementation((key, value) => {
+    const gate = blockFirstWrite && writes.length === 0 ? pending.promise : Promise.resolve();
+    const write = gate.then(() => {
+      disk.set(key, value);
+    });
+    writes.push(write);
+    return write;
+  });
+  return {
+    pending,
+    writes,
+    getSaved: () => disk.get('reader-search-history'),
+    getParsed: () => JSON.parse(disk.get('reader-search-history') ?? '[]') as string[],
+    blockNextWrite: () => {
+      const next = Promise.withResolvers<void>();
+      mockStorageSetItem.mockImplementationOnce(() => next.promise);
+      return next;
+    }
+  };
+}
+
+async function expectReopenedRecentSearches(gateway: ReadGateway, expected: string[]) {
+  const { hook: reopened } = await renderSearch({ gateway });
+  try {
+    await waitFor(() => expect(reopened.result.current.recentSearches).toEqual(expected));
+  } finally {
+    await reopened.unmount();
+  }
+}
+
+function expectSingleOperationTrace(recordedEvents: DiagnosticEvents, operation: string, traceId: string | undefined) {
+  const events = recordedEvents.filter((event) => event.operation === operation);
+  expect(events.map(({ phase }) => phase)).toEqual(['intent', 'guard', 'apply', 'finish']);
+  expect(traceId).toBe(events[0]?.traceId);
+  expect(new Set(events.map((event) => event.traceId))).toHaveProperty('size', 1);
+}
+
+function semanticFinishOutcomes(recordedEvents: DiagnosticEvents) {
+  return recordedEvents
+    .filter(({ operation, phase }) => operation === 'searchSemanticTopics' && phase === 'finish')
+    .map(({ outcome }) => outcome);
 }
 
 describe('linux.do AI search controller', () => {
@@ -259,65 +491,38 @@ describe('linux.do AI search controller', () => {
     mockStorageSetItem.mockReset().mockResolvedValue(undefined);
   });
 
-  it('does not open Google from a queued search submission after leaving Search', async () => {
+  afterEach(async () => {
+    setDiagnosticWriter(null);
+    await actAndWait(() => new Promise((resolve) => setTimeout(resolve, 0)));
     appQueryClient.clear();
+  });
+
+  it('does not open Google from a queued search submission after leaving Search', async () => {
     let active = true;
-    const onOpenExternalSearch = jest.fn<(url: string) => void>();
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>();
-    const readGateway = createGateway({ searchTopics });
-    readGateway.getReadPlan = (source, operation) =>
-      resolveForumReadPlan(
-        source,
-        operation,
-        true,
-        isSessionSource(source)
-          ? {
-              source,
-              authenticated: false,
-              authSurfaceOpen: false,
-              identityKey: `${source}:anonymous`,
-              identityTrust: 'none',
-              sessionEpoch: 0,
-              sourceEnabled: true
-            }
-          : undefined
-      );
-    const hook = await renderHook(
-      () =>
-        useSearchController({
-          active,
-          categories: [],
-          enabledSearchSources: ['linuxdo'],
-          linuxDoVerificationActive: false,
-          notify: jest.fn(),
-          onOpenExternalSearch,
-          reconcileIdentityStatus: reconcileSameIdentity,
-          sessionViewModels: projectTestAccountSessions(createSiteSessionStates()),
-          showLinuxDoVerification: jest.fn<(message?: string, recovery?: ReadRecovery) => void>(),
-          showNodeSeekVerification: jest.fn(),
-          showYaohuoLogin: jest.fn(),
-          readGateway
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    const { hook, searchTopics, onOpenExternalSearch } = await renderSearch({
+      categories: EMPTY_CATEGORIES,
+      enabledSearchSources: ['linuxdo'],
+      getActive: () => active,
+      sessionViewModels: anonymousSessions
+    });
     const queuedSubmit = hook.result.current.runSearch;
     active = false;
     await hook.rerender(undefined);
 
     await actAndWait(() => queuedSubmit({ query: 'candidate', source: 'linuxdo' }));
-    expect(onOpenExternalSearch).not.toHaveBeenCalled();
-    expect(searchTopics).not.toHaveBeenCalled();
+    expectNoCalls({ onOpenExternalSearch, searchTopics });
     expect(hook.result.current.recentSearches).toEqual([]);
   });
 
   it('does not carry a queued next-page event into a new search', async () => {
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ query, source, page }) => ({
-      items: [{ ...standardTopic, source, id: query }],
-      errors: {},
-      hasMore: page === 1,
-      nextPage: page === 1 ? 2 : null
-    }));
-    const hook = await renderSearchController(createGateway({ searchTopics }));
+    const { hook, searchTopics } = await renderSearch({
+      searchTopics: async ({ query, source, page }) => ({
+        items: [{ ...standardTopic, source, id: query }],
+        errors: {},
+        hasMore: page === 1,
+        nextPage: page === 1 ? 2 : null
+      })
+    });
     await runSearch(hook, { query: 'first', source: 'v2ex' });
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.nextPage).toBe(2));
     const queuedPage = hook.result.current.loadMoreSearchSource;
@@ -332,32 +537,17 @@ describe('linux.do AI search controller', () => {
   });
 
   it('commits an edited draft and its invalidated submission together', async () => {
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async () => lastTopicPage([standardTopic]));
-    const options: Parameters<typeof useSearchController>[0] = {
-      active: true,
-      categories: [],
-      enabledSearchSources: ['v2ex'],
-      linuxDoVerificationActive: false,
-      notify: jest.fn(),
-      reconcileIdentityStatus: reconcileSameIdentity,
-      sessionViewModels: loggedInSessions,
-      showLinuxDoVerification: () => undefined,
-      showNodeSeekVerification: jest.fn(),
-      showYaohuoLogin: jest.fn(),
-      readGateway: createGateway({ searchTopics })
-    };
     const commits: string[][] = [];
-    const hook = await renderHook(
-      () => {
-        const controller = useSearchController(options);
-        const { searchQuery, submittedSearchQuery } = controller;
+    const { hook, searchTopics } = await renderSearch({
+      categories: EMPTY_CATEGORIES,
+      enabledSearchSources: ['v2ex'],
+      searchTopics: async () => lastTopicPage([standardTopic]),
+      onRender: ({ searchQuery, submittedSearchQuery }) => {
         useLayoutEffect(() => {
           commits.push([searchQuery, submittedSearchQuery]);
         }, [searchQuery, submittedSearchQuery]);
-        return controller;
-      },
-      { wrapper: QueryTestWrapper }
-    );
+      }
+    });
     await runSearch(hook, { query: 'initial', source: 'v2ex' });
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.items.length).toBe(1));
     commits.length = 0;
@@ -371,12 +561,11 @@ describe('linux.do AI search controller', () => {
   });
 
   it('keeps the first search submit enabled before any Query has started', async () => {
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async () => lastTopicPage([standardTopic]));
-    const hook = await renderSearchController(createGateway({ searchTopics }));
+    const { hook, searchTopics } = await renderSearch({ searchTopics: async () => lastTopicPage([standardTopic]) });
 
     expect(hook.result.current.searchBusy).toBe(false);
-    await prepareLinuxDoSearch(hook, 'codex');
-    await actAndWait(() => hook.result.current.runSearch());
+    await prepareSearch(hook, 'codex', 'linuxdo');
+    await runSearch(hook);
 
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(hook.result.current.searchBusy).toBe(false));
@@ -384,22 +573,19 @@ describe('linux.do AI search controller', () => {
 
   it('refreshes an explicitly resubmitted warm search after a different query', async () => {
     let version = 0;
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ query }) =>
-      lastTopicPage([{ ...standardTopic, title: `${query}-${++version}` }])
-    );
-    const hook = await renderSearchController(createGateway({ searchTopics }));
+    const { hook, searchTopics } = await renderSearch({
+      searchTopics: async ({ query }) => lastTopicPage([{ ...standardTopic, title: `${query}-${++version}` }])
+    });
     for (const [index, query] of ['alpha', 'beta', 'alpha', 'alpha'].entries()) {
-      await actAndWait(() => hook.result.current.runSearch({ source: 'linuxdo', query }));
+      await runSearch(hook, { source: 'linuxdo', query });
       await waitFor(() => expect(hook.result.current.searchGroups[0]?.items[0]?.title).toBe(`${query}-${index + 1}`));
     }
     expect(searchTopics).toHaveBeenCalledTimes(4);
   });
 
   it('creates aggregate preview queries only after the first search is submitted', async () => {
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ source }) =>
-      lastTopicPage(source === 'linuxdo' ? [standardTopic] : [])
-    );
-    const hook = await renderSearchController(createGateway({ searchTopics }), {
+    const { hook, searchTopics } = await renderSearch({
+      searchTopics: async ({ source }) => lastTopicPage(source === 'linuxdo' ? [standardTopic] : []),
       sessionViewModels: loggedInYaohuoSessions
     });
     const aggregatePreviewQueries = appQueryClient
@@ -420,21 +606,16 @@ describe('linux.do AI search controller', () => {
     await runSearch(hook, { query: 'codex', source: 'all' });
 
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(4));
-    await waitFor(() =>
-      expect(hook.result.current.searchGroups.find(({ source }) => source === 'linuxdo')?.items).toEqual([
-        standardTopic
-      ])
-    );
+    await waitFor(() => expect(groupOf(hook, 'linuxdo')?.items).toEqual([standardTopic]));
   });
 
   it('exposes a same-key source refetch as busy until the replacement settles', async () => {
     const replacement = Promise.withResolvers<SearchResponse>();
-    const searchTopics = jest
-      .fn<ReadGateway['searchTopics']>()
+    const searchTopics = mockSearchTopics()
       .mockResolvedValueOnce(lastTopicPage([standardTopic]))
       .mockImplementationOnce(async () => replacement.promise);
-    const hook = await renderSearchController(createGateway({ searchTopics }));
-    await prepareLinuxDoSearch(hook, 'same key');
+    const { hook } = await renderSearch({ searchTopics });
+    await prepareSearch(hook, 'same key', 'linuxdo');
 
     await runSearch(hook, { query: 'same key', source: 'linuxdo' });
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.items).toEqual([standardTopic]));
@@ -449,10 +630,7 @@ describe('linux.do AI search controller', () => {
     expect(hook.result.current.searchGroups[0]?.loading).toBe(true);
     expect(hook.result.current.searchGroups[0]?.items).toBe(settledItems);
 
-    await act(async () => {
-      replacement.resolve(lastTopicPage([standardTopic]));
-      await replacement.promise;
-    });
+    await resolveDeferred(replacement, lastTopicPage([standardTopic]));
     await waitFor(() => {
       expect(hook.result.current.searchBusy).toBe(false);
       expect(hook.result.current.searchGroups[0]?.loading).toBe(false);
@@ -461,14 +639,10 @@ describe('linux.do AI search controller', () => {
 
   it('does not open an action panel for a result whose input was just replaced', async () => {
     const pending = Promise.withResolvers<SearchResponse>();
-    const showNodeSeekVerification = jest.fn<(message?: string) => void>();
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async () => pending.promise);
-    const hook = await renderSearchController(createGateway({ searchTopics }), { showNodeSeekVerification });
-    await act(async () => {
-      hook.result.current.setSearchSource('nodeseek');
-      hook.result.current.setSearchQuery('old query');
+    const { hook, searchTopics, showNodeSeekVerification } = await renderSearch({
+      searchTopics: async () => pending.promise
     });
-    await waitFor(() => expect(hook.result.current.searchQuery).toBe('old query'));
+    await prepareSearch(hook, 'old query', 'nodeseek');
     await runSearch(hook, { query: 'old query', source: 'nodeseek' });
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(1));
 
@@ -484,29 +658,21 @@ describe('linux.do AI search controller', () => {
   });
 
   it('exposes anonymous linux.do and NodeSeek searches without starting gateway transport', async () => {
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async () => lastTopicPage([standardTopic]));
-    const anonymousSessions = projectTestAccountSessions(createSiteSessionStates());
-    const onOpenExternalSearch = jest.fn<(url: string) => void>();
-    const hook = await renderSearchController(createGateway({ searchTopics }), {
+    const { hook, searchTopics, onOpenExternalSearch } = await renderSearch({
+      searchTopics: async () => lastTopicPage([standardTopic]),
       sessionViewModels: anonymousSessions,
-      getEnabledSearchSources: () => ['linuxdo', 'nodeseek'],
-      reconcileIdentityStatus: jest.fn<typeof reconcileSameIdentity>(),
-      onOpenExternalSearch
+      enabledSearchSources: ['linuxdo', 'nodeseek'],
+      reconcileIdentityStatus: jest.fn<typeof reconcileSameIdentity>()
     });
 
     for (const [source, expectedUrl] of [
       ['linuxdo', 'https://www.google.com/search?q=site%3Alinux.do+%22AI+agent%22+-windows'],
       ['nodeseek', 'https://www.google.com/search?q=site%3Anodeseek.com+%22AI+agent%22+-windows']
     ] as const) {
-      await actAndWait(() => hook.result.current.runSearch({ query: '  "AI agent" -windows  ', source }));
+      await runSearch(hook, { query: '  "AI agent" -windows  ', source });
       await waitFor(() =>
         expect(hook.result.current.searchGroups).toEqual([
-          expect.objectContaining({
-            source,
-            items: [],
-            settled: true,
-            externalSearchUrl: expectedUrl
-          })
+          expect.objectContaining({ source, items: [], settled: true, externalSearchUrl: expectedUrl })
         ])
       );
       expect(onOpenExternalSearch).toHaveBeenLastCalledWith(expectedUrl);
@@ -521,33 +687,16 @@ describe('linux.do AI search controller', () => {
 
   it('keeps the active authenticated search identity while verification is in progress', async () => {
     const restartedSearch = Promise.withResolvers<SearchResponse>();
-    const searchTopics = jest
-      .fn<ReadGateway['searchTopics']>()
+    const searchTopics = mockSearchTopics()
       .mockResolvedValueOnce(verificationRequiredPage('linuxdo', 'linux.do 需要验证'))
       .mockImplementation(async () => restartedSearch.promise);
-    const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
-    const readGateway = createGateway({ searchTopics });
     let sessionViewModels = loggedInSessions;
-    appQueryClient.clear();
-    const hook = await renderHook(
-      () =>
-        useSearchController({
-          categories: [{ source: 'linuxdo', id: '4', name: '开发调优', slug: 'dev' }],
-          enabledSearchSources: defaultSearchSources,
-          sessionEpochs: initialForumSessionEpochs,
-          linuxDoVerificationActive: false,
-          notify: jest.fn(),
-          reconcileIdentityStatus: reconcileSameIdentity,
-          active: true,
-          sessionViewModels,
-          showLinuxDoVerification,
-          showNodeSeekVerification: jest.fn(),
-          showYaohuoLogin: jest.fn(),
-          readGateway
-        }),
-      { wrapper: QueryTestWrapper }
-    );
-    await prepareLinuxDoSearch(hook, 'codex');
+    const { hook, showLinuxDoVerification } = await renderSearch({
+      searchTopics,
+      getSessionViewModels: () => sessionViewModels,
+      preserveGatewayReadPlan: true
+    });
+    await prepareSearch(hook, 'codex', 'linuxdo');
 
     await runSearch(hook, { query: 'codex', source: 'linuxdo' });
     await waitFor(() => expect(showLinuxDoVerification).toHaveBeenCalledTimes(1));
@@ -555,12 +704,7 @@ describe('linux.do AI search controller', () => {
 
     sessionViewModels = projectTestAccountSessions(
       createSiteSessionStates({
-        linuxdo: {
-          site: 'linuxdo',
-          status: 'verifying',
-          cookieSummary: ['session-present'],
-          isVerifying: true
-        }
+        linuxdo: { site: 'linuxdo', status: 'verifying', cookieSummary: ['session-present'], isVerifying: true }
       })
     );
     await act(async () => {
@@ -575,36 +719,19 @@ describe('linux.do AI search controller', () => {
   it('aborts an owned search after leaving Search and does not restart it for a new credential scope', async () => {
     const pendingSearch = Promise.withResolvers<SearchResponse>();
     let requestSignal: AbortSignal | undefined;
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async (options) => {
-      requestSignal = options.signal;
-      return pendingSearch.promise;
-    });
-    const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
-    const showNodeSeekVerification = jest.fn<(message?: string) => void>();
-    const showYaohuoLogin = jest.fn<(message?: string) => void>();
-    const readGateway = createGateway({ searchTopics });
     let active = true;
     let sessionEpochs = initialForumSessionEpochs;
-    appQueryClient.clear();
-    const hook = await renderHook(
-      () =>
-        useSearchController({
-          categories: [{ source: 'linuxdo', id: '4', name: '开发调优', slug: 'dev' }],
-          enabledSearchSources: defaultSearchSources,
-          sessionEpochs,
-          linuxDoVerificationActive: false,
-          notify: jest.fn(),
-          reconcileIdentityStatus: reconcileSameIdentity,
-          active,
-          sessionViewModels: loggedInSessions,
-          showLinuxDoVerification,
-          showNodeSeekVerification,
-          showYaohuoLogin,
-          readGateway
-        }),
-      { wrapper: QueryTestWrapper }
-    );
-    await prepareLinuxDoSearch(hook, 'codex');
+    const { hook, searchTopics, showLinuxDoVerification, showNodeSeekVerification, showYaohuoLogin } =
+      await renderSearch({
+        searchTopics: async (options) => {
+          requestSignal = options.signal;
+          return pendingSearch.promise;
+        },
+        getActive: () => active,
+        getSessionEpochs: () => sessionEpochs,
+        preserveGatewayReadPlan: true
+      });
+    await prepareSearch(hook, 'codex', 'linuxdo');
     await runSearch(hook, { query: 'codex', source: 'linuxdo' });
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(1));
 
@@ -612,58 +739,22 @@ describe('linux.do AI search controller', () => {
     sessionEpochs = { ...initialForumSessionEpochs, linuxdo: 1 };
     await hook.rerender(undefined);
     await waitFor(() => expect(requestSignal?.aborted).toBe(true));
-    await act(async () => {
-      pendingSearch.resolve(verificationRequiredPage('linuxdo', '离开页面后的旧请求'));
-      await pendingSearch.promise;
-    });
+    await resolveDeferred(pendingSearch, verificationRequiredPage('linuxdo', '离开页面后的旧请求'));
 
     expect(searchTopics).toHaveBeenCalledTimes(1);
-    expect(showLinuxDoVerification).not.toHaveBeenCalled();
-    expect(showNodeSeekVerification).not.toHaveBeenCalled();
-    expect(showYaohuoLogin).not.toHaveBeenCalled();
+    expectNoCalls({ showLinuxDoVerification, showNodeSeekVerification, showYaohuoLogin });
   });
 
   it('pauses an in-flight AI read while verification is open and resumes it after closing', async () => {
-    const aiSignals: AbortSignal[] = [];
-    const searchSemanticTopics = jest.fn<ReadGateway['searchSemanticTopics']>(async ({ signal }) => {
-      if (signal) aiSignals.push(signal);
-      if (aiSignals.length === 1) {
-        return new Promise((_resolve, reject) => {
-          signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
-        });
-      }
-      return lastTopicPage([aiOnlyTopic]);
-    });
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async () => lastTopicPage([standardTopic]));
-    const readGateway = createGateway({ searchSemanticTopics, searchTopics });
+    const { fn: searchSemanticTopics, signals: aiSignals } = abortFirstCallThen(lastTopicPage([aiOnlyTopic]));
     let linuxDoVerificationActive = false;
-    appQueryClient.clear();
-    const hook = await renderHook(
-      () =>
-        useSearchController({
-          categories: [{ source: 'linuxdo', id: '4', name: '开发调优', slug: 'dev' }],
-          enabledSearchSources: defaultSearchSources,
-          sessionEpochs: initialForumSessionEpochs,
-          linuxDoVerificationActive,
-          notify: jest.fn(),
-          reconcileIdentityStatus: reconcileSameIdentity,
-          active: true,
-          sessionViewModels: loggedInSessions,
-          showLinuxDoVerification: jest.fn<(message?: string, recovery?: ReadRecovery) => void>(),
-          showNodeSeekVerification: jest.fn<(message?: string) => void>(),
-          showYaohuoLogin: jest.fn<(message?: string) => void>(),
-          readGateway
-        }),
-      { wrapper: QueryTestWrapper }
-    );
-    await prepareLinuxDoSearch(hook, 'codex');
-    await act(async () => {
-      await hook.result.current.runSearch({
-        query: 'codex',
-        source: 'linuxdo',
-        filters: LINUXDO_RELEVANCE_FILTERS
-      });
+    const { hook } = await renderSearch({
+      searchTopics: async () => lastTopicPage([standardTopic]),
+      searchSemanticTopics,
+      getLinuxDoVerificationActive: () => linuxDoVerificationActive
     });
+    await prepareSearch(hook, 'codex', 'linuxdo');
+    await runSearch(hook, { query: 'codex', source: 'linuxdo', filters: LINUXDO_RELEVANCE_FILTERS });
     await waitFor(() => expect(searchSemanticTopics).toHaveBeenCalledTimes(1));
 
     linuxDoVerificationActive = true;
@@ -679,16 +770,7 @@ describe('linux.do AI search controller', () => {
   });
 
   it('cancels candidate reads while verification is open and resumes the current request after closing', async () => {
-    const tagSignals: AbortSignal[] = [];
-    const searchDiscourseTags = jest.fn(async ({ signal }: { signal?: AbortSignal }) => {
-      if (signal) tagSignals.push(signal);
-      if (tagSignals.length === 1) {
-        return new Promise<never[]>((_resolve, reject) => {
-          signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
-        });
-      }
-      return [];
-    });
+    const { fn: searchDiscourseTags, signals: tagSignals } = abortFirstCallThen<never[]>([]);
     let enabled = true;
     appQueryClient.clear();
     const hook = await renderHook(
@@ -699,10 +781,7 @@ describe('linux.do AI search controller', () => {
           readPlanScopes: { tags: 'public:omit', users: 'public:omit' },
           searchDiscourseTags,
           searchDiscourseUsers: jest.fn(async () => []),
-          tagRequest: {
-            source: 'linuxdo',
-            query: 'react'
-          },
+          tagRequest: { source: 'linuxdo', query: 'react' },
           userRequest: null
         }),
       { wrapper: QueryTestWrapper }
@@ -720,26 +799,15 @@ describe('linux.do AI search controller', () => {
   });
 
   it('resumes the exact foreground search without recursively reopening verification', async () => {
-    const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
-    const searchTopics = jest
-      .fn<ReadGateway['searchTopics']>()
+    const searchTopics = mockSearchTopics()
       .mockResolvedValueOnce(verificationRequiredPage('linuxdo', 'linux.do 需要验证'))
       .mockResolvedValue(lastTopicPage([standardTopic]));
-    const hook = await renderSearchController(createGatewayWithBareSemanticMock(searchTopics), {
-      showLinuxDoVerification
-    });
-    await prepareLinuxDoSearch(hook, 'codex');
+    const { hook, showLinuxDoVerification } = await renderSearch({ searchTopics, bareSemantic: true });
+    await prepareSearch(hook, 'codex', 'linuxdo');
 
     await act(async () => {
-      hook.result.current.applySearchFilter('linuxdo', { ...DEFAULT_SEARCH_FILTERS.linuxdo, order: 'latest' });
-      await hook.result.current.runSearch({
-        filters: {
-          ...DEFAULT_SEARCH_FILTERS,
-          linuxdo: { ...DEFAULT_SEARCH_FILTERS.linuxdo, order: 'latest' }
-        },
-        query: 'codex',
-        source: 'linuxdo'
-      });
+      hook.result.current.applySearchFilter('linuxdo', LINUXDO_LATEST_FILTERS.linuxdo);
+      await hook.result.current.runSearch({ filters: LINUXDO_LATEST_FILTERS, query: 'codex', source: 'linuxdo' });
     });
 
     await waitFor(() => expect(showLinuxDoVerification).toHaveBeenCalledTimes(1));
@@ -753,8 +821,7 @@ describe('linux.do AI search controller', () => {
         visited: [...filter.visited]
       });
     });
-    expect(searchTopics).toHaveBeenCalledTimes(1);
-    expect(showLinuxDoVerification).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ searchTopics, showLinuxDoVerification });
     await actAndWait(() => expect(recovery.resume()).resolves.toBe('completed'));
     expect(searchTopics).toHaveBeenCalledTimes(2);
     await waitFor(() => expect(showLinuxDoVerification).toHaveBeenCalledTimes(1));
@@ -766,24 +833,12 @@ describe('linux.do AI search controller', () => {
   });
 
   it('reports an ordinary search recovery failure instead of completed', async () => {
-    const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
-    const searchTopics = jest
-      .fn<ReadGateway['searchTopics']>()
+    const searchTopics = mockSearchTopics()
       .mockResolvedValueOnce(verificationRequiredPage('linuxdo', 'linux.do 需要验证'))
       .mockResolvedValueOnce(verificationRequiredPage('linuxdo', 'linux.do 仍需验证'))
-      .mockResolvedValueOnce({
-        items: [],
-        errors: {
-          linuxdo: {
-            kind: 'ordinary',
-            message: '恢复后网络失败'
-          }
-        },
-        hasMore: false,
-        nextPage: null
-      });
-    const hook = await renderSearchController(createGateway({ searchTopics }), { showLinuxDoVerification });
-    await prepareLinuxDoSearch(hook, 'recovery');
+      .mockResolvedValueOnce(ordinaryErrorPage('linuxdo', '恢复后网络失败'));
+    const { hook, showLinuxDoVerification } = await renderSearch({ searchTopics });
+    await prepareSearch(hook, 'recovery', 'linuxdo');
 
     await runSearch(hook, { query: 'recovery', source: 'linuxdo' });
     await waitFor(() => expect(showLinuxDoVerification).toHaveBeenCalledTimes(1));
@@ -797,35 +852,13 @@ describe('linux.do AI search controller', () => {
   });
 
   it('preserves the loaded search page while verification resumes pagination', async () => {
-    const secondPageTopic: Topic = {
-      ...standardTopic,
-      id: '2',
-      title: '第二页结果',
-      url: 'https://linux.do/t/2'
-    };
-    const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
-    const searchTopics = jest
-      .fn<ReadGateway['searchTopics']>()
+    const secondPageTopic = topicFor('linuxdo', '2', { title: '第二页结果' });
+    const searchTopics = mockSearchTopics()
       .mockResolvedValueOnce(firstSearchPage([standardTopic]))
       .mockResolvedValueOnce(verificationRequiredPage('linuxdo', 'linux.do 需要验证'))
       .mockResolvedValueOnce(lastTopicPage([secondPageTopic]));
-    const hook = await renderSearchController(createGatewayWithBareSemanticMock(searchTopics), {
-      showLinuxDoVerification
-    });
-    await prepareLinuxDoSearch(hook, 'codex');
-
-    await act(async () => {
-      void hook.result.current.runSearch({
-        filters: {
-          ...DEFAULT_SEARCH_FILTERS,
-          linuxdo: { ...DEFAULT_SEARCH_FILTERS.linuxdo, order: 'latest' }
-        },
-        query: 'codex',
-        source: 'linuxdo'
-      });
-    });
-    await waitFor(() => expect(hook.result.current.searchGroups[0]?.nextPage).toBe(2));
-    await actAndWait(() => hook.result.current.loadMoreSearchSource('linuxdo', 2));
+    const { hook, showLinuxDoVerification } = await renderSearch({ searchTopics, bareSemantic: true });
+    await loadFirstPageAndMore(hook, 'linuxdo', 'codex', LINUXDO_LATEST_FILTERS);
 
     await waitFor(() => expect(showLinuxDoVerification).toHaveBeenCalledTimes(1));
     const recovery = showLinuxDoVerification.mock.calls[0]?.[1] as ReadRecovery;
@@ -847,25 +880,19 @@ describe('linux.do AI search controller', () => {
   });
 
   it('retains partial SOV2EX matches and retries the same first and later pages without duplicate results', async () => {
-    const topic = (id: string): Topic => ({
-      ...standardTopic,
-      id,
-      source: 'v2ex',
-      url: `https://www.v2ex.com/t/${id}`
-    });
-    const searchTopics = jest
-      .fn<ReadGateway['searchTopics']>()
-      .mockResolvedValueOnce({ items: [topic('1')], errors: {}, timedOut: true, hasMore: false, nextPage: null })
+    const topic = (id: string) => topicFor('v2ex', id);
+    const searchTopics = mockSearchTopics()
+      .mockResolvedValueOnce(timedOutPage([topic('1')]))
       .mockResolvedValueOnce(firstSearchPage([topic('2')]))
-      .mockResolvedValueOnce({ items: [topic('3')], errors: {}, timedOut: true, hasMore: false, nextPage: null })
+      .mockResolvedValueOnce(timedOutPage([topic('3')]))
       .mockResolvedValueOnce(lastTopicPage([topic('3'), topic('4')]));
-    const hook = await renderSearchController(createGateway({ searchTopics }));
+    const { hook } = await renderSearch({ searchTopics });
     const group = () => hook.result.current.searchGroups[0];
-    await actAndWait(() => hook.result.current.runSearch({ source: 'v2ex', query: 'partial' }));
+    await runSearch(hook, { source: 'v2ex', query: 'partial' });
     await waitFor(() => expect(group()).toMatchObject({ items: [topic('1')], retainedResults: { retryPage: 1 } }));
-    await actAndWait(() => hook.result.current.loadMoreSearchSource('v2ex', 1, true));
+    await loadMore(hook, 'v2ex', 1, true);
     await waitFor(() => expect(group()).toMatchObject({ items: [topic('1'), topic('2')], nextPage: 2 }));
-    await actAndWait(() => hook.result.current.loadMoreSearchSource('v2ex', 2));
+    await loadMore(hook, 'v2ex', 2);
     await waitFor(() =>
       expect(group()).toMatchObject({ items: [topic('1'), topic('2'), topic('3')], retainedResults: { retryPage: 2 } })
     );
@@ -876,7 +903,7 @@ describe('linux.do AI search controller', () => {
       if (data?.pageParams) observedPages.push([...data.pageParams]);
     });
     try {
-      await actAndWait(() => hook.result.current.loadMoreSearchSource('v2ex', 2, true));
+      await loadMore(hook, 'v2ex', 2, true);
     } finally {
       unsubscribe();
     }
@@ -884,25 +911,22 @@ describe('linux.do AI search controller', () => {
     expect(observedPages).not.toContainEqual([1, 2, 2]);
     await waitFor(() => expect(group()?.items).toEqual(['1', '2', '3', '4'].map(topic)));
     expect(group()?.error).toBeUndefined();
-    expect(searchTopics.mock.calls.map(([options]) => options.page)).toEqual([1, 1, 2, 2]);
+    expect(requestedPages(searchTopics)).toEqual([1, 1, 2, 2]);
   });
 
   it('allows retrying an empty SOV2EX preview on the original page', async () => {
-    const topic: Topic = { ...standardTopic, source: 'v2ex', url: 'https://www.v2ex.com/t/1' };
+    const topic = topicFor('v2ex', '1');
     const readV2ex = jest
       .fn()
-      .mockReturnValueOnce({ items: [], errors: {}, timedOut: true, hasMore: false, nextPage: null })
+      .mockReturnValueOnce(timedOutPage())
       .mockReturnValueOnce(lastTopicPage([topic]));
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ source }) =>
-      source === 'v2ex' ? (readV2ex() as SearchResponse) : lastTopicPage([])
-    );
-    const hook = await renderSearchController(createGateway({ searchTopics }));
-    const group = () => hook.result.current.searchGroups.find(({ source }) => source === 'v2ex');
-    await actAndWait(() => hook.result.current.runSearch({ source: 'all', query: 'partial-overview' }));
-    await waitFor(() => expect(group()).toMatchObject({ items: [], timedOut: true, error: expect.any(String) }));
-    await act(async () => {
-      hook.result.current.retrySearchSource('v2ex');
+    const { hook, searchTopics } = await renderSearch({
+      searchTopics: async ({ source }) => (source === 'v2ex' ? (readV2ex() as SearchResponse) : lastTopicPage([]))
     });
+    const group = () => groupOf(hook, 'v2ex');
+    await runSearch(hook, { source: 'all', query: 'partial-overview' });
+    await waitFor(() => expect(group()).toMatchObject({ items: [], timedOut: true, error: expect.any(String) }));
+    await retrySource(hook, 'v2ex');
     await waitFor(() => expect(group()?.items).toEqual([topic]));
     expect(group()?.error).toBeUndefined();
     expect(
@@ -911,69 +935,40 @@ describe('linux.do AI search controller', () => {
   });
 
   it('does not auto-open login or verification panels for aggregated search', async () => {
-    const showLinuxDoVerification = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
-    const showNodeSeekVerification = jest.fn<(message?: string) => void>();
-    const showYaohuoLogin = jest.fn<(message?: string) => void>();
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ source }) => {
-      if (source === 'yaohuo') {
-        throw Object.assign(new Error('妖火需要登录'), { kind: 'login-required' });
-      }
-      return {
-        items: source === 'v2ex' ? [{ ...standardTopic, source: 'v2ex', id: 'successful-source' }] : [],
-        errors:
-          source === 'linuxdo' || source === 'nodeseek'
-            ? {
-                [source]: {
-                  kind: 'verification-required' as const,
-                  message: `${source} 需要验证`,
-                  verificationRequired: true
-                }
-              }
-            : {},
-        hasMore: false,
-        nextPage: null
-      };
-    });
-    const hook = await renderSearchController(createGatewayWithBareSemanticMock(searchTopics), {
-      showLinuxDoVerification,
-      sessionViewModels: loggedInYaohuoSessions,
-      showNodeSeekVerification,
-      showYaohuoLogin
-    });
-    await act(async () => {
-      hook.result.current.setSearchQuery('codex');
-    });
-    await waitFor(() => expect(hook.result.current.searchQuery).toBe('codex'));
+    const { hook, searchTopics, showLinuxDoVerification, showNodeSeekVerification, showYaohuoLogin } =
+      await renderSearch({
+        bareSemantic: true,
+        sessionViewModels: loggedInYaohuoSessions,
+        searchTopics: async ({ source }) => {
+          if (source === 'yaohuo') throw loginRequiredError();
+          if (source === 'linuxdo' || source === 'nodeseek') {
+            return verificationRequiredPage(source, `${source} 需要验证`);
+          }
+          return lastTopicPage(
+            source === 'v2ex' ? [{ ...standardTopic, source: 'v2ex', id: 'successful-source' }] : []
+          );
+        }
+      });
+    await prepareSearch(hook, 'codex');
 
     await runSearch(hook, { query: 'codex', source: 'all' });
 
-    await waitFor(() =>
-      expect(hook.result.current.searchGroups.find(({ source }) => source === 'nodeseek')?.error).toBe(
-        'nodeseek 需要验证'
-      )
-    );
+    await waitFor(() => expect(groupOf(hook, 'nodeseek')?.error).toBe('nodeseek 需要验证'));
     expect(searchTopics).toHaveBeenCalledTimes(4);
-    expect(hook.result.current.searchGroups.find(({ source }) => source === 'v2ex')?.items).toEqual([
+    expect(groupOf(hook, 'v2ex')?.items).toEqual([
       expect.objectContaining({ id: 'successful-source', source: 'v2ex' })
     ]);
-    expect(showLinuxDoVerification).not.toHaveBeenCalled();
-    expect(showNodeSeekVerification).not.toHaveBeenCalled();
-    expect(showYaohuoLogin).not.toHaveBeenCalled();
+    expectNoCalls({ showLinuxDoVerification, showNodeSeekVerification, showYaohuoLogin });
     const nodeSeekQuery = appQueryClient
       .getQueryCache()
-      .findAll({
-        queryKey: ['forum', 'nodeseek', 'search']
-      })
+      .findAll({ queryKey: ['forum', 'nodeseek', 'search'] })
       .at(-1);
     expect(nodeSeekQuery?.state.data).toBeUndefined();
     expect(nodeSeekQuery?.state.error).toEqual(expect.any(Error));
   });
 
   it('uses clean newest-topic defaults for every aggregated source', async () => {
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async () => lastTopicPage([]));
-    const hook = await renderSearchController(createGateway({ searchTopics }), {
-      sessionViewModels: loggedInYaohuoSessions
-    });
+    const { hook, searchTopics } = await renderSearch({ sessionViewModels: loggedInYaohuoSessions });
     await act(async () => {
       hook.result.current.applySearchFilter('linuxdo', {
         ...DEFAULT_SEARCH_FILTERS.linuxdo,
@@ -1036,17 +1031,10 @@ describe('linux.do AI search controller', () => {
         anonymousFetcher: fetcher,
         getEnabledSources: () => ['v2ex'],
         nodeSeekUserAgent: () => 'fixture',
-        readSessionRuntimeSnapshot: (source) => ({
-          source,
-          authenticated: false,
-          authSurfaceOpen: false,
-          identityKey: `${source}:anonymous`,
-          identityTrust: 'none',
-          sessionEpoch: 0,
-          sourceEnabled: false
-        })
+        readSessionRuntimeSnapshot: (source) =>
+          createSessionRuntimeSnapshot(source, { identityTrust: 'none', sessionEpoch: 0, sourceEnabled: false })
       });
-      const hook = await renderSearchController(gateway, { getEnabledSearchSources: () => ['v2ex'] });
+      const { hook } = await renderSearch({ gateway, enabledSearchSources: ['v2ex'] });
       try {
         await runSearch(hook, { query: 'keep -excluded', source: 'all' });
         await waitFor(() => expect(hook.result.current.searchGroups[0]?.loading).toBe(false));
@@ -1059,7 +1047,7 @@ describe('linux.do AI search controller', () => {
         const previewItems = hook.result.current.searchGroups[0].items;
         const previewRequests = fetcher.mock.calls.length;
         expect(previewRequests).toBe(1);
-        await act(async () => hook.result.current.setSearchSource('v2ex'));
+        await setSearchSource(hook, 'v2ex');
         await waitFor(() => expect(hook.result.current.searchSource).toBe('v2ex'));
         expect(hook.result.current.searchGroups[0].items).toEqual(previewItems);
         expect(fetcher).toHaveBeenCalledTimes(previewRequests);
@@ -1070,7 +1058,7 @@ describe('linux.do AI search controller', () => {
           expect(group.nextPage).toEqual(expect.any(Number));
           const previousIds = group.items.map(({ id }) => id);
           const previousRequests = fetcher.mock.calls.length;
-          await actAndWait(() => hook.result.current.loadMoreSearchSource('v2ex', group.nextPage!));
+          await loadMore(hook, 'v2ex', group.nextPage!);
           await waitFor(() => expect(hook.result.current.searchGroups[0]?.nextPage).not.toBe(group.nextPage));
           expect(fetcher).toHaveBeenCalledTimes(previousRequests + 1);
           expect(hook.result.current.searchGroups[0].items.slice(0, previousIds.length).map(({ id }) => id)).toEqual(
@@ -1078,7 +1066,7 @@ describe('linux.do AI search controller', () => {
           );
         }
         expect(hook.result.current.searchGroups[0].hasMore).toBe(false);
-        expect(hook.result.current.searchGroups[0].items.map(({ id }) => id)).toEqual(
+        expect(itemIds(hook)).toEqual(
           hits.filter(({ _source: hit }) => !hit.title.includes('excluded')).map(({ _source: hit }) => String(hit.id))
         );
       } finally {
@@ -1088,49 +1076,30 @@ describe('linux.do AI search controller', () => {
   );
 
   it('reuses a settled aggregate first page when opening the matching paged source', async () => {
-    const v2exTopics: Topic[] = [1, 2, 3].map((id) => ({
-      ...standardTopic,
-      source: 'v2ex',
-      id: `v2ex-${id}`,
-      title: `V2EX 结果 ${id}`,
-      url: `https://www.v2ex.com/t/${id}`
-    }));
-    const nextV2exTopic: Topic = {
-      ...standardTopic,
-      source: 'v2ex',
-      id: 'v2ex-4',
-      title: 'V2EX 结果 4',
-      url: 'https://www.v2ex.com/t/4'
-    };
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ page, source }) => ({
-      items: source === 'v2ex' ? (page === 1 ? v2exTopics : [nextV2exTopic]) : [],
-      errors: {},
-      hasMore: source === 'v2ex' && page === 1,
-      nextPage: source === 'v2ex' && page === 1 ? 2 : null
-    }));
-    const hook = await renderSearchController(createGateway({ searchTopics }), {
-      sessionViewModels: loggedInYaohuoSessions
+    const v2exTopics: Topic[] = [1, 2, 3].map((id) =>
+      topicFor('v2ex', `v2ex-${id}`, { title: `V2EX 结果 ${id}`, url: `https://www.v2ex.com/t/${id}` })
+    );
+    const nextV2exTopic = topicFor('v2ex', 'v2ex-4', { title: 'V2EX 结果 4', url: 'https://www.v2ex.com/t/4' });
+    const { hook, searchTopics } = await renderSearch({
+      sessionViewModels: loggedInYaohuoSessions,
+      searchTopics: async ({ page, source }) => ({
+        items: source === 'v2ex' ? (page === 1 ? v2exTopics : [nextV2exTopic]) : [],
+        errors: {},
+        hasMore: source === 'v2ex' && page === 1,
+        nextPage: source === 'v2ex' && page === 1 ? 2 : null
+      })
     });
 
     await runSearch(hook, { query: 'codex', source: 'all' });
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(4));
-    await waitFor(() =>
-      expect(hook.result.current.searchGroups.find(({ source }) => source === 'v2ex')?.items).toEqual(v2exTopics)
-    );
+    await waitFor(() => expect(groupOf(hook, 'v2ex')?.items).toEqual(v2exTopics));
 
-    await act(async () => {
-      hook.result.current.setSearchSource('v2ex');
-    });
+    await setSearchSource(hook, 'v2ex');
 
     await waitFor(() => expect(hook.result.current.searchSource).toBe('v2ex'));
     await waitFor(() =>
       expect(hook.result.current.searchGroups).toEqual([
-        expect.objectContaining({
-          source: 'v2ex',
-          items: v2exTopics,
-          hasMore: true,
-          nextPage: 2
-        })
+        expect.objectContaining({ source: 'v2ex', items: v2exTopics, hasMore: true, nextPage: 2 })
       ])
     );
     expect(searchTopics).toHaveBeenCalledTimes(4);
@@ -1146,13 +1115,10 @@ describe('linux.do AI search controller', () => {
       expect.arrayContaining([expect.objectContaining({ lane: 'preview' }), expect.objectContaining({ lane: 'pages' })])
     );
     expect(v2exQueries.find(({ queryKey }) => (queryKey[3] as { lane?: string }).lane === 'pages')?.state.data).toEqual(
-      {
-        pageParams: [1],
-        pages: [expect.objectContaining({ kind: 'success' })]
-      }
+      { pageParams: [1], pages: [expect.objectContaining({ kind: 'success' })] }
     );
 
-    await actAndWait(() => hook.result.current.loadMoreSearchSource('v2ex', 2));
+    await loadMore(hook, 'v2ex', 2);
 
     expect(searchTopics).toHaveBeenCalledTimes(5);
     expect(searchTopics.mock.calls[4]?.[0]).toMatchObject({ source: 'v2ex', page: 2 });
@@ -1174,22 +1140,19 @@ describe('linux.do AI search controller', () => {
   it.each([-1000, 1000])(
     'keeps existing search pages and first-page order when preview age differs by %i ms',
     async (age) => {
-      const first: Topic = { ...standardTopic, source: 'v2ex', id: 'cached-first', url: 'https://www.v2ex.com/t/1' };
+      const first = topicFor('v2ex', 'cached-first', { url: 'https://www.v2ex.com/t/1' });
       const restrictedFirst: Topic = {
         ...first,
         accessRequirement: { type: 'level', label: '需等级', detail: 'Lv5' }
       };
-      const second: Topic = { ...first, id: 'cached-second', url: 'https://www.v2ex.com/t/2' };
-      const preview: Topic = { ...first, id: 'preview-first', url: 'https://www.v2ex.com/t/3' };
-      const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ source }) =>
-        lastTopicPage(source === 'v2ex' ? [preview] : [])
-      );
-      const gateway = createGateway({ searchTopics });
-      const hook = await renderSearchController(gateway, { sessionViewModels: loggedInYaohuoSessions });
+      const second = { ...first, id: 'cached-second', url: 'https://www.v2ex.com/t/2' };
+      const preview = { ...first, id: 'preview-first', url: 'https://www.v2ex.com/t/3' };
+      const { hook, gateway, searchTopics } = await renderSearch({
+        sessionViewModels: loggedInYaohuoSessions,
+        searchTopics: async ({ source }) => lastTopicPage(source === 'v2ex' ? [preview] : [])
+      });
       await runSearch(hook, { query: 'cached pages', source: 'all' });
-      await waitFor(() =>
-        expect(hook.result.current.searchGroups.find(({ source }) => source === 'v2ex')?.items).toEqual([preview])
-      );
+      await waitFor(() => expect(groupOf(hook, 'v2ex')?.items).toEqual([preview]));
       const pageKey = forumQueryKeys.search({
         source: 'v2ex',
         lane: 'pages',
@@ -1212,9 +1175,7 @@ describe('linux.do AI search controller', () => {
       };
       appQueryClient.setQueryData(pageKey, cached, { updatedAt: Date.now() + age });
       const stored = appQueryClient.getQueryData(pageKey);
-      await act(async () => {
-        hook.result.current.setSearchSource('v2ex');
-      });
+      await setSearchSource(hook, 'v2ex');
       expect(appQueryClient.getQueryData(pageKey)).toBe(stored);
       await waitFor(() =>
         expect(hook.result.current.searchGroups[0]?.items).toEqual([restrictedFirst, restrictedFirst, second])
@@ -1224,23 +1185,18 @@ describe('linux.do AI search controller', () => {
   );
 
   it('requests a fresh first page when source filters do not match the aggregate preview', async () => {
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async () => lastTopicPage([standardTopic]));
-    const hook = await renderSearchController(createGateway({ searchTopics }), {
+    const { hook, searchTopics } = await renderSearch({
+      searchTopics: async () => lastTopicPage([standardTopic]),
       sessionViewModels: loggedInYaohuoSessions
     });
 
     await act(async () => {
-      hook.result.current.applySearchFilter('v2ex', {
-        ...DEFAULT_SEARCH_FILTERS.v2ex,
-        sort: 'relevance'
-      });
+      hook.result.current.applySearchFilter('v2ex', { ...DEFAULT_SEARCH_FILTERS.v2ex, sort: 'relevance' });
     });
     await runSearch(hook, { query: 'codex', source: 'all' });
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(4));
 
-    await act(async () => {
-      hook.result.current.setSearchSource('v2ex');
-    });
+    await setSearchSource(hook, 'v2ex');
 
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(5));
     expect(searchTopics.mock.calls[4]?.[0]).toMatchObject({
@@ -1252,66 +1208,49 @@ describe('linux.do AI search controller', () => {
   });
 
   it('rearms Yaohuo login only for an explicit failed-page retry', async () => {
-    const showLogin = jest.fn<(message?: string) => void>();
-    const searchTopics = jest
-      .fn<ReadGateway['searchTopics']>()
-      .mockResolvedValueOnce(firstSearchPage([{ ...standardTopic, source: 'yaohuo' }]))
-      .mockRejectedValue(Object.assign(new Error('请登录妖火'), { kind: 'login-required' as const }));
-    const hook = await renderSearchController(createGateway({ searchTopics }), {
-      sessionViewModels: loggedInYaohuoSessions,
-      showYaohuoLogin: showLogin
+    const searchTopics = mockSearchTopics()
+      .mockResolvedValueOnce(firstSearchPage([topicFor('yaohuo')]))
+      .mockRejectedValue(loginRequiredError('请登录妖火'));
+    const { hook, showYaohuoLogin: showLogin } = await renderSearch({
+      searchTopics,
+      sessionViewModels: loggedInYaohuoSessions
     });
-    await actAndWait(() => hook.result.current.runSearch({ source: 'yaohuo', query: 'test' }));
+    await runSearch(hook, { source: 'yaohuo', query: 'test' });
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.items).toHaveLength(1));
-    await actAndWait(() => hook.result.current.loadMoreSearchSource('yaohuo', 2));
+    await loadMore(hook, 'yaohuo', 2);
     await waitFor(() => expect(showLogin).toHaveBeenCalledTimes(1));
-    await actAndWait(() => hook.result.current.loadMoreSearchSource('yaohuo', 2, true));
+    await loadMore(hook, 'yaohuo', 2, true);
     await waitFor(() => expect(showLogin).toHaveBeenCalledTimes(2));
   });
 
   it('recovers the original Yaohuo Search query after verification', async () => {
-    const showYaohuoLogin = jest.fn<(message?: string, recovery?: ReadRecovery) => void>();
-    const searchTopics = jest
-      .fn<ReadGateway['searchTopics']>()
+    const searchTopics = mockSearchTopics()
       .mockRejectedValueOnce(Object.assign(new Error('验证'), { reason: 'cloudflare' }))
       .mockResolvedValue(lastTopicPage([]));
-    const hook = await renderSearchController(createGateway({ searchTopics }), {
-      showYaohuoLogin,
-      sessionViewModels: loggedInYaohuoSessions
-    });
+    const { hook, showYaohuoLogin } = await renderSearch({ searchTopics, sessionViewModels: loggedInYaohuoSessions });
     await runSearch(hook, { query: 'test', source: 'yaohuo' });
     await waitFor(() => expect(showYaohuoLogin).toHaveBeenCalledTimes(1));
     const recovery = showYaohuoLogin.mock.calls[0][1]!;
     expect(recovery).toBeDefined();
-    await act(async () => {
-      expect(await recovery.resume()).toBe('completed');
-    });
+    await act(async () => expect(await recovery.resume()).toBe('completed'));
     expect(searchTopics).toHaveBeenCalledTimes(2);
   });
 
   it('deduplicates pending Yaohuo retries and rearms login after submission or success', async () => {
-    const showYaohuoLogin = jest.fn<(message?: string) => void>();
     const pending = Promise.withResolvers<SearchResponse>();
-    const loginError = Object.assign(new Error('妖火需要登录'), { kind: 'login-required' as const });
-    const searchTopics = jest
-      .fn<ReadGateway['searchTopics']>()
+    const loginError = loginRequiredError();
+    const searchTopics = mockSearchTopics()
       .mockImplementationOnce(() => pending.promise)
       .mockRejectedValue(loginError);
-    const hook = await renderSearchController(createGateway({ searchTopics }), {
-      sessionViewModels: loggedInYaohuoSessions,
-      showYaohuoLogin
-    });
+    const { hook, showYaohuoLogin } = await renderSearch({ searchTopics, sessionViewModels: loggedInYaohuoSessions });
 
     try {
       await runSearch(hook, { query: 'codex', source: 'yaohuo' });
       await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(1));
-      await act(async () => hook.result.current.retrySearchSource('yaohuo'));
+      await retrySource(hook, 'yaohuo');
       expect(searchTopics).toHaveBeenCalledTimes(1);
     } finally {
-      await act(async () => {
-        pending.reject(loginError);
-        await Promise.allSettled([pending.promise]);
-      });
+      await rejectDeferred(pending, loginError);
     }
 
     await waitFor(() => expect(showYaohuoLogin).toHaveBeenCalledTimes(1));
@@ -1327,33 +1266,28 @@ describe('linux.do AI search controller', () => {
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.error).toBeUndefined());
     await act(refetch);
     await waitFor(() => expect(showYaohuoLogin).toHaveBeenCalledTimes(3));
-    await act(async () => hook.result.current.setSearchSource('v2ex'));
+    await setSearchSource(hook, 'v2ex');
     await waitFor(() => expect(hook.result.current.searchBusy).toBe(false));
-    await act(async () => hook.result.current.setSearchSource('yaohuo'));
+    await setSearchSource(hook, 'yaohuo');
     await waitFor(() => expect(hook.result.current.searchBusy).toBe(false));
     expect(showYaohuoLogin).toHaveBeenCalledTimes(3);
-    await act(async () => hook.result.current.retrySearchSource('yaohuo'));
+    await retrySource(hook, 'yaohuo');
     await waitFor(() => expect(showYaohuoLogin).toHaveBeenCalledTimes(4));
   });
 
   it('keeps a dismissed anonymous Yaohuo login closed until explicit retry', async () => {
     let authSurfaceOpen = false;
-    const showYaohuoLogin = jest.fn<(message?: string) => void>(() => {
-      authSurfaceOpen = true;
+    const { hook, showYaohuoLogin } = await renderSearch({
+      searchTopics: async () => {
+        throw loginRequiredError();
+      },
+      sessionViewModels: anonymousSessions,
+      showYaohuoLogin: () => {
+        authSurfaceOpen = true;
+      },
+      reconcileIdentityStatus: jest.fn<typeof reconcileSameIdentity>(),
+      getAuthSurfaceOpen: (source) => source === 'yaohuo' && authSurfaceOpen
     });
-    const hook = await renderSearchController(
-      createGateway({
-        searchTopics: jest.fn<ReadGateway['searchTopics']>(async () => {
-          throw Object.assign(new Error('妖火需要登录'), { kind: 'login-required' as const });
-        })
-      }),
-      {
-        sessionViewModels: projectTestAccountSessions(createSiteSessionStates()),
-        showYaohuoLogin,
-        reconcileIdentityStatus: jest.fn<typeof reconcileSameIdentity>(),
-        getAuthSurfaceOpen: (source) => source === 'yaohuo' && authSurfaceOpen
-      }
-    );
 
     await runSearch(hook, { query: 'codex', source: 'yaohuo' });
     await waitFor(() => expect(showYaohuoLogin).toHaveBeenCalledTimes(1));
@@ -1365,29 +1299,21 @@ describe('linux.do AI search controller', () => {
 
     expect(showYaohuoLogin).toHaveBeenCalledTimes(1);
 
-    await act(async () => hook.result.current.retrySearchSource('yaohuo'));
+    await retrySource(hook, 'yaohuo');
     await waitFor(() => expect(showYaohuoLogin).toHaveBeenCalledTimes(2));
   });
 
   it('keeps an initial source failure out of trusted Query data', async () => {
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async () => ({
-      items: [],
-      errors: {
-        nodeseek: { kind: 'ordinary', message: 'NodeSeek 首次搜索失败' }
-      },
-      hasMore: false,
-      nextPage: null
-    }));
-    const hook = await renderSearchController(createGateway({ searchTopics }));
+    const { hook } = await renderSearch({
+      searchTopics: async () => ordinaryErrorPage('nodeseek', 'NodeSeek 首次搜索失败')
+    });
 
     await runSearch(hook, { query: 'codex', source: 'nodeseek' });
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.error).toBe('NodeSeek 首次搜索失败'));
 
     const query = appQueryClient
       .getQueryCache()
-      .findAll({
-        queryKey: ['forum', 'nodeseek', 'search']
-      })
+      .findAll({ queryKey: ['forum', 'nodeseek', 'search'] })
       .at(-1);
     expect(query?.state.data).toBeUndefined();
     expect(query?.state.error).toEqual(expect.any(Error));
@@ -1395,40 +1321,24 @@ describe('linux.do AI search controller', () => {
 
   it('keeps trusted aggregate results visible but refetches after preview refresh fails', async () => {
     let nodeSeekAttempts = 0;
-    const nodeSeekTopic = {
-      ...standardTopic,
-      source: 'nodeseek' as const,
-      id: 'ns-1',
-      url: 'https://www.nodeseek.com/post-1-1'
-    };
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ source }) => {
-      if (source !== 'nodeseek') {
-        return lastTopicPage([]);
+    const nodeSeekTopic = topicFor('nodeseek', 'ns-1', { url: 'https://www.nodeseek.com/post-1-1' });
+    const { hook, searchTopics } = await renderSearch({
+      searchTopics: async ({ source }) => {
+        if (source !== 'nodeseek') return lastTopicPage([]);
+        nodeSeekAttempts += 1;
+        return nodeSeekAttempts === 1
+          ? lastTopicPage([nodeSeekTopic])
+          : ordinaryErrorPage('nodeseek', 'NodeSeek 刷新失败');
       }
-      nodeSeekAttempts += 1;
-      return nodeSeekAttempts === 1
-        ? lastTopicPage([nodeSeekTopic])
-        : {
-            items: [],
-            errors: { nodeseek: { kind: 'ordinary' as const, message: 'NodeSeek 刷新失败' } },
-            hasMore: false,
-            nextPage: null
-          };
     });
-    const hook = await renderSearchController(createGateway({ searchTopics }));
 
     await runSearch(hook, { query: 'codex', source: 'all' });
-    await waitFor(() =>
-      expect(hook.result.current.searchGroups.find(({ source }) => source === 'nodeseek')).toMatchObject({
-        items: [nodeSeekTopic],
-        error: undefined
-      })
-    );
+    await waitFor(() => expect(groupOf(hook, 'nodeseek')).toMatchObject({ items: [nodeSeekTopic], error: undefined }));
 
     await runSearch(hook, { query: 'codex', source: 'all' });
 
     await waitFor(() =>
-      expect(hook.result.current.searchGroups.find(({ source }) => source === 'nodeseek')).toMatchObject({
+      expect(groupOf(hook, 'nodeseek')).toMatchObject({
         items: [nodeSeekTopic],
         error: 'NodeSeek 刷新失败',
         errorKind: 'ordinary'
@@ -1436,113 +1346,65 @@ describe('linux.do AI search controller', () => {
     );
     expect(searchTopics).toHaveBeenCalledTimes(6);
 
-    await act(async () => {
-      hook.result.current.setSearchSource('nodeseek');
-    });
+    await setSearchSource(hook, 'nodeseek');
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(7));
     expect(searchTopics.mock.calls[6]?.[0]).toMatchObject({ source: 'nodeseek', page: 1 });
   });
 
   it('judges a whole-source retry by that source instead of unrelated aggregate errors', async () => {
-    const notify = jest.fn<(message: string) => void>();
     let nodeSeekAttempts = 0;
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ source }) => {
-      if (source === 'linuxdo') {
-        return {
-          items: [],
-          errors: { linuxdo: { kind: 'ordinary' as const, message: 'linux.do 暂时失败' } },
-          hasMore: false,
-          nextPage: null
-        };
+    const { hook, notify } = await renderSearch({
+      bareSemantic: true,
+      searchTopics: async ({ source }) => {
+        if (source === 'linuxdo') return ordinaryErrorPage('linuxdo', 'linux.do 暂时失败');
+        if (source === 'nodeseek') {
+          nodeSeekAttempts += 1;
+          return nodeSeekAttempts === 1
+            ? ordinaryErrorPage('nodeseek', 'NodeSeek 暂时失败')
+            : lastTopicPage([topicFor('nodeseek', 'ns-1', { url: 'https://www.nodeseek.com/post-1-1' })]);
+        }
+        return lastTopicPage([]);
       }
-      if (source === 'nodeseek') {
-        nodeSeekAttempts += 1;
-        return nodeSeekAttempts === 1
-          ? {
-              items: [],
-              errors: { nodeseek: { kind: 'ordinary' as const, message: 'NodeSeek 暂时失败' } },
-              hasMore: false,
-              nextPage: null
-            }
-          : lastTopicPage([
-              { ...standardTopic, source: 'nodeseek', id: 'ns-1', url: 'https://www.nodeseek.com/post-1-1' }
-            ]);
-      }
-      return lastTopicPage([]);
     });
-    const hook = await renderSearchController(createGatewayWithBareSemanticMock(searchTopics), { notify });
-    await act(async () => {
-      hook.result.current.setSearchQuery('codex');
-    });
-    await waitFor(() => expect(hook.result.current.searchQuery).toBe('codex'));
+    await prepareSearch(hook, 'codex');
     await runSearch(hook, { query: 'codex', source: 'all' });
     notify.mockClear();
 
-    await act(async () => {
-      hook.result.current.retrySearchSource('nodeseek');
-    });
+    await retrySource(hook, 'nodeseek');
 
     await waitFor(() =>
-      expect(hook.result.current.searchGroups.find((group) => group.source === 'nodeseek')).toMatchObject({
+      expect(groupOf(hook, 'nodeseek')).toMatchObject({
         items: [expect.objectContaining({ id: 'ns-1' })],
         error: undefined
       })
     );
-    expect(hook.result.current.searchGroups.find((group) => group.source === 'linuxdo')?.error).toBe(
-      'linux.do 暂时失败'
-    );
+    expect(groupOf(hook, 'linuxdo')?.error).toBe('linux.do 暂时失败');
     expect(notify).not.toHaveBeenCalled();
   });
 
-  afterEach(async () => {
-    setDiagnosticWriter(null);
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    appQueryClient.clear();
-  });
-
   it('uses inline status instead of success notifications for search and pagination', async () => {
-    const notify = jest.fn<(message: string) => void>();
-    const searchTopics = jest
-      .fn<ReadGateway['searchTopics']>()
+    const searchTopics = mockSearchTopics()
       .mockResolvedValueOnce(firstSearchPage([standardTopic]))
-      .mockResolvedValueOnce(lastTopicPage([{ ...standardTopic, id: '2', url: 'https://linux.do/t/2' }]));
-    const hook = await renderSearchController(createGatewayWithBareSemanticMock(searchTopics), { notify });
-    await prepareLinuxDoSearch(hook, 'codex');
-    const filters = {
-      ...DEFAULT_SEARCH_FILTERS,
-      linuxdo: { ...DEFAULT_SEARCH_FILTERS.linuxdo, order: 'latest' as const }
-    };
-
-    await act(async () => {
-      void hook.result.current.runSearch({ query: 'codex', source: 'linuxdo', filters });
-    });
-    await waitFor(() => expect(hook.result.current.searchGroups[0]?.nextPage).toBe(2));
-    await actAndWait(() => hook.result.current.loadMoreSearchSource('linuxdo', 2));
+      .mockResolvedValueOnce(lastTopicPage([topicFor('linuxdo', '2')]));
+    const { hook, notify } = await renderSearch({ searchTopics, bareSemantic: true });
+    await loadFirstPageAndMore(hook, 'linuxdo', 'codex', LINUXDO_LATEST_FILTERS);
 
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.items).toHaveLength(2));
     expect(notify).not.toHaveBeenCalled();
   });
 
   it('submits a query override with the current source and stores one recent entry', async () => {
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>().mockResolvedValue(lastTopicPage([standardTopic]));
-    const hook = await renderSearchController(createGatewayWithBareSemanticMock(searchTopics));
-    await act(async () => {
-      hook.result.current.setSearchSource('linuxdo');
-    });
+    const searchTopics = mockSearchTopics().mockResolvedValue(lastTopicPage([standardTopic]));
+    const { hook } = await renderSearch({ searchTopics, bareSemantic: true });
+    await setSearchSource(hook, 'linuxdo');
     await waitFor(() => expect(hook.result.current.searchSource).toBe('linuxdo'));
     await act(async () => {
-      hook.result.current.applySearchFilter('linuxdo', { ...DEFAULT_SEARCH_FILTERS.linuxdo, order: 'latest' });
+      hook.result.current.applySearchFilter('linuxdo', LINUXDO_LATEST_FILTERS.linuxdo);
     });
 
-    await act(async () => {
-      void hook.result.current.runSearch({ query: 'history query' });
-    });
+    await runSearch(hook, { query: 'history query' });
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(1));
-    await act(async () => {
-      void hook.result.current.runSearch({ query: 'history query' });
-    });
+    await runSearch(hook, { query: 'history query' });
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(2));
 
     expect(hook.result.current.searchQuery).toBe('history query');
@@ -1560,43 +1422,25 @@ describe('linux.do AI search controller', () => {
   it.each([{ original: [] }, { original: ['A'] }])(
     'persists deletion during a pending history write from $original',
     async ({ original }) => {
-      const disk = new Map([['reader-search-history', JSON.stringify(original)]]);
-      const pending = Promise.withResolvers<void>();
-      const writes: Promise<void>[] = [];
-      mockStorageGetItem.mockImplementation(async (key) => disk.get(key) ?? null);
-      mockStorageSetItem.mockImplementation((key, value) => {
-        const write = (writes.length ? Promise.resolve() : pending.promise).then(() => {
-          disk.set(key, value);
-        });
-        writes.push(write);
-        return write;
-      });
-      const gateway = createGateway({
-        searchTopics: async () => lastTopicPage([])
-      });
-      const hook = await renderSearchController(gateway);
+      const storage = mockHistoryStorage(original, { blockFirstWrite: true });
+      const { hook, gateway } = await renderSearch();
       try {
         await waitFor(() => expect(hook.result.current.recentSearches).toEqual(original));
         await runSearch(hook, { query: 'B', source: 'v2ex' });
-        await waitFor(() => expect(writes).toHaveLength(1));
+        await waitFor(() => expect(storage.writes).toHaveLength(1));
         await act(async () => hook.result.current.removeRecentSearch('B'));
         expect(hook.result.current.recentSearches).toEqual(original);
         await hook.unmount();
         await act(async () => {
-          pending.resolve();
-          await Promise.all(writes);
+          storage.pending.resolve();
+          await Promise.all(storage.writes);
         });
-        await waitFor(() => expect(disk.get('reader-search-history')).toBe(JSON.stringify(original)));
+        await waitFor(() => expect(storage.getSaved()).toBe(JSON.stringify(original)));
         await hook.unmount();
-        const reopened = await renderSearchController(gateway);
-        try {
-          await waitFor(() => expect(reopened.result.current.recentSearches).toEqual(original));
-        } finally {
-          await reopened.unmount();
-        }
+        await expectReopenedRecentSearches(gateway, original);
       } finally {
-        pending.resolve();
-        await Promise.allSettled(writes);
+        storage.pending.resolve();
+        await Promise.allSettled(storage.writes);
         await hook.unmount();
         mockStorageGetItem.mockReset().mockResolvedValue(null);
         mockStorageSetItem.mockReset().mockResolvedValue(undefined);
@@ -1607,43 +1451,30 @@ describe('linux.do AI search controller', () => {
   it.each([false, true])(
     'retries a failed history write without invalidating a newer intent: %s',
     async (newerIntent) => {
-      const pending = Promise.withResolvers<void>();
-      const writes: Promise<void>[] = [];
-      let saved = '[]';
-      mockStorageGetItem.mockImplementation(async () => saved);
-      mockStorageSetItem.mockImplementation((_key, value) => {
-        const write = (writes.length ? Promise.resolve() : pending.promise).then(() => {
-          saved = value;
-        });
-        writes.push(write);
-        return write;
-      });
-      const hook = await renderSearchController(
-        createGateway({
-          searchTopics: async () => lastTopicPage([])
-        })
-      );
+      const storage = mockHistoryStorage([], { blockFirstWrite: true });
+      const { hook } = await renderSearch();
       try {
         await runSearch(hook, { query: 'B', source: 'v2ex' });
-        await waitFor(() => expect(writes).toHaveLength(1));
+        await waitFor(() => expect(storage.writes).toHaveLength(1));
         if (newerIntent) await act(async () => hook.result.current.removeRecentSearch('B'));
-        await act(async () => {
-          pending.reject(new Error('storage unavailable'));
-          await Promise.allSettled(writes);
-        });
+        await actRejectAndWait(
+          storage.pending,
+          () => Promise.allSettled(storage.writes),
+          new Error('storage unavailable')
+        );
         if (newerIntent) {
-          await waitFor(() => expect(writes).toHaveLength(2));
+          await waitFor(() => expect(storage.writes).toHaveLength(2));
           await act(async () => hook.result.current.removeRecentSearch('missing'));
-          expect(saved).toBe('[]');
+          expect(storage.getSaved()).toBe('[]');
         } else {
-          expect(writes).toHaveLength(1);
+          expect(storage.writes).toHaveLength(1);
           await runSearch(hook, { query: 'B', source: 'v2ex' });
-          await waitFor(() => expect(saved).toBe('["B"]'));
+          await waitFor(() => expect(storage.getSaved()).toBe('["B"]'));
         }
-        expect(writes).toHaveLength(2);
+        expect(storage.writes).toHaveLength(2);
       } finally {
-        pending.resolve();
-        await Promise.allSettled(writes);
+        storage.pending.resolve();
+        await Promise.allSettled(storage.writes);
         await hook.unmount();
         mockStorageGetItem.mockReset().mockResolvedValue(null);
         mockStorageSetItem.mockReset().mockResolvedValue(undefined);
@@ -1654,8 +1485,10 @@ describe('linux.do AI search controller', () => {
   it('persists a search submitted before saved history finishes loading', async () => {
     const storedHistory = Promise.withResolvers<string | null>();
     mockStorageGetItem.mockImplementationOnce(async () => storedHistory.promise);
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>().mockResolvedValue(lastTopicPage([standardTopic]));
-    const hook = await renderSearchController(createGatewayWithBareSemanticMock(searchTopics));
+    const { hook } = await renderSearch({
+      bareSemantic: true,
+      searchTopics: async () => lastTopicPage([standardTopic])
+    });
 
     await act(async () => {
       await hook.result.current.runSearch({ query: 'removed before restore', source: 'linuxdo' });
@@ -1664,10 +1497,7 @@ describe('linux.do AI search controller', () => {
     });
     expect(hook.result.current.recentSearches).toEqual(['new query']);
 
-    await act(async () => {
-      storedHistory.resolve(JSON.stringify(['saved query', 'removed before restore']));
-      await storedHistory.promise;
-    });
+    await resolveDeferred(storedHistory, JSON.stringify(['saved query', 'removed before restore']));
 
     await waitFor(() => {
       expect(hook.result.current.recentSearches).toEqual(['new query', 'saved query']);
@@ -1684,48 +1514,38 @@ describe('linux.do AI search controller', () => {
   ])('keeps a re-added long query when saved history finishes loading ($label)', async ({ prefixLength }) => {
     const storedHistory = Promise.withResolvers<string | null>();
     mockStorageGetItem.mockReturnValueOnce(storedHistory.promise);
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>().mockResolvedValue(lastTopicPage([standardTopic]));
-    const hook = await renderSearchController(createGateway({ searchTopics }));
+    const { hook, searchTopics } = await renderSearch({
+      searchTopics: async () => lastTopicPage([standardTopic])
+    });
     const displayedQuery = 'A'.repeat(prefixLength);
     const fullQuery = displayedQuery + ' over the history cap';
     const restoredQuery = displayedQuery.toLowerCase();
 
-    await actAndWait(() => hook.result.current.runSearch({ query: fullQuery, source: 'v2ex' }));
+    await runSearch(hook, { query: fullQuery, source: 'v2ex' });
     expect(hook.result.current.recentSearches).toEqual([displayedQuery]);
     await act(async () => hook.result.current.removeRecentSearch(displayedQuery));
     expect(hook.result.current.recentSearches).toEqual([]);
-    await actAndWait(() => hook.result.current.runSearch({ query: fullQuery.toLowerCase(), source: 'v2ex' }));
+    await runSearch(hook, { query: fullQuery.toLowerCase(), source: 'v2ex' });
     expect(hook.result.current.recentSearches).toEqual([restoredQuery]);
 
-    await act(async () => {
-      storedHistory.resolve(JSON.stringify([displayedQuery, 'saved query']));
-      await storedHistory.promise;
-    });
+    await resolveDeferred(storedHistory, JSON.stringify([displayedQuery, 'saved query']));
 
     expect(hook.result.current.recentSearches).toEqual([restoredQuery, 'saved query']);
     expect(searchTopics.mock.calls.map(([request]) => request.query)).toContain(fullQuery.toLowerCase());
-    await waitFor(() => {
+    await waitFor(() =>
       expect(mockStorageSetItem).toHaveBeenCalledWith(
         'reader-search-history',
         JSON.stringify([restoredQuery, 'saved query'])
-      );
-    });
+      )
+    );
   });
 
   it('does not overwrite saved history when the initial storage read fails', async () => {
     const storedHistory = Promise.withResolvers<string | null>();
     mockStorageGetItem.mockImplementationOnce(async () => storedHistory.promise);
-    const hook = await renderSearchController(
-      createGateway({
-        searchSemanticTopics: jest.fn<ReadGateway['searchSemanticTopics']>(),
-        searchTopics: jest.fn<ReadGateway['searchTopics']>()
-      })
-    );
+    const { hook } = await renderSearch({ bareSemantic: true, searchTopics: mockSearchTopics() });
 
-    await act(async () => {
-      storedHistory.reject(new Error('storage unavailable'));
-      await storedHistory.promise.catch(() => undefined);
-    });
+    await rejectDeferred(storedHistory, new Error('storage unavailable'));
 
     expect(hook.result.current.recentSearches).toEqual([]);
     expect(mockStorageSetItem).not.toHaveBeenCalled();
@@ -1734,24 +1554,16 @@ describe('linux.do AI search controller', () => {
   it.each(['add', 'remove'] as const)(
     'restores the last saved search history when the %s write fails',
     async (mode) => {
-      let stored = JSON.stringify(['saved query']);
-      const pending = Promise.withResolvers<void>();
-      mockStorageGetItem.mockImplementation(async () => stored);
-      mockStorageSetItem.mockImplementation(async (_key, value) => {
-        stored = value;
-      });
-      const notify = jest.fn<(message: string) => void>();
-      const gateway = createGateway({
-        searchTopics: async () => lastTopicPage([])
-      });
-      const hook = await renderSearchController(gateway, { notify });
+      const storage = mockHistoryStorage(['saved query']);
+      const { hook, gateway, notify } = await renderSearch();
       let latestSaved: string[];
+      let pending: Deferred<void> | undefined;
       try {
         await waitFor(() => expect(hook.result.current.recentSearches).toEqual(['saved query']));
         await runSearch(hook, { query: 'last successful search', source: 'v2ex' });
         latestSaved = ['last successful search', 'saved query'];
-        await waitFor(() => expect(JSON.parse(stored)).toEqual(latestSaved));
-        mockStorageSetItem.mockImplementationOnce(() => pending.promise);
+        await waitFor(() => expect(storage.getParsed()).toEqual(latestSaved));
+        pending = storage.blockNextWrite();
         const change = async () => {
           if (mode === 'remove') {
             hook.result.current.removeRecentSearch('saved query');
@@ -1762,38 +1574,25 @@ describe('linux.do AI search controller', () => {
         const edited = mode === 'remove' ? ['last successful search'] : ['new search', ...latestSaved];
         await act(change);
         expect(hook.result.current.recentSearches).toEqual(edited);
-        await act(async () => pending.reject(new Error('temporary local write failure')));
+        await act(async () => pending!.reject(new Error('temporary local write failure')));
         expect(hook.result.current.recentSearches).toEqual(latestSaved);
         expect(notify).toHaveBeenCalledTimes(1);
         expect(notify).toHaveBeenCalledWith(expect.stringContaining('最近搜索保存失败'));
         await act(change);
-        await waitFor(() => expect(JSON.parse(stored)).toEqual(edited));
+        await waitFor(() => expect(storage.getParsed()).toEqual(edited));
         latestSaved = edited;
       } finally {
-        pending.resolve();
+        pending?.resolve();
         await hook.unmount();
       }
-      const reopened = await renderSearchController(gateway);
-      try {
-        await waitFor(() => expect(reopened.result.current.recentSearches).toEqual(latestSaved));
-      } finally {
-        await reopened.unmount();
-      }
+      await expectReopenedRecentSearches(gateway, latestSaved);
     }
   );
 
   it('keeps a newer search intent after an older history write fails', async () => {
-    let stored = JSON.stringify(['saved query']);
-    mockStorageGetItem.mockImplementation(async () => stored);
-    mockStorageSetItem.mockImplementation(async (_key, value) => {
-      stored = value;
-    });
-    const pending = Promise.withResolvers<void>();
-    mockStorageSetItem.mockImplementationOnce(() => pending.promise);
-    const notify = jest.fn<(message: string) => void>();
-    const hook = await renderSearchController(createGateway({ searchTopics: async () => lastTopicPage([]) }), {
-      notify
-    });
+    const storage = mockHistoryStorage(['saved query']);
+    const pending = storage.blockNextWrite();
+    const { hook, notify } = await renderSearch();
     try {
       await waitFor(() => expect(hook.result.current.recentSearches).toEqual(['saved query']));
       await runSearch(hook, { query: 'first search', source: 'v2ex' });
@@ -1802,7 +1601,7 @@ describe('linux.do AI search controller', () => {
       const latest = ['second search', 'first search', 'saved query'];
       expect(hook.result.current.recentSearches).toEqual(latest);
       await act(async () => pending.reject(new Error('temporary local write failure')));
-      await waitFor(() => expect(JSON.parse(stored)).toEqual(latest));
+      await waitFor(() => expect(storage.getParsed()).toEqual(latest));
       expect(hook.result.current.recentSearches).toEqual(latest);
       expect(notify).not.toHaveBeenCalled();
     } finally {
@@ -1816,11 +1615,7 @@ describe('linux.do AI search controller', () => {
     mockStorageGetItem.mockResolvedValueOnce(stored);
     const pending = Promise.withResolvers<void>();
     mockStorageSetItem.mockImplementationOnce(() => pending.promise);
-    const notify = jest.fn<(message: string) => void>();
-    const gateway = createGateway({
-      searchTopics: async () => lastTopicPage([])
-    });
-    const hook = await renderSearchController(gateway, { notify });
+    const { hook, gateway, notify } = await renderSearch();
     try {
       await waitFor(() => expect(hook.result.current.recentSearches).toEqual(['saved query']));
       await act(async () => hook.result.current.removeRecentSearch('saved query'));
@@ -1831,20 +1626,17 @@ describe('linux.do AI search controller', () => {
     }
     expect(notify).not.toHaveBeenCalled();
     mockStorageGetItem.mockResolvedValueOnce(stored);
-    const reopened = await renderSearchController(gateway);
-    try {
-      await waitFor(() => expect(reopened.result.current.recentSearches).toEqual(['saved query']));
-    } finally {
-      await reopened.unmount();
-    }
+    await expectReopenedRecentSearches(gateway, ['saved query']);
   });
 
   it('retries a failed history read before persisting a new search', async () => {
     mockStorageGetItem
       .mockRejectedValueOnce(new Error('storage unavailable'))
       .mockResolvedValueOnce(JSON.stringify(['saved query']));
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>().mockResolvedValue(lastTopicPage([standardTopic]));
-    const hook = await renderSearchController(createGatewayWithBareSemanticMock(searchTopics));
+    const { hook } = await renderSearch({
+      bareSemantic: true,
+      searchTopics: async () => lastTopicPage([standardTopic])
+    });
     await waitFor(() => expect(mockStorageGetItem).toHaveBeenCalledTimes(1));
 
     await runSearch(hook, { query: 'new query', source: 'linuxdo' });
@@ -1863,23 +1655,21 @@ describe('linux.do AI search controller', () => {
     const recordedEvents = captureDiagnosticEvents();
     const firstStandard = Promise.withResolvers<SearchResponse>();
     const ai = Promise.withResolvers<SearchResponse>();
-    const searchTopics = jest
-      .fn<ReadGateway['searchTopics']>()
+    const searchTopics = mockSearchTopics()
       .mockImplementationOnce(async () => firstStandard.promise)
-      .mockResolvedValueOnce(
-        lastTopicPage([{ ...standardTopic, id: '2', title: '普通第二页', url: 'https://linux.do/t/2' }])
-      );
-    const searchSemanticTopics = jest.fn<ReadGateway['searchSemanticTopics']>(async () => ai.promise);
-    const hook = await renderSearchController(createGateway({ searchSemanticTopics, searchTopics }));
-    await prepareLinuxDoSearch(hook, 'codex');
+      .mockResolvedValueOnce(lastTopicPage([topicFor('linuxdo', '2', { title: '普通第二页' })]));
+    const { hook, searchSemanticTopics } = await renderSearch({
+      searchTopics,
+      searchSemanticTopics: async () => ai.promise
+    });
+    await prepareSearch(hook, 'codex', 'linuxdo');
     const filters: SearchFilterState = {
-      ...DEFAULT_SEARCH_FILTERS,
+      ...LINUXDO_RELEVANCE_FILTERS,
       linuxdo: {
-        ...DEFAULT_SEARCH_FILTERS.linuxdo,
+        ...LINUXDO_RELEVANCE_FILTERS.linuxdo,
         category: '4',
         tags: ['人工智能', '快问快答'],
         tagMatch: 'all',
-        order: 'relevance',
         expertResponse: true
       }
     };
@@ -1898,57 +1688,45 @@ describe('linux.do AI search controller', () => {
     );
     await waitFor(() => expect(hook.result.current.searchBusy).toBe(true));
 
-    await act(async () => {
-      ai.resolve(lastTopicPage([{ ...standardTopic, isAiGenerated: true }, aiOnlyTopic]));
-      await ai.promise;
-    });
+    await resolveDeferred(ai, lastTopicPage([{ ...standardTopic, isAiGenerated: true }, aiOnlyTopic]));
     await waitFor(() => expect(hook.result.current.linuxDoAiState.status).toBe('ready'));
     expect(hook.result.current.searchBusy).toBe(true);
 
-    await act(async () => {
-      firstStandard.resolve(firstSearchPage([standardTopic]));
-      await searchPromise;
-    });
-    await waitFor(() => expect(hook.result.current.searchGroups[0]?.items.map((topic) => topic.id)).toEqual(['1']));
+    await actResolveAndWait(firstStandard, () => searchPromise, firstSearchPage([standardTopic]));
+    await waitFor(() => expect(itemIds(hook)).toEqual(['1']));
 
     await act(async () => hook.result.current.toggleLinuxDoAiSearch());
-    expect(hook.result.current.searchGroups[0]?.items.map((topic) => topic.id)).toEqual(['1', 'ai-2']);
+    expect(itemIds(hook)).toEqual(['1', 'ai-2']);
     expect(hook.result.current.searchGroups[0]?.items[1]?.isAiGenerated).toBe(true);
 
-    await actAndWait(() => hook.result.current.loadMoreSearchSource('linuxdo', 2));
-    await waitFor(() =>
-      expect(hook.result.current.searchGroups[0]?.items.map((topic) => topic.id)).toEqual(['1', '2', 'ai-2'])
-    );
+    await loadMore(hook, 'linuxdo', 2);
+    await waitFor(() => expect(itemIds(hook)).toEqual(['1', '2', 'ai-2']));
 
     await act(async () => hook.result.current.toggleLinuxDoAiSearch());
-    await waitFor(() =>
-      expect(hook.result.current.searchGroups[0]?.items.map((topic) => topic.id)).toEqual(['1', '2'])
-    );
+    await waitFor(() => expect(itemIds(hook)).toEqual(['1', '2']));
     await act(async () => hook.result.current.toggleLinuxDoAiSearch());
     expect(searchSemanticTopics).toHaveBeenCalledTimes(1);
-    const semanticEvents = recordedEvents.filter(({ operation }) => operation === 'searchSemanticTopics');
-    expect(semanticEvents.map(({ phase }) => phase)).toEqual(['intent', 'guard', 'apply', 'finish']);
-    expect(searchSemanticTopics.mock.calls[0]?.[1]?.trace?.traceId).toBe(semanticEvents[0]?.traceId);
-    expect(new Set(semanticEvents.map(({ traceId }) => traceId))).toHaveProperty('size', 1);
+    expectSingleOperationTrace(
+      recordedEvents,
+      'searchSemanticTopics',
+      searchSemanticTopics.mock.calls[0]?.[1]?.trace?.traceId
+    );
     expect(JSON.stringify(recordedEvents)).not.toContain('人工智能');
     expect(JSON.stringify(recordedEvents)).not.toContain('快问快答');
   });
 
   it('awaits both first-page reads on a repeat and restores the default after a manual opt-out', async () => {
-    const ordinaryEmpty = { items: [], errors: {}, hasMore: false, nextPage: null, noMatches: true as const };
     const nextOrdinary = Promise.withResolvers<SearchResponse>();
-    const searchTopics = jest
-      .fn<ReadGateway['searchTopics']>()
-      .mockResolvedValueOnce(ordinaryEmpty)
+    const searchTopics = mockSearchTopics()
+      .mockResolvedValueOnce(ORDINARY_EMPTY_PAGE)
       .mockImplementationOnce(() => nextOrdinary.promise);
     const nextRelated = { ...aiOnlyTopic, id: 'new-related' };
-    const searchSemanticTopics = jest
-      .fn<ReadGateway['searchSemanticTopics']>()
+    const searchSemanticTopics = mockSemanticTopics()
       .mockResolvedValueOnce({ items: [aiOnlyTopic], errors: {}, hasMore: false })
       .mockResolvedValueOnce({ items: [nextRelated], errors: {}, hasMore: false });
-    const hook = await renderSearchController(createGateway({ searchSemanticTopics, searchTopics }));
+    const { hook } = await renderSearch({ searchSemanticTopics, searchTopics });
     const submit = () => hook.result.current.runSearch({ source: 'linuxdo', filters: LINUXDO_RELEVANCE_FILTERS });
-    await prepareLinuxDoSearch(hook, 'repeat with related results');
+    await prepareSearch(hook, 'repeat with related results', 'linuxdo');
     try {
       await act(submit);
       await waitFor(() => expect(hook.result.current.searchGroups[0]?.items).toEqual([aiOnlyTopic]));
@@ -1963,10 +1741,7 @@ describe('linux.do AI search controller', () => {
       expect(hook.result.current.searchGroups[0]?.items).toEqual([]);
       expect(hook.result.current.linuxDoAiState.enabled).toBe(false);
     } finally {
-      await act(async () => {
-        nextOrdinary.resolve(ordinaryEmpty);
-        await nextOrdinary.promise;
-      });
+      await resolveDeferred(nextOrdinary, ORDINARY_EMPTY_PAGE);
     }
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.items).toEqual([nextRelated]));
   });
@@ -1976,18 +1751,18 @@ describe('linux.do AI search controller', () => {
     async (change) => {
       let epochs = initialForumSessionEpochs;
       let authSurfaceOpen = false;
-      const ordinaryEmpty = { items: [], errors: {}, hasMore: false, nextPage: null, noMatches: true as const };
       const pendingRelated = Promise.withResolvers<SearchResponse>();
       const nextRelated = { ...aiOnlyTopic, id: 'new-scope-related' };
-      const searchSemanticTopics = jest
-        .fn<ReadGateway['searchSemanticTopics']>()
+      const searchSemanticTopics = mockSemanticTopics()
         .mockResolvedValueOnce({ items: [aiOnlyTopic], errors: {} })
         .mockImplementationOnce(() => pendingRelated.promise);
-      const hook = await renderSearchController(
-        createGateway({ searchTopics: async () => ordinaryEmpty, searchSemanticTopics }),
-        { getSessionEpochs: () => epochs, getAuthSurfaceOpen: (source) => source === 'linuxdo' && authSurfaceOpen }
-      );
-      await prepareLinuxDoSearch(hook, 'same semantic request text');
+      const { hook } = await renderSearch({
+        searchTopics: async () => ORDINARY_EMPTY_PAGE,
+        searchSemanticTopics,
+        getSessionEpochs: () => epochs,
+        getAuthSurfaceOpen: (source) => source === 'linuxdo' && authSurfaceOpen
+      });
+      await prepareSearch(hook, 'same semantic request text', 'linuxdo');
       try {
         await act(() => hook.result.current.runSearch({ filters: LINUXDO_RELEVANCE_FILTERS }));
         await waitFor(() => expect(hook.result.current.searchGroups[0]?.items).toEqual([aiOnlyTopic]));
@@ -2011,10 +1786,7 @@ describe('linux.do AI search controller', () => {
         expect(hook.result.current.linuxDoAiState.status).toBe('loading');
         expect(hook.result.current.searchGroups.flatMap((group) => group.items)).toEqual([]);
       } finally {
-        await act(async () => {
-          pendingRelated.resolve({ items: [nextRelated], errors: {} });
-          await pendingRelated.promise;
-        });
+        await resolveDeferred(pendingRelated, { items: [nextRelated], errors: {} });
       }
       await waitFor(() => expect(hook.result.current.searchGroups[0]?.items).toEqual([nextRelated]));
     }
@@ -2024,20 +1796,17 @@ describe('linux.do AI search controller', () => {
     'replaces in-flight pagination after an explicit repeat (%s)',
     async (transition) => {
       const third = Promise.withResolvers<SearchResponse>();
-      const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ page = 1 }) => {
-        if (page === 3) return third.promise;
-        return { items: [{ ...standardTopic, id: String(page) }], errors: {}, hasMore: true, nextPage: page + 1 };
-      });
       let epochs = initialForumSessionEpochs;
-      const hook = await renderSearchController(createGateway({ searchTopics }), { getSessionEpochs: () => epochs });
-      const submit = { query: '分页重搜', source: 'v2ex' as const };
-      await actAndWait(() => hook.result.current.runSearch(submit));
-      await waitFor(() => expect(hook.result.current.searchGroups[0]?.nextPage).toBe(2));
-      await actAndWait(() => hook.result.current.loadMoreSearchSource('v2ex', 2));
-      let pagination: Promise<unknown> | undefined;
-      await act(async () => {
-        pagination = hook.result.current.loadMoreSearchSource('v2ex', 3);
+      const { hook, searchTopics } = await renderSearch({
+        searchTopics: async ({ page = 1 }) =>
+          page === 3 ? third.promise : firstSearchPage([{ ...standardTopic, id: String(page) }], page + 1),
+        getSessionEpochs: () => epochs
       });
+      const submit = { query: '分页重搜', source: 'v2ex' as const };
+      await runSearch(hook, submit);
+      await waitFor(() => expect(hook.result.current.searchGroups[0]?.nextPage).toBe(2));
+      await loadMore(hook, 'v2ex', 2);
+      const { pending: pagination } = await actStart(() => hook.result.current.loadMoreSearchSource('v2ex', 3));
       await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(3));
       const canceled = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
@@ -2056,351 +1825,171 @@ describe('linux.do AI search controller', () => {
           epochs = { ...epochs, nodeseek: epochs.nodeseek + 1 };
           await actAndWait(() => hook.rerender(undefined));
         } else if (transition === 'changed query') {
-          await actAndWait(() => hook.result.current.runSearch({ ...submit, query: '新搜索词' }));
+          await runSearch(hook, { ...submit, query: '新搜索词' });
         }
-        await act(async () => {
-          release.resolve();
-        });
-        await waitFor(() => expect(searchTopics.mock.calls.map(([request]) => request.page)).toEqual([1, 2, 3, 1]));
+        await act(async () => release.resolve());
+        await waitFor(() => expect(requestedPages(searchTopics)).toEqual([1, 2, 3, 1]));
         expect(searchTopics.mock.calls[3][0].query).toBe(transition === 'changed query' ? '新搜索词' : submit.query);
         expect(searchTopics.mock.calls[2][0].signal?.aborted).toBe(true);
-        await waitFor(() => expect(hook.result.current.searchGroups[0]?.items.map((topic) => topic.id)).toEqual(['1']));
+        await waitFor(() => expect(itemIds(hook)).toEqual(['1']));
       } finally {
         release.resolve();
         cancellation.mockRestore();
-        await act(async () => {
-          third.resolve(lastTopicPage([]));
-          await pagination;
-        });
+        await actResolveAndWait(third, () => pagination, lastTopicPage([]));
       }
     }
   );
 
   it('preserves the failed page cursor and retries that page', async () => {
-    const secondPageTopic: Topic = {
-      ...standardTopic,
-      id: '2',
-      title: '普通第二页',
-      url: 'https://linux.do/t/2'
-    };
-    const searchTopics = jest
-      .fn<ReadGateway['searchTopics']>()
+    const secondPageTopic = topicFor('linuxdo', '2', { title: '普通第二页' });
+    const searchTopics = mockSearchTopics()
       .mockResolvedValueOnce(firstSearchPage([standardTopic]))
       .mockRejectedValueOnce(new Error('第二页请求失败'))
       .mockResolvedValueOnce(lastTopicPage([secondPageTopic]));
-    const hook = await renderSearchController(createGatewayWithBareSemanticMock(searchTopics));
-    await prepareLinuxDoSearch(hook, 'codex');
+    const { hook } = await renderSearch({ searchTopics, bareSemantic: true });
+    const settledItems = await loadFirstPageAndMore(hook, 'linuxdo');
 
-    await act(async () => {
-      void hook.result.current.runSearch({ query: 'codex', source: 'linuxdo', filters: DEFAULT_SEARCH_FILTERS });
+    await waitForFirstGroup(hook, ['1'], {
+      error: expect.any(String),
+      hasMore: true,
+      loadingMore: false,
+      nextPage: 2
     });
-    await waitFor(() => expect(hook.result.current.searchGroups[0]?.nextPage).toBe(2));
-    const settledItems = hook.result.current.searchGroups[0]!.items;
-    await actAndWait(() => hook.result.current.loadMoreSearchSource('linuxdo', 2));
-
-    await waitFor(() =>
-      expect(hook.result.current.searchGroups[0]).toMatchObject({
-        items: [expect.objectContaining({ id: '1' })],
-        error: expect.any(String),
-        hasMore: true,
-        loadingMore: false,
-        nextPage: 2
-      })
-    );
     expect(hook.result.current.searchGroups[0]?.items).toBe(settledItems);
 
-    await actAndWait(() => hook.result.current.loadMoreSearchSource('linuxdo', 2));
+    await loadMore(hook, 'linuxdo', 2);
 
-    expect(searchTopics.mock.calls.map(([request]) => request.page)).toEqual([1, 2, 2]);
-    await waitFor(() =>
-      expect(hook.result.current.searchGroups[0]).toMatchObject({
-        items: [expect.objectContaining({ id: '1' }), expect.objectContaining({ id: '2' })],
-        error: undefined,
-        hasMore: false,
-        nextPage: null
-      })
-    );
+    expect(requestedPages(searchTopics)).toEqual([1, 2, 2]);
+    await waitForFirstGroup(hook, ['1', '2'], {
+      error: undefined,
+      hasMore: false,
+      nextPage: null
+    });
   });
 
   it('keeps cached pages after a failed first-page refresh and retries the first page', async () => {
-    const secondPageTopic = {
-      ...standardTopic,
-      id: '2',
-      title: '第二页',
-      url: 'https://linux.do/t/2'
-    };
+    const secondPageTopic = topicFor('linuxdo', '2', { title: '第二页' });
     let requestCount = 0;
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ page = 1 }) => {
-      requestCount += 1;
-      if (requestCount === 3) {
-        return {
-          items: [],
-          errors: { linuxdo: { kind: 'ordinary' as const, message: '刷新首页失败' } },
-          hasMore: false,
-          nextPage: null
-        };
+    const { hook, searchTopics } = await renderSearch({
+      searchTopics: async ({ page = 1 }) => {
+        requestCount += 1;
+        if (requestCount === 3) return ordinaryErrorPage('linuxdo', '刷新首页失败');
+        if (page === 1) return firstSearchPage([standardTopic]);
+        if (page === 2) return firstSearchPage([secondPageTopic], 3);
+        return lastTopicPage([{ ...secondPageTopic, id: '3', title: '不应跳到第三页' }]);
       }
-      if (page === 1) {
-        return firstSearchPage([standardTopic]);
-      }
-      if (page === 2) {
-        return { items: [secondPageTopic], errors: {}, hasMore: true, nextPage: 3 };
-      }
-      return lastTopicPage([{ ...secondPageTopic, id: '3', title: '不应跳到第三页' }]);
     });
-    const hook = await renderSearchController(createGateway({ searchTopics }));
-    await prepareLinuxDoSearch(hook, 'refresh pagination');
-
-    await runSearch(hook, { query: 'refresh pagination', source: 'linuxdo' });
-    await waitFor(() => expect(hook.result.current.searchGroups[0]?.nextPage).toBe(2));
-    await actAndWait(() => hook.result.current.loadMoreSearchSource('linuxdo', 2));
-    await waitFor(() => expect(hook.result.current.searchGroups[0]?.items.map(({ id }) => id)).toEqual(['1', '2']));
+    await loadFirstPageAndMore(hook, 'linuxdo', 'refresh pagination');
+    await waitFor(() => expect(itemIds(hook)).toEqual(['1', '2']));
 
     await runSearch(hook, { query: 'refresh pagination', source: 'linuxdo' });
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.error).toBe('刷新首页失败'));
-    expect(hook.result.current.searchGroups[0]?.items.map(({ id }) => id)).toEqual(['1', '2']);
-    await act(async () => {
-      hook.result.current.retrySearchSource('linuxdo');
-    });
-    await waitFor(() => expect(hook.result.current.searchGroups[0]?.items.map(({ id }) => id)).toEqual(['1']));
+    expect(itemIds(hook)).toEqual(['1', '2']);
+    await retrySource(hook, 'linuxdo');
+    await waitFor(() => expect(itemIds(hook)).toEqual(['1']));
 
-    expect(searchTopics.mock.calls.map(([request]) => request.page)).toEqual([1, 2, 1, 1]);
+    expect(requestedPages(searchTopics)).toEqual([1, 2, 1, 1]);
   });
 
   it('does not append partial items from a failed search page', async () => {
-    const partialTopic: Topic = {
-      ...standardTopic,
-      id: 'partial-2',
-      title: '失败页的非权威条目',
-      url: 'https://linux.do/t/partial-2'
-    };
-    const searchTopics = jest
-      .fn<ReadGateway['searchTopics']>()
+    const partialTopic = topicFor('linuxdo', 'partial-2', { title: '失败页的非权威条目' });
+    const searchTopics = mockSearchTopics()
       .mockResolvedValueOnce(firstSearchPage([standardTopic]))
-      .mockResolvedValueOnce({
-        items: [partialTopic],
-        errors: {
-          linuxdo: {
-            kind: 'ordinary',
-            message: '第二页只返回了部分结果'
-          }
-        },
-        hasMore: true,
-        nextPage: 3
-      });
-    const hook = await renderSearchController(createGatewayWithBareSemanticMock(searchTopics));
-    await prepareLinuxDoSearch(hook, 'codex');
+      .mockResolvedValueOnce(
+        ordinaryErrorPage('linuxdo', '第二页只返回了部分结果', { items: [partialTopic], hasMore: true, nextPage: 3 })
+      );
+    const { hook } = await renderSearch({ searchTopics, bareSemantic: true });
+    await loadFirstPageAndMore(hook, 'linuxdo');
 
-    await act(async () => {
-      void hook.result.current.runSearch({ query: 'codex', source: 'linuxdo', filters: DEFAULT_SEARCH_FILTERS });
+    await waitForFirstGroup(hook, ['1'], {
+      error: '第二页只返回了部分结果',
+      hasMore: true,
+      loadingMore: false,
+      nextPage: 2
     });
-    await waitFor(() => expect(hook.result.current.searchGroups[0]?.nextPage).toBe(2));
-    await actAndWait(() => hook.result.current.loadMoreSearchSource('linuxdo', 2));
-
-    await waitFor(() =>
-      expect(hook.result.current.searchGroups[0]).toMatchObject({
-        items: [expect.objectContaining({ id: '1' })],
-        error: '第二页只返回了部分结果',
-        hasMore: true,
-        loadingMore: false,
-        nextPage: 2
-      })
-    );
   });
 
   it('treats a parse-empty search page as retryable instead of advancing the cursor', async () => {
-    const secondPageTopic: Topic = {
-      ...standardTopic,
-      id: '2',
-      title: '普通第二页',
-      url: 'https://linux.do/t/2'
-    };
-    const searchTopics = jest
-      .fn<ReadGateway['searchTopics']>()
+    const secondPageTopic = topicFor('linuxdo', '2', { title: '普通第二页' });
+    const searchTopics = mockSearchTopics()
       .mockResolvedValueOnce(firstSearchPage([standardTopic]))
-      .mockResolvedValueOnce(
-        annotateSourceDiagnosticSummary(
-          {
-            items: [],
-            errors: {},
-            hasMore: true,
-            nextPage: 3
-          },
-          {
-            parserVariant: 'discourse-search',
-            candidateCount: 2,
-            validCount: 0,
-            droppedCount: 2,
-            isExpectedEmpty: false
-          }
-        )
-      )
+      .mockResolvedValueOnce(parseEmptyPage(3))
       .mockResolvedValueOnce(lastTopicPage([secondPageTopic]));
-    const hook = await renderSearchController(createGatewayWithBareSemanticMock(searchTopics));
-    await prepareLinuxDoSearch(hook, 'codex');
+    const { hook } = await renderSearch({ searchTopics, bareSemantic: true });
+    await loadFirstPageAndMore(hook, 'linuxdo');
 
-    await act(async () => {
-      void hook.result.current.runSearch({ query: 'codex', source: 'linuxdo', filters: DEFAULT_SEARCH_FILTERS });
+    await waitForFirstGroup(hook, ['1'], {
+      error: expect.stringContaining('无法解析'),
+      retainedResults: { retryPage: 2 },
+      hasMore: true,
+      loadingMore: false,
+      nextPage: 2
     });
-    await waitFor(() => expect(hook.result.current.searchGroups[0]?.nextPage).toBe(2));
-    await actAndWait(() => hook.result.current.loadMoreSearchSource('linuxdo', 2));
 
-    await waitFor(() =>
-      expect(hook.result.current.searchGroups[0]).toMatchObject({
-        items: [expect.objectContaining({ id: '1' })],
-        error: expect.stringContaining('无法解析'),
-        retainedResults: { retryPage: 2 },
-        hasMore: true,
-        loadingMore: false,
-        nextPage: 2
-      })
-    );
+    await loadMore(hook, 'linuxdo', 2);
 
-    await actAndWait(() => hook.result.current.loadMoreSearchSource('linuxdo', 2));
-
-    expect(searchTopics.mock.calls.map(([request]) => request.page)).toEqual([1, 2, 2]);
-    await waitFor(() =>
-      expect(hook.result.current.searchGroups[0]).toMatchObject({
-        items: [expect.objectContaining({ id: '1' }), expect.objectContaining({ id: '2' })],
-        error: undefined,
-        hasMore: false,
-        nextPage: null
-      })
-    );
+    expect(requestedPages(searchTopics)).toEqual([1, 2, 2]);
+    await waitForFirstGroup(hook, ['1', '2'], {
+      error: undefined,
+      hasMore: false,
+      nextPage: null
+    });
   });
 
   it('preserves existing results when a whole-source retry parses empty', async () => {
-    const searchTopics = jest
-      .fn<ReadGateway['searchTopics']>()
+    const searchTopics = mockSearchTopics()
       .mockResolvedValueOnce(firstSearchPage([standardTopic]))
-      .mockResolvedValueOnce(
-        annotateSourceDiagnosticSummary(firstSearchPage([]), {
-          parserVariant: 'discourse-search',
-          candidateCount: 2,
-          validCount: 0,
-          droppedCount: 2,
-          isExpectedEmpty: false
-        })
-      );
-    const hook = await renderSearchController(createGatewayWithBareSemanticMock(searchTopics));
-    await prepareLinuxDoSearch(hook, 'codex');
-    await act(async () => {
-      void hook.result.current.runSearch({ query: 'codex', source: 'linuxdo', filters: DEFAULT_SEARCH_FILTERS });
-    });
+      .mockResolvedValueOnce(parseEmptyPage(2));
+    const { hook } = await renderSearch({ searchTopics, bareSemantic: true });
+    await prepareSearch(hook, 'codex', 'linuxdo');
+    await runSearch(hook, { query: 'codex', source: 'linuxdo', filters: DEFAULT_SEARCH_FILTERS });
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.items).toEqual([standardTopic]));
 
-    await act(async () => {
-      hook.result.current.retrySearchSource('linuxdo');
-    });
+    await retrySource(hook, 'linuxdo');
 
-    await waitFor(() =>
-      expect(hook.result.current.searchGroups[0]).toMatchObject({
-        items: [expect.objectContaining({ id: '1' })],
-        error: expect.stringContaining('无法解析'),
-        hasMore: true,
-        retainedResults: { retryPage: null },
-        nextPage: 2
-      })
-    );
+    await waitForFirstGroup(hook, ['1'], {
+      error: expect.stringContaining('无法解析'),
+      hasMore: true,
+      retainedResults: { retryPage: null },
+      nextPage: 2
+    });
   });
 
   it('keeps a first-page partial failure on the whole-source retry path', async () => {
-    const notify = jest.fn<(message: string) => void>();
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>().mockResolvedValue({
-      items: [standardTopic],
-      errors: {
-        linuxdo: {
-          kind: 'ordinary',
-          message: '首屏部分失败'
-        }
-      },
-      hasMore: true,
-      nextPage: 2
+    const { hook } = await renderSearch({
+      bareSemantic: true,
+      searchTopics: async () =>
+        ordinaryErrorPage('linuxdo', '首屏部分失败', { items: [standardTopic], hasMore: true, nextPage: 2 })
     });
-    const hook = await renderSearchController(createGatewayWithBareSemanticMock(searchTopics), { notify });
-    await prepareLinuxDoSearch(hook, 'codex');
+    await prepareSearch(hook, 'codex', 'linuxdo');
+    await runSearch(hook, { query: 'codex', source: 'linuxdo', filters: DEFAULT_SEARCH_FILTERS });
 
-    await act(async () => {
-      void hook.result.current.runSearch({ query: 'codex', source: 'linuxdo', filters: DEFAULT_SEARCH_FILTERS });
+    await waitForFirstGroup(hook, ['1'], {
+      error: '首屏部分失败',
+      hasMore: false,
+      nextPage: null
     });
-
-    await waitFor(() =>
-      expect(hook.result.current.searchGroups[0]).toMatchObject({
-        items: [expect.objectContaining({ id: '1' })],
-        error: '首屏部分失败',
-        hasMore: false,
-        nextPage: null
-      })
-    );
   });
 
   it.each([false, true])('retries the original NodeSeek page across an auth handoff: %s', async (useAuthHandoff) => {
     let authSurfaceOpen = false;
     let foregroundReadDuringHandoff = false;
-    const nodeSeekTopic: Topic = {
-      ...standardTopic,
-      source: 'nodeseek',
-      url: 'https://www.nodeseek.com/post-1-1'
-    };
-    const secondPageTopic: Topic = {
-      ...nodeSeekTopic,
-      id: '2',
-      url: 'https://www.nodeseek.com/post-2-1'
-    };
-    const searchTopics = jest
-      .fn<ReadGateway['searchTopics']>()
+    const nodeSeekTopic = topicFor('nodeseek', '1');
+    const secondPageTopic = topicFor('nodeseek', '2');
+    const searchTopics = mockSearchTopics()
       .mockResolvedValueOnce(firstSearchPage([nodeSeekTopic]))
       .mockResolvedValueOnce(verificationRequiredPage('nodeseek', 'NodeSeek 需要验证'))
       .mockResolvedValueOnce(verificationRequiredPage('nodeseek', 'NodeSeek 仍需验证'))
       .mockResolvedValueOnce(lastTopicPage([secondPageTopic]));
-    const onVerificationRequired = jest.fn<(message: string, recovery: ReadRecovery) => void>();
-    const gateway = createGatewayWithBareSemanticMock(searchTopics);
-    const ordinaryReadPlan = gateway.getReadPlan;
-    gateway.getReadPlan = (source, operation) =>
-      source === 'nodeseek'
-        ? resolveForumReadPlan(source, operation, true, {
-            source,
-            authenticated: true,
-            identityKey: 'nodeseek:test',
-            identityTrust: 'confirmed',
-            sessionEpoch: 0,
-            authSurfaceOpen,
-            ...(foregroundReadDuringHandoff ? { foregroundReadDuringHandoff: true } : {})
-          })
-        : ordinaryReadPlan(source, operation);
-    appQueryClient.clear();
-    const hook = await renderHook(
-      () =>
-        useSearchController({
-          categories: [],
-          enabledSearchSources: defaultSearchSources,
-          linuxDoVerificationActive: false,
-          notify: jest.fn(),
-          reconcileIdentityStatus: reconcileSameIdentity,
-          sessionViewModels: projectTestAccountSessions(
-            createSiteSessionStates({
-              nodeseek: loggedInSession('nodeseek')
-            })
-          ),
-          active: true,
-          showLinuxDoVerification: jest.fn<(message?: string, recovery?: ReadRecovery) => void>(),
-          showNodeSeekVerification: onVerificationRequired,
-          showYaohuoLogin: jest.fn(),
-          readGateway: gateway
-        }),
-      { wrapper: QueryTestWrapper }
-    );
-    await act(async () => {
-      hook.result.current.setSearchSource('nodeseek');
-      hook.result.current.setSearchQuery('codex');
+    const { hook, showNodeSeekVerification: onVerificationRequired } = await renderSearch({
+      searchTopics,
+      bareSemantic: true,
+      categories: EMPTY_CATEGORIES,
+      sessionViewModels: projectTestAccountSessions(createSiteSessionStates({ nodeseek: loggedInSession('nodeseek') })),
+      getAuthSurfaceOpen: (source) => source === 'nodeseek' && authSurfaceOpen,
+      getForegroundReadDuringHandoff: (source) => source === 'nodeseek' && foregroundReadDuringHandoff
     });
-    await waitFor(() => expect(hook.result.current.searchSource).toBe('nodeseek'));
-
-    await act(async () => {
-      void hook.result.current.runSearch({ query: 'codex', source: 'nodeseek', filters: DEFAULT_SEARCH_FILTERS });
-    });
-    await waitFor(() => expect(hook.result.current.searchGroups[0]?.nextPage).toBe(2));
-    await actAndWait(() => hook.result.current.loadMoreSearchSource('nodeseek', 2));
+    await loadFirstPageAndMore(hook, 'nodeseek');
 
     expect(hook.result.current.searchGroups[0]).toMatchObject({
       items: [expect.objectContaining({ id: '1' })],
@@ -2427,24 +2016,24 @@ describe('linux.do AI search controller', () => {
     }
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(4));
 
-    expect(searchTopics.mock.calls.map(([request]) => request.page)).toEqual([1, 2, 2, 2]);
+    expect(requestedPages(searchTopics)).toEqual([1, 2, 2, 2]);
     expect(searchTopics.mock.calls.map(([, context]) => context?.plan?.cacheScope)).toEqual(
       Array(4).fill('authenticated:0')
     );
     expect(onVerificationRequired).toHaveBeenCalledTimes(1);
-    await waitFor(() =>
-      expect(hook.result.current.searchGroups[0]?.items.map((topic) => topic.id)).toEqual(['1', '2'])
-    );
+    await waitFor(() => expect(itemIds(hook)).toEqual(['1', '2']));
   });
 
   it('keeps deferred candidate requests bound to the account that owns their query key', async () => {
     let epochs = { ...initialForumSessionEpochs, linuxdo: 7 };
-    const gateway = createGateway({ searchTopics: jest.fn<ReadGateway['searchTopics']>() });
-    const tags = jest.fn<ReadGateway['searchTagOptions']>().mockResolvedValue([]);
-    const users = jest.fn<ReadGateway['searchUserOptions']>().mockResolvedValue([]);
-    gateway.searchTagOptions = tags;
-    gateway.searchUserOptions = users;
-    const hook = await renderSearchController(gateway, { getSessionEpochs: () => epochs });
+    const {
+      hook,
+      searchTagOptions: tags,
+      searchUserOptions: users
+    } = await renderSearch({
+      searchTopics: mockSearchTopics(),
+      getSessionEpochs: () => epochs
+    });
     const first = hook.result.current;
     epochs = { ...epochs, linuxdo: 8 };
     await hook.rerender(undefined);
@@ -2469,16 +2058,12 @@ describe('linux.do AI search controller', () => {
 
   it('passes one safe controller trace into each generic candidate gateway read', async () => {
     const recordedEvents = captureDiagnosticEvents();
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>().mockResolvedValue(lastTopicPage([standardTopic]));
-    const searchSemanticTopics = jest.fn<ReadGateway['searchSemanticTopics']>();
-    const gateway = createGateway({ searchSemanticTopics, searchTopics });
-    const searchTagOptions = jest.fn<ReadGateway['searchTagOptions']>(async () => [{ name: 'private-tag' }]);
-    const searchUserOptions = jest.fn<ReadGateway['searchUserOptions']>(async () => [
-      { id: '7', username: 'private-user' }
-    ]);
-    gateway.searchTagOptions = searchTagOptions;
-    gateway.searchUserOptions = searchUserOptions;
-    const hook = await renderSearchController(gateway);
+    const { hook, searchTagOptions, searchUserOptions } = await renderSearch({
+      bareSemantic: true,
+      searchTopics: async () => lastTopicPage([standardTopic]),
+      searchTagOptions: async () => [{ name: 'private-tag' }],
+      searchUserOptions: async () => [{ id: '7', username: 'private-user' }]
+    });
 
     await act(async () => {
       await hook.result.current.searchDiscourseTags({ query: 'private-tag' });
@@ -2489,10 +2074,7 @@ describe('linux.do AI search controller', () => {
       ['searchTagOptions', searchTagOptions],
       ['searchUserOptions', searchUserOptions]
     ] as const) {
-      const events = recordedEvents.filter((event) => event.operation === operation);
-      expect(events.map(({ phase }) => phase)).toEqual(['intent', 'guard', 'apply', 'finish']);
-      expect(mock.mock.calls[0]?.[1]?.trace?.traceId).toBe(events[0]?.traceId);
-      expect(new Set(events.map(({ traceId }) => traceId))).toHaveProperty('size', 1);
+      expectSingleOperationTrace(recordedEvents, operation, mock.mock.calls[0]?.[1]?.trace?.traceId);
     }
     expect(JSON.stringify(recordedEvents)).not.toContain('private-tag');
     expect(JSON.stringify(recordedEvents)).not.toContain('private-user');
@@ -2502,80 +2084,55 @@ describe('linux.do AI search controller', () => {
     const recordedEvents = captureDiagnosticEvents();
     const firstAi = Promise.withResolvers<SearchResponse>();
     const secondAi = Promise.withResolvers<SearchResponse>();
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>().mockResolvedValue(lastTopicPage([standardTopic]));
-    const searchSemanticTopics = jest
-      .fn<ReadGateway['searchSemanticTopics']>()
+    const searchSemanticTopics = mockSemanticTopics()
       .mockImplementationOnce(async () => firstAi.promise)
       .mockImplementationOnce(async () => secondAi.promise)
-      .mockRejectedValueOnce(Object.assign(new Error('limited'), { status: 429 }))
+      .mockRejectedValueOnce(rateLimitError('limited'))
       .mockResolvedValueOnce(lastTopicPage([aiOnlyTopic]));
-    const hook = await renderSearchController(createGateway({ searchSemanticTopics, searchTopics }));
-    await prepareLinuxDoSearch(hook, 'first');
+    const { hook } = await renderSearch({
+      searchTopics: async () => lastTopicPage([standardTopic]),
+      searchSemanticTopics
+    });
+    await prepareSearch(hook, 'first', 'linuxdo');
 
-    await actAndWait(() => hook.result.current.runSearch({ filters: LINUXDO_RELEVANCE_FILTERS }));
-    await act(async () => {
-      hook.result.current.setSearchQuery('second');
-    });
-    await act(async () => {
-      await hook.result.current.runSearch({
-        query: 'second',
-        source: 'linuxdo',
-        filters: LINUXDO_RELEVANCE_FILTERS
-      });
-    });
+    await runSearch(hook, { filters: LINUXDO_RELEVANCE_FILTERS });
+    await act(async () => hook.result.current.setSearchQuery('second'));
+    await runSearch(hook, { query: 'second', source: 'linuxdo', filters: LINUXDO_RELEVANCE_FILTERS });
     expect(hook.result.current.linuxDoAiState.status).toBe('loading');
 
-    await act(async () => {
-      firstAi.resolve(lastTopicPage([{ ...aiOnlyTopic, id: 'stale' }]));
-      await firstAi.promise;
-    });
+    await resolveDeferred(firstAi, lastTopicPage([{ ...aiOnlyTopic, id: 'stale' }]));
     expect(hook.result.current.linuxDoAiState.status).toBe('loading');
 
-    await act(async () => {
-      secondAi.resolve(lastTopicPage([{ ...aiOnlyTopic, id: 'fresh' }]));
-      await secondAi.promise;
-    });
+    await resolveDeferred(secondAi, lastTopicPage([{ ...aiOnlyTopic, id: 'fresh' }]));
     await waitFor(() => expect(hook.result.current.linuxDoAiState.status).toBe('ready'));
 
-    await act(async () => {
-      hook.result.current.setSearchQuery('third');
-    });
-    await act(async () => {
-      await hook.result.current.runSearch({
-        query: 'third',
-        source: 'linuxdo',
-        filters: LINUXDO_RELEVANCE_FILTERS
-      });
-    });
+    await act(async () => hook.result.current.setSearchQuery('third'));
+    await runSearch(hook, { query: 'third', source: 'linuxdo', filters: LINUXDO_RELEVANCE_FILTERS });
     await waitFor(() => expect(hook.result.current.linuxDoAiState.status).toBe('error'));
     await act(async () => hook.result.current.retryLinuxDoAiSearch());
     await waitFor(() => expect(hook.result.current.linuxDoAiState.status).toBe('ready'));
     expect(searchSemanticTopics).toHaveBeenCalledTimes(4);
-    expect(
-      recordedEvents
-        .filter(({ operation, phase }) => operation === 'searchSemanticTopics' && phase === 'finish')
-        .map(({ outcome }) => outcome)
-    ).toEqual(['canceled', 'success', 'failure', 'success']);
+    expect(semanticFinishOutcomes(recordedEvents)).toEqual(['canceled', 'success', 'failure', 'success']);
   });
 
   it('shows a single pending AI retry when a cached search failed to refresh', async () => {
     const result: SearchResponse = lastTopicPage([aiOnlyTopic]);
     const pending = Promise.withResolvers<SearchResponse>();
-    const searchSemanticTopics = jest
-      .fn<ReadGateway['searchSemanticTopics']>()
+    const searchSemanticTopics = mockSemanticTopics()
       .mockResolvedValueOnce(result)
       .mockRejectedValueOnce(new Error('重试'))
       .mockImplementationOnce(() => pending.promise);
-    const hook = await renderSearchController(
-      createGateway({ searchSemanticTopics, searchTopics: async () => ({ ...result, items: [standardTopic] }) })
-    );
-    await prepareLinuxDoSearch(hook, '已有搜索');
-    await actAndWait(() => hook.result.current.runSearch({ source: 'linuxdo', filters: LINUXDO_RELEVANCE_FILTERS }));
+    const { hook } = await renderSearch({
+      searchSemanticTopics,
+      searchTopics: async () => ({ ...result, items: [standardTopic] })
+    });
+    await prepareSearch(hook, '已有搜索', 'linuxdo');
+    await runSearch(hook, { source: 'linuxdo', filters: LINUXDO_RELEVANCE_FILTERS });
     await waitFor(() => expect(hook.result.current.linuxDoAiState.status).toBe('ready'));
     await act(async () => hook.result.current.toggleLinuxDoAiSearch());
     await actAndWait(() => appQueryClient.invalidateQueries({ queryKey: ['forum', 'linuxdo', 'semantic-search'] }));
     await waitFor(() => expect(hook.result.current.linuxDoAiState.status).toBe('error'));
-    expect(hook.result.current.searchGroups[0].items.map((item) => item.id)).toContain(aiOnlyTopic.id);
+    expect(itemIds(hook)).toContain(aiOnlyTopic.id);
     try {
       await act(async () => {
         hook.result.current.retryLinuxDoAiSearch();
@@ -2584,69 +2141,45 @@ describe('linux.do AI search controller', () => {
       expect(searchSemanticTopics).toHaveBeenCalledTimes(3);
       await waitFor(() => expect(hook.result.current.linuxDoAiState.status).toBe('loading'));
     } finally {
-      await act(async () => {
-        pending.resolve(result);
-        await pending.promise;
-      });
+      await resolveDeferred(pending, result);
     }
     await waitFor(() => expect(hook.result.current.linuxDoAiState.status).toBe('ready'));
   });
 
   it('records a transport rejection caused by Query cancellation as canceled', async () => {
     const recordedEvents = captureDiagnosticEvents();
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>().mockResolvedValue(lastTopicPage([standardTopic]));
-    const searchSemanticTopics = jest
-      .fn<ReadGateway['searchSemanticTopics']>()
-      .mockImplementationOnce(
-        async ({ signal }) =>
-          new Promise<SearchResponse>((_resolve, reject) => {
-            signal?.addEventListener('abort', () => reject(new Error('transport aborted')), { once: true });
-          })
-      )
+    const searchSemanticTopics = mockSemanticTopics()
+      .mockImplementationOnce(({ signal }) => abortablePromise<SearchResponse>(signal, 'transport aborted'))
       .mockResolvedValueOnce(lastTopicPage([aiOnlyTopic]));
-    const hook = await renderSearchController(createGateway({ searchSemanticTopics, searchTopics }));
-    await prepareLinuxDoSearch(hook, 'first cancellation');
-
-    await act(async () => {
-      await hook.result.current.runSearch({
-        query: 'first cancellation',
-        source: 'linuxdo',
-        filters: LINUXDO_RELEVANCE_FILTERS
-      });
+    const { hook } = await renderSearch({
+      searchTopics: async () => lastTopicPage([standardTopic]),
+      searchSemanticTopics
     });
+    await prepareSearch(hook, 'first cancellation', 'linuxdo');
+
+    await runSearch(hook, { query: 'first cancellation', source: 'linuxdo', filters: LINUXDO_RELEVANCE_FILTERS });
     await waitFor(() => expect(searchSemanticTopics).toHaveBeenCalledTimes(1));
     await act(async () => {
       hook.result.current.setSearchQuery('replacement');
       await Promise.resolve();
     });
-    await act(async () => {
-      await hook.result.current.runSearch({
-        query: 'replacement',
-        source: 'linuxdo',
-        filters: LINUXDO_RELEVANCE_FILTERS
-      });
-    });
+    await runSearch(hook, { query: 'replacement', source: 'linuxdo', filters: LINUXDO_RELEVANCE_FILTERS });
     await waitFor(() => expect(searchSemanticTopics).toHaveBeenCalledTimes(2));
 
-    expect(
-      recordedEvents
-        .filter(({ operation, phase }) => operation === 'searchSemanticTopics' && phase === 'finish')
-        .map(({ outcome }) => outcome)
-    ).toEqual(['canceled', 'success']);
+    expect(semanticFinishOutcomes(recordedEvents)).toEqual(['canceled', 'success']);
   });
 
   it('does not expose or request AI search for latest-order results', async () => {
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>().mockResolvedValue(lastTopicPage([standardTopic]));
-    const searchSemanticTopics = jest.fn<ReadGateway['searchSemanticTopics']>();
-    const hook = await renderSearchController(createGateway({ searchSemanticTopics, searchTopics }));
-    await prepareLinuxDoSearch(hook, 'latest only');
+    const { hook, searchTopics, searchSemanticTopics } = await renderSearch({
+      bareSemantic: true,
+      searchTopics: async () => lastTopicPage([standardTopic])
+    });
+    await prepareSearch(hook, 'latest only', 'linuxdo');
 
     await act(async () => {
-      hook.result.current.applySearchFilter('linuxdo', { ...DEFAULT_SEARCH_FILTERS.linuxdo, order: 'latest' });
+      hook.result.current.applySearchFilter('linuxdo', LINUXDO_LATEST_FILTERS.linuxdo);
     });
-    await act(async () => {
-      void hook.result.current.runSearch({ query: 'latest only', source: 'linuxdo' });
-    });
+    await runSearch(hook, { query: 'latest only', source: 'linuxdo' });
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(1));
 
     expect(searchSemanticTopics).not.toHaveBeenCalled();
@@ -2655,27 +2188,21 @@ describe('linux.do AI search controller', () => {
   });
 
   it('switches an authenticated linux.do 429 to the Google lane after account reconciliation confirms anonymous', async () => {
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async () => {
-      throw Object.assign(new Error('您执行此操作的次数过多，请稍后再试。'), { status: 429 });
-    });
     const anonymousSession = createSiteSessionStates().linuxdo;
-    const sessionViewModels: SiteSessionViewModels = {
-      ...loggedInSessions,
-      linuxdo: { ...loggedInSessions.linuxdo }
-    };
+    const sessionViewModels: SiteSessionViewModels = { ...loggedInSessions, linuxdo: { ...loggedInSessions.linuxdo } };
     let sessionEpochs = initialForumSessionEpochs;
-    const reconcileIdentityStatus = jest.fn<(source: SessionSource) => Promise<AccountReconcileResult>>(async () => {
-      sessionViewModels.linuxdo = projectTestAccountSessions(createSiteSessionStates()).linuxdo;
-      resetForumSourceQueries('linuxdo', appQueryClient);
-      sessionEpochs = { ...sessionEpochs, linuxdo: sessionEpochs.linuxdo + 1 };
-      return { status: 'anonymous', session: anonymousSession };
-    });
-    const onOpenExternalSearch = jest.fn<(url: string) => void>();
-    const hook = await renderSearchController(createGateway({ searchTopics }), {
+    const { hook, searchTopics, reconcileIdentityStatus, onOpenExternalSearch } = await renderSearch({
+      searchTopics: async () => {
+        throw rateLimitError();
+      },
       getSessionEpochs: () => sessionEpochs,
       sessionViewModels,
-      reconcileIdentityStatus,
-      onOpenExternalSearch
+      reconcileIdentityStatus: async () => {
+        sessionViewModels.linuxdo = anonymousSessions.linuxdo;
+        resetForumSourceQueries('linuxdo', appQueryClient);
+        sessionEpochs = { ...sessionEpochs, linuxdo: sessionEpochs.linuxdo + 1 };
+        return { status: 'anonymous', session: anonymousSession };
+      }
     });
 
     await runSearch(hook, { query: 'codex', source: 'linuxdo' });
@@ -2698,17 +2225,10 @@ describe('linux.do AI search controller', () => {
 
   it('keeps the original linux.do 429 when account reconciliation confirms the same identity', async () => {
     const rateLimitMessage = '您执行此操作的次数过多，请稍后再试。';
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async () => {
-      throw Object.assign(new Error(rateLimitMessage), { status: 429 });
-    });
-    const reconcileIdentityStatus = jest.fn<(source: SessionSource) => Promise<AccountReconcileResult>>(async () => ({
-      status: 'same',
-      session: loggedInSession('linuxdo')
-    }));
-    const onOpenExternalSearch = jest.fn<(url: string) => void>();
-    const hook = await renderSearchController(createGateway({ searchTopics }), {
-      reconcileIdentityStatus,
-      onOpenExternalSearch
+    const { hook, reconcileIdentityStatus, onOpenExternalSearch } = await renderSearch({
+      searchTopics: async () => {
+        throw rateLimitError(rateLimitMessage);
+      }
     });
 
     await runSearch(hook, { query: 'codex', source: 'linuxdo' });
@@ -2720,62 +2240,44 @@ describe('linux.do AI search controller', () => {
   });
 
   it('shows a combined linux.do status when 429 reconciliation is unknown without blocking aggregate siblings', async () => {
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ source }) => {
-      if (source === 'linuxdo') {
-        throw Object.assign(new Error('您执行此操作的次数过多，请稍后再试。'), { status: 429 });
-      }
-      return lastTopicPage([{ ...standardTopic, source: source, id: `${source}-result` }]);
+    const { hook, reconcileIdentityStatus } = await renderSearch({
+      searchTopics: async ({ source }) => {
+        if (source === 'linuxdo') throw rateLimitError();
+        return lastTopicPage([{ ...standardTopic, source, id: `${source}-result` }]);
+      },
+      reconcileIdentityStatus: async () => ({
+        status: 'unknown',
+        error: '账号接口暂时不可用',
+        errorInfo: {
+          kind: 'ordinary',
+          message: '账号接口暂时不可用',
+          reason: 'account_probe_failed',
+          retryable: true
+        }
+      })
     });
-    const reconcileIdentityStatus = jest.fn<(source: SessionSource) => Promise<AccountReconcileResult>>(async () => ({
-      status: 'unknown',
-      error: '账号接口暂时不可用',
-      errorInfo: {
-        kind: 'ordinary',
-        message: '账号接口暂时不可用',
-        reason: 'account_probe_failed',
-        retryable: true
-      }
-    }));
-    const hook = await renderSearchController(createGateway({ searchTopics }), { reconcileIdentityStatus });
 
     await runSearch(hook, { query: 'codex', source: 'all' });
     await waitFor(() => expect(hook.result.current.searchBusy).toBe(false));
 
     expect(reconcileIdentityStatus).toHaveBeenCalledTimes(1);
-    expect(hook.result.current.searchGroups.find(({ source }) => source === 'linuxdo')).toMatchObject({
+    expect(groupOf(hook, 'linuxdo')).toMatchObject({
       error: 'linux.do 登录状态暂时无法确认；原站搜索同时返回频控，请稍后重试。'
     });
-    expect(hook.result.current.searchGroups.find(({ source }) => source === 'v2ex')?.items).toEqual([
-      expect.objectContaining({ id: 'v2ex-result' })
-    ]);
-    expect(hook.result.current.searchGroups.find(({ source }) => source === 'nodeseek')?.items).toEqual([
-      expect.objectContaining({ id: 'nodeseek-result' })
-    ]);
+    expect(groupOf(hook, 'v2ex')?.items).toEqual([expect.objectContaining({ id: 'v2ex-result' })]);
+    expect(groupOf(hook, 'nodeseek')?.items).toEqual([expect.objectContaining({ id: 'nodeseek-result' })]);
     expect(loggedInSessions.linuxdo.isLoggedIn).toBe(true);
   });
 
   it('does not expose data from the previous credential scope while the replacement query loads', async () => {
     const replacement = Promise.withResolvers<SearchResponse>();
-    const searchTopics = jest
-      .fn<ReadGateway['searchTopics']>()
+    const searchTopics = mockSearchTopics()
       .mockResolvedValueOnce(lastTopicPage([standardTopic]))
       .mockImplementationOnce(async () => replacement.promise);
-    const searchSemanticTopics = jest.fn<ReadGateway['searchSemanticTopics']>().mockResolvedValue(lastTopicPage([]));
     let sessionEpochs = initialForumSessionEpochs;
-    const hook = await renderSearchController(createGateway({ searchSemanticTopics, searchTopics }), {
-      getSessionEpochs: () => sessionEpochs
-    });
+    const { hook } = await renderSearch({ searchTopics, getSessionEpochs: () => sessionEpochs });
 
-    await act(async () => {
-      void hook.result.current.runSearch({
-        query: 'session result',
-        source: 'linuxdo',
-        filters: {
-          ...DEFAULT_SEARCH_FILTERS,
-          linuxdo: { ...DEFAULT_SEARCH_FILTERS.linuxdo, order: 'latest' }
-        }
-      });
-    });
+    await runSearch(hook, { query: 'session result', source: 'linuxdo', filters: LINUXDO_LATEST_FILTERS });
     await waitFor(() => expect(hook.result.current.searchGroups[0]?.items).toEqual([standardTopic]));
 
     await act(async () => {
@@ -2789,40 +2291,25 @@ describe('linux.do AI search controller', () => {
     expect(hook.result.current.searchBusy).toBe(true);
     expect(hook.result.current.linuxDoAiState.status).toBe('idle');
 
-    await act(async () => {
-      replacement.resolve(lastTopicPage([]));
-      await replacement.promise;
-    });
+    await resolveDeferred(replacement, lastTopicPage([]));
     await waitFor(() => expect(hook.result.current.searchBusy).toBe(false));
   });
 
   it('exposes an external search for an unknown public source while keeping AI blocked', async () => {
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async () => lastTopicPage([standardTopic]));
-    const searchSemanticTopics = jest.fn<ReadGateway['searchSemanticTopics']>(async () => lastTopicPage([aiOnlyTopic]));
-    const unknownSessions: SiteSessionViewModels = {
-      ...loggedInSessions,
-      linuxdo: {
-        ...loggedInSessions.linuxdo,
-        canWrite: false,
-        identityTrust: 'unknown',
-        summaryLabel: '账号状态尚未核对'
-      }
-    };
-    const onOpenExternalSearch = jest.fn<(url: string) => void>();
-    const hook = await renderSearchController(createGateway({ searchSemanticTopics, searchTopics }), {
-      sessionViewModels: unknownSessions,
-      reconcileIdentityStatus: jest.fn<typeof reconcileSameIdentity>(),
-      onOpenExternalSearch
+    const { hook, searchTopics, searchSemanticTopics, onOpenExternalSearch } = await renderSearch({
+      searchTopics: async () => lastTopicPage([standardTopic]),
+      searchSemanticTopics: async () => lastTopicPage([aiOnlyTopic]),
+      sessionViewModels: sessionsWithUnknownIdentity('linuxdo'),
+      reconcileIdentityStatus: jest.fn<typeof reconcileSameIdentity>()
     });
 
-    await prepareLinuxDoSearch(hook, 'pending identity');
+    await prepareSearch(hook, 'pending identity', 'linuxdo');
     await act(async () => {
       await hook.result.current.runSearch();
       await Promise.resolve();
     });
 
-    expect(searchTopics).not.toHaveBeenCalled();
-    expect(searchSemanticTopics).not.toHaveBeenCalled();
+    expectNoCalls({ searchTopics, searchSemanticTopics });
     expect(hook.result.current.searchBusy).toBe(false);
     expect(hook.result.current.searchGroups).toEqual([
       expect.objectContaining({
@@ -2837,56 +2324,13 @@ describe('linux.do AI search controller', () => {
   });
 
   it('replaces an external entry with fresh native results after identity becomes confirmed', async () => {
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async () => lastTopicPage([standardTopic]));
-    const unknownLinuxDo: SiteSessionViewModels = {
-      ...loggedInSessions,
-      linuxdo: {
-        ...loggedInSessions.linuxdo,
-        canWrite: false,
-        identityTrust: 'unknown',
-        summaryLabel: '账号状态尚未核对'
-      }
-    };
-    let sessionViewModels = unknownLinuxDo;
-    const onOpenExternalSearch = jest.fn<(url: string) => void>();
-    const gateway = createGateway({ searchTopics });
-    gateway.getReadPlan = (source: Source, operation: ForumReadOperation) =>
-      resolveForumReadPlan(
-        source,
-        operation,
-        true,
-        isSessionSource(source)
-          ? {
-              source,
-              authenticated: sessionViewModels[source].isLoggedIn,
-              authSurfaceOpen: false,
-              identityKey: `${source}:test`,
-              identityTrust: sessionViewModels[source].identityTrust,
-              sessionEpoch: 0,
-              sourceEnabled: true
-            }
-          : undefined
-      );
-    appQueryClient.clear();
-    const hook = await renderHook(
-      () =>
-        useSearchController({
-          categories: [],
-          enabledSearchSources: ['linuxdo'],
-          sessionEpochs: initialForumSessionEpochs,
-          linuxDoVerificationActive: false,
-          notify: jest.fn(),
-          active: true,
-          onOpenExternalSearch,
-          reconcileIdentityStatus: reconcileSameIdentity,
-          sessionViewModels,
-          showLinuxDoVerification: jest.fn<(message?: string, recovery?: ReadRecovery) => void>(),
-          showNodeSeekVerification: jest.fn(),
-          showYaohuoLogin: jest.fn(),
-          readGateway: gateway
-        }),
-      { wrapper: QueryTestWrapper }
-    );
+    let sessionViewModels = sessionsWithUnknownIdentity('linuxdo');
+    const { hook, searchTopics, onOpenExternalSearch } = await renderSearch({
+      searchTopics: async () => lastTopicPage([standardTopic]),
+      categories: EMPTY_CATEGORIES,
+      enabledSearchSources: ['linuxdo'],
+      getSessionViewModels: () => sessionViewModels
+    });
 
     await runSearch(hook, { query: 'identity scope', source: 'linuxdo' });
     expect(searchTopics).not.toHaveBeenCalled();
@@ -2911,27 +2355,16 @@ describe('linux.do AI search controller', () => {
   });
 
   it('settles an unknown forum source as an external action inside aggregate search', async () => {
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ source }) =>
-      lastTopicPage([{ ...standardTopic, source: source, id: source }])
-    );
-    const unknownSessions: SiteSessionViewModels = {
-      ...loggedInSessions,
-      nodeseek: {
-        ...loggedInSessions.nodeseek,
-        status: 'logged-in',
-        isLoggedIn: true,
-        canWrite: false,
-        identityTrust: 'unknown',
-        summaryLabel: '账号状态尚未核对'
-      }
-    };
-    const hook = await renderSearchController(createGateway({ searchTopics }), { sessionViewModels: unknownSessions });
+    const { hook, searchTopics } = await renderSearch({
+      searchTopics: async ({ source }) => lastTopicPage([{ ...standardTopic, source, id: source }]),
+      sessionViewModels: sessionsWithUnknownIdentity('nodeseek')
+    });
 
     await runSearch(hook, { query: 'aggregate pending', source: 'all' });
     await waitFor(() => expect(hook.result.current.searchBusy).toBe(false));
 
     expect(searchTopics.mock.calls.map(([request]) => request.source)).toEqual(['v2ex', 'linuxdo']);
-    expect(hook.result.current.searchGroups.find(({ source }) => source === 'nodeseek')).toMatchObject({
+    expect(groupOf(hook, 'nodeseek')).toMatchObject({
       items: [],
       settled: true,
       externalSearchUrl: 'https://www.google.com/search?q=site%3Anodeseek.com+aggregate+pending'
@@ -2939,22 +2372,9 @@ describe('linux.do AI search controller', () => {
   });
 
   it('settles a timed-out private source and retries identity from all or single-source search', async () => {
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async () => lastTopicPage([]));
-    const reconcileIdentityStatus =
-      jest.fn<(source: SessionSource) => Promise<AccountReconcileResult>>(reconcileSameIdentity);
-    const pendingSessions: SiteSessionViewModels = {
-      ...loggedInSessions,
-      yaohuo: {
-        ...loggedInSessions.yaohuo,
-        canWrite: false,
-        identityTrust: 'unknown',
-        summaryLabel: '登录状态核对失败'
-      }
-    };
-    const hook = await renderSearchController(createGateway({ searchTopics }), {
-      sessionViewModels: pendingSessions,
-      getEnabledSearchSources: () => ['yaohuo'],
-      reconcileIdentityStatus
+    const { hook, searchTopics, reconcileIdentityStatus } = await renderSearch({
+      sessionViewModels: sessionsWithUnknownIdentity('yaohuo', '登录状态核对失败'),
+      enabledSearchSources: ['yaohuo']
     });
 
     await runSearch(hook, { query: 'aggregate terminal', source: 'all' });
@@ -2968,9 +2388,7 @@ describe('linux.do AI search controller', () => {
     });
     expect(hook.result.current.searchGroups[0]?.settled).not.toBe(false);
     expect(reconcileIdentityStatus).not.toHaveBeenCalled();
-    await act(async () => {
-      hook.result.current.retrySearchSource('yaohuo');
-    });
+    await retrySource(hook, 'yaohuo');
     expect(reconcileIdentityStatus).toHaveBeenCalledTimes(1);
     expect(reconcileIdentityStatus).toHaveBeenLastCalledWith('yaohuo');
 
@@ -2979,29 +2397,16 @@ describe('linux.do AI search controller', () => {
     expect(searchTopics).not.toHaveBeenCalled();
     expect(reconcileIdentityStatus).toHaveBeenCalledTimes(1);
 
-    await act(async () => {
-      hook.result.current.retrySearchSource('yaohuo');
-    });
+    await retrySource(hook, 'yaohuo');
     expect(reconcileIdentityStatus).toHaveBeenCalledTimes(2);
   });
 
   it('keeps an unrelated source search in flight when another credential session changes', async () => {
     const pendingSearch = Promise.withResolvers<SearchResponse>();
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(() => pendingSearch.promise);
-    const hook = await renderSearchController(createGateway({ searchTopics }));
+    const { hook, searchTopics } = await renderSearch({ searchTopics: () => pendingSearch.promise });
 
-    await act(async () => {
-      hook.result.current.setSearchSource('v2ex');
-      hook.result.current.setSearchQuery('v2ex request');
-    });
-    await waitFor(() => {
-      expect(hook.result.current.searchSource).toBe('v2ex');
-      expect(hook.result.current.searchQuery).toBe('v2ex request');
-    });
-
-    await act(async () => {
-      void hook.result.current.runSearch({ query: 'v2ex request', source: 'v2ex' });
-    });
+    await prepareSearch(hook, 'v2ex request', 'v2ex');
+    await act(async () => void hook.result.current.runSearch({ query: 'v2ex request', source: 'v2ex' }));
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(1));
     expect(hook.result.current.searchBusy).toBe(true);
 
@@ -3010,10 +2415,7 @@ describe('linux.do AI search controller', () => {
     });
     expect(hook.result.current.searchBusy).toBe(true);
 
-    await act(async () => {
-      pendingSearch.resolve(lastTopicPage([standardTopic]));
-      await pendingSearch.promise;
-    });
+    await resolveDeferred(pendingSearch, lastTopicPage([standardTopic]));
 
     await waitFor(() =>
       expect(hook.result.current.searchGroups).toEqual([
@@ -3025,15 +2427,14 @@ describe('linux.do AI search controller', () => {
   it('lets unaffected aggregate search sources finish when one source session changes', async () => {
     const sources: Source[] = ['v2ex', 'linuxdo', 'nodeseek', 'yaohuo'];
     const requestSources = sources.filter((source) => source !== 'yaohuo');
-    const pendingSearches = new Map<Source, ReturnType<typeof Promise.withResolvers<SearchResponse>>>(
+    const pendingSearches = new Map<Source, Deferred<SearchResponse>>(
       requestSources.map((source) => [source, Promise.withResolvers<SearchResponse>()])
     );
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(({ source }) => pendingSearches.get(source)!.promise);
-    const hook = await renderSearchController(createGateway({ searchTopics }));
-
-    await act(async () => {
-      void hook.result.current.runSearch({ query: 'aggregate request', source: 'all' });
+    const { hook, searchTopics } = await renderSearch({
+      searchTopics: ({ source }) => pendingSearches.get(source)!.promise
     });
+
+    await act(async () => void hook.result.current.runSearch({ query: 'aggregate request', source: 'all' }));
     await waitFor(() => expect(searchTopics).toHaveBeenCalledTimes(3));
     expect(hook.result.current.searchBusy).toBe(true);
 
@@ -3055,58 +2456,39 @@ describe('linux.do AI search controller', () => {
     expect(hook.result.current.searchGroups.map(({ source }) => source)).toEqual(sources);
   });
 
-  it('keeps settled aggregate groups stable across an unrelated rerender', async () => {
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ source }) =>
-      lastTopicPage([{ ...standardTopic, source, id: `${source}-stable` }])
-    );
-    const hook = await renderSearchController(createGateway({ searchTopics }));
+  it.each([
+    { label: 'aggregate', source: 'all' as const, query: 'stable aggregate', expectedCalls: 3 },
+    { label: 'single-source', source: 'v2ex' as const, query: 'stable single', expectedCalls: 1 }
+  ])('keeps settled $label groups stable across an unrelated rerender', async ({ source, query, expectedCalls }) => {
+    const { hook, searchTopics } = await renderSearch({
+      searchTopics: async ({ source: itemSource }) =>
+        lastTopicPage([{ ...standardTopic, source: itemSource, id: `${itemSource}-stable` }])
+    });
 
-    await runSearch(hook, { query: 'stable aggregate', source: 'all' });
+    await runSearch(hook, { query, source });
     await waitFor(() => expect(hook.result.current.searchBusy).toBe(false));
     const searchGroups = hook.result.current.searchGroups;
 
     await act(async () => hook.rerender({}));
 
     expect(hook.result.current.searchGroups).toBe(searchGroups);
-    expect(searchTopics).toHaveBeenCalledTimes(3);
-  });
-
-  it('keeps settled single-source groups stable across an unrelated rerender', async () => {
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ source }) =>
-      lastTopicPage([{ ...standardTopic, source, id: `${source}-stable` }])
-    );
-    const hook = await renderSearchController(createGateway({ searchTopics }));
-
-    await runSearch(hook, { query: 'stable single', source: 'v2ex' });
-    await waitFor(() => expect(hook.result.current.searchBusy).toBe(false));
-    const searchGroups = hook.result.current.searchGroups;
-
-    await act(async () => hook.rerender({}));
-
-    expect(hook.result.current.searchGroups).toBe(searchGroups);
-    expect(searchTopics).toHaveBeenCalledTimes(1);
+    expect(searchTopics).toHaveBeenCalledTimes(expectedCalls);
   });
 
   it('aborts a removed aggregate source without interrupting an enabled source', async () => {
-    const requests = new Map<
-      Source,
-      {
-        deferred: ReturnType<typeof Promise.withResolvers<SearchResponse>>;
-        signal: AbortSignal;
-      }
-    >();
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(({ source, signal }) => {
-      if (!signal) throw new Error('aggregate Search must dispatch one signaled source request');
-      const deferred = Promise.withResolvers<SearchResponse>();
-      signal.addEventListener('abort', () => deferred.reject(new DOMException('aborted', 'AbortError')), {
-        once: true
-      });
-      requests.set(source, { deferred, signal });
-      return deferred.promise;
-    });
+    const requests = new Map<Source, { deferred: Deferred<SearchResponse>; signal: AbortSignal }>();
     let enabledSearchSources: readonly Source[] = ['v2ex', 'nodeseek'];
-    const hook = await renderSearchController(createGateway({ searchTopics }), {
-      getEnabledSearchSources: () => enabledSearchSources
+    const { hook, searchTopics } = await renderSearch({
+      getEnabledSearchSources: () => enabledSearchSources,
+      searchTopics: ({ source, signal }) => {
+        if (!signal) throw new Error('aggregate Search must dispatch one signaled source request');
+        const deferred = Promise.withResolvers<SearchResponse>();
+        signal.addEventListener('abort', () => deferred.reject(new DOMException('aborted', 'AbortError')), {
+          once: true
+        });
+        requests.set(source, { deferred, signal });
+        return deferred.promise;
+      }
     });
 
     await runSearch(hook, { query: 'enabled sources', source: 'all' });
@@ -3117,21 +2499,19 @@ describe('linux.do AI search controller', () => {
 
     await waitFor(() => expect(requests.get('nodeseek')?.signal.aborted).toBe(true));
     expect(requests.get('v2ex')?.signal.aborted).toBe(false);
-    await act(async () => {
-      requests.get('v2ex')?.deferred.resolve(lastTopicPage([{ ...standardTopic, source: 'v2ex', id: 'v2ex-enabled' }]));
-      await requests.get('v2ex')?.deferred.promise;
-    });
+    await resolveDeferred(
+      requests.get('v2ex')!.deferred,
+      lastTopicPage([{ ...standardTopic, source: 'v2ex', id: 'v2ex-enabled' }])
+    );
 
     await waitFor(() => expect(hook.result.current.searchGroups.map(({ source }) => source)).toEqual(['v2ex']));
   });
 
   it('reorders aggregate groups without refetching and settles an empty source set', async () => {
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ source }) => {
-      return lastTopicPage([{ ...standardTopic, source, id: `${source}-enabled` }]);
-    });
     let enabledSearchSources: readonly Source[] = ['v2ex', 'linuxdo'];
-    const hook = await renderSearchController(createGateway({ searchTopics }), {
-      getEnabledSearchSources: () => enabledSearchSources
+    const { hook, searchTopics } = await renderSearch({
+      getEnabledSearchSources: () => enabledSearchSources,
+      searchTopics: async ({ source }) => lastTopicPage([{ ...standardTopic, source, id: `${source}-enabled` }])
     });
 
     await runSearch(hook, { query: 'ordered sources', source: 'all' });
@@ -3153,34 +2533,22 @@ describe('linux.do AI search controller', () => {
     expect(hook.result.current.searchGroups).toEqual([]);
     expect(hook.result.current.searchBusy).toBe(false);
     expect(hook.result.current.searchQuery).toBe('ordered sources');
-    await actAndWait(() => hook.result.current.runSearch());
+    await runSearch(hook);
     expect(searchTopics).toHaveBeenCalledTimes(2);
   });
 
   it('gates a disabled direct Search across queries, retries, pagination, AI and filter candidates', async () => {
-    const searchTopics = jest.fn<ReadGateway['searchTopics']>(async ({ source }) =>
-      firstSearchPage([{ ...standardTopic, source, id: `${source}-result` }])
-    );
-    const searchSemanticTopics = jest.fn<ReadGateway['searchSemanticTopics']>(async () => {
-      throw new Error('AI unavailable');
-    });
-    const readGateway = createGateway({ searchSemanticTopics, searchTopics });
-    const searchTagOptions = readGateway.searchTagOptions as jest.MockedFunction<ReadGateway['searchTagOptions']>;
-    const searchUserOptions = readGateway.searchUserOptions as jest.MockedFunction<ReadGateway['searchUserOptions']>;
     let enabledSearchSources: readonly Source[] = ['linuxdo', 'v2ex'];
-    const hook = await renderSearchController(readGateway, { getEnabledSearchSources: () => enabledSearchSources });
+    const { hook, searchTopics, searchSemanticTopics, searchTagOptions, searchUserOptions } = await renderSearch({
+      searchTopics: async ({ source }) => firstSearchPage([{ ...standardTopic, source, id: `${source}-result` }]),
+      searchSemanticTopics: async () => {
+        throw new Error('AI unavailable');
+      },
+      getEnabledSearchSources: () => enabledSearchSources
+    });
 
-    await act(async () => {
-      hook.result.current.setSearchSource('linuxdo');
-      hook.result.current.setSearchQuery('direct source');
-    });
-    await act(async () => {
-      await hook.result.current.runSearch({
-        query: 'direct source',
-        source: 'linuxdo',
-        filters: LINUXDO_RELEVANCE_FILTERS
-      });
-    });
+    await prepareSearch(hook, 'direct source', 'linuxdo');
+    await runSearch(hook, { query: 'direct source', source: 'linuxdo', filters: LINUXDO_RELEVANCE_FILTERS });
     await waitFor(() => expect(hook.result.current.searchBusy).toBe(false));
     await waitFor(() => expect(searchSemanticTopics).toHaveBeenCalledTimes(1));
     expect(searchTopics).toHaveBeenCalledTimes(1);
@@ -3191,8 +2559,7 @@ describe('linux.do AI search controller', () => {
     expect(hook.result.current.searchSource).toBe('linuxdo');
     expect(hook.result.current.submittedSearchQuery).toBe('direct source');
     expect(hook.result.current.searchGroups.map(({ source }) => source)).toEqual(['linuxdo']);
-    expect(searchTopics).toHaveBeenCalledTimes(1);
-    expect(searchSemanticTopics).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ searchTopics, searchSemanticTopics });
 
     enabledSearchSources = ['v2ex'];
     await hook.rerender({});
@@ -3211,10 +2578,7 @@ describe('linux.do AI search controller', () => {
       hook.result.current.retrySearchSource('linuxdo');
       loadOutcome = await hook.result.current.loadMoreSearchSource('linuxdo', 2);
       runOutcome = await hook.result.current.runSearch({ query: 'disabled source', source: 'linuxdo' });
-      hook.result.current.applySearchFilter('linuxdo', {
-        ...DEFAULT_SEARCH_FILTERS.linuxdo,
-        order: 'latest'
-      });
+      hook.result.current.applySearchFilter('linuxdo', LINUXDO_LATEST_FILTERS.linuxdo);
       hook.result.current.retryLinuxDoAiSearch();
       await hook.result.current.searchDiscourseTags({ source: 'linuxdo', query: 'ai' });
       await hook.result.current.searchDiscourseUsers({ source: 'linuxdo', term: 'alice' });
@@ -3228,14 +2592,11 @@ describe('linux.do AI search controller', () => {
     expect(hook.result.current.searchFilters.linuxdo).toEqual(DEFAULT_SEARCH_FILTERS.linuxdo);
     expect(searchTopics).toHaveBeenCalledTimes(ordinaryRequestCount);
     expect(searchSemanticTopics).toHaveBeenCalledTimes(aiRequestCount);
-    expect(searchTagOptions).not.toHaveBeenCalled();
-    expect(searchUserOptions).not.toHaveBeenCalled();
+    expectNoCalls({ searchTagOptions, searchUserOptions });
     expect(
       appQueryClient
         .getQueryCache()
-        .findAll({
-          predicate: ({ queryKey }) => queryKey[0] === 'forum' && queryKey[1] === 'linuxdo'
-        })
+        .findAll({ predicate: ({ queryKey }) => queryKey[0] === 'forum' && queryKey[1] === 'linuxdo' })
         .every((query) => query.state.fetchStatus === 'idle')
     ).toBe(true);
   });

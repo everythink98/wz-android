@@ -1,3 +1,4 @@
+import { invisible } from '@/ui/theme/layout';
 import type { TopicStyles } from '../styles';
 import { memo } from 'react';
 import { Pressable, Text, ToastAndroid, View } from 'react-native';
@@ -167,12 +168,7 @@ function NodeSeekActionPlaceholder({ styles }: { styles: TopicStyles }) {
   return (
     <View
       pointerEvents="none"
-      style={[
-        styles.detailActionButton,
-        styles.replyDetailActionButton,
-        styles.replyCompactActionButton,
-        { opacity: 0 }
-      ]}
+      style={[styles.detailActionButton, styles.replyDetailActionButton, styles.replyCompactActionButton, invisible]}
     />
   );
 }

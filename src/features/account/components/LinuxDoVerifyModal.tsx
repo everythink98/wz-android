@@ -40,6 +40,28 @@ type Props = LinuxDoVerificationPageProps & {
   onShowLinuxDoPanelChange: (value: boolean) => void;
 };
 
+type RecoveryEntry = LinuxDoRecoveryPanel['results'][number];
+
+function recoveryEntryPresentation(entry: RecoveryEntry, styles: AccountHostStyles) {
+  if (entry.outcome === 'completed') {
+    return {
+      Icon: CircleCheck,
+      color: styles.verificationSuccess.color,
+      message: entry.kind === 'page' ? '已恢复' : '已同步'
+    };
+  }
+  if (entry.outcome === 'pending') {
+    return { Icon: Clock3, color: styles.verificationAccent.color, message: entry.error || '等待检测' };
+  }
+  const fallback =
+    entry.outcome === 'verification-required'
+      ? '仍被站点拦截'
+      : entry.outcome === 'stale'
+        ? '请求已过期，请返回原页面重试。'
+        : '恢复失败，请返回原页面重试。';
+  return { Icon: CircleAlert, color: styles.verificationWarning.color, message: entry.error || fallback };
+}
+
 export function LinuxDoVerifyModal(props: Props) {
   const {
     recoveryPanel,
@@ -224,41 +246,16 @@ export function LinuxDoVerifyModal(props: Props) {
             </Text>
             {blocked ? <Text style={styles.verificationBody}>站点仍在拦截请求，可以重新验证后再试。</Text> : null}
             {recovery.results.map((entry, index) => {
-              const EntryIcon =
-                entry.outcome === 'completed' ? CircleCheck : entry.outcome === 'pending' ? Clock3 : CircleAlert;
+              const { Icon: EntryIcon, color, message } = recoveryEntryPresentation(entry, styles);
               return (
                 <View key={index} style={styles.verificationResult}>
                   <View style={styles.verificationResultHeader}>
-                    <EntryIcon
-                      size={18}
-                      strokeWidth={1.8}
-                      color={
-                        entry.outcome === 'completed'
-                          ? styles.verificationSuccess.color
-                          : entry.outcome === 'pending'
-                            ? styles.verificationAccent.color
-                            : styles.verificationWarning.color
-                      }
-                      accessible={false}
-                    />
+                    <EntryIcon size={18} strokeWidth={1.8} color={color} accessible={false} />
                     <Text style={styles.verificationResultLabel}>
                       {entry.kind === 'page' ? '页面访问' : '阅读记录'}
                     </Text>
                   </View>
-                  <Text style={[styles.verificationBody, styles.verificationResultBody]}>
-                    {entry.outcome === 'completed'
-                      ? entry.kind === 'page'
-                        ? '已恢复'
-                        : '已同步'
-                      : entry.error ||
-                        (entry.outcome === 'verification-required'
-                          ? '仍被站点拦截'
-                          : entry.outcome === 'stale'
-                            ? '请求已过期，请返回原页面重试。'
-                            : entry.outcome === 'pending'
-                              ? '等待检测'
-                              : '恢复失败，请返回原页面重试。')}
-                  </Text>
+                  <Text style={[styles.verificationBody, styles.verificationResultBody]}>{message}</Text>
                 </View>
               );
             })}

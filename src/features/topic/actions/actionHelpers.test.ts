@@ -12,6 +12,7 @@ import {
 } from './actionHelpers';
 import type { Reply, UserProfile } from '@/domain/forum/models';
 import { requirePreparedForumContent } from '@/domain/forum/topicContentSplit';
+import { testForumUser } from '../../../../tests/helpers/topicFixtures';
 
 describe('topic action controller helpers', () => {
   it('uses different request keys for different non-optimistic actions on the same topic', () => {
@@ -69,13 +70,7 @@ describe('topic action controller helpers', () => {
   });
 
   it('hides NodeSeek interactions on current user replies without inferring delete permission', () => {
-    const currentUser: UserProfile = {
-      source: 'nodeseek',
-      id: '48872',
-      username: '凡想世界',
-      url: 'https://www.nodeseek.com/space/48872',
-      topics: []
-    };
+    const currentUser: UserProfile = { ...testForumUser('nodeseek', '48872', '凡想世界'), topics: [] };
     const replies: Reply[] = [
       {
         author: '凡想世界',
@@ -116,12 +111,7 @@ describe('topic action controller helpers', () => {
       }
     ];
 
-    const marked = markCurrentNodeSeekOwnRepliesUnlikable(replies, {
-      source: 'nodeseek',
-      id: '48872',
-      username: '凡想世界',
-      url: 'https://www.nodeseek.com/space/48872'
-    })[0];
+    const marked = markCurrentNodeSeekOwnRepliesUnlikable(replies, testForumUser('nodeseek', '48872', '凡想世界'))[0];
 
     expect(marked).toMatchObject({ canLike: false });
     expect(marked).not.toHaveProperty('canEdit');

@@ -30,16 +30,6 @@ export function discoursePostPolicy(raw: unknown): DiscoursePostPolicy | undefin
 }
 
 export function normalizeDiscoursePolicyMarkup(root: HTMLElement) {
-  const selected: HTMLElement[] = [];
-  const pending = root.children.map((node) => ({ node, insidePolicy: false })).reverse();
-  while (pending.length) {
-    const { node, insidePolicy } = pending.pop()!;
-    if (insidePolicy && node.matches('.policy-footer, .policy-actions, .policy-preview')) selected.push(node);
-    const nextInsidePolicy = insidePolicy || node.matches('.policy');
-    const children = node.children;
-    for (let index = children.length - 1; index >= 0; index--) {
-      pending.push({ node: children[index], insidePolicy: nextInsidePolicy });
-    }
-  }
-  transformForumElements(root, selected, () => []);
+  const controls = root.querySelectorAll('.policy .policy-footer, .policy .policy-actions, .policy .policy-preview');
+  transformForumElements(root, controls, () => []);
 }

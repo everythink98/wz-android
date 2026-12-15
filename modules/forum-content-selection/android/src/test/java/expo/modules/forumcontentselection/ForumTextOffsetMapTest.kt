@@ -43,6 +43,10 @@ class ForumTextOffsetMapTest {
     )
 
     assertEquals("xy", mapping.logicalText)
+    assertNull(mapping.removedRangeAt(0))
+    assertEquals(ForumRemovedTextRange(1, 2), mapping.removedRangeAt(2))
+    assertEquals(ForumRemovedTextRange(2, 3), mapping.removedRangeAt(3))
+    assertNull(mapping.removedRangeAt(4))
     assertEquals(1, mapping.layoutToLogical(1))
     assertEquals(1, mapping.layoutToLogical(2))
     assertEquals(1, mapping.layoutToLogical(3))

@@ -3,6 +3,7 @@ import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import { composerHostMessages } from '../../../composerHostMessages';
 import { fireEvent, render, waitFor } from '../../../render';
 import { notificationVisualScenarios } from './manifest';
+import { webViewMessage } from '../../../../helpers/nativeEvents';
 
 describe('notification visual scenarios', () => {
   it('uses window safe insets for the portalled message sheet instead of a fixed nested frame', async () => {
@@ -31,9 +32,7 @@ describe('notification visual scenarios', () => {
       await fireEvent.press(view.getByLabelText('继续编辑私信草稿'));
       const webView = view.getByTestId('structured-composer-webview');
       await fireEvent(webView, 'loadEnd');
-      await fireEvent(webView, 'message', {
-        nativeEvent: { data: JSON.stringify({ type: 'READY', payload: { revision: 0 } }) }
-      });
+      await fireEvent(webView, 'message', webViewMessage({ type: 'READY', payload: { revision: 0 } }));
       const snapshot = {
         revision: 1,
         markdown: '本地编辑后保留的草稿',
@@ -42,17 +41,15 @@ describe('notification visual scenarios', () => {
         validationIssues: [],
         pendingNodeSeekPolls: []
       };
-      await fireEvent(webView, 'message', {
-        nativeEvent: { data: JSON.stringify({ type: 'SNAPSHOT', payload: { snapshot } }) }
-      });
+      await fireEvent(webView, 'message', webViewMessage({ type: 'SNAPSHOT', payload: { snapshot } }));
       await fireEvent.press(view.getByRole('button', { name: '取消' }));
       const request = composerHostMessages(view).findLast(({ type }) => type === 'REQUEST_SNAPSHOT');
       if (request?.type !== 'REQUEST_SNAPSHOT') throw new Error('The local composer did not request its closing draft');
-      await fireEvent(webView, 'message', {
-        nativeEvent: {
-          data: JSON.stringify({ type: 'SNAPSHOT', payload: { requestId: request.payload.requestId, snapshot } })
-        }
-      });
+      await fireEvent(
+        webView,
+        'message',
+        webViewMessage({ type: 'SNAPSHOT', payload: { requestId: request.payload.requestId, snapshot } })
+      );
       await waitFor(() => expect(view.queryByRole('button', { name: '取消' })).toBeNull());
       expect(view.getByText('本地编辑后保留的草稿')).toBeTruthy();
       await fireEvent.press(view.getByLabelText('继续编辑私信草稿'));

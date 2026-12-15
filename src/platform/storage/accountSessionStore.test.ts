@@ -16,6 +16,9 @@ import {
   savePendingLinuxDoOtpAuth,
   type PendingLinuxDoOtpAuth
 } from './accountSessionStore';
+import { expectExcludes } from '../../../tests/unit/checks';
+import { testForumUser } from '../../../tests/helpers/topicFixtures';
+import { testAccountSnapshot } from '../../../tests/helpers/accountSessions';
 
 const { memoryAsyncStorage } = await vi.hoisted(() => import('../../../tests/helpers/storageMocks'));
 vi.mock('@react-native-async-storage/async-storage', memoryAsyncStorage);
@@ -30,7 +33,7 @@ describe('account session store', () => {
       identityTrust: 'confirmed',
       cookieSummary: [],
       isVerifying: false,
-      currentUser: { source: 'linuxdo', id: '7', username: 'alice', url: 'https://linux.do/u/alice' },
+      currentUser: testForumUser('linuxdo', '7', 'alice'),
       logoutPending: true
     });
     await markAccountSessionHandoffPending('linuxdo');
@@ -47,7 +50,7 @@ describe('account session store', () => {
       cookieSummary: [],
       isVerifying: false,
       identityTrust: 'confirmed',
-      currentUser: { source: 'linuxdo', id: '7', username: 'alice', url: 'https://linux.do/u/alice' }
+      currentUser: testForumUser('linuxdo', '7', 'alice')
     };
     await saveAccountSessionSnapshot(snapshot);
     await markAccountSessionHandoffPending('linuxdo');
@@ -73,7 +76,7 @@ describe('account session store', () => {
       cookieSummary: [],
       isVerifying: false,
       identityTrust: 'confirmed',
-      currentUser: { source: 'linuxdo', id: '7', username: 'alice', url: 'https://linux.do/u/alice' }
+      currentUser: testForumUser('linuxdo', '7', 'alice')
     };
     await saveAccountSessionSnapshot(snapshot);
     await markAccountSessionHandoffPending('linuxdo');
@@ -208,18 +211,11 @@ describe('account session store', () => {
       }
     });
     const stored = [...asyncStorage.__store.values()].join('');
-    expect(stored).not.toContain('session=<REDACTED>');
-    expect(stored).not.toContain('remote profile data');
+    expectExcludes(stored, 'session=<REDACTED>', 'remote profile data');
   });
 
   it('stores confirmed anonymous but ignores unknown observations', async () => {
-    const unknown: AccountSessionSnapshot = {
-      site: 'linuxdo',
-      status: 'anonymous',
-      cookieSummary: ['candidate'],
-      isVerifying: false,
-      identityTrust: 'unknown'
-    };
+    const unknown: AccountSessionSnapshot = testAccountSnapshot('linuxdo', 'unknown', { cookieSummary: ['candidate'] });
 
     await expect(saveAccountSessionSnapshot(unknown)).resolves.toBe(false);
     expect(AsyncStorage.setItem).not.toHaveBeenCalled();
@@ -234,13 +230,7 @@ describe('account session store', () => {
 
   it('isolates a damaged source record from healthy siblings', async () => {
     asyncStorage.__store.set('account-session.v1.nodeseek', '{bad json');
-    await saveAccountSessionSnapshot({
-      site: 'yaohuo',
-      status: 'anonymous',
-      cookieSummary: [],
-      isVerifying: false,
-      identityTrust: 'none'
-    });
+    await saveAccountSessionSnapshot(testAccountSnapshot('yaohuo', 'none'));
 
     await expect(loadAccountSessionSnapshot('nodeseek')).resolves.toBeNull();
     await expect(loadAccountSessionSnapshot('yaohuo')).resolves.toMatchObject({ identityTrust: 'none' });
@@ -296,9 +286,7 @@ describe('pending linux.do OTP auth store', () => {
     expect(saved).toEqual(makePending());
 
     const storedRaw = [...asyncStorage.__store.values()].join('');
-    expect(storedRaw).not.toContain('deadbeef');
-    expect(storedRaw).not.toContain('secret-api-key');
-    expect(storedRaw).not.toContain('secret-payload');
+    expectExcludes(storedRaw, 'deadbeef', 'secret-api-key', 'secret-payload');
 
     await expect(loadPendingLinuxDoOtpAuth(1_700_000_000_000 + 60_000)).resolves.toEqual(makePending());
   });

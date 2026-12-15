@@ -28,17 +28,9 @@ vi.mock('expo-sqlite', async () => {
   };
 });
 
-vi.mock('@react-native-async-storage/async-storage', () => ({
-  default: {
-    getItem: vi.fn(async (key: string) => harness.legacy.get(key) ?? null),
-    setItem: vi.fn(async (key: string, value: string) => {
-      harness.legacy.set(key, value);
-    }),
-    removeItem: vi.fn(async (key: string) => {
-      harness.legacy.delete(key);
-    })
-  }
-}));
+vi.mock('@react-native-async-storage/async-storage', async () =>
+  (await import('../../../tests/helpers/storageMocks')).createMemoryAsyncStorage(harness.legacy)
+);
 
 const identity = 'nodeseek:fixture';
 const fingerprint = '0123456789abcdef';

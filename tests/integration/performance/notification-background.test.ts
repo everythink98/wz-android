@@ -12,9 +12,9 @@ import {
   defaultNotificationState,
   loadNotificationState,
   NOTIFICATION_STORAGE_KEY,
-  saveNotificationState,
   type NotificationState
 } from '@/platform/notifications/notificationStore';
+import { saveNotificationState } from '../../helpers/notificationState';
 import '@/app/notificationBackgroundTask';
 import { openFileBackedSqlite } from '../../helpers/fileBackedSqlite';
 

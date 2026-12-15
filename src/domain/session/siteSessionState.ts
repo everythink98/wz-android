@@ -1,4 +1,4 @@
-import { sessionSources, type SessionSource } from '@/domain/forum/sourceCatalog';
+import type { SessionSource } from '@/domain/forum/sourceCatalog';
 import type { NodeSeekAccountOverview } from '@/domain/forum/accountData';
 import type { UserIdentity } from '@/domain/forum/models';
 
@@ -83,12 +83,6 @@ function cleanCookieSummary(cookieSummary: string[] = []) {
 
 function anonymousSession(site: SessionSite): SiteSessionState {
   return { site, status: 'anonymous', cookieSummary: [], isVerifying: false };
-}
-
-export function createSiteSessionStates(states?: Partial<SiteSessionStates>): SiteSessionStates {
-  const sessions = {} as SiteSessionStates;
-  for (const site of sessionSources) sessions[site] = states?.[site] || anonymousSession(site);
-  return sessions;
 }
 
 export function createAccountSessionSnapshot(site: SessionSite): AccountSessionSnapshot {
@@ -315,46 +309,34 @@ const statusLabels: Record<SiteSessionStatus, string> = {
   expired: '已失效'
 };
 
-function sessionViewModel(
-  state: SiteSessionState,
-  access?: ReturnType<typeof accountSessionAccess>,
-  logoutPending?: true
-): SiteSessionViewModel {
-  const { status } = state;
-  const isLoggedIn = isSiteLoggedIn(state);
+export function createAccountSessionViewModel(snapshot: AccountSessionSnapshot): SiteSessionViewModel {
+  const access = accountSessionAccess(snapshot);
+  const { status, logoutPending } = snapshot;
+  const isLoggedIn = isSiteLoggedIn(snapshot);
   const statusLabel = Object.hasOwn(statusLabels, status) ? statusLabels[status] : statusLabels.anonymous;
   let summaryLabel = statusLabel;
   if (logoutPending) summaryLabel = '退出待确认';
-  else if (access?.identityTrust === 'unknown')
-    summaryLabel = state.lastError ? '本次核对失败，可重试' : '账号状态尚未核对';
-  else if (status === 'anonymous' && state.site === 'linuxdo') summaryLabel = '匿名可用';
-  else if (status === 'verification-required' && state.lastError) summaryLabel = state.lastError;
+  else if (access.identityTrust === 'unknown')
+    summaryLabel = snapshot.lastError ? '本次核对失败，可重试' : '账号状态尚未核对';
+  else if (status === 'anonymous' && snapshot.site === 'linuxdo') summaryLabel = '匿名可用';
+  else if (status === 'verification-required' && snapshot.lastError) summaryLabel = snapshot.lastError;
 
   const view: SiteSessionViewModel = {
-    site: state.site,
+    site: snapshot.site,
     status,
     statusLabel,
     summaryLabel,
-    cookieSummary: state.cookieSummary,
-    isVerified: isSiteVerificationReady(state),
+    cookieSummary: snapshot.cookieSummary,
+    isVerified: isSiteVerificationReady(snapshot),
     isLoggedIn,
-    isVerifying: state.isVerifying,
-    canWrite: access ? access.canWrite : isLoggedIn,
-    identityTrust: access ? access.identityTrust : isLoggedIn ? 'confirmed' : 'none'
+    isVerifying: snapshot.isVerifying,
+    canWrite: access.canWrite,
+    identityTrust: access.identityTrust
   };
-  if (state.currentUser) view.currentUser = state.currentUser;
-  if (state.lastVerifiedAt) view.lastVerifiedAt = state.lastVerifiedAt;
-  if (state.lastError) view.lastError = state.lastError;
+  if (snapshot.currentUser) view.currentUser = snapshot.currentUser;
+  if (snapshot.lastVerifiedAt) view.lastVerifiedAt = snapshot.lastVerifiedAt;
+  if (snapshot.lastError) view.lastError = snapshot.lastError;
   if (logoutPending) view.logoutPending = true;
-  return view;
-}
-
-export function createSiteSessionViewModel(state: SiteSessionState): SiteSessionViewModel {
-  return sessionViewModel(state);
-}
-
-export function createAccountSessionViewModel(snapshot: AccountSessionSnapshot): SiteSessionViewModel {
-  const view = sessionViewModel(snapshot, accountSessionAccess(snapshot), snapshot.logoutPending);
   return snapshot.restoreFailed
     ? { ...view, restoreFailed: true, summaryLabel: snapshot.isVerifying ? '正在读取本地账号' : '本地账号读取失败' }
     : view;

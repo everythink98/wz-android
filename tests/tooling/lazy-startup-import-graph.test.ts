@@ -1,21 +1,14 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+
 import path from 'node:path';
 import ts from 'typescript';
-import { afterEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
+import { temporaryDirectory } from './temporaryDirectory';
 
 const rootDir = path.resolve(__dirname, '../..');
 const RESOLUTION_EXTENSIONS = ['.android', '.native', ''].flatMap((platform) =>
   ['.ts', '.tsx', '.cjs', '.js'].map((extension) => platform + extension)
 );
-
-const temporaryDirectories: string[] = [];
-
-afterEach(() => {
-  for (const directory of temporaryDirectories.splice(0)) {
-    rmSync(directory, { force: true, recursive: true });
-  }
-});
 
 function resolveStartupModule(projectRoot: string, fromFile: string, specifier: string) {
   let basePath: string;
@@ -213,8 +206,7 @@ function collectStaticStartupViolations(projectRoot: string, entryRelativeFile =
 }
 
 function startupFixture(prefix: string) {
-  const fixtureRoot = mkdtempSync(path.join(tmpdir(), prefix));
-  temporaryDirectories.push(fixtureRoot);
+  const fixtureRoot = temporaryDirectory(prefix);
   const write = (relativeFile: string, content: string) => {
     const target = path.join(fixtureRoot, relativeFile);
     mkdirSync(path.dirname(target), { recursive: true });
@@ -263,8 +255,7 @@ describe('lazy startup static import graph', () => {
   });
 
   it.each(['import', 'export'])('follows the module side effect of %s {} from', (keyword) => {
-    const fixtureRoot = mkdtempSync(path.join(tmpdir(), 'wz-startup-empty-bindings-'));
-    temporaryDirectories.push(fixtureRoot);
+    const fixtureRoot = temporaryDirectory('wz-startup-empty-bindings-');
     writeFileSync(path.join(fixtureRoot, 'index.ts'), `${keyword} {} from 'expo-sharing';`);
 
     expect(collectStaticStartupViolations(fixtureRoot)).toEqual(['eager startup external import: expo-sharing']);

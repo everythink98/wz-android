@@ -1,3 +1,5 @@
+import { createListenerSet } from '@/domain/shared/listenerSet';
+
 export type NotificationPermissionState = 'checking' | 'granted' | 'denied' | 'unavailable';
 type Storage = 'unrestored' | 'restored' | 'failed';
 type BootstrapSnapshot = Readonly<{ storage: Storage; permission: NotificationPermissionState }>;
@@ -5,18 +7,15 @@ type BootstrapSnapshot = Readonly<{ storage: Storage; permission: NotificationPe
 export function createNotificationBootstrap() {
   let snapshot: BootstrapSnapshot = { storage: 'unrestored', permission: 'checking' };
   let pending: Promise<void> | undefined;
-  const listeners = new Set<() => void>();
+  const listeners = createListenerSet();
   const update = (storage: Storage, permission: NotificationPermissionState) => {
     if (storage === snapshot.storage && permission === snapshot.permission) return;
     snapshot = { storage, permission };
-    listeners.forEach((listener) => listener());
+    listeners.notify();
   };
   return {
     getSnapshot: () => snapshot,
-    subscribe(listener: () => void) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
+    subscribe: listeners.subscribe,
     get pending() {
       return pending;
     },

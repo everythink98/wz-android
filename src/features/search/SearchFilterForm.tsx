@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import { ChevronDown, ChevronUp } from 'lucide-react-native';
@@ -350,6 +350,17 @@ export function SearchFilterChoices({
   toggleVisited: (value: DiscourseVisitedFilter) => void;
 }) {
   const appearance = { styles, theme };
+  const categoryOptions = useMemo(
+    () =>
+      page !== 'category'
+        ? []
+        : categories.map((category) => {
+            const parent = category.parentId ? categoryNames.get(category.parentId) : undefined;
+            const title = parent ? `${parent} / ${category.name}` : category.name;
+            return { category, title, search: `${title} ${category.slug ?? ''}`.toLowerCase() };
+          }),
+    [categories, categoryNames, page]
+  );
   const choose = (partial: Partial<SourceSearchFilter>) => {
     updateDraft(partial);
     onReturn();
@@ -360,12 +371,7 @@ export function SearchFilterChoices({
     const allLabel = categoryNames.get(allValue) ?? '全部分类';
     const field = draftFilter.source === 'yaohuo' ? '版块' : '分类';
     const query = categoryQuery.trim().toLowerCase();
-    const options = categories.flatMap((category) => {
-      const parent = category.parentId ? categoryNames.get(category.parentId) : undefined;
-      const title = parent ? `${parent} / ${category.name}` : category.name;
-      if (query && !`${title} ${category.slug ?? ''}`.toLowerCase().includes(query)) return [];
-      return [{ category, title }];
-    });
+    const options = query ? categoryOptions.filter((option) => option.search.includes(query)) : categoryOptions;
     return (
       <>
         <FilterOptionRow

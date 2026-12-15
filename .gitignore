@@ -58,6 +58,7 @@ tmp-*.xml
 coverage/
 diagnostic-symbols/
 src/ui/composer/generated/
+src/platform/web/styles.generated.json
 dogfood-output/
 recording-*.gesture-telemetry.json
 recording-*.mp4

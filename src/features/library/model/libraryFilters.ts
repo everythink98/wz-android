@@ -65,6 +65,8 @@ export function libraryCategoryFilterItems(categories: Category[], source: FeedS
   ];
 }
 
+const savedTimes = new WeakMap<TopicRecord, { savedAt: string; time: number }>();
+
 export function groupLibraryRecordsByTime(records: TopicRecord[], now = new Date()): LibrarySection[] {
   const todayStart = new Date(now);
   todayStart.setHours(0, 0, 0, 0);
@@ -78,7 +80,12 @@ export function groupLibraryRecordsByTime(records: TopicRecord[], now = new Date
     { label: '更早', records: [] }
   ];
   for (const record of records) {
-    const time = Date.parse(record.savedAt);
+    let cached = savedTimes.get(record);
+    if (cached?.savedAt !== record.savedAt) {
+      cached = { savedAt: record.savedAt, time: Date.parse(record.savedAt) };
+      savedTimes.set(record, cached);
+    }
+    const { time } = cached;
     if (time >= todayTime) groups[0].records.push(record);
     else if (time >= weekTime) groups[1].records.push(record);
     else groups[2].records.push(record);

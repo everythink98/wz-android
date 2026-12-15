@@ -7,6 +7,7 @@ import {
   userFromTopic
 } from './userNavigation';
 import type { Reply, Topic, TopicDetail } from './models';
+import { createTestTopic } from '../../../tests/helpers/topicFixtures';
 
 describe('Android user navigation helpers', () => {
   it.each([
@@ -14,15 +15,7 @@ describe('Android user navigation helpers', () => {
     ['gravatar/abc?s=48&d=retro', 'gravatar/abc?s=73&d=retro']
   ])('keeps the displayed V2EX avatar when only its requested size changes (%s)', (listPath, detailPath) => {
     const base = 'https://cdn.v2ex.com/';
-    const list: Topic = {
-      source: 'v2ex',
-      id: '1',
-      title: 'Topic',
-      author: 'alice',
-      authorAvatar: base + listPath,
-      url: 'https://www.v2ex.com/t/1',
-      createdAt: ''
-    };
+    const list: Topic = createTestTopic('v2ex', '1', { title: 'Topic', authorAvatar: base + listPath });
     const detail = { ...list, authorAvatar: base + detailPath };
     expect(topicWithAuthorFallback(detail, list)?.authorAvatar).toBe(list.authorAvatar);
     const updated = { ...detail, authorAvatar: detail.authorAvatar + '&revision=2' };
@@ -57,18 +50,15 @@ describe('Android user navigation helpers', () => {
   });
 
   it('keeps NodeSeek author navigation available when detail data loses the list author ID', () => {
-    const listTopic: Topic = {
-      source: 'nodeseek',
-      id: '746779',
+    const listTopic: Topic = createTestTopic('nodeseek', '746779', {
       title: 'NodeSeek topic',
       author: 'Bugs',
       authorId: '15105',
       authorLevelLabel: 'Lv6',
       authorUrl: 'https://www.nodeseek.com/space/15105#/discussions',
-      url: 'https://www.nodeseek.com/post-746779-1',
       createdAt: '2026-05-25T03:34:00.000Z',
       replyCount: 9
-    };
+    });
     const detailTopic: TopicDetail = {
       ...listTopic,
       authorId: undefined,
@@ -92,16 +82,13 @@ describe('Android user navigation helpers', () => {
   });
 
   it('does not backfill a NodeSeek detail count from a list snapshot', () => {
-    const listTopic: Topic = {
-      source: 'nodeseek',
-      id: '808101',
+    const listTopic: Topic = createTestTopic('nodeseek', '808101', {
       title: 'NodeSeek topic',
       author: 'sk',
       authorId: '36081',
-      url: 'https://www.nodeseek.com/post-808101-1',
       createdAt: '2026-07-05T07:33:37.000Z',
       replyCount: 14
-    };
+    });
     const { replyCount: _listReplyCount, ...detailFields } = listTopic;
     const detailTopic: TopicDetail = {
       ...detailFields,
@@ -119,18 +106,15 @@ describe('Android user navigation helpers', () => {
   });
 
   it('keeps the saved NodeSeek topic title and category when restricted detail uses a placeholder title', () => {
-    const listTopic: Topic = {
-      source: 'nodeseek',
-      id: '760813',
+    const listTopic: Topic = createTestTopic('nodeseek', '760813', {
       title: '求新闻类app分流域名合集',
       author: '江shan-123',
       authorId: '123',
       categoryId: 'inside',
       category: '内版',
-      url: 'https://www.nodeseek.com/post-760813-1',
       createdAt: '2026-06-04T06:58:00.000Z',
       replyCount: 0
-    };
+    });
     const detailTopic: TopicDetail = {
       ...listTopic,
       title: '受限帖子',
@@ -364,15 +348,12 @@ describe('Android user navigation helpers', () => {
   });
 
   it('keeps a NodeSeek username as a non-canonical user reference', () => {
-    const topic: Topic = {
-      source: 'nodeseek',
-      id: '746779',
+    const topic: Topic = createTestTopic('nodeseek', '746779', {
       title: 'NodeSeek topic',
       author: 'Bugs',
-      url: 'https://www.nodeseek.com/post-746779-1',
       createdAt: '2026-05-25T03:34:00.000Z',
       replyCount: 9
-    };
+    });
     const reply: Reply = {
       author: 'Bugs',
       contentHtml: '<p>reply</p>',

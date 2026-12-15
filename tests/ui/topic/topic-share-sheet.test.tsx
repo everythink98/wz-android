@@ -13,11 +13,13 @@ import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
 import type { TopicDetail } from '@/domain/forum/models';
 import type { ForumMediaRequestContext } from '@/platform/media/mediaRequestContext';
 import { act, fireEvent, render, within } from '../render';
+import { actResolveAndWait } from '../../helpers/actAndWait';
+import { layoutEvent } from '../../helpers/nativeEvents';
+import { expectNoCalls, expectTexts } from '../checks';
+import { createTestTopic } from '../../helpers/topicFixtures';
 
 const native = require('react-native') as typeof import('react-native');
 
-const mockCaptureRef = jest.fn<(...args: unknown[]) => Promise<string>>();
-const mockReleaseCapture = jest.fn<(uri: string) => void>();
 const mockShareAsync = jest.fn<(uri: string, options: unknown) => Promise<void>>();
 const mockCreateAsset = jest.fn<(uri: string) => Promise<void>>();
 const mockRequestPermissions = jest.fn<() => Promise<{ granted: boolean }>>();
@@ -58,10 +60,6 @@ jest.mock('expo', () => {
   };
 });
 
-jest.mock('react-native-view-shot', () => ({
-  captureRef: (...args: unknown[]) => mockCaptureRef(...args),
-  releaseCapture: (uri: string) => mockReleaseCapture(uri)
-}));
 jest.mock('expo-image', () => {
   const ReactModule = require('react') as typeof React;
   const { View } = require('react-native') as typeof import('react-native');
@@ -132,12 +130,11 @@ const captureUri = 'file:///cache/capture.png';
 const imageBytes = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const mediaContext: ForumMediaRequestContext = { contentSource: 'v2ex', sessionIdentity: 'public:0' };
 const topic: TopicDetail = {
-  source: 'v2ex',
-  id: 'share-proof',
-  title: '完整主帖长图',
-  author: '正文作者',
-  createdAt: '2026-10-02T04:00:00Z',
-  url: 'https://www.v2ex.com/t/share-proof',
+  ...createTestTopic('v2ex', 'share-proof', {
+    title: '完整主帖长图',
+    author: '正文作者',
+    createdAt: '2026-10-02T04:00:00Z'
+  }),
   contentHtml: '<p>主帖开头</p><p>主帖结尾</p>',
   replies: []
 };
@@ -158,10 +155,6 @@ beforeEach(() => {
   jest.useFakeTimers({ doNotFake: ['performance'] });
   jest.spyOn(PixelRatio, 'get').mockReturnValue(1);
   jest.spyOn(native, 'findNodeHandle').mockReturnValue(73);
-  mockCaptureRef.mockReset().mockImplementation(async () => {
-    mockFiles.set(captureUri, imageBytes);
-    return captureUri;
-  });
   mockLongCapture.mockReset().mockImplementation(async () => {
     mockFiles.set(captureUri, imageBytes);
     return { uri: captureUri, width: 1080, height: 30_000 };
@@ -169,9 +162,6 @@ beforeEach(() => {
   mockCancelLongCapture.mockReset();
   mockLongCaptureAvailable = true;
   mockReleaseLongCapture.mockReset().mockImplementation(() => mockFiles.delete(captureUri));
-  mockReleaseCapture.mockReset().mockImplementation((uri) => {
-    mockFiles.delete(uri);
-  });
   mockShareAsync.mockReset().mockResolvedValue(undefined);
   mockCreateAsset.mockReset().mockResolvedValue(undefined);
   mockRequestPermissions.mockReset().mockResolvedValue({ granted: true });
@@ -268,7 +258,6 @@ describe('Topic body image sharing', () => {
     await fireEvent.press(view.getByRole('button', { name: '分享图片' }));
     await settleFrames();
     expect(mockLongCapture).toHaveBeenCalledWith('long-capture', 73);
-    expect(mockCaptureRef).not.toHaveBeenCalled();
     expect(mockShareAsync).toHaveBeenCalledTimes(1);
   });
 
@@ -492,14 +481,11 @@ describe('Topic body image sharing', () => {
     };
     const closing = await render(<TopicShareSheet {...props} />);
     await closing.unmount();
-    await act(async () => {
-      pending.resolve({
-        uri: 'https://example.com/original.png',
-        width: 1440,
-        height: 1000,
-        release: mockReleaseImage
-      });
-      await pending.promise;
+    await actResolveAndWait(pending, () => pending.promise, {
+      uri: 'https://example.com/original.png',
+      width: 1440,
+      height: 1000,
+      release: mockReleaseImage
     });
     expect(mockReleaseImage).toHaveBeenCalledTimes(1);
 
@@ -526,12 +512,7 @@ describe('Topic body image sharing', () => {
         '<img src="https://example.com/last.png" alt="尾图"><p>主帖结尾</p>',
       replies: [{ author: '评论作者', contentHtml: '<p>不包含评论</p>', createdAt: '' }]
     });
-    expect(view.getByText('主帖开头')).toBeTruthy();
-    expect(view.getByText('完整正文段落 59')).toBeTruthy();
-    expect(view.getByText('表格标题')).toBeTruthy();
-    expect(view.getByText('末行单元格')).toBeTruthy();
-    expect(view.getByText('最后一行代码')).toBeTruthy();
-    expect(view.getByText('主帖结尾')).toBeTruthy();
+    expectTexts(view, '主帖开头', '完整正文段落 59', '表格标题', '末行单元格', '最后一行代码', '主帖结尾');
     expect(view.queryByText('不包含评论')).toBeNull();
     expect(view.getByText(topic.url)).toBeTruthy();
     const content = within(view.getByTestId('topic-share-content'));
@@ -568,10 +549,7 @@ describe('Topic body image sharing', () => {
     expect(mockFiles.get(sharedUri)).toEqual(imageBytes);
     expect(options).toEqual({ dialogTitle: topic.title, mimeType: 'image/png', UTI: 'public.png' });
     expect(mockReleaseLongCapture).not.toHaveBeenCalled();
-    await act(async () => {
-      pendingShare.resolve();
-      await pendingShare.promise;
-    });
+    await actResolveAndWait(pendingShare, () => pendingShare.promise);
     expect(mockReleaseLongCapture).toHaveBeenCalledWith('long-capture');
     expect(mockFiles.get(sharedUri)).toEqual(imageBytes);
   });
@@ -592,8 +570,7 @@ describe('Topic body image sharing', () => {
       expect(view.getByRole('button', { name: '分享图片' })).toBeDisabled();
       await fireEvent.press(view.getByRole('button', { name: '分享图片' }));
       await settleFrames();
-      expect(mockCaptureRef).not.toHaveBeenCalled();
-      expect(mockShareAsync).not.toHaveBeenCalled();
+      expectNoCalls({ mockLongCapture, mockShareAsync });
 
       await fireEvent.press(view.getByRole('button', { name: '重新加载图片' }));
       expect(view.queryByRole('alert')).toBeNull();
@@ -657,17 +634,12 @@ describe('Topic body image sharing', () => {
     await settleFrames();
     expect(mockLongCapture).toHaveBeenCalledTimes(1);
     expect(mockCreateAsset).toHaveBeenCalledWith(captureUri);
-    expect(mockRequestPermissions).not.toHaveBeenCalled();
-    expect(mockShareAsync).not.toHaveBeenCalled();
+    expectNoCalls({ mockRequestPermissions, mockShareAsync });
     expect(view.getByRole('button', { name: '保存到相册' })).toBeDisabled();
     expect(view.getByRole('button', { name: '分享图片' })).toBeDisabled();
-    expect(mockReleaseLongCapture).not.toHaveBeenCalled();
-    expect(announce).not.toHaveBeenCalled();
+    expectNoCalls({ mockReleaseLongCapture, announce });
     expect(mockFiles.get(captureUri)).toEqual(imageBytes);
-    await act(async () => {
-      saving.resolve();
-      await saving.promise;
-    });
+    await actResolveAndWait(saving, () => saving.promise);
     expect(view.getByText('已保存到相册')).toBeTruthy();
     expect(mockReleaseLongCapture).toHaveBeenCalledWith('long-capture');
     expect(mockFiles.has(captureUri)).toBe(false);
@@ -697,7 +669,7 @@ describe('Topic body image sharing', () => {
     expect(view.getByRole('button', { name: '分享图片' })).toBeDisabled();
     await fireEvent.press(view.getByRole('button', { name: '分享图片' }));
     await settleFrames();
-    expect(mockCaptureRef).not.toHaveBeenCalled();
+    expect(mockLongCapture).not.toHaveBeenCalled();
     for (const name of names) {
       await fireEvent(view.getByLabelText(name), 'load', { source: { width: 320, height: 240 } });
       expect(view.getByRole('button', { name: '分享图片' })).toBeDisabled();
@@ -716,7 +688,7 @@ describe('Topic body image sharing', () => {
     for (const name of ['表格图', '表情图']) {
       const container = view.getByLabelText(name).parent;
       if (!container) throw new Error('Image container missing');
-      await fireEvent(container, 'layout', { nativeEvent: { layout: { width: 96, height: 120, x: 0, y: 0 } } });
+      await fireEvent(container, 'layout', layoutEvent(96, 120));
     }
     await fireEvent(view.getByLabelText('表格图'), 'load', { source: { width: 640, height: 480 } });
     await fireEvent(view.getByLabelText('表情图'), 'load', { source: { width: 128, height: 128 } });
@@ -730,9 +702,7 @@ describe('Topic body image sharing', () => {
       contentHtml:
         '<table><tr><td>前<img src="https://example.com/mixed.png" alt="混排图">后</td><td>另一列</td></tr></table>'
     });
-    await fireEvent(view.getAllByTestId('topic-share-cell-content')[0], 'layout', {
-      nativeEvent: { layout: { width: 96, height: 120, x: 0, y: 0 } }
-    });
+    await fireEvent(view.getAllByTestId('topic-share-cell-content')[0], 'layout', layoutEvent(96, 120));
     await fireEvent(view.getByLabelText('混排图'), 'load', { source: { width: 640, height: 480 } });
     expect(view.getByLabelText('混排图')).toHaveStyle({ width: 96, height: 72 });
   });
@@ -746,9 +716,7 @@ describe('Topic body image sharing', () => {
           '<table><tr><td><img src="https://example.com/tall.png" alt="长图"></td><td>另一列</td></tr></table>'
       });
       const measureColumn = () =>
-        fireEvent(view.getAllByTestId('topic-share-cell-content')[0], 'layout', {
-          nativeEvent: { layout: { width: 64, height: 100, x: 0, y: 0 } }
-        });
+        fireEvent(view.getAllByTestId('topic-share-cell-content')[0], 'layout', layoutEvent(64, 100));
 
       if (order === 'before') await measureColumn();
       await fireEvent(view.getByLabelText('长图'), 'load', { source: { width: 100, height: 5_000 } });
@@ -784,8 +752,7 @@ describe('Topic body image sharing', () => {
       jest.spyOn(native, 'findNodeHandle').mockReturnValue(73);
       const view = await renderShareSheet();
       await layout(view, action === 'share' ? 10_000 : 1200);
-      expect(view.getByText('主帖开头')).toBeTruthy();
-      expect(view.getByText('主帖结尾')).toBeTruthy();
+      expectTexts(view, '主帖开头', '主帖结尾');
       const button = view.getByRole('button', { name: action === 'share' ? '分享图片' : '保存到相册' });
       expect(button).toBeEnabled();
       const consumer = Promise.withResolvers<void>();
@@ -797,15 +764,11 @@ describe('Topic body image sharing', () => {
       await settleFrames();
       expect(view.queryByRole('alert')).toBeNull();
       expect(mockLongCapture).toHaveBeenCalledWith('long-capture', 73);
-      expect(mockCaptureRef).not.toHaveBeenCalled();
       expect(mockShareAsync).toHaveBeenCalledTimes(action === 'share' ? 1 : 0);
       expect(mockCreateAsset).toHaveBeenCalledTimes(action === 'save' ? 1 : 0);
       expect(mockReleaseLongCapture).not.toHaveBeenCalled();
       expect(mockFiles.get(captureUri)).toEqual(imageBytes);
-      await act(async () => {
-        consumer.resolve();
-        await consumer.promise;
-      });
+      await actResolveAndWait(consumer, () => consumer.promise);
       expect(mockReleaseLongCapture).toHaveBeenCalledWith('long-capture');
     }
   );
@@ -822,10 +785,7 @@ describe('Topic body image sharing', () => {
     expect(mockLongCapture).toHaveBeenCalledTimes(1);
     await fireEvent.press(view.getByRole('button', { name: '关闭' }));
     expect(mockCancelLongCapture).toHaveBeenCalledWith('long-capture');
-    await act(async () => {
-      pending.resolve({ uri: captureUri, width: 1080, height: 100_000 });
-      await pending.promise;
-    });
+    await actResolveAndWait(pending, () => pending.promise, { uri: captureUri, width: 1080, height: 100_000 });
     expect(mockShareAsync).not.toHaveBeenCalled();
     expect(mockReleaseLongCapture).toHaveBeenCalledWith('long-capture');
   });
@@ -848,81 +808,63 @@ describe('Topic body image sharing', () => {
     await fireEvent(view.getByLabelText('正文图'), 'loadStart');
     expect(mockCancelLongCapture).toHaveBeenCalledWith('long-capture');
     await fireEvent(view.getByLabelText('正文图'), 'display');
-    await act(async () => {
-      pending.resolve({ uri: captureUri, width: 1080, height: 100_000 });
-      await pending.promise;
-    });
+    await actResolveAndWait(pending, () => pending.promise, { uri: captureUri, width: 1080, height: 100_000 });
     expect(mockShareAsync).not.toHaveBeenCalled();
     expect(mockReleaseLongCapture).toHaveBeenCalledWith('long-capture');
     expect(view.getByRole('button', { name: '分享图片' })).toBeEnabled();
   });
 
-  it.each(['android', 'ios'] as const)(
-    'discards a pending capture on %s when an image reloads and preserves an image already shared',
-    async (platform) => {
-      jest.replaceProperty(Platform, 'OS', platform);
-      jest.spyOn(native, 'findNodeHandle').mockReturnValue(73);
-      const android = platform === 'android';
-      const pending = Promise.withResolvers<void>();
-      if (android)
-        mockLongCapture.mockReturnValueOnce(
-          pending.promise.then(() => ({ uri: captureUri, width: 1080, height: 100_000 }))
-        );
-      else mockCaptureRef.mockReturnValueOnce(pending.promise.then(() => captureUri));
-      const view = await renderShareSheet({
-        ...topic,
-        contentHtml: '<p>正文</p><img src="https://example.com/image.png" alt="正文图">'
-      });
-      await fireEvent(view.getByLabelText('正文图'), 'load', { source: { width: 640, height: 480 } });
-      await fireEvent(view.getByLabelText('正文图'), 'display');
-      await layout(view, android ? 100_000 : 1200);
-      await fireEvent.press(view.getByRole('button', { name: '分享图片' }));
-      await settleFrames();
-      expect(android ? mockLongCapture : mockCaptureRef).toHaveBeenCalledTimes(1);
-      const image: ComponentProps<typeof Image> = view.getByLabelText('正文图').props;
-      await act(() => {
-        image.onLoadStart?.();
-        image.onDisplay?.();
-      });
-      await act(async () => {
-        pending.resolve();
-        await pending.promise;
-      });
-      expect(mockShareAsync).not.toHaveBeenCalled();
-      if (android) expect(mockCancelLongCapture).toHaveBeenCalledWith('long-capture');
-      expect(android ? mockReleaseLongCapture : mockReleaseCapture).toHaveBeenCalledWith(
-        android ? 'long-capture' : captureUri
-      );
-      const chooser = Promise.withResolvers<void>();
-      mockShareAsync.mockReturnValueOnce(chooser.promise);
-      await fireEvent.press(view.getByRole('button', { name: '分享图片' }));
-      await settleFrames();
-      expect(mockShareAsync).toHaveBeenCalledTimes(1);
-      const [sharedUri] = mockShareAsync.mock.calls[0];
-      await act(() => {
-        image.onLoadStart?.();
-        image.onDisplay?.();
-      });
-      expect(mockFiles.get(sharedUri)).toEqual(imageBytes);
-      await act(async () => chooser.resolve());
-      expect(android ? mockReleaseLongCapture : mockReleaseCapture).toHaveBeenCalledTimes(2);
-      expect(mockFiles.get(sharedUri)).toEqual(imageBytes);
-    }
-  );
+  it('discards a pending capture when an image reloads and preserves an image already shared', async () => {
+    jest.replaceProperty(Platform, 'OS', 'android');
+    jest.spyOn(native, 'findNodeHandle').mockReturnValue(73);
+    const pending = Promise.withResolvers<void>();
+    mockLongCapture.mockReturnValueOnce(
+      pending.promise.then(() => ({ uri: captureUri, width: 1080, height: 100_000 }))
+    );
+    const view = await renderShareSheet({
+      ...topic,
+      contentHtml: '<p>正文</p><img src="https://example.com/image.png" alt="正文图">'
+    });
+    await fireEvent(view.getByLabelText('正文图'), 'load', { source: { width: 640, height: 480 } });
+    await fireEvent(view.getByLabelText('正文图'), 'display');
+    await layout(view, 100_000);
+    await fireEvent.press(view.getByRole('button', { name: '分享图片' }));
+    await settleFrames();
+    expect(mockLongCapture).toHaveBeenCalledTimes(1);
+    const image: ComponentProps<typeof Image> = view.getByLabelText('正文图').props;
+    await act(() => {
+      image.onLoadStart?.();
+      image.onDisplay?.();
+    });
+    await actResolveAndWait(pending, () => pending.promise);
+    expect(mockShareAsync).not.toHaveBeenCalled();
+    expect(mockCancelLongCapture).toHaveBeenCalledWith('long-capture');
+    expect(mockReleaseLongCapture).toHaveBeenCalledWith('long-capture');
+    const chooser = Promise.withResolvers<void>();
+    mockShareAsync.mockReturnValueOnce(chooser.promise);
+    await fireEvent.press(view.getByRole('button', { name: '分享图片' }));
+    await settleFrames();
+    expect(mockShareAsync).toHaveBeenCalledTimes(1);
+    const [sharedUri] = mockShareAsync.mock.calls[0];
+    await act(() => {
+      image.onLoadStart?.();
+      image.onDisplay?.();
+    });
+    expect(mockFiles.get(sharedUri)).toEqual(imageBytes);
+    await act(async () => chooser.resolve());
+    expect(mockReleaseLongCapture).toHaveBeenCalledTimes(2);
+    expect(mockFiles.get(sharedUri)).toEqual(imageBytes);
+  });
 
-  it.each(['standard', 'long', 'unsupported'])(
+  it.each(['short', 'long', 'unsupported'] as const)(
     'shows a %s capture failure and lets the user retry successfully',
     async (mode) => {
-      const long = mode !== 'standard';
-      if (!long) jest.replaceProperty(Platform, 'OS', 'ios');
-      if (long) {
-        jest.replaceProperty(Platform, 'OS', 'android');
-        jest.spyOn(native, 'findNodeHandle').mockReturnValue(73);
-        if (mode === 'unsupported') mockLongCaptureAvailable = false;
-        else mockLongCapture.mockRejectedValueOnce(new Error('capture unavailable'));
-      } else mockCaptureRef.mockRejectedValueOnce(new Error('capture unavailable'));
+      jest.replaceProperty(Platform, 'OS', 'android');
+      jest.spyOn(native, 'findNodeHandle').mockReturnValue(73);
+      if (mode === 'unsupported') mockLongCaptureAvailable = false;
+      else mockLongCapture.mockRejectedValueOnce(new Error('capture unavailable'));
       const view = await renderShareSheet();
-      await layout(view, long ? 100_000 : 1200);
+      await layout(view, mode === 'short' ? 1200 : 100_000);
       await fireEvent.press(view.getByRole('button', { name: '分享图片' }));
       await settleFrames();
       expect(view.getByRole('alert')).toHaveTextContent(
@@ -930,11 +872,11 @@ describe('Topic body image sharing', () => {
       );
       expect(view.getByRole('button', { name: '分享图片' })).toBeEnabled();
       expect(mockShareAsync).not.toHaveBeenCalled();
-      if (mode === 'long') expect(mockReleaseLongCapture).toHaveBeenCalledWith('long-capture');
+      if (mode !== 'unsupported') expect(mockReleaseLongCapture).toHaveBeenCalledWith('long-capture');
       mockLongCaptureAvailable = true;
       await fireEvent.press(view.getByRole('button', { name: '分享图片' }));
       await settleFrames();
-      expect(long ? mockLongCapture : mockCaptureRef).toHaveBeenCalledTimes(mode === 'unsupported' ? 1 : 2);
+      expect(mockLongCapture).toHaveBeenCalledTimes(mode === 'unsupported' ? 1 : 2);
       expect(mockShareAsync).toHaveBeenCalledTimes(1);
       expect(view.queryByRole('alert')).toBeNull();
     }
@@ -943,9 +885,10 @@ describe('Topic body image sharing', () => {
   it.each(['close button', 'Android back', 'Android back to options', 'unmount'])(
     'does not share a late capture after %s',
     async (action) => {
-      jest.replaceProperty(Platform, 'OS', 'ios');
-      const pendingCapture = Promise.withResolvers<string>();
-      mockCaptureRef.mockReturnValueOnce(pendingCapture.promise);
+      jest.replaceProperty(Platform, 'OS', 'android');
+      jest.spyOn(native, 'findNodeHandle').mockReturnValue(73);
+      const pendingCapture = Promise.withResolvers<{ uri: string; width: number; height: number }>();
+      mockLongCapture.mockReturnValueOnce(pendingCapture.promise);
       const onClose = jest.fn();
       const onBack = jest.fn();
       const view = await render(
@@ -959,7 +902,7 @@ describe('Topic body image sharing', () => {
       await layout(view);
       await fireEvent.press(view.getByRole('button', { name: '分享图片' }));
       await settleFrames();
-      expect(mockCaptureRef).toHaveBeenCalledTimes(1);
+      expect(mockLongCapture).toHaveBeenCalledTimes(1);
       if (action === 'close button') await fireEvent.press(view.getByRole('button', { name: '关闭' }));
       else if (action === 'Android back' || action === 'Android back to options') {
         const [modal] = view.container.queryAll(({ props }) => typeof props.onRequestClose === 'function');
@@ -967,12 +910,14 @@ describe('Topic body image sharing', () => {
       } else await view.unmount();
       expect(onClose).toHaveBeenCalledTimes(action === 'close button' || action === 'Android back' ? 1 : 0);
       expect(onBack).toHaveBeenCalledTimes(action === 'Android back to options' ? 1 : 0);
-      await act(async () => {
-        pendingCapture.resolve(captureUri);
-        await pendingCapture.promise;
+      expect(mockCancelLongCapture).toHaveBeenCalledWith('long-capture');
+      await actResolveAndWait(pendingCapture, () => pendingCapture.promise, {
+        uri: captureUri,
+        width: 1080,
+        height: 30_000
       });
       expect(mockShareAsync).not.toHaveBeenCalled();
-      expect(mockReleaseCapture).toHaveBeenCalledWith(captureUri);
+      expect(mockReleaseLongCapture).toHaveBeenCalledWith('long-capture');
     }
   );
 
@@ -987,10 +932,7 @@ describe('Topic body image sharing', () => {
     expect(mockLongCapture).toHaveBeenCalledTimes(1);
     expect(mockReleaseLongCapture).not.toHaveBeenCalled();
     await fireEvent.press(view.getByRole('button', { name: '关闭' }));
-    await act(async () => {
-      copying.resolve();
-      await copying.promise;
-    });
+    await actResolveAndWait(copying, () => copying.promise);
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(mockShareAsync).not.toHaveBeenCalled();
     expect(mockReleaseLongCapture).toHaveBeenCalledWith('long-capture');

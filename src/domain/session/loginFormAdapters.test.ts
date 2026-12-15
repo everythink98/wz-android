@@ -7,6 +7,7 @@ import {
   type LoginFormAdapter,
   type LoginFormMessage
 } from './loginFormAdapters';
+import { expectCalledOnce } from '../../../tests/unit/checks';
 
 const siteCases = [
   {
@@ -92,10 +93,7 @@ describe('login form adapters', () => {
 
     expect(account.value).toBe(accountValue);
     expect(password.value).toBe(passwordValue);
-    expect(accountInput).toHaveBeenCalledTimes(1);
-    expect(accountChange).toHaveBeenCalledTimes(1);
-    expect(passwordInput).toHaveBeenCalledTimes(1);
-    expect(passwordChange).toHaveBeenCalledTimes(1);
+    expectCalledOnce({ accountInput, accountChange, passwordInput, passwordChange });
     expect(submit).not.toHaveBeenCalled();
     expect(parseLoginFormMessage(page.postMessage.mock.lastCall?.[0])).toEqual({
       type: 'login-form-fill',

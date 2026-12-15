@@ -5,6 +5,7 @@ import { formatDateTime } from '@/domain/forum/presentation';
 import { LinuxDoCreditScreen } from '@/features/more/LinuxDoCreditScreen';
 import { LinuxDoCreditSummary } from '@/features/more/components/LinuxDoCreditSummary';
 import { fireEvent, render } from '../render';
+import { expectNoLabels, expectNoTexts, expectTexts } from '../checks';
 
 const account: LinuxDoCreditAccount = {
   userId: '42',
@@ -58,8 +59,7 @@ describe('LDC balance summary', () => {
   it('keeps an exact large balance and opens records without a duplicate refresh control', async () => {
     const props = summaryProps();
     const view = await render(<LinuxDoCreditSummary {...props} />);
-    expect(view.getByText('9,007,199,254,740,993.01')).toBeTruthy();
-    expect(view.getByText('待到账 2.50 LDC')).toBeTruthy();
+    expectTexts(view, '9,007,199,254,740,993.01', '待到账 2.50 LDC');
     await fireEvent.press(view.getByRole('button', { name: 'LDC 可用余额 9,007,199,254,740,993.01' }));
     expect(props.onOpen).toHaveBeenCalledTimes(1);
     expect(props.onRefresh).not.toHaveBeenCalled();
@@ -70,8 +70,7 @@ describe('LDC balance summary', () => {
   it('does not turn loading or an unread balance failure into zero', async () => {
     const props = summaryProps();
     const view = await render(<LinuxDoCreditSummary {...props} account={undefined} busy />);
-    expect(view.getByText('读取余额中')).toBeTruthy();
-    expect(view.getByText('—')).toBeTruthy();
+    expectTexts(view, '读取余额中', '—');
     expect(view.queryByRole('button', { name: '连接 LDC' })).toBeNull();
     await view.rerender(<LinuxDoCreditSummary {...props} account={undefined} error={new Error('网络连接失败')} />);
     expect(view.getByText('网络连接失败')).toBeTruthy();
@@ -86,9 +85,7 @@ describe('LDC balance summary', () => {
   it('retains the cached balance after a read failure and offers a targeted retry', async () => {
     const props = summaryProps();
     const view = await render(<LinuxDoCreditSummary {...props} error={new Error('网络连接失败')} />);
-    expect(view.getByText('9,007,199,254,740,993.01')).toBeTruthy();
-    expect(view.getByText('显示上次读取的余额')).toBeTruthy();
-    expect(view.getByText('网络连接失败')).toBeTruthy();
+    expectTexts(view, '9,007,199,254,740,993.01', '显示上次读取的余额', '网络连接失败');
     await fireEvent.press(view.getByRole('button', { name: '重试读取余额' }));
     expect(props.onRefresh).toHaveBeenCalledTimes(1);
     expect(props.onConnect).not.toHaveBeenCalled();
@@ -102,8 +99,7 @@ describe('LDC balance summary', () => {
     const view = await render(
       <LinuxDoCreditSummary {...props} error={new LinuxDoCreditError(kind, '请连接当前账号')} />
     );
-    expect(view.queryByText('9,007,199,254,740,993.01')).toBeNull();
-    expect(view.queryByText('待到账 2.50 LDC')).toBeNull();
+    expectNoTexts(view, '9,007,199,254,740,993.01', '待到账 2.50 LDC');
     await fireEvent.press(view.getByRole('button', { name: label }));
     expect(props.onConnect).toHaveBeenCalledTimes(1);
     expect(props.onOpen).not.toHaveBeenCalled();
@@ -114,8 +110,7 @@ describe('LDC balance summary', () => {
     const view = await render(
       <LinuxDoCreditSummary {...props} error={new LinuxDoCreditError('verification-required', 'LDC 需要网页验证')} />
     );
-    expect(view.getByText('9,007,199,254,740,993.01')).toBeTruthy();
-    expect(view.getByText('显示上次读取的余额')).toBeTruthy();
+    expectTexts(view, '9,007,199,254,740,993.01', '显示上次读取的余额');
     await fireEvent.press(view.getByRole('button', { name: '验证 LDC' }));
     expect(props.onConnect).toHaveBeenCalledTimes(1);
   });
@@ -160,19 +155,16 @@ describe('LDC read-only records', () => {
         ]}
       />
     );
-    expect(view.getByText('9,007,199,254,740,993.01')).toBeTruthy();
-    expect(view.getByText('单位：LDC')).toBeTruthy();
+    expectTexts(view, '9,007,199,254,740,993.01', '单位：LDC');
     expect(view.getByLabelText('收入 +12.34 LDC')).toHaveTextContent('+12.34');
-    expect(view.getByText('已完成 · 待到账')).toBeTruthy();
-    expect(view.getByText('商户收入 · 对方 merchant')).toBeTruthy();
+    expectTexts(view, '已完成 · 待到账', '商户收入 · 对方 merchant');
     expect(view.getByLabelText('支出 -0.10 LDC')).toHaveTextContent('-0.10');
     expect(view.getByLabelText('金额 5.00 LDC')).toHaveTextContent('5.00');
     expect(view.getByText('已退款')).toBeTruthy();
     expect(view.getByLabelText('金额 6.00 LDC')).toHaveTextContent('6.00');
     expect(view.getByText('失败')).toBeTruthy();
     expect(view.getAllByText(formatDateTime('2026-10-22T03:04:00Z'))).toHaveLength(4);
-    expect(view.queryByLabelText('收入 +5.00 LDC')).toBeNull();
-    expect(view.queryByLabelText('支出 -6.00 LDC')).toBeNull();
+    expectNoLabels(view, '收入 +5.00 LDC', '支出 -6.00 LDC');
     expect(view.queryByRole('button', { name: '转账' })).toBeNull();
   });
 
@@ -220,8 +212,7 @@ describe('LDC read-only records', () => {
         error={new LinuxDoCreditError('identity-mismatch', 'LDC 账号与当前账号不一致')}
       />
     );
-    expect(view.queryByText('社区分数划转')).toBeNull();
-    expect(view.queryByText('9,007,199,254,740,993.01')).toBeNull();
+    expectNoTexts(view, '社区分数划转', '9,007,199,254,740,993.01');
     expect(view.queryByRole('button', { name: '加载更多记录' })).toBeNull();
     await fireEvent.press(view.getByRole('button', { name: '重新连接 LDC' }));
     expect(props.onConnect).toHaveBeenCalledTimes(1);

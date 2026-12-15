@@ -1,4 +1,5 @@
-import { projectTestAccountSessions } from '../../helpers/accountSessions';
+import { type NotificationAdapter } from '@/sources/notificationAdapter';
+import { projectTestAccountSessions, createSiteSessionStates } from '../../helpers/accountSessions';
 import { afterEach, jest } from '@jest/globals';
 import React from 'react';
 import { createNavigationContainerRef, NavigationContainer } from '@react-navigation/native';
@@ -9,7 +10,6 @@ import type { ForumNotification } from '@/domain/notifications/models';
 import type { Topic, UserReference } from '@/domain/forum/models';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
 import { notificationSources, type NotificationSource } from '@/domain/forum/sourceCatalog';
-import { createSiteSessionStates } from '@/domain/session/siteSessionState';
 import { NotificationDetailRoute } from '@/features/notifications/NotificationDetailRoute';
 import {
   NotificationRouteRuntimeProvider,
@@ -58,20 +58,15 @@ jest.mock('@/features/notifications/NotificationDetailScreen', () => {
 
 export const mockHistoricalHtmlRender = jest.fn<(html: string) => void>();
 
-jest.mock('react-native-render-html', () => {
-  const ReactModule = require('react') as typeof React;
-  const actual = jest.requireActual<typeof import('react-native-render-html')>('react-native-render-html/src');
-  return {
-    __esModule: true,
-    ...actual,
-    default: (props: React.ComponentProps<typeof actual.default>) => {
-      if ('html' in props.source && props.source.html.includes('历史消息')) {
+jest.mock('react-native-render-html', () =>
+  require('../renderHtmlMock').createRenderHtmlMock({
+    wrapActualDefault: (props: { source: { html?: string } }) => {
+      if ('html' in props.source && props.source.html?.includes('历史消息')) {
         mockHistoricalHtmlRender(props.source.html);
       }
-      return ReactModule.createElement(actual.default, props);
     }
-  };
-});
+  })
+);
 
 jest.mock('expo-document-picker', () => ({
   getDocumentAsync: jest.fn()
@@ -98,73 +93,36 @@ export const mockNotificationListProbe: { onCommit?: (data: unknown[]) => void }
 
 jest.mock('@shopify/flash-list', () => {
   const ReactModule = require('react') as typeof React;
-  const { Text, View } = require('react-native') as typeof import('react-native');
-  return {
-    FlashList: ({
-      data = [],
-      ListEmptyComponent,
-      ListFooterComponent,
-      ListHeaderComponent,
-      onEndReached,
-      refreshControl,
-      renderItem
-    }: {
-      data?: unknown[];
-      ListEmptyComponent?: React.ReactNode;
-      ListFooterComponent?: React.ReactNode;
-      ListHeaderComponent?: React.ReactNode;
-      onEndReached?: () => void;
-      refreshControl?: React.ReactNode;
-      renderItem?: (info: { item: unknown; index: number }) => React.ReactNode;
-    }) => {
+  const { Text } = require('react-native') as typeof import('react-native');
+  return require('../flashListMock').createFlashListMock({
+    beforeHeader: (props: { onEndReached?: () => void; refreshControl?: React.ReactNode }) =>
+      ReactModule.createElement(
+        ReactModule.Fragment,
+        null,
+        ReactModule.createElement(Text, { testID: 'notification-list-end', onPress: props.onEndReached }, '列表末尾'),
+        props.refreshControl,
+        ReactModule.isValidElement<{ onRefresh?: () => void }>(props.refreshControl)
+          ? ReactModule.createElement(
+              Text,
+              { testID: 'notification-list-refresh', onPress: props.refreshControl.props.onRefresh },
+              '刷新'
+            )
+          : null
+      ),
+    containerProps: () => ({}),
+    emptyBeforeItems: true,
+    getItemKey: (_item: unknown, index: number) => index,
+    includeMappingHelper: false,
+    onRender: (props: { data?: unknown[] }) => {
+      const data = props.data ?? [];
       ReactModule.useLayoutEffect(() => {
         mockNotificationListProbe.onCommit?.(data);
       });
-      return ReactModule.createElement(
-        View,
-        null,
-        ReactModule.createElement(Text, { testID: 'notification-list-end', onPress: onEndReached }, '列表末尾'),
-        refreshControl,
-        ReactModule.isValidElement<{ onRefresh?: () => void }>(refreshControl)
-          ? ReactModule.createElement(
-              Text,
-              { testID: 'notification-list-refresh', onPress: refreshControl.props.onRefresh },
-              '刷新'
-            )
-          : null,
-        ListHeaderComponent,
-        data.length === 0 ? ListEmptyComponent : null,
-        ...data.map((item, index) => ReactModule.createElement(View, { key: index }, renderItem?.({ item, index }))),
-        ListFooterComponent
-      );
     }
-  };
+  });
 });
 
-jest.mock('@react-native-async-storage/async-storage', () => ({
-  __esModule: true,
-  default: {
-    getItem: jest.fn(async () => null),
-    setItem: jest.fn(async () => undefined)
-  }
-}));
-
-jest.mock('lucide-react-native', () => {
-  const Icon = () => null;
-  return {
-    ...jest.requireActual<typeof import('lucide-react-native')>('lucide-react-native'),
-    ChevronDown: Icon,
-    ChevronRight: Icon,
-    FileText: Icon,
-    MessageSquare: Icon,
-    SquarePen: Icon
-  };
-});
-
-jest.mock('react-native-safe-area-context', () => ({
-  ...jest.requireActual<typeof import('react-native-safe-area-context')>('react-native-safe-area-context'),
-  useSafeAreaInsets: () => ({ bottom: 0, left: 0, right: 0, top: 0 })
-}));
+jest.mock('@react-native-async-storage/async-storage', () => require('../storageMock').createEmptyAsyncStorageMock());
 
 export const notification: ForumNotification = {
   source: 'nodeseek',
@@ -252,7 +210,48 @@ export function MutableNotificationRuntime({
   return tree(runtime);
 }
 
-export function routeRuntime(gateway: NotificationRouteRuntimeValue['gateway']): NotificationRouteRuntimeValue {
+type Gateway = NotificationRouteRuntimeValue['gateway'];
+
+function unexpectedRequest(): never {
+  throw new Error('Unexpected notification request');
+}
+
+export function listAdapter(
+  overrides: Pick<NotificationAdapter, 'listPage'> & Partial<Pick<NotificationAdapter, 'getCategories'>>
+): NotificationAdapter {
+  return {
+    getCategories: unexpectedRequest,
+    loadDetail: unexpectedRequest,
+    markRead: unexpectedRequest,
+    readUnreadSnapshot: unexpectedRequest,
+    replyToConversation: unexpectedRequest,
+    ...overrides
+  };
+}
+
+export function notificationGateway(overrides: Partial<Gateway> = {}): Gateway {
+  return {
+    getCategories: jest.fn<Gateway['getCategories']>(unexpectedRequest),
+    listPage: jest.fn<Gateway['listPage']>(unexpectedRequest),
+    listAllPage: jest.fn<Gateway['listAllPage']>(unexpectedRequest),
+    loadDetail: jest.fn<Gateway['loadDetail']>(unexpectedRequest),
+    loadEarlierMessages: jest.fn<Gateway['loadEarlierMessages']>(unexpectedRequest),
+    loadLaterMessages: jest.fn<Gateway['loadLaterMessages']>(unexpectedRequest),
+    readUnreadSnapshot: jest.fn<Gateway['readUnreadSnapshot']>(unexpectedRequest),
+    markRead: jest.fn<Gateway['markRead']>(unexpectedRequest),
+    markAllRead: jest.fn<Gateway['markAllRead']>(unexpectedRequest),
+    replyToConversation: jest.fn<Gateway['replyToConversation']>(unexpectedRequest),
+    setPolicyAcceptance: jest.fn<Gateway['setPolicyAcceptance']>(unexpectedRequest),
+    uploadReplyImage: jest.fn<Gateway['uploadReplyImage']>(unexpectedRequest),
+    resolveLinuxDoUpload: jest.fn<Gateway['resolveLinuxDoUpload']>(unexpectedRequest),
+    loadLinuxDoPollCapabilities: jest.fn<Gateway['loadLinuxDoPollCapabilities']>(unexpectedRequest),
+    loadLinuxDoTemplates: jest.fn<Gateway['loadLinuxDoTemplates']>(unexpectedRequest),
+    recordLinuxDoTemplateUse: jest.fn<Gateway['recordLinuxDoTemplateUse']>(unexpectedRequest),
+    ...overrides
+  };
+}
+
+export function routeRuntime(gateway: Gateway = notificationGateway()): NotificationRouteRuntimeValue {
   return {
     clearReadBlock: jest.fn(),
     sourceCleanupFailures: {},

@@ -641,8 +641,8 @@ export const LibraryScreen = memo(function LibraryScreen({
           <ContentLoadingPlaceholder label="加载中" animating={false}>
             {(['43%', '31%', '49%'] as const).map((width) => (
               <View key={width} style={styles.libraryUserRow}>
-                <SkeletonBlock style={{ width: 42, height: 42, borderRadius: 21 }} />
-                <View style={[styles.flex, { gap: 6 }]}>
+                <SkeletonBlock style={styles.userPlaceholderAvatar} />
+                <View style={[styles.flex, styles.userPlaceholderCopy]}>
                   <SkeletonBlock style={{ width, height: styles.menuLabel.fontSize }} />
                   <SkeletonBlock style={{ width: '58%', height: styles.meta.fontSize }} />
                 </View>

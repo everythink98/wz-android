@@ -1,3 +1,4 @@
+import { tabularNumbers } from '@/ui/theme/layout';
 import {
   createContext,
   useCallback,
@@ -17,7 +18,6 @@ import {
   Animated,
   Easing,
   Pressable,
-  StyleSheet,
   Text,
   Vibration,
   View,
@@ -45,18 +45,12 @@ import { ComposerBottomSheet } from '@/ui/sheets/ComposerBottomSheet';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
 import { Avatar } from '@/ui/avatar/Avatar';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import {
-  readerRadii,
-  alphaColor,
-  createUiTypography,
-  type ReaderStyleSettings,
-  type ReaderTheme
-} from '@/ui/theme/tokens';
 import { useForumMediaRequestContext } from '@/platform/media/mediaSessionEpoch';
 import { imageSourceFromUrl } from '@/platform/media/imageRequestSource';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import { DetailActionButton } from './TopicActionBar';
 import { useTopicInteractionBackReport } from '../useTopicRouteBeforeRemove';
+import { createLinuxDoPostInteractionsStyles } from '../postStyles';
 
 type Post = Reply | TopicDetail;
 type InteractionContext = Pick<
@@ -79,92 +73,6 @@ function boostControlState(decision: TopicActionDecision | undefined) {
 
 export function useLinuxDoInteractionOverlayOpen() {
   return useContext(Context)?.overlayOpen || false;
-}
-
-function createStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
-  const ui = createUiTypography(settings);
-  return StyleSheet.create({
-    bubbles: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'flex-start', gap: 6, flexShrink: 0 },
-    boostViewport: { overflow: 'hidden' },
-    boostFooter: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 6 },
-    expandBoosts: { width: 40, height: 40, alignItems: 'center', justifyContent: 'center' },
-    bubble: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 6,
-      minHeight: 32,
-      paddingLeft: 4,
-      paddingRight: 8,
-      paddingVertical: 3,
-      borderRadius: readerRadii.surface,
-      borderWidth: StyleSheet.hairlineWidth,
-      borderColor: theme.line,
-      maxWidth: '100%',
-      backgroundColor: theme.surface2
-    },
-    content: {
-      ...ui.text(theme.ink, 12, 18),
-      flexShrink: 1
-    },
-    bubbleAvatar: { width: 24, height: 24, alignItems: 'center', justifyContent: 'center' },
-    bubbleContent: { flexShrink: 1, justifyContent: 'center', minHeight: 24 },
-    rocket: {
-      width: 32,
-      height: 32,
-      borderRadius: readerRadii.pill,
-      borderWidth: StyleSheet.hairlineWidth,
-      borderColor: theme.line,
-      alignItems: 'center',
-      justifyContent: 'center'
-    },
-    picker: { padding: 10, gap: 8 },
-    title: ui.weightedText('600', theme.ink, 16, 22),
-    muted: ui.text(theme.muted, 12, 18),
-    choices: { flexDirection: 'row', flexWrap: 'wrap' },
-    choice: {
-      width: 44,
-      minHeight: 44,
-      alignItems: 'center',
-      justifyContent: 'center',
-      borderRadius: readerRadii.control
-    },
-    selected: { backgroundColor: alphaColor(theme.primary, theme.dark ? 0.25 : 0.12) },
-    choiceLabel: {
-      ...ui.text(theme.ink, 11),
-      textAlign: 'center'
-    },
-    row: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-    heading: { flex: 1, minWidth: 0, gap: 4 },
-    sheet: {
-      backgroundColor: theme.surface,
-      borderTopLeftRadius: readerRadii.sheet,
-      borderTopRightRadius: readerRadii.sheet
-    },
-    sheetLayer: { zIndex: 30, elevation: 30 },
-    sheetContent: { gap: 12, paddingHorizontal: 16, paddingTop: 9 },
-    handle: {
-      alignSelf: 'center',
-      width: 36,
-      height: 4,
-      borderRadius: readerRadii.pill,
-      backgroundColor: theme.lineStrong
-    },
-    composer: { flexShrink: 1, gap: 14, paddingTop: 4 },
-    emojiPicker: { flexShrink: 1, gap: 8 },
-    catalog: { maxHeight: 208 },
-    catalogChoice: { width: '16.666666%', minHeight: 48, borderRadius: readerRadii.control, padding: 4 },
-    error: ui.text(theme.danger, 14, 20),
-    footer: {
-      flexDirection: 'row',
-      flexWrap: 'wrap',
-      justifyContent: 'space-between',
-      alignItems: 'center',
-      gap: 8,
-      borderTopWidth: StyleSheet.hairlineWidth,
-      borderTopColor: theme.line,
-      paddingTop: 12
-    }
-  });
 }
 
 function EmojiImage({
@@ -232,7 +140,7 @@ function BoostBubble({
   onLayout: (event: LayoutChangeEvent) => void;
 }) {
   const context = useContext(Context);
-  const { styles, settings } = useReaderThemeStyles(createStyles);
+  const { styles, settings } = useReaderThemeStyles(createLinuxDoPostInteractionsStyles);
   const inlineEmoji = { size: Math.round(16 * settings.uiFontScale), inlineTextSize: styles.content.fontSize };
   const label = boost.content.map((part) => ('text' in part ? part.text : part.emoji)).join('');
   return (
@@ -317,7 +225,7 @@ export function LinuxDoBoosts({ post }: { post: Post }) {
   const context = useContext(Context);
   const listContext = useFlashListContext();
   const reduceMotion = useReducedMotion();
-  const { styles, theme, settings } = useReaderThemeStyles(createStyles);
+  const { styles, theme, settings } = useReaderThemeStyles(createLinuxDoPostInteractionsStyles);
   const boosts = post.siteExtension?.boosts;
   const postId = post.commentId;
   const [layout, setLayout] = useState<{
@@ -566,7 +474,7 @@ export function LinuxDoPostInteractionsProvider({
   onOpenUser: (user: UserReference) => void;
   children: ReactNode;
 }) {
-  const { styles, theme } = useReaderThemeStyles(createStyles);
+  const { styles, theme } = useReaderThemeStyles(createLinuxDoPostInteractionsStyles);
   const { width, height } = useWindowDimensions();
   const { top: safeTop, bottom: safeBottom } = useSafeAreaInsets();
   const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
@@ -858,10 +766,7 @@ export function LinuxDoPostInteractionsProvider({
                       }}
                     />
                     <Text
-                      style={[
-                        stats.length > 16 || stats.emojiCount > 5 ? styles.error : styles.muted,
-                        { fontVariant: ['tabular-nums'] }
-                      ]}
+                      style={[stats.length > 16 || stats.emojiCount > 5 ? styles.error : styles.muted, tabularNumbers]}
                     >
                       {stats.length}/16 · 表情 {stats.emojiCount}/5
                     </Text>

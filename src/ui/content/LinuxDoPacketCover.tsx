@@ -8,7 +8,7 @@ import {
   useRef,
   type Ref
 } from 'react';
-import { StyleSheet, Text, View, type ViewStyle } from 'react-native';
+import { Text, View, type ViewStyle } from 'react-native';
 import { WebView } from 'react-native-webview';
 import {
   MAX_PACKET_PNG_CHARACTERS,
@@ -17,6 +17,7 @@ import {
 } from '@/platform/media/linuxDoPacketDocument';
 import { LINUX_DO_PACKET_ORIGIN, linuxDoPacketActivityPath } from '@/domain/forum/linuxDoPacket';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { packetStyles as styles } from './styles';
 
 export const LinuxDoPacketViewer = createContext({ active: true, username: '', revision: 0, scope: '' });
 export const LinuxDoPacketRefreshes = createContext<ReadonlyMap<string, number>>(new Map());
@@ -141,5 +142,3 @@ export function LinuxDoPacketCover({
     </View>
   );
 }
-
-const styles = StyleSheet.create({ cover: { backgroundColor: 'transparent' } });

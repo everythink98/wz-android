@@ -1,7 +1,7 @@
 // @vitest-environment node
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, utimesSync } from 'node:fs';
+import { readFileSync, readdirSync, writeFileSync, utimesSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { tmpdir } from 'node:os';
+
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -11,6 +11,8 @@ import {
   relatedNativeTasks,
   verifyNativeTestReports
 } from '../../scripts/native-test-plan.mjs';
+import { temporaryDirectory } from './temporaryDirectory';
+import { expectIncludes } from '../unit/checks';
 
 const sdkBuildTools = [{ name: '35.0.0', isDirectory: () => true }];
 const hostInstrumentation = [
@@ -166,57 +168,73 @@ describe('Native behavior test selection', () => {
       ])
     );
   });
+  function taskCases(task: string, ...paths: string[]) {
+    return paths.map((file): [string, string] => [file, task]);
+  }
+
   it.each([
-    ['modules/forum-content-selection/android/src/main/renamed.kt', ':forum-content-selection:testDebugUnitTest'],
-    ['src/features/topic/selection/TopicSelectionSurface.tsx', ':forum-content-selection:testDebugUnitTest'],
-    ['scripts/run-forum-selection-native-tests.mjs', ':forum-content-selection:testDebugUnitTest'],
-    ['patches/react-native+0.88.1.patch', ':app:testReleaseUnitTest'],
-    ['patches/expo-document-picker+58.0.5.patch', ':app:testReleaseUnitTest'],
-    ['patches/expo-sharing+58.0.24.patch', ':app:testReleaseUnitTest'],
-    ['src/platform/network/request.ts', ':app:testReleaseUnitTest'],
+    ...taskCases(
+      ':forum-content-selection:testDebugUnitTest',
+      'modules/forum-content-selection/android/src/main/renamed.kt',
+      'src/features/topic/selection/TopicSelectionSurface.tsx',
+      'scripts/run-forum-selection-native-tests.mjs'
+    ),
+    ...taskCases(
+      ':app:testReleaseUnitTest',
+      'patches/react-native+0.88.1.patch',
+      'patches/expo-document-picker+58.0.5.patch',
+      'patches/expo-sharing+58.0.24.patch',
+      'src/platform/network/request.ts'
+    ),
     [
       'modules/forum-platform/android/src/main/java/com/wz/reader/svg/SvgRendererModule.kt',
       ':forum-platform:testDebugUnitTest'
     ],
     ['patches/react-native+0.88.1.patch', ':react-native:packages:react-native:ReactAndroid:testDebugUnitTest'],
     ['plugins/withForumPlatform.js', ':react-native:packages:react-native:ReactAndroid:testDebugUnitTest'],
-    ['plugins/withForumPlatform.js', ':forum-platform:testDebugUnitTest'],
-    ['src/platform/update/appUpdateDownload.ts', ':forum-platform:testDebugUnitTest'],
-    ['src/platform/android/forumSearchCustomTab.ts', ':forum-platform:testDebugUnitTest'],
-    ['src/platform/android/secureRandom.ts', ':forum-platform:testDebugUnitTest'],
-    ['src/platform/storage/readerFonts.ts', ':forum-platform:testDebugUnitTest'],
-    ['src/domain/reader/readerFonts.ts', ':forum-platform:testDebugUnitTest'],
-    ['src/platform/notifications/notificationSystem.ts', ':forum-platform:testDebugUnitTest'],
-    ['src/ui/media/PreviewRegionImage.tsx', ':forum-platform:testDebugUnitTest'],
-    ['src/features/topic/rendering/TerminalText.tsx', ':forum-platform:testDebugUnitTest'],
-    ['src/features/topic/components/TopicContentBlock.tsx', ':forum-platform:testDebugUnitTest'],
-    ['src/features/topic/rendering/TopicSplitDisclosure.tsx', ':forum-platform:testDebugUnitTest'],
-    ['src/features/account/components/CaptchaOnlyWebView.tsx', ':app:testReleaseUnitTest'],
-    ['src/features/account/components/CleanAuthSubmitWebView.tsx', ':app:testReleaseUnitTest'],
-    ['src/features/account/components/useWebViewDocumentMount.ts', ':app:testReleaseUnitTest'],
-    ['src/domain/network/scriptEncoding.ts', ':app:testReleaseUnitTest'],
-    ['src/ui/sheets/ComposerBottomSheet.tsx', ':app:testReleaseUnitTest'],
-    ['src/ui/sheets/FixedComposerPanel.tsx', ':app:testReleaseUnitTest'],
-    ['src/ui/controls/useAndroidModalKeyboard.ts', ':app:testReleaseUnitTest'],
-    ['src/ui/hooks/useKeyboardHandoff.ts', ':app:testReleaseUnitTest'],
-    ['src/ui/composer/ComposerKeyboardHost.tsx', ':app:testReleaseUnitTest'],
-    [
+    ...taskCases(
+      ':forum-platform:testDebugUnitTest',
+      'plugins/withForumPlatform.js',
+      'src/platform/update/appUpdateDownload.ts',
+      'src/platform/android/forumSearchCustomTab.ts',
+      'src/platform/android/secureRandom.ts',
+      'src/platform/storage/readerFonts.ts',
+      'src/domain/reader/readerFonts.ts',
+      'src/platform/notifications/notificationSystem.ts',
+      'src/ui/media/PreviewRegionImage.tsx',
+      'src/features/topic/rendering/TerminalText.tsx',
+      'src/features/topic/components/TopicContentBlock.tsx',
+      'src/features/topic/rendering/TopicSplitDisclosure.tsx'
+    ),
+    ...taskCases(
+      ':app:testReleaseUnitTest',
+      'src/features/account/components/CaptchaOnlyWebView.tsx',
+      'src/features/account/components/CleanAuthSubmitWebView.tsx',
+      'src/features/account/components/useWebViewDocumentMount.ts',
+      'src/domain/network/scriptEncoding.ts',
+      'src/ui/sheets/ComposerBottomSheet.tsx',
+      'src/ui/sheets/FixedComposerPanel.tsx',
+      'src/ui/controls/useAndroidModalKeyboard.ts',
+      'src/ui/hooks/useKeyboardHandoff.ts',
+      'src/ui/composer/ComposerKeyboardHost.tsx',
       'modules/forum-platform/android/src/main/java/com/wz/reader/composer/ComposerKeyboardHost.kt',
-      ':app:testReleaseUnitTest'
-    ],
-    ['src/ui/composer/StructuredReplyComposer.tsx', ':app:testReleaseUnitTest'],
-    ['src/ui/composer/composerDocumentLifecycle.ts', ':app:testReleaseUnitTest'],
-    ['src/ui/composer/useComposerHostActionBridge.ts', ':app:testReleaseUnitTest'],
+      'src/ui/composer/StructuredReplyComposer.tsx',
+      'src/ui/composer/composerDocumentLifecycle.ts',
+      'src/ui/composer/useComposerHostActionBridge.ts'
+    ),
     ['patches/expo-file-system+58.0.16.patch', ':expo-file-system:testDebugUnitTest'],
     ['src/platform/update/download.ts', ':expo-file-system:testDebugUnitTest'],
     ['patches/expo-image+58.0.19.patch', ':expo-image:testDebugUnitTest'],
     ['patches/expo-blur+58.0.6.patch', ':expo-blur:testDebugUnitTest'],
     ['patches/expo-image+58.0.19.patch', ':forum-platform:testDebugUnitTest'],
-    ['tests/native/ComposerKeyboardTest.kt', ':app:testReleaseUnitTest'],
-    ['tests/native/ComposerWebViewPrewarmTest.kt', ':app:testReleaseUnitTest'],
-    ['tests/native/CreditWebViewNavigationTest.kt', ':app:testReleaseUnitTest'],
-    ['tests/native/composer-keyboard.gradle', ':app:testReleaseUnitTest'],
-    ['patches/react-native-screens+4.30.1.patch', ':app:testReleaseUnitTest']
+    ...taskCases(
+      ':app:testReleaseUnitTest',
+      'tests/native/ComposerKeyboardTest.kt',
+      'tests/native/ComposerWebViewPrewarmTest.kt',
+      'tests/native/CreditWebViewNavigationTest.kt',
+      'tests/native/composer-keyboard.gradle',
+      'patches/react-native-screens+4.30.1.patch'
+    )
   ])('schedules the JVM task for %s including %s', (file, task) => {
     expect(relatedNativeTasks([file])).toContain(task);
   });
@@ -232,17 +250,13 @@ describe('Native behavior test selection', () => {
     '<testsuite name="Owner" tests="3" skipped="0" failures="1" errors="0"/>',
     '<testsuite name="Owner" tests="3" skipped="0" failures="0" errors="1"/>'
   ])('rejects a report that does not prove the requested owner: %s', (xml) => {
-    const root = mkdtempSync(join(tmpdir(), 'native-owner-'));
-    try {
-      const run = beginNativeTestReportRun(root);
-      writeFileSync(join(root, 'TEST.xml'), xml);
-      expect(() => verifyNativeTestReports(root, run, ['Owner'])).toThrow();
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
+    const root = temporaryDirectory('native-owner-');
+    const run = beginNativeTestReportRun(root);
+    writeFileSync(join(root, 'TEST.xml'), xml);
+    expect(() => verifyNativeTestReports(root, run, ['Owner'])).toThrow();
   });
   it('accepts fresh XML when the wall clock leads the filesystem and rejects missing, empty and stale reports', () => {
-    const root = mkdtempSync(join(tmpdir(), 'native-reports-'));
+    const root = temporaryDirectory('native-reports-');
     const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
     try {
       const run = beginNativeTestReportRun(root);
@@ -271,26 +285,21 @@ describe('Native behavior test selection', () => {
       expect(() => verifyNativeTestReports(root, run, ['Owner#missing'])).toThrow('Owner#missing');
     } finally {
       clock.mockRestore();
-      rmSync(root, { recursive: true, force: true });
     }
   });
   it.each([-400, 5000])('does not reuse an unchanged XML whose timestamp is offset by %i ms', (offset) => {
-    const root = mkdtempSync(join(tmpdir(), 'native-previous-run-'));
+    const root = temporaryDirectory('native-previous-run-');
     const xml = (method: string) => `<testsuite tests="1"><testcase classname="Owner" name="${method}"/></testsuite>`;
-    try {
-      const old = join(root, 'TEST-old.xml');
-      writeFileSync(old, xml('earlier'));
-      const stamp = new Date(Date.now() + offset);
-      utimesSync(old, stamp, stamp);
-      const started = beginNativeTestReportRun(root);
-      writeFileSync(join(root, 'TEST-new.xml'), xml('current'));
-      expect(() =>
-        verifyNativeTestReports(root, started, ['Owner#earlier', 'Owner#current'], { exactCases: true })
-      ).toThrow('Owner#earlier');
-      expect(verifyNativeTestReports(root, started, ['Owner#current'], { exactCases: true })).toBe(1);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
+    const old = join(root, 'TEST-old.xml');
+    writeFileSync(old, xml('earlier'));
+    const stamp = new Date(Date.now() + offset);
+    utimesSync(old, stamp, stamp);
+    const started = beginNativeTestReportRun(root);
+    writeFileSync(join(root, 'TEST-new.xml'), xml('current'));
+    expect(() =>
+      verifyNativeTestReports(root, started, ['Owner#earlier', 'Owner#current'], { exactCases: true })
+    ).toThrow('Owner#earlier');
+    expect(verifyNativeTestReports(root, started, ['Owner#current'], { exactCases: true })).toBe(1);
   });
 });
 
@@ -314,10 +323,9 @@ describe('image instrumentation runner mode isolation', () => {
     ['--hardware-pressure', ['NetworkImageHardwarePressureInstrumentedTest'], 300_000],
     ['--topic-share', [topicShareOwners.join(',')], 300_000],
     ['--svg-only', ['SvgRendererInstrumentedTest'], 180_000],
-    ['--svg-only', ['SvgRendererInstrumentedTest'], 180_000, 'summary-only'],
-    ['--svg-only', ['SvgRendererInstrumentedTest'], 180_000, 'wrong-sdk'],
-    ['--svg-only', ['SvgRendererInstrumentedTest'], 180_000, 'assumption'],
-    ['--svg-only', ['SvgRendererInstrumentedTest'], 180_000, 'partial-identity'],
+    ...['summary-only', 'wrong-sdk', 'assumption', 'partial-identity'].map(
+      (failure): [string, string[], number, string] => ['--svg-only', ['SvgRendererInstrumentedTest'], 180_000, failure]
+    ),
     ['--hardware-pressure', ['NetworkImageHardwarePressureInstrumentedTest'], 300_000, 'wrong-owner'],
     [
       '--platform-export-ui',
@@ -433,11 +441,14 @@ describe('image instrumentation runner mode isolation', () => {
         if (!initWrite) throw new Error('Expected generated instrumentation init script');
         const [initFile, init] = initWrite;
         if (registry) {
-          expect(init).toContain('tests/native/reanimated-settlement/registry-proof.cmake');
-          expect(init).toContain('CMAKE_PROJECT_Reanimated_INCLUDE=');
-          expect(init).toContain("p.dependencies.add('implementation', 'com.facebook.react:hermes-android')");
-          expect(init).toContain("getByName('release').java.srcDir(new File(registry, 'java'))");
-          expect(init).toContain("getByName('androidTest').java.srcDir(new File(registry, 'androidTest'))");
+          expectIncludes(
+            init,
+            'tests/native/reanimated-settlement/registry-proof.cmake',
+            'CMAKE_PROJECT_Reanimated_INCLUDE=',
+            "p.dependencies.add('implementation', 'com.facebook.react:hermes-android')",
+            "getByName('release').java.srcDir(new File(registry, 'java'))",
+            "getByName('androidTest').java.srcDir(new File(registry, 'androidTest'))"
+          );
           expect(init).not.toMatch(/entryFile|manifest\.srcFile|res\.srcDir/);
           expect(
             exec.mock.calls.some(([, args]) =>

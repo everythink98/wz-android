@@ -1,7 +1,7 @@
 import { Activity, useEffect } from 'react';
 import { createRoot } from 'test-renderer';
 import { Pressable, Text, View } from 'react-native';
-import { act, fireEvent, render } from '../render';
+import { pressLabels, act, fireEvent, render } from '../render';
 import {
   type TopicBodyMediaAggregate,
   TopicBodyMediaCoordinatorProvider,
@@ -14,17 +14,10 @@ import {
   publishReadNetworkRuntimeRotation
 } from '@/platform/network/readNetworkRuntime';
 
-jest.mock('expo-video', () => ({ createVideoPlayer: jest.fn() }));
-
 const VIEWPORT_ROW_KEYS = ['row-1'];
 
 type MediaKind = Parameters<typeof useTopicBodyMediaLease>[0]['kind'];
 type MediaLease = ReturnType<typeof useTopicBodyMediaLease>;
-
-function attachmentKeyFor(lease: MediaLease) {
-  const attachmentKey = (lease as MediaLease & { attachmentKey?: unknown }).attachmentKey;
-  return typeof attachmentKey === 'string' ? attachmentKey : `missing:${lease.attemptId}`;
-}
 
 function MediaProbe({
   automaticRetry = true,
@@ -51,7 +44,7 @@ function MediaProbe({
         {lease.admitted ? 'admitted' : lease.failure ? `failed:${lease.failure}` : 'idle'}
       </Text>
       <Text testID={`attempt-${probeKey}`}>{lease.attemptId}</Text>
-      <Text testID={`attachment-${probeKey}`}>{attachmentKeyFor(lease)}</Text>
+      <Text testID={`attachment-${probeKey}`}>{lease.attachmentKey}</Text>
       <Pressable accessibilityLabel={`display-${probeKey}`} onPress={() => lease.settle('displayed')} />
       <Pressable accessibilityLabel={`error-${probeKey}`} onPress={() => lease.settle('error')} />
       <Pressable accessibilityLabel={`progress-${probeKey}`} onPress={() => lease.progress(1)} />
@@ -80,34 +73,11 @@ function FirstRowMarkerProbe() {
 }
 
 function CoordinatorHarness({
-  active = true,
   children,
-  diagnosticSession,
-  onDiagnosticFinish,
-  paused = false,
-  viewportRowKeys = VIEWPORT_ROW_KEYS
-}: {
-  active?: boolean;
-  children: React.ReactNode;
-  diagnosticSession?: {
-    networkMediaCount: number;
-    plannedRowCount: number;
-    responseReadyAt?: number;
-    source: 'nodeseek';
-    topicRef: string;
-  };
-  onDiagnosticFinish?: (aggregate: TopicBodyMediaAggregate) => void | Promise<void>;
-  paused?: boolean;
-  viewportRowKeys?: readonly string[];
-}) {
+  ...props
+}: Partial<React.ComponentProps<typeof TopicBodyMediaCoordinatorProvider>>) {
   return (
-    <TopicBodyMediaCoordinatorProvider
-      active={active}
-      diagnosticSession={diagnosticSession}
-      onDiagnosticFinish={onDiagnosticFinish}
-      paused={paused}
-      viewportRowKeys={viewportRowKeys}
-    >
+    <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={VIEWPORT_ROW_KEYS} {...props}>
       <TopicBodyMediaRowBoundary rowKey="row-1">{children}</TopicBodyMediaRowBoundary>
     </TopicBodyMediaCoordinatorProvider>
   );
@@ -121,15 +91,30 @@ function singleProbe(id: string) {
   );
 }
 
-function probeSession(topicRef: string) {
-  return { networkMediaCount: 1, plannedRowCount: 1, source: 'nodeseek' as const, topicRef };
+function probeSession(topicRef: string, plannedRowCount = 1, networkMediaCount = 1) {
+  return { networkMediaCount, plannedRowCount, source: 'nodeseek' as const, topicRef };
 }
 
-function imageProbes(length: number) {
-  return Array.from({ length }, (_, index) => <MediaProbe id={`image-${index}`} key={index} />);
+function imageProbes(length: number, prefix = 'image', kind: MediaKind = 'base') {
+  return Array.from({ length }, (_, index) => <MediaProbe id={`${prefix}-${index}`} key={index} kind={kind} />);
+}
+
+function twoRows(imageCount: number, viewportRowKeys: readonly string[], visibleRowKeys = viewportRowKeys) {
+  return (
+    <CoordinatorHarness viewportRowKeys={viewportRowKeys} visibleRowKeys={visibleRowKeys}>
+      {imageProbes(imageCount)}
+      <TopicBodyMediaRowBoundary rowKey="incoming-row">
+        <MediaProbe id="incoming" />
+      </TopicBodyMediaRowBoundary>
+    </CoordinatorHarness>
+  );
 }
 
 describe('TopicBodyMediaCoordinator', () => {
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
   it('admits distinct requests beyond duplicate instances and retains them while paused', async () => {
     jest.useFakeTimers();
     const leases: MediaLease[] = [];
@@ -149,26 +134,22 @@ describe('TopicBodyMediaCoordinator', () => {
         ))}
       </CoordinatorHarness>
     );
-    try {
-      const view = await render(tree(false));
-      expect(leases.flatMap((lease, index) => (lease.admitted ? [index] : []))).toEqual([0, 8, 9, 10]);
-      const attempts = leases.map((lease) => lease.attemptId);
-      await view.rerender(tree(false));
-      expect(leases.map((lease) => lease.attemptId)).toEqual(attempts);
-      await view.rerender(tree(true, ['row-1', 'row-0', 'row-2']));
-      expect(leases.flatMap((lease, index) => (lease.admitted ? [index] : []))).toEqual([0, 8, 9, 10]);
-      await act(() => jest.advanceTimersByTime(20_000));
-      await act(() => {
-        for (const lease of leases) if (lease.admitted) lease.progress(1);
-      });
-      await act(() => jest.advanceTimersByTime(20_000));
-      expect(leases.every((lease) => lease.failure === null)).toBe(true);
-      expect(leases[11].admitted).toBe(false);
-      expect(leases.map((lease) => lease.attemptId)).toEqual(attempts);
-      await view.unmount();
-    } finally {
-      jest.useRealTimers();
-    }
+    const view = await render(tree(false));
+    expect(leases.flatMap((lease, index) => (lease.admitted ? [index] : []))).toEqual([0, 8, 9, 10]);
+    const attempts = leases.map((lease) => lease.attemptId);
+    await view.rerender(tree(false));
+    expect(leases.map((lease) => lease.attemptId)).toEqual(attempts);
+    await view.rerender(tree(true, ['row-1', 'row-0', 'row-2']));
+    expect(leases.flatMap((lease, index) => (lease.admitted ? [index] : []))).toEqual([0, 8, 9, 10]);
+    await act(() => jest.advanceTimersByTime(20_000));
+    await act(() => {
+      for (const lease of leases) if (lease.admitted) lease.progress(1);
+    });
+    await act(() => jest.advanceTimersByTime(20_000));
+    expect(leases.every((lease) => lease.failure === null)).toBe(true);
+    expect(leases[11].admitted).toBe(false);
+    expect(leases.map((lease) => lease.attemptId)).toEqual(attempts);
+    await view.unmount();
   });
 
   it('drops a displayed permit when effects reconnect without changing the registration descriptor', async () => {
@@ -213,40 +194,36 @@ describe('TopicBodyMediaCoordinator', () => {
     'rejects old %s callbacks after the same media registers again',
     async (event) => {
       jest.useFakeTimers();
-      try {
-        let latestLease: MediaLease | undefined;
-        const tree = (enabled: boolean) => (
-          <CoordinatorHarness>
-            <MediaProbe
-              automaticRetry={false}
-              enabled={enabled}
-              id="generation"
-              onLease={(lease) => (latestLease = lease)}
-            />
-          </CoordinatorHarness>
-        );
-        const view = await render(tree(true));
-        const oldLease = latestLease!;
-        await view.rerender(tree(false));
-        await view.rerender(tree(true));
-        const currentLease = latestLease!;
-        expect(attachmentKeyFor(currentLease)).toBe(attachmentKeyFor(oldLease));
-        await act(() => jest.advanceTimersByTime(15_000));
-        await act(() => {
-          if (event === 'progress') oldLease.progress(1);
-          else if (event !== 'retry') oldLease.settle(event);
-        });
-        expect(latestLease!.failure).toBeNull();
-        await act(() => jest.advanceTimersByTime(15_000));
-        expect(latestLease!.failure).toBe('timeout');
-        await act(() => oldLease.retry());
-        expect(latestLease!.failure).toBe('timeout');
-        await act(() => latestLease!.retry());
-        expect(latestLease!.admitted).toBe(true);
-        await view.unmount();
-      } finally {
-        jest.useRealTimers();
-      }
+      let latestLease: MediaLease | undefined;
+      const tree = (enabled: boolean) => (
+        <CoordinatorHarness>
+          <MediaProbe
+            automaticRetry={false}
+            enabled={enabled}
+            id="generation"
+            onLease={(lease) => (latestLease = lease)}
+          />
+        </CoordinatorHarness>
+      );
+      const view = await render(tree(true));
+      const oldLease = latestLease!;
+      await view.rerender(tree(false));
+      await view.rerender(tree(true));
+      const currentLease = latestLease!;
+      expect(currentLease.attachmentKey).toBe(oldLease.attachmentKey);
+      await act(() => jest.advanceTimersByTime(15_000));
+      await act(() => {
+        if (event === 'progress') oldLease.progress(1);
+        else if (event !== 'retry') oldLease.settle(event);
+      });
+      expect(latestLease!.failure).toBeNull();
+      await act(() => jest.advanceTimersByTime(15_000));
+      expect(latestLease!.failure).toBe('timeout');
+      await act(() => oldLease.retry());
+      expect(latestLease!.failure).toBe('timeout');
+      await act(() => latestLease!.retry());
+      expect(latestLease!.admitted).toBe(true);
+      await view.unmount();
     }
   );
 
@@ -272,93 +249,82 @@ describe('TopicBodyMediaCoordinator', () => {
   it('keeps 2000 descriptors within four runs and one timer', async () => {
     jest.useFakeTimers();
     const leases: MediaLease[] = [];
-    try {
-      const descriptors = (
-        <>
-          {Array.from({ length: 2_000 }, (_, index) =>
-            index < 4 ? (
-              <MediaProbe
-                key={index}
-                automaticRetry={false}
-                id={`image-${index}`}
-                onLease={(lease) => (leases[index] = lease)}
-              />
-            ) : (
-              <PassiveMediaProbe id={`image-${index}`} key={index} />
-            )
-          )}
-        </>
-      );
-      const view = await render(<CoordinatorHarness paused>{descriptors}</CoordinatorHarness>);
-      jest.advanceTimersByTime(0);
-      const pausedTimers = jest.getTimerCount();
+    const descriptors = (
+      <>
+        {Array.from({ length: 2_000 }, (_, index) =>
+          index < 4 ? (
+            <MediaProbe
+              key={index}
+              automaticRetry={false}
+              id={`image-${index}`}
+              onLease={(lease) => (leases[index] = lease)}
+            />
+          ) : (
+            <PassiveMediaProbe id={`image-${index}`} key={index} />
+          )
+        )}
+      </>
+    );
+    const view = await render(<CoordinatorHarness paused>{descriptors}</CoordinatorHarness>);
+    jest.advanceTimersByTime(0);
+    const pausedTimers = jest.getTimerCount();
 
-      await view.rerender(<CoordinatorHarness>{descriptors}</CoordinatorHarness>);
-      jest.advanceTimersByTime(0);
+    await view.rerender(<CoordinatorHarness>{descriptors}</CoordinatorHarness>);
+    jest.advanceTimersByTime(0);
 
-      expect(view.getAllByText('admitted')).toHaveLength(4);
-      expect(view.getAllByText('idle')).toHaveLength(1_996);
-      expect(jest.getTimerCount()).toBe(pausedTimers + 1);
+    expect(view.getAllByText('admitted')).toHaveLength(4);
+    expect(view.getAllByText('idle')).toHaveLength(1_996);
+    expect(jest.getTimerCount()).toBe(pausedTimers + 1);
 
-      const firstDeadline = Date.now() + 30_000;
-      for (const lease of leases) lease.progress(1);
-      for (let value = 2; value < 103; value += 1) {
-        jest.advanceTimersByTime(1);
-        leases[3].progress(value);
-      }
-      const extendedDeadline = Date.now() + 30_000;
-      expect(jest.getTimerCount()).toBe(pausedTimers + 1);
-
-      await act(() => jest.advanceTimersByTime(firstDeadline - Date.now() - 1));
-      expect(view.queryByText('failed:timeout')).toBeNull();
-      await act(() => jest.advanceTimersByTime(1));
-      expect(view.getAllByText('failed:timeout')).toHaveLength(3);
-      expect(view.getByTestId('media-image-3').props.children).toBe('admitted');
-      await act(() => jest.advanceTimersByTime(extendedDeadline - Date.now()));
-      expect(view.getByTestId('media-image-3').props.children).toBe('failed:timeout');
-
-      await view.unmount();
-    } finally {
-      jest.useRealTimers();
+    const firstDeadline = Date.now() + 30_000;
+    for (const lease of leases) lease.progress(1);
+    for (let value = 2; value < 103; value += 1) {
+      jest.advanceTimersByTime(1);
+      leases[3].progress(value);
     }
+    const extendedDeadline = Date.now() + 30_000;
+    expect(jest.getTimerCount()).toBe(pausedTimers + 1);
+
+    await act(() => jest.advanceTimersByTime(firstDeadline - Date.now() - 1));
+    expect(view.queryByText('failed:timeout')).toBeNull();
+    await act(() => jest.advanceTimersByTime(1));
+    expect(view.getAllByText('failed:timeout')).toHaveLength(3);
+    expect(view.getByTestId('media-image-3').props.children).toBe('admitted');
+    await act(() => jest.advanceTimersByTime(extendedDeadline - Date.now()));
+    expect(view.getByTestId('media-image-3').props.children).toBe('failed:timeout');
+
+    await view.unmount();
   });
 
-  it('changes the first permit attempt without replacing the attachment identity', async () => {
-    const probe = <MediaProbe id="first-permit-attachment" />;
-    const view = await render(<CoordinatorHarness paused>{probe}</CoordinatorHarness>);
-    const waitingAttempt = view.getByTestId('attempt-first-permit-attachment').props.children;
-    const waitingAttachment = view.getByTestId('attachment-first-permit-attachment').props.children;
+  it.each(['first', 'resumed'])(
+    'changes the %s permit attempt without replacing the attachment identity',
+    async (phase) => {
+      const probe = <MediaProbe id="permit" />;
+      const view = await render(<CoordinatorHarness paused={phase === 'first'}>{probe}</CoordinatorHarness>);
+      const firstAttempt = view.getByTestId('attempt-permit').props.children;
+      const firstAttachment = view.getByTestId('attachment-permit').props.children;
+      expect(typeof firstAttachment).toBe('string');
 
-    await view.rerender(<CoordinatorHarness>{probe}</CoordinatorHarness>);
-
-    expect(view.getByTestId('attempt-first-permit-attachment').props.children).not.toBe(waitingAttempt);
-    expect(view.getByTestId('attachment-first-permit-attachment').props.children).toBe(waitingAttachment);
-  });
-
-  it('changes a resumed permit attempt without replacing the attachment identity', async () => {
-    const probe = <MediaProbe id="resumed-attachment" />;
-    const view = await render(<CoordinatorHarness>{probe}</CoordinatorHarness>);
-    const firstAttempt = view.getByTestId('attempt-resumed-attachment').props.children;
-    const firstAttachment = view.getByTestId('attachment-resumed-attachment').props.children;
-
-    await view.rerender(<CoordinatorHarness viewportRowKeys={[]}>{probe}</CoordinatorHarness>);
-    expect(view.getByTestId('attachment-resumed-attachment').props.children).toBe(firstAttachment);
-
-    await view.rerender(<CoordinatorHarness>{probe}</CoordinatorHarness>);
-    expect(view.getByTestId('attempt-resumed-attachment').props.children).not.toBe(firstAttempt);
-    expect(view.getByTestId('attachment-resumed-attachment').props.children).toBe(firstAttachment);
-  });
+      if (phase === 'resumed') {
+        await view.rerender(<CoordinatorHarness viewportRowKeys={[]}>{probe}</CoordinatorHarness>);
+        expect(view.getByTestId('attachment-permit').props.children).toBe(firstAttachment);
+      }
+      await view.rerender(<CoordinatorHarness>{probe}</CoordinatorHarness>);
+      expect(view.getByTestId('attempt-permit').props.children).not.toBe(firstAttempt);
+      expect(view.getByTestId('attachment-permit').props.children).toBe(firstAttachment);
+    }
+  );
 
   it('rotates once after error and rejects old callbacks', async () => {
     let latestLease: MediaLease | undefined;
     const probe = <MediaProbe id="error-attachment" onLease={(lease) => (latestLease = lease)} />;
     const view = await render(<CoordinatorHarness>{probe}</CoordinatorHarness>);
     const firstLease = latestLease!;
-    const firstAttachment = attachmentKeyFor(firstLease);
+    const firstAttachment = firstLease.attachmentKey;
 
     await act(() => firstLease.settle('error'));
     const retryLease = latestLease!;
-    const retryAttachment = attachmentKeyFor(retryLease);
+    const retryAttachment = retryLease.attachmentKey;
     expect(retryLease.attemptId).not.toBe(firstLease.attemptId);
     expect(retryAttachment).not.toBe(firstAttachment);
 
@@ -373,27 +339,23 @@ describe('TopicBodyMediaCoordinator', () => {
 
   it('rotates the attachment once for timeout and once for the later explicit retry', async () => {
     jest.useFakeTimers();
-    try {
-      const view = await render(singleProbe('timeout-attachment'));
-      const firstAttachment = view.getByTestId('attachment-timeout-attachment').props.children;
+    const view = await render(singleProbe('timeout-attachment'));
+    const firstAttachment = view.getByTestId('attachment-timeout-attachment').props.children;
 
-      await act(() => jest.advanceTimersByTime(30_000));
-      const automaticRetryAttachment = view.getByTestId('attachment-timeout-attachment').props.children;
-      expect(automaticRetryAttachment).not.toBe(firstAttachment);
+    await act(() => jest.advanceTimersByTime(30_000));
+    const automaticRetryAttachment = view.getByTestId('attachment-timeout-attachment').props.children;
+    expect(automaticRetryAttachment).not.toBe(firstAttachment);
 
-      await act(() => jest.advanceTimersByTime(30_000));
-      expect(view.getByTestId('media-timeout-attachment').props.children).toBe('failed:timeout');
-      expect(view.getByTestId('attachment-timeout-attachment').props.children).toBe(automaticRetryAttachment);
+    await act(() => jest.advanceTimersByTime(30_000));
+    expect(view.getByTestId('media-timeout-attachment').props.children).toBe('failed:timeout');
+    expect(view.getByTestId('attachment-timeout-attachment').props.children).toBe(automaticRetryAttachment);
 
-      await fireEvent.press(view.getByLabelText('retry-timeout-attachment'));
-      const explicitRetryAttachment = view.getByTestId('attachment-timeout-attachment').props.children;
-      expect(explicitRetryAttachment).not.toBe(automaticRetryAttachment);
-      await view.rerender(singleProbe('timeout-attachment'));
-      expect(view.getByTestId('attachment-timeout-attachment').props.children).toBe(explicitRetryAttachment);
-      await view.unmount();
-    } finally {
-      jest.useRealTimers();
-    }
+    await fireEvent.press(view.getByLabelText('retry-timeout-attachment'));
+    const explicitRetryAttachment = view.getByTestId('attachment-timeout-attachment').props.children;
+    expect(explicitRetryAttachment).not.toBe(automaticRetryAttachment);
+    await view.rerender(singleProbe('timeout-attachment'));
+    expect(view.getByTestId('attachment-timeout-attachment').props.children).toBe(explicitRetryAttachment);
+    await view.unmount();
   });
 
   it('rotates a running attachment once for one runtime generation', async () => {
@@ -432,39 +394,51 @@ describe('TopicBodyMediaCoordinator', () => {
     expect(view.getAllByText('idle')).toHaveLength(4);
   });
 
-  it.each([false, true])('fills released slots in order and skips a busy identity (pause %s)', async (pause) => {
-    const tree = (paused = false) => (
-      <CoordinatorHarness paused={paused}>
-        {imageProbes(6)}
-        <MediaProbe id="image-2" probeKey="duplicate" />
-        <MediaProbe id="tail" />
-        <MediaProbe id="last" />
-      </CoordinatorHarness>
-    );
-    const view = await render(tree());
-    const status = (key: string) => view.getByTestId(`media-${key}`).props.children;
+  it.each(['steady', 'pause', 'second row'])(
+    'fills released slots in order and skips a busy identity (%s)',
+    async (scenario) => {
+      const pause = scenario === 'pause';
+      const rows = scenario === 'second row' ? ['row-1', 'row-2'] : VIEWPORT_ROW_KEYS;
+      const onDisplayedRowsChange = jest.fn();
+      const tree = (paused = false) => (
+        <CoordinatorHarness paused={paused} viewportRowKeys={rows} onDisplayedRowsChange={onDisplayedRowsChange}>
+          {imageProbes(6)}
+          <TopicBodyMediaRowBoundary rowKey={rows.at(-1)!}>
+            <MediaProbe id="image-2" probeKey="duplicate" />
+            <MediaProbe id="tail" />
+            <MediaProbe id="last" />
+          </TopicBodyMediaRowBoundary>
+        </CoordinatorHarness>
+      );
+      const view = await render(tree());
+      const status = (key: string) => view.getByTestId(`media-${key}`).props.children;
 
-    expect(status('image-4')).toBe('idle');
-    await fireEvent.press(view.getByLabelText('display-image-0'));
-    expect(status('image-4')).toBe('admitted');
-    expect(status('image-0')).toBe('admitted');
-    expect(status('image-5')).toBe('idle');
+      expect(status('image-4')).toBe('idle');
+      await fireEvent.press(view.getByLabelText('display-image-0'));
+      expect(status('image-4')).toBe('admitted');
+      expect(status('image-0')).toBe('admitted');
+      expect(status('image-5')).toBe('idle');
 
-    await fireEvent.press(view.getByLabelText('display-image-4'));
-    expect(status('image-5')).toBe('admitted');
-    expect(status('tail')).toBe('idle');
-    if (pause) await view.rerender(tree(true));
-    await fireEvent.press(view.getByLabelText('display-image-3'));
-    if (pause) {
+      await fireEvent.press(view.getByLabelText('display-image-4'));
+      expect(status('image-5')).toBe('admitted');
       expect(status('tail')).toBe('idle');
-      await view.rerender(tree());
+      if (pause) await view.rerender(tree(true));
+      await fireEvent.press(view.getByLabelText('display-image-3'));
+      if (pause) {
+        expect(status('tail')).toBe('idle');
+        await view.rerender(tree());
+      }
+      expect(status('duplicate')).toBe('idle');
+      expect(status('tail')).toBe('admitted');
+      await fireEvent.press(view.getByLabelText('display-image-2'));
+      expect(status('duplicate')).toBe('admitted');
+      expect(status('last')).toBe('idle');
+      expect(onDisplayedRowsChange).toHaveBeenLastCalledWith(new Set(['row-1']));
+      await fireEvent.press(view.getByLabelText('display-tail'));
+      expect(status('last')).toBe('admitted');
+      expect(onDisplayedRowsChange).toHaveBeenLastCalledWith(new Set(rows));
     }
-    expect(status('duplicate')).toBe('idle');
-    expect(status('tail')).toBe('admitted');
-    await fireEvent.press(view.getByLabelText('display-image-2'));
-    expect(status('duplicate')).toBe('admitted');
-    expect(status('last')).toBe('idle');
-  });
+  );
 
   it('automatically retries one failed attempt without exceeding the running budget', async () => {
     const view = await render(<CoordinatorHarness>{imageProbes(5)}</CoordinatorHarness>);
@@ -481,76 +455,46 @@ describe('TopicBodyMediaCoordinator', () => {
     expect(view.getByTestId('media-image-4').props.children).toBe('admitted');
   });
 
-  it('leaves opted-out media failed until one explicit retry and releases its permit', async () => {
-    const view = await render(
-      <CoordinatorHarness>
-        <MediaProbe automaticRetry={false} id="native-video" kind="video" />
-        {Array.from({ length: 4 }, (_, index) => (
-          <MediaProbe id={`queued-${index}`} key={index} />
-        ))}
-      </CoordinatorHarness>
-    );
-    const firstAttempt = view.getByTestId('attempt-native-video').props.children;
+  it.each(['error', 'timeout'])(
+    'leaves opted-out media failed after %s until one explicit retry and releases its permit',
+    async (failure) => {
+      if (failure === 'timeout') jest.useFakeTimers();
+      const view = await render(
+        <CoordinatorHarness>
+          <MediaProbe automaticRetry={false} id="native-video" kind="video" />
+          {imageProbes(4, 'queued')}
+        </CoordinatorHarness>
+      );
+      const firstAttempt = view.getByTestId('attempt-native-video').props.children;
 
-    await fireEvent.press(view.getByLabelText('error-native-video'));
+      if (failure === 'timeout') await act(() => jest.advanceTimersByTime(30_000));
+      else await fireEvent.press(view.getByLabelText('error-native-video'));
 
-    expect(view.getByTestId('media-native-video').props.children).toBe('failed:error');
-    expect(view.getByTestId('attempt-native-video').props.children).toBe(firstAttempt);
-    expect(view.getByTestId('media-queued-3').props.children).toBe('admitted');
+      expect(view.getByTestId('media-native-video').props.children).toBe(`failed:${failure}`);
+      expect(view.getByTestId('attempt-native-video').props.children).toBe(firstAttempt);
+      expect(view.getByTestId('media-queued-3').props.children).toBe('admitted');
 
-    await fireEvent.press(view.getByLabelText('display-queued-0'));
-    await fireEvent.press(view.getByLabelText('retry-native-video'));
-    expect(view.getByTestId('media-native-video').props.children).toBe('admitted');
-    expect(view.getByTestId('attempt-native-video').props.children).not.toBe(firstAttempt);
-  });
+      await pressLabels(view, 'display-queued-0', 'retry-native-video');
+      expect(view.getByTestId('media-native-video').props.children).toBe('admitted');
+      expect(view.getByTestId('attempt-native-video').props.children).not.toBe(firstAttempt);
+      await view.unmount();
+    }
+  );
 
   it('expires stalled media after elapsed time when the wall clock moves back', async () => {
     jest.useFakeTimers();
-    try {
-      const view = await render(
-        <CoordinatorHarness>
-          <MediaProbe automaticRetry={false} id="clock-shift" kind="video" />
-        </CoordinatorHarness>
-      );
-      await act(() => jest.advanceTimersByTime(10_000));
-      jest.setSystemTime(Date.now() - 3_600_000);
-      await act(() => jest.advanceTimersByTime(19_999));
-      expect(view.getByTestId('media-clock-shift').props.children).toBe('admitted');
-      await act(() => jest.advanceTimersByTime(1));
-      expect(view.getByTestId('media-clock-shift').props.children).toBe('failed:timeout');
-      await view.unmount();
-    } finally {
-      jest.useRealTimers();
-    }
-  });
-
-  it('leaves opted-out media timed out until one explicit retry and releases its permit', async () => {
-    jest.useFakeTimers();
-    try {
-      const view = await render(
-        <CoordinatorHarness>
-          <MediaProbe automaticRetry={false} id="native-video-timeout" kind="video" />
-          {Array.from({ length: 4 }, (_, index) => (
-            <MediaProbe id={`timeout-queued-${index}`} key={index} />
-          ))}
-        </CoordinatorHarness>
-      );
-      const firstAttempt = view.getByTestId('attempt-native-video-timeout').props.children;
-
-      await act(() => jest.advanceTimersByTime(30_000));
-
-      expect(view.getByTestId('media-native-video-timeout').props.children).toBe('failed:timeout');
-      expect(view.getByTestId('attempt-native-video-timeout').props.children).toBe(firstAttempt);
-      expect(view.getByTestId('media-timeout-queued-3').props.children).toBe('admitted');
-
-      await fireEvent.press(view.getByLabelText('display-timeout-queued-0'));
-      await fireEvent.press(view.getByLabelText('retry-native-video-timeout'));
-      expect(view.getByTestId('media-native-video-timeout').props.children).toBe('admitted');
-      expect(view.getByTestId('attempt-native-video-timeout').props.children).not.toBe(firstAttempt);
-      await view.unmount();
-    } finally {
-      jest.useRealTimers();
-    }
+    const view = await render(
+      <CoordinatorHarness>
+        <MediaProbe automaticRetry={false} id="clock-shift" kind="video" />
+      </CoordinatorHarness>
+    );
+    await act(() => jest.advanceTimersByTime(10_000));
+    jest.setSystemTime(Date.now() - 3_600_000);
+    await act(() => jest.advanceTimersByTime(19_999));
+    expect(view.getByTestId('media-clock-shift').props.children).toBe('admitted');
+    await act(() => jest.advanceTimersByTime(1));
+    expect(view.getByTestId('media-clock-shift').props.children).toBe('failed:timeout');
+    await view.unmount();
   });
 
   it('restarts a running attempt when its source publishes a newer runtime generation', async () => {
@@ -579,12 +523,7 @@ describe('TopicBodyMediaCoordinator', () => {
     const view = await render(
       <TopicBodyMediaCoordinatorProvider
         active
-        diagnosticSession={{
-          networkMediaCount: 4,
-          plannedRowCount: 2,
-          source: 'nodeseek',
-          topicRef: 'topic-runtime-terminal-state'
-        }}
+        diagnosticSession={probeSession('topic-runtime-terminal-state', 2, 4)}
         paused={false}
         viewportRowKeys={['active-row']}
       >
@@ -598,33 +537,23 @@ describe('TopicBodyMediaCoordinator', () => {
         </TopicBodyMediaRowBoundary>
       </TopicBodyMediaCoordinatorProvider>
     );
-    await fireEvent.press(view.getByLabelText('display-already-displayed'));
-    await fireEvent.press(view.getByLabelText('error-retry-exhausted'));
-    await fireEvent.press(view.getByLabelText('error-retry-exhausted'));
-    const attempts = Object.fromEntries(
-      ['still-running', 'already-displayed', 'retry-exhausted', 'still-waiting'].map((id) => [
-        id,
-        view.getByTestId(`attempt-${id}`).props.children
-      ])
-    );
-    const attachments = Object.fromEntries(
-      ['still-running', 'already-displayed', 'retry-exhausted', 'still-waiting'].map((id) => [
-        id,
-        view.getByTestId(`attachment-${id}`).props.children
-      ])
-    );
+    await pressLabels(view, 'display-already-displayed', 'error-retry-exhausted', 'error-retry-exhausted');
+
+    const preserved = ['already-displayed', 'retry-exhausted', 'still-waiting'];
+    const snapshot = (id: string) => ({
+      attempt: view.getByTestId(`attempt-${id}`).props.children,
+      attachment: view.getByTestId(`attachment-${id}`).props.children
+    });
+    const running = snapshot('still-running');
+    const unchanged = preserved.map(snapshot);
     const before = getReadNetworkRuntimeSnapshot();
 
     await act(() => publishReadNetworkRuntimeRotation(before.generation + 1, 'nodeseek'));
 
-    expect(view.getByTestId('attempt-still-running').props.children).not.toBe(attempts['still-running']);
-    expect(view.getByTestId('attempt-already-displayed').props.children).toBe(attempts['already-displayed']);
-    expect(view.getByTestId('attempt-retry-exhausted').props.children).toBe(attempts['retry-exhausted']);
-    expect(view.getByTestId('attempt-still-waiting').props.children).toBe(attempts['still-waiting']);
-    expect(view.getByTestId('attachment-still-running').props.children).not.toBe(attachments['still-running']);
-    expect(view.getByTestId('attachment-already-displayed').props.children).toBe(attachments['already-displayed']);
-    expect(view.getByTestId('attachment-retry-exhausted').props.children).toBe(attachments['retry-exhausted']);
-    expect(view.getByTestId('attachment-still-waiting').props.children).toBe(attachments['still-waiting']);
+    const restarted = snapshot('still-running');
+    expect(restarted.attempt).not.toBe(running.attempt);
+    expect(restarted.attachment).not.toBe(running.attachment);
+    preserved.forEach((id, index) => expect(snapshot(id)).toStrictEqual(unchanged[index]));
     expect(view.getByTestId('media-retry-exhausted').props.children).toBe('failed:error');
     expect(view.getByTestId('media-still-waiting').props.children).toBe('idle');
   });
@@ -638,14 +567,7 @@ describe('TopicBodyMediaCoordinator', () => {
       ['waiting', 'poster'] as const
     ];
     const view = await render(
-      <CoordinatorHarness
-        diagnosticSession={{
-          networkMediaCount: media.length,
-          plannedRowCount: 1,
-          source: 'nodeseek',
-          topicRef: 'topic-runtime-mixed-media'
-        }}
-      >
+      <CoordinatorHarness diagnosticSession={probeSession('topic-runtime-mixed-media', 1, media.length)}>
         {media.map(([id, kind]) => (
           <MediaProbe id={id} key={id} kind={kind} />
         ))}
@@ -665,11 +587,7 @@ describe('TopicBodyMediaCoordinator', () => {
 
   it('releases a running slot when its renderer unmounts', async () => {
     const probes = (includeFirst: boolean) => (
-      <CoordinatorHarness>
-        {Array.from({ length: 5 }, (_, index) =>
-          includeFirst || index !== 0 ? <MediaProbe id={`image-${index}`} key={index} /> : null
-        )}
-      </CoordinatorHarness>
+      <CoordinatorHarness>{imageProbes(5).slice(includeFirst ? 0 : 1)}</CoordinatorHarness>
     );
     const view = await render(probes(true));
 
@@ -708,32 +626,26 @@ describe('TopicBodyMediaCoordinator', () => {
       await view.unmount();
     } finally {
       timeoutSpy?.mockRestore();
-      jest.useRealTimers();
     }
   });
 
   it('moves only the reporting request deadline when progress arrives', async () => {
-    jest.useFakeTimers();
-    jest.setSystemTime(0);
-    try {
-      const view = await render(singleProbe('progressing'));
+    jest.useFakeTimers({ now: 0 });
+    const view = await render(singleProbe('progressing'));
 
-      await act(() => jest.advanceTimersByTime(20_000));
-      await fireEvent.press(view.getByLabelText('progress-progressing'));
-      await act(() => jest.advanceTimersByTime(10_000));
-      expect(view.getByTestId('media-progressing').props.children).toBe('admitted');
+    await act(() => jest.advanceTimersByTime(20_000));
+    await fireEvent.press(view.getByLabelText('progress-progressing'));
+    await act(() => jest.advanceTimersByTime(10_000));
+    expect(view.getByTestId('media-progressing').props.children).toBe('admitted');
 
-      const firstAttempt = view.getByTestId('attempt-progressing').props.children;
-      await act(() => jest.advanceTimersByTime(20_000));
-      expect(view.getByTestId('media-progressing').props.children).toBe('admitted');
-      expect(view.getByTestId('attempt-progressing').props.children).not.toBe(firstAttempt);
+    const firstAttempt = view.getByTestId('attempt-progressing').props.children;
+    await act(() => jest.advanceTimersByTime(20_000));
+    expect(view.getByTestId('media-progressing').props.children).toBe('admitted');
+    expect(view.getByTestId('attempt-progressing').props.children).not.toBe(firstAttempt);
 
-      await act(() => jest.advanceTimersByTime(30_000));
-      expect(view.getByTestId('media-progressing').props.children).toBe('failed:timeout');
-      await view.unmount();
-    } finally {
-      jest.useRealTimers();
-    }
+    await act(() => jest.advanceTimersByTime(30_000));
+    expect(view.getByTestId('media-progressing').props.children).toBe('failed:timeout');
+    await view.unmount();
   });
 
   it('keeps exact stalled deadlines after the earliest request progresses and the wall clock moves back', async () => {
@@ -769,28 +681,22 @@ describe('TopicBodyMediaCoordinator', () => {
       expect(view.getByTestId('media-later-progress').props.children).toBe('failed:timeout');
     } finally {
       await view?.unmount();
-      jest.useRealTimers();
     }
   });
 
   it('does not extend a stalled attempt for duplicate progress values', async () => {
-    jest.useFakeTimers();
-    jest.setSystemTime(0);
-    try {
-      const view = await render(singleProbe('duplicate-progress'));
+    jest.useFakeTimers({ now: 0 });
+    const view = await render(singleProbe('duplicate-progress'));
 
-      const firstAttempt = view.getByTestId('attempt-duplicate-progress').props.children;
-      await act(() => jest.advanceTimersByTime(20_000));
-      await fireEvent.press(view.getByLabelText('progress-duplicate-progress'));
-      await act(() => jest.advanceTimersByTime(20_000));
-      await fireEvent.press(view.getByLabelText('progress-duplicate-progress'));
-      await act(() => jest.advanceTimersByTime(10_000));
+    const firstAttempt = view.getByTestId('attempt-duplicate-progress').props.children;
+    await act(() => jest.advanceTimersByTime(20_000));
+    await fireEvent.press(view.getByLabelText('progress-duplicate-progress'));
+    await act(() => jest.advanceTimersByTime(20_000));
+    await fireEvent.press(view.getByLabelText('progress-duplicate-progress'));
+    await act(() => jest.advanceTimersByTime(10_000));
 
-      expect(view.getByTestId('attempt-duplicate-progress').props.children).not.toBe(firstAttempt);
-      await view.unmount();
-    } finally {
-      jest.useRealTimers();
-    }
+    expect(view.getByTestId('attempt-duplicate-progress').props.children).not.toBe(firstAttempt);
+    await view.unmount();
   });
 
   it('does not issue new permits while paused and cancels only unfinished sources while inactive', async () => {
@@ -835,22 +741,20 @@ describe('TopicBodyMediaCoordinator', () => {
         <MediaProbe id="duplicate" onLease={(lease) => leases.set('second', lease)} probeKey="second" />
       </CoordinatorHarness>
     );
-    const runningLease = [...leases.values()].find((lease) => lease.admitted)!;
+    const runningLease = () => [...leases.values()].find((lease) => lease.admitted)!;
 
-    await act(() => runningLease.settle('error'));
+    await act(() => runningLease().settle('error'));
 
     expect(view.getAllByText('admitted')).toHaveLength(1);
     expect(view.getAllByText('idle')).toHaveLength(1);
 
-    const automaticRetryLease = [...leases.values()].find((lease) => lease.admitted)!;
-    await act(() => automaticRetryLease.settle('error'));
+    await act(() => runningLease().settle('error'));
     expect(view.queryAllByText('admitted')).toHaveLength(0);
     expect(view.getAllByText('failed:error')).toHaveLength(2);
 
     await fireEvent.press(view.getByLabelText('retry-first'));
     expect(view.getAllByText('admitted')).toHaveLength(1);
-    const explicitRetryLease = [...leases.values()].find((lease) => lease.admitted)!;
-    await act(() => explicitRetryLease.settle('error'));
+    await act(() => runningLease().settle('error'));
     await fireEvent.press(view.getByLabelText('retry-second'));
     expect(view.queryAllByText('admitted')).toHaveLength(0);
     expect(view.getAllByText('failed:error')).toHaveLength(2);
@@ -872,8 +776,7 @@ describe('TopicBodyMediaCoordinator', () => {
     expect(view.getByTestId('attempt-healthy').props.children).toBe(healthyAttempt);
     expect(view.getByTestId('media-failing').props.children).toBe('admitted');
 
-    await fireEvent.press(view.getByLabelText('error-failing'));
-    await fireEvent.press(view.getByLabelText('retry-failing'));
+    await pressLabels(view, 'error-failing', 'retry-failing');
     expect(view.getByTestId('media-healthy').props.children).toBe('admitted');
     expect(view.getByTestId('attempt-healthy').props.children).toBe(healthyAttempt);
     expect(view.getByTestId('media-failing').props.children).toBe('admitted');
@@ -896,12 +799,8 @@ describe('TopicBodyMediaCoordinator', () => {
   it('admits at most one original upgrade while retaining four total body slots', async () => {
     const view = await render(
       <CoordinatorHarness>
-        {Array.from({ length: 4 }, (_, index) => (
-          <MediaProbe id={`original-${index}`} kind="original" key={`original-${index}`} />
-        ))}
-        {Array.from({ length: 4 }, (_, index) => (
-          <MediaProbe id={`base-${index}`} key={`base-${index}`} />
-        ))}
+        {imageProbes(4, 'original', 'original')}
+        {imageProbes(4, 'base')}
       </CoordinatorHarness>
     );
 
@@ -920,14 +819,12 @@ describe('TopicBodyMediaCoordinator', () => {
     expect(secondAttempt).not.toBe(firstAttempt);
     expect(view.getByTestId('media-retryable').props.children).toBe('admitted');
 
-    await fireEvent.press(view.getByLabelText('error-retryable'));
-    await fireEvent.press(view.getByLabelText('retry-retryable'));
+    await pressLabels(view, 'error-retryable', 'retry-retryable');
     const thirdAttempt = view.getByTestId('attempt-retryable').props.children;
     expect(thirdAttempt).not.toBe(secondAttempt);
     expect(view.getByTestId('media-retryable').props.children).toBe('admitted');
 
-    await fireEvent.press(view.getByLabelText('error-retryable'));
-    await fireEvent.press(view.getByLabelText('retry-retryable'));
+    await pressLabels(view, 'error-retryable', 'retry-retryable');
     expect(view.getByTestId('attempt-retryable').props.children).toBe(thirdAttempt);
     expect(view.getByTestId('media-retryable').props.children).toBe('failed:error');
   });
@@ -968,120 +865,66 @@ describe('TopicBodyMediaCoordinator', () => {
 
   it('keeps displayed audio outside row scheduling without re-entering the timeout lifecycle', async () => {
     jest.useFakeTimers();
-    try {
-      const probe = <MediaProbe automaticRetry={false} id="recycled-audio" kind="audio" />;
-      const tree = (visibleRowKeys: readonly string[]) => (
-        <TopicBodyMediaCoordinatorProvider
-          active
-          paused={false}
-          visibleRowKeys={visibleRowKeys}
-          viewportRowKeys={VIEWPORT_ROW_KEYS}
-        >
-          <TopicBodyMediaRowBoundary rowKey="row-1">{probe}</TopicBodyMediaRowBoundary>
-        </TopicBodyMediaCoordinatorProvider>
-      );
-      const view = await render(tree(VIEWPORT_ROW_KEYS));
-      await fireEvent.press(view.getByLabelText('display-recycled-audio'));
-      const displayedAttempt = view.getByTestId('attempt-recycled-audio').props.children;
+    const probe = <MediaProbe automaticRetry={false} id="recycled-audio" kind="audio" />;
 
-      await view.rerender(tree([]));
-      expect(view.getByTestId('media-recycled-audio').props.children).toBe('admitted');
-      expect(view.getByTestId('attempt-recycled-audio').props.children).toBe(displayedAttempt);
-      await view.rerender(tree(VIEWPORT_ROW_KEYS));
+    const tree = (visibleRowKeys: readonly string[]) => (
+      <CoordinatorHarness visibleRowKeys={visibleRowKeys}>{probe}</CoordinatorHarness>
+    );
+    const view = await render(tree(VIEWPORT_ROW_KEYS));
+    await fireEvent.press(view.getByLabelText('display-recycled-audio'));
+    const displayedAttempt = view.getByTestId('attempt-recycled-audio').props.children;
 
-      await act(() => jest.advanceTimersByTime(60_000));
+    await view.rerender(tree([]));
+    expect(view.getByTestId('media-recycled-audio').props.children).toBe('admitted');
+    expect(view.getByTestId('attempt-recycled-audio').props.children).toBe(displayedAttempt);
+    await view.rerender(tree(VIEWPORT_ROW_KEYS));
 
-      expect(view.getByTestId('media-recycled-audio').props.children).toBe('admitted');
-      expect(view.getByTestId('attempt-recycled-audio').props.children).toBe(displayedAttempt);
-      await view.unmount();
-    } finally {
-      jest.useRealTimers();
-    }
+    await act(() => jest.advanceTimersByTime(60_000));
+
+    expect(view.getByTestId('media-recycled-audio').props.children).toBe('admitted');
+    expect(view.getByTestId('attempt-recycled-audio').props.children).toBe(displayedAttempt);
+    await view.unmount();
   });
 
   it('gives a newly visible row warm capacity ahead of retained prefetch media', async () => {
-    const tree = (viewportRowKeys: readonly string[]) => (
-      <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={viewportRowKeys}>
-        <TopicBodyMediaRowBoundary rowKey="prefetch-row">
-          {Array.from({ length: 8 }, (_, index) => (
-            <MediaProbe id={`prefetch-${index}`} key={index} />
-          ))}
-        </TopicBodyMediaRowBoundary>
-        <TopicBodyMediaRowBoundary rowKey="visible-row">
-          <MediaProbe id="new-visible" />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
-    );
-    const view = await render(tree(['prefetch-row']));
+    const view = await render(twoRows(8, VIEWPORT_ROW_KEYS));
     for (let index = 0; index < 8; index += 1) {
-      await fireEvent.press(view.getByLabelText(`display-prefetch-${index}`));
+      await fireEvent.press(view.getByLabelText(`display-image-${index}`));
     }
-    expect(view.getByTestId('media-new-visible').props.children).toBe('idle');
+    expect(view.getByTestId('media-incoming').props.children).toBe('idle');
 
-    await view.rerender(tree(['visible-row', 'prefetch-row']));
+    await view.rerender(twoRows(8, ['incoming-row', 'row-1']));
 
-    expect(view.getByTestId('media-new-visible').props.children).toBe('admitted');
+    expect(view.getByTestId('media-incoming').props.children).toBe('admitted');
     expect(view.getAllByText('admitted')).toHaveLength(9);
   });
 
   it('preempts retained behind-row requests for newly visible media', async () => {
-    const tree = (viewportRowKeys: readonly string[], visibleRowKeys = viewportRowKeys) => (
-      <TopicBodyMediaCoordinatorProvider
-        active
-        paused={false}
-        viewportRowKeys={viewportRowKeys}
-        visibleRowKeys={visibleRowKeys}
-      >
-        <TopicBodyMediaRowBoundary rowKey="behind-row">
-          {Array.from({ length: 4 }, (_, index) => (
-            <MediaProbe id={`behind-${index}`} key={index} />
-          ))}
-        </TopicBodyMediaRowBoundary>
-        <TopicBodyMediaRowBoundary rowKey="visible-row">
-          <MediaProbe id="new-visible-running" />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
-    );
-    const view = await render(tree(['behind-row']));
+    const view = await render(twoRows(4, VIEWPORT_ROW_KEYS));
 
     expect(view.getAllByText('admitted')).toHaveLength(4);
-    expect(view.getByTestId('media-new-visible-running').props.children).toBe('idle');
+    expect(view.getByTestId('media-incoming').props.children).toBe('idle');
 
-    await view.rerender(tree(['visible-row', 'behind-row'], ['visible-row']));
+    await view.rerender(twoRows(4, ['incoming-row', 'row-1'], ['incoming-row']));
 
-    expect(view.getByTestId('media-new-visible-running').props.children).toBe('admitted');
+    expect(view.getByTestId('media-incoming').props.children).toBe('admitted');
     expect(view.getAllByText('admitted')).toHaveLength(4);
   });
 
   it('keeps still-visible media attempts when another row enters ahead of them', async () => {
-    const tree = (rows: readonly string[]) => (
-      <TopicBodyMediaCoordinatorProvider active paused={false} viewportRowKeys={rows} visibleRowKeys={rows}>
-        <TopicBodyMediaRowBoundary rowKey="retained-row">
-          {Array.from({ length: 4 }, (_, index) => (
-            <MediaProbe id={`retained-${index}`} key={index} />
-          ))}
-        </TopicBodyMediaRowBoundary>
-        <TopicBodyMediaRowBoundary rowKey="incoming-row">
-          <MediaProbe id="incoming" />
-        </TopicBodyMediaRowBoundary>
-      </TopicBodyMediaCoordinatorProvider>
-    );
-    const view = await render(tree(['retained-row']));
-    const attempts = Array.from(
-      { length: 4 },
-      (_, index) => view.getByTestId(`attempt-retained-${index}`).props.children
-    );
+    const view = await render(twoRows(4, VIEWPORT_ROW_KEYS));
+    const attempts = Array.from({ length: 4 }, (_, index) => view.getByTestId(`attempt-image-${index}`).props.children);
     expect(view.getAllByText('admitted')).toHaveLength(4);
 
-    await view.rerender(tree(['incoming-row', 'retained-row']));
+    await view.rerender(twoRows(4, ['incoming-row', 'row-1']));
 
     expect(view.getByTestId('media-incoming').props.children).toBe('idle');
     expect(view.getAllByText('admitted')).toHaveLength(4);
     for (let index = 0; index < attempts.length; index += 1) {
-      expect(view.getByTestId(`attempt-retained-${index}`).props.children).toBe(attempts[index]);
+      expect(view.getByTestId(`attempt-image-${index}`).props.children).toBe(attempts[index]);
     }
 
-    await fireEvent.press(view.getByLabelText('display-retained-0'));
+    await fireEvent.press(view.getByLabelText('display-image-0'));
     expect(view.getByTestId('media-incoming').props.children).toBe('admitted');
   });
 
@@ -1153,15 +996,9 @@ describe('TopicBodyMediaCoordinator', () => {
   });
 
   it('emits one aggregate with warm eight, running four, and one timer', async () => {
-    jest.useFakeTimers();
-    jest.setSystemTime(0);
+    jest.useFakeTimers({ now: 0 });
     const onDiagnosticFinish = jest.fn<void, [TopicBodyMediaAggregate]>();
-    const diagnosticSession = {
-      networkMediaCount: 2_000,
-      plannedRowCount: 500,
-      source: 'nodeseek' as const,
-      topicRef: 'topic-opaque-42'
-    };
+    const diagnosticSession = probeSession('topic-opaque-42', 500, 2_000);
     const probes = (active: boolean) => (
       <CoordinatorHarness active={active} diagnosticSession={diagnosticSession} onDiagnosticFinish={onDiagnosticFinish}>
         {Array.from({ length: 12 }, (_, index) => (
@@ -1173,52 +1010,41 @@ describe('TopicBodyMediaCoordinator', () => {
         ))}
       </CoordinatorHarness>
     );
-    try {
-      const view = await render(probes(true));
-      await fireEvent.press(view.getByLabelText('display-image-0'));
-      await fireEvent.press(view.getByLabelText('error-image-1'));
-      await fireEvent.press(view.getByLabelText('retry-image-1'));
-      await act(() => jest.advanceTimersByTime(30_000));
+    const view = await render(probes(true));
+    await pressLabels(view, 'display-image-0', 'error-image-1', 'retry-image-1');
+    await act(() => jest.advanceTimersByTime(30_000));
 
-      expect(onDiagnosticFinish).not.toHaveBeenCalled();
-      await view.rerender(probes(false));
-      expect(onDiagnosticFinish).not.toHaveBeenCalled();
-      await view.unmount();
+    expect(onDiagnosticFinish).not.toHaveBeenCalled();
+    await view.rerender(probes(false));
+    expect(onDiagnosticFinish).not.toHaveBeenCalled();
+    await view.unmount();
 
-      expect(onDiagnosticFinish).toHaveBeenCalledTimes(1);
-      expect(onDiagnosticFinish).toHaveBeenCalledWith({
-        cancelCount: 4,
-        displayCount: 1,
-        errorCount: 1,
-        networkMediaCount: 2_000,
-        operation: 'topic-body-media',
-        phase: 'finish',
-        plannedRowCount: 500,
-        retryCount: 4,
-        runningHighWater: 4,
-        source: 'nodeseek',
-        timeoutCount: 4,
-        timerHighWater: 1,
-        topicRef: 'topic-opaque-42',
-        warmHighWater: 8
-      });
-      expect(JSON.stringify(onDiagnosticFinish.mock.calls)).not.toContain('secret.example');
-      expect(JSON.stringify(onDiagnosticFinish.mock.calls)).not.toContain('requestIdentity');
-    } finally {
-      jest.useRealTimers();
-    }
+    expect(onDiagnosticFinish).toHaveBeenCalledTimes(1);
+    expect(onDiagnosticFinish).toHaveBeenCalledWith({
+      cancelCount: 4,
+      displayCount: 1,
+      errorCount: 1,
+      networkMediaCount: 2_000,
+      operation: 'topic-body-media',
+      phase: 'finish',
+      plannedRowCount: 500,
+      retryCount: 4,
+      runningHighWater: 4,
+      source: 'nodeseek',
+      timeoutCount: 4,
+      timerHighWater: 1,
+      topicRef: 'topic-opaque-42',
+      warmHighWater: 8
+    });
+    expect(JSON.stringify(onDiagnosticFinish.mock.calls)).not.toContain('secret.example');
+    expect(JSON.stringify(onDiagnosticFinish.mock.calls)).not.toContain('requestIdentity');
   });
 
   it('keeps planned row and network media counts as route-session high-water marks', async () => {
     const onDiagnosticFinish = jest.fn<void, [TopicBodyMediaAggregate]>();
     const tree = (plannedRowCount: number, networkMediaCount: number) => (
       <CoordinatorHarness
-        diagnosticSession={{
-          networkMediaCount,
-          plannedRowCount,
-          source: 'nodeseek',
-          topicRef: 'topic-high-water'
-        }}
+        diagnosticSession={probeSession('topic-high-water', plannedRowCount, networkMediaCount)}
         onDiagnosticFinish={onDiagnosticFinish}
       >
         {null}
@@ -1248,8 +1074,7 @@ describe('TopicBodyMediaCoordinator', () => {
       </CoordinatorHarness>
     );
 
-    await fireEvent.press(view.getByLabelText('mark-first-row-250'));
-    await fireEvent.press(view.getByLabelText('mark-first-row-900'));
+    await pressLabels(view, 'mark-first-row-250', 'mark-first-row-900');
     await view.unmount();
 
     expect(onDiagnosticFinish).toHaveBeenCalledTimes(1);
@@ -1267,13 +1092,7 @@ describe('TopicBodyMediaCoordinator', () => {
     try {
       const view = await render(
         <CoordinatorHarness
-          diagnosticSession={{
-            networkMediaCount: 1,
-            plannedRowCount: 1,
-            responseReadyAt: 750,
-            source: 'nodeseek',
-            topicRef: 'topic-first-media'
-          }}
+          diagnosticSession={{ ...probeSession('topic-first-media'), responseReadyAt: 750 }}
           onDiagnosticFinish={onDiagnosticFinish}
         >
           <MediaProbe id="first-media" />
@@ -1294,12 +1113,7 @@ describe('TopicBodyMediaCoordinator', () => {
     const onDiagnosticFinish = jest.fn<void, [TopicBodyMediaAggregate]>();
     const tree = (topicRef: string, plannedRowCount: number, networkMediaCount: number) => (
       <CoordinatorHarness
-        diagnosticSession={{
-          networkMediaCount,
-          plannedRowCount,
-          source: 'nodeseek',
-          topicRef
-        }}
+        diagnosticSession={probeSession(topicRef, plannedRowCount, networkMediaCount)}
         onDiagnosticFinish={onDiagnosticFinish}
       >
         <FirstRowMarkerProbe />
@@ -1366,12 +1180,7 @@ describe('current route resource lifetime', () => {
       await act(async () =>
         root.render(
           <CoordinatorHarness
-            diagnosticSession={{
-              source: 'nodeseek',
-              topicRef: 'topic-current-lifetime',
-              networkMediaCount: 5,
-              plannedRowCount: 1
-            }}
+            diagnosticSession={probeSession('topic-current-lifetime', 1, 5)}
             onDiagnosticFinish={onDiagnosticFinish}
           >
             <MediaProbe id="owned-0" onLease={collect} />
