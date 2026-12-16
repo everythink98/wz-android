@@ -8,7 +8,7 @@ import { fetchLinuxDoPollCapabilities } from '@/sources/composerGateway';
 import { useDiscoursePolicyOperation } from '@/ui/hooks/useDiscoursePolicyOperation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useLayoutEffect, useMemo, useSyncExternalStore } from 'react';
-import { Alert } from 'react-native';
+import { AppDialog, useDialogSignal } from '@/ui/controls/appDialog';
 import { nodeSeekInteractionCheckKey, nodeSeekInteractionChecks } from './nodeSeekInteractionChecks';
 import { useDiscoursePostActions } from './useDiscoursePostActions';
 import { useTopicEditorTools } from './useTopicEditorTools';
@@ -141,6 +141,7 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
     [confirmationSource, confirmationTopic, confirmationIdentity, confirmationEpoch]
   );
   const actionVisit = useScopedVisit(actionReceiptKey ? JSON.stringify(actionReceiptKey) : null);
+  const actionDialogSignal = useDialogSignal(actionReceiptKey ? actionVisit : null);
   const ownsActionVisit = useCallback(
     () =>
       actionVisit.isCurrent() &&
@@ -446,6 +447,7 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
     ...controls,
     ...requests,
     actionTopic,
+    actionDialogSignal,
     assertCurrentReplyEdit,
     scope: policyScope,
     currentViewRef,
@@ -507,26 +509,12 @@ export function useTopicActionsController(runtime: TopicActionsRuntime) {
       };
       try {
         if (!accepted) {
-          const confirmed = await new Promise<boolean>((resolve) => {
-            let settled = false;
-            const finish = (value: boolean) => {
-              if (settled) return;
-              settled = true;
-              controller.signal.removeEventListener('abort', cancel);
-              resolve(value);
-            };
-            const cancel = () => finish(false);
-            controller.signal.addEventListener('abort', cancel, { once: true });
-            Alert.alert(
-              '撤销阅读确认？',
-              '撤销后将恢复为尚未确认阅读。',
-              [
-                { text: '取消', style: 'cancel', onPress: cancel },
-                { text: '撤销确认', style: 'destructive', onPress: () => finish(true) }
-              ],
-              { cancelable: true, onDismiss: cancel }
-            );
-          });
+          const confirmed = await AppDialog.ask(
+            '撤销阅读确认？',
+            '撤销后将恢复为尚未确认阅读。',
+            { text: '撤销确认', style: 'destructive' },
+            { signal: controller.signal }
+          );
           if (!confirmed || !isCurrent()) return;
         }
         if (!policies.beginSend(run)) return;

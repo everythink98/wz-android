@@ -23,7 +23,7 @@ import { beginDiagnosticTrace, finishDiagnosticTrace, recordDiagnosticError } fr
 import type { DiagnosticFields } from '@/platform/diagnostics/diagnosticPolicy';
 
 export type TopicSelectionItem = Readonly<{
-  documentId: 'opening';
+  documentId: 'opening' | 'title';
   rowKey: string;
   selectionToken: string;
 }>;

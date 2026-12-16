@@ -26,7 +26,9 @@ import { describe, expect, it, jest } from '@jest/globals';
 import React from 'react';
 import { createNavigationContainerRef, NavigationContainer, StackActions } from '@react-navigation/native';
 import { focusManager } from '@tanstack/react-query';
-import { Alert, Linking, Text } from 'react-native';
+import { Linking, Text } from 'react-native';
+import { AppDialog } from '@/ui/controls/appDialog';
+import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useNotificationsRuntime } from '@/features/notifications/useNotificationsRuntime';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
@@ -1303,13 +1305,16 @@ describe('notification detail route', () => {
   });
 
   it('discards an announcement revocation confirmation after leaving its page', async () => {
+    const dialogs = await render(<AppDialogHost />);
     const owner = await renderAnnouncementPolicy(true);
-    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    const alert = jest.spyOn(AppDialog, 'show');
     try {
       await fireEvent.press(owner.view.getByLabelText('等我再仔细阅读一番'));
       const confirm = alert.mock.calls.at(-1)?.[2]?.find((button) => button.text === '撤销确认')?.onPress;
       expect(confirm).toBeDefined();
+      expect(dialogs.getByText('撤销确认')).toBeTruthy();
       await act(async () => owner.navigation.navigate('Other'));
+      expect(dialogs.queryByTestId('app-dialog')).toBeNull();
       await act(async () => {
         confirm?.();
       });
@@ -1371,7 +1376,7 @@ describe('notification detail route', () => {
     const newer = { ...stale.policy, version: '2604181601', revokeLabel: '撤销新版阅读确认' };
     const readStarted = Promise.withResolvers<void>();
     const releaseRead = Promise.withResolvers<void>();
-    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
     try {
       await act(async () => owner.navigation.reset({ index: 0, routes: [{ name: 'Other' }] }));
       recordDiscoursePolicyReceipt(appQueryClient, account, {
@@ -1461,7 +1466,7 @@ describe('notification detail route', () => {
 
   it('revokes an announcement only once when its action and native confirmation are pressed twice', async () => {
     const owner = await renderAnnouncementPolicy(true);
-    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
     const write = Promise.withResolvers<void>();
     owner.holdWrite(write.promise);
     try {
@@ -1490,7 +1495,7 @@ describe('notification detail route', () => {
 
   it('reopens announcement revocation confirmation after Android dismiss without letting stale callbacks cancel or double-submit', async () => {
     const owner = await renderAnnouncementPolicy(true);
-    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
     const write = Promise.withResolvers<void>();
     owner.holdWrite(write.promise);
     try {

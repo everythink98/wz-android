@@ -1,7 +1,8 @@
 import { nativeHostMocks } from '../nativeHostMocks';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { focusManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { Alert } from 'react-native';
+import { AppDialog } from '@/ui/controls/appDialog';
+import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import { pressTestIds, act, fireEvent, render, waitFor } from '../render';
 import { actAndWait } from '../../helpers/actAndWait';
 import React from 'react';
@@ -99,6 +100,7 @@ async function mount(
     <QueryClientProvider client={client}>
       <LibraryRouteRuntimeProvider value={value}>
         <LibraryRoute />
+        <AppDialogHost />
       </LibraryRouteRuntimeProvider>
     </QueryClientProvider>
   );
@@ -182,10 +184,11 @@ describe('Library route database query lifecycle', () => {
       const data = createEmptyReaderState();
       data.history = { 'nodeseek:123': true };
       data.counts.history = 1;
-      const dialog = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+      const dialog = jest.spyOn(AppDialog, 'show');
       const view = await mount(['nodeseek', 'v2ex'], data);
       const request = async () => {
         await fireEvent.press(view.getByLabelText('清空历史'));
+        expect(view.getByText('清空历史？')).toBeTruthy();
         const clear = dialog.mock.calls.at(-1)?.[2]?.find((button) => button.style === 'destructive')?.onPress;
         if (!clear) throw new Error('Missing clear-history confirmation');
         return clear;
@@ -208,12 +211,17 @@ describe('Library route database query lifecycle', () => {
             history: change === 'replaced' ? { 'v2ex:456': true } : { ...data.history }
           };
         }
-        await act(() => clear());
+        if (change === 'tab' || change === 'filter' || change === 'background') {
+          expect(view.queryByTestId('app-dialog')).toBeNull();
+          await act(() => clear());
+        } else {
+          await fireEvent.press(view.getByRole('button', { name: '清空' }));
+        }
         if (change !== 'unchanged') {
           expect(view.runtime.reader.commit).not.toHaveBeenCalled();
           view.runtime.reader.dataRef.current = data;
-          const current = await request();
-          await act(() => current());
+          await request();
+          await fireEvent.press(view.getByRole('button', { name: '清空' }));
         }
         expect(view.runtime.reader.commit).toHaveBeenCalledTimes(1);
         expect(view.runtime.reader.commit).toHaveBeenCalledWith(expect.objectContaining({ type: 'clear-history' }));

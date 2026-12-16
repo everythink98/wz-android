@@ -1,6 +1,6 @@
 import '../nativeHostMocks';
 import { composerHostMessages } from '../composerHostMessages';
-import { Alert } from 'react-native';
+import { AppDialog } from '@/ui/controls/appDialog';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { beforeEach, afterEach, describe, expect, it, jest } from '@jest/globals';
 import * as DocumentPicker from 'expo-document-picker';
@@ -853,7 +853,7 @@ describe('composer submission through the production controller and sheet', () =
       (['network-error', 'rejected', 'unconfirmed'] as const).map((outcome) => ({ source, outcome }))
     )
   )('$source private message preserves the draft after $outcome until explicit retry', async ({ source, outcome }) => {
-    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
     const { view, transport } = await openMessage(source, outcome);
     if (source === 'yaohuo') {
       await fireEvent.press(view.getByLabelText('发送回复'));
@@ -896,7 +896,7 @@ describe('composer submission through the production controller and sheet', () =
   it.each(['cancel', 'review', 'dismiss', 'focus', 'scope'] as const)(
     'settles a private-message resend confirmation after %s without dispatching stale actions',
     async (exit) => {
-      const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+      const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
       const wasFocused = focusManager.isFocused();
       const { view, transport } = await openMessage('nodeseek', 'unconfirmed');
       try {

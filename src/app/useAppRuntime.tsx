@@ -6,6 +6,7 @@ import { createAccountSurfaceOpener } from '@/features/account/openAccountSurfac
 import { useNetworkProxyRuntime } from '@/platform/network/useNetworkProxyRuntime';
 import type { FeedRouteRuntimeValue } from '@/features/feed/FeedRoute';
 import type { LibraryRouteRuntimeValue } from '@/features/library/LibraryRouteRuntime';
+import type { StoreRouteRuntimeValue } from '@/features/store/StoreRouteRuntime';
 import type { MoreRouteRuntimeValue } from '@/features/more/MoreRouteRuntime';
 import type { SearchRouteRuntimeValue } from '@/features/search/SearchRouteRuntime';
 import type { TopicRouteRuntimeValue } from '@/features/topic/TopicRouteRuntime';
@@ -15,6 +16,8 @@ import { nodeSeekUserIdForSession } from '@/domain/session/siteSessionState';
 import { useAppTheme } from './useAppTheme';
 import { useEffectiveReaderFontSettings } from '@/ui/theme/useReaderFonts';
 import { useForumCatalogRuntime, type ForumCatalogRuntimeOptions } from './useForumCatalogRuntime';
+import { titleEmojiQuery } from '@/sources/emojiCatalog';
+import { TopicTitleEmojiQueryContext } from '@/ui/topic/TopicTitleEmoji';
 import { useAppBackHandler } from './useAppBackHandler';
 import { useAppDiagnosticsRuntime } from './useAppDiagnosticsRuntime';
 import { useAppLifecycleRuntime } from './useAppLifecycleRuntime';
@@ -27,6 +30,7 @@ import {
   isAccountCenterFocused,
   openLibraryRoute,
   openNodeSeekCreditsRoute,
+  openLinuxDoStoreRoute,
   openLinuxDoCreditRoute,
   openNotificationsRoute
 } from './appNavigation';
@@ -39,13 +43,14 @@ import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import { useAppTopicNavigationRuntime } from './useAppTopicNavigationRuntime';
 
 type RuntimeRoutes = NonNullable<ReturnType<typeof useAppRuntime>['routes']>;
+type CatalogOptions = ForumCatalogRuntimeOptions & { titleEmojiActive?: boolean };
 
 export function ForumCatalogRoutes({
   options,
   routes,
   children
 }: {
-  options: ForumCatalogRuntimeOptions;
+  options: CatalogOptions;
   routes: RuntimeRoutes | null;
   children: (
     routes: RuntimeRoutes & {
@@ -55,6 +60,10 @@ export function ForumCatalogRoutes({
   ) => ReactNode;
 }) {
   const { categories } = useForumCatalogRuntime(options);
+  const emojiQuery = useMemo(
+    () => titleEmojiQuery(options.readGateway.getEmojiUrls, options.titleEmojiActive === true),
+    [options.readGateway.getEmojiUrls, options.titleEmojiActive]
+  );
   const feed = routes?.feedRouteRuntime;
   const search = routes?.searchRouteRuntime;
   const feedRouteRuntime = useMemo(() => feed && { ...feed, catalogCategories: categories }, [feed, categories]);
@@ -64,13 +73,14 @@ export function ForumCatalogRoutes({
   );
 
   // Query enablement changes on reader focus even when the cached category data stays the same.
-  return useMemo(
+  const content = useMemo(
     () =>
       routes && feedRouteRuntime && searchRouteRuntime
         ? children({ ...routes, feedRouteRuntime, searchRouteRuntime })
         : null,
     [children, routes, feedRouteRuntime, searchRouteRuntime]
   );
+  return <TopicTitleEmojiQueryContext.Provider value={emojiQuery}>{content}</TopicTitleEmojiQueryContext.Provider>;
 }
 
 export function useAppRuntime() {
@@ -297,17 +307,21 @@ export function useAppRuntime() {
     nodeseek: showNodeSeekPanel,
     yaohuo: showYaohuoPanel
   } = accountRuntime.hosts.surfaces;
-  const forumCatalogActive =
-    settingsTrusted &&
-    sessionsReady &&
-    (sharedScreen === 'feed' || sharedScreen === 'search') &&
-    !linuxDoSurface &&
-    !showNodeSeekPanel &&
-    !showYaohuoPanel;
+  const catalogsReady = settingsTrusted && sessionsReady && !linuxDoSurface && !showNodeSeekPanel && !showYaohuoPanel;
+  const forumCatalogActive = catalogsReady && (sharedScreen === 'feed' || sharedScreen === 'search');
   const forumCatalogDeferSecondary = sharedScreen === 'feed' && !feedContentReady;
+  const titleEmojiActive =
+    appActive &&
+    catalogsReady &&
+    !forumCatalogDeferSecondary &&
+    enabledSources.includes('linuxdo') &&
+    !accountSessionViewModels.linuxdo.isVerifying &&
+    accountSessionViewModels.linuxdo.status !== 'verification-required' &&
+    (forumCatalogActive || sharedScreen === 'user');
   const forumCatalogOnSettled = readerDataLoaded && sessionsReady ? onCatalogSettled : undefined;
-  const forumCatalog = useMemo<ForumCatalogRuntimeOptions>(
+  const forumCatalog = useMemo<CatalogOptions>(
     () => ({
+      titleEmojiActive,
       active: forumCatalogActive,
       deferSecondary: forumCatalogDeferSecondary,
       enabledFeedSources: enabledSources,
@@ -321,7 +335,8 @@ export function useAppRuntime() {
       forumCatalogDeferSecondary,
       forumCatalogOnSettled,
       forumSessionEpochs,
-      readGateway
+      readGateway,
+      titleEmojiActive
     ]
   );
   const { appUpdateBusy, appUpdateInfo } = updateRuntime;
@@ -337,7 +352,14 @@ export function useAppRuntime() {
     themeDark: theme.dark
   });
 
-  useAppBackHandler({ closeTopmostAccountSurface, getCurrentScreen });
+  const routesReady = readerDataLoaded && sessionsReady;
+  const showExitHint = useAppBackHandler({
+    routesReady,
+    linuxDoVerificationVisible: showLinuxDoPanel,
+    closeTopmostAccountSurface,
+    getCurrentScreen,
+    subscribeNavigation: lifecycle.subscribeNavigation
+  });
 
   const readingAccount = useMemo(
     () => ({
@@ -591,6 +613,7 @@ export function useAppRuntime() {
           connectSilently: accountRuntime.center.linuxDoCredit.connectSilently,
           busy: accountRuntime.center.linuxDoCredit.busy
         },
+        openLinuxDoStore: openLinuxDoStoreRoute,
         openLinuxDoCredit: () => {
           const session = accountRuntime.read.accountSessionViewModels.linuxdo;
           const user = session.currentUser;
@@ -739,13 +762,41 @@ export function useAppRuntime() {
       exportBackup
     ]
   );
+  const storeRouteRuntime = useMemo<StoreRouteRuntimeValue>(
+    () => ({
+      active: appActive,
+      enabled: enabledSessionSources.includes('linuxdo'),
+      session: accountSessionViewModels.linuxdo,
+      sessionEpoch: forumSessionEpochs.linuxdo,
+      access: accountRuntime.center.store,
+      fetcher: networkProxyFetcher,
+      notify,
+      login: () => {
+        const session = accountSessionViewModels.linuxdo;
+        if (session.status === 'verification-required') void accountCommand({ type: 'open-linuxdo-verification' });
+        else if (session.currentUser || session.identityTrust === 'unknown')
+          void accountCommand({ type: 'check-site', site: 'linuxdo' });
+        else openAccountSurface('linuxdo');
+      }
+    }),
+    [
+      appActive,
+      enabledSessionSources,
+      accountSessionViewModels.linuxdo,
+      forumSessionEpochs.linuxdo,
+      accountRuntime.center.store,
+      networkProxyFetcher,
+      notify,
+      accountCommand,
+      openAccountSurface
+    ]
+  );
   const hasUpdateBadge = Boolean(appUpdateInfo || updateRuntime.artifact);
   const hasUnreadNotifications = notificationsRuntime.unreadTotal > 0;
   const moreBadgeState = useMemo(
     () => notificationMoreBadgeState(hasUpdateBadge, hasUnreadNotifications),
     [hasUnreadNotifications, hasUpdateBadge]
   );
-  const routesReady = readerDataLoaded && sessionsReady;
   const routes = useMemo(
     () =>
       routesReady
@@ -754,6 +805,7 @@ export function useAppRuntime() {
             feedRouteRuntime,
             libraryRouteRuntime,
             moreBadgeState,
+            storeRouteRuntime,
             moreRouteRuntime,
             navigationTheme,
             notificationRouteRuntime,
@@ -774,6 +826,7 @@ export function useAppRuntime() {
       libraryRouteRuntime,
       lifecycle.onBottomTabBarLayout,
       moreBadgeState,
+      storeRouteRuntime,
       moreRouteRuntime,
       navigationTheme,
       notificationRouteRuntime,
@@ -789,6 +842,7 @@ export function useAppRuntime() {
   return {
     forumCatalog,
     accountHost: accountRuntime.hosts.element,
+    ...(showExitHint ? { exitHintBottom: lifecycle.tabBarHeight ?? 72 } : {}),
     ...(accountRuntime.hosts.startupRecovery
       ? {
           startupRecovery: accountRuntime.hosts.startupRecovery

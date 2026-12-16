@@ -95,6 +95,42 @@ describe('visual scenario catalog', () => {
     expect([...new Set(visualScenarioCatalog.flatMap((scenario) => scenario.capabilityIds))].sort()).toEqual(expected);
   });
 
+  it('shows the linux.do latest banner in the feed selection and paging scenarios', async () => {
+    const id = 'feed.source.new-topics';
+    expect(visualScenarioCatalog.find((scene) => scene.id === id)?.capabilityIds).toEqual(
+      expect.arrayContaining(['FEED-02', 'FEED-04'])
+    );
+    const view = await render(
+      <GestureHandlerRootView>
+        <VisualScenarioView id={id} />
+      </GestureHandlerRootView>
+    );
+    await fireEvent(view.getByTestId('feed-outcome-data-linuxdo-latest', { includeHiddenElements: true }), 'load');
+    expect(view.getByRole('button', { name: '查看 5 个新帖' })).toBeVisible();
+  });
+
+  it.each([
+    ['nav.exit-hint', '再返回一次即可退出阅坛'],
+    ['write.upload.retry-dialog', '已核对，重新上传']
+  ])('reaches the populated preview of %s', async (id, label) => {
+    const view = await render(
+      <GestureHandlerRootView>
+        <VisualScenarioView id={id} />
+      </GestureHandlerRootView>
+    );
+    expect(await view.findByText(label)).toBeVisible();
+  });
+
+  it('shows an inline emoji and keeps a technical identifier readable in the title preview', async () => {
+    const view = await render(
+      <GestureHandlerRootView>
+        <VisualScenarioView id="nav.topic-entry.emoji" />
+      </GestureHandlerRootView>
+    );
+    expect(view.getByLabelText(':smile:')).toBeVisible();
+    expect(view.getByText(/redis:key:value/)).toBeVisible();
+  });
+
   it('uses unique stable scenario and capability ids', () => {
     const ids = visualScenarioCatalog.map((scenario) => scenario.id);
     expect(new Set(ids).size).toBe(ids.length);

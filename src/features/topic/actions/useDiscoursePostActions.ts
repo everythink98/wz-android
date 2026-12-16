@@ -45,6 +45,7 @@ export function useDiscoursePostActions({
   ensureWritableSession,
   notify,
   cacheKeys,
+  actionDialogSignal,
   ownsActionVisit,
   assertWritableTicket,
   reportAccountError,
@@ -557,11 +558,11 @@ export function useDiscoursePostActions({
   const deleteBoost = useCallback(
     (postId: number, boostId: number) => {
       if (!ownsActionVisit()) return;
-      confirmTopicAction('删除加电？', '确认删除这条加电内容？', '删除', () => {
+      confirmTopicAction(actionDialogSignal(), '删除加电？', '确认删除这条加电内容？', '删除', () => {
         void mutateLinuxDoPost(postId, { kind: 'delete-boost', boostId }, ownsActionVisit);
       });
     },
-    [ownsActionVisit, mutateLinuxDoPost]
+    [actionDialogSignal, ownsActionVisit, mutateLinuxDoPost]
   );
   return {
     boostComposer,

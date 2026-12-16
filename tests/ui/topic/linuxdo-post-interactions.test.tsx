@@ -434,13 +434,11 @@ describe('LinuxDo native post interactions', () => {
   it.each(['opening', 'comment'])(
     'renders known boost shortcodes beside text when the catalog arrives on %s',
     async (target) => {
+      const text = '难道说安卓:star_struck::face_savoring_food: :unknown: :constructor: 配置:foo::heart: ';
       const boost: DiscourseBoost = {
         id: 19,
         user: { source: 'linuxdo', username: 'bob', url: 'https://linux.do/u/bob' },
-        content: [
-          { text: '难道说安卓:star_struck::face_savoring_food: :unknown: :constructor: ' },
-          { emoji: ':heart:', imageUrl: emojiUrls.heart }
-        ],
+        content: [{ text }, { emoji: ':heart:', imageUrl: emojiUrls.heart }],
         canDelete: false
       };
       const siteExtension = { boosts: [boost], canBoost: true };
@@ -449,10 +447,11 @@ describe('LinuxDo native post interactions', () => {
         target === 'opening' ? { ...opening, siteExtension } : { ...opening, replies: [{ ...reply, siteExtension }] }
       );
       const view = await render(<Harness emojiCatalog={{}} />, { wrapper: QueryTestWrapper });
-      const label = '加电 难道说安卓:star_struck::face_savoring_food: :unknown: :constructor: :heart:';
+      const label = `加电 ${text}:heart:`;
       expect(within(view.getByLabelText(label)).queryByLabelText(':star_struck:')).toBeNull();
       await view.rerender(<Harness />);
       const bubble = within(view.getByLabelText(label));
+      expect(bubble.getByText(/配置:foo::heart:/)).toBeTruthy();
       expect(bubble.getByLabelText(':star_struck:')).toHaveProp(
         'source',
         expect.arrayContaining([expect.objectContaining({ uri: emojiUrls.star_struck })])

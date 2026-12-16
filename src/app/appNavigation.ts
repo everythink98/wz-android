@@ -23,6 +23,7 @@ function appScreenForRouteName(routeName?: string): Screen {
   if (routeName === 'User') return 'user';
   if (routeName === 'Library') return 'library';
   if (routeName === 'NotificationDetail' || routeName === 'NotificationSettings') return 'notifications';
+  if (routeName === 'LinuxDoStore' || routeName === 'StorePage') return 'more';
   if (routeName === 'NodeSeekCredits' || routeName === 'LinuxDoCredit' || routeName === 'NetworkSettings')
     return 'more';
   if (routeName === 'search' || routeName === 'more' || routeName === 'notifications') return routeName;
@@ -99,6 +100,10 @@ export function openNodeSeekCreditsRoute(destination: RootStackParamList['NodeSe
   if (!navigationRef.isReady()) return false;
   navigationRef.dispatch(StackActions.push('NodeSeekCredits', destination));
   return true;
+}
+
+export function openLinuxDoStoreRoute() {
+  if (navigationRef.isReady()) navigationRef.dispatch(StackActions.push('LinuxDoStore', { kind: 'catalog' }));
 }
 
 export function openLinuxDoCreditRoute(destination: RootStackParamList['LinuxDoCredit']) {

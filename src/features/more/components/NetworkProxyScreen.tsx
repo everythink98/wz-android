@@ -3,7 +3,8 @@ import { recordUserInteraction } from '@/platform/network/userPresence';
 import type { MoreScreenStyles } from '../styles';
 import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { NavigationContext } from '@react-navigation/native';
-import { Alert, BackHandler, Keyboard, Pressable, ScrollView, Text, useWindowDimensions, View } from 'react-native';
+import { BackHandler, Keyboard, Pressable, ScrollView, Text, useWindowDimensions, View } from 'react-native';
+import { AppDialog, useDialogSignal } from '@/ui/controls/appDialog';
 import { ArrowLeft, Check, Pencil, Plus, Trash2, X } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { SettingsFormActions } from './SettingsControls';
@@ -113,6 +114,7 @@ export function NetworkProxyScreen({
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const keyboardHeight = useKeyboardState((keyboard) => (keyboard.isVisible ? keyboard.height : 0));
   const opening = useMemo(() => (active ? {} : null), [active]);
+  const dialogSignal = useDialogSignal(opening);
   const activeOpening = useRef<ProxyOpeningState>(opening ? { phase: 'ready', opening } : { phase: 'closed' });
   const draftProfile = useMemo(() => profileFromDraft(draft), [draft]);
   const errors = useMemo(() => validateNetworkProxyProfile(draftProfile), [draftProfile]);
@@ -187,7 +189,8 @@ export function NetworkProxyScreen({
       return activeOpening.current === request;
     } catch (error) {
       if (activeOpening.current !== request) return false;
-      Alert.alert('服务器代理', errorMessage(error));
+      const signal = dialogSignal();
+      if (signal) AppDialog.show('服务器代理', errorMessage(error), undefined, { signal });
       return false;
     } finally {
       if (activeOpening.current === request) {
@@ -241,8 +244,11 @@ export function NetworkProxyScreen({
   };
 
   const confirmDeleteProfiles = (ids: readonly string[], message: string, onDeleted: () => void) => {
-    Alert.alert('删除代理', message, [
-      { text: '取消', style: 'cancel' },
+    const signal = dialogSignal();
+    if (!signal) return;
+    AppDialog.confirm(
+      '删除代理',
+      message,
       {
         text: '删除',
         style: 'destructive',
@@ -252,8 +258,9 @@ export function NetworkProxyScreen({
           });
           if (result) onDeleted();
         }
-      }
-    ]);
+      },
+      { signal }
+    );
   };
 
   const deleteSelectedProfiles = () =>

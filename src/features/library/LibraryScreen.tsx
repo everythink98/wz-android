@@ -3,7 +3,6 @@ import { useStartupPageLayout } from '@/ui/navigation/startupPageLayout';
 import { createLibraryStyles, type LibraryStyles } from './styles';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement, type RefObject } from 'react';
 import {
-  Alert,
   AppState,
   Platform,
   Pressable,
@@ -15,6 +14,7 @@ import {
   type ViewStyle,
   type ViewInstance
 } from 'react-native';
+import { AppDialog, useDialogSignal } from '@/ui/controls/appDialog';
 import { FlashList, type FlashListRef, type ListRenderItem } from '@shopify/flash-list';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ChevronDown, Star, Trash2, type LucideIcon } from 'lucide-react-native';
@@ -395,23 +395,27 @@ export const LibraryScreen = memo(function LibraryScreen({
     onCategoryFilter(value);
     scrollLibraryToTop(libraryTab);
   });
-  // The toolbar stays mounted. Each dialog retains the action from the visit that opened it.
+  // The toolbar stays mounted. The visit changes when the route, filters or app focus changes.
+  const dialogVisit = useMemo(() => ({ libraryTab, isCurrentVisit }), [libraryTab, isCurrentVisit]);
+  const dialogSignal = useDialogSignal(active ? dialogVisit : null);
   const confirmRemoveFavorite = useLatestCallback((topic: Topic) => {
-    if (libraryTab !== 'favorites' || isCurrentVisit?.() === false) return;
-    Alert.alert('确定取消收藏吗？', topic.title || '这条收藏将从本机移除。', [
-      { text: '取消', style: 'cancel' },
-      { text: '确定', style: 'destructive', onPress: () => onRemove(topic, 'favorites') }
-    ]);
+    const signal = dialogSignal();
+    if (!signal || libraryTab !== 'favorites' || isCurrentVisit?.() === false) return;
+    AppDialog.confirm(
+      '确定取消收藏吗？',
+      topic.title || '这条收藏将从本机移除。',
+      { text: '确定', style: 'destructive', onPress: () => onRemove(topic, 'favorites') },
+      { signal }
+    );
   });
   const confirmClearHistory = useLatestCallback(() => {
-    if (libraryTab !== 'history' || historyCountToClear <= 0 || isCurrentVisit?.() === false) return;
-    Alert.alert(
+    const signal = dialogSignal();
+    if (!signal || libraryTab !== 'history' || historyCountToClear <= 0 || isCurrentVisit?.() === false) return;
+    AppDialog.confirm(
       '清空历史？',
       `将清空所有来源的 ${historyCountToClear} 条本机历史记录，包括已停用来源。清空后无法恢复。`,
-      [
-        { text: '取消', style: 'cancel' },
-        { text: '清空', style: 'destructive', onPress: onClearHistory }
-      ]
+      { text: '清空', style: 'destructive', onPress: onClearHistory },
+      { signal }
     );
   });
   const removeHistory = useLatestCallback((topic: Topic) => {

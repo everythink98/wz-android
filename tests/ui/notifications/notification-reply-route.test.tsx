@@ -14,7 +14,7 @@ import {
 import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { createNavigationContainerRef, NavigationContainer } from '@react-navigation/native';
 import { focusManager } from '@tanstack/react-query';
-import { Alert } from 'react-native';
+import { AppDialog } from '@/ui/controls/appDialog';
 import type { ForumNotification } from '@/domain/notifications/models';
 import { NotificationDetailRoute } from '@/features/notifications/NotificationDetailRoute';
 import {
@@ -191,7 +191,7 @@ async function openReplyEditor(
   }
 }
 
-function lastAlertButton(alert: jest.SpiedFunction<typeof Alert.alert>, text: string) {
+function lastAlertButton(alert: jest.SpiedFunction<typeof AppDialog.show>, text: string) {
   return alert.mock.calls.at(-1)?.[2]?.find((button) => button.text === text);
 }
 
@@ -442,7 +442,7 @@ describe('notification reply route', () => {
       .mockResolvedValueOnce({ confirmed: true });
     const gateway = conversationGateway(privateNotification, { replyToConversation });
     const runtime = routeRuntime(gateway);
-    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
     const view = await render(
       notificationDetailTree(runtime, { notification: privateNotification, identityKey: 'nodeseek:new-account' }),
       { wrapper: QueryTestWrapper }
@@ -552,7 +552,7 @@ describe('notification reply route', () => {
         readAccess: () => ({ identityKey: 'nodeseek:new-account', userId: 'new-account', fetcher })
       });
       const runtime = routeRuntime(gateway);
-      const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+      const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
       const { navigation, view } = await renderFocusDetailRoute(runtime, privateNotification, 'nodeseek:new-account');
       try {
         await openReplyEditor(view, '发私信', '只发送一次');
@@ -982,7 +982,7 @@ describe('notification reply route', () => {
       });
       expect(mockDetailNavigationProps.replyUploading).toBe(false);
       expect(createUploadReceiptAttempt(appQueryClient, key).needsReview).toBe(true);
-      const alert = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+      const alert = jest.spyOn(AppDialog, 'show').mockImplementation((_title, _message, buttons) => {
         buttons?.find((button) => button.style === 'cancel')?.onPress?.();
       });
       try {
@@ -1091,7 +1091,7 @@ describe('notification reply route', () => {
     });
     const runtime = sourceRouteRuntime(gateway, 'linuxdo', 'linuxdo:7');
     const navigation = createNavigationContainerRef<FocusTestStackParamList>();
-    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
     const view = await render(linuxDoDetailTree(runtime, item, navigation), { wrapper: QueryTestWrapper });
     try {
       await openReplyEditor(view, '回复私信', '待发送私信');
@@ -1335,7 +1335,7 @@ describe('notification reply route', () => {
     });
     const runtime = sourceRouteRuntime(gateway, 'linuxdo', 'linuxdo:7', { writableSession: true });
     const alert = jest
-      .spyOn(Alert, 'alert')
+      .spyOn(AppDialog, 'show')
       .mockImplementationOnce((_title, _message, buttons) => {
         buttons?.find((button) => button.text === '已核对，重新上传')?.onPress?.();
       })

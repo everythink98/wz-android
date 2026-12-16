@@ -86,6 +86,10 @@ export function MoreRoute() {
       center: {
         ...center,
         openCredits: guardedAction(navigation.isFocused, center.openCredits),
+        openLinuxDoStore: guardedAction(navigation.isFocused, () => {
+          closeAccountSurfaces();
+          center.openLinuxDoStore();
+        }),
         openLinuxDoCredit: guardedAction(navigation.isFocused, center.openLinuxDoCredit),
         linuxDoCredit: {
           ...center.linuxDoCredit,
@@ -108,7 +112,7 @@ export function MoreRoute() {
         }
       }
     };
-  }, [active, isCurrentVisit, navigation, runtime.account]);
+  }, [active, closeAccountSurfaces, isCurrentVisit, navigation, runtime.account]);
   const utilities = useMemo(
     () => ({
       library: {

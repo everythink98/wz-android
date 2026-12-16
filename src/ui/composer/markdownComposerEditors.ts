@@ -1304,10 +1304,7 @@ export function htmlHasMergedTableCells(html: string) {
 }
 
 export function sanitizePastedHtml(html: string) {
-  if (htmlHasMergedTableCells(html)) {
-    window.alert('合并单元格无法无损发布为 GFM，已拒绝粘贴该表格。');
-    return '';
-  }
+  if (htmlHasMergedTableCells(html)) return '';
   return DOMPurify.sanitize(html, {
     ALLOWED_TAGS: [
       'p',

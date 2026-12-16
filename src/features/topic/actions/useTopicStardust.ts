@@ -31,6 +31,7 @@ export function useTopicStardust({
   getNodeSeekUserAgent,
   notify,
   authenticatedFetcher,
+  actionDialogSignal,
   ownsActionVisit,
   executeMutation,
   runNodeSeekRequest,
@@ -160,7 +161,7 @@ export function useTopicStardust({
             notify(message);
             throw new HandledMutationError(message, 'failure', 'invalid_response', false, true);
           }
-          if (!(await confirmNodeSeekStardustPayment(receive, receiverName))) {
+          if (!(await confirmNodeSeekStardustPayment(actionDialogSignal(), receive, receiverName))) {
             outcome = 'canceled';
             throw new HandledMutationError('已取消付款', 'canceled', 'canceled');
           }
@@ -198,7 +199,7 @@ export function useTopicStardust({
       });
       return outcome;
     },
-    [ownsActionVisit, executeMutation, notify, runNodeSeekRequest, actionTopic]
+    [actionDialogSignal, ownsActionVisit, executeMutation, notify, runNodeSeekRequest, actionTopic]
   );
   return {
     stardustPayments,

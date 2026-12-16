@@ -6,6 +6,7 @@ export function discourseEmojiUrlMapFromData(data: unknown, baseUrl: string): Di
   if (!isRecord(data)) {
     return urls;
   }
+  const tonable = new Set<string>();
   Object.values(data).forEach((group) => {
     if (!Array.isArray(group)) {
       return;
@@ -16,10 +17,21 @@ export function discourseEmojiUrlMapFromData(data: unknown, baseUrl: string): Di
       }
       const name = String(emoji.name || '').trim();
       const url = absoluteUrl(emoji.url, baseUrl);
-      if (name && url) {
+      if (name && url?.startsWith('https://')) {
         urls[name] = url;
+        if (emoji.tonable === true) tonable.add(name);
+        else tonable.delete(name);
       }
     });
   });
+  // Append Discourse's skin tones after the site's entries so the bounded composer catalog keeps its order.
+  for (const name of tonable) {
+    const png = /^([^?#]+)\.png([?#].*)?$/.exec(urls[name]);
+    if (!png) continue;
+    const [, base, suffix = ''] = png;
+    for (let tone = 2; tone <= 6; tone++) {
+      urls[`${name}:t${tone}`] ??= `${base}/${tone}.png${suffix}`;
+    }
+  }
   return urls;
 }

@@ -2,7 +2,7 @@ import { jest } from '@jest/globals';
 import { focusManager } from '@tanstack/react-query';
 import { act, renderHook as renderNativeHook } from '@testing-library/react-native';
 import type { DatabaseSync } from 'node:sqlite';
-import { Alert, type AlertButton } from 'react-native';
+import { AppDialog, type DialogButton } from '@/ui/controls/appDialog';
 import {
   authenticatedReadPlan,
   createSiteSessionStates,
@@ -158,25 +158,25 @@ export function composerEditorHandle(
 }
 
 export type AlertButtonMatcher =
-  string | { style: NonNullable<AlertButton['style']> } | ((buttons: AlertButton[]) => AlertButton | undefined);
+  string | { style: NonNullable<DialogButton['style']> } | ((buttons: DialogButton[]) => DialogButton | undefined);
 
 export function mockAlertPress(match: AlertButtonMatcher, { once = false } = {}) {
   const select =
     typeof match === 'string'
-      ? (buttons: AlertButton[]) => buttons.find((button) => button.text === match)
+      ? (buttons: DialogButton[]) => buttons.find((button) => button.text === match)
       : typeof match === 'function'
         ? match
-        : (buttons: AlertButton[]) => buttons.find((button) => button.style === match.style);
-  const impl: typeof Alert.alert = (_title, _message, buttons) => {
+        : (buttons: DialogButton[]) => buttons.find((button) => button.style === match.style);
+  const impl: typeof AppDialog.show = (_title, _message, buttons) => {
     if (buttons) select(buttons)?.onPress?.();
   };
-  const spy = jest.spyOn(Alert, 'alert');
+  const spy = jest.spyOn(AppDialog, 'show');
   return once ? spy.mockImplementationOnce(impl) : spy.mockImplementation(impl);
 }
 
 export function captureAlertButton(text: string) {
   let latest: (() => void) | undefined;
-  const spy = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+  const spy = jest.spyOn(AppDialog, 'show').mockImplementation((_title, _message, buttons) => {
     const press = buttons?.find((button) => button.text === text)?.onPress;
     latest = press ? () => press() : undefined;
   });

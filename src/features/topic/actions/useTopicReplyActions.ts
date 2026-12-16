@@ -66,6 +66,7 @@ async function runReplyChange<Result>({
   queryClient,
   ticket,
   actionKey,
+  dialogSignal,
   isCurrent,
   notify,
   send
@@ -73,6 +74,7 @@ async function runReplyChange<Result>({
   queryClient: QueryClient;
   ticket: WritableSessionTicket;
   actionKey: string;
+  dialogSignal: AbortSignal | null;
   isCurrent: () => boolean;
   notify: (message: string) => void;
   send: (delivery: TopicWriteDelivery, assertCurrent: () => void) => Promise<Result>;
@@ -86,6 +88,7 @@ async function runReplyChange<Result>({
   assertCurrent();
   if (awaitingReceipt) {
     const retry = await askTopicAction(
+      dialogSignal,
       '上次回复操作结果未知',
       '请先刷新原帖核对。确认仍需提交时再继续。',
       '核对后重试'
@@ -141,6 +144,7 @@ export function useTopicReplyActions({
   topicReplies,
   topicSession,
   executeMutation,
+  actionDialogSignal,
   ownsActionVisit,
   decisionFor,
   getReplyComposerIntent,
@@ -350,7 +354,7 @@ export function useTopicReplyActions({
         if (!canConfirm()) throw new HandledMutationError('回复确认已取消', 'canceled', 'canceled');
       };
       const confirmReplacement = async (poll: PendingNodeSeekPoll) =>
-        canConfirm() && (await confirmNodeSeekPollReplacement(poll)) && canConfirm();
+        canConfirm() && (await confirmNodeSeekPollReplacement(actionDialogSignal(), poll)) && canConfirm();
       const materializePolls = (ticket: WritableSessionTicket, beforeSend: () => void) =>
         materializeNodeSeekPolls({
           content,
@@ -395,6 +399,7 @@ export function useTopicReplyActions({
               queryClient,
               ticket,
               actionKey,
+              dialogSignal: actionDialogSignal(),
               notify,
               isCurrent: () => canConfirm() && isWritableSessionTicketCurrent(ticket),
               send: async (replyDelivery, assertCurrent) => {
@@ -516,7 +521,12 @@ export function useTopicReplyActions({
           if (submission.phase === 'uncertain') {
             const confirmed =
               canConfirm() &&
-              (await askTopicAction('上次回复可能已发送', '请先刷新原帖核对。仍要重发可能造成重复回复。', '仍要重发'));
+              (await askTopicAction(
+                actionDialogSignal(),
+                '上次回复可能已发送',
+                '请先刷新原帖核对。仍要重发可能造成重复回复。',
+                '仍要重发'
+              ));
             if (!confirmed || !canConfirm())
               throw new HandledMutationError('已取消重新发送回复', 'canceled', 'canceled');
           }
@@ -651,6 +661,7 @@ export function useTopicReplyActions({
     [
       assertReplyNotEnded,
       assertCurrentReplyEdit,
+      actionDialogSignal,
       cacheKeys,
       ownsActionVisit,
       executeMutation,
@@ -735,6 +746,7 @@ export function useTopicReplyActions({
             queryClient,
             ticket,
             actionKey,
+            dialogSignal: actionDialogSignal(),
             notify,
             isCurrent,
             send: (replyDelivery, beforeSend) =>
@@ -777,6 +789,7 @@ export function useTopicReplyActions({
       });
     },
     [
+      actionDialogSignal,
       cacheKeys,
       executeMutation,
       notify,
@@ -811,6 +824,7 @@ export function useTopicReplyActions({
         return;
       }
       confirmTopicAction(
+        actionDialogSignal(),
         '删除回复',
         quote
           ? '删除此回复将扣除 ' +
@@ -827,7 +841,15 @@ export function useTopicReplyActions({
         () => finishDiagnosticTrace(trace, 'canceled', { reason: 'canceled' })
       );
     },
-    [ownsActionVisit, deleteReplyConfirmed, actionTopic, notify, openOriginalPage, siteSessionViewModels.yaohuo]
+    [
+      actionDialogSignal,
+      ownsActionVisit,
+      deleteReplyConfirmed,
+      actionTopic,
+      notify,
+      openOriginalPage,
+      siteSessionViewModels.yaohuo
+    ]
   );
   useEffect(() => {
     if (

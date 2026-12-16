@@ -204,6 +204,20 @@ function forumSelectionTokenForBlockText(text: string) {
   return forumSelectionTokenFromUnits(forumSelectionUnitsForBlockText(text));
 }
 
+// Text rendered outside HTML keeps its exact whitespace. Native offsets count
+// the visible text in UTF-16 and the copy operation reinserts each inline label.
+export function forumSelectionTokenForInlineText(parts: readonly (string | { label: string })[]) {
+  let text = '';
+  const tape: { at: number; text: string }[] = [];
+  for (const part of parts) {
+    if (typeof part === 'string') text += part;
+    else tape.push({ at: text.length, text: part.label });
+  }
+  return text && tape.length
+    ? forumSelectionTokenFromUnits([{ kind: 'owner', owner: { text, tape, trailing: [] } }])
+    : undefined;
+}
+
 type ForumSemanticRowBase = {
   readonly ancestorFrames: readonly ForumContentAncestorFrame[];
   readonly keySuffix: string;

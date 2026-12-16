@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Alert } from 'react-native';
+import { AppDialog, useDialogSignal } from '@/ui/controls/appDialog';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import { NODEIMAGE_AUTH_URL, NODEIMAGE_URL } from '@/domain/forum/sourceUrls';
 import { errorMessage } from '@/platform/network/errors';
@@ -334,6 +334,7 @@ export function useNodeImageAuthController({
   ]);
 
   const mountedDocument = mountPermitted && host.phase === 'document' ? host.document : null;
+  const reconnectSignal = useDialogSignal(mountedDocument);
   useEffect(() => {
     const current = hostRef.current;
     if (!mountedDocument || current.phase !== 'document' || current.document !== mountedDocument) return;
@@ -677,18 +678,16 @@ export function useNodeImageAuthController({
             await finish(flow, { kind: 'success', apiKey, owner: flow.owner });
           },
           connectTarget: webViewRef.current,
-          requestReconnect: () =>
-            new Promise<boolean>((resolve) => {
-              Alert.alert(
-                '重新授权 NodeImage？',
-                '现有会话的账号归属无法核对。继续将通过当前 NodeSeek 账号重新连接，可能占用一次 Connect 额度。',
-                [
-                  { text: '取消', style: 'cancel', onPress: () => resolve(false) },
-                  { text: '重新授权', onPress: () => resolve(true) }
-                ],
-                { cancelable: true, onDismiss: () => resolve(false) }
-              );
-            }),
+          requestReconnect: () => {
+            const signal = reconnectSignal();
+            if (!signal) return Promise.resolve(false);
+            return AppDialog.ask(
+              '重新授权 NodeImage？',
+              '现有会话的账号归属无法核对。继续将通过当前 NodeSeek 账号重新连接，可能占用一次 Connect 额度。',
+              { text: '重新授权' },
+              { signal }
+            );
+          },
           fail: (message) =>
             failFlow(
               flow,
@@ -703,7 +702,7 @@ export function useNodeImageAuthController({
         }
       ).catch((messageError) => failFlow(flow, errorMessage(messageError)));
     },
-    [failFlow, finish, mountDocument, mountPermittedRef, readRuntime]
+    [failFlow, finish, mountDocument, mountPermittedRef, readRuntime, reconnectSignal]
   );
 
   useEffect(() => {

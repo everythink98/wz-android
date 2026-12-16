@@ -1,4 +1,5 @@
-import { Alert, Text, View, type StyleProp, type ViewStyle } from 'react-native';
+import { Text, View, type StyleProp, type ViewStyle } from 'react-native';
+import { AppDialog } from '@/ui/controls/appDialog';
 import { ProgressBar } from 'react-native-paper';
 import type { UploadProgressEvent } from '@/platform/network/request';
 import { AppButton } from '@/ui/controls/ButtonControls';
@@ -55,20 +56,18 @@ function confirmUploadChoice<T>(
   choices: { text: string; value: T }[],
   signal?: AbortSignal
 ) {
-  if (signal?.aborted) return Promise.resolve(undefined);
   const { promise, resolve } = Promise.withResolvers<T | undefined>();
   const cancel = () => resolve(undefined);
-  signal?.addEventListener('abort', cancel, { once: true });
-  Alert.alert(
+  AppDialog.show(
     title,
     message,
     [
       { text: '取消', style: 'cancel', onPress: cancel },
       ...choices.map(({ text, value }) => ({ text, onPress: () => resolve(value) }))
     ],
-    { cancelable: true, onDismiss: cancel }
+    { signal }
   );
-  return promise.finally(() => signal?.removeEventListener('abort', cancel));
+  return promise;
 }
 
 export function confirmUploadRetry(allowBackup = false, signal?: AbortSignal) {

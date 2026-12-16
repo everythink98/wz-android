@@ -49,6 +49,7 @@ import { createNotificationGateway } from '@/sources/notificationGateway';
 import { readForegroundNotificationAccess } from '@/sources/notificationForegroundAccess';
 import type { DiagnosticEvent } from '@/platform/diagnostics/diagnosticPolicy';
 import { REQUEST_CANCELED_MESSAGE, type Fetcher } from '@/platform/network/request';
+import type { StoreAccess } from '@/platform/network/storeAccess';
 import type { SearchResponse, Source } from '@/domain/forum/models';
 import { LOGIN_FORM_ADAPTERS } from '@/domain/session/loginFormAdapters';
 import { QueryTestWrapper } from '../QueryTestWrapper';
@@ -5349,6 +5350,16 @@ it.each(verificationRecoveryProofModes)(
   45_000
 );
 
+it('exposes only Store access commands through the account center', async () => {
+  const { result, unmount } = await renderRuntime(async () => new Response('{}'));
+  const commands = { connect: true, disconnect: true, pay: true, restore: true } satisfies Record<
+    keyof StoreAccess | keyof typeof result.current.center.store,
+    true
+  >;
+  expect(Object.keys(result.current.center.store).sort()).toEqual(Object.keys(commands).sort());
+  await unmount();
+});
+
 it('keeps a dedicated read verification on its originating tab with the measured bottom bar uncovered', async () => {
   let runtime!: ReturnType<typeof useAccountRuntime>;
   const fetcher: Fetcher = async () => new Response('{}');
@@ -5393,7 +5404,13 @@ it('keeps a dedicated read verification on its originating tab with the measured
       recoveryNavigation: { getPublishedRoute, getRoute, hasRoute, subscribe, tabBarHeight: 68 },
       screen: getScreen()
     });
-    useAppBackHandler({ closeTopmostAccountSurface: runtime.hosts.closeTopmostSurface, getCurrentScreen: getScreen });
+    useAppBackHandler({
+      routesReady: runtime.read.sessionsReady,
+      linuxDoVerificationVisible: runtime.hosts.linuxDoVerificationVisible,
+      closeTopmostAccountSurface: runtime.hosts.closeTopmostSurface,
+      getCurrentScreen: getScreen,
+      subscribeNavigation: subscribe
+    });
     return (
       <>
         <ComposerBottomSheet

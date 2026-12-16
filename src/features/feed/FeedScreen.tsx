@@ -66,6 +66,7 @@ import { NavigationBackdropTarget, NavigationGlass } from '@/ui/navigation/Navig
 import { LoadingCover } from '@/ui/controls/ContentLoadingPlaceholder';
 import { useFeedListPaint } from './useFeedListPaint';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
+import { useScopedVisit, useVisitCallback, type ScopedVisit } from '@/ui/hooks/useScopedVisit';
 
 const AUTO_LOAD_SCROLL_STEP = 80;
 const FeedPager = memo(TabView);
@@ -80,6 +81,8 @@ export const FeedScreen = memo(function FeedScreen({
   feedHasMore,
   feedManualContinuation,
   feedItems,
+  feedScope,
+  newTopics,
   carouselTopics,
   feedOutcomeKind,
   feedRefreshFailed,
@@ -116,6 +119,14 @@ export const FeedScreen = memo(function FeedScreen({
   feedHasMore: boolean;
   feedManualContinuation?: boolean;
   feedItems: Topic[];
+  feedScope?: string;
+  newTopics?: {
+    count: number;
+    loading: boolean;
+    disabled?: boolean;
+    onPress: () => void;
+    highlighted?: ReadonlySet<string>;
+  };
   carouselTopics?: Topic[];
   feedOutcomeKind?: SourceLoadOutcomeKind;
   feedRefreshFailed?: boolean;
@@ -153,6 +164,10 @@ export const FeedScreen = memo(function FeedScreen({
     styles.feedFixedHeader.paddingTop + styles.feedSourceTab.minHeight
   );
   const [secondaryHeaderHeight, setSecondaryHeaderHeight] = useState(48);
+  const selection = `${feedSource}:${feedFilter}:${categoryFilter}:${readingFilter}`;
+  const listVisit = useScopedVisit(feedScope ?? selection);
+  const [deferredFor, setDeferredFor] = useState<ScopedVisit>();
+  const deferNewTopics = deferredFor === listVisit;
   const internalListRef = useRef<FlashListRef<Topic>>(null);
   const listRef = scrollRef || internalListRef;
   const { width: pagerWidth, height: pagerHeight } = useWindowDimensions();
@@ -164,7 +179,7 @@ export const FeedScreen = memo(function FeedScreen({
     reset: resetCreateAction
   } = useScrollActionVisibility({
     active,
-    resetKey: `${feedSource}:${feedFilter}:${categoryFilter}:${readingFilter}`
+    resetKey: selection
   });
   const enabledFeedSourceItems = useMemo(() => sourceFilterItems(enabledFeedSources), [enabledFeedSources]);
   const categoryGroups = useMemo(() => feedCategoriesBySource(categories), [categories]);
@@ -263,8 +278,13 @@ export const FeedScreen = memo(function FeedScreen({
     ]
   );
 
-  const handleScroll = useLatestCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
+  const handleScroll = useVisitCallback(listVisit, (event: NativeSyntheticEvent<NativeScrollEvent>) => {
     const offsetY = Math.max(0, event.nativeEvent.contentOffset.y);
+    // Never add or remove the header above a reader who has already scrolled into the list.
+    if (feedSource === 'linuxdo' && feedFilter === 'latest') {
+      if (!offsetY) setDeferredFor(undefined);
+      else if (!newTopics?.count) setDeferredFor(listVisit);
+    }
     updateCreateActionForScroll(event);
     if (shouldLoadMoreFeedFromScroll(event.nativeEvent)) {
       requestFeedLoadMore('scroll', offsetY);
@@ -290,6 +310,7 @@ export const FeedScreen = memo(function FeedScreen({
   const scrollFeedToTop = useCallback(
     (animated = true) => {
       listRef.current?.scrollToOffset({ offset: 0, animated });
+      setDeferredFor(undefined);
       resetCreateAction();
     },
     [listRef, resetCreateAction]
@@ -362,18 +383,22 @@ export const FeedScreen = memo(function FeedScreen({
     },
     [canChangeFeedSelection, commitFeedSelectionChange, feedFilter, onFeedFilterChange]
   );
+  const highlighted = newTopics?.highlighted;
   const renderTopicItem = useCallback<ListRenderItem<Topic>>(
     ({ index, item: topic }) => (
-      <TopicListCard
-        topicStateIndex={topicStateIndex}
-        showPinned
-        showSource={feedSource === 'all'}
-        testID={index === 0 ? 'feed-topic-first' : undefined}
-        topic={topic}
-        onOpenTopic={onOpenTopic}
-      />
+      <>
+        <TopicListCard
+          topicStateIndex={topicStateIndex}
+          showPinned
+          showSource={feedSource === 'all'}
+          testID={index === 0 ? 'feed-topic-first' : undefined}
+          topic={topic}
+          onOpenTopic={onOpenTopic}
+        />
+        {highlighted?.has(topic.id) ? <View pointerEvents="none" style={styles.newTopicHighlight} /> : null}
+      </>
     ),
-    [feedSource, onOpenTopic, topicStateIndex]
+    [feedSource, highlighted, onOpenTopic, styles, topicStateIndex]
   );
   const renderFeedFilterItem = useCallback(
     (item: { value: SourceFeedFilter; label: string }, last: boolean) => {
@@ -461,6 +486,7 @@ export const FeedScreen = memo(function FeedScreen({
                 }
               ]}
               data={visibleFeedItems}
+              extraData={newTopics?.highlighted}
               keyExtractor={topicKey}
               keyboardShouldPersistTaps="handled"
               nestedScrollEnabled={false}
@@ -483,7 +509,20 @@ export const FeedScreen = memo(function FeedScreen({
               scrollEventThrottle={64}
               {...FEED_LIST_PERFORMANCE_PROPS}
               ListHeaderComponent={
-                feedSource === 'nodeseek' && !allSourcesDisabled && carouselTopics?.length ? (
+                feedSource === 'linuxdo' && feedFilter === 'latest' && !deferNewTopics && newTopics?.count ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{ busy: newTopics.loading }}
+                    disabled={newTopics.disabled || newTopics.loading || refreshing || loadingMore || busy}
+                    onPress={() => canChangeFeedSelection() && newTopics.onPress()}
+                    android_ripple={{ color: theme.line }}
+                    style={styles.newTopicsBanner}
+                  >
+                    <Text accessibilityLiveRegion="polite" style={styles.newTopicsLabel}>
+                      {newTopics.loading ? '正在加载新帖…' : `查看 ${newTopics.count} 个新帖`}
+                    </Text>
+                  </Pressable>
+                ) : feedSource === 'nodeseek' && !allSourcesDisabled && carouselTopics?.length ? (
                   <FeedRouteFocused.Consumer>
                     {(focused) => (
                       <NodeSeekFeedCarousel
@@ -606,6 +645,7 @@ export const FeedScreen = memo(function FeedScreen({
       carouselTopics,
       categoryFilter,
       changeFeedSourceValue,
+      deferNewTopics,
       failedFeedSources,
       feedEmptyText,
       feedFilter,
@@ -620,6 +660,7 @@ export const FeedScreen = memo(function FeedScreen({
       loadMoreErrorMessage,
       loadMoreFailureSignal,
       loadingMore,
+      newTopics,
       handleInitialListLoad,
       onFeedListLoad,
       onFeedRowsLayout,

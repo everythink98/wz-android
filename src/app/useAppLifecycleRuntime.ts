@@ -15,6 +15,7 @@ import { beginDiagnosticTrace, finishDiagnosticTrace } from '@/platform/diagnost
 import { diagnosticRef, type DiagnosticFields } from '@/platform/diagnostics/diagnosticPolicy';
 import { useInitialForegroundRuntime } from './useInitialForegroundRuntime';
 import { recordUserInteraction } from '@/platform/network/userPresence';
+import { AppDialog } from '@/ui/controls/appDialog';
 
 export function useAppLifecycleRuntime() {
   const { height, width } = useWindowDimensions();
@@ -138,6 +139,7 @@ export function useAppLifecycleRuntime() {
         ...fields,
         state: sameRoute ? 'same-screen' : 'applied'
       });
+      if (!sameRoute) AppDialog.dismiss();
       if (!sameRoute || !sameRecoveryRoute) navigationListeners.forEach((listener) => listener());
     },
     [navigationListeners, onDestinationReady]

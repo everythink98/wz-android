@@ -9,6 +9,7 @@ import type { FlashListRef } from '@shopify/flash-list';
 import * as Clipboard from 'expo-clipboard';
 import * as WebBrowser from 'expo-web-browser';
 
+import { parseStoreLink } from '@/domain/store/store';
 import { openHttpUrl } from '@/ui/navigation/openHttpUrl';
 import { useForumMediaSessionIdentity } from '@/platform/media/mediaSessionEpoch';
 import { isLinuxDoPacketPage } from '@/domain/forum/linuxDoPacket';
@@ -257,6 +258,11 @@ function EnabledTopicRoute({ navigation, route, runtime }: TopicRouteProps & { r
       if (!navigation.isFocused()) return;
       if (topic.source === 'linuxdo' && isLinuxDoPacketPage(url)) {
         packetPage.current?.open(url);
+        return;
+      }
+      const destination = topic.source === 'linuxdo' ? parseStoreLink(url) : undefined;
+      if (destination) {
+        navigation.push('LinuxDoStore', destination);
         return;
       }
       openHttpUrl(url, runtime.notify, WebBrowser.openBrowserAsync);

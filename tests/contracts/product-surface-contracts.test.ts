@@ -351,7 +351,48 @@ describe('sourceCatalog, readPlan, feedOptions, searchFilters, and topicActions 
 });
 
 describe('Android manifest and plugin third-party intentFilter guard', () => {
-  const forbiddenForumHosts = ['linux.do', 'nodeseek.com', 'v2ex.com', 'yaohuo.me', 'sov2ex.com', 'google.com'];
+  const forbiddenForumHosts = [
+    'linux.do',
+    'ldcstore.com',
+    'ldspro.qzz.io',
+    'ldstatic.com',
+    'nodeseek.com',
+    'v2ex.com',
+    'yaohuo.me',
+    'sov2ex.com',
+    'google.com'
+  ];
+
+  function pluginForumHosts(source: ts.SourceFile) {
+    const found = new Set<string>();
+    const visit = (node: ts.Node) => {
+      if (
+        ts.isStringLiteralLike(node) ||
+        ts.isTemplateHead(node) ||
+        ts.isTemplateMiddle(node) ||
+        ts.isTemplateTail(node)
+      ) {
+        const literal = node.text.toLowerCase();
+        for (const host of forbiddenForumHosts) if (literal.includes(host)) found.add(host);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+    return [...found];
+  }
+
+  it('recognizes Store and subscription domains in Android host declarations', () => {
+    const plugin = ts.createSourceFile(
+      'plugin.js',
+      `const data = [
+      { 'android:host': 'ldcstore.com' },
+      { 'android:host': 'api2.ldspro.qzz.io' },
+      { 'android:host': 'PING.LDSTATIC.COM' }
+    ];`,
+      ts.ScriptTarget.Latest
+    );
+    expect(pluginForumHosts(plugin)).toEqual(['ldcstore.com', 'ldspro.qzz.io', 'ldstatic.com']);
+  });
 
   it('declares zero third-party forum intentFilters in app.json', () => {
     const appConfig = JSON.parse(readRepoFile('app.json')) as {
@@ -367,10 +408,9 @@ describe('Android manifest and plugin third-party intentFilter guard', () => {
     expect(pluginFiles.length).toBeGreaterThan(0);
 
     for (const file of pluginFiles) {
-      const content = readRepoFile('plugins', file);
-      for (const host of forbiddenForumHosts) {
-        expect(content.toLowerCase()).not.toContain(host);
-      }
+      const plugin = parseSourceFile('plugins', file);
+      expect(pluginForumHosts(plugin), file).toEqual([]);
+      const content = plugin.text;
       if (file === 'withDiscourseAuthRedirect.js') {
         expect(content).not.toMatch(/autoVerify/i);
         expect(content).not.toMatch(/['"`]https?['"`]/i);

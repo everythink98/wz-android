@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals
 import { act, waitFor } from '@testing-library/react-native';
 import { actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
 import { Buffer } from 'node:buffer';
-import { Alert } from 'react-native';
+import { AppDialog } from '@/ui/controls/appDialog';
 import type { DatabaseSync } from 'node:sqlite';
 import { useTopicComposerController } from '@/features/topic-composer/useTopicComposerController';
 import type { TopicComposerRouteRuntimeValue } from '@/features/topic-composer/TopicComposerRouteRuntime';
@@ -404,7 +404,7 @@ async function seedCurrentDraftReceiptAndReopen(status: 'unknown' | 'conflict', 
   return { test, reopened, localBody };
 }
 
-function createDeferredAlertTrigger(dialog: jest.SpiedFunction<typeof Alert.alert>, buttonText: string) {
+function createDeferredAlertTrigger(dialog: jest.SpiedFunction<typeof AppDialog.show>, buttonText: string) {
   return async (invoke: () => Promise<void>) => {
     const expectedCalls = dialog.mock.calls.length + 1;
     const { pending } = await act(() => ({ pending: invoke() }));
@@ -1130,7 +1130,7 @@ describe('创建主题发布控制器', () => {
       await test.change((value) =>
         value.source === 'nodeseek' ? { ...value, rank: 255 } : { ...value, additionalReward: '1000' }
       );
-      const dialog = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+      const dialog = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
       const askCharge = createDeferredAlertTrigger(dialog, '确认保存');
       const oldConfirmation = await askCharge(() => test.current.submit());
       await test.setActive(false);
@@ -1528,7 +1528,7 @@ describe('创建主题发布控制器', () => {
     test.editTransport.state.title = '其他客户端的新标题';
     await actAndWait(() => test.current.reviewLatest());
     const confirm = Promise.withResolvers<() => void>();
-    jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+    jest.spyOn(AppDialog, 'show').mockImplementation((_title, _message, buttons) => {
       confirm.resolve(() => buttons?.find((button) => button.text === '继续编辑')?.onPress?.());
     });
     const entered = Promise.withResolvers<void>();
@@ -1975,7 +1975,7 @@ describe('创建主题发布控制器', () => {
         test.response(loseResponse);
       }
       const writes = editing ? test.editTransport.writes : test.posts;
-      const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+      const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
       const askAcknowledge = createDeferredAlertTrigger(alert, editing ? '已核对，未保存' : '已核对，未发布');
       await test.submit();
       const checkpoint = await test.readAttempt();

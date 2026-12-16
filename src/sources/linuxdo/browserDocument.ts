@@ -1,3 +1,5 @@
+import type { BrowserFetchOwner } from '@/platform/network/browserFetchIntent';
+
 const LINUXDO_BROWSER_FETCH_SCRIPT = `
 (() => {
   const requestId = __LINUXDO_BROWSER_FETCH_ID__;
@@ -44,7 +46,17 @@ const LINUXDO_BROWSER_FETCH_SCRIPT = `
       const settings = typeof raw === "string" ? JSON.parse(raw) : raw;
       if (!settings || typeof settings !== "object" || Array.isArray(settings) || !Object.keys(settings).length) return "";
       const json = JSON.stringify({ siteSettings: settings }).replace(/</g, "\\\\u003c");
-      return '<html><body><script id="data-preloaded" type="application/json">' + json + '</script></body></html>';
+      let head = "";
+      if (__LINUXDO_FEED__ && location.origin === "https://linux.do") {
+        const key = document.querySelector('meta[name="shared_session_key"]')?.getAttribute("content");
+        if (key) {
+          const meta = document.createElement("meta");
+          meta.name = "shared_session_key";
+          meta.content = key;
+          head = meta.outerHTML;
+        }
+      }
+      return '<html><head>' + head + '</head><body><script id="data-preloaded" type="application/json">' + json + '</script></body></html>';
     } catch {
       return "";
     }
@@ -100,6 +112,9 @@ const LINUXDO_BROWSER_FETCH_SCRIPT = `
 true;
 `;
 
-export function linuxDoBrowserDocument(id: number) {
-  return LINUXDO_BROWSER_FETCH_SCRIPT.replace('__LINUXDO_BROWSER_FETCH_ID__', String(id));
+export function linuxDoBrowserDocument(id: number, owner?: BrowserFetchOwner) {
+  return LINUXDO_BROWSER_FETCH_SCRIPT.replace('__LINUXDO_BROWSER_FETCH_ID__', String(id)).replace(
+    '__LINUXDO_FEED__',
+    String(owner === 'feed')
+  );
 }

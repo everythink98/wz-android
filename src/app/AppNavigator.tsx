@@ -203,6 +203,7 @@ export const AppNavigator = memo(function AppNavigator({
   getReadingSettingsRoute,
   getNetworkSettingsRoute,
   getNodeSeekCreditsRoute,
+  getLinuxDoStoreRoute,
   getLinuxDoCreditRoute,
   getTopicRoute,
   getTopicComposerRoute,
@@ -220,6 +221,7 @@ export const AppNavigator = memo(function AppNavigator({
   getReadingSettingsRoute: () => ComponentType;
   getNetworkSettingsRoute: StackRoute<'NetworkSettings'>;
   getNodeSeekCreditsRoute: StackRoute<'NodeSeekCredits'>;
+  getLinuxDoStoreRoute: StackRoute<'LinuxDoStore'>;
   getLinuxDoCreditRoute: StackRoute<'LinuxDoCredit'>;
   getTopicRoute: StackRoute<'Topic'>;
   getTopicComposerRoute: StackRoute<'TopicComposer'>;
@@ -316,6 +318,11 @@ export const AppNavigator = memo(function AppNavigator({
             name="LinuxDoCredit"
             getComponent={getLinuxDoCreditRoute}
             options={{ headerShown: true, title: 'LDC 收支明细' }}
+          />
+          <Stack.Screen
+            name="LinuxDoStore"
+            getComponent={getLinuxDoStoreRoute}
+            options={{ headerShown: false, freezeOnBlur: false }}
           />
         </Stack.Navigator>
       </NavigationContainer>

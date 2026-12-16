@@ -3,7 +3,9 @@ import { act, renderHook, waitFor } from '@testing-library/react-native';
 import { actRejectAndWait, actStart, actAndWait } from '../../helpers/actAndWait';
 import * as SecureStore from 'expo-secure-store';
 import { useState } from 'react';
-import { Alert } from 'react-native';
+import { AppDialog } from '@/ui/controls/appDialog';
+import { AppDialogHost } from '@/ui/controls/AppDialogHost';
+import { render } from '../render';
 import type { AuthSurfaceCloseReason } from '@/domain/session/authSurfaceCoordinator';
 import type { SessionRuntimeSnapshot } from '@/domain/session/writableSessionGate';
 
@@ -485,10 +487,24 @@ describe('NodeImage auth controller', () => {
     expect(hook.result.current.key.busy).toBe(false);
   });
 
+  it.each(['close', 'source-disabled', 'unmount'] as const)(
+    'dismisses pending NodeImage consent on %s',
+    async (reason) => {
+      const { hook } = await openController();
+      const dialogs = await render(<AppDialogHost />);
+      await sendBridgeMessage(hook, nodeImagePage, 'nodeimage-session-owner-unconfirmed');
+      expect(dialogs.getByText('重新授权 NodeImage？')).toBeTruthy();
+      if (reason === 'unmount') await hook.unmount();
+      else await act(async () => hook.result.current.panel.close(reason === 'close' ? 'close-button' : reason));
+      expect(dialogs.queryByTestId('app-dialog')).toBeNull();
+      expect(nodeImageCredentials.saveNodeImageApiKeyForGeneration).not.toHaveBeenCalled();
+    }
+  );
+
   it.each(['cancel', 'changed-owner'] as const)(
     'does not save or start Connect for an unverifiable NodeImage session after %s',
     async (outcome) => {
-      const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+      const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
       const harness = await openController();
       try {
         await sendBridgeMessage(harness.hook, nodeImagePage, 'nodeimage-session-owner-unconfirmed');
@@ -507,7 +523,7 @@ describe('NodeImage auth controller', () => {
 
   it('keeps user consent independent of the completed session probe deadline', async () => {
     jest.useFakeTimers();
-    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
     const { hook } = await openController();
     await sendBridgeMessage(hook, nodeImagePage, 'nodeimage-session-owner-unconfirmed');
     await act(async () => jest.advanceTimersByTime(90_000));
@@ -1374,7 +1390,7 @@ describe('NodeImage auth controller', () => {
 
   it('requires reconnect confirmation when session reuse carries only username without explicit nodeseek_id (#9)', async () => {
     const store = useRealNodeImageCredentials();
-    const alert = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+    const alert = jest.spyOn(AppDialog, 'show').mockImplementation((_title, _message, buttons) => {
       buttons?.find((button) => button.style === 'cancel')?.onPress?.();
     });
     const { hook } = await openController();

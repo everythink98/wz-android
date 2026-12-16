@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { useFocusEffect, useIsFocused } from '@react-navigation/native';
-import { Alert, AppState, Pressable, ScrollView, SectionList, Text, View } from 'react-native';
+import { AppState, Pressable, ScrollView, SectionList, Text, View } from 'react-native';
+import { AppDialog } from '@/ui/controls/appDialog';
 import { Check, ChevronRight, Copy, RefreshCw } from 'lucide-react-native';
 import * as Clipboard from 'expo-clipboard';
 import { IconButton } from '@/ui/controls/ButtonControls';
@@ -320,10 +321,12 @@ function NetworkSettingsOverview({
     const visit = currentVisit();
     if (!visit || busy) return;
     if (mode === 'system' && committedRuntime.current.canResetDamagedConfiguration) {
-      Alert.alert('重置代理配置？', '将清除损坏的代理配置并恢复跟随系统。之后可以重新添加代理。', [
-        { text: '取消', style: 'cancel' },
-        { text: '重置', style: 'destructive', onPress: () => void choose('system', visit, true) }
-      ]);
+      AppDialog.confirm(
+        '重置代理配置？',
+        '将清除损坏的代理配置并恢复跟随系统。之后可以重新添加代理。',
+        { text: '重置', style: 'destructive', onPress: () => void choose('system', visit, true) },
+        { signal: visit }
+      );
     } else void choose(mode, visit);
   };
   const statusTitle =

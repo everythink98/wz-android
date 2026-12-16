@@ -2,11 +2,12 @@ import { captureDiagnosticEvents } from '../../helpers/diagnosticEvents';
 import { createImageTouch } from '../imageTouchFixture';
 import { describe, expect, it, jest } from '@jest/globals';
 import { createStardustPayments } from '@/features/topic/actions/stardustPayments';
+import * as Clipboard from 'expo-clipboard';
 import { inactivePostInteractionActions } from '../topicInteractionFixture';
 import { LinuxDoPacketViewer } from '@/ui/content/LinuxDoPacketCover';
 import React, { type ReactNode, type RefObject } from 'react';
 import type { FlashListRef } from '@shopify/flash-list';
-import { Platform, StyleSheet, Text, View } from 'react-native';
+import { Platform, StyleSheet, Text, ToastAndroid, View } from 'react-native';
 import type { PanGestureHandlerEventPayload } from 'react-native-gesture-handler';
 import { createGestureController, getByGestureTestId } from 'react-native-gesture-handler/jest-utils';
 import RenderHTML, {
@@ -101,7 +102,7 @@ jest.mock('react-native', () => {
 // Exercise Text's native responder handlers for phrasing links, rather than the preset's passthrough mock.
 jest.unmock('react-native/Libraries/Text/Text');
 
-jest.mock('expo-clipboard', () => ({ setStringAsync: jest.fn(async () => undefined) }));
+jest.mock('expo-clipboard', () => ({ setStringAsync: jest.fn(async () => true) }));
 
 jest.mock('react-native-gesture-handler', () => ({
   ...jest.requireActual<typeof import('react-native-gesture-handler')>('react-native-gesture-handler'),
@@ -671,6 +672,7 @@ function ProductionContentList({
   active = true,
   actions,
   contentWidth = 320,
+  discourseEmojiUrls = {},
   mediaSessionIdentity = 'selection-test',
   settings = selectionReaderData.settings,
   topic,
@@ -685,6 +687,7 @@ function ProductionContentList({
   active?: boolean;
   actions?: Partial<React.ComponentProps<typeof TopicContentList>['actions']>;
   contentWidth?: number;
+  discourseEmojiUrls?: React.ComponentProps<typeof TopicContentList>['discourseEmojiUrls'];
   mediaSessionIdentity?: string;
   settings?: typeof selectionReaderData.settings;
   topic: ReturnType<typeof prepareTopicContent>;
@@ -758,7 +761,7 @@ function ProductionContentList({
       }}
       article={{ busy: false, error: null, topic }}
       currentNodeSeekUser={undefined}
-      discourseEmojiUrls={{}}
+      discourseEmojiUrls={discourseEmojiUrls}
       headerError={null}
       html={{
         ...controller,
@@ -838,6 +841,89 @@ function ProductionContentList({
 }
 
 describe('topic rich-text selection', () => {
+  it('copies an all-image title without Android text anchors', async () => {
+    const title = ':bili_057::bili_057:';
+    const topic = linuxDoTopic({ title, contentHtml: '<p>正文</p>' });
+    const urls = { bili_057: 'https://linux.do/bili.png' };
+    const screen = await render(<ContentListFixture topic={topic} discourseEmojiUrls={urls} />);
+    await act(async () => mockReadingList.onLoad());
+    const header = screen.getByTestId('topic-opening-title');
+    expect(header).toHaveProp('accessibilityLabel', title);
+    expect(within(header).getAllByLabelText(':bili_057:')).toHaveLength(2);
+    const toast = jest.spyOn(ToastAndroid, 'show').mockImplementation(() => undefined);
+    try {
+      jest.mocked(Clipboard.setStringAsync).mockResolvedValueOnce(false);
+      await fireEvent(header, 'longPress');
+      expect(Clipboard.setStringAsync).toHaveBeenCalledWith(title);
+      expect(toast).toHaveBeenLastCalledWith('复制失败', ToastAndroid.SHORT);
+      await fireEvent(header, 'longPress');
+      expect(toast).toHaveBeenLastCalledWith('标题已复制', ToastAndroid.SHORT);
+    } finally {
+      toast.mockRestore();
+    }
+  });
+
+  it('preserves leading and trailing emoji labels at the exact title boundaries', async () => {
+    const title = ':bili_057:中文🙂:heart:';
+    const topic = linuxDoTopic({ title, contentHtml: '<p>正文</p>' });
+    const urls = { bili_057: 'https://linux.do/bili.png', heart: 'https://linux.do/heart.png' };
+    const screen = await render(<ContentListFixture topic={topic} discourseEmojiUrls={urls} />);
+    await act(async () => mockReadingList.onLoad());
+    const header = screen.getByTestId('topic-opening-title');
+    expect(header).toHaveProp('accessibilityLabel', title);
+    const rows = selectionSurfaceProps(screen).rows as (TopicSelectionItem & { nativeId: string })[];
+    const row = rows.find((row) => row.documentId === 'title');
+    expect(row?.nativeId).toBe(header.props.nativeID);
+    expect(JSON.parse(row!.selectionToken).owners[0]).toEqual({
+      text: '中文🙂',
+      tape: [
+        { at: 0, text: ':bili_057:' },
+        { at: 4, text: ':heart:' }
+      ],
+      trailing: []
+    });
+  });
+
+  it('copies title shortcode labels separately from the opening post and tracks image fallbacks', async () => {
+    const title = '标题🙂:bili_057::heart:结束';
+    const topic = linuxDoTopic({ title, contentHtml: '<p>正文</p>' });
+    const urls = { bili_057: 'https://linux.do/bili.png', heart: 'https://linux.do/heart.png' };
+    const screen = await render(<ContentListFixture topic={topic} discourseEmojiUrls={urls} />);
+    await act(async () => mockReadingList.onLoad());
+    const header = () => screen.getByTestId('topic-opening-title');
+    const copy = () => {
+      const rows = selectionSurfaceProps(screen).rows as (TopicSelectionItem & { nativeId: string })[];
+      const selection = rows.find((row) => row.nativeId === header().props.nativeID);
+      expect(selection?.documentId).toBe('title');
+      expect(
+        rows
+          .filter((row) => row.documentId === 'opening')
+          .map((row) => row.selectionToken)
+          .join()
+      ).toContain('正文');
+      return JSON.parse(selection!.selectionToken).owners[0];
+    };
+    expect(copy()).toEqual({
+      text: '标题🙂结束',
+      tape: [
+        { at: 4, text: ':bili_057:' },
+        { at: 4, text: ':heart:' }
+      ],
+      trailing: []
+    });
+    expect(header().props.selectable).toBe(false);
+    await fireEvent(within(header()).getByLabelText(':heart:'), 'error');
+    expect(copy()).toEqual({
+      text: '标题🙂:heart:结束',
+      tape: [{ at: 4, text: ':bili_057:' }],
+      trailing: []
+    });
+    await fireEvent(within(header()).getByLabelText(':bili_057:'), 'error');
+    expect(header()).toHaveTextContent(title);
+    expect(header().props.selectable).toBe(true);
+    expect(header().props.nativeID).toBeUndefined();
+  });
+
   it('reuses opening selection rows when paging replies until a loaded floor fills the expanded quote', async () => {
     const topic: TopicDetail = {
       ...selectionTopic,

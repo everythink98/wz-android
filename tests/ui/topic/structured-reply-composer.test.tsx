@@ -5,6 +5,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { createRef, useState, type ComponentProps } from 'react';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { StructuredReplyComposer, type StructuredReplyComposerHandle } from '@/ui/composer/StructuredReplyComposer';
+import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import type {
   ComposerIntent,
   ComposerPresentation,
@@ -222,6 +223,46 @@ async function withFakeTimers(run: () => Promise<void>) {
 afterEach(() => setDiagnosticWriter(null));
 
 describe('StructuredReplyComposer', () => {
+  it('only shows a merged table warning for the current, writable editor', async () => {
+    const picker = createPickerRoute();
+    const tree = (state: Partial<ComposerProps> = {}) => (
+      <>
+        <StructuredReplyComposer {...composerProps({ initialMode: 'rich', pickerRoute: picker.route, ...state })} />
+        <AppDialogHost />
+      </>
+    );
+    const dialogs = await render(tree());
+    const webView = dialogs.getByTestId('structured-composer-webview');
+    await sendReady(webView, 0);
+    const warn = (documentEpoch = 0, revision = 1) =>
+      sendEditorMessage(webView, 'ERROR', {
+        code: 'merged-table-paste',
+        message: '请先拆分合并的单元格',
+        documentEpoch,
+        revision
+      });
+    await sendNonEmptyState(webView, { revision: 1, mode: 'rich', canUndo: true });
+    await warn(1);
+    await warn(0, 0);
+    expect(dialogs.queryByTestId('app-dialog')).toBeNull();
+    await warn();
+    expect(dialogs.getByText('无法粘贴表格')).toBeTruthy();
+    await fireEvent.press(dialogs.getByText('知道了'));
+    for (const state of [{ readOnly: true }, { dismissPanels: true }, { visible: false }]) {
+      await dialogs.rerender(tree());
+      await warn();
+      expect(dialogs.getByText('无法粘贴表格')).toBeTruthy();
+      await dialogs.rerender(tree(state));
+      expect(dialogs.queryByTestId('app-dialog')).toBeNull();
+      await warn();
+      expect(dialogs.queryByTestId('app-dialog')).toBeNull();
+    }
+    await dialogs.rerender(tree());
+    await picker.triggerBlur(true);
+    await warn();
+    expect(dialogs.queryByTestId('app-dialog')).toBeNull();
+  });
+
   it('settles a template read with a bridge-valid error matching the original request', async () => {
     const failure = '读'.repeat(301);
     const { view, webView } = await mountComposer(

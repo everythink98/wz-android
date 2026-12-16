@@ -343,6 +343,138 @@ test('keeps startup recovery presentation in the Account host capability', () =>
   assert.ok(analyzeArchitecture(rejected).issues.some((issue) => issue.code === 'raw-account-read-capability'));
 });
 
+test('keeps Store access in Account center and detects raw state in local projections', () => {
+  const runtime = (declaration, center) =>
+    architectureFixture({
+      'features/account/useAccountRuntime.ts': `export function useAccountRuntime() {
+      ${declaration}
+      return { read: {}, write: {}, center: { ${center} }, hosts: {} };
+    }`
+    });
+  assert.deepEqual(analyzeArchitecture(runtime('const { access: store } = useStoreAccess();', 'store')).issues, []);
+  for (const [declaration, center] of [
+    ['const store = { session: {} };', 'store'],
+    ['const store = { session: {} } as const;', 'store'],
+    ['const access = { sessionRef: {} };', 'store: access'],
+    ['const access = { sessionRef: {} } satisfies StoreAccess;', 'store: (access as StoreAccess)'],
+    ['const access = { ensure() {} }; const store = access;', 'store'],
+    ['const store = { ...internal };', 'store']
+  ]) {
+    assert.ok(
+      analyzeArchitecture(runtime(declaration, center)).issues.some(
+        (issue) => issue.code === 'raw-account-center-capability'
+      ),
+      declaration
+    );
+  }
+});
+
+test('restricts Store credentials, authorization and order journal to their production owners', () => {
+  const modules = {
+    'platform/storage/storeCredentials.ts':
+      "import * as vault from 'expo-secure-store'; export const read = vault.getItemAsync;",
+    'platform/storage/storeOrderJournal.ts':
+      "import * as vault from 'expo-secure-store'; export const reserve = vault.setItemAsync;",
+    'sources/linuxdo/storeOrders.ts': "import { reserve } from '@/platform/storage/storeOrderJournal';",
+    'sources/storeAuthorization.ts':
+      "import { read } from '@/platform/storage/storeCredentials'; export const authorize = () => read();",
+    'features/account/useStoreAccess.ts': "import { authorize } from '@/sources/storeAuthorization';",
+    'sources/storeAuthorization.test.ts': "import { read } from '@/platform/storage/storeCredentials';",
+    'domain/store/store.ts': 'export type Product = { id: string };',
+    'features/store/StoreRoute.tsx': 'export const StoreRoute = () => null;',
+    'features/store/StoreRouteRuntime.tsx': 'export const Provider = () => null;',
+    'app/AppRoutes.tsx':
+      "import { StoreRoute } from '@/features/store/StoreRoute'; import { Provider } from '@/features/store/StoreRouteRuntime';"
+  };
+  assert.deepEqual(analyzeArchitecture(architectureFixture(modules)).issues, []);
+  const rejected = architectureFixture({
+    ...modules,
+    'features/store/checkout.ts': "export { read } from '@/platform/storage/storeCredentials';",
+    'features/account/read.ts': "const raw = require('@/platform/storage/storeOrderJournal');",
+    'app/authorize.ts': "const start = () => import('@/sources/storeAuthorization');",
+    'domain/store/commerce.ts': 'export type Order = { [key: string]: unknown };'
+  });
+  assert.deepEqual(
+    analyzeArchitecture(rejected)
+      .issues.map(({ code, message }) => [message.split(' ')[0], code])
+      .sort(),
+    [
+      ['app/authorize.ts', 'store-owner-boundary'],
+      ['domain/store/commerce.ts', 'no-untyped-domain-models'],
+      ['features/account/read.ts', 'store-owner-boundary'],
+      ['features/store/checkout.ts', 'store-owner-boundary']
+    ]
+  );
+});
+
+test('keeps a single app dialog host and rejects native and browser alert shortcuts', () => {
+  const modules = {
+    'ui/controls/appDialog.ts': 'export function attachDialogHost() {}',
+    'ui/controls/AppDialogHost.tsx':
+      "import { attachDialogHost } from './appDialog'; export const AppDialogHost = () => attachDialogHost();",
+    'app/AppComposition.tsx':
+      "import { AppDialogHost as Host } from '@/ui/controls/AppDialogHost'; export const AppFrame = () => <Host />;",
+    'ui/controls/status.tsx':
+      "import type { AlertButton } from 'react-native'; export const Status = () => <Text accessibilityRole='alert' />;",
+    'ui/controls/dialog.test.ts': "import { Alert } from 'react-native';"
+  };
+  assert.deepEqual(analyzeArchitecture(architectureFixture(modules)).issues, []);
+  const namespaceHost = architectureFixture({
+    ...modules,
+    'app/AppComposition.tsx':
+      "import * as Dialogs from '@/ui/controls/AppDialogHost'; export const AppFrame = () => <><Dialogs.AppDialogHost /><Dialogs.AppDialogHost /></>;"
+  });
+  assert.ok(analyzeArchitecture(namespaceHost).issues.some((issue) => issue.code === 'single-dialog-host'));
+  const rejected = architectureFixture({
+    ...modules,
+    'app/AppComposition.tsx':
+      "import { AppDialogHost as Host } from '@/ui/controls/AppDialogHost'; export const AppFrame = () => <><Host /><Host /></>;",
+    'features/feed/extra.tsx':
+      "import { AppDialogHost as Another } from '@/ui/controls/AppDialogHost'; export const Screen = () => <Another />;",
+    'features/topic/other.ts': "import { attachDialogHost as bind } from '@/ui/controls/appDialog'; bind();",
+    'ui/native.ts': "import { Alert as Message } from 'react-native'; Message.alert('test');",
+    'ui/namespace.ts': "import * as RN from 'react-native'; RN.Alert.alert('test');",
+    'ui/require.ts': "const { Alert: Notify } = require('react-native');",
+    'ui/web.ts': "window.alert('test');"
+  });
+  assert.deepEqual(
+    analyzeArchitecture(rejected)
+      .issues.map(({ code, message }) => [message.split(' ')[0], code])
+      .sort(),
+    [
+      ['app/AppComposition.tsx', 'single-dialog-host'],
+      ['features/feed/extra.tsx', 'single-dialog-host'],
+      ['features/topic/other.ts', 'single-dialog-host'],
+      ['ui/namespace.ts', 'app-dialog-required'],
+      ['ui/native.ts', 'app-dialog-required'],
+      ['ui/require.ts', 'app-dialog-required'],
+      ['ui/web.ts', 'app-dialog-required']
+    ]
+  );
+});
+
+test('rejects React Native Alert subpaths and global alerts without flagging local bindings', () => {
+  const src = architectureFixture({
+    'ui/aliased.ts': "import Notice from 'react-native/Libraries/Alert/Alert'; Notice.alert('test');",
+    'ui/required.ts': "const Notice = require('react-native/Libraries/Alert/Alert.js');",
+    'ui/imported.ts': "import { report as alert } from './local'; alert('local');",
+    'ui/local.ts': 'export function report(alert: () => void) { alert(); }',
+    'ui/own.ts': 'const alert = () => 42; alert();',
+    'ui/global.ts': "function send(alert: () => void) { alert(); } alert('global');",
+    'ui/shadow.ts': 'function report(window: { alert(): void }) { window.alert(); }'
+  });
+  assert.deepEqual(
+    analyzeArchitecture(src)
+      .issues.map(({ code, message }) => [message.split(' ')[0], code])
+      .sort(),
+    [
+      ['ui/aliased.ts', 'app-dialog-required'],
+      ['ui/global.ts', 'app-dialog-required'],
+      ['ui/required.ts', 'app-dialog-required']
+    ]
+  );
+});
+
 test('allows the notification fetcher without exposing shared Account transports', () => {
   const allowed = architectureFixture({
     'features/account/useAccountRuntime.ts':

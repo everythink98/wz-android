@@ -42,6 +42,7 @@ import type {
 import type { ForumImagePreviewDescriptor } from '@/domain/forum/forumContentMedia';
 import type { ReplyFilter } from '@/features/topic/model/types';
 import { useTopicSessionController, type TopicSessionController } from '@/features/topic/useTopicSessionController';
+import { useOpeningTitle } from '@/features/topic/components/TopicOpeningTitle';
 import * as forumText from '@/domain/forum/text';
 import type { ReplyComposerSheet } from '@/features/topic/components/ReplyComposerSheet';
 import { useHtmlRenderingController } from '@/features/topic/rendering/useHtmlRenderingController';
@@ -363,7 +364,7 @@ jest.mock('@/features/topic/media/TopicBodyMediaCoordinator', () => {
   };
 });
 
-jest.mock('expo-image', () => ({ Image: () => null }));
+jest.mock('expo-image', () => ({ Image: require('react-native').View }));
 jest.mock('expo-clipboard', () => ({ setStringAsync: jest.fn(() => Promise.resolve()) }));
 
 jest.mock('react-native-render-html', () =>
@@ -5280,6 +5281,64 @@ describe('Topic reply filters', () => {
     await fireEvent.changeText(view.getByLabelText('评论内查找'), 'needle');
     await waitFor(() => expect(view.getByTestId('reply-floor-2')).toBeTruthy());
     expect(mockScrollToIndex).not.toHaveBeenCalled();
+  });
+
+  it('copies the original emoji shortcode from a failed topic entry cover', async () => {
+    const title = '暂时打不开 :bili_057:';
+    appQueryClient.setQueryData(forumQueryKeys.emojiUrls('linuxdo'), {
+      bili_057: 'https://cdn3.ldstatic.com/bili.png'
+    });
+    const screen = await renderTopic({
+      topicDetail: { ...topicWithReplies('linuxdo', '3371881', []), title },
+      readingEntry: { ...pendingReadingEntry(undefined), ready: false, windowReady: false },
+      topicReplies: [],
+      topicError: { kind: 'ordinary', message: '暂时无法加载', retryable: true }
+    });
+    expect(screen.getByText('暂时无法加载')).toBeVisible();
+    const header = screen.getByTestId('topic-opening-title');
+    expect(within(header).getByLabelText(':bili_057:')).toBeTruthy();
+    expect(header.props.selectable).toBe(false);
+    const copy = jest.mocked(Clipboard.setStringAsync).mockResolvedValueOnce(true);
+    await fireEvent(header, 'longPress');
+    expect(copy).toHaveBeenCalledWith(title);
+  });
+
+  it('keeps the title selection stable when repeated copies of one emoji fail to load', async () => {
+    const urls = {
+      key: 'https://linux.do/images/emoji/twemoji/key.png?v=16',
+      bili_057: 'https://cdn3.ldstatic.com/bili.png'
+    };
+    const title = '重复:key::key::bili_057:';
+    const opening = [] as const;
+    const { result } = await renderHook(() => useOpeningTitle(title, urls, 'session', true, opening));
+    const fail = result.current.props.onImageError;
+    await act(async () => fail(urls.key));
+    const selection = result.current.selection;
+    expect(selection[0].selectionToken).toContain('重复:key::key:');
+    await act(async () => fail(urls.key));
+    expect(result.current.selection).toBe(selection);
+  });
+
+  it('renders the custom emoji in the linux.do opening title when the catalog arrives', async () => {
+    const title = '招行万事达撬开龟壳了，纪念一下 :bili_057:';
+    const catalog = Promise.withResolvers<DiscourseEmojiUrlMap>();
+    appQueryClient.removeQueries({ queryKey: forumQueryKeys.emojiUrls('linuxdo'), exact: true });
+    const screen = await renderTopic({
+      topicDetail: { ...topicWithReplies('linuxdo', '3371881', []), title },
+      getDiscourseEmojiUrls: () => catalog.promise
+    });
+    const header = () => screen.getByTestId('topic-opening-title');
+    expect(header()).toHaveTextContent(title);
+    const url = 'https://cdn3.ldstatic.com/bili.png';
+    await act(async () => catalog.resolve({ bili_057: url }));
+    await waitFor(() => expect(header()).toHaveTextContent('招行万事达撬开龟壳了，纪念一下'));
+    expect(header().props.selectable).toBe(false);
+    expect(header().props.accessibilityLabel).toBe(title);
+    const image = within(header()).getByLabelText(':bili_057:');
+    expect(image.props.source.uri).toBe(url);
+    await fireEvent(image, 'error');
+    expect(header()).toHaveTextContent(title);
+    expect(header().props.selectable).toBe(true);
   });
 
   it('retries the emoji catalog after a same-topic refresh', async () => {

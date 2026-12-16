@@ -16,7 +16,8 @@ import {
 } from '../../scenarioFixtures';
 import type { VisualScenarioDefinition } from '../../types';
 
-type FeedScenarioState = 'data' | 'disabled' | 'filtered' | 'loading' | 'pagination' | 'reading-favorite';
+type FeedScenarioState =
+  'data' | 'disabled' | 'filtered' | 'loading' | 'new-topics' | 'pagination' | 'reading-favorite';
 
 function createCategories(): Category[] {
   return [
@@ -46,7 +47,8 @@ function topic(source: Source, index: number, categories: Category[]): Topic {
 function FeedScenario({ state }: { state: FeedScenarioState }) {
   const { settings } = useReaderThemeStyles(noStyles);
   const categories = useMemo(() => createCategories(), []);
-  const feedSource: FeedSource = state === 'filtered' || state === 'pagination' ? 'linuxdo' : 'all';
+  const feedSource: FeedSource =
+    state === 'filtered' || state === 'pagination' || state === 'new-topics' ? 'linuxdo' : 'all';
   const readingFilter: ReadingFilter = state === 'reading-favorite' ? 'favorite' : 'all';
   const items = useMemo(() => {
     if (state === 'loading' || state === 'disabled') return [];
@@ -66,7 +68,8 @@ function FeedScenario({ state }: { state: FeedScenarioState }) {
         : {},
     listDensity: settings.listDensity
   };
-  const feedFilter: SourceFeedFilter | undefined = feedSource === 'linuxdo' ? 'hot' : undefined;
+  const feedFilter: SourceFeedFilter | undefined =
+    state === 'new-topics' ? 'latest' : feedSource === 'linuxdo' ? 'hot' : undefined;
   const busy = state === 'loading';
   return (
     <FeedScreen
@@ -74,7 +77,8 @@ function FeedScenario({ state }: { state: FeedScenarioState }) {
       categories={categories}
       categoryFilter={state === 'filtered' ? 'dev' : ''}
       feedFilter={feedFilter}
-      feedFilters={{ ...defaultFeedFilters, linuxdo: 'hot' }}
+      feedFilters={{ ...defaultFeedFilters, linuxdo: feedFilter ?? 'hot' }}
+      newTopics={state === 'new-topics' ? { count: 5, loading: false, onPress: noop } : undefined}
       feedHasMore={state === 'pagination'}
       feedItems={items}
       feedOutcomeKind={busy ? undefined : items.length ? 'data' : 'empty'}
@@ -124,6 +128,13 @@ export const feedVisualScenarios: readonly VisualScenarioDefinition[] = [
     'filtered',
     ['FEED-02', 'FEED-04'],
     ['source', 'category', 'sort']
+  ),
+  scenario(
+    'feed.source.new-topics',
+    'linux.do·最新与新帖提示',
+    'new-topics',
+    ['FEED-02', 'FEED-04'],
+    ['source', 'latest', 'new-topics']
   ),
   scenario(
     'feed.reading.favorite',

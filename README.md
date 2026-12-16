@@ -58,8 +58,10 @@
 **linux.do**
 
 - 浏览与搜索：分类筛选、`最新`/`热门`/`新·所有`/`新·话题`/`新·回复` 排序与原站阅读进度自动同步；登录后原站高级搜索，未登录经受控 Custom Tab 走站点限定 Google 搜索。
+- 「最新」按发帖时间倒序排列。游客和登录用户都能看到当前分类的新帖提示。回复不计入数量，点击横幅才会把一批新帖插到置顶帖下方。
 - 互动与编辑：发帖（版块模板、标签、投票）、编辑本人主帖、回复/编辑/删除回复、点赞、表情回应、Boost、原站书签、投票；离线 Tiptap 富文本与 CodeMirror Markdown 双模式，站内图片与附件上传。
 - 消息与扩展：通知、回复、赞与已有私信/聊天回复（不支持新建私信）；Connect 等级、积分、帖内红包页、应用内 Cloudflare 验证恢复。
+- 从「我的 → linux.do → LD 士多」或 L 站帖子里的商品链接进入商城。游客可浏览分类、筛选商品、查看店铺与评价。连接后可搜索、收藏、领券、订阅卡密补货提醒、兑换和管理订单。付款在 LDC 收银台完成，退款与售后前往士多原站。补货通知在「我的士多 → 系统消息」中查看。
 
 **V2EX**
 
@@ -107,6 +109,7 @@
 | **本地优先** | 无自建后端或云端账号，不提供云同步或服务端内容镜像。 |
 | **登录会话** | NodeSeek、linux.do、妖火的登录 Cookie 由 WebView 与 Android `CookieManager` 按站持有；App 仅在用户从账号中心主动按站清除时删除，原站亦可使会话过期。 |
 | **敏感配置** | NodeImage API Key、可选保存的账号凭据（支持时受 Android 用户身份认证保护）与代理配置存于 Android SecureStore。 |
+| **士多授权与订单** | 按 L 站数字 UID 在 Android SecureStore 保存士多授权与待核对的订单请求，均不进入阅坛备份。可在「我的士多」断开本机授权。为防止重复兑换，原订单结果不明时保留待核对记录。士多再次确认查无原单后，可移除本机记录。 |
 | **本机资料** | 本地收藏、关注、浏览历史以及发帖/编辑主帖草稿存于本机 SQLite；楼层回复草稿仅保留在当前主题页内，离开主题后不持久化。 |
 | **备份脱敏** | JSON 备份导出与恢复过滤 `Cookie`、`token`、`password`、`session`、`sid`、`csrf`、`proxy` 等敏感字段及私信记录。 |
 | **日志脱敏** | 诊断日志与网络日志采用白名单脱敏。 |
@@ -129,6 +132,8 @@
 | **EngageLab** | 在妖火登录中选择 EngageLab 验证时，WebView 访问 `*.engagelab.com` 加载验证组件，并与验证服务交互。 |
 | **阿里云验证码** | 在妖火登录中选择阿里云验证时，WebView 访问 `*.alicdn.com`、`*.aliyuncs.com` 和 `*.aliyun.com` 加载验证组件，并与验证服务交互。 |
 | **LINUX DO 生态** | linux.do 账号中心可读取等级（`connect.linux.do`）和积分（`credit.linux.do`）；站点验证页可能访问 `cdk.linux.do`，帖内红包页使用 `hb.lafi.sh`；认证材料按对应站点使用。 |
+| **linux.do 新帖提示** | 浏览「最新」时，App 向 `ping.ldstatic.com` 发送订阅频道和消息进度，长轮询获取新帖。游客匿名订阅，登录后通过 `X-Shared-Session-Key` 请求头发送 linux.do 提供的共享会话密钥。订阅请求不携带论坛 Cookie。 |
+| **LD 士多** | 打开商城后向 `api2.ldspro.qzz.io` 请求商品等数据，图片由商家指定的图床提供。本人连接时通过 `connect.linux.do`、`ldcstore.com` 和 `*.ldspro.qzz.io` 完成授权。连接后士多会收到账号对应的查询、收藏、领券和订单等请求。支付页面由 `credit.linux.do` 提供。 |
 | **GitHub** | App 启动后首次前台就绪时向 `api.github.com` 检查新版本。「关于阅坛」手动检查和下载 APK，或在「外观」下载可选官方字体时，App 会访问 `github.com` 或 `raw.githubusercontent.com`。选择 linux.do 的应用内 GitHub 登录时，OAuth 授权页由 `github.com` 提供。 |
 | **用户代理** | 仅在用户主动启用应用内 HTTP / SOCKS5 代理时将网络请求经用户指定的代理服务器转发；应用失败 fail-closed，不静默直连。 |
 

@@ -94,7 +94,7 @@ async function readCreditJson(
   return { data: envelope.data, response };
 }
 
-async function readForumIdentity(options: LinuxDoCreditOptions): Promise<{ userId: string; username: string }> {
+export async function readForumIdentity(options: LinuxDoCreditOptions): Promise<{ userId: string; username: string }> {
   if (options.signal?.aborted) throw new RequestCanceledError();
   // Preserve managed forum errors so a real forum 401 can expire its session normally.
   const response = await fetchWithTimeout(

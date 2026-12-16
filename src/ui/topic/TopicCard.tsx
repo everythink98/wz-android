@@ -14,6 +14,8 @@ import { Eye, MessageCircle, Pin } from 'lucide-react-native';
 import type { SearchTopic, Topic } from '@/domain/forum/models';
 import { forumAccessRequirementText, sourceLabel, topicListDisplayTimeText } from '@/domain/forum/presentation';
 import { highlightTextParts } from '@/ui/text/highlight';
+import { hasEmojiShortcode } from '@/ui/text/LinuxDoEmoji';
+import { TopicTitleEmoji } from './TopicTitleEmoji';
 import { sourceBadgeColorStyle, topicTagColorStyles, type ReaderTheme } from '@/ui/theme/tokens';
 import {
   selectTopicListItemState,
@@ -71,23 +73,31 @@ type HighlightedTextProps = Pick<
   'ellipsizeMode' | 'numberOfLines' | 'onTextLayout' | 'style'
 > & {
   highlightStyle: ComponentProps<typeof Text>['style'];
+  emojiFontSize?: number;
+  localOnly?: boolean;
   query: string;
   text: string;
 };
 
-function HighlightedText({ highlightStyle, query, text, ...props }: HighlightedTextProps) {
-  const parts = useMemo(() => (query ? highlightTextParts(text, query) : null), [query, text]);
-  return (
-    <Text {...props}>
-      {parts?.some((part) => part.highlighted)
-        ? parts.map((part, index) => (
-            <Text key={index} style={part.highlighted ? highlightStyle : undefined}>
-              {part.text}
-            </Text>
-          ))
-        : text}
-    </Text>
-  );
+function HighlightedText({ emojiFontSize, highlightStyle, localOnly, query, text, ...props }: HighlightedTextProps) {
+  const content = useMemo(() => {
+    function highlight(value: string) {
+      if (!query) return value;
+      const parts = highlightTextParts(value, query);
+      if (!parts.some((part) => part.highlighted)) return value;
+      return parts.map((part, index) => (
+        <Text key={index} style={part.highlighted ? highlightStyle : undefined}>
+          {part.text}
+        </Text>
+      ));
+    }
+    return emojiFontSize && hasEmojiShortcode(text) ? (
+      <TopicTitleEmoji text={text} fontSize={emojiFontSize} renderText={highlight} localOnly={localOnly} />
+    ) : (
+      highlight(text)
+    );
+  }, [emojiFontSize, highlightStyle, localOnly, query, text]);
+  return <Text {...props}>{content}</Text>;
 }
 
 function topicCardTags(tags: Topic['tags'], category: string, theme: ReaderTheme) {
@@ -231,6 +241,8 @@ export function TopicCard({
   const readTitle = (scene === 'history' || (scene === 'list' && readerState.read)) && styles.cardTitleRead;
   const titleProps = {
     style: [styles.cardTitle, readTitle, carouselLayout?.title],
+    emojiFontSize: topic.source === 'linuxdo' ? styles.cardTitle.fontSize : undefined,
+    localOnly: scene !== 'list',
     highlightStyle: styles.highlightText,
     numberOfLines: carouselLayout ? 1 : showExcerpt ? 3 : 2,
     ellipsizeMode: carouselLayout ? ('tail' as const) : undefined,

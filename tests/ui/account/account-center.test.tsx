@@ -7,7 +7,9 @@ import {
 } from '../../helpers/accountSessions';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { act, fireEvent, render, waitFor, within } from '../render';
-import { Alert, DeviceEventEmitter, Platform, StyleSheet, Text } from 'react-native';
+import { DeviceEventEmitter, Platform, StyleSheet, Text } from 'react-native';
+import { AppDialog } from '@/ui/controls/appDialog';
+import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import { Profiler, type ComponentProps } from 'react';
 import { CredentialVaultError, emptyCredentialSummaries } from '@/platform/storage/credentialVault';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
@@ -89,7 +91,8 @@ describe('Account center user authentication', () => {
       .fn<(command: AccountCenterCommand) => Promise<void>>()
       .mockRejectedValueOnce(new CredentialVaultError('biometric-unavailable', 'confirmation required'))
       .mockResolvedValue(undefined);
-    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    const dialogs = await render(<AppDialogHost />);
+    const alert = jest.spyOn(AppDialog, 'show');
     const view = await render(<AccountCenterPanel {...panelProps(onCommand)} />);
     await fireEvent.press(view.getByLabelText('站点设置'));
     await fireEvent.press(view.getByText('设置'));
@@ -99,7 +102,9 @@ describe('Account center user authentication', () => {
     await waitFor(() => expect(alert).toHaveBeenCalled());
     const proceed = alert.mock.calls.at(-1)?.[2]?.find((button) => button.text === '继续保存')?.onPress;
     expect(proceed).toBeDefined();
+    expect(dialogs.getByText('继续保存')).toBeTruthy();
     await fireEvent.press(view.getByLabelText('取消'));
+    expect(dialogs.queryByTestId('app-dialog')).toBeNull();
     await act(async () => {
       proceed?.();
       await new Promise<void>((resolve) => setTimeout(resolve, 20));
@@ -112,7 +117,7 @@ describe('Account center user authentication', () => {
     async (outcome) => {
       const saved = Promise.withResolvers<void>();
       const onCommand = jest.fn<(command: AccountCenterCommand) => Promise<void>>(() => saved.promise);
-      const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+      const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
       const view = await render(credentialPanel(true, onCommand));
       try {
         await fireEvent.press(view.getByLabelText('站点设置'));
@@ -169,14 +174,17 @@ describe('Account center user authentication', () => {
     const credentials = emptyCredentialSummaries();
     credentials.nodeseek = { site: 'nodeseek', state: 'saved', hasCredential: true, protection: 'device' };
     const onCommand = jest.fn<(command: AccountCenterCommand) => Promise<void>>(async () => undefined);
-    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    const dialogs = await render(<AppDialogHost />);
+    const alert = jest.spyOn(AppDialog, 'show');
     const view = await render(<AccountCenterPanel {...panelProps(onCommand, credentials)} />);
     await fireEvent.press(view.getByLabelText('站点设置'));
     await fireEvent.press(view.getByText('管理'));
     await fireEvent.press(view.getByLabelText('删除'));
     const confirm = alert.mock.calls.at(-1)?.[2]?.find((button) => button.text === '删除')?.onPress;
     expect(confirm).toBeDefined();
+    expect(dialogs.getByText('删除已保存登录信息？')).toBeTruthy();
     await view.unmount();
+    expect(dialogs.queryByTestId('app-dialog')).toBeNull();
     await act(async () => {
       confirm?.();
     });
@@ -403,6 +411,29 @@ describe('Account center user authentication', () => {
     expect(onCommand).not.toHaveBeenCalled();
   });
 
+  it('retires the current site logout confirmation if the account changes', async () => {
+    const onCommand = jest.fn(async (_command: AccountCenterCommand) => undefined);
+    const panel = (id: string) => (
+      <AccountCenterPanel
+        {...panelProps(onCommand)}
+        nodeSeekUserId={Number(id)}
+        sessions={projectTestAccountSessions(
+          createSiteSessionStates({
+            nodeseek: createLoggedInSession('nodeseek', { currentUser: { ...testAccountUser('nodeseek'), id } })
+          })
+        )}
+      />
+    );
+    const dialogs = await render(<AppDialogHost />);
+    const view = await render(panel('42'));
+    await fireEvent.press(view.getByLabelText('站点设置'));
+    await fireEvent.press(view.getByTestId('account-site-logout'));
+    expect(dialogs.getByText('退出 NodeSeek？')).toBeTruthy();
+    await view.rerender(panel('45'));
+    expect(dialogs.queryByTestId('app-dialog')).toBeNull();
+    expect(onCommand).not.toHaveBeenCalled();
+  });
+
   it('routes each site status to the matching account action', async () => {
     const currentUser = {
       ...testForumUser('nodeseek', '42', 'alice'),
@@ -426,7 +457,10 @@ describe('Account center user authentication', () => {
     };
     const onCommand = jest.fn(async (_command: AccountCenterCommand) => undefined);
     const view = await render(
-      <AccountCenterPanel {...panelProps(onCommand, credentials)} nodeSeekUserId={42} sessions={mixedSessions} />
+      <>
+        <AccountCenterPanel {...panelProps(onCommand, credentials)} nodeSeekUserId={42} sessions={mixedSessions} />
+        <AppDialogHost />
+      </>
     );
 
     expect(view.getByText('待处理 2 · 已登录 1/3')).toBeTruthy();
@@ -439,18 +473,14 @@ describe('Account center user authentication', () => {
     await fireEvent.press(view.getByLabelText('查看主页'));
     expect(onCommand).toHaveBeenLastCalledWith({ type: 'open-user', user: currentUser });
 
-    const logoutAlert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
-    try {
-      await fireEvent.press(view.getByLabelText('站点设置'));
-      await fireEvent.press(view.getByTestId('account-site-logout'));
-      expect(onCommand).not.toHaveBeenCalledWith({ type: 'logout-site', site: 'nodeseek' });
-      await act(async () =>
-        logoutAlert.mock.calls[0][2]?.find((button) => button.style === 'destructive')?.onPress?.()
-      );
-      expect(onCommand).toHaveBeenLastCalledWith({ type: 'logout-site', site: 'nodeseek' });
-    } finally {
-      logoutAlert.mockRestore();
-    }
+    await fireEvent.press(view.getByLabelText('站点设置'));
+    await fireEvent.press(view.getByTestId('account-site-logout'));
+    expect(view.getByRole('header', { name: '退出 NodeSeek？' })).toBeTruthy();
+    await fireEvent.press(view.getByTestId('app-dialog-backdrop', { includeHiddenElements: true }));
+    expect(onCommand).not.toHaveBeenCalledWith({ type: 'logout-site', site: 'nodeseek' });
+    await fireEvent.press(view.getByTestId('account-site-logout'));
+    await fireEvent.press(within(view.getByTestId('app-dialog')).getByRole('button', { name: '退出登录' }));
+    expect(onCommand).toHaveBeenLastCalledWith({ type: 'logout-site', site: 'nodeseek' });
 
     await fireEvent.press(view.getByTestId('account-site-linuxdo'));
     expect(view.getByText('本次核对失败，可重试')).toBeTruthy();
@@ -523,7 +553,7 @@ describe('Account center user authentication', () => {
         );
       }
     });
-    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
     const view = await render(<AccountCenterPanel {...panelProps(onCommand, credentials)} />);
 
     expect(view.queryByText('已设置 · 用户身份认证')).toBeNull();
@@ -538,7 +568,8 @@ describe('Account center user authentication', () => {
       expect(alert).toHaveBeenCalledWith(
         '无法使用用户身份认证',
         '继续后将使用 Android 本机加密保存，但填入时不会再次进行用户身份认证。',
-        expect.any(Array)
+        expect.any(Array),
+        expect.objectContaining({ signal: expect.any(AbortSignal) })
       )
     );
 
@@ -579,7 +610,7 @@ describe('Account center user authentication', () => {
       protection: 'biometric'
     };
     const onCommand = jest.fn(async (_command: AccountCenterCommand) => undefined);
-    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
     const view = await render(<AccountCenterPanel {...panelProps(onCommand, credentials)} />);
 
     await fireEvent.press(view.getByLabelText('站点设置'));
@@ -588,7 +619,8 @@ describe('Account center user authentication', () => {
     expect(alert).toHaveBeenCalledWith(
       '删除已保存登录信息？',
       '只删除保存的账号密码，不会退出当前网站登录。',
-      expect.any(Array)
+      expect.any(Array),
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
     );
     expect(onCommand).not.toHaveBeenCalled();
 

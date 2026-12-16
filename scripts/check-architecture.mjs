@@ -21,6 +21,7 @@ const METRO_RESOLUTION_EXTENSIONS = [
   ...CODE_EXTENSIONS
 ];
 const APP_COMPOSITION_ALLOWED_INTERNAL_IMPORTS = new Set([
+  '@/ui/controls/AppDialogHost',
   '@/ui/navigation/startupPageLayout',
   './useAppStartupRuntime',
   './AppRoutes',
@@ -38,6 +39,8 @@ const APP_ROUTES_ALLOWED_INTERNAL_IMPORTS = new Set([
   '@/features/more/NetworkSettingsRoute',
   '@/features/more/NodeSeekCreditsRoute',
   '@/features/more/LinuxDoCreditRoute',
+  '@/features/store/StoreRoute',
+  '@/features/store/StoreRouteRuntime',
   '@/features/more/MoreRouteRuntime',
   '@/features/notifications/NotificationRoute',
   '@/features/notifications/NotificationDetailRoute',
@@ -79,6 +82,8 @@ const SECURE_STORE_ALLOWED_FILES = new Set([
   'platform/storage/credentialVault.ts',
   'platform/storage/legacyCookieSnapshotMigration.ts',
   'platform/storage/nodeImageCredentials.ts',
+  'platform/storage/storeCredentials.ts',
+  'platform/storage/storeOrderJournal.ts',
   'sources/notificationBackgroundAccess.ts'
 ]);
 const ASYNC_STORAGE_ALLOWED_FILES = new Set([
@@ -95,6 +100,11 @@ const FORBIDDEN_PAPER_PRIMITIVES = new Set(['Button', 'IconButton', 'TextInput',
 const THEME_PALETTE_HEX_PATTERN =
   /#(?:1677ff|0958d9|5b9cff|18191b|f9f9fb|111113|1c2024|edeef0|60646c|b0b4ba|e8e8ec|2e3135|ce2c31|ff9592)\b/i;
 const STRICT_DOMAIN_MODEL_FILES = new Set(['domain/forum/models.ts', 'domain/notifications/models.ts']);
+const STORE_OWNERS = new Map([
+  ['platform/storage/storeCredentials', 'sources/storeAuthorization.ts'],
+  ['platform/storage/storeOrderJournal', 'sources/linuxdo/storeOrders.ts'],
+  ['sources/storeAuthorization', 'features/account']
+]);
 const NAVIGATION_CONTAINER_ALLOWED_FILES = new Set(['app/AppNavigator.tsx']);
 const PASSWORD_ACCESS_ALLOWED_FILES = new Set([
   'domain/network/proxyScope.ts',
@@ -147,7 +157,8 @@ const ACCOUNT_RUNTIME_CENTER_CAPABILITIES = new Set([
   'credentials',
   'handleAccountCenterCommand',
   'nodeImage',
-  'linuxDoCredit'
+  'linuxDoCredit',
+  'store'
 ]);
 const ACCOUNT_RUNTIME_HOST_CAPABILITIES = new Set([
   'beginLinuxDoPacketAuthorization',
@@ -275,6 +286,9 @@ function matchesPackage(specifier, packageName) {
 function externalBoundaryIssues(fromFile, specifier) {
   if (isInternalSpecifier(specifier) || !isProductionSourceFile(fromFile)) return [];
   const issues = [];
+  if (matchesPackage(specifier, 'react-native/Libraries/Alert')) {
+    issues.push(violation('app-dialog-required', `${fromFile} 请通过 AppDialog 显示提示和确认`));
+  }
   if (fromFile.startsWith('domain/') && FORBIDDEN_DOMAIN_EXTERNAL_IMPORT.test(specifier)) {
     issues.push(violation('domain-external-boundary', `${fromFile} 的 domain 层不得依赖 UI/平台外部包：${specifier}`));
   }
@@ -353,7 +367,7 @@ function collectPasswordAlias(node, names) {
   } else if (isPasswordDestructuringElement(node) && ts.isIdentifier(node.name)) names.add(node.name.text);
 }
 
-function productionOwnerAstIssues(sourceFile, fromFile, passwordAliasNames) {
+function productionOwnerAstIssues(sourceFile, fromFile, passwordAliasNames, checker) {
   const issues = [];
   const sourceText = sourceFile.text;
   for (const term of RETIRED_USER_FACING_TERMS) {
@@ -433,7 +447,7 @@ function productionOwnerAstIssues(sourceFile, fromFile, passwordAliasNames) {
   const reportedHexes = new Set();
   const checkHexes =
     (fromFile.startsWith('features/') || fromFile.startsWith('ui/')) && fromFile !== 'ui/theme/tokens.ts';
-  const checkUntypedModel = STRICT_DOMAIN_MODEL_FILES.has(fromFile);
+  const checkUntypedModel = STRICT_DOMAIN_MODEL_FILES.has(fromFile) || fromFile.startsWith('domain/store/');
   const allowPasswordOwner = PASSWORD_ACCESS_ALLOWED_FILES.has(fromFile);
   const isTextChunk = (node) =>
     ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node);
@@ -461,7 +475,9 @@ function productionOwnerAstIssues(sourceFile, fromFile, passwordAliasNames) {
     return true;
   };
 
+  const checkDialog = createDialogCheck(sourceFile, fromFile, issues, checker);
   const visit = (node, inJsxKey = false, inJsonStringify = false) => {
+    checkDialog(node);
     const nextInJsxKey = inJsxKey || (ts.isJsxAttribute(node) && node.name.getText(sourceFile) === 'key');
     const nextInJsonStringify = inJsonStringify || isJsonStringifyCall(node);
     const isPasswordRead = readsPassword(node);
@@ -583,6 +599,84 @@ function productionOwnerAstIssues(sourceFile, fromFile, passwordAliasNames) {
   };
   visit(sourceFile, false, false);
   return issues;
+}
+
+function createDialogCheck(sourceFile, fromFile, issues, checker) {
+  const hostNames = new Set();
+  const nativeNamespaces = new Set();
+  let mounts = 0;
+  let nativeAlert = false;
+  let extraHost = false;
+  const isNativeModule = (expr) =>
+    (ts.isIdentifier(expr) && nativeNamespaces.has(expr.text)) ||
+    (ts.isCallExpression(expr) &&
+      ts.isIdentifier(expr.expression) &&
+      expr.expression.text === 'require' &&
+      expr.arguments[0]?.text === 'react-native');
+  for (const statement of sourceFile.statements) {
+    if (!ts.isImportDeclaration(statement) || statement.importClause?.isTypeOnly) continue;
+    const bindings = statement.importClause?.namedBindings;
+    if (statement.moduleSpecifier.text === 'react-native') {
+      if (statement.importClause?.name) nativeNamespaces.add(statement.importClause.name.text);
+      if (bindings && ts.isNamespaceImport(bindings)) nativeNamespaces.add(bindings.name.text);
+      if (bindings && ts.isNamedImports(bindings))
+        nativeAlert ||= bindings.elements.some(
+          (item) => !item.isTypeOnly && (item.propertyName ?? item.name).text === 'Alert'
+        );
+    }
+    if (statement.moduleSpecifier.text === '@/ui/controls/AppDialogHost' && bindings) {
+      if (ts.isNamespaceImport(bindings)) {
+        hostNames.add(`${bindings.name.text}.AppDialogHost`);
+      } else {
+        for (const item of bindings.elements)
+          if ((item.propertyName ?? item.name).text === 'AppDialogHost') hostNames.add(item.name.text);
+      }
+    }
+  }
+  return (node) => {
+    if (ts.isVariableDeclaration(node) && node.initializer && isNativeModule(node.initializer)) {
+      if (ts.isIdentifier(node.name)) nativeNamespaces.add(node.name.text);
+      if (ts.isObjectBindingPattern(node.name))
+        nativeAlert ||= node.name.elements.some((item) => (item.propertyName ?? item.name).text === 'Alert');
+    }
+    if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+      const key = ts.isPropertyAccessExpression(node) ? node.name.text : node.argumentExpression?.text;
+      nativeAlert ||=
+        (key === 'Alert' && isNativeModule(node.expression)) ||
+        (key === 'alert' &&
+          ts.isIdentifier(node.expression) &&
+          ['window', 'globalThis', 'global'].includes(node.expression.text) &&
+          isGlobalReference(node.expression, checker));
+    }
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === 'alert' &&
+      isGlobalReference(node.expression, checker)
+    )
+      nativeAlert = true;
+    if (nativeAlert) {
+      issues.push(violation('app-dialog-required', `${fromFile} 请通过 AppDialog 显示提示和确认`));
+      nativeAlert = false;
+    }
+    if (
+      hostNames.size &&
+      (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) &&
+      hostNames.has(node.tagName.getText(sourceFile))
+    )
+      mounts++;
+    if (
+      !extraHost &&
+      (mounts > 1 ||
+        (ts.isIdentifier(node) &&
+          node.text === 'attachDialogHost' &&
+          fromFile !== 'ui/controls/AppDialogHost.tsx' &&
+          fromFile !== 'ui/controls/appDialog.ts'))
+    ) {
+      extraHost = true;
+      issues.push(violation('single-dialog-host', `${fromFile} 只有 AppComposition 可挂载唯一的 AppDialogHost`));
+    }
+  };
 }
 
 function createWebViewStateCheck(sourceFile, relativeFile, issues) {
@@ -799,6 +893,20 @@ function readsRawAccountSession(node, sourceFile) {
   );
 }
 
+function unwrapProjection(node) {
+  while (
+    node &&
+    (ts.isParenthesizedExpression(node) ||
+      ts.isAsExpression(node) ||
+      ts.isSatisfiesExpression(node) ||
+      ts.isTypeAssertionExpression(node) ||
+      ts.isNonNullExpression(node))
+  ) {
+    node = node.expression;
+  }
+  return node;
+}
+
 function rawAccountCapabilityProjectionIssues(sourceFile, fromFile) {
   if (fromFile !== 'features/account/useAccountRuntime.ts') return [];
   const issues = [];
@@ -816,6 +924,14 @@ function rawAccountCapabilityProjectionIssues(sourceFile, fromFile) {
     return [violation('account-runtime-groups', `${fromFile} 必须直接返回 AccountRuntime 四能力组`)];
   }
   const runtimeProperties = runtimeReturn.expression.properties;
+  const locals = new Map();
+  for (const statement of accountRuntime.body.statements) {
+    if (!ts.isVariableStatement(statement)) continue;
+    for (const declaration of statement.declarationList.declarations) {
+      if (ts.isIdentifier(declaration.name) && declaration.initializer)
+        locals.set(declaration.name.text, unwrapProjection(declaration.initializer));
+    }
+  }
   const runtimePropertyNames = runtimeProperties
     .map((property) => property.name?.getText(sourceFile).replace(/^['"]|['"]$/g, ''))
     .filter(Boolean);
@@ -845,7 +961,24 @@ function rawAccountCapabilityProjectionIssues(sourceFile, fromFile) {
         });
       }
     }
+    const inspected = new Set();
     const visitNested = (node) => {
+      if (inspected.has(node)) return;
+      inspected.add(node);
+      // Follow local object projections and aliases, but don't inspect the internals of hooks or callbacks.
+      const value = ts.isShorthandPropertyAssignment(node)
+        ? node.name
+        : ts.isPropertyAssignment(node)
+          ? unwrapProjection(node.initializer)
+          : undefined;
+      if (value && ts.isIdentifier(value)) {
+        let target = locals.get(value.text);
+        while (target && ts.isIdentifier(target) && !inspected.has(target)) {
+          inspected.add(target);
+          target = locals.get(target.text);
+        }
+        if (target && ts.isObjectLiteralExpression(target)) visitNested(target);
+      }
       const name = node.name?.getText?.(sourceFile).replace(/^['"]|['"]$/g, '');
       if (
         (ts.isSpreadAssignment(node) ||
@@ -1010,6 +1143,14 @@ function dependencyIssue(fromFile, toFile) {
   const toParts = moduleParts(toFile);
   const fromRoot = fromParts[0];
   const toRoot = toParts[0];
+  if (isProductionSourceFile(fromFile)) {
+    const target = toFile.replace(/(?:\.android|\.native)?\.(?:tsx?|cjs)$/, '');
+    const owner = STORE_OWNERS.get(target);
+    if (owner && fromFile !== owner && ownershipUnit(fromFile) !== owner)
+      return violation('store-owner-boundary', `${fromFile} 不得直接依赖 ${toFile}，仅限 ${owner} 使用`);
+    if (target === 'ui/controls/AppDialogHost' && fromFile !== 'app/AppComposition.tsx')
+      return violation('single-dialog-host', `${fromFile} 只有 AppComposition 可挂载 AppDialogHost`);
+  }
   if (!ALLOWED_DEPENDENCIES[fromRoot]?.has(toRoot)) {
     return violation('dependency-direction', `${fromFile} 不得依赖 ${toFile}`);
   }
@@ -1117,26 +1258,21 @@ export function analyzeArchitecture(srcDir) {
   const behaviorReaders = ['tests/integration', 'tests/ui']
     .flatMap((directory) => listCodeFiles(path.join(projectRoot, directory)))
     .filter((file) => /\breadFile(?:Sync)?\b/.test(readFileSync(file, 'utf8')));
-  // Bind local names without loading ambient network globals or following imports.
-  const program = ts.createProgram(
-    [...files.filter((file) => relativePath(resolvedSrcDir, file).startsWith('domain/')), ...behaviorReaders],
-    {
-      noLib: true,
-      noResolve: true,
-      types: [],
-      allowJs: true,
-      target: ts.ScriptTarget.Latest,
-      moduleDetection: ts.ModuleDetectionKind.Force
-    }
-  );
+  // Bind local names without loading ambient globals or following imports.
+  const program = ts.createProgram([...files, ...behaviorReaders], {
+    noLib: true,
+    noResolve: true,
+    types: [],
+    allowJs: true,
+    target: ts.ScriptTarget.Latest,
+    moduleDetection: ts.ModuleDetectionKind.Force
+  });
   const checker = program.getTypeChecker();
   const filesByPath = new Map(files.map((file) => [normalizedPath(file), file]));
   const graph = new Map(files.map((file) => [relativePath(resolvedSrcDir, file), new Set()]));
 
   for (const file of files) {
-    const sourceFile =
-      program.getSourceFile(file) ??
-      ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
+    const sourceFile = program.getSourceFile(file);
     const fromFile = relativePath(resolvedSrcDir, file);
     if (/\/index\.(?:tsx?|cjs)$/.test(`/${fromFile}`)) {
       issues.push(violation('barrel', `禁止 barrel 文件：${fromFile}`));
@@ -1174,7 +1310,7 @@ export function analyzeArchitecture(srcDir) {
     for (const name of domainGlobals ?? []) {
       issues.push(violation('domain-io', `${fromFile} 的 domain model 不得依赖网络 I/O 全局：${name}`));
     }
-    issues.push(...productionOwnerAstIssues(sourceFile, fromFile, passwordAliases));
+    issues.push(...productionOwnerAstIssues(sourceFile, fromFile, passwordAliases, checker));
     issues.push(...webViewIssues);
     for (const specifier of specifiers) {
       issues.push(...externalBoundaryIssues(fromFile, specifier));

@@ -27,7 +27,6 @@ import {
   type LayoutRectangle
 } from 'react-native';
 import { AppTextInput as TextInput } from '@/ui/controls/InputControls';
-import { Image as ExpoImage } from 'expo-image';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useQuery } from '@tanstack/react-query';
 import { useFlashListContext, useLayoutState } from '@shopify/flash-list';
@@ -45,8 +44,7 @@ import { ComposerBottomSheet } from '@/ui/sheets/ComposerBottomSheet';
 import { AppButton, IconButton } from '@/ui/controls/ButtonControls';
 import { Avatar } from '@/ui/avatar/Avatar';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { useForumMediaRequestContext } from '@/platform/media/mediaSessionEpoch';
-import { imageSourceFromUrl } from '@/platform/media/imageRequestSource';
+import { EmojiImage, renderLinuxDoEmojiText } from '@/ui/text/LinuxDoEmoji';
 import { useLatestCallback } from '@/ui/hooks/useLatestCallback';
 import { DetailActionButton } from './TopicActionBar';
 import { useTopicInteractionBackReport } from '../useTopicRouteBeforeRemove';
@@ -73,37 +71,6 @@ function boostControlState(decision: TopicActionDecision | undefined) {
 
 export function useLinuxDoInteractionOverlayOpen() {
   return useContext(Context)?.overlayOpen || false;
-}
-
-function EmojiImage({
-  url,
-  label,
-  size = 22,
-  inlineTextSize
-}: {
-  url: string;
-  label: string;
-  size?: number;
-  inlineTextSize?: number;
-}) {
-  const mediaContext = useForumMediaRequestContext('linuxdo');
-  const image = (
-    <ExpoImage
-      accessibilityLabel={label}
-      source={imageSourceFromUrl(url, { mediaContext })}
-      recyclingKey={`${mediaContext.sessionIdentity}:${url}`}
-      style={{ width: size, height: size }}
-      contentFit="contain"
-    />
-  );
-  if (inlineTextSize === undefined) return image;
-  // Android aligns the attachment bottom to the text baseline. Use the text size
-  // for that attachment so the full-size image can straddle the baseline.
-  return (
-    <View collapsable={false} style={{ width: size, height: inlineTextSize }}>
-      {image}
-    </View>
-  );
 }
 
 export function LinuxDoReactionButton({
@@ -178,16 +145,7 @@ function BoostBubble({
         <Text style={styles.content}>
           {boost.content.map((part, index) =>
             'text' in part ? (
-              <Text key={index}>
-                {part.text.split(/(:[a-z0-9_+-]+(?::t\d)?:)/g).map((text, tokenIndex) => {
-                  const name = text.slice(1, -1);
-                  const imageUrl =
-                    tokenIndex % 2 === 1 && context && Object.hasOwn(context.emojiUrls, name)
-                      ? context.emojiUrls[name]
-                      : undefined;
-                  return imageUrl ? <EmojiImage key={tokenIndex} url={imageUrl} label={text} {...inlineEmoji} /> : text;
-                })}
-              </Text>
+              <Text key={index}>{renderLinuxDoEmojiText(part.text, context?.emojiUrls, inlineEmoji)}</Text>
             ) : (
               <EmojiImage key={index} url={part.imageUrl} label={part.emoji} {...inlineEmoji} />
             )

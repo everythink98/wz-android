@@ -1,9 +1,10 @@
 import { currentAppRoute, navigationRef } from '@/app/appNavigation';
+import type { StoreStackParams } from '@/features/store/StoreContext';
 import type { Screen } from '@/ui/navigation/types';
 
 type CurrentRoute = NonNullable<ReturnType<typeof navigationRef.getCurrentRoute>>;
-type ActiveRouteName = CurrentRoute['name'];
-const currentRouteReader: { getCurrentRoute(): Pick<CurrentRoute, 'name' | 'key'> | undefined } = navigationRef;
+type ActiveRouteName = CurrentRoute['name'] | keyof StoreStackParams;
+const currentRouteReader: { getCurrentRoute(): { name: ActiveRouteName; key: string } | undefined } = navigationRef;
 
 const routeScreens = {
   feed: 'feed',
@@ -18,6 +19,8 @@ const routeScreens = {
   NotificationDetail: 'notifications',
   NotificationSettings: 'notifications',
   NodeSeekCredits: 'more',
+  LinuxDoStore: 'more',
+  StorePage: 'more',
   LinuxDoCredit: 'more',
   NetworkSettings: 'more'
 } satisfies Record<ActiveRouteName, Screen>;

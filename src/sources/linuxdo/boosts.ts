@@ -22,7 +22,7 @@ export function linuxDoBoostFromData(value: unknown): DiscourseBoost | null {
       const imageUrl = node.getAttribute('class')?.split(/\s+/).includes('emoji')
         ? absoluteUrl(node.getAttribute('src'), LINUXDO_BASE_URL)
         : undefined;
-      if (imageUrl && /^https?:\/\//.test(imageUrl)) {
+      if (imageUrl?.startsWith('https://')) {
         content.push({ emoji, imageUrl });
       } else if (emoji) content.push({ text: emoji });
       return;

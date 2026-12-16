@@ -337,6 +337,26 @@ describe('Topic Route external links', () => {
       }
     }
   );
+  it('opens an LD 士多 product in the native stack only for a focused linux.do post', async () => {
+    const { element, navigation } = setup(null, { ...topic, source: 'linuxdo', url: 'https://linux.do/t/42' });
+    const browser = jest.spyOn(WebBrowser, 'openBrowserAsync').mockRejectedValue(new Error('test only'));
+    try {
+      await render(element());
+      const link = latestScreen().html.htmlRenderersProps.a?.onPress;
+      const press = (url: string) =>
+        act(async () => link?.({ stopPropagation: jest.fn() } as never, url, {} as never, {} as never));
+      await press('https://ldcstore.com/product/8721?from=post');
+      expect(navigation.push).toHaveBeenCalledWith('LinuxDoStore', { kind: 'product', productId: '8721' });
+      expect(browser).not.toHaveBeenCalled();
+      await press('https://ldcstore.com/checkout/8721');
+      expect(browser).toHaveBeenCalledWith('https://ldcstore.com/checkout/8721');
+      jest.mocked(navigation.isFocused).mockReturnValue(false);
+      await press('https://ldcstore.com/product/72');
+      expect(navigation.push).toHaveBeenCalledTimes(1);
+    } finally {
+      browser.mockRestore();
+    }
+  });
   it('opens the packet site in the reader and returns to the same topic when closed', async () => {
     const routeTopic = { ...topic, source: 'linuxdo' as const, url: 'https://linux.do/t/42' };
     const { element } = setup(null, routeTopic);

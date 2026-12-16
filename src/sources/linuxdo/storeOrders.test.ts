@@ -1,0 +1,433 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { StoreError } from '@/domain/store/store';
+import { createStoreOrders } from './storeOrders';
+import type { StoreRequest } from './storeRequest';
+
+const storage = await vi.hoisted(async () => (await import('../../../tests/helpers/storageMocks')).memorySecureStore());
+vi.mock('expo-secure-store', () => storage);
+vi.mock('@/platform/android/secureRandom', () => ({
+  nativeSecureRandomHex: vi.fn(async () => crypto.randomUUID().replaceAll('-', ''))
+}));
+
+// Shaped from LDStatusPro 7e28ede, ld-store/e2e/fixtures.ts and tests/checkout-submission.test.ts.
+const input = { productId: '7', quantity: 2, expectedAmount: 20 };
+const created = { orderId: 31, orderNo: 'E2E_ORDER_31', status: 'pending' };
+const unconfirmed = new StoreError('待核对', 'NETWORK', 0, true);
+const uuid = 'bbbbbbbb-2222-4222-8222-222222222222';
+const missing = { exists: false, order: null };
+const found = { exists: true, order: created };
+const detail = {
+  ...created,
+  buyerUserId: '11',
+  buyerSite: 'linux.do',
+  productId: 7,
+  productType: 'normal',
+  productName: '示例物品',
+  quantity: 2,
+  amount: 20,
+  paymentUrl: 'https://credit.linux.do/'
+};
+const detailPath = '/orders/E2E_ORDER_31?role=buyer';
+
+function setup(reply: StoreRequest, uid = '11') {
+  const request = vi.fn<StoreRequest>(async (path, options) => {
+    if (path === '/system-status')
+      return {
+        mode: 'normal',
+        enabled: false,
+        features: { orderRead: true, orderCreate: true, orderPayment: true, orderCancel: true, couponClaim: true }
+      };
+    return reply(path, options);
+  });
+  return { request, gateway: createStoreOrders(request, uid) };
+}
+
+beforeEach(() => {
+  storage.__store.clear();
+  vi.clearAllMocks();
+});
+
+describe('LD 士多报价和订单恢复', () => {
+  it('keeps zero amounts explicit and omits optional coupon fields in the actual request bodies', async () => {
+    const { gateway, request } = setup(async (path) => {
+      if (path === '/orders/quote')
+        return { productId: uuid, quantity: 1, productSubtotal: 0, payableAmount: 0, coupons: [] };
+      if (path === '/orders') return { ...created, orderId: uuid, status: 'paid', paymentUrl: null };
+      return { order: { ...detail, productId: uuid, status: 'paid', paymentUrl: null, quantity: 1, amount: 0 } };
+    });
+    const quote = await gateway.quoteOrder(uuid, 1);
+    expect(quote.productSubtotal).toBe(0);
+    await gateway.submitOrder({ productId: uuid, quantity: 1, expectedAmount: quote.productSubtotal });
+    const posts = request.mock.calls
+      .filter(([, options]) => options?.method === 'POST')
+      .map(([path, options]) => [path, options?.body]);
+    expect(posts).toStrictEqual([
+      ['/orders/quote', { productId: uuid, quantity: 1 }],
+      ['/orders', { productId: uuid, quantity: 1, expectedAmount: 0, submissionToken: expect.any(String) }]
+    ]);
+    expect(await gateway.order(created.orderNo)).toMatchObject({ status: 'paid', amount: 0, canPay: false });
+    expect(await gateway.pendingOrders()).toEqual([]);
+  });
+
+  it('keeps the quoted subtotal, applicable coupons, opt-out amount, and purchase limit distinct', async () => {
+    const data = {
+      productId: 7,
+      quantity: 2,
+      originalPrice: 22,
+      productSubtotal: 20,
+      payableAmount: 16,
+      purchaseLimit: { remainingQuantity: 3 },
+      coupons: [
+        { claimId: uuid, campaign: { name: '商品券' }, eligible: true, couponDiscountAmount: 4, payableAmount: 16 },
+        { claimId: 4, eligible: false, reason: '订单占用中' }
+      ]
+    };
+    const { gateway, request } = setup(async () => data);
+    const quote = await gateway.quoteOrder('7', 2);
+    expect(request).toHaveBeenLastCalledWith(
+      '/orders/quote',
+      expect.objectContaining({
+        private: true,
+        method: 'POST',
+        body: { productId: 7, quantity: 2 }
+      })
+    );
+    expect(quote).toMatchObject({
+      productId: '7',
+      quantity: 2,
+      originalPrice: 22,
+      productSubtotal: 20,
+      remainingQuantity: 3,
+      coupons: [
+        { claimId: uuid, name: '商品券', eligible: true, payableAmount: 16 },
+        { claimId: '4', eligible: false, reason: '订单占用中' }
+      ]
+    });
+    for (const change of [
+      { productId: 8 },
+      { quantity: 1 },
+      { productSubtotal: undefined },
+      { payableAmount: 0.005 },
+      { coupons: [{ claimId: 2, eligible: true }] }
+    ]) {
+      await expect(setup(async () => ({ ...data, ...change })).gateway.quoteOrder('7', 2)).rejects.toMatchObject({
+        code: 'INVALID_RESPONSE'
+      });
+    }
+  });
+
+  it('persists before dispatch, recovers lost responses without a second write and only releases after detail', async () => {
+    const calls: string[] = [];
+    const { gateway, request } = setup(async (path, options) => {
+      expect(options?.private).toBe(true);
+      calls.push(path);
+      if (path === '/orders') {
+        expect(storage.__store.size).toBe(1);
+        throw unconfirmed;
+      }
+      if (path === detailPath) return { order: detail };
+      return found;
+    });
+    const intent = { ...input, couponClaimId: uuid };
+    const response = gateway.submitOrder(intent);
+    await expect(createStoreOrders(request, '11').submitOrder(intent)).rejects.toMatchObject({ code: 'ORDER_BUSY' });
+    await expect(response).resolves.toEqual({ state: 'created', orderNo: created.orderNo });
+    const body = request.mock.calls.find(([path]) => path === '/orders')?.[1]?.body;
+    expect(body).toEqual({ ...intent, productId: 7, submissionToken: expect.stringMatching(/^ord_[0-9a-f]{32}$/) });
+    expect(calls).toEqual(['/orders', '/order-submissions/' + body?.submissionToken]);
+    expect(await gateway.pendingOrders()).toEqual([intent]);
+    await expect(gateway.submitOrder(intent)).rejects.toMatchObject({ code: 'ORDER_UNRESOLVED' });
+    expect(await gateway.recoverOrder('7')).toEqual({ state: 'created', orderNo: created.orderNo });
+    await gateway.order(created.orderNo);
+    expect(await gateway.pendingOrders()).toEqual([]);
+    expect(calls.filter((path) => path === '/orders')).toHaveLength(1);
+  });
+
+  it('only explicitly retries the original intent following a fresh missing result across gateway recreation', async () => {
+    const writes: unknown[] = [];
+    const intent = { ...input, productId: uuid, couponClaimId: '4' };
+    const { gateway, request } = setup(async (path, options) => {
+      if (path === '/orders') {
+        writes.push(options?.body);
+        if (writes.length === 1) throw unconfirmed;
+        return created;
+      }
+      return missing;
+    });
+    expect(await gateway.submitOrder(intent)).toEqual({ state: 'missing', intent });
+    const recovered = createStoreOrders(request, '11');
+    expect(await createStoreOrders(request, '12').recoverOrder(uuid)).toBeUndefined();
+    expect(await recovered.recoverOrder(uuid)).toEqual({ state: 'missing', intent });
+    await expect(recovered.retryOrder({ ...intent, quantity: 1 })).rejects.toMatchObject({ code: 'ORDER_CHANGED' });
+    expect(writes).toHaveLength(1);
+    expect(await recovered.retryOrder(intent)).toMatchObject({ state: 'created', orderNo: created.orderNo });
+    expect(writes).toHaveLength(2);
+    expect(writes[1]).toEqual(writes[0]);
+    expect(writes[1]).toMatchObject({ ...intent, couponClaimId: 4 });
+  });
+
+  it('allows reselecting only after a fresh negative lookup and never creates an order from that choice', async () => {
+    let reply: typeof missing | typeof found | undefined = missing;
+    const { gateway, request } = setup(async (path) => {
+      if (path === '/orders' || !reply) throw unconfirmed;
+      return reply;
+    });
+    expect(await gateway.submitOrder(input)).toMatchObject({ state: 'missing' });
+    reply = undefined;
+    expect(await gateway.reopenCheckout(input)).toMatchObject({ state: 'unknown' });
+    expect(await gateway.pendingOrders()).toEqual([input]);
+    reply = missing;
+    await expect(gateway.reopenCheckout({ ...input, expectedAmount: 30 })).rejects.toMatchObject({
+      code: 'ORDER_CHANGED'
+    });
+    expect(await gateway.reopenCheckout(input)).toBeUndefined();
+    expect(await gateway.pendingOrders()).toEqual([]);
+    expect(request.mock.calls.filter(([path]) => path === '/orders')).toHaveLength(1);
+    await gateway.submitOrder(input);
+    reply = found;
+    expect(await gateway.reopenCheckout(input)).toEqual({ state: 'created', orderNo: created.orderNo });
+    expect(await gateway.pendingOrders()).toEqual([input]);
+  });
+
+  it('keeps the original lookup key across a public ID cutover until a second negative lookup', async () => {
+    const { gateway, request } = setup(async (path) => {
+      if (path === '/orders') throw new StoreError('编号已变化', 'PUBLIC_ID_REQUIRED', 400);
+      return missing;
+    });
+    expect(await gateway.submitOrder(input)).toEqual({ state: 'missing', intent: input });
+    expect(await gateway.pendingOrders()).toEqual([input]);
+    expect(await gateway.reopenCheckout(input)).toBeUndefined();
+    expect(await gateway.pendingOrders()).toEqual([]);
+    const paths = request.mock.calls.map(([path]) => path);
+    expect(paths).toEqual(['/system-status', '/orders', expect.stringMatching(/^\/order-submissions\//), paths[2]]);
+  });
+
+  it('reopens an unresolved checkout, rechecks once, and never issues another order after finding it', async () => {
+    const first = setup(async () => {
+      throw unconfirmed;
+    });
+    const intent = { ...input, couponClaimId: '4' };
+    expect(await first.gateway.submitOrder(intent)).toEqual({ state: 'unknown', intent });
+    const posted = first.request.mock.calls.find(([path]) => path === '/orders')?.[1]?.body;
+    expect(posted).toStrictEqual({
+      productId: 7,
+      quantity: 2,
+      couponClaimId: 4,
+      expectedAmount: 20,
+      submissionToken: expect.any(String)
+    });
+    const second = setup(async () => found);
+    expect(await second.gateway.pendingOrders()).toEqual([intent]);
+    expect(await second.gateway.recoverOrder('7')).toEqual({ state: 'created', orderNo: created.orderNo });
+    expect(second.request.mock.calls.map(([path]) => path)).toEqual(['/order-submissions/' + posted?.submissionToken]);
+    await expect(second.gateway.submitOrder(intent)).rejects.toMatchObject({ code: 'ORDER_UNRESOLVED' });
+    expect(second.request.mock.calls.some(([, options]) => options?.method === 'POST')).toBe(false);
+  });
+
+  it('cannot treat malformed receipts, ambiguous conflicts or failed lookups as proof of absence', async () => {
+    for (const error of [
+      new StoreError('冲突', 'ORDER_SUBMISSION_CONFLICT', 409),
+      new StoreError('编号', 'PUBLIC_ID_REQUIRED', 400),
+      undefined
+    ]) {
+      const { gateway, request } = setup(async (path) => {
+        if (path !== '/orders') return { exists: false };
+        if (error) throw error;
+        return { orderNo: created.orderNo };
+      });
+      expect(await gateway.submitOrder(input)).toEqual({ state: 'unknown', intent: input });
+      request.mockRejectedValueOnce(unconfirmed);
+      expect(await gateway.retryOrder(input)).toEqual({ state: 'unknown', intent: input });
+      request.mockResolvedValueOnce(found);
+      expect(await gateway.retryOrder(input)).toMatchObject({ state: 'created' });
+      expect(request.mock.calls.filter(([path]) => path === '/orders')).toHaveLength(1);
+      storage.__store.clear();
+    }
+  });
+
+  it('does not re-enter the network after a cancelled submission until the same buyer resumes', async () => {
+    const controller = new AbortController();
+    const { gateway, request } = setup(async (path) => {
+      if (path !== '/orders') return found;
+      controller.abort();
+      throw unconfirmed;
+    });
+    await expect(gateway.submitOrder(input, controller.signal)).rejects.toBe(unconfirmed);
+    expect(request.mock.calls.some(([path]) => path.startsWith('/order-submissions/'))).toBe(false);
+    expect(await gateway.pendingOrders()).toEqual([input]);
+    expect(await gateway.recoverOrder('7')).toMatchObject({ state: 'created' });
+  });
+
+  it('preserves the original intent when a session changes during dispatch', async () => {
+    const { gateway, request } = setup(async () => {
+      throw new StoreError('账号变化', 'SESSION_CHANGED', 0, true);
+    });
+    await expect(gateway.submitOrder(input)).rejects.toMatchObject({ code: 'SESSION_CHANGED' });
+    expect(request.mock.calls.map(([path]) => path)).toEqual(['/system-status', '/orders']);
+    expect(await gateway.pendingOrders()).toEqual([input]);
+  });
+
+  it('checks feature availability before dispatch and keeps writes disabled when maintenance begins', async () => {
+    const request = vi.fn<StoreRequest>(async (path) =>
+      path === detailPath ? { order: detail } : { mode: 'ldc_restricted', features: { orderRead: true } }
+    );
+    const gateway = createStoreOrders(request, '11');
+    await expect(gateway.submitOrder(input)).rejects.toMatchObject({ code: 'STORE_MAINTENANCE' });
+    await expect(gateway.quoteOrder('7', 1)).rejects.toMatchObject({ code: 'STORE_MAINTENANCE' });
+    await expect(gateway.cancelOrder(created.orderNo)).rejects.toMatchObject({ code: 'STORE_MAINTENANCE' });
+    await expect(gateway.refreshOrder(created.orderNo)).rejects.toMatchObject({ code: 'STORE_MAINTENANCE' });
+    expect(request.mock.calls.some(([, options]) => options?.method === 'POST')).toBe(false);
+    expect(storage.setItemAsync).not.toHaveBeenCalled();
+  });
+
+  it('blocks invalid inputs, storage failure, and duplicate submissions, but releases definite rejections', async () => {
+    const { gateway, request } = setup(async () => {
+      throw new StoreError('请重新确认', 'ORDER_PRICE_CHANGED', 409);
+    });
+    const disconnected = createStoreOrders(request, undefined);
+    await expect(disconnected.submitOrder(input)).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+    for (const patch of [
+      { productId: '0' },
+      { quantity: 0 },
+      { quantity: 5001 },
+      { expectedAmount: NaN },
+      { expectedAmount: 0.011 }
+    ]) {
+      await expect(gateway.submitOrder({ ...input, ...patch })).rejects.toThrow();
+    }
+    expect(request).not.toHaveBeenCalled();
+    storage.setItemAsync.mockRejectedValueOnce(new Error('unavailable'));
+    await expect(gateway.submitOrder(input)).rejects.toMatchObject({ code: 'ORDER_JOURNAL_UNAVAILABLE' });
+    expect(request.mock.calls.filter(([path]) => path === '/orders')).toHaveLength(0);
+    await expect(gateway.submitOrder(input)).rejects.toMatchObject({ code: 'ORDER_PRICE_CHANGED' });
+    expect(await gateway.pendingOrders()).toEqual([]);
+  });
+});
+
+describe('LD 士多买家订单', () => {
+  it('keeps verified buyer orders accessible with a damaged journal but rejects new submissions', async () => {
+    const { gateway, request } = setup(async (path) => {
+      if (path === '/orders') return created;
+      if (path.endsWith('/payment-url')) return { paymentUrl: detail.paymentUrl, status: 'pending' };
+      return { order: detail };
+    });
+    await gateway.submitOrder(input);
+    const [key] = storage.__store.keys();
+    storage.__store.set(key, '[{}]');
+    expect(await gateway.order(created.orderNo)).toMatchObject({ orderNo: created.orderNo });
+    expect(await gateway.paymentUrl(created.orderNo, undefined, 20)).toBe(detail.paymentUrl);
+    await gateway.refreshOrder(created.orderNo);
+    await gateway.cancelOrder(created.orderNo);
+    await expect(gateway.submitOrder(input)).rejects.toMatchObject({ code: 'ORDER_JOURNAL_INVALID' });
+    expect(request.mock.calls.filter(([, options]) => options?.method === 'POST').map(([path]) => path)).toEqual([
+      '/orders',
+      '/orders/E2E_ORDER_31/refresh',
+      '/orders/E2E_ORDER_31/cancel'
+    ]);
+    expect(storage.__store.get(key)).toBe('[{}]');
+  });
+
+  it('returns the delivered detail if journal cleanup fails and retries cleanup on the next read', async () => {
+    const { gateway } = setup(async (path) =>
+      path === '/orders' ? created : { order: { ...detail, status: 'delivered', deliveryContent: '示例内容' } }
+    );
+    await gateway.submitOrder(input);
+    storage.deleteItemAsync.mockRejectedValueOnce(new Error('unavailable'));
+    expect((await gateway.order(created.orderNo)).deliveryContent).toBe('示例内容');
+    expect(await gateway.pendingOrders()).toEqual([input]);
+    await expect(gateway.submitOrder(input)).rejects.toMatchObject({ code: 'ORDER_UNRESOLVED' });
+    await gateway.order(created.orderNo);
+    expect(await gateway.pendingOrders()).toEqual([]);
+  });
+
+  it('uses nonblank delivery text when the primary field is empty and preserves the original spacing', async () => {
+    const delivery = '  示例内容\n';
+    for (const fields of [
+      { cdk: [], deliveryContent: delivery },
+      { cdk: '  ', deliveryContent: delivery },
+      { cdk: [' ', ''], deliveryContent: ' ', delivery_content: delivery }
+    ]) {
+      const { gateway } = setup(async () => ({ order: { ...detail, status: 'delivered', ...fields } }));
+      expect((await gateway.order(created.orderNo)).deliveryContent).toBe(delivery);
+    }
+  });
+
+  it('only returns delivery content for a matching, delivered buyer detail, and never saves it', async () => {
+    const delivered = { ...detail, status: 'delivered', deliveryType: 'auto', cdk: ['示例内容一', '示例内容二'] };
+    const { gateway, request } = setup(async (path) =>
+      path === detailPath
+        ? { order: delivered }
+        : { orders: [delivered], pagination: { page: 1, pageSize: 20, total: 21, totalPages: 2 } }
+    );
+    const page = await gateway.orders();
+    expect(request).toHaveBeenCalledWith(
+      '/orders?role=buyer&page=1&pageSize=20',
+      expect.objectContaining({ private: true })
+    );
+    expect(page.nextPage).toBe(2);
+    expect(page.orders[0].deliveryContent).toBeUndefined();
+    expect(await gateway.order(created.orderNo)).toMatchObject({
+      deliveryContent: '示例内容一\n示例内容二',
+      canPay: false,
+      canRefresh: false,
+      canCancel: false
+    });
+    request.mockResolvedValueOnce({ order: { ...delivered, displayStatus: 'refunded' } });
+    expect((await gateway.order(created.orderNo)).deliveryContent).toBeUndefined();
+    request.mockResolvedValueOnce({ order: { ...delivered, refundStatus: 'refunded' } });
+    expect((await gateway.order(created.orderNo)).deliveryContent).toBeUndefined();
+    request.mockResolvedValueOnce({ order: { ...delivered, buyerUserId: '12' } });
+    await expect(gateway.order(created.orderNo)).rejects.toMatchObject({ code: 'ORDER_OWNER_MISMATCH' });
+    request.mockResolvedValueOnce({ order: { ...delivered, buyerUserId: ['11'] } });
+    await expect(gateway.order(created.orderNo)).rejects.toMatchObject({ code: 'ORDER_OWNER_MISMATCH' });
+    request.mockResolvedValueOnce({ order: { ...delivered, orderNo: 'OTHER' } });
+    await expect(gateway.order(created.orderNo)).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
+    expect(storage.setItemAsync).not.toHaveBeenCalled();
+  });
+
+  it('treats pending initialization as read-only and keeps the same order until payment is resolved', async () => {
+    const { gateway, request } = setup(async (path) =>
+      path === '/orders' ? created : { order: { ...detail, paymentInitStatus: 'unknown' } }
+    );
+    await gateway.submitOrder(input);
+    const pending = await gateway.order(created.orderNo);
+    expect(pending).toMatchObject({ paymentConfirming: true, canPay: false, canCancel: false });
+    await expect(gateway.cancelOrder(created.orderNo)).rejects.toMatchObject({ code: 'ORDER_CHANGED' });
+    await expect(gateway.paymentUrl(created.orderNo)).rejects.toMatchObject({ code: 'ORDER_CHANGED' });
+    request.mockResolvedValueOnce({ order: { ...detail, status: 'invalid' } });
+    await expect(gateway.order(created.orderNo)).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
+    expect(await gateway.pendingOrders()).toEqual([input]);
+    request.mockResolvedValueOnce({ order: { ...detail, status: 'paid' } });
+    expect((await gateway.order(created.orderNo)).statusLabel).toBe('待发货');
+    expect(await gateway.pendingOrders()).toEqual([]);
+  });
+
+  it('does not initiate a platform payment or a payment sync for a link or external store item', async () => {
+    for (const productType of ['link', 'store', 'unknown']) {
+      const { gateway, request } = setup(async () => ({ order: { ...detail, productType } }));
+      await expect(gateway.paymentUrl(created.orderNo)).rejects.toMatchObject({ code: 'ORDER_CHANGED' });
+      await expect(gateway.refreshOrder(created.orderNo)).rejects.toMatchObject({ code: 'ORDER_CHANGED' });
+      expect(request.mock.calls.map(([path]) => path)).toEqual([detailPath, detailPath]);
+    }
+  });
+
+  it('obtains a fresh trusted URL, checks payment and cancels only on explicit buyer action', async () => {
+    let paymentUrl = detail.paymentUrl;
+    const { gateway, request } = setup(async (path) => {
+      if (path === detailPath) return { order: detail };
+      if (path.endsWith('/payment-url')) return { paymentUrl, status: 'pending' };
+      return {};
+    });
+    await expect(gateway.paymentUrl(created.orderNo, undefined, 19)).rejects.toMatchObject({ code: 'ORDER_CHANGED' });
+    expect(request.mock.calls.some(([path]) => path.endsWith('/payment-url'))).toBe(false);
+    expect(await gateway.paymentUrl(created.orderNo, undefined, 20)).toBe(paymentUrl);
+    paymentUrl = 'https://credit.linux.do.example.invalid/';
+    await expect(gateway.paymentUrl(created.orderNo)).rejects.toMatchObject({ code: 'INVALID_PAYMENT_URL' });
+    await gateway.refreshOrder(created.orderNo);
+    await gateway.cancelOrder(created.orderNo);
+    expect(request.mock.calls.filter(([, options]) => options?.method === 'POST').map(([path]) => path)).toEqual([
+      '/orders/E2E_ORDER_31/refresh',
+      '/orders/E2E_ORDER_31/cancel'
+    ]);
+  });
+});

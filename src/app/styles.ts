@@ -1,6 +1,6 @@
 import { StatusBar as NativeStatusBar, StyleSheet } from 'react-native';
 import { absoluteTop, centered, topDivider } from '@/ui/theme/layout';
-import { READER_APP_FONT_FAMILY, type ReaderTheme, textSizeStyle } from '@/ui/theme/tokens';
+import { READER_APP_FONT_FAMILY, readerRadii, type ReaderTheme, textSizeStyle } from '@/ui/theme/tokens';
 
 export function createAppStyles(theme: ReaderTheme, fontFamily: string = READER_APP_FONT_FAMILY, uiFontScale = 1) {
   return StyleSheet.create({
@@ -8,6 +8,18 @@ export function createAppStyles(theme: ReaderTheme, fontFamily: string = READER_
     screen: { flex: 1, backgroundColor: theme.background },
     bootstrap: { flex: 1, ...centered, backgroundColor: '#ffffff' },
     bootstrapIcon: { width: 200, height: 200 },
+    exitHint: { position: 'absolute', left: 24, right: 24, alignItems: 'center', paddingBottom: 16 },
+    exitHintText: {
+      ...textSizeStyle(Math.round(14 * uiFontScale)),
+      fontFamily,
+      color: theme.surface,
+      backgroundColor: theme.ink,
+      paddingVertical: 12,
+      paddingHorizontal: 18,
+      borderRadius: readerRadii.surface,
+      overflow: 'hidden',
+      textAlign: 'center'
+    },
     navItem: {
       flex: 1,
       alignItems: 'stretch' as const,

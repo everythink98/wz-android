@@ -6,9 +6,23 @@ import { cleanup } from '@testing-library/react-native';
 import { CommonActions, DefaultTheme, useIsFocused, useScrollToTop } from '@react-navigation/native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
-import { Animated, Linking, NativeModules, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import {
+  Animated,
+  AppState,
+  BackHandler,
+  Linking,
+  NativeModules,
+  Pressable,
+  StyleSheet,
+  Text,
+  TextInput,
+  View
+} from 'react-native';
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import { AppNavigator } from '@/app/AppNavigator';
+import { AppFrame } from '@/app/AppComposition';
+import { useAppBackHandler } from '@/app/useAppBackHandler';
+import { AppDialog } from '@/ui/controls/appDialog';
 import { useAppLifecycleRuntime } from '@/app/useAppLifecycleRuntime';
 import { useAppDeepLinkNavigation } from '@/app/useAppDeepLinkNavigation';
 import { setDiagnosticWriter } from '@/platform/diagnostics/diagnostics';
@@ -16,6 +30,7 @@ import {
   navigateMainTab,
   navigationRef,
   openLinuxDoCreditRoute,
+  openLinuxDoStoreRoute,
   openNodeSeekCreditsRoute,
   openNotificationsRoute,
   pushTopicRoute,
@@ -109,6 +124,10 @@ function NotificationsRoute() {
 
 function CreditsRoute({ route }: NativeStackScreenProps<RootStackParamList, 'NodeSeekCredits'>) {
   return <Text>{`${route.params.currency === 'stardust' ? '星辰' : '鸡腿'}流水 ${route.params.identityKey}`}</Text>;
+}
+
+function StoreTestRoute({ route }: NativeStackScreenProps<RootStackParamList, 'LinuxDoStore'>) {
+  return <Text>士多 {route.params.kind}</Text>;
 }
 
 function LinuxDoCreditTestRoute({ route }: NativeStackScreenProps<RootStackParamList, 'LinuxDoCredit'>) {
@@ -245,6 +264,7 @@ function Navigator({
       getReadingSettingsRoute={() => ReadingSettingsRoute}
       getNetworkSettingsRoute={() => ReadingSettingsRoute}
       getNodeSeekCreditsRoute={() => CreditsRoute}
+      getLinuxDoStoreRoute={() => StoreTestRoute}
       getLinuxDoCreditRoute={() => LinuxDoCreditTestRoute}
       getSearchRoute={() => SearchTab}
       getTopicRoute={() => StatefulTopicRoute}
@@ -278,6 +298,97 @@ async function renderNavigator(moreHasBadge = false) {
 }
 
 describe('App navigator UI state', () => {
+  it('requires two Back gestures on the same uninterrupted home screen and leaves inner routes to navigation', async () => {
+    const handlers = new Set<Parameters<typeof BackHandler.addEventListener>[1]>();
+    const backListener = jest.spyOn(BackHandler, 'addEventListener').mockImplementation((_event, listener) => {
+      handlers.add(listener);
+      return { remove: () => handlers.delete(listener) };
+    });
+    const appEvents = jest.mocked(AppState.addEventListener);
+    const previousListeners = appEvents.mock.calls.length;
+    const back = (timeStamp: number) =>
+      [...handlers].reverse().some((handler) => handler({ type: 'hardwareBackPress', timeStamp }));
+    const closeVerification = jest.fn();
+    function WithBackHandler({ ready, verifying = false }: { ready: boolean; verifying?: boolean }) {
+      const lifecycle = useAppLifecycleRuntime();
+      const hint = useAppBackHandler({
+        routesReady: ready,
+        linuxDoVerificationVisible: verifying,
+        closeTopmostAccountSurface: () => {
+          if (!verifying) return null;
+          closeVerification();
+          return 'linuxdo-panel-closed';
+        },
+        getCurrentScreen: lifecycle.getCurrentScreen,
+        subscribeNavigation: lifecycle.subscribeNavigation
+      });
+      return (
+        <AppFrame dark={false} styles={styles} exitHintBottom={hint ? 68 : undefined}>
+          {ready && <Navigator onScreenChange={lifecycle.onScreenChange} />}
+        </AppFrame>
+      );
+    }
+    const label = '再返回一次即可退出阅坛';
+    try {
+      const view = await render(<WithBackHandler ready={false} />);
+      await view.rerender(<WithBackHandler ready />);
+      await waitFor(() => expect(navigationRef.isReady()).toBe(true));
+      await act(async () => expect(back(10)).toBe(true));
+      expect(view.getByText(label)).toBeTruthy();
+      await fireEvent.press(view.getByTestId('main-tab-more'));
+      expect(view.queryByText(label)).toBeNull();
+      await fireEvent.press(view.getByLabelText('打开收藏'));
+      await act(async () => {
+        AppDialog.show('离开收藏？', '');
+        expect(back(30)).toBe(true);
+      });
+      expect(navigationRef.getCurrentRoute()?.name).toBe('Library');
+      expect(view.queryByText('离开收藏？')).toBeNull();
+      const pageBack = jest.fn(() => true);
+      const page = BackHandler.addEventListener('hardwareBackPress', pageBack);
+      await view.rerender(<WithBackHandler ready verifying />);
+      await act(async () => expect(back(40)).toBe(true));
+      expect(closeVerification).toHaveBeenCalledTimes(1);
+      expect(pageBack).not.toHaveBeenCalled();
+      expect(navigationRef.getCurrentRoute()?.name).toBe('Library');
+      await view.rerender(<WithBackHandler ready />);
+      await act(async () => expect(back(50)).toBe(true));
+      expect(pageBack).toHaveBeenCalledTimes(1);
+      page.remove();
+      await act(async () => expect(back(100)).toBe(true));
+      expect(navigationRef.getCurrentRoute()?.name).toBe('more');
+      await act(async () => expect(back(200)).toBe(true));
+      expect(navigationRef.getCurrentRoute()?.name).toBe('feed');
+      expect(view.queryByText(label)).toBeNull();
+      await act(async () => expect(back(300)).toBe(true));
+      expect(view.getByText(label)).toBeTruthy();
+      const blur = appEvents.mock.calls.slice(previousListeners).find(([event]) => event === 'blur')?.[1];
+      expect(blur).toBeDefined();
+      await act(async () => blur?.('background'));
+      expect(view.queryByText(label)).toBeNull();
+      await act(async () => expect(back(400)).toBe(true));
+      await act(async () => AppDialog.show('继续操作？', '仅此一次'));
+      await act(async () => expect(back(500)).toBe(true));
+      expect(view.queryByText('继续操作？')).toBeNull();
+      expect(view.queryByText(label)).toBeNull();
+      jest.useFakeTimers();
+      await act(async () => expect(back(600)).toBe(true));
+      await act(async () => jest.advanceTimersByTime(2000));
+      expect(view.queryByText(label)).toBeNull();
+      await act(async () => expect(back(2800)).toBe(true));
+      // A delayed JS timer must not turn an expired native event into an exit.
+      await act(async () => expect(back(4800)).toBe(true));
+      await act(async () => expect(back(5300)).toBe(false));
+      expect(view.queryByText(label)).toBeNull();
+      await act(async () => expect(back(5500)).toBe(true));
+      await view.unmount();
+      expect(handlers.size).toBe(0);
+    } finally {
+      jest.useRealTimers();
+      backListener.mockRestore();
+    }
+  });
+
   it('enables foreground work when navigation opens a topic before Feed has settled', async () => {
     function Harness() {
       const lifecycle = useAppLifecycleRuntime();
@@ -542,6 +653,10 @@ describe('App navigator UI state', () => {
       openLinuxDoCreditRoute({ identityKey: 'linuxdo:alice', userId: 'alice', username: 'alice' });
     });
     await waitFor(() => expect(view.getByText('LDC 收支 linuxdo:alice')).toBeTruthy());
+    await act(async () => navigationRef.goBack());
+    await waitFor(() => expect(view.getByLabelText('我的状态').props.value).toBe('expanded-nodeseek'));
+    await act(async () => openLinuxDoStoreRoute());
+    await waitFor(() => expect(view.getByText('士多 catalog')).toBeTruthy());
     await act(async () => navigationRef.goBack());
     await waitFor(() => expect(view.getByLabelText('我的状态').props.value).toBe('expanded-nodeseek'));
   });

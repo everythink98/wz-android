@@ -31,6 +31,7 @@ import type {
 } from '@/domain/forum/structuredComposer';
 import { EMPTY_DISCOURSE_EMOJI_URLS, type DiscourseEmojiUrlMap } from '@/domain/forum/discourseReactions';
 import { recordUserInteraction } from '@/platform/network/userPresence';
+import { AppDialog, useDialogSignal } from '@/ui/controls/appDialog';
 import {
   composerEditorMessageSchema,
   nextComposerRequestId,
@@ -287,6 +288,9 @@ export const StructuredReplyComposer = forwardRef<
     );
     const [documentView, setDocumentView] = useState(documentLifecycle.snapshot);
     const { modeLoaded, webLoaded, ready, rendererGone, initializationTimedOut, webViewKey } = documentView;
+    const pasteWarningSignal = useDialogSignal(
+      visible && ready && !readOnly && !dismissPanels && !rendererGone ? documentView : null
+    );
     const transitionDocument = useCallback(
       (event: ComposerDocumentEvent) => setDocumentView(documentLifecycle.apply(event)),
       [documentLifecycle]
@@ -945,6 +949,17 @@ export const StructuredReplyComposer = forwardRef<
         }
         if (message.type === 'ERROR') {
           if ((message.payload.documentEpoch ?? 0) !== documentLifecycle.epoch) return;
+          if (message.payload.code === 'merged-table-paste' && !message.payload.requestId) {
+            const signal = pasteWarningSignal();
+            if (
+              signal &&
+              isAppForeground() &&
+              pickerRoute?.isFocused() !== false &&
+              message.payload.revision >= documentLifecycle.revision
+            )
+              AppDialog.show('无法粘贴表格', message.payload.message, undefined, { signal });
+            return;
+          }
           const pending = message.payload.requestId ? snapshotResolvers.get(message.payload.requestId) : undefined;
           if (message.payload.requestId && !pending) return;
           if (pending && message.payload.requestId) {
@@ -1252,6 +1267,7 @@ export const StructuredReplyComposer = forwardRef<
         onUploadImage,
         onUploadVideo,
         onCancelUpload,
+        pasteWarningSignal,
         pickerRoute,
         onTogglePreview,
         onPanelChange,

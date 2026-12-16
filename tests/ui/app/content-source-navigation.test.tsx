@@ -12,7 +12,8 @@ import { cleanup } from '@testing-library/react-native';
 import { actAndWait } from '../../helpers/actAndWait';
 import { DefaultTheme } from '@react-navigation/native';
 import React from 'react';
-import { Alert, BackHandler, Linking, Pressable, Text } from 'react-native';
+import { BackHandler, Linking, Pressable, Text } from 'react-native';
+import { AppDialog } from '@/ui/controls/appDialog';
 import { AppNavigator } from '@/app/AppNavigator';
 import { useAppDeepLinkNavigation } from '@/app/useAppDeepLinkNavigation';
 import { useContentSourceQueryCleanup } from '@/app/useContentSourceQueryCleanup';
@@ -308,6 +309,7 @@ const moreRuntime = {
       openCredits: (currency: Parameters<MoreRouteRuntimeValue['account']['center']['openCredits']>[0]) => {
         openNodeSeekCreditsRoute({ identityKey: 'nodeseek:7', userId: '7', currency });
       },
+      openLinuxDoStore: jest.fn(),
       openLinuxDoCredit: () => {
         openLinuxDoCreditRoute({ identityKey: 'linuxdo:7', userId: '7', username: 'alice' });
       },
@@ -431,6 +433,7 @@ function Navigator({
           getReadingSettingsRoute={() => EmptyRoute}
           getNetworkSettingsRoute={() => EmptyRoute}
           getNodeSeekCreditsRoute={() => EmptyRoute}
+          getLinuxDoStoreRoute={() => EmptyRoute}
           getLinuxDoCreditRoute={() => EmptyRoute}
           getSearchRoute={() => SearchTab}
           getTopicRoute={() => TopicScreen}
@@ -1243,7 +1246,7 @@ describe('content-source management navigation', () => {
       reader.dataRef.current = fixture;
       const commit = jest.mocked(reader.commit);
       commit.mockClear();
-      const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+      const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => {});
       const { emitUrl, view } = await renderNavigatorWithLinking();
       const requestConfirmation = async () => {
         await fireEvent.press(view.getByLabelText(button));

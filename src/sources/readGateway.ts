@@ -26,7 +26,13 @@ import type { getNodeSeekAccountOverview as getNodeSeekAccountOverviewDirect } f
 import { LinuxDoCreditError } from '@/domain/forum/linuxDoCredit';
 import type { getLinuxDoLevelProfile as getLocalLinuxDoLevelProfile } from '@/sources/linuxdo/level';
 import { type LinuxDoLevelProfile } from '@/domain/forum/discourseLevel';
-import { getLinuxDoEmojiUrls, type LinuxDoOptions, type LinuxDoReadAuth } from '@/sources/linuxdo/reader';
+import {
+  getLinuxDoEmojiUrls,
+  getLinuxDoNewTopics,
+  type LinuxDoOptions,
+  type LinuxDoReadAuth
+} from '@/sources/linuxdo/reader';
+import type { NewTopicListener } from '@/sources/linuxdo/newTopics';
 import {
   RequestCanceledError,
   REQUEST_CANCELED_MESSAGE,
@@ -121,6 +127,10 @@ const loadLinuxDoLevel = lazyModule(
 const loadLinuxDoInteractionConfigModule = lazyModule(
   () => require('@/sources/linuxdo/interactionConfig'),
   () => import('@/sources/linuxdo/interactionConfig')
+);
+const loadLinuxDoNewTopics = lazyModule(
+  () => require('@/sources/linuxdo/newTopics'),
+  () => import('@/sources/linuxdo/newTopics')
 );
 const loadLinuxDoTopicCreation = lazyModule(
   () => require('@/sources/linuxdo/topicCreation'),
@@ -1007,6 +1017,12 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
 
   return {
     reading: dependencies.reading,
+    getLinuxDoForumIdentity: accountDataReader(
+      'linuxdo',
+      'getAccountOverview',
+      async (input: ManagedAccountDataOptions & { username: string } & AccountAccess) =>
+        (await loadLinuxDoCredit()).readForumIdentity(input)
+    ),
     getLinuxDoCreditAccount: accountDataReader(
       'linuxdo',
       'getAccountOverview',
@@ -1065,6 +1081,50 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
     },
     getReadingBatch,
     getReadPlan,
+    watchLinuxDoNewTopics(listener: NewTopicListener, plan: Extract<ForumReadPlan, { state: 'ready' }>) {
+      const { signal } = listener;
+      const isCurrent = () =>
+        plan.source === 'linuxdo' && !signal.aborted && getReadPlan('linuxdo', 'feed').cacheScope === plan.cacheScope;
+      if (!isCurrent()) return;
+      // The separate MessageBus host never receives forum cookies or participates in session expiry.
+      void loadLinuxDoNewTopics()
+        .then(({ watchLinuxDoNewTopics, readLinuxDoSubscriptionKey }) =>
+          watchLinuxDoNewTopics(listener, {
+            userAgent: dependencies.linuxDoUserAgent?.(),
+            isCurrent,
+            fetcher: withRequestBeforeSend(dependencies.anonymousFetcher, () => {
+              if (!isCurrent()) throw new RequestCanceledError();
+            }),
+            loadSessionKey:
+              plan.lane === 'authenticated'
+                ? (userAgent) =>
+                    read(
+                      'linuxdo',
+                      'getFeed',
+                      'feed',
+                      ({ fetcher }) => readLinuxDoSubscriptionKey(fetcher, signal, userAgent),
+                      { plan },
+                      signal
+                    )
+                : undefined
+          })
+        )
+        .catch(() => undefined);
+    },
+    getLinuxDoNewTopics(
+      { ids, category, signal }: { ids: string[]; category?: string; signal: AbortSignal },
+      plan: ForumReadPlan
+    ) {
+      return read(
+        'linuxdo',
+        'getFeed',
+        'feed',
+        ({ fetcher, discourseAuth }) =>
+          getLinuxDoNewTopics(ids, { category, signal, fetcher, linuxDoAccess: discourseAuth }),
+        { plan },
+        signal
+      );
+    },
     getCategories(options: ManagedGetCategoriesOptions = {}, context?: ReadGatewayReadContext) {
       const source = options.source || 'all';
       return read(
@@ -1104,8 +1164,20 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         context?.onProgress
       );
     },
-    getEmojiUrls(options: ManagedDiscourseOptions, context?: ReadGatewayReadContext) {
-      return readDiscourse('getEmojiUrls', 'emoji', options, getLinuxDoEmojiUrls, context);
+    getEmojiUrls(
+      { background, ...options }: ManagedDiscourseOptions & { background?: boolean },
+      context?: ReadGatewayReadContext
+    ) {
+      return readDiscourse(
+        'getEmojiUrls',
+        'emoji',
+        options,
+        (input) =>
+          getLinuxDoEmojiUrls(
+            background ? { ...input, browserFetchIntent: { owner: 'topic', priority: 'background' } } : input
+          ),
+        context
+      );
     },
     getLinuxDoInteractionConfig(
       options: Pick<LinuxDoOptions, 'signal' | 'timeoutMs'> = {},

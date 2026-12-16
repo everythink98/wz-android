@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useState } from 'react';
-import { Activity } from 'lucide-react-native';
+import { Activity, Store } from 'lucide-react-native';
 import type { AccountCenterCommand } from '@/domain/session/accountCenter';
 import {
   nodeSeekUserIdForSession,
@@ -40,6 +40,7 @@ export type MoreAccountCapabilities = {
   };
   center: {
     openCredits: (currency: NodeSeekCreditCurrency) => void;
+    openLinuxDoStore: () => void;
     openLinuxDoCredit: () => void;
     linuxDoCredit: {
       open: (originIsFocused?: () => boolean) => void | Promise<void>;
@@ -258,6 +259,7 @@ export function MoreAccountPanel({
             />
           ) : null}
         </ExpandableContent>
+        <MenuButton quiet icon={Store} label="LD 士多" onPress={runtime.center.openLinuxDoStore} />
       </>
     );
   }

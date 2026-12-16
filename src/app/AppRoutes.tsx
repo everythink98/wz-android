@@ -4,6 +4,7 @@ import {
   TopicComposerRouteRuntimeProvider,
   type TopicComposerRouteRuntimeValue
 } from '@/features/topic-composer/TopicComposerRouteRuntime';
+import { StoreRouteRuntimeProvider, type StoreRouteRuntimeValue } from '@/features/store/StoreRouteRuntime';
 import { AppNavigator } from './AppNavigator';
 import { FeedRoute, FeedRouteRuntimeProvider, type FeedRouteRuntimeValue } from '@/features/feed/FeedRoute';
 import { LibraryRouteRuntimeProvider, type LibraryRouteRuntimeValue } from '@/features/library/LibraryRouteRuntime';
@@ -42,6 +43,8 @@ const getNetworkSettingsRoute = () =>
 const getNodeSeekCreditsRoute = () =>
   require('@/features/more/NodeSeekCreditsRoute')
     .NodeSeekCreditsRoute as typeof import('@/features/more/NodeSeekCreditsRoute').NodeSeekCreditsRoute;
+const getLinuxDoStoreRoute = () =>
+  require('@/features/store/StoreRoute').StoreRoute as typeof import('@/features/store/StoreRoute').StoreRoute;
 const getLinuxDoCreditRoute = () =>
   require('@/features/more/LinuxDoCreditRoute')
     .LinuxDoCreditRoute as typeof import('@/features/more/LinuxDoCreditRoute').LinuxDoCreditRoute;
@@ -61,6 +64,7 @@ export function AppRoutes({
   topicComposerRouteRuntime,
   feedRouteRuntime,
   libraryRouteRuntime,
+  storeRouteRuntime,
   moreRouteRuntime,
   notificationRouteRuntime,
   searchRouteRuntime,
@@ -71,6 +75,7 @@ export function AppRoutes({
   topicComposerRouteRuntime: TopicComposerRouteRuntimeValue;
   feedRouteRuntime: FeedRouteRuntimeValue;
   libraryRouteRuntime: LibraryRouteRuntimeValue;
+  storeRouteRuntime: StoreRouteRuntimeValue;
   moreRouteRuntime: MoreRouteRuntimeValue;
   notificationRouteRuntime: NotificationRouteRuntimeValue;
   searchRouteRuntime: SearchRouteRuntimeValue;
@@ -85,25 +90,28 @@ export function AppRoutes({
             <SearchRouteRuntimeProvider value={searchRouteRuntime}>
               <LibraryRouteRuntimeProvider value={libraryRouteRuntime}>
                 <MoreRouteRuntimeProvider value={moreRouteRuntime}>
-                  <NotificationRouteRuntimeProvider value={notificationRouteRuntime}>
-                    <AppNavigator
-                      {...navigator}
-                      FeedRouteComponent={FeedRoute}
-                      getLibraryRoute={getLibraryRoute}
-                      getMoreRoute={getMoreRoute}
-                      getNotificationDetailRoute={getNotificationDetailRoute}
-                      getNotificationSettingsRoute={getNotificationSettingsRoute}
-                      getNotificationsRoute={getNotificationsRoute}
-                      getReadingSettingsRoute={getReadingSettingsRoute}
-                      getNetworkSettingsRoute={getNetworkSettingsRoute}
-                      getNodeSeekCreditsRoute={getNodeSeekCreditsRoute}
-                      getLinuxDoCreditRoute={getLinuxDoCreditRoute}
-                      getSearchRoute={getSearchRoute}
-                      getTopicRoute={getTopicRoute}
-                      getTopicComposerRoute={getTopicComposerRoute}
-                      getUserRoute={getUserRoute}
-                    />
-                  </NotificationRouteRuntimeProvider>
+                  <StoreRouteRuntimeProvider value={storeRouteRuntime}>
+                    <NotificationRouteRuntimeProvider value={notificationRouteRuntime}>
+                      <AppNavigator
+                        {...navigator}
+                        FeedRouteComponent={FeedRoute}
+                        getLibraryRoute={getLibraryRoute}
+                        getMoreRoute={getMoreRoute}
+                        getNotificationDetailRoute={getNotificationDetailRoute}
+                        getNotificationSettingsRoute={getNotificationSettingsRoute}
+                        getNotificationsRoute={getNotificationsRoute}
+                        getReadingSettingsRoute={getReadingSettingsRoute}
+                        getNetworkSettingsRoute={getNetworkSettingsRoute}
+                        getNodeSeekCreditsRoute={getNodeSeekCreditsRoute}
+                        getLinuxDoStoreRoute={getLinuxDoStoreRoute}
+                        getLinuxDoCreditRoute={getLinuxDoCreditRoute}
+                        getSearchRoute={getSearchRoute}
+                        getTopicRoute={getTopicRoute}
+                        getTopicComposerRoute={getTopicComposerRoute}
+                        getUserRoute={getUserRoute}
+                      />
+                    </NotificationRouteRuntimeProvider>
+                  </StoreRouteRuntimeProvider>
                 </MoreRouteRuntimeProvider>
               </LibraryRouteRuntimeProvider>
             </SearchRouteRuntimeProvider>

@@ -4483,10 +4483,24 @@ describe('Composer editor runtime codec', () => {
     expect(editor.getMarkdown()).toContain('| --- | --- | :---: |');
   });
 
-  it('rejects merged HTML tables before paste changes the document', () => {
+  it('rejects a merged HTML table with one host message before paste changes the document', async () => {
     const alert = vi.spyOn(window, 'alert').mockImplementation(() => undefined);
-    expect(sanitizePastedHtml('<table><tr><td colspan="2">x</td></tr></table>')).toBe('');
-    expect(alert).toHaveBeenCalledTimes(1);
+    const table = '<table><tr><td colspan="2">x</td></tr></table>';
+    const { host, posted } = await mountRuntime({ documentEpoch: 7, markdown: '正文' });
+    const editor = editorDocument(host).editor;
+    await act(async () => {
+      const paste = new Event('paste', { bubbles: true, cancelable: true }) as ClipboardEvent;
+      Object.defineProperty(paste, 'clipboardData', {
+        value: { getData: (type: string) => (type === 'text/html' ? table : '') }
+      });
+      editor.view.pasteHTML(table, paste);
+    });
+    expect(editor.getMarkdown()).toBe('正文');
+    expect(posted().filter((item) => item.type === 'ERROR')).toEqual([
+      { type: 'ERROR', payload: expect.objectContaining({ code: 'merged-table-paste', documentEpoch: 7 }) }
+    ]);
+    expect(sanitizePastedHtml(table)).toBe('');
+    expect(alert).not.toHaveBeenCalled();
     expect(sanitizePastedHtml('<p onclick="evil()">safe<script>evil()</script></p>')).toBe('<p>safe</p>');
   });
 

@@ -10,7 +10,7 @@ import {
   useState,
   type ComponentProps
 } from 'react';
-import { Alert } from 'react-native';
+import { AppDialog } from '@/ui/controls/appDialog';
 import { withPickedAttachmentCopies } from '@/platform/media/pickedAttachmentCopies';
 import { NavigationRouteContext, usePreventRemove, type NavigationAction } from '@react-navigation/native';
 import { focusManager, useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
@@ -336,7 +336,7 @@ export function useNotificationConversationReply({
       const dismissConfirmation = () => {
         if (confirmCurrent()) confirmation.resolve();
       };
-      Alert.alert(
+      AppDialog.show(
         '私信可能已发送',
         '上次发送结果尚未确认，请先核对会话；仍要重发可能造成重复消息。',
         [
@@ -356,12 +356,13 @@ export function useNotificationConversationReply({
           },
           {
             text: '仍要重发',
+            style: 'destructive',
             onPress: () => {
               if (confirmCurrent()) void send().then(confirmation.resolve, confirmation.reject);
             }
           }
         ],
-        { onDismiss: dismissConfirmation }
+        { onDismiss: dismissConfirmation, signal: confirmation.controller.signal }
       );
       return confirmation.promise;
     },

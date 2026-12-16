@@ -3,7 +3,7 @@ import { nativeHostMocks } from '../nativeHostMocks';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { pressTestIds, act, fireEvent, render, within } from '../render';
 import React, { useMemo, useState } from 'react';
-import { Alert, Dimensions, Platform, StyleSheet, View, type ViewInstance } from 'react-native';
+import { Dimensions, Platform, StyleSheet, View, type ViewInstance } from 'react-native';
 import type { LibraryTab } from '@/domain/forum/feed';
 import { createEmptyReaderData, type FollowedUserRecord, type TopicRecord } from '@/domain/reader/readerData';
 import { LibraryScreen } from '@/features/library/LibraryScreen';
@@ -12,6 +12,7 @@ import { createTopicListItemStateIndex } from '@/domain/forum/topicListItemState
 import type { Category, Topic, UserProfile, UserReference } from '@/domain/forum/models';
 import type { Source } from '@/domain/forum/sourceCatalog';
 import { PillRail } from '@/ui/controls/SelectionControls';
+import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import { renderHook } from '@testing-library/react-native';
 import { useRecyclerViewController } from '@shopify/flash-list/dist/recyclerview/hooks/useRecyclerViewController';
 import { createNativeScrollAnchor } from '../shared/nativeScrollAnchor';
@@ -878,33 +879,40 @@ describe('Library presentation', () => {
   it('requires destructive confirmation before removing a favorite or clearing history', async () => {
     const onClearHistory = jest.fn<() => void>();
     const onRemove = jest.fn<React.ComponentProps<typeof LibraryScreen>['onRemove']>();
-    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
     const view = await render(
-      <LibraryHarness enabledSources={['v2ex']} onClearHistory={onClearHistory} onRemove={onRemove} />
+      <>
+        <LibraryHarness enabledSources={['v2ex']} onClearHistory={onClearHistory} onRemove={onRemove} />
+        <AppDialogHost />
+      </>
     );
 
     await fireEvent.press(view.getAllByLabelText('取消收藏')[0]);
-    expect(alert).toHaveBeenNthCalledWith(1, '确定取消收藏吗？', 'V2EX 问答主题', expect.any(Array));
+    const dialog = () => within(view.getByTestId('app-dialog'));
+    expect(dialog().getByRole('header', { name: '确定取消收藏吗？' })).toBeTruthy();
+    expect(dialog().getByText('V2EX 问答主题')).toBeTruthy();
     expect(onRemove).not.toHaveBeenCalled();
-    const removeButtons = alert.mock.calls[0]?.[2];
-    removeButtons?.find((button) => button.text === '取消')?.onPress?.();
+    await fireEvent.press(dialog().getByRole('button', { name: '取消' }));
+    expect(view.queryByTestId('app-dialog')).toBeNull();
     expect(onRemove).not.toHaveBeenCalled();
-    removeButtons?.find((button) => button.text === '确定')?.onPress?.();
+    await fireEvent.press(view.getAllByLabelText('取消收藏')[0]);
+    await fireEvent.press(dialog().getByRole('button', { name: '确定' }));
     expect(onRemove).toHaveBeenCalledWith(records[0].topic, 'favorites');
 
+    await fireEvent.press(view.getAllByLabelText('取消收藏')[0]);
+    expect(dialog().getByRole('header', { name: '确定取消收藏吗？' })).toBeTruthy();
     await fireEvent.press(view.getByTestId('library-tab-history'));
+    expect(view.queryByTestId('app-dialog')).toBeNull();
+    expect(onRemove).toHaveBeenCalledTimes(1);
     await fireEvent.press(view.getByLabelText('清空历史'));
-    expect(alert).toHaveBeenNthCalledWith(
-      2,
-      '清空历史？',
-      `将清空所有来源的 ${records.length} 条本机历史记录，包括已停用来源。清空后无法恢复。`,
-      expect.any(Array)
-    );
+    expect(dialog().getByRole('header', { name: '清空历史？' })).toBeTruthy();
+    expect(
+      dialog().getByText(`将清空所有来源的 ${records.length} 条本机历史记录，包括已停用来源。清空后无法恢复。`)
+    ).toBeTruthy();
     expect(onClearHistory).not.toHaveBeenCalled();
-    const clearButtons = alert.mock.calls[1]?.[2];
-    clearButtons?.find((button) => button.text === '取消')?.onPress?.();
+    await fireEvent.press(dialog().getByRole('button', { name: '取消' }));
     expect(onClearHistory).not.toHaveBeenCalled();
-    clearButtons?.find((button) => button.text === '清空')?.onPress?.();
+    await fireEvent.press(view.getByLabelText('清空历史'));
+    await fireEvent.press(dialog().getByRole('button', { name: '清空' }));
     expect(onClearHistory).toHaveBeenCalledTimes(1);
   });
 

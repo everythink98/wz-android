@@ -4,7 +4,11 @@ import type { prepareForumReplySubmission } from '@/platform/query/forumReplySub
 import { useScopedVisit, type ScopedVisit } from '@/ui/hooks/useScopedVisit';
 
 type Submission = ReturnType<typeof prepareForumReplySubmission>;
-type Confirmation = ReturnType<typeof Promise.withResolvers<void>> & { content: string; visit: ScopedVisit };
+type Confirmation = ReturnType<typeof Promise.withResolvers<void>> & {
+  content: string;
+  visit: ScopedVisit;
+  controller: AbortController;
+};
 type Operation =
   | { phase: 'idle' }
   | { phase: 'confirming'; request: Confirmation }
@@ -38,6 +42,7 @@ function createReplyOperation(publish: (next: Operation) => void) {
     if (operation.phase !== 'confirming') return;
     const { request } = operation;
     commit({ phase: 'idle' });
+    request.controller.abort();
     request.resolve();
   };
   return {
@@ -74,7 +79,7 @@ function createReplyOperation(publish: (next: Operation) => void) {
     },
     beginConfirmation(visit: ScopedVisit, content: string) {
       if (operation.phase !== 'idle' || !visit.isCurrent()) return null;
-      const request = { content, visit, ...Promise.withResolvers<void>() };
+      const request = { content, visit, controller: new AbortController(), ...Promise.withResolvers<void>() };
       commit({ phase: 'confirming', request });
       return request;
     },

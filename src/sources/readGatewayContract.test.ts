@@ -790,6 +790,21 @@ describe('source gateway read contract', () => {
     expect(recordedEvents.map((event) => event.operation)).toEqual(expect.arrayContaining(['getEmojiUrls']));
   });
 
+  it('uses a background read for optional list title emojis only', async () => {
+    linuxDoMocks.getLinuxDoEmojiUrls.mockResolvedValue({});
+    const gateway = createReadGateway({
+      fetcher: vi.fn(),
+      isSourceAuthenticated: () => false,
+      nodeSeekUserAgent: () => ''
+    });
+    await gateway.getEmojiUrls({ source: 'linuxdo', background: true });
+    await gateway.getEmojiUrls({ source: 'linuxdo' });
+    expect(linuxDoMocks.getLinuxDoEmojiUrls.mock.calls.map(([options]) => options.browserFetchIntent)).toEqual([
+      { owner: 'topic', priority: 'background' },
+      undefined
+    ]);
+  });
+
   it.each(['http-first', 'recheck-first'] as const)(
     'reports one account recheck for concurrent LinuxDo login errors: %s',
     async (order) => {

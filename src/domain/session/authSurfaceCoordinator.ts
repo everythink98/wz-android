@@ -5,6 +5,7 @@ export type AuthSurface =
   | 'linuxdo-login'
   | 'linuxdo-credit'
   | 'linuxdo-packet'
+  | 'linuxdo-store'
   | 'nodeimage-auth'
   | 'nodeseek-login'
   | 'yaohuo-login';
@@ -30,7 +31,8 @@ export type AuthSurfaceTicket = {
 
 export type AuthSurfaceHandoff = { handoffOwner?: number };
 
-type AuthSurfaceLifecycle = AuthSurfaceTicket & ({ phase: 'open' } | ({ phase: 'reconciling' } & AuthSurfaceHandoff));
+type AuthSurfaceLifecycle = AuthSurfaceTicket &
+  ({ phase: 'open' } | ({ phase: 'reconciling' | 'awaiting-retry' } & AuthSurfaceHandoff));
 
 type ClosedAuthSurfaceTicket = AuthSurfaceTicket & {
   closeReason: AuthSurfaceCloseReason;
@@ -47,7 +49,7 @@ type AuthSurfaceRegistry = {
   pendingVisibleInstance?: number;
 };
 
-const linuxDoCompanions = ['linuxdo-credit', 'linuxdo-packet'] as const;
+const linuxDoCompanions = ['linuxdo-credit', 'linuxdo-packet', 'linuxdo-store'] as const;
 
 const AUTH_SURFACES: readonly AuthSurface[] = [
   'site-verification',
@@ -64,15 +66,52 @@ export function createAuthSurfaceRegistry(): AuthSurfaceRegistry {
 
 // Failed reconciliations keep their ticket for a later check. Only unfinished work
 // must exclude a verification document, including the final handoff save.
-export function trackAuthReconciliation<T>(registry: AuthSurfaceRegistry, source: SessionSite, work: Promise<T>) {
+export function trackAuthReconciliation<T>(
+  registry: AuthSurfaceRegistry,
+  source: SessionSite,
+  work: Promise<T>,
+  onUnresolved?: () => void
+) {
   registry.reconciliations.set(work, source);
   return work.finally(() => {
     registry.reconciliations.delete(work);
+    if (promoteUnresolvedReconciliations(registry, source)) onUnresolved?.();
   });
 }
 
+// A reading document can take over a companion ticket without opening one of its own.
+// Wait for both the document and any work it scheduled before offering a retry.
+export function promoteUnresolvedReconciliations(registry: AuthSurfaceRegistry, source: SessionSite) {
+  if (!canBeginSiteVerification(registry, source)) return false;
+  let changed = false;
+  for (const ticket of Object.values(registry.active)) {
+    if (ticket?.source !== source || ticket.phase !== 'reconciling') continue;
+    ticket.phase = 'awaiting-retry';
+    changed = true;
+  }
+  return changed;
+}
+
+function activeReconciliations(registry: AuthSurfaceRegistry, source: SessionSite) {
+  return Array.from(registry.reconciliations.keys()).filter((work) => registry.reconciliations.get(work) === source);
+}
+
 export function canBeginSiteVerification(registry: AuthSurfaceRegistry, source: SessionSite) {
-  return !hasOpenAuthDocument(registry, source) && !Array.from(registry.reconciliations.values()).includes(source);
+  return !hasOpenAuthDocument(registry, source) && !activeReconciliations(registry, source).length;
+}
+
+export function needsAccountHandoff(registry: AuthSurfaceRegistry, source: SessionSite) {
+  return Object.values(registry.active).some(
+    (ticket) =>
+      ticket?.source === source &&
+      (ticket.phase === 'awaiting-retry' || (ticket.phase === 'reconciling' && ticket.surface === source + '-login'))
+  );
+}
+
+export function pendingAuthHandoff(registry: AuthSurfaceRegistry, source: SessionSite) {
+  if (!hasAuthSurfaceBarrierForSource(registry, source) || hasOpenAuthDocument(registry, source)) return;
+  const work = activeReconciliations(registry, source);
+  if (work.length) return Promise.allSettled(work);
 }
 
 export function prepareLinuxDoSurfaceOpen(registry: AuthSurfaceRegistry) {
@@ -102,7 +141,7 @@ export function takeLinuxDoCompanionHandoffs(registry: AuthSurfaceRegistry) {
   if (closingInstance === undefined) return [];
   return linuxDoCompanions.flatMap((surface) => {
     const ticket = registry.active[surface];
-    if (ticket?.phase !== 'reconciling' || ticket.handoffOwner !== closingInstance) return [];
+    if (!ticket || ticket.phase === 'open' || ticket.handoffOwner !== closingInstance) return [];
     delete ticket.handoffOwner;
     return [ticket];
   });
@@ -112,7 +151,7 @@ export function discardLinuxDoHandoffs(registry: AuthSurfaceRegistry) {
   delete registry.pendingVisibleInstance;
   for (const surface of linuxDoCompanions) {
     const ticket = registry.active[surface];
-    if (ticket?.phase === 'reconciling') delete ticket.handoffOwner;
+    if (ticket && ticket.phase !== 'open') delete ticket.handoffOwner;
   }
 }
 
@@ -169,7 +208,7 @@ export function finishAuthSurface(
   if (retainWhileReconciling && closeReason !== 'authoritative-recovery') {
     registry.active[surface] = {
       ...lifecycle,
-      phase: 'reconciling',
+      phase: closed.shouldReconcile ? 'reconciling' : 'awaiting-retry',
       ...(closeReason === 'switch-surface' && linuxDoCompanions.some((companion) => companion === surface)
         ? handoff
         : undefined)
@@ -182,7 +221,7 @@ export function finishAuthSurface(
 
 export function releaseAuthSurface(registry: AuthSurfaceRegistry, surface: AuthSurface, generation: number) {
   const lifecycle = registry.active[surface];
-  if (lifecycle?.generation !== generation || lifecycle.phase !== 'reconciling') return false;
+  if (lifecycle?.generation !== generation || lifecycle.phase === 'open') return false;
   delete registry.active[surface];
   return true;
 }
@@ -213,7 +252,7 @@ export function claimAuthSurfaceReconciliation(
   const contains = (tickets: readonly AuthSurfaceTicket[], ticket: AuthSurfaceTicket) =>
     tickets.some((candidate) => candidate.surface === ticket.surface && candidate.generation === ticket.generation);
   const reconciling = () =>
-    Object.values(registry.active).filter((ticket) => ticket?.source === source && ticket.phase === 'reconciling');
+    Object.values(registry.active).filter((ticket) => ticket?.source === source && ticket.phase !== 'open');
   const { onlyTickets, open } = options;
   const tickets = onlyTickets ? reconciling().filter((ticket) => contains(onlyTickets, ticket)) : reconciling();
   const openHandoff =

@@ -1,6 +1,12 @@
 import { StatusBar as NativeStatusBar, StyleSheet } from 'react-native';
 import { absoluteTop, actionTarget, fillSpace, flexBody, floatingMenu, row, screenSurface } from '@/ui/theme/layout';
-import { createUiTypography, type ReaderStyleSettings, type ReaderTheme, textSizeStyle } from '@/ui/theme/tokens';
+import {
+  alphaColor,
+  createUiTypography,
+  type ReaderStyleSettings,
+  type ReaderTheme,
+  textSizeStyle
+} from '@/ui/theme/tokens';
 
 export function createFeedStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
   const ui = createUiTypography(settings);
@@ -85,6 +91,18 @@ export function createFeedStyles(theme: ReaderTheme, settings: ReaderStyleSettin
       paddingBottom: 2
     },
     feedPager: fillSpace,
+    newTopicsBanner: {
+      ...actionTarget,
+      alignItems: 'center',
+      paddingHorizontal: 16,
+      paddingVertical: 10,
+      backgroundColor: alphaColor(theme.primary, theme.dark ? 0.16 : 0.08)
+    },
+    newTopicsLabel: { ...ui.weightedText('500', theme.accent, 14, 20) },
+    newTopicHighlight: {
+      ...StyleSheet.absoluteFill,
+      backgroundColor: alphaColor(theme.primary, theme.dark ? 0.12 : 0.06)
+    },
     feedListContentInner: { gap: 0, paddingHorizontal: 0, paddingTop: 0, paddingBottom: 96 },
     feedListFooter: { alignItems: 'center', paddingHorizontal: 16, paddingVertical: 14 },
     pageErrorText: { ...ui.text(theme.danger, 13, 19), textAlign: 'center' },

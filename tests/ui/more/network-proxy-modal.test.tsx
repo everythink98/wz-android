@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { act, fireEvent, render, waitFor } from '../render';
 import React from 'react';
-import { Alert, StyleSheet } from 'react-native';
+import { StyleSheet } from 'react-native';
+import { AppDialog } from '@/ui/controls/appDialog';
+import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import * as KeyboardController from 'react-native-keyboard-controller';
 import { createEmptyNetworkProxyState, type NetworkProxyProfile } from '@/platform/network/networkProxy';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
@@ -127,8 +129,13 @@ describe('Network proxy settings', () => {
     const onUpsertProfile = jest.fn(async (_profile: NetworkProxyProfile) => {
       throw new Error('代理保存失败');
     });
-    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
-    const view = await render(proxyScreen({ onUpsertProfile }));
+    const tree = (active: boolean) => (
+      <>
+        {proxyScreen({ active, onUpsertProfile })}
+        <AppDialogHost />
+      </>
+    );
+    const view = await render(tree(true));
 
     await fireEvent.press(view.getByText('添加代理'));
     await fireEvent.changeText(view.getByLabelText('名称'), '公司代理');
@@ -137,7 +144,9 @@ describe('Network proxy settings', () => {
     await fireEvent.changeText(view.getByLabelText('密码'), ' ');
     await fireEvent.press(view.getByLabelText('确定'));
 
-    await waitFor(() => expect(alert).toHaveBeenCalledWith('服务器代理', '代理保存失败'));
+    expect(await view.findByText('代理保存失败')).toBeTruthy();
+    expect(view.getByText('服务器代理')).toBeTruthy();
+    await fireEvent.press(view.getByText('知道了'));
     expect(onUpsertProfile).toHaveBeenCalledWith(
       expect.objectContaining({
         name: '公司代理',
@@ -156,6 +165,9 @@ describe('Network proxy settings', () => {
     await fireEvent.changeText(view.getByLabelText('端口'), '1081');
     await fireEvent.press(view.getByLabelText('确定'));
     expect(onUpsertProfile.mock.calls[1]![0]).toEqual({ ...firstProfile, port: 1081 });
+    expect(await view.findByText('代理保存失败')).toBeTruthy();
+    await view.rerender(tree(false));
+    expect(view.queryByTestId('app-dialog')).toBeNull();
   });
 
   it.each(['success', 'failure'] as const)(
@@ -163,7 +175,7 @@ describe('Network proxy settings', () => {
     async (outcome) => {
       const saving = Promise.withResolvers<void>();
       const onUpsertProfile = jest.fn<(_profile: NetworkProxyProfile) => Promise<void>>(() => saving.promise);
-      const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+      const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
       const view = await render(proxyScreen({ onUpsertProfile }));
 
       await fireEvent.press(view.getByText('添加代理'));
@@ -314,31 +326,30 @@ describe('Network proxy settings', () => {
 
   it('deletes selected profiles only after destructive confirmation', async () => {
     const onDeleteProfile = jest.fn(async (_id: string) => undefined);
-    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
-    const view = await render(
-      proxyScreen({
-        proxyState: {
-          activeId: primaryProfile.id,
-          enabled: false,
-          profiles: [primaryProfile, backupProfile]
-        },
-        onDeleteProfile
-      })
+    const proxyState = { activeId: primaryProfile.id, enabled: false, profiles: [primaryProfile, backupProfile] };
+    const tree = (active: boolean) => (
+      <>
+        {proxyScreen({ active, proxyState, onDeleteProfile })}
+        <AppDialogHost />
+      </>
     );
+    const view = await render(tree(true));
 
     await fireEvent(view.getByText('备用代理'), 'longPress');
     expect(view.getByLabelText('删除选中的代理')).toBeTruthy();
     await fireEvent.press(view.getByLabelText('删除选中的代理'));
-    expect(alert).toHaveBeenCalledWith('删除代理', '确定删除选中的 1 个代理？', expect.any(Array));
+    expect(view.getByText('确定删除选中的 1 个代理？')).toBeTruthy();
+    await view.rerender(tree(false));
+    expect(view.queryByTestId('app-dialog')).toBeNull();
     expect(onDeleteProfile).not.toHaveBeenCalled();
 
-    const buttons = alert.mock.calls[0]?.[2];
-    buttons?.find((button) => button.text === '取消')?.onPress?.();
+    await view.rerender(tree(true));
+    await fireEvent(view.getByText('备用代理'), 'longPress');
+    await fireEvent.press(view.getByLabelText('删除选中的代理'));
+    await fireEvent.press(view.getByRole('button', { name: '取消' }));
     expect(onDeleteProfile).not.toHaveBeenCalled();
-    await act(async () => {
-      buttons?.find((button) => button.text === '删除')?.onPress?.();
-      await Promise.resolve();
-    });
+    await fireEvent.press(view.getByLabelText('删除选中的代理'));
+    await fireEvent.press(view.getByRole('button', { name: '删除' }));
     await waitFor(() => expect(onDeleteProfile).toHaveBeenCalledWith(backupProfile.id));
   });
 });

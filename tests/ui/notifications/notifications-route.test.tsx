@@ -22,7 +22,9 @@ import { describe, expect, it, jest } from '@jest/globals';
 import React from 'react';
 import { createNavigationContainerRef, NavigationContainer } from '@react-navigation/native';
 import { defaultScheduler, focusManager, notifyManager } from '@tanstack/react-query';
-import { Alert, Text, type AlertButton } from 'react-native';
+import { Text } from 'react-native';
+import { AppDialog, type DialogButton } from '@/ui/controls/appDialog';
+import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useNotificationsRuntime } from '@/features/notifications/useNotificationsRuntime';
 import { initialForumSessionEpochs } from '@/platform/query/sessionEpochs';
@@ -556,7 +558,7 @@ describe('notification list route', () => {
         await act(async () => navigationRef.navigate('notifications'));
         await fireEvent.press(view.getByTestId('notification-source-nodeseek'));
         await waitFor(() => expect(view.getByText('全部已读')).toBeTruthy());
-        alert = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+        alert = jest.spyOn(AppDialog, 'show').mockImplementation((_title, _message, buttons) => {
           buttons?.find((button) => button.text === '确认')?.onPress?.();
         });
         await fireEvent.press(view.getByText('全部已读'));
@@ -1226,7 +1228,7 @@ describe('notification list route', () => {
         if (target) await pending.promise;
         return [];
       });
-      const alert = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+      const alert = jest.spyOn(AppDialog, 'show').mockImplementation((_title, _message, buttons) => {
         buttons?.find((button) => button.text === '确认')?.onPress?.();
       });
       const view = await renderSourceNotifications(runtime, 'linuxdo');
@@ -1263,8 +1265,8 @@ describe('notification list route', () => {
       const runtime = routeRuntime(gateway);
       const markAll = jest.spyOn(gateway, 'markAllRead');
       const navigation = createNavigationContainerRef<FocusTestStackParamList>();
-      let confirm: AlertButton['onPress'];
-      const alert = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+      let confirm: DialogButton['onPress'];
+      const alert = jest.spyOn(AppDialog, 'show').mockImplementation((_title, _message, buttons) => {
         confirm = buttons?.find((button) => button.text === '确认')?.onPress;
       });
       const view = await renderFocusableNotifications(runtime, navigation, { initialParams: { source: 'nodeseek' } });
@@ -1335,7 +1337,7 @@ describe('notification list route', () => {
 
   it.each(['session', 'unmount'] as const)('rejects queued notification actions after %s', async (change) => {
     const { runtime, tree, navigate } = nodeSeekListFixture();
-    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
     const view = await render(tree(runtime), { wrapper: QueryTestWrapper });
     try {
       await waitFor(() => expect(view.getByText('全部已读')).toBeTruthy());
@@ -1361,9 +1363,20 @@ describe('notification list route', () => {
     }
   });
 
+  it('releases the mark-all confirmation when the account changes without leaving the route', async () => {
+    const { runtime, tree, markAllRead } = nodeSeekListFixture();
+    const dialogs = await render(<AppDialogHost />);
+    const view = await render(tree(runtime), { wrapper: QueryTestWrapper });
+    await fireEvent.press(await view.findByText('全部已读'));
+    expect(dialogs.getByText('全部标记为已读')).toBeTruthy();
+    await view.rerender(tree({ ...runtime, sessionEpochs: { ...runtime.sessionEpochs, nodeseek: 1 } }));
+    expect(dialogs.queryByTestId('app-dialog')).toBeNull();
+    expect(markAllRead).not.toHaveBeenCalled();
+  });
+
   it('keeps a mark-all confirmation when only the navigation callbacks are recreated', async () => {
     const { tree, markAllRead } = nodeSeekListFixture();
-    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
     const view = await render(tree(), { wrapper: QueryTestWrapper });
     try {
       await fireEvent.press(await view.findByText('全部已读'));
@@ -1394,7 +1407,7 @@ describe('notification list route', () => {
     });
     const markAllSpy = jest.spyOn(gateway, 'markAllRead');
     const runtime = routeRuntime(gateway);
-    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
     const view = await render(
       <NotificationRouteRuntimeProvider value={runtime}>
         <NavigationContainer>
@@ -1495,7 +1508,7 @@ describe('notification list route', () => {
       });
       const runtime = routeRuntime(gateway);
       const navigation = createNavigationContainerRef<FocusTestStackParamList>();
-      const alert = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+      const alert = jest.spyOn(AppDialog, 'show').mockImplementation((_title, _message, buttons) => {
         const confirm = buttons?.find((button) => button.text === '确认')?.onPress;
         confirm?.();
         confirm?.();
@@ -4290,7 +4303,7 @@ describe('notification list route', () => {
         </NavigationContainer>
       </NotificationRouteRuntimeProvider>
     );
-    const alert = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+    const alert = jest.spyOn(AppDialog, 'show').mockImplementation((_title, _message, buttons) => {
       buttons?.find((button) => button.text === '确认')?.onPress?.();
     });
 

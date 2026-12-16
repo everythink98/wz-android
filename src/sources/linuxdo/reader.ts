@@ -1,4 +1,5 @@
 import { positiveNumber } from '@/domain/forum/numericValues';
+import { LINUX_DO_NEW_TOPIC_LIMIT } from '@/domain/forum/feedOptions';
 import { discourseTopicPath } from '@/domain/forum/topicLinkIdentity.cjs';
 import {
   withBrowserFetchIntent,
@@ -29,6 +30,7 @@ import {
   isRecord,
   parsePositiveInteger,
   recordText,
+  sortTopicsByCreatedAt,
   textContentFromHtml
 } from '@/domain/forum/html';
 import {
@@ -685,6 +687,61 @@ function normalizeLinuxDoFeedRows(
     byId.set(topic.id, previous ? mergeSameResponseDuplicateLinuxDoTopic(previous, topic) : topic);
   }
   return { byId, droppedCount: rows.length - validCount };
+}
+
+// Discourse includes descendants unless the request explicitly opts out with no_subcategories.
+export function matchesLinuxDoFeedCategory(
+  category: string | undefined,
+  id: string | undefined,
+  parentCategory?: (id: string) => string | undefined
+) {
+  if (!category || category === id) return true;
+  const seen = new Set<string>();
+  while (id && !seen.has(id)) {
+    seen.add(id);
+    id = parentCategory?.(id);
+    if (id === category) return true;
+  }
+  return false;
+}
+
+// Discourse returns a single page for the entire set of IDs, even when it advertises another page.
+export async function getLinuxDoNewTopics(
+  ids: readonly string[],
+  options: LinuxDoOptions & { category?: string }
+): Promise<FeedResponse> {
+  const requested = new Set(ids);
+  if (
+    !requested.size ||
+    requested.size > LINUX_DO_NEW_TOPIC_LIMIT ||
+    ids.some((id) => !/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id)))
+  )
+    throw new Error('新帖编号无效');
+  const data = await fetchLinuxDoJson<Record<string, unknown>>(
+    linuxDoFeedPath(),
+    { ...linuxDoFeedParams(1, options.category), topic_ids: [...requested].join(',') },
+    options,
+    { requireObject: true }
+  );
+  if (!isRecord(data.topic_list) || !Array.isArray(data.topic_list.topics))
+    throw new Error('linux.do 新帖列表无法解析');
+  const rows = linuxDoFeedRows(data);
+  const categoryMap = await categoryMapForTopics(data, rows, options);
+  const { byId, droppedCount } = normalizeLinuxDoFeedRows(
+    rows,
+    data,
+    categoryMap,
+    options.category,
+    options.linuxDoAccess?.authenticated === true,
+    linuxDoResponseReadingScope(options.linuxDoAccess)
+  );
+  if (droppedCount || [...byId.keys()].some((id) => !requested.has(id))) throw new Error('linux.do 新帖列表无法确认');
+  const items = [...byId.values()].filter(
+    (topic) =>
+      !topic.isPrivateMessage &&
+      matchesLinuxDoFeedCategory(options.category, topic.categoryId, (id) => categoryMap.get(id)?.parentId)
+  );
+  return { items: sortTopicsByCreatedAt(items), errors: {}, hasMore: false };
 }
 
 type LinuxDoUpstreamContinuation =

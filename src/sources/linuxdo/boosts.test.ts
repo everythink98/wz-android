@@ -40,6 +40,16 @@ describe('LinuxDo boost data', () => {
     expect(() => linuxDoBoostFields({ boosts: [boost, invalid] })).toThrow(URIError);
   });
 
+  it('keeps only the alt text for insecure boost images and resolves relative emoji over HTTPS', () => {
+    const cooked =
+      '<p><img class="emoji" alt=":heart:" src="http://example.com/heart.png">' +
+      '<img class="emoji" alt=":key:" src="/images/emoji/twemoji/key.png?v=16"></p>';
+    expect(linuxDoBoostFromData({ ...boost, cooked })?.content).toEqual([
+      { text: ':heart:' },
+      { emoji: ':key:', imageUrl: 'https://linux.do/images/emoji/twemoji/key.png?v=16' }
+    ]);
+  });
+
   it('decodes each text run once while preserving entities and whitespace', () => {
     const text = ' &amp; 合影 '.repeat(512);
     const { result } = withHtmlDecodedInputBudget(text.length, () =>

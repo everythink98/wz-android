@@ -86,6 +86,7 @@ type ActionTopic = Topic &
 export type TopicActionContext = TopicActionsRuntime &
   TopicWriteControls & {
     actionTopic: ActionTopic | null;
+    actionDialogSignal(): AbortSignal | null;
     scope: string;
     currentViewRef: RefObject<TopicActionView>;
     queryClient: QueryClient;

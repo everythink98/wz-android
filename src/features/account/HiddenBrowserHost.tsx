@@ -31,7 +31,7 @@ const HiddenBrowserDocument = memo(function HiddenBrowserDocument(props: HiddenB
   const { site, browserRef, fail } = props;
   const { id, owner, url: requestUrl } = props.request;
   const siteName = site === 'nodeseek' ? 'NodeSeek' : 'linux.do';
-  const script = site === 'nodeseek' ? nodeSeekBrowserDocument(id, owner) : linuxDoBrowserDocument(id);
+  const script = site === 'nodeseek' ? nodeSeekBrowserDocument(id, owner) : linuxDoBrowserDocument(id, owner);
   const documentRef = useRef<WebView | null>(null);
   const frame = useRef<{
     url?: string;

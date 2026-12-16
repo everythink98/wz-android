@@ -76,7 +76,7 @@ function runNodeSeekBrowserFetchScript(
   };
 }
 
-function runLinuxDoBrowserFetchScript(url: string, html: string, innerText?: string, title = '') {
+function runLinuxDoBrowserFetchScript(url: string, html: string, innerText?: string, title = '', owner?: 'feed') {
   jsdom.reconfigure({ url: new URL(url, 'https://linux.do/').href });
   document.title = title;
   document.body.innerHTML = html;
@@ -90,7 +90,7 @@ function runLinuxDoBrowserFetchScript(url: string, html: string, innerText?: str
     value: { postMessage }
   });
 
-  const script = linuxDoBrowserDocument(9);
+  const script = linuxDoBrowserDocument(9, owner);
   window.eval(script);
 
   return { postMessage, evaluateAgain: () => window.eval(script) };
@@ -1287,6 +1287,24 @@ describe('hidden browser fetch scripts', () => {
 
     const payload = expectBrowserResponse(postMessage, 'linuxdo', { challenge: true });
     expect(payload.body).toBe('');
+  });
+
+  it.each([
+    ['/latest', 'feed', true],
+    ['/latest', undefined, false],
+    ['https://connect.linux.do/latest', 'feed', false]
+  ] as const)('keeps the subscription meta only for the linux.do feed (%s, %s)', (path, owner, retained) => {
+    const { postMessage } = runLinuxDoBrowserFetchScript(
+      path,
+      '<meta name="shared_session_key" content="test-only"><script id="data-preloaded" type="application/json">' +
+        '{"siteSettings":{"test":true},"currentUser":"private-user"}</script>',
+      undefined,
+      '',
+      owner
+    );
+    const body = String(singleBrowserMessage(postMessage).body);
+    expect(body.includes('test-only')).toBe(retained);
+    expect(body).not.toContain('private-user');
   });
 
   it.each(['script', 'attribute'] as const)(

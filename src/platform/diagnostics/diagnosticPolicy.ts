@@ -370,6 +370,7 @@ const stateValues = closedValues(
   'failure',
   'fallback',
   'feed-return',
+  'exit-hint',
   'file-readable',
   'finish',
   'image-auth-panel-closed',

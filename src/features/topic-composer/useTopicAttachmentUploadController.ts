@@ -8,7 +8,8 @@ import {
   type RefObject,
   type SetStateAction
 } from 'react';
-import { Alert, Image } from 'react-native';
+import { Image } from 'react-native';
+import { AppDialog } from '@/ui/controls/appDialog';
 import { focusManager } from '@tanstack/react-query';
 import {
   yaohuoFileBytePolicy,
@@ -148,7 +149,13 @@ export function useTopicAttachmentUploadController({
   setError: Dispatch<SetStateAction<string>>;
   requestAccess(value: TopicDraft): Promise<{ ticket: WritableSessionTicket; fetcher: Fetcher; userAgent: string }>;
   captureLinuxDoVerification(): (value: TopicDraft, message: string, ticket?: WritableSessionTicket) => void;
-  confirmOnCurrentRoute(title: string, message: string, label?: string, cancelLabel?: string): Promise<boolean>;
+  confirmOnCurrentRoute(
+    title: string,
+    message: string,
+    label?: string,
+    cancelLabel?: string,
+    style?: 'default' | 'destructive'
+  ): Promise<boolean>;
 }) {
   const work = useRef<AttachmentWork>({});
   const pendingUpload = useCallback(() => work.current.upload?.promise, []);
@@ -182,28 +189,31 @@ export function useTopicAttachmentUploadController({
       cancelInterruptedWork('route-left');
     };
   }, [cancelInterruptedWork]);
-  const waitForUploads = useCallback(async () => {
-    const { picker, upload: pending } = work.current;
-    if (!pending) return !picker;
-    if (pending.phase === 'reviewing') return false;
-    if (!ownsFocus()) return false;
-    const choice = await new Promise<'wait' | 'cancel' | 'stay'>((resolve) =>
-      Alert.alert(
-        '上传尚未结束',
-        '可以等待上传完成，或取消剩余上传后继续。已完成的上传和本地文件都会保留。',
-        [
-          { text: '留在此页', style: 'cancel', onPress: () => resolve('stay') },
-          { text: '取消剩余上传', onPress: () => resolve('cancel') },
-          { text: '等待上传完成', onPress: () => resolve('wait') }
-        ],
-        { cancelable: true, onDismiss: () => resolve('stay') }
-      )
-    );
-    if (choice === 'stay' || !ownsFocus()) return false;
-    if (choice === 'cancel' && work.current.upload === pending) pending.abort.abort();
-    await pending.promise;
-    return ownsFocus();
-  }, [ownsFocus]);
+  const waitForUploads = useCallback(
+    async (signal: AbortSignal | null) => {
+      const { picker, upload: pending } = work.current;
+      if (!pending) return !picker;
+      if (pending.phase === 'reviewing') return false;
+      if (!signal || !ownsFocus()) return false;
+      const choice = await new Promise<'wait' | 'cancel' | 'stay'>((resolve) =>
+        AppDialog.show(
+          '上传尚未结束',
+          '可以等待上传完成，或取消剩余上传后继续。已完成的上传和本地文件都会保留。',
+          [
+            { text: '留在此页', style: 'cancel', onPress: () => resolve('stay') },
+            { text: '取消剩余上传', style: 'destructive', onPress: () => resolve('cancel') },
+            { text: '等待上传完成', onPress: () => resolve('wait') }
+          ],
+          { signal }
+        )
+      );
+      if (choice === 'stay' || !ownsFocus()) return false;
+      if (choice === 'cancel' && work.current.upload === pending) pending.abort.abort();
+      await pending.promise;
+      return ownsFocus();
+    },
+    [ownsFocus]
+  );
   const [attachmentPhase, setAttachmentPhase] = useState<
     'idle' | 'picking' | 'editor-picking' | 'reviewing' | 'uploading'
   >('idle');
@@ -549,7 +559,9 @@ export function useTopicAttachmentUploadController({
         !(await confirmOnCurrentRoute(
           '移除上传记录',
           '请先核对远端文件。移除后将删除本机的待核对记录。',
-          '已核对，移除记录'
+          '已核对，移除记录',
+          '取消',
+          'destructive'
         ))
       )
         return;

@@ -19,11 +19,13 @@ import { ReadingSettingsRoute } from '@/features/more/ReadingSettingsRoute';
 import { NetworkSettingsRoute } from '@/features/more/NetworkSettingsRoute';
 import { NodeSeekCreditsRoute } from '@/features/more/NodeSeekCreditsRoute';
 import { LinuxDoCreditRoute } from '@/features/more/LinuxDoCreditRoute';
+import { StoreRoute } from '@/features/store/StoreRoute';
 import { NotificationsRoute } from '@/features/notifications/NotificationRoute';
 import { NotificationRouteRuntimeProvider } from '@/features/notifications/NotificationRouteRuntime';
 import { NavigationContainer } from '@react-navigation/native';
 import { SearchRoute } from '@/features/search/SearchRoute';
 import type { ReadGateway } from '@/sources/readGateway';
+import { discourseEmojiUrlMapFromData } from '@/sources/discourse/reactions';
 import type { ReadRecovery } from '@/platform/query/readRecovery';
 import React from 'react';
 import { View } from 'react-native';
@@ -36,7 +38,11 @@ import { TopicListCard } from '@/ui/topic/TopicCard';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
-import { accountSessionSnapshotFromEvent, createAccountSessionSnapshot } from '@/domain/session/siteSessionState';
+import {
+  accountSessionSnapshotFromEvent,
+  createAccountSessionSnapshot,
+  createAccountSessionViewModel
+} from '@/domain/session/siteSessionState';
 import { saveAccountSessionSnapshot } from '@/platform/storage/accountSessionStore';
 import type { Fetcher } from '@/platform/network/request';
 import { notificationPermissionGranted } from '@/platform/notifications/notificationSystem';
@@ -48,6 +54,7 @@ import { expectCalledOnce, expectNoCalls } from '../checks';
 import { createTestTopic, testForumUser } from '../../helpers/topicFixtures';
 
 const mockUseAccountRuntime = jest.fn();
+const mockLinuxDoSession = createAccountSessionViewModel(createAccountSessionSnapshot('linuxdo'));
 const mockShowLinuxDoVerification = jest.fn<(_message?: string, _recovery?: ReadRecovery) => Promise<boolean>>(
   async () => true
 );
@@ -235,7 +242,7 @@ jest.mock('@/features/account/useAccountRuntime', () => ({
       },
       read: {
         accountIdentityPending: false,
-        accountSessionViewModels: { nodeseek: { isLoggedIn: false } },
+        accountSessionViewModels: { nodeseek: { isLoggedIn: false }, linuxdo: mockLinuxDoSession },
         forumSessionEpochs: mockForumSessionEpochs,
         getLinuxDoUserAgent: jest.fn(),
         getNodeSeekUserAgent: jest.fn(),
@@ -340,6 +347,188 @@ describe('app runtime startup', () => {
     mockCommitReader.mockReset();
   });
 
+  it('loads one emoji catalog only for linux.do cards with shortcodes and preserves search highlights', async () => {
+    mockFeedContentReady = true;
+    mockInitialForegroundReady = true;
+    const title = '纪念一下 :bili_057: :unknown:';
+    const read = mockReadGateway.getEmojiUrls.mockReset().mockImplementation(async () =>
+      discourseEmojiUrlMapFromData(
+        {
+          'people_&_body': [{ name: '+1', tonable: true, url: '/images/emoji/twemoji/+1.png?v=16' }],
+          objects: [{ name: 'key', url: '/images/emoji/twemoji/key.png?v=16' }],
+          symbols: [{ name: 'top_arrow', url: '/images/emoji/twemoji/top_arrow.png?v=16' }],
+          b站: [{ name: 'bili_057', url: 'https://cdn3.ldstatic.com/bili.png' }]
+        },
+        'https://linux.do'
+      )
+    );
+    const routes = jest.spyOn(appRoutesModule, 'AppRoutes');
+    const card = (topic: Topic, scene: 'list' | 'favorites' | 'history' = 'list') => {
+      routes.mockImplementation(({ feedRouteRuntime }) => (
+        <TopicListCard
+          topic={topic}
+          scene={scene}
+          topicStateIndex={feedRouteRuntime.topicStateIndex}
+          highlightQuery="纪念 bili"
+          onOpenTopic={jest.fn()}
+        />
+      ));
+    };
+    try {
+      card(createTestTopic('v2ex', '1', { title }));
+      const app = await render(<AppComposition />, { wrapper: QueryTestWrapper });
+      expect(app.getByText(/:bili_057:/)).toBeTruthy();
+      card(createTestTopic('linuxdo', '2', { title: '普通标题 😂' }));
+      await app.rerender(<AppComposition />);
+      expect(app.getByText('普通标题 😂')).toBeTruthy();
+      const technical =
+        '10:00:59 redis:key:value https://example.com:8080/a:top:b https://example.com/:top_arrow:/ ' +
+        'https://[::1]/wiki/Foo_(bar)/:key:/ www.example.com/([([(/:key:/ ' +
+        '配置:redis:key:问题 求助:redis:key: std::new::ok C++:new:中文 求助:如何解决:问题';
+      card(createTestTopic('linuxdo', '4', { title: technical }));
+      await app.rerender(<AppComposition />);
+      expect(app.getByText(technical)).toBeTruthy();
+      expect(read).not.toHaveBeenCalled();
+      for (const scene of ['favorites', 'history'] as const) {
+        card(createTestTopic('linuxdo', '3', { title }), scene);
+        await app.rerender(<AppComposition />);
+        expect(app.getByText(/:bili_057:/)).toBeTruthy();
+      }
+      expect(read).not.toHaveBeenCalled();
+      expect(appQueryClient.getQueryState(forumQueryKeys.emojiUrls('linuxdo'))).toBeUndefined();
+      card(createTestTopic('linuxdo', '3371881', { title }));
+      await app.rerender(<AppComposition />);
+      await waitFor(() =>
+        expect(app.getByLabelText(':bili_057:')).toHaveProp(
+          'source',
+          expect.arrayContaining([expect.objectContaining({ uri: 'https://cdn3.ldstatic.com/bili.png' })])
+        )
+      );
+      expect(app.queryByText(/:bili_057:/)).toBeNull();
+      expect(app.getByText('纪念')).toHaveStyle({ fontWeight: '700' });
+      expect(app.getByText(/:unknown:/)).toBeTruthy();
+      expect(app.getByRole('button', { name: /纪念一下 :bili_057:/ })).toBeTruthy();
+      card(createTestTopic('linuxdo', '3', { title: '再来一次 :bili_057::bili_057:' }));
+      await app.rerender(<AppComposition />);
+      expect(app.getAllByLabelText(':bili_057:')).toHaveLength(2);
+      card(createTestTopic('linuxdo', '5', { title: technical + ' :+1:t3:' }));
+      await app.rerender(<AppComposition />);
+      expect(app.getByText(technical)).toBeTruthy();
+      expect(app.getByLabelText(':+1:t3:')).toHaveProp(
+        'source',
+        expect.arrayContaining([
+          expect.objectContaining({ uri: 'https://linux.do/images/emoji/twemoji/+1/3.png?v=16' })
+        ])
+      );
+      for (const scene of ['favorites', 'history'] as const) {
+        card(createTestTopic('linuxdo', '3', { title }), scene);
+        await app.rerender(<AppComposition />);
+        expect(app.getByLabelText(':bili_057:')).toBeTruthy();
+      }
+      expect(read).toHaveBeenCalledTimes(1);
+    } finally {
+      routes.mockRestore();
+      read.mockReset();
+    }
+  });
+
+  it('renders list title emojis after punctuation, time, and unrecognized shortcodes', async () => {
+    const title = '求助:如何解决:bili_057: 10:00:bili_057: :unknown:bili_057:';
+    const topic = createTestTopic('linuxdo', '6', { title });
+    const key = forumQueryKeys.emojiUrls('linuxdo');
+    appQueryClient.setQueryData(key, { bili_057: 'https://cdn3.ldstatic.com/bili.png' });
+    const routes = jest
+      .spyOn(appRoutesModule, 'AppRoutes')
+      .mockImplementation(({ feedRouteRuntime }) => (
+        <TopicListCard topic={topic} topicStateIndex={feedRouteRuntime.topicStateIndex} onOpenTopic={jest.fn()} />
+      ));
+    try {
+      const app = await render(<AppComposition />, { wrapper: QueryTestWrapper });
+      expect(app.getAllByLabelText(':bili_057:')).toHaveLength(3);
+      expect(app.getByText(/求助:如何解决 10:00 :unknown/)).toBeTruthy();
+    } finally {
+      routes.mockRestore();
+    }
+  });
+
+  it('keeps technical identifiers and URL paths intact alongside real title emojis', async () => {
+    const technical =
+      '配置:foo::new_button: 配置:redis:key:问题 求助:redis:key: std::new_button::ok_button C++:new_button:中文 https://[::1]:8080/:key:/';
+    const title =
+      technical +
+      ' English :piñata: 正常:SMILEY::key:相邻 (https://example.com):bili_057: [https://example.com]:bili_057:' +
+      ' :unknown::bili_057: :key::unknown::bili_057:';
+    const topic = createTestTopic('linuxdo', '8', { title });
+    appQueryClient.setQueryData(forumQueryKeys.emojiUrls('linuxdo'), {
+      key: 'https://linux.do/images/emoji/twemoji/key.png?v=16',
+      new_button: 'https://linux.do/images/emoji/twemoji/new_button.png?v=16',
+      smiley: 'https://linux.do/images/emoji/twemoji/smiley.png?v=16',
+      piñata: 'https://linux.do/images/emoji/twemoji/pi%C3%B1ata.png?v=16',
+      bili_057: 'https://cdn3.ldstatic.com/bili.png'
+    });
+    const routes = jest
+      .spyOn(appRoutesModule, 'AppRoutes')
+      .mockImplementation(({ feedRouteRuntime }) => (
+        <TopicListCard topic={topic} topicStateIndex={feedRouteRuntime.topicStateIndex} onOpenTopic={jest.fn()} />
+      ));
+    try {
+      const app = await render(<AppComposition />, { wrapper: QueryTestWrapper });
+      expect(app.queryByLabelText(':new_button:')).toBeNull();
+      expect(
+        app.getByText(technical + ' English 正常相邻 (https://example.com) [https://example.com] :unknown: :unknown:')
+      ).toBeTruthy();
+      expect(app.getByLabelText(':piñata:')).toBeTruthy();
+      expect(app.getByLabelText(':SMILEY:')).toBeTruthy();
+      expect(app.getAllByLabelText(':key:')).toHaveLength(2);
+      expect(app.getAllByLabelText(':bili_057:')).toHaveLength(4);
+    } finally {
+      routes.mockRestore();
+    }
+  });
+
+  it('keeps optional list emoji requests out of startup and local history and stops after a challenge', async () => {
+    const key = forumQueryKeys.emojiUrls('linuxdo');
+    const topic = createTestTopic('linuxdo', '7', { title: '纪念 :bili_057:' });
+    const read = mockReadGateway.getEmojiUrls.mockReset().mockImplementation(async () => {
+      throw Object.assign(new Error('验证'), { reason: 'cloudflare', kind: 'verification-required' });
+    });
+    const routes = jest
+      .spyOn(appRoutesModule, 'AppRoutes')
+      .mockImplementation(({ feedRouteRuntime }) => (
+        <TopicListCard topic={topic} topicStateIndex={feedRouteRuntime.topicStateIndex} onOpenTopic={jest.fn()} />
+      ));
+    try {
+      const app = await render(<AppComposition />, { wrapper: QueryTestWrapper });
+      expect(app.getByText(topic.title)).toBeTruthy();
+      expect(read).not.toHaveBeenCalled();
+      mockFeedContentReady = true;
+      mockInitialForegroundReady = true;
+      mockScreen = 'library';
+      await app.rerender(<AppComposition />);
+      expect(read).not.toHaveBeenCalled();
+      mockScreen = 'feed';
+      await app.rerender(<AppComposition />);
+      expect(read).toHaveBeenCalledWith(expect.objectContaining({ source: 'linuxdo', background: true }));
+      await waitFor(() => expect(appQueryClient.getQueryState(key)?.status).toBe('error'));
+      mockScreen = 'library';
+      await app.rerender(<AppComposition />);
+      mockScreen = 'feed';
+      await app.rerender(<AppComposition />);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(mockShowLinuxDoVerification).not.toHaveBeenCalled();
+      await act(async () => {
+        appQueryClient.setQueryData(key, { bili_057: 'https://cdn3.ldstatic.com/bili.png' });
+      });
+      await waitFor(() => expect(app.getByLabelText(':bili_057:')).toBeTruthy());
+      mockScreen = 'library';
+      await app.rerender(<AppComposition />);
+      expect(app.getByLabelText(':bili_057:')).toBeTruthy();
+    } finally {
+      routes.mockRestore();
+      read.mockReset();
+    }
+  });
+
   it('resolves the deferred tabs and More destinations to their production routes', async () => {
     const navigator = jest.mocked(AppNavigator).mockClear();
     await render(<AppComposition />, { wrapper: QueryTestWrapper });
@@ -352,6 +541,7 @@ describe('app runtime startup', () => {
     expect(routes.getNetworkSettingsRoute()).toBe(NetworkSettingsRoute);
     expect(routes.getNodeSeekCreditsRoute()).toBe(NodeSeekCreditsRoute);
     expect(routes.getLinuxDoCreditRoute()).toBe(LinuxDoCreditRoute);
+    expect(routes.getLinuxDoStoreRoute()).toBe(StoreRoute);
   });
 
   it('keeps unchanged warm catalogs out of the root commit when a reader regains focus', async () => {

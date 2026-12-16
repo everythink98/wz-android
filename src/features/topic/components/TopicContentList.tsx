@@ -7,6 +7,7 @@ import { useTopicReplyEdgeLoad } from '../useTopicReplyEdgeLoad';
 import { recordUserInteraction } from '@/platform/network/userPresence';
 import { topicLocationForReply } from '@/domain/forum/topicLocation';
 import { ContentLoadingPlaceholder, SkeletonBlock } from '@/ui/controls/ContentLoadingPlaceholder';
+import { TopicOpeningTitle, useOpeningTitle } from './TopicOpeningTitle';
 import { createTopicStyles, createTopicTableStyles, type TopicStyles } from '../styles';
 import {
   createContext,
@@ -2003,6 +2004,13 @@ export const TopicContentList = memo(function TopicContentList({
     topicPolls
   ]);
 
+  const { props: titleProps, selection } = useOpeningTitle(
+    item.title,
+    item.source === 'linuxdo' ? discourseEmojiUrls : undefined,
+    `${detailTopicStateKey}:${mediaSessionIdentity}`,
+    showOpening && listVisible,
+    topicSelectionItems
+  );
   const listHeader = useMemo(() => {
     const topicHeaderStatusBadges = topicStatusBadges(item);
     const itemAccessRequirementText = forumAccessRequirementText(item.accessRequirement);
@@ -2012,9 +2020,7 @@ export const TopicContentList = memo(function TopicContentList({
         <View style={[styles.article, topicColumnStyle]}>
           {topic || topicError?.reason !== 'site-notice' ? (
             <View style={styles.topicMetaStack}>
-              <Text accessibilityRole="header" selectable style={styles.articleTitle} testID="topic-opening-title">
-                {item.title}
-              </Text>
+              <TopicOpeningTitle {...titleProps} style={styles.articleTitle} />
               <Pressable
                 testID="topic-author"
                 accessibilityRole="button"
@@ -2094,7 +2100,19 @@ export const TopicContentList = memo(function TopicContentList({
         </View>
       </View>
     );
-  }, [headerError, item, listVisible, onOpenUser, styles, theme, titleOnlyV2ex, topic, topicColumnStyle, topicError]);
+  }, [
+    titleProps,
+    headerError,
+    item,
+    listVisible,
+    onOpenUser,
+    styles,
+    theme,
+    titleOnlyV2ex,
+    topic,
+    topicColumnStyle,
+    topicError
+  ]);
 
   const replyDisplay = useMemo(
     () => ({
@@ -2747,7 +2765,7 @@ export const TopicContentList = memo(function TopicContentList({
           >
             <TopicSelectionSurface
               active={Boolean(active)}
-              items={topicSelectionItems}
+              items={selection}
               listRef={topicScrollRef}
               sessionKey={topicSelectionSessionKey}
             >

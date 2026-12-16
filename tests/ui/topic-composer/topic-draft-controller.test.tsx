@@ -2,7 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals
 import { act, waitFor } from '@testing-library/react-native';
 import { actRejectAndWait, actResolveAndWait, actAndWait } from '../../helpers/actAndWait';
 import { focusManager } from '@tanstack/react-query';
-import { Alert, AppState } from 'react-native';
+import { AppState } from 'react-native';
+import { AppDialog } from '@/ui/controls/appDialog';
+import { AppDialogHost } from '@/ui/controls/AppDialogHost';
+import { render } from '../render';
 import { Buffer } from 'node:buffer';
 import type { DatabaseSync } from 'node:sqlite';
 import * as DocumentPicker from 'expo-document-picker';
@@ -1604,14 +1607,17 @@ describe('topic draft lifecycle', () => {
       const saved = storedDraftWithAttachment();
       const owner = runtimeFor();
       const hook = await setup(saved, owner);
-      const alert = captureAlertButton('丢弃');
+      const dialogs = await render(<AppDialogHost />);
+      const alert = jest.spyOn(AppDialog, 'show');
       const { discard } = await act(() => ({ discard: hook.result.current.discard() }));
-      if (!alert.press) throw new Error('Expected the real native discard prompt');
+      expect(dialogs.getByText('丢弃当前草稿')).toBeTruthy();
+      const discardAnswer = alert.mock.calls[0]?.[2]?.find((button) => button.text === '丢弃')?.onPress;
+      expect(discardAnswer).toBeDefined();
       await hook.rerender({ owner, active: false });
+      expect(dialogs.queryByTestId('app-dialog')).toBeNull();
       if (returned) await hook.rerender({ owner, active: true });
-      const discardAnswer = alert.press;
       await act(async () => {
-        discardAnswer();
+        discardAnswer?.();
         await discard;
       });
       expect({
@@ -1945,7 +1951,7 @@ describe('topic draft lifecycle', () => {
         return apiKeyGate.promise;
       }
     };
-    const prompt = jest.spyOn(Alert, 'alert');
+    const prompt = jest.spyOn(AppDialog, 'show');
     const saved = storedDraft();
     const hook = await setup(saved, owner);
     const { pending } = await startPick(hook, 'image');
@@ -1983,7 +1989,7 @@ describe('topic draft lifecycle', () => {
     jest.mocked(DocumentPicker.getDocumentAsync).mockReturnValueOnce(picker.promise);
     const owner = runtimeFor();
     const hook = await setup(storedDraft(), owner);
-    const prompt = jest.spyOn(Alert, 'alert');
+    const prompt = jest.spyOn(AppDialog, 'show');
     const { pending } = await startPick(hook, 'image');
     await hook.rerender({ owner: { ...owner, appActive: false, isWritableSessionTicketCurrent: () => false } });
     await actResolveAndWait(picker, () => pending, pickedFiles(pickedAsset('picker.gif')));
@@ -2013,7 +2019,7 @@ describe('topic draft lifecycle', () => {
         throw new Error('编辑器不可用');
       }
     });
-    const alerts = jest.spyOn(Alert, 'alert').mockImplementation((title, _message, buttons) => {
+    const alerts = jest.spyOn(AppDialog, 'show').mockImplementation((title, _message, buttons) => {
       const button =
         title === '丢弃当前草稿'
           ? buttons?.find((b) => b.style === 'cancel')
@@ -2034,7 +2040,7 @@ describe('topic draft lifecycle', () => {
     const saved = storedDraft();
     saved.attachments = [attachment(saved, 'file-one', { status: 'unknown' })];
     const hook = await setup(saved);
-    const alerts = jest.spyOn(Alert, 'alert').mockImplementation((title, _message, buttons) => {
+    const alerts = jest.spyOn(AppDialog, 'show').mockImplementation((title, _message, buttons) => {
       if (title !== '核对上次上传结果') buttons?.find((button) => button.style === 'cancel')?.onPress?.();
     });
     const { pending } = await startUpload(hook, saved.attachments, false);
@@ -2051,12 +2057,14 @@ describe('topic draft lifecycle', () => {
     const transport = createTopicProofTransport('success');
     const owner = runtimeFor('123', transport.fetcher);
     const hook = await setup(saved, owner);
-    const prompt = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    const dialogs = await render(<AppDialogHost />);
+    const prompt = jest.spyOn(AppDialog, 'show');
     jest.mocked(DocumentPicker.getDocumentAsync).mockResolvedValueOnce(pickedFiles(pickedAsset('clip.mov')));
     const { picking } = await act(() => ({ picking: hook.result.current.pickAttachments('video') }));
-    await waitFor(() => expect(prompt.mock.calls[0]?.[0]).toBe('确认视频格式'));
+    expect(await dialogs.findByText('确认视频格式')).toBeTruthy();
     await hook.rerender({ owner, active: false });
     await waitFor(() => expect(hook.result.current.attachmentPhase).toBe('idle'));
+    expect(dialogs.queryByText('确认视频格式')).toBeNull();
     await hook.rerender({ owner, active: true });
     await act(async () => {
       prompt.mock.calls[0]?.[2]?.find((button) => button.text === '继续上传')?.onPress?.();
@@ -2080,15 +2088,19 @@ describe('topic draft lifecycle', () => {
       const hook = await setup(saved, owner);
       const { pending } = await startUpload(hook, saved.attachments, false);
       await waitFor(() => expect(dispatched).toBe(true));
-      const cancelPrompt = captureAlertButton('取消剩余上传');
+      const dialogs = await render(<AppDialogHost />);
+      const prompt = jest.spyOn(AppDialog, 'show');
       const { travel } = await act(() => ({
         travel: action === 'switch' ? hook.result.current.switchSource('linuxdo') : hook.result.current.leave()
       }));
-      expect(cancelPrompt.press).toBeDefined();
+      const cancel = prompt.mock.calls[0]?.[2]?.find((button) => button.text === '取消剩余上传')?.onPress;
+      expect(cancel).toBeDefined();
+      expect(dialogs.getByText('上传尚未结束')).toBeTruthy();
       await hook.rerender({ owner, active: false });
+      expect(dialogs.queryByTestId('app-dialog')).toBeNull();
       await hook.rerender({ owner, active: true });
       await act(async () => {
-        cancelPrompt.press!();
+        cancel?.();
         upload.resolve(response('{"url":"https://img.invalid/confirmed.gif"}'));
         await pending;
         await travel;

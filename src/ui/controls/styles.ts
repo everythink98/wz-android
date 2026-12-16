@@ -26,6 +26,29 @@ import {
   textSizeStyle
 } from '@/ui/theme/tokens';
 
+export function createDialogStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
+  const ui = createUiTypography(settings);
+  return StyleSheet.create({
+    layer: { ...fillSpace, ...centered, padding: 24 },
+    backdrop: { ...sheetBackdrop, backgroundColor: alphaColor('#000000', theme.dark ? 0.58 : 0.38) },
+    card: {
+      ...outlinedSurface(theme, 'sheet'),
+      ...clipped,
+      width: '100%',
+      maxWidth: 384,
+      maxHeight: '100%',
+      elevation: 8
+    },
+    content: { padding: 22, gap: 10 },
+    title: ui.weightedText('600', theme.ink, 19, 27),
+    message: ui.text(theme.muted, 15, 23),
+    row: { flexDirection: 'row', flexWrap: 'wrap', gap: 12, marginTop: 12 },
+    stack: { gap: 12, marginTop: 12 },
+    action: actionTarget,
+    rowAction: { ...actionTarget, flexGrow: 1, flexShrink: 0, maxWidth: '100%' }
+  });
+}
+
 export function createButtonControlsStyles(theme: ReaderTheme, settings: ReaderStyleSettings) {
   const ui = createUiTypography(settings);
   const accent = theme.accent;

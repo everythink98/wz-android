@@ -8,7 +8,9 @@ import { describe, expect, it, jest } from '@jest/globals';
 import { createRoot } from 'test-renderer';
 import * as settingsScreen from '@/features/notifications/NotificationSettingsScreen';
 import { createNavigationContainerRef, NavigationContainer, StackActions } from '@react-navigation/native';
-import { Alert, Linking, Text } from 'react-native';
+import { Linking, Text } from 'react-native';
+import { AppDialog } from '@/ui/controls/appDialog';
+import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   useNotificationsRuntime,
@@ -75,6 +77,7 @@ async function renderNotificationSettings(openSystemSettings?: NotificationRoute
             <FocusTestStack.Screen name="Topic">{() => <Text>新打开的主题</Text>}</FocusTestStack.Screen>
           </FocusTestStack.Navigator>
         </NavigationContainer>
+        <AppDialogHost />
       </NotificationRouteRuntimeProvider>
     );
   }
@@ -110,7 +113,7 @@ function prepareNotificationOptIn() {
       })
     })
   );
-  const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+  const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
   function SettingsHarness({ notify }: { notify: jest.Mock }) {
     const runtime = useNotificationsRuntime({
       appActive: true,
@@ -210,6 +213,29 @@ describe('notification settings route', () => {
     expect(runtime.setGlobalEnabled).toHaveBeenCalledTimes(1);
     await act(async () => pending.resolve({ status: 'completed', granted: true }));
   });
+  it('cancels notification opt-in on Android Back and leaving settings without requesting permission', async () => {
+    const permission = jest.mocked(requestNotificationPermission).mockClear();
+    const write = jest.mocked(AsyncStorage.setItem).mockClear();
+    const { view, navigation, followLink } = await renderNotificationSettings();
+    const requestOptIn = async () => {
+      const toggle = await view.findByTestId('notification-global-switch');
+      await waitFor(() => expect(toggle.props.accessibilityState.disabled).toBe(false));
+      await fireEvent(toggle, 'valueChange', true);
+      expect(view.getByText('开启 Android 消息通知')).toBeTruthy();
+    };
+    await requestOptIn();
+    await fireEvent(view.getByTestId('app-dialog'), 'requestClose');
+    expect(view.queryByTestId('app-dialog')).toBeNull();
+    await requestOptIn();
+    await act(followLink);
+    expect(view.queryByTestId('app-dialog')).toBeNull();
+    await act(() => navigation.goBack());
+    await requestOptIn();
+    await fireEvent.press(view.getByRole('button', { name: '取消' }));
+    expect(view.queryByTestId('app-dialog')).toBeNull();
+    expectNoCalls({ permission, write });
+  });
+
   it.each(['left', 'returned', 'current'] as const)(
     'applies first Android notification opt-in once with current settings focus after %s',
     async (transition) => {
@@ -223,7 +249,7 @@ describe('notification settings route', () => {
       });
       const permissionResult = Promise.withResolvers<boolean>();
       permission.mockClear().mockReturnValue(permissionResult.promise);
-      const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+      const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
       const { view, navigation, followLink } = await renderNotificationSettings();
       const requestOptIn = async () => {
         const toggle = await view.findByTestId('notification-global-switch');

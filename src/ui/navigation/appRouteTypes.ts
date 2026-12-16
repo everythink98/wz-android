@@ -1,3 +1,4 @@
+import type { StoreDestination } from '@/domain/store/store';
 import type { NavigatorScreenParams } from '@react-navigation/native';
 import type { TopicLocationTarget, Topic, UserReference, UserActivityTab } from '@/domain/forum/models';
 import type { NotificationSource } from '@/domain/forum/sourceCatalog';
@@ -23,6 +24,7 @@ export type RootStackParamList = {
   ReadingSettings: undefined;
   NetworkSettings: { page: 'proxies' | 'log' } | undefined;
   NodeSeekCredits: { identityKey: string; userId: string; currency?: NodeSeekCreditCurrency };
+  LinuxDoStore: StoreDestination;
   LinuxDoCredit: { identityKey: string; userId: string; username: string };
   User: { user: UserReference; initialTab?: UserActivityTab };
 };

@@ -13,6 +13,7 @@ import { useHiddenBrowserFetchController } from './useHiddenBrowserFetchControll
 import { createAccountHostStyles } from './accountHostStyles';
 import { NodeSeekLoginHost } from './components/NodeSeekLoginHost';
 import { LinuxDoCreditAuthModal } from './components/LinuxDoCreditAuthModal';
+import { StoreWebViewModal } from './components/StoreWebViewModal';
 import { UnifiedLoginModal } from './components/UnifiedLoginModal';
 import { CleanAuthSubmitWebView, type CleanAuthSubmitRequest } from './components/CleanAuthSubmitWebView';
 import type { useAccountController } from './useAccountController';
@@ -21,6 +22,7 @@ import type { useAccountStatusController } from './useAccountStatusController';
 import type { CustomLoginController } from './useCustomLoginController';
 import type { useNodeImageAuthController } from './useNodeImageAuthController';
 import type { useLinuxDoCreditAuthController } from './useLinuxDoCreditAuthController';
+import type { useStoreAccess } from './useStoreAccess';
 import type { useSessionController } from './useSessionController';
 import type { useVerificationController } from './useVerificationController';
 
@@ -73,6 +75,7 @@ export type AccountHostsProps = {
   };
   nodeImage: ReturnType<typeof useNodeImageAuthController>;
   linuxDoCredit: ReturnType<typeof useLinuxDoCreditAuthController>;
+  storePanel?: ReturnType<typeof useStoreAccess>['panel'];
   session: ReturnType<typeof useSessionController>;
   status: ReturnType<typeof useAccountStatusController>;
   verification: ReturnType<typeof useVerificationController>;
@@ -89,6 +92,7 @@ export function AccountHosts({
   logouts,
   loginNavigation,
   linuxDoCredit,
+  storePanel,
   nodeImage,
   session,
   status,
@@ -184,6 +188,9 @@ export function AccountHosts({
         styles={styles}
         webViewBlockMessage={linuxDoBlock}
       />
+      {storePanel && !linuxDoBlock && (
+        <StoreWebViewModal key={storePanel.generation} panel={storePanel} styles={styles} />
+      )}
       <HiddenBrowserHost
         blockedMessage={blockedMessage}
         failLinuxDoBrowserFetchById={session.failLinuxDoBrowserFetchById}

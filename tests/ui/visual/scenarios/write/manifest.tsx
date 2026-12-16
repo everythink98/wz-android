@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { View, useWindowDimensions } from 'react-native';
 
 import { ReplyComposerSheet } from '@/features/topic/components/ReplyComposerSheet';
@@ -7,6 +8,8 @@ import type { ReplyComposerIntent } from '@/features/topic/useTopicSessionContro
 import { createTopicStyles } from '@/features/topic/styles';
 import type { Source, TopicPoll } from '@/domain/forum/models';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
+import { AppButton } from '@/ui/controls/ButtonControls';
+import { confirmUploadRetry } from '@/ui/composer/UploadFeedback';
 import { contentWidthValue } from '@/ui/theme/tokens';
 import type { VisualScenarioDefinition } from '../../types';
 
@@ -15,6 +18,15 @@ const loadEmptyLinuxDoPollCapabilities = async () => ({ groups: [], canUseStaffR
 const loadEmptyLinuxDoTemplates = async () => [];
 
 type PollState = 'available' | 'readonly' | 'voted';
+
+function UploadRetryDialog() {
+  useEffect(() => {
+    const controller = new AbortController();
+    void confirmUploadRetry(true, controller.signal);
+    return () => controller.abort();
+  }, []);
+  return <AppButton label="再次预览上传确认框" onPress={() => void confirmUploadRetry(true)} />;
+}
 
 function createEditIntent(): ReplyComposerIntent {
   return {
@@ -204,8 +216,8 @@ export const writeVisualScenarios: readonly VisualScenarioDefinition[] = [
     capabilityIds: ['WRITE-02'],
     id: 'write.reply.delete-confirmation',
     kind: 'device-only',
-    note: '编辑入口由 topic.replies.populated 渲染；删除确认使用原生 Alert，真实编辑/删除是远端写入，只能在逐项授权后做设备验收。',
-    tags: ['write', 'reply-actions', 'delete', 'alert', 'device-only'],
+    note: '从回复菜单打开应用内删除确认框并取消。真实编辑和删除需要针对具体回复单独授权。',
+    tags: ['write', 'reply-actions', 'delete', 'dialog', 'device-only'],
     title: '回复编辑与删除确认'
   },
   {
@@ -220,9 +232,17 @@ export const writeVisualScenarios: readonly VisualScenarioDefinition[] = [
     capabilityIds: ['WRITE-03'],
     id: 'write.interactions.native-confirmation',
     kind: 'device-only',
-    note: '不可逆投票、锁定与相关 Toast/Alert 必须在设备上只取消确认；画廊不触发远端请求。',
+    note: '在设备上打开投票或锁定确认框后取消。画廊不触发远端请求。',
     tags: ['write', 'interaction', 'confirmation', 'device-only'],
-    title: '互动原生确认与反馈'
+    title: '互动确认与反馈'
+  },
+  {
+    capabilityIds: ['WRITE-04'],
+    id: 'write.upload.retry-dialog',
+    kind: 'rendered',
+    tags: ['write', 'upload', 'confirmation'],
+    title: '上传结果待核对与备用图床选择',
+    render: () => <UploadRetryDialog />
   },
   {
     capabilityIds: ['WRITE-04'],
@@ -244,7 +264,7 @@ export const writeVisualScenarios: readonly VisualScenarioDefinition[] = [
     capabilityIds: ['WRITE-06'],
     id: 'write.stardust.reader-payment',
     kind: 'device-only',
-    note: 'NodeSeek composer 场景承载 Stardust Builder 入口；Reader 卡片硬绑定原站头像/状态读取，付款还需原生确认与远端写授权，因此不在离线画廊挂载。',
+    note: '可在 NodeSeek 编辑器场景检查 Stardust Builder 入口。阅读卡需要从原站读取头像与状态，付款还需应用内确认及单独的写入授权，须在设备上验收。',
     tags: ['write', 'nodeseek', 'stardust', 'payment', 'device-only'],
     title: 'Stardust 阅读卡与付款确认'
   },

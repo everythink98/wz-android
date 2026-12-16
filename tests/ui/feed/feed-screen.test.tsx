@@ -287,11 +287,15 @@ function captureAnimationFrames() {
 }
 
 function ControllerFeed({
+  active = true,
+  linuxDoVerificationActive = false,
   catalogCategories = categories,
   enabledSources = defaultControllerSources,
   gateway,
   showLinuxDoVerification = () => undefined
 }: {
+  active?: boolean;
+  linuxDoVerificationActive?: boolean;
   catalogCategories?: Category[];
   enabledSources?: Source[];
   gateway: ReadGateway;
@@ -313,9 +317,9 @@ function ControllerFeed({
   const controller = useFeedController({
     enabledSources,
     enabledSourcesKey: enabledSources.join('|'),
-    active: true,
+    active,
     catalogCategories,
-    linuxDoVerificationActive: false,
+    linuxDoVerificationActive,
     notify: jest.fn(),
     readerData: data,
     readerDataLoaded: true,
@@ -325,6 +329,9 @@ function ControllerFeed({
     readGateway: gateway
   });
   return renderFeed(controller.feedBusy, controller.shownFeedItems, {
+    active,
+    feedScope: controller.feedScope,
+    newTopics: controller.newTopics,
     categories: controller.feedCategories,
     carouselTopics: controller.carouselTopics,
     categoryFilter: controller.categoryFilter,
@@ -717,6 +724,112 @@ function scrollEvent(y: number, contentHeight = 3000, viewportHeight = 1000) {
 }
 
 describe('Feed loading', () => {
+  async function openLatestFeed() {
+    appQueryClient.clear();
+    const items = [createTestTopic('linuxdo', '1', { title: '原有主题' })];
+    const watch = jest.fn<ReadGateway['watchLinuxDoNewTopics']>();
+    const load = jest.fn(async () => ({ items: [], errors: {} }));
+    const gateway = {
+      ...createTestFeedGateway(async () => new Response('{}')),
+      getFeed: async () => ({ items, errors: {}, hasMore: false }),
+      watchLinuxDoNewTopics: watch,
+      getLinuxDoNewTopics: load
+    };
+    const screen = (active = true, verifying = false) => (
+      <QueryTestWrapper>
+        <ControllerFeed gateway={gateway} active={active} linuxDoVerificationActive={verifying} />
+      </QueryTestWrapper>
+    );
+    const view = await render(screen());
+    await fireEvent.press(view.getByTestId('feed-source-linuxdo'));
+    await waitFor(() => expect(watch).toHaveBeenCalledTimes(1));
+    const list = () => view.getByTestId('feed-outcome-data-linuxdo-latest');
+    const publish = () =>
+      act(() => watch.mock.calls.at(-1)![0].onTopics([{ id: '41', createdAt: '2026-08-15T00:00:00Z' }], 51));
+    return { view, screen, list, publish, watch, load };
+  }
+
+  it.each(['source', 'category'])(
+    'shows new posts at the top after changing %s without a scroll to zero',
+    async (change) => {
+      const { view, list, publish, watch } = await openLatestFeed();
+      const oldScroll = list().props.onScroll;
+      await fireEvent.scroll(list(), scrollEvent(700));
+      if (change === 'source') {
+        await fireEvent.press(view.getByTestId('feed-source-all'));
+        await fireEvent.press(view.getByTestId('feed-source-linuxdo'));
+      } else {
+        await fireEvent.press(view.getByLabelText('开发调优'));
+      }
+      await waitFor(() => expect(watch).toHaveBeenCalledTimes(2));
+      // A final scroll event from the previous category may arrive after programmatic scrolling.
+      if (change === 'category') await act(() => oldScroll(scrollEvent(700)));
+      await publish();
+      expect(view.queryByText('查看 1 个新帖')).toBeTruthy();
+    }
+  );
+
+  it.each(['route', 'verification'])(
+    'keeps the existing banner in place during a %s pause without allowing a new load',
+    async (reason) => {
+      const { view, screen, list, publish, watch, load } = await openLatestFeed();
+      await publish();
+      await fireEvent.scroll(list(), scrollEvent(700));
+      expect(view.getByText('查看 1 个新帖')).toBeTruthy();
+      await view.rerender(screen(reason !== 'route', reason === 'verification'));
+      expect(watch.mock.calls[0]![0].signal.aborted).toBe(true);
+      const pausedBanner = view.getByRole('button', { name: '查看 1 个新帖', disabled: true });
+      await fireEvent.press(pausedBanner);
+      expect(load).not.toHaveBeenCalled();
+      await view.rerender(screen());
+      await fireEvent.press(view.getByText('查看 1 个新帖'));
+      expect(load).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it('defers an arriving linux.do header until the reader returns to the top', async () => {
+    const items = [createTestTopic('linuxdo', '1', { title: '原有主题' })];
+    const header = (count: number) =>
+      renderFeed(false, items, {
+        feedSource: 'linuxdo',
+        feedFilter: 'latest',
+        feedOutcomeKind: 'data',
+        newTopics: { count, loading: false, onPress: jest.fn() }
+      });
+    const view = await render(header(0));
+    const list = () => view.getByTestId('feed-outcome-data-linuxdo-latest');
+    await fireEvent.scroll(list(), scrollEvent(700));
+    await view.rerender(header(5));
+    expect(view.queryByText('查看 5 个新帖')).toBeNull();
+    await fireEvent.scroll(list(), scrollEvent(0));
+    expect(view.getByRole('button', { name: '查看 5 个新帖' })).toBeTruthy();
+    await fireEvent.scroll(list(), scrollEvent(700));
+    expect(view.getByText('查看 5 个新帖')).toBeTruthy();
+  });
+
+  it('loads the new-topic batch from the linux.do latest header without pulling the list to refresh', async () => {
+    const onPress = jest.fn();
+    const onRefresh = jest.fn();
+    const items = [createTestTopic('linuxdo', '1', { title: '原有主题' })];
+    const header = (loading: boolean, feedFilter: 'latest' | 'hot' = 'latest') =>
+      renderFeed(false, items, {
+        feedSource: 'linuxdo',
+        feedFilter,
+        newTopics: { count: 5, loading, onPress },
+        onRefresh
+      });
+    const view = await render(header(false));
+    await fireEvent.press(view.getByRole('button', { name: '查看 5 个新帖' }));
+    expect(onPress).toHaveBeenCalledTimes(1);
+    expect(onRefresh).not.toHaveBeenCalled();
+    await view.rerender(header(true));
+    await fireEvent.press(view.getByRole('button', { name: '正在加载新帖…' }));
+    expect(onPress).toHaveBeenCalledTimes(1);
+    expect(view.getByText('原有主题')).toBeTruthy();
+    await view.rerender(header(false, 'hot'));
+    expect(view.queryByText('查看 5 个新帖')).toBeNull();
+  });
+
   afterEach(cleanup);
 
   it('keeps initial loading, topics, refresh feedback, and the list end clear of measured navigation overlays', async () => {

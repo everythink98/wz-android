@@ -133,6 +133,10 @@ export function createLinuxDoCookieHandoff() {
     adoptPreparation(previousOwner: AbortSignal, nextOwner: AbortSignal) {
       if (preparation?.owner === previousOwner) preparation.owner = nextOwner;
     },
+    async settlePreparation() {
+      // An untouched page still needs a release if its in-flight barrier fails after cancellation.
+      await preparation?.promise.catch(() => undefined);
+    },
     close(apply: (generation: number) => Promise<void>) {
       if (handoff) return handoff;
       const generation = barrierGeneration;
@@ -159,6 +163,7 @@ export function createLinuxDoCookieHandoff() {
         .finally(() => {
           if (companion === next) companion = null;
         });
+      return next;
     },
     async settled() {
       await Promise.all([handoff, companion]);

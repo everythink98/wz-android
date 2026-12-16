@@ -395,7 +395,7 @@ function ActiveComposerEditorRuntime({
           const html = event.clipboardData?.getData('text/html') || '';
           if (!html || !htmlHasMergedTableCells(html)) return false;
           event.preventDefault();
-          window.alert('合并单元格无法无损发布为 GFM，已拒绝粘贴该表格。');
+          runtimeError('merged-table-paste', '合并单元格无法无损发布为 GFM，已拒绝粘贴该表格。');
           return true;
         },
         handleClickOn: (_view, _pos, _node, _nodePos, event) => {

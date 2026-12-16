@@ -1,9 +1,10 @@
-import { Image, StatusBar, View } from 'react-native';
+import { Image, StatusBar, Text, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { KeyboardProvider } from 'react-native-keyboard-controller';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { ForumSessionEpochProvider } from '@/platform/media/mediaSessionEpoch';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
+import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import { StartupPageLayoutProvider } from '@/ui/navigation/startupPageLayout';
 import { AppRoutes } from './AppRoutes';
 import { ForumCatalogRoutes, useAppRuntime } from './useAppRuntime';
@@ -11,15 +12,33 @@ import { useAppStartupRuntime } from './useAppStartupRuntime';
 import { useCallback, type ComponentProps, type ReactNode } from 'react';
 import { PortalHost, PortalProvider } from '@gorhom/portal';
 
+export function AppExitHint({
+  bottom,
+  styles
+}: {
+  bottom: number;
+  styles: ReturnType<typeof useAppRuntime>['appStyles'];
+}) {
+  return (
+    <View pointerEvents="none" style={[styles.exitHint, { bottom }]}>
+      <Text accessibilityLiveRegion="polite" style={styles.exitHintText}>
+        再返回一次即可退出阅坛
+      </Text>
+    </View>
+  );
+}
+
 export function AppFrame({
   children,
   accountHost,
+  exitHintBottom,
   styles,
   dark,
   onUserInteraction
 }: {
   children: ReactNode;
   accountHost?: ReactNode;
+  exitHintBottom?: number;
   styles: ReturnType<typeof useAppRuntime>['appStyles'];
   dark: boolean;
   onUserInteraction?: () => void;
@@ -34,7 +53,9 @@ export function AppFrame({
               <View pointerEvents="none" style={styles.statusBarScrim} />
               {children}
               <PortalHost name="root" />
+              {exitHintBottom !== undefined ? <AppExitHint bottom={exitHintBottom} styles={styles} /> : null}
               {accountHost}
+              <AppDialogHost />
             </PortalProvider>
           </SafeAreaView>
         </KeyboardProvider>
@@ -75,6 +96,7 @@ export function AppComposition() {
           dark={runtime.theme.dark}
           onUserInteraction={runtime.onUserInteraction}
           accountHost={runtime.accountHost}
+          exitHintBottom={runtime.exitHintBottom}
         >
           <ForumCatalogRoutes options={runtime.forumCatalog} routes={runtime.routes}>
             {renderRoutes}

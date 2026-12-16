@@ -8,7 +8,8 @@ import {
 } from './notificationRouteFixture';
 import { describe, expect, it, jest } from '@jest/globals';
 import { createNavigationContainerRef } from '@react-navigation/native';
-import { Alert } from 'react-native';
+import { AppDialog } from '@/ui/controls/appDialog';
+import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import type { ForumNotification } from '@/domain/notifications/models';
 import { type NotificationRouteRuntimeValue } from '@/features/notifications/NotificationRouteRuntime';
 import { appQueryClient } from '@/platform/query/serverState';
@@ -53,6 +54,23 @@ async function openConversationEditor() {
 }
 
 describe('confirmed conversation draft dismissal', () => {
+  it('offers review before a risky resend and cancels the decision when the draft changes', async () => {
+    const { reply } = await openConversationEditor();
+    const dialogs = await render(<AppDialogHost />);
+    await act(async () => mockDetailNavigationProps.onReplyContentChange?.('原稿'));
+    await actAndWait(() => mockDetailNavigationProps.onSubmitReply?.());
+    const { pending } = await act(() => ({ pending: mockDetailNavigationProps.onSubmitReply?.() }));
+    expect(dialogs.getAllByRole('button').map((button) => button.props.accessibilityLabel)).toEqual([
+      '核对会话',
+      '仍要重发',
+      '取消'
+    ]);
+    await act(async () => mockDetailNavigationProps.onReplyContentChange?.('新稿'));
+    expect(dialogs.queryByTestId('app-dialog')).toBeNull();
+    await pending;
+    expect(reply).toHaveBeenCalledTimes(1);
+  });
+
   it('saves the closing snapshot while the conversation is covered and keeps the sheet closed on return', async () => {
     const { view, webView, navigation, reply } = await openConversationEditor();
     const onMessage = webView.props.onMessage;
@@ -88,7 +106,7 @@ describe('confirmed conversation draft dismissal', () => {
     'checks a conversation exactly once after accepting the confirmed draft: %s',
     async (outcome) => {
       const { view, webView, navigation, loadDetail, reply, runtime, item } = await openConversationEditor();
-      const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+      const alert = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
       try {
         await act(async () => mockDetailNavigationProps.onReplyContentChange?.('已确认草稿'));
         await actAndWait(() => mockDetailNavigationProps.onSubmitReply?.());

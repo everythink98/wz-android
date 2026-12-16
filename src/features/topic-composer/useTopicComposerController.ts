@@ -3,7 +3,8 @@ import { useUntouchedTopicEditRebase } from './useUntouchedTopicEditRebase';
 import { nodeSeekTopicActions } from '@/sources/topicActionGateway';
 import { loadTopicCreationRules, publishTopic, saveTopicEdit, searchLinuxDoTopicTags } from '@/sources/topicPublishing';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { Alert, AppState } from 'react-native';
+import { AppState } from 'react-native';
+import { AppDialog, useDialogSignal } from '@/ui/controls/appDialog';
 import { focusManager, useQueryClient } from '@tanstack/react-query';
 import { forumQueryKeys, linuxDoPollCapabilitiesQuery } from '@/platform/query/serverState';
 import { isRecord } from '@/domain/forum/html';
@@ -80,19 +81,6 @@ const SOURCES: TopicCreationSource[] = ['nodeseek', 'linuxdo', 'yaohuo'];
 const NO_ERRORS: Record<string, string> = {};
 const PARTIAL_SAVE_MESSAGE = '部分修改已保存，请核对剩余修改后继续';
 const REVIEW_SUBMISSION_MESSAGE = '请先核对上次保存结果';
-function confirm(title: string, message: string, label = '确定', cancelLabel = '取消') {
-  return new Promise<boolean>((resolve) =>
-    Alert.alert(
-      title,
-      message,
-      [
-        { text: cancelLabel, style: 'cancel', onPress: () => resolve(false) },
-        { text: label, onPress: () => resolve(true) }
-      ],
-      { cancelable: true, onDismiss: () => resolve(false) }
-    )
-  );
-}
 function identifier() {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 }
@@ -253,9 +241,21 @@ export function useTopicComposerController({
     () => actionVisit.isCurrent() && focusManager.isFocused() && isRouteFocused?.() !== false,
     [actionVisit, isRouteFocused]
   );
+  const confirmationSignal = useDialogSignal(actionVisit.scope === null ? null : actionVisit);
   const confirmOnCurrentRoute = useCallback(
-    async (...args: Parameters<typeof confirm>) => ownsFocus() && (await confirm(...args)) && ownsFocus(),
-    [ownsFocus]
+    async (
+      title: string,
+      message: string,
+      label = '确定',
+      cancelLabel = '取消',
+      style: 'default' | 'destructive' = 'default'
+    ) => {
+      const signal = confirmationSignal();
+      if (!signal || !ownsFocus()) return false;
+      const confirmed = await AppDialog.ask(title, message, { text: label, style }, { signal, cancelLabel });
+      return confirmed && ownsFocus();
+    },
+    [confirmationSignal, ownsFocus]
   );
   useEffect(() => {
     if (draft?.edit && savedThisRevision(draft, attempt) && pageFocused && enabled && draft.identityKey === identityKey)
@@ -945,6 +945,9 @@ export function useTopicComposerController({
     };
   }, [source, enabled, loading, draft?.source, editTopicId]);
 
+  const uploadDecisionSignal = useDialogSignal(
+    attachmentPhase === 'uploading' && actionVisit.scope !== null ? actionVisit : null
+  );
   const travel = useCallback(
     async (next?: TopicCreationSource) => {
       if (next && (!ownsFocus() || editTopicId || next === source)) return false;
@@ -958,7 +961,7 @@ export function useTopicComposerController({
         return false;
       }
       try {
-        if (!(await waitForUploads()) || !travelAfterUploads(run)) return false;
+        if (!(await waitForUploads(uploadDecisionSignal())) || !travelAfterUploads(run)) return false;
         await flush('travel');
         if (next && ownsFocus()) setSource(next);
         return true;
@@ -970,7 +973,8 @@ export function useTopicComposerController({
             '其他页面已更新草稿',
             '本页修改尚未保存。返回将放弃本页修改，保留其他页面保存的草稿。',
             '放弃本页修改并返回',
-            '继续编辑'
+            '继续编辑',
+            'destructive'
           );
           return discardLocal && draftRef.current === conflictedDraft;
         }
@@ -988,6 +992,7 @@ export function useTopicComposerController({
       flush,
       releaseOperation,
       travelAfterUploads,
+      uploadDecisionSignal,
       waitForUploads
     ]
   );
@@ -1314,7 +1319,7 @@ export function useTopicComposerController({
       !ownsFocus() ||
       operationSubmitting() ||
       !attempt ||
-      !(await confirm(
+      !(await confirmOnCurrentRoute(
         editTopicId ? '确认未保存的部分' : '确认没有发布成功',
         editTopicId
           ? '请在原站核对剩余修改和追加悬赏，确认未生效后才解除再次保存限制。已确认保存的字段不会重发。'
@@ -1358,6 +1363,7 @@ export function useTopicComposerController({
   }, [
     attempt,
     ownsFocus,
+    confirmOnCurrentRoute,
     hasBaseline,
     runtimeRef,
     editTopicId,
@@ -1380,8 +1386,7 @@ export function useTopicComposerController({
       const message = owner.attachments.some((file) => file.status === 'unknown')
         ? '草稿含有待核对的上传记录。请先核对远端文件，丢弃后将删除本机记录和附件。'
         : '只删除当前站点当前账号的本机草稿。';
-      if (!(await confirm('丢弃当前草稿', message, '丢弃'))) return;
-      if (!ownsFocus()) return;
+      if (!(await confirmOnCurrentRoute('丢弃当前草稿', message, '丢弃', '取消', 'destructive'))) return;
       if (
         draftRef.current?.id !== owner.id ||
         siteSessionIdentityKey(runtimeRef.current.sessions[owner.source]) !== owner.identityKey
@@ -1416,6 +1421,7 @@ export function useTopicComposerController({
   }, [
     beginOperation,
     ownsFocus,
+    confirmOnCurrentRoute,
     flush,
     hasSavedDraft,
     hasAttachmentWork,

@@ -44,6 +44,7 @@ export function useTopicPollActions({
   getNodeSeekUserAgent,
   notify,
   executeMutation,
+  actionDialogSignal,
   ownsActionVisit,
   decisionFor,
   assertWritableTicket,
@@ -271,6 +272,7 @@ export function useTopicPollActions({
         return;
       }
       confirmTopicAction(
+        actionDialogSignal(),
         '确认提交投票？',
         '提交后不可修改。',
         '提交',
@@ -280,6 +282,7 @@ export function useTopicPollActions({
     },
     [
       applyPollResult,
+      actionDialogSignal,
       executeMutation,
       ownsActionVisit,
       decisionFor,
@@ -347,6 +350,7 @@ export function useTopicPollActions({
         });
       };
       confirmTopicAction(
+        actionDialogSignal(),
         '锁定投票？',
         '锁定后普通作者无法重新开启，且不能继续投票。',
         '锁定',
@@ -354,7 +358,16 @@ export function useTopicPollActions({
         () => finishDiagnosticTrace(trace, 'canceled', { source: 'nodeseek', reason: 'canceled' })
       );
     },
-    [applyPollResult, decisionFor, executeMutation, ownsActionVisit, notify, writeNodeSeekPoll, actionTopic]
+    [
+      actionDialogSignal,
+      applyPollResult,
+      decisionFor,
+      executeMutation,
+      ownsActionVisit,
+      notify,
+      writeNodeSeekPoll,
+      actionTopic
+    ]
   );
   return { votePoll, lockNodeSeekPoll };
 }

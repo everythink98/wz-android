@@ -3,7 +3,8 @@ import type { MoreScreenStyles } from '../styles';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { initializeRef } from '@/ui/hooks/initializeRef';
-import { Alert, Keyboard, Pressable, ScrollView, Text, useWindowDimensions, View } from 'react-native';
+import { Keyboard, Pressable, ScrollView, Text, useWindowDimensions, View } from 'react-native';
+import { AppDialog, useDialogSignal } from '@/ui/controls/appDialog';
 import { ChevronRight, KeyRound, RefreshCw, Settings2, User } from 'lucide-react-native';
 import { AppTextInput as TextInput } from '@/ui/controls/InputControls';
 import { CredentialVaultError, type CredentialSummaries } from '@/platform/storage/credentialVault';
@@ -65,6 +66,10 @@ function CredentialEditor({
     return state.phase === 'closed' ? null : state.phase === 'editing' ? state.opening : state.operation.opening;
   };
   const transitionEditor = (state: CredentialEditorState) => {
+    if (state.phase === 'closed' && editorRef.current.phase !== 'closed' && !lifetimeRef.current.signal.aborted) {
+      lifetimeRef.current.abort();
+      lifetimeRef.current = new AbortController();
+    }
     editorRef.current = state;
     if (!lifetimeRef.current.signal.aborted) setEditorState(state);
   };
@@ -83,11 +88,11 @@ function CredentialEditor({
     const lifetime = lifetimeRef.current;
     const opening = currentOpening();
     if (opening) opening.owner = lifetime.signal;
-    return () => lifetime.abort();
+    return () => lifetimeRef.current.abort();
   }, []);
 
   const openEditor = () => {
-    if (!callbacks.current.active || lifetimeRef.current.signal.aborted) return;
+    if (!callbacks.current.active || lifetimeRef.current.signal.aborted || currentOpening()) return;
     transitionEditor({ phase: 'editing', opening: { owner: lifetimeRef.current.signal } });
   };
 
@@ -163,17 +168,19 @@ function CredentialEditor({
     } catch (error) {
       if (!isCurrentOperation(operation)) return;
       if (error instanceof CredentialVaultError && error.code === 'biometric-unavailable' && !allowUnprotected) {
-        Alert.alert('无法使用用户身份认证', '继续后将使用 Android 本机加密保存，但填入时不会再次进行用户身份认证。', [
-          { text: '取消', style: 'cancel' },
+        AppDialog.confirm(
+          '无法使用用户身份认证',
+          '继续后将使用 Android 本机加密保存，但填入时不会再次进行用户身份认证。',
           {
             text: '继续保存',
             onPress: () => {
               void persist(true, opening);
             }
-          }
-        ]);
+          },
+          { signal: opening.owner }
+        );
       } else {
-        Alert.alert('无法保存登录信息', messageFromError(error));
+        AppDialog.show('无法保存登录信息', messageFromError(error), undefined, { signal: opening.owner });
       }
     } finally {
       finishOperation(operation);
@@ -183,8 +190,9 @@ function CredentialEditor({
   const confirmDelete = () => {
     const opening = currentOpening();
     if (!opening || !isCurrentOpening(opening)) return;
-    Alert.alert('删除已保存登录信息？', '只删除保存的账号密码，不会退出当前网站登录。', [
-      { text: '取消', style: 'cancel' },
+    AppDialog.confirm(
+      '删除已保存登录信息？',
+      '只删除保存的账号密码，不会退出当前网站登录。',
       {
         text: '删除',
         style: 'destructive',
@@ -196,14 +204,16 @@ function CredentialEditor({
               await callbacks.current.onCommand({ type: 'delete-credential', site });
               if (isCurrentOperation(operation)) finishEditor();
             } catch (error) {
-              if (isCurrentOperation(operation)) Alert.alert('无法删除登录信息', messageFromError(error));
+              if (isCurrentOperation(operation))
+                AppDialog.show('无法删除登录信息', messageFromError(error), undefined, { signal: opening.owner });
             } finally {
               finishOperation(operation);
             }
           })();
         }
-      }
-    ]);
+      },
+      { signal: opening.owner }
+    );
   };
 
   const { state, hasCredential, protection } = view.credential;
@@ -355,6 +365,11 @@ export function AccountCenterPanel({
   const settingsOwner = selectedView ? `${selectedView.site}:${selectedView.user?.id ?? 'anonymous'}` : '';
   const settingsVisited = settingsState.phase !== 'unvisited' && settingsState.owner === settingsOwner;
   const settingsExpanded = settingsVisited && settingsState.phase === 'expanded';
+  const logoutSignal = useDialogSignal(
+    active && settingsExpanded && selectedView?.isLoggedIn && sessions[selectedView.site].identityTrust === 'confirmed'
+      ? settingsState
+      : null
+  );
   if (settingsState.phase !== 'unvisited' && settingsState.owner !== settingsOwner)
     setSettingsState({ phase: 'unvisited' });
   // The portal publishes its children whenever their identity changes.
@@ -586,19 +601,27 @@ export function AccountCenterPanel({
                     loading={loggingOut}
                     disabled={!canLogout}
                     onPress={() => {
+                      const signal = logoutSignal();
+                      if (!signal) return;
                       const { site, label } = selectedView;
-                      Alert.alert(`退出 ${label}？`, '原站退出后会清除本机该站的登录 Cookie。', [
-                        { text: '取消', style: 'cancel' },
+                      AppDialog.confirm(
+                        `退出 ${label}？`,
+                        '原站退出后会清除本机该站的登录 Cookie。',
                         {
                           text: '退出登录',
                           style: 'destructive',
                           onPress: () => {
                             void Promise.resolve()
-                              .then(() => onCommand({ type: 'logout-site', site }))
-                              .catch((error: unknown) => Alert.alert('退出登录失败', messageFromError(error)));
+                              .then(() => {
+                                if (!signal.aborted) return onCommand({ type: 'logout-site', site });
+                              })
+                              .catch((error: unknown) =>
+                                AppDialog.show('退出登录失败', messageFromError(error), undefined, { signal })
+                              );
                           }
-                        }
-                      ]);
+                        },
+                        { signal }
+                      );
                     }}
                   />
                 ) : null}

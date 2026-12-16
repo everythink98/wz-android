@@ -1,5 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
-import { Alert } from 'react-native';
+import { AppDialog } from '@/ui/controls/appDialog';
 import { focusManager, useQueryClient } from '@tanstack/react-query';
 import { sourceCatalog, type NotificationSource } from '@/domain/forum/sourceCatalog';
 import { errorMessage } from '@/platform/network/errors';
@@ -77,14 +77,11 @@ export function useNotificationMarkAll(
         });
       }
     };
-    Alert.alert(
+    AppDialog.confirm(
       '全部标记为已读',
       `将 ${sourceCatalog[source].label} ${source === 'linuxdo' ? '现有通知' : '现有消息'}全部标记为已读？`,
-      [
-        { text: '取消', style: 'cancel', onPress: cancelConfirmation },
-        { text: '确认', onPress: () => void submit() }
-      ],
-      { cancelable: true, onDismiss: cancelConfirmation }
+      { text: '确认', onPress: () => void submit() },
+      { onDismiss: cancelConfirmation, signal: run.controller.signal }
     );
   }, [cancel, isRouteFocused, queryClient, runtime, source, visit]);
 

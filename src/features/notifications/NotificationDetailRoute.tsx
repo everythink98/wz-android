@@ -5,7 +5,7 @@ import { createNotificationReadReceipt } from './notificationReadReceipt';
 import { createNotificationConversationHistory } from './notificationConversationHistory';
 import { topicLocationForReply } from '@/domain/forum/topicLocation';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { Alert } from 'react-native';
+import { AppDialog } from '@/ui/controls/appDialog';
 import * as WebBrowser from 'expo-web-browser';
 import { useIsFocused } from '@react-navigation/native';
 import { focusManager, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -819,22 +819,15 @@ function EnabledNotificationDetailRoute({
     if (accepted) void submit();
     else {
       const cancelConfirmation = () => policies.cancelConfirmation(run);
-      Alert.alert(
+      AppDialog.confirm(
         '撤销阅读确认',
         '撤销后，原站可能再次提醒你阅读这条公告。',
-        [
-          {
-            text: '取消',
-            style: 'cancel',
-            onPress: cancelConfirmation
-          },
-          {
-            text: '撤销确认',
-            style: 'destructive',
-            onPress: () => void submit()
-          }
-        ],
-        { cancelable: true, onDismiss: cancelConfirmation }
+        {
+          text: '撤销确认',
+          style: 'destructive',
+          onPress: () => void submit()
+        },
+        { onDismiss: cancelConfirmation, signal: controller.signal }
       );
     }
   });

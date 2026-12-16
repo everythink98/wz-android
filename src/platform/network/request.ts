@@ -13,6 +13,13 @@ const REQUEST_DISPATCH_STATE = Symbol.for('wz.requestDispatchState');
 const UPLOAD_TRANSPORT = Symbol.for('wz.uploadTransport');
 export type RequestDispatchState = { mayHaveSent: boolean };
 export const UPLOAD_SINGLE_SHOT_HEADER = 'X-WZ-Upload-Single-Shot';
+// The Android interceptor consumes this flag before sending the request. Applies
+// the same redirect/retry guard to JSON transactions as to multipart uploads.
+export function withSingleShotRequest(init: RequestInit): RequestInit {
+  const headers = new Headers(init.headers);
+  headers.set(UPLOAD_SINGLE_SHOT_HEADER, '1');
+  return { ...init, headers };
+}
 export const DEFAULT_UPLOAD_STALL_TIMEOUT_MS = 20_000;
 export const DEFAULT_UPLOAD_RESPONSE_TIMEOUT_MS = 30_000;
 

@@ -1,7 +1,9 @@
 import { nativeHostMocks } from '../nativeHostMocks';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { useState } from 'react';
-import { Alert, DeviceEventEmitter, View } from 'react-native';
+import { DeviceEventEmitter, View } from 'react-native';
+import { AppDialog } from '@/ui/controls/appDialog';
+import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import { confirmUploadRetry, confirmVideoCompatibility } from '@/ui/composer/UploadFeedback';
 import { YaohuoReplyComposer } from '@/ui/composer/YaohuoReplyComposer';
 import { act, fireEvent, render } from '../render';
@@ -55,21 +57,25 @@ function Harness({
 
 describe('Yaohuo reply composer', () => {
   it('cancels pending upload decisions and uses automatic selection for a reviewed retry', async () => {
-    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+    const dialogs = await render(<AppDialogHost />);
+    const alert = jest.spyOn(AppDialog, 'show');
     try {
       const controller = new AbortController();
-      const retry = confirmUploadRetry(true, controller.signal);
-      const video = confirmVideoCompatibility('movie.mov', controller.signal);
-      controller.abort();
+      const { retry } = await act(() => ({ retry: confirmUploadRetry(true, controller.signal) }));
+      expect(dialogs.getByText('核对上次上传结果')).toBeTruthy();
+      await act(async () => controller.abort());
       await expect(retry).resolves.toBeUndefined();
+      expect(dialogs.queryByTestId('app-dialog')).toBeNull();
+      const videoController = new AbortController();
+      const { video } = await act(() => ({ video: confirmVideoCompatibility('movie.mov', videoController.signal) }));
+      expect(dialogs.getByText('确认视频格式')).toBeTruthy();
+      await act(async () => videoController.abort());
       await expect(video).resolves.toBe(false);
+      expect(dialogs.queryByTestId('app-dialog')).toBeNull();
       alert.mock.calls[0]?.[2]?.[1]?.onPress?.();
       alert.mock.calls[1]?.[2]?.[1]?.onPress?.();
-      const next = confirmUploadRetry(true);
-      alert.mock.calls
-        .at(-1)?.[2]
-        ?.find((button) => button.text === '已核对，重新上传')
-        ?.onPress?.();
+      const { next } = await act(() => ({ next: confirmUploadRetry(true) }));
+      await fireEvent.press(dialogs.getByRole('button', { name: '已核对，重新上传' }));
       await expect(next).resolves.toBe('auto');
       await expect(confirmVideoCompatibility('movie.mp4', controller.signal)).resolves.toBe(false);
       expect(alert).toHaveBeenCalledTimes(3);

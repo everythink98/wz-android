@@ -5,6 +5,7 @@ import { StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { ReaderStyleProvider } from '@/ui/theme/ReaderStyleProvider';
+import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import { resolveReaderStyleSettings, createTheme } from '@/ui/theme/tokens';
 import { accountVisualScenarios } from './scenarios/account/manifest';
 import { dataVisualScenarios } from './scenarios/data/manifest';
@@ -14,6 +15,7 @@ import { moreVisualScenarios } from './scenarios/more/manifest';
 import { navVisualScenarios } from './scenarios/nav/manifest';
 import { notificationVisualScenarios } from './scenarios/notifications/manifest';
 import { searchVisualScenarios } from './scenarios/search/manifest';
+import { storeVisualScenarios } from './scenarios/store/manifest';
 import { topicVisualScenarios } from './scenarios/topic/manifest';
 import { userVisualScenarios } from './scenarios/user/manifest';
 import { writeVisualScenarios } from './scenarios/write/manifest';
@@ -27,6 +29,7 @@ const visualScenarioDefinitions: readonly VisualScenarioDefinition[] = [
   ...userVisualScenarios,
   ...libraryVisualScenarios,
   ...accountVisualScenarios,
+  ...storeVisualScenarios,
   ...notificationVisualScenarios,
   ...writeVisualScenarios,
   ...dataVisualScenarios,
@@ -85,6 +88,7 @@ export function VisualScenarioView({
                 </View>
               )}
             </SafeAreaView>
+            <AppDialogHost />
           </View>
         </PortalProvider>
       </ReaderStyleProvider>

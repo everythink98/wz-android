@@ -10,7 +10,9 @@ import {
 } from '../../helpers/accountSessions';
 import { testPostInteractionReads } from '../topicInteractionFixture';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { Alert } from 'react-native';
+import { AppDialog } from '@/ui/controls/appDialog';
+import { AppDialogHost } from '@/ui/controls/AppDialogHost';
+import { fireEvent, render } from '../render';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { act, renderHook as renderNativeHook, waitFor } from '@testing-library/react-native';
 import { waitForState, actRejectAndWait, actStart, actAndWait, actResolveAndWait } from '../../helpers/actAndWait';
@@ -287,19 +289,19 @@ function snapshotWithNodeSeekPolls(markdownLocalIds: string[], sidecarLocalIds =
 }
 
 function mockAlertPress(text: string) {
-  return jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+  return jest.spyOn(AppDialog, 'show').mockImplementation((_title, _message, buttons) => {
     buttons?.find((button) => button.text === text)?.onPress?.();
   });
 }
 
 function mockAlertCancel() {
-  return jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+  return jest.spyOn(AppDialog, 'show').mockImplementation((_title, _message, buttons) => {
     buttons?.find((button) => button.style === 'cancel')?.onPress?.();
   });
 }
 
 function mockAlertDoublePress(text: string) {
-  return jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+  return jest.spyOn(AppDialog, 'show').mockImplementation((_title, _message, buttons) => {
     const button = buttons?.find((item) => item.text === text);
     button?.onPress?.();
     button?.onPress?.();
@@ -307,7 +309,7 @@ function mockAlertDoublePress(text: string) {
 }
 
 function captureAlert() {
-  const spy = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+  const spy = jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
   const buttons = (callIndex = -1) => spy.mock.calls.at(callIndex)?.[2] || [];
   return {
     spy,
@@ -1456,12 +1458,14 @@ describe('topic action query mutations', () => {
 
   it('invalidates a pending policy revoke confirmation when the route leaves the foreground', async () => {
     const acceptedPolicy = { ...policy, accepted: true, canAccept: false, canRevoke: true };
-    const alert = captureAlert();
     const { hook } = await seedAndRender({ topicDetail: detailFor('linuxdo', { policy: acceptedPolicy }) });
+    const dialogs = await render(<AppDialogHost />);
+    const alert = jest.spyOn(AppDialog, 'show');
     const { pending } = await actStart(() => hook.result.current.actions.setPolicyAcceptance(acceptedPolicy, false));
-    expect(alert.spy).toHaveBeenCalledTimes(1);
-    const confirm = alert.button({ style: 'destructive' });
+    expect(dialogs.getByText('撤销阅读确认？')).toBeTruthy();
+    const confirm = alert.mock.calls[0]?.[2]?.find((button) => button.style === 'destructive')?.onPress;
     await rerenderActive(hook, false);
+    expect(dialogs.queryByTestId('app-dialog')).toBeNull();
     await act(async () => {
       confirm?.();
       await pending;
@@ -3489,7 +3493,7 @@ describe('topic action query mutations', () => {
     const writes = jest.fn(() => new Response(body));
     const fetcher = linuxDoCsrfFetcher(() => writes());
     const refreshTopicReplies = jest.fn(async () => 'failed' as const);
-    jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+    jest.spyOn(AppDialog, 'show').mockImplementation((_title, _message, buttons) => {
       const confirm = buttons?.find((button) => button.text === '删除');
       (confirm ?? buttons?.find((button) => button.style === 'cancel'))?.onPress?.();
     });
@@ -4376,13 +4380,16 @@ describe('topic action query mutations', () => {
       true
     );
     const { hook } = await seedAndRender({ topicDetail: topic });
-    const alert = captureAlert();
+    const dialogs = await render(<AppDialogHost />);
+    const alert = jest.spyOn(AppDialog, 'show');
     const { pending } = await act(() => ({ pending: hook.result.current.actions.uploadReplyImageMarkup() }));
-    await waitFor(() => expect(alert.spy.mock.calls[0]?.[0]).toBe('核对上次上传结果'));
+    expect(await dialogs.findByText('核对上次上传结果')).toBeTruthy();
+    const retry = alert.mock.calls[0]?.[2]?.find((button) => button.text === '已核对，重新上传');
     await act(() => hook.result.current.actions.cancelReplyUpload());
     await waitFor(() => expect(hook.result.current.actions.actionBusy).toBe(false));
+    expect(dialogs.queryByText('核对上次上传结果')).toBeNull();
     await act(async () => {
-      alert.button({ text: '已核对，重新上传' }, 0)?.();
+      retry?.onPress?.();
       await pending;
     });
     expect(mockGetDocument).not.toHaveBeenCalled();
@@ -4833,7 +4840,8 @@ describe('topic action query mutations', () => {
     { action: 'delete reply', change: 'dismissed' },
     { action: 'vote', change: 'other source account' }
   ] as const)('revalidates the $action confirmation after $change', async ({ action, change }) => {
-    const alert = captureAlert();
+    const dialogs = await render(<AppDialogHost />);
+    const alert = jest.spyOn(AppDialog, 'show');
     const source = action === 'vote' || action === 'lock' ? 'nodeseek' : 'linuxdo';
     const boostId = 44;
     const reply: Reply = {
@@ -4883,8 +4891,9 @@ describe('topic action query mutations', () => {
         else if (action === 'delete reply') actions.deleteReply(reply);
         else actions.deleteBoost(reply.commentId!, boostId);
       });
-      const confirm = alert.button({ style: 'destructive' }, 0);
+      const confirm = alert.mock.calls[0]?.[2]?.find((button) => button.style === 'destructive')?.onPress;
       expect(confirm).toBeDefined();
+      expect(dialogs.getByTestId('app-dialog')).toBeTruthy();
       expect(ensureWritableSession).not.toHaveBeenCalled();
 
       if (change === 'unmounted') {
@@ -4896,7 +4905,7 @@ describe('topic action query mutations', () => {
       } else if (change === 'stack has moved') {
         stackFocused = false;
       } else if (change === 'dismissed') {
-        await act(() => alert.dismiss(0)?.());
+        await act(() => AppDialog.dismiss());
       } else {
         const changedSource = change === 'other source account' ? 'linuxdo' : source;
         sessionEpochs = { ...sessionEpochs, [changedSource]: 1 };
@@ -4911,9 +4920,10 @@ describe('topic action query mutations', () => {
         seedTopicCache(topic, [reply], sessionEpochs);
         await hook.rerender({ sessionEpochs, siteSessionViewModels, topicDetail: { ...topic } });
       }
-      await act(async () => confirm?.());
-
       const allowed = change === 'other source account';
+      if (allowed) expect(dialogs.getByTestId('app-dialog')).toBeTruthy();
+      else if (change !== 'stack has moved') expect(dialogs.queryByTestId('app-dialog')).toBeNull();
+      await act(async () => confirm?.());
       expect({
         ticketRequests: ensureWritableSession.mock.calls.length,
         nodeSeekWrites: mockRunNodeSeekAction.mock.calls.length,
@@ -4921,7 +4931,7 @@ describe('topic action query mutations', () => {
       }).toEqual({ ticketRequests: allowed ? 1 : 0, nodeSeekWrites: allowed ? 1 : 0, linuxDoWrites: 0 });
     } finally {
       if (!unmounted) await hook.unmount();
-      alert.spy.mockRestore();
+      alert.mockRestore();
     }
   });
 
@@ -5473,7 +5483,7 @@ describe('topic action query mutations', () => {
     const fetcher = preparedFetcher(
       (input) => new Response(String(input).endsWith('/api/vote/info') ? '{"id":701}' : '{"success":true}')
     );
-    const confirmation = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+    const confirmation = jest.spyOn(AppDialog, 'show').mockImplementation((_title, _message, buttons) => {
       expect(fetcher).not.toHaveBeenCalled();
       buttons?.find((button) => button.text === '创建新投票')?.onPress?.();
     });
@@ -5496,13 +5506,15 @@ describe('topic action query mutations', () => {
     const fetcher = jest.fn(async () => Response.json({ id: 701 }));
     let focused = true;
     const hook = await renderActions({ fetcher, isRouteFocused: () => focused });
-    const alert = captureAlert();
+    const dialogs = await render(<AppDialogHost />);
+    const alert = jest.spyOn(AppDialog, 'show');
     const { submitting } = await act(() => ({ submitting: hook.result.current.actions.submitReply(snapshot) }));
-    await waitFor(() => expect(alert.spy).toHaveBeenCalledTimes(1));
-    const confirm = alert.button({ text: '创建新投票' }, 0);
+    expect(await dialogs.findByText('创建新投票')).toBeTruthy();
+    const confirm = alert.mock.calls[0]?.[2]?.find((button) => button.text === '创建新投票')?.onPress;
     expect(confirm).toBeDefined();
     focused = false;
     await rerenderActive(hook, false);
+    expect(dialogs.queryByTestId('app-dialog')).toBeNull();
     await act(async () => {
       confirm?.();
       await submitting;
@@ -5749,7 +5761,7 @@ describe('topic action query mutations', () => {
       const notify = jest.fn();
       const hook = await renderActions({ topicDetail: detailFor(source), fetcher, notify });
       let allowResend = false;
-      const alert = jest.spyOn(Alert, 'alert').mockImplementation((_title, _message, buttons) => {
+      const alert = jest.spyOn(AppDialog, 'show').mockImplementation((_title, _message, buttons) => {
         buttons?.find((button) => button.text === (allowResend ? '仍要重发' : '取消'))?.onPress?.();
       });
       await act(() => hook.result.current.topicSession.commands.composer.changeSnapshot(snapshot));
@@ -5993,19 +6005,21 @@ describe('topic action query mutations', () => {
         siteSessionViewModels: nodeSeekLoggedInViewModels(),
         isRouteFocused: () => focused
       });
-      const alert = captureAlert();
+      const dialogs = await render(<AppDialogHost />);
+      const alert = jest.spyOn(AppDialog, 'show');
       const { pending } = await act(() => ({
         pending: hook.result.current.actions.payNodeSeekStardust(stardustReceive(100, 'fixture'))
       }));
-      await waitFor(() => expect(alert.spy).toHaveBeenCalledTimes(1));
-      const confirm = alert.button({ text: '确认付款' }, 0);
+      expect(await dialogs.findByText('确认付款')).toBeTruthy();
+      const confirm = alert.mock.calls[0]?.[2]?.find((button) => button.text === '确认付款')?.onPress;
       expect(confirm).toBeDefined();
       if (change === 'already sent') {
-        await act(() => confirm?.());
+        await fireEvent.press(dialogs.getByText('确认付款'));
         await waitForState(() => expect(fetcher).toHaveBeenCalledTimes(2));
       }
       focused = false;
       await rerenderActive(hook, false);
+      expect(dialogs.queryByTestId('app-dialog')).toBeNull();
       if (change === 'left and returned') {
         focused = true;
         await rerenderActive(hook, true);
@@ -6409,7 +6423,7 @@ describe('topic action query mutations', () => {
     );
     const notify = jest.fn();
     const alert = jest
-      .spyOn(Alert, 'alert')
+      .spyOn(AppDialog, 'show')
       .mockImplementationOnce((_title, _message, buttons) => {
         buttons?.find((button) => button.text === '已核对，重新上传')?.onPress?.();
       })

@@ -16,7 +16,9 @@ import * as diagnosticFileStore from '@/platform/diagnostics/diagnosticFileStore
 import * as journal from '@/platform/diagnostics/nativeDiagnosticJournal';
 import React, { type ComponentProps, Profiler, useLayoutEffect, useState } from 'react';
 import { createRoot } from 'test-renderer';
-import { Alert, Linking, StyleSheet, Text } from 'react-native';
+import { Linking, StyleSheet, Text } from 'react-native';
+import { AppDialog } from '@/ui/controls/appDialog';
+import { AppDialogHost } from '@/ui/controls/AppDialogHost';
 import * as SecureStore from 'expo-secure-store';
 import * as Clipboard from 'expo-clipboard';
 import { emptyCredentialSummaries } from '@/platform/storage/credentialVault';
@@ -98,12 +100,12 @@ function onCleanup(callback: () => void) {
 }
 
 function spyAlert() {
-  return jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+  return jest.spyOn(AppDialog, 'show').mockImplementation(() => undefined);
 }
 
 function findAlertAction(
-  alertSpy: jest.SpiedFunction<typeof Alert.alert>,
-  match: (button: NonNullable<Parameters<typeof Alert.alert>[2]>[number]) => boolean
+  alertSpy: jest.SpiedFunction<typeof AppDialog.show>,
+  match: (button: NonNullable<Parameters<typeof AppDialog.show>[2]>[number]) => boolean
 ): (() => void) | undefined {
   const onPress = alertSpy.mock.calls.at(-1)?.[2]?.find(match)?.onPress;
   return onPress ? () => onPress() : undefined;
@@ -736,6 +738,7 @@ function moreProps(overrides: MoreScreenOverrides = {}): MoreScreenProps {
       },
       center: {
         openCredits: jest.fn(),
+        openLinuxDoStore: jest.fn(),
         openLinuxDoCredit: jest.fn(),
         linuxDoCredit: { open: jest.fn<() => void>(), connectSilently: jest.fn<() => void>(), busy: false },
         command: jest.fn<MoreScreenProps['account']['center']['command']>(async (command) => {
@@ -880,6 +883,7 @@ function renderNetworkSettings(runtime = createMoreRouteRuntime(), nav?: typeof 
           <NetworkSettingsStack.Screen name="Topic">{() => <Text>新打开的主题</Text>}</NetworkSettingsStack.Screen>
         </NetworkSettingsStack.Navigator>
       </NavigationContainer>
+      <AppDialogHost />
     </MoreRouteRuntimeProvider>
   );
 }
@@ -911,6 +915,19 @@ describe('network settings transitions', () => {
     expect(confirm.mock.calls[0]?.[0]).toBe('重置代理配置？');
     await act(async () => findAlertAction(confirm, (item) => item.text === '重置')?.());
     expect(runtime.proxy.setNetworkMode).toHaveBeenCalledWith('system');
+  });
+
+  it('dismisses a proxy reset confirmation when the same network route changes pages', async () => {
+    const runtime = createMoreRouteRuntime({
+      proxy: { applyStatus: 'failed', canResetDamagedConfiguration: true }
+    });
+    const view = await renderNetworkSettings(runtime, navigationRef);
+    await fireEvent.press(view.getByRole('radio', { name: /跟随系统/ }));
+    expect(view.getByText('重置代理配置？')).toBeTruthy();
+    await act(() => navigationRef.navigate('NetworkSettings', { page: 'log' }));
+    expect(navigationRef.getCurrentRoute()?.params).toMatchObject({ page: 'log' });
+    expect(view.queryByTestId('app-dialog')).toBeNull();
+    expect(runtime.proxy.setNetworkMode).not.toHaveBeenCalled();
   });
 
   it('ignores a reset confirmation from a previous visit to network settings', async () => {
@@ -1130,6 +1147,20 @@ async function renderWarmMore(
   return { view, queryClient, followLink, followLinkThen, goBack };
 }
 describe('More screen state and actions', () => {
+  it('closes account documents before navigating to LD Store', async () => {
+    const props = linuxDoProps();
+    const steps: string[] = [];
+    props.account.surfaces.closeAll = () => {
+      steps.push('close');
+    };
+    props.account.center.openLinuxDoStore = () => {
+      steps.push('store');
+    };
+    const { view } = await renderWarmMore(createMoreRouteRuntime({ props }));
+    await fireEvent.press(await view.findByText('LD 士多'));
+    expect(steps).toEqual(['close', 'store']);
+  });
+
   it.each(['导出备份文件', '选择备份文件恢复'] as const)(
     'ignores a queued %s after a warm link and completes a chooser started while focused',
     async (label) => {
@@ -1675,6 +1706,8 @@ describe('More screen state and actions', () => {
     expect(getTransactions).not.toHaveBeenCalled();
     await fireEvent.press(view.getByLabelText('LDC 可用余额 1,234.50'));
     expect(props.account.center.openLinuxDoCredit).toHaveBeenCalledTimes(1);
+    await fireEvent.press(view.getByText('LD 士多'));
+    expect(props.account.center.openLinuxDoStore).toHaveBeenCalledTimes(1);
     expect(view.queryByRole('button', { name: '刷新 LDC 余额' })).toBeNull();
     expect(getBalance).toHaveBeenCalledTimes(1);
     expect(getTransactions).not.toHaveBeenCalled();

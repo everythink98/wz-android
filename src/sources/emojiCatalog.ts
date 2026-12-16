@@ -5,6 +5,23 @@ import { EMPTY_DISCOURSE_EMOJI_URLS, type DiscourseEmojiUrlMap } from '@/domain/
 import type { DiscourseSource } from '@/domain/forum/sourceCatalog';
 import { forumQueryKeys } from '@/platform/query/serverState';
 import type { ReadGateway } from './readGateway';
+import { sourceErrorFromUnknown } from './sourceErrors';
+
+// A recycled list row must not restart a failed catalog read or a verification loop.
+// Topic and composer readers still populate the same cache on foreground success.
+export function titleEmojiQuery(read: ReadGateway['getEmojiUrls'], active: boolean) {
+  return queryOptions({
+    queryKey: forumQueryKeys.emojiUrls('linuxdo'),
+    queryFn: ({ signal }) => read({ source: 'linuxdo', background: true, signal }),
+    gcTime: Infinity,
+    enabled: (query) =>
+      active &&
+      (!query.state.error || sourceErrorFromUnknown('linuxdo', query.state.error).kind !== 'verification-required'),
+    subscribed: active,
+    retry: false,
+    retryOnMount: false
+  });
+}
 
 export function discourseEmojiQuery(source: DiscourseSource | null, read: ReadGateway['getEmojiUrls'], active = true) {
   return queryOptions({
