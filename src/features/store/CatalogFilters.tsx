@@ -10,6 +10,10 @@ import { createCatalogStyles } from './catalogStyles';
 
 export type CatalogFilters = Pick<StoreFilters, 'priceMin' | 'priceMax' | 'inStock'>;
 
+export function hasCatalogFilters(filters: CatalogFilters) {
+  return !!filters.inStock || filters.priceMin !== undefined || filters.priceMax !== undefined;
+}
+
 function parsePrice(text: string) {
   const value = text.trim();
   if (!value) return;

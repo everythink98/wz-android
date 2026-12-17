@@ -48,9 +48,13 @@
 ## 4. 原站实测事实
 
 - 2026-12-16 核对 linux.do 的[新话题事件](https://github.com/discourse/discourse/blob/7b9048f755923e11959448617f1071372d444c97/app/models/topic_tracking_state.rb)与[横幅加载逻辑](https://github.com/discourse/discourse/blob/7b9048f755923e11959448617f1071372d444c97/frontend/discourse/app/models/topic-list.ts#L357-L388)。原站一次提交 34 个话题 ID 时只返回 30 条，随即清除该次提示。客户端「最新」保留 `order=created&ascending=false`，只统计 MessageBus 的 `/new` 频道中的 `new_topic`。[分类列表包含子分类](https://github.com/discourse/discourse/blob/7b9048f755923e11959448617f1071372d444c97/lib/topic_query.rb#L852-L867)，新帖提示按相同范围筛选。游客匿名长轮询，登录后只向已核对的 `https://ping.ldstatic.com` 发送站点提供的共享会话头。
-- 新帖提示最多保留 60 个候选 ID，给已删除或不可见的话题留出余量，同时限制请求长度。点击时用 `topic_ids` 读取一页，成功后清除点击时的整批 ID，优先保留请求期间新增的提示。新帖按创建时间并入已加载的各页，原列表的分页游标不变。
+- 新帖订阅最多保留 60 个候选。消息只能证明发过帖。回到前台或在前台收到消息后，客户端按当前身份和分类用 `topic_ids` 查询实际可见的帖子，排除已在列表里的帖子。若成功返回不足 30 条且仍缺少 ID，分别等待 600 ms、1,500 ms 后只复查缺少的 ID，最多两次。站点的[网盘资源分类](https://linux.do/t/topic/870439)默认不进入首页信息流，游客也可能收到这类消息，不按分类编号硬编码例外。
+- 横幅只计入已经确认可见、下一次点击能插入的帖子，每批最多 30 条。点数字横幅直接按创建时间把该批并入已加载的各页，不再请求同一批。分页游标和置顶顺序不变。满一页后其他候选留到下一批检查。检查失败显示重试入口，遇到验证由用户点击后打开，不把待验证条数显示为可读条数。预查和已确认的帖子只属于原账号、原分类和原列表。退到后台只续听消息。
+- 读者向下浏览时，推迟添加新帖横幅，避免挪动当前内容。滑回顶部时同时采纳滚动、拖动结束和惯性滚动结束的位置。Android 快速滑动可能跳过最后一次普通滚动回调，不能只根据中途的位置断定列表仍未到顶。
+- 2026-12-17 核实了 [Discourse 的分类静音设置](https://github.com/discourse/discourse/blob/7b9048f755923e11959448617f1071372d444c97/app/serializers/current_user_serializer.rb#L339-L345)和[指定分类的例外](https://github.com/discourse/discourse/blob/7b9048f755923e11959448617f1071372d444c97/lib/topic_query.rb#L1034-L1076)。同一测试账号能收到静音分类新帖消息，按 ID 查询「全部」返回空列表，指定该分类时能查到。登录订阅从 `/latest` 的 `currentUser` 读取 `muted_category_ids` 和 `indirectly_muted_category_ids`。跳过静音分类消息仍推进频道位置，直接查看该分类时保留提示。
+- 从「最新」列表切到后台时，仅给已有订阅最多 5 分钟的续听时间。使用 Android JobScheduler 执行一次限时任务，并让 React Native 在任务期间继续处理网络响应。任务随订阅结束，不启用常驻前台服务。系统可推迟或提前停止任务。回前台时关闭旧请求，使用当前列表最后接收的位置立即补查一次，然后恢复长轮询。切换页面、切换账号或遇到验证时停止旧订阅。订阅初始化需要验证时，即使尚无候选也显示「验证后接收新帖」。在原列表点击并通过验证后重新取得订阅凭据，从保存的频道位置继续监听。
 - [MessageBus 5.1.0](https://github.com/discourse/message_bus/blob/v5.1.0/lib/message_bus/client.rb#L169-L202) 的 `-1` 只取频道当前位置。服务端按权限过滤消息，可见编号可能不连续。首次回查时，全站列表以首条普通帖的创建时间为界，分类列表以本次读取开始时间为界。若回查到的有效新帖都晚于该时间，客户端再查一次更早的记录。即使回查没有可见消息，游标也至少推进到握手位置。
-- 刷新第一页成功后，旧列表保存的续订游标失效，正常长轮询继续运行。重新连接时收到的积压消息按新列表的时间边界筛选，实时到达的延迟发布帖仍保留。点击横幅后若再次要求验证，保留原批次，每次用户完成验证后只恢复一次仍有效的只读请求。
+- 刷新第一页成功后，旧列表保存的续订游标失效，正常长轮询继续运行。重新连接时收到的积压消息按新列表的时间边界筛选，实时到达的延迟发布帖仍保留。点击验证入口后若再次要求验证，保留原批次，每次用户完成验证后只恢复一次仍有效的只读请求。
 - 2026-12-16 核对 [linux.do 表情目录](https://linux.do/emojis.json)，名称中包含 `piñata`、`türkiye` 等带重音字母的词。支持肤色的表情提供 `tonable: true` 和基础图片地址。按 [Discourse 的图片路径规则](https://github.com/discourse/discourse/blob/7b9048f755923e11959448617f1071372d444c97/frontend/discourse/pretty-text/emoji.ts#L257-L266)，`:+1:t3:` 对应的 [`+1/3.png`](https://linux.do/images/emoji/twemoji/+1/3.png?v=16) 已在目标站确认可读。
 
 - 2026-12-08 从 App「我的」进入已登录的妖火原站。附件发帖和附件回复表单分别向 `book_view_addfile.aspx` 和 `book_re_addfile.aspx` 提交 multipart POST，文件与说明字段为 `book_file` 和 `book_file_info`。真实发布后的回执及跳转仍待现场确认。

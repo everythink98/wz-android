@@ -1,10 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { htmlResponse, jsonResponse, linuxDoListResponse, withResponseUrl } from '../../../tests/helpers/jsonResponse';
 import { UPLOAD_SINGLE_SHOT_HEADER, type Fetcher } from '@/platform/network/request';
-import { readLinuxDoSubscriptionKey, watchLinuxDoNewTopics } from './newTopics';
+import { readLinuxDoSubscription, watchLinuxDoNewTopics } from './newTopics';
 import { getLinuxDoNewTopics } from './reader';
+import { createReadGateway } from '@/sources/readGateway';
+import { createLinuxDoWebViewFallbackFetcher } from './browserFallback';
 
 vi.mock('@/platform/android/secureRandom', () => ({ nativeSecureRandomHex: async () => 'a'.repeat(32) }));
+vi.mock('expo-secure-store', async () => (await import('../../../tests/helpers/storageMocks')).emptySecureStore());
+vi.mock('@/platform/network/networkProxy', () => ({ recoverReadNetworkRuntime: vi.fn() }));
 
 const created = '2026-12-16T05:00:00.000Z';
 const event = (messageId: number, topicId: number, category = 11, type = 'new_topic') => ({
@@ -17,10 +21,12 @@ const event = (messageId: number, topicId: number, category = 11, type = 'new_to
     payload: { category_id: category, created_at: created, archetype: 'regular' }
   }
 });
-const bootstrap = (base: string, url = 'https://linux.do/latest') =>
+const bootstrap = (base: string, url = 'https://linux.do/latest', key = 'test-only') =>
   withResponseUrl(
     htmlResponse(
-      '<meta name="shared_session_key" content="test-only">' +
+      '<meta name="shared_session_key" content="' +
+        key +
+        '">' +
         '<script type="application/json" id="data-preloaded">' +
         JSON.stringify({ siteSettings: JSON.stringify({ long_polling_base_url: base }) }) +
         '</script>'
@@ -33,6 +39,59 @@ const pollResponse = (data: unknown, init?: ResponseInit) =>
 afterEach(() => vi.useRealTimers());
 
 describe('linux.do new topics', () => {
+  it.each([
+    [undefined, [21]],
+    ['11', [21]],
+    ['12', [22]],
+    ['13', [23]]
+  ] as const)('uses account mutes but preserves explicitly selected categories (%s)', async (category, expected) => {
+    vi.useFakeTimers();
+    const owner = new AbortController();
+    const body = await bootstrap('https://ping.ldstatic.com').text();
+    const page = body.replace(
+      '{"siteSettings"',
+      '{"currentUser":' +
+        JSON.stringify(JSON.stringify({ muted_category_ids: [12], indirectly_muted_category_ids: [13] })) +
+        ',"siteSettings"'
+    );
+    const fetcher = vi
+      .fn<Fetcher>()
+      .mockResolvedValueOnce(pollResponse([event(6, 21, 11), event(7, 22, 12), event(8, 23, 13)]))
+      .mockImplementation(() => new Promise(() => {}));
+    const got = vi.fn();
+    const done = watchLinuxDoNewTopics(
+      {
+        signal: owner.signal,
+        category,
+        cursor: 5,
+        parentCategory: (id) => (id === '11' ? undefined : '11'),
+        onTopics: got
+      },
+      {
+        userAgent: 'agent',
+        isCurrent: () => true,
+        fetcher,
+        loadSubscription: (ua) =>
+          readLinuxDoSubscription(
+            async () => withResponseUrl(htmlResponse(page), 'https://linux.do/latest'),
+            owner.signal,
+            ua
+          )
+      }
+    );
+    try {
+      await vi.advanceTimersByTimeAsync(501);
+      expect(got).toHaveBeenCalledWith(
+        expected.map((id) => expect.objectContaining({ id: String(id) })),
+        8
+      );
+      expect(new URLSearchParams(String(fetcher.mock.calls[1]![1]!.body)).get('/new')).toBe('8');
+    } finally {
+      owner.abort();
+      await done;
+    }
+  });
+
   it.each([false, true])(
     'recovers new topics between the list and the first cursor (authenticated=%s)',
     async (authenticated) => {
@@ -57,7 +116,7 @@ describe('linux.do new topics', () => {
           fetcher,
           userAgent: 'agent',
           isCurrent: () => true,
-          loadSessionKey: authenticated ? async () => 'test-only' : undefined
+          loadSubscription: authenticated ? async () => ({ key: 'test-only', muted: new Set<number>() }) : undefined
         }
       );
       await vi.advanceTimersByTimeAsync(1500);
@@ -243,7 +302,7 @@ describe('linux.do new topics', () => {
           fetcher: poll,
           userAgent: 'agent',
           isCurrent: () => true,
-          loadSessionKey: authenticated ? (ua) => readLinuxDoSubscriptionKey(session, signal, ua) : undefined
+          loadSubscription: authenticated ? (ua) => readLinuxDoSubscription(session, signal, ua) : undefined
         }
       );
       await vi.advanceTimersByTimeAsync(1000);
@@ -273,6 +332,56 @@ describe('linux.do new topics', () => {
     }
   );
 
+  it.each([
+    ['embedded widget on a readable page', '', true, false],
+    ['interactive challenge', '<form id="challenge-form"></form>', true, true],
+    ['active challenge script', '<script>window._cf_chl_opt={}</script>', true, true],
+    ['missing subscription data', '', false, true]
+  ] as const)('distinguishes %s for an authenticated subscription', async (_, extra, complete, fallback) => {
+    const page = await bootstrap('https://ping.ldstatic.com').text();
+    const webViewFetcher = vi.fn<Fetcher>(async () => bootstrap('https://ping.ldstatic.com'));
+    const transport = createLinuxDoWebViewFallbackFetcher({
+      defaultFetcher: async (url) =>
+        withResponseUrl(htmlResponse((complete ? page : '') + '<div class="cf-turnstile"></div>' + extra), String(url)),
+      webViewFetcher
+    });
+    await expect(readLinuxDoSubscription(transport, new AbortController().signal, 'agent')).resolves.toMatchObject({
+      key: 'test-only'
+    });
+    expect(webViewFetcher).toHaveBeenCalledTimes(fallback ? 1 : 0);
+  });
+
+  it('checks queued posts immediately on resume and continues long polling from the delivered position', async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const onTopics = vi.fn();
+    const poll = vi
+      .fn<Fetcher>()
+      .mockResolvedValueOnce(pollResponse([event(81, 11)]))
+      .mockImplementation(() => new Promise(() => {}));
+    const done = watchLinuxDoNewTopics(
+      { signal: controller.signal, cursor: 80, onTopics },
+      {
+        fetcher: poll,
+        userAgent: 'agent',
+        isCurrent: () => true
+      }
+    );
+    await vi.advanceTimersByTimeAsync(600);
+    expect(
+      poll.mock.calls.map(([input, init]) => [
+        new URL(input).search,
+        new URLSearchParams(String(init?.body)).get('/new')
+      ])
+    ).toEqual([
+      ['?dlp=t', '80'],
+      ['', '81']
+    ]);
+    expect(onTopics).toHaveBeenCalledWith([expect.objectContaining({ id: '11' })], 81);
+    controller.abort();
+    await done;
+  });
+
   it('will not use a key from an unknown or different origin or a different bus host', async () => {
     for (const response of [
       bootstrap('https://ping.ldstatic.com', ''),
@@ -280,51 +389,64 @@ describe('linux.do new topics', () => {
       bootstrap('https://ping.ldstatic.com.other.invalid')
     ]) {
       await expect(
-        readLinuxDoSubscriptionKey(async () => response, new AbortController().signal, 'agent')
+        readLinuxDoSubscription(async () => response, new AbortController().signal, 'agent')
       ).rejects.toThrow();
     }
   });
 
-  it('stops bootstrapping in the background when the forum requires verification', async () => {
+  it('stops a blocked subscription until explicit verification and reuses the recovered session on the saved cursor', async () => {
     vi.useFakeTimers();
     const controller = new AbortController();
-    const { signal } = controller;
     const onBlocked = vi.fn();
+    const session = {};
     const fetcher = vi.fn<Fetcher>();
-    const loadSessionKey = vi.fn((ua: string) =>
-      readLinuxDoSubscriptionKey(
-        async () =>
-          withResponseUrl(
-            htmlResponse('', { status: 403, headers: { 'cf-mitigated': 'challenge' } }),
-            'https://linux.do/latest'
-          ),
-        signal,
-        ua
+    const pages = vi
+      .fn<Fetcher>()
+      .mockResolvedValueOnce(
+        withResponseUrl(
+          htmlResponse('', { status: 403, headers: { 'cf-mitigated': 'challenge' } }),
+          'https://linux.do/latest'
+        )
       )
+      .mockResolvedValueOnce(bootstrap('https://ping.ldstatic.com'));
+    const loadSubscription = vi.fn((ua: string, owner = controller.signal) =>
+      readLinuxDoSubscription(pages, owner, ua)
     );
+    const options = { userAgent: 'agent', isCurrent: () => true, session, fetcher, loadSubscription };
     const done = watchLinuxDoNewTopics(
-      { signal, onTopics: vi.fn(), onBlocked },
-      { userAgent: 'agent', isCurrent: () => true, fetcher, loadSessionKey }
+      { signal: controller.signal, cursor: 41, onTopics: vi.fn(), onBlocked },
+      options
     );
     await vi.advanceTimersByTimeAsync(120_000);
     controller.abort();
     await done;
-    expect(loadSessionKey).toHaveBeenCalledTimes(1);
+    expect(loadSubscription).toHaveBeenCalledTimes(1);
     expect(onBlocked).toHaveBeenCalledTimes(1);
     expect(fetcher).not.toHaveBeenCalled();
+
+    const recovery = new AbortController();
+    await onBlocked.mock.calls[0]![0](recovery.signal);
+    expect(loadSubscription).toHaveBeenLastCalledWith('agent', recovery.signal);
+    const next = new AbortController();
+    fetcher.mockResolvedValueOnce(pollResponse([event(42, 100)]));
+    const onTopics = vi.fn(() => next.abort());
+    await watchLinuxDoNewTopics({ signal: next.signal, cursor: 41, onTopics }, options);
+    expect(loadSubscription).toHaveBeenCalledTimes(2);
+    expect(new URLSearchParams(String(fetcher.mock.calls[0]![1]?.body)).get('/new')).toBe('41');
+    expect(onTopics).toHaveBeenCalledWith([expect.objectContaining({ id: '100' })], 42);
   });
 
   it('renews a long-running subscription even when HTTP 200 does not signal key expiry', async () => {
     vi.useFakeTimers();
     const controller = new AbortController();
-    const loadSessionKey = vi.fn(async () => 'test-only');
+    const loadSubscription = vi.fn(async () => ({ key: 'test-only', muted: new Set<number>() }));
     const fetcher = vi
       .fn<Fetcher>()
       .mockResolvedValueOnce(pollResponse([]))
       .mockImplementation(() => new Promise(() => {}));
     const done = watchLinuxDoNewTopics(
       { signal: controller.signal, cursor: 80, onTopics: vi.fn() },
-      { userAgent: 'agent', isCurrent: () => true, fetcher, loadSessionKey }
+      { userAgent: 'agent', isCurrent: () => true, fetcher, loadSubscription }
     );
     await vi.advanceTimersByTimeAsync(100);
     vi.setSystemTime(Date.now() + 7 * 24 * 60 * 60_000);
@@ -332,7 +454,7 @@ describe('linux.do new topics', () => {
     controller.abort();
     await done;
     expect(fetcher).toHaveBeenCalledTimes(2);
-    expect(loadSessionKey).toHaveBeenCalledTimes(2);
+    expect(loadSubscription).toHaveBeenCalledTimes(2);
   });
 
   it('rejects oversized or unsafe topic identifiers before dispatching a URL', async () => {
@@ -341,6 +463,92 @@ describe('linux.do new topics', () => {
       await expect(getLinuxDoNewTopics(ids, { fetcher, linuxDoAccess: { userAgent: 'agent' } })).rejects.toThrow();
     }
     expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('shares a signed subscription only within the same account and session and never with guest polls', async () => {
+    let epoch = 1;
+    let account = 'alice';
+    const seen: (string | null)[] = [];
+    const gateway = createReadGateway({
+      readSessionRuntimeSnapshot: (source) => ({
+        source,
+        authenticated: !!account,
+        sessionEpoch: epoch,
+        identityKey: account,
+        authSurfaceOpen: false,
+        identityTrust: account ? 'confirmed' : 'none',
+        sourceEnabled: true
+      }),
+      linuxDoUserAgent: () => 'agent',
+      nodeSeekUserAgent: () => 'agent',
+      fetcher: async () => bootstrap('https://ping.ldstatic.com', undefined, account + '-' + epoch),
+      anonymousFetcher: async (_url, init) => {
+        seen.push(new Headers(init?.headers).get('X-Shared-Session-Key'));
+        return new Promise<never>(() => {});
+      }
+    });
+    const reconnect = async () => {
+      const plan = gateway.getReadPlan('linuxdo', 'feed');
+      if (plan.state !== 'ready') throw new Error('unexpected blocked plan');
+      const controller = new AbortController();
+      const before = seen.length;
+      gateway.watchLinuxDoNewTopics({ signal: controller.signal, cursor: 5, onTopics: vi.fn() }, plan);
+      try {
+        await vi.waitFor(() => expect(seen.length).toBe(before + 1));
+      } finally {
+        controller.abort();
+      }
+    };
+    await reconnect();
+    epoch++;
+    await reconnect();
+    account = 'bob';
+    await reconnect();
+    account = '';
+    await reconnect();
+    expect(seen).toEqual(['alice-1', 'alice-2', 'bob-2', null]);
+  });
+
+  it('discards rejected credentials before reconnecting and does not let an old owner overwrite a new one', async () => {
+    vi.useFakeTimers();
+    const session = {};
+    const old = Promise.withResolvers<{ key: string; muted: Set<number> }>();
+    const load = vi
+      .fn<() => typeof old.promise>()
+      .mockReturnValueOnce(old.promise)
+      .mockResolvedValueOnce({ key: 'second', muted: new Set() })
+      .mockResolvedValueOnce({ key: 'third', muted: new Set() });
+    const poll = vi
+      .fn<Fetcher>()
+      .mockResolvedValueOnce(pollResponse([], { status: 401 }))
+      .mockImplementation(() => new Promise(() => {}));
+    const connect = (controller: AbortController) =>
+      watchLinuxDoNewTopics(
+        { cursor: 80, onTopics: vi.fn(), signal: controller.signal },
+        { session, userAgent: 'agent', isCurrent: () => true, loadSubscription: load, fetcher: poll }
+      );
+    const first = new AbortController();
+    const previous = connect(first);
+    await vi.advanceTimersByTimeAsync(1);
+    first.abort();
+    const next = new AbortController();
+    const connected = connect(next);
+    await vi.advanceTimersByTimeAsync(5001);
+    old.resolve({ key: 'first', muted: new Set() });
+    await previous;
+    next.abort();
+    await connected;
+    const last = new AbortController();
+    const resumed = connect(last);
+    await vi.advanceTimersByTimeAsync(1);
+    last.abort();
+    await resumed;
+    expect(poll.mock.calls.map(([, init]) => new Headers(init?.headers).get('X-Shared-Session-Key'))).toEqual([
+      'second',
+      'third',
+      'third'
+    ]);
+    expect(load).toHaveBeenCalledTimes(3);
   });
 
   it('honors Retry-After and drops a late response after an account change', async () => {

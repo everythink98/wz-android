@@ -15,7 +15,8 @@ import type { ReadingFilter } from './feed';
 type FeedFilterKind = (typeof sourceCatalog)[Source]['feedFilter'];
 
 // The banner loads one 30-row page. Keep a second page of candidates for unavailable topics.
-export const LINUX_DO_NEW_TOPIC_LIMIT = 60;
+export const LINUX_DO_FEED_PAGE_SIZE = 30;
+export const LINUX_DO_NEW_TOPIC_LIMIT = 2 * LINUX_DO_FEED_PAGE_SIZE;
 
 export const feedReadingFilterItems = [
   { value: 'all', label: '全部' },

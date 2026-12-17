@@ -156,6 +156,7 @@ import {
   monotonicNowMs,
   TopicBodyMediaCoordinatorProvider,
   useTopicBodyMediaFirstRowMarker,
+  useTopicBodyMediaScroll,
   TopicBodyMediaRowBoundary,
   TopicViewportOriginalImageBoundary,
   type TopicBodyMediaAggregate
@@ -254,8 +255,20 @@ function TopicListMediaProvider({
   );
 }
 
-function TopicMediaFlashList({ onViewableItemsChanged, ...props }: ComponentProps<typeof FlashList<TopicListItem>>) {
+function TopicMediaFlashList({
+  onScroll,
+  onViewableItemsChanged,
+  ...props
+}: ComponentProps<typeof FlashList<TopicListItem>>) {
   const observe = useContext(TopicMediaViewability);
+  const observeScroll = useTopicBodyMediaScroll();
+  const handleScroll = useCallback<NonNullable<typeof onScroll>>(
+    (event) => {
+      observeScroll();
+      onScroll?.(event);
+    },
+    [observeScroll, onScroll]
+  );
   const onViewable = useCallback<NonNullable<typeof onViewableItemsChanged>>(
     (info) => {
       observe?.(info);
@@ -263,7 +276,7 @@ function TopicMediaFlashList({ onViewableItemsChanged, ...props }: ComponentProp
     },
     [observe, onViewableItemsChanged]
   );
-  return <FlashList {...props} onViewableItemsChanged={onViewable} />;
+  return <FlashList {...props} onScroll={handleScroll} onViewableItemsChanged={onViewable} />;
 }
 
 const SELECTABLE_TEXT_PROPS = { selectable: true } as const;
@@ -1670,7 +1683,13 @@ export const TopicContentList = memo(function TopicContentList({
     momentumEnd: endEdgeMomentum,
     dragEnd: endEdgeDrag,
     phase: replyScrollPhase
-  } = useTopicReplyEdgeLoad({ active, read, startIndex: replyWindowStartIndex, list: topicScrollRef });
+  } = useTopicReplyEdgeLoad({
+    active,
+    read,
+    startIndex: replyWindowStartIndex,
+    endIndex: topicListItems.length - 1,
+    list: topicScrollRef
+  });
   const beginReplyScroll = useCallback(
     ({ nativeEvent }: NativeSyntheticEvent<NativeScrollEvent>) => {
       cancelOrderScroll();

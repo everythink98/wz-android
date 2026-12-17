@@ -18,7 +18,7 @@ import {
 } from '@tanstack/react-query';
 import { captureDiscoursePolicyRead } from '@/platform/query/discoursePolicyCache';
 import type { ReadGateway } from '@/sources/readGateway';
-import { createEditedReplyUpdater, fillNodeSeekReplyPolls } from '@/sources/replyContent';
+import { createEditedReplyUpdater, fillNodeSeekReplyPolls, indexNodeSeekPolls } from '@/sources/replyContent';
 import { topicKey } from '@/domain/reader/readerData';
 import type { ReaderCommand, ReaderView } from '@/domain/reader/readerRecordState';
 import { readHistoryReplyBaseline } from '@/platform/storage/readerDataStore';
@@ -93,6 +93,7 @@ import { resumeExactQuery, resumeInfiniteQueryPage } from '@/platform/query/useF
 import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
 import { prepareReplyContent } from '@/domain/forum/topicContentSplit';
 import { useTopicReadingEntry } from './useTopicReadingEntry';
+import { useTopicExtras } from './useTopicExtras';
 import { createTopicEntryVisit, readerTopicForEntry } from './model/topicEntryVisit';
 import { createTopicEntryRead, type TopicEntryPrefetch } from './model/topicEntryQuery';
 import { isTopicAccessNotice } from './model/topicOpeningPresentation';
@@ -495,6 +496,12 @@ export function useTopicController({
     [otherRepliesQueryKey, queryClient, topicQueryKey]
   );
   const topicCacheInvalidated = queryClient.getQueryState(topicQueryKey)?.isInvalidated;
+  useTopicExtras(
+    readGateway,
+    topicQueryKey,
+    topicReadPlan.cacheScope,
+    enabled && !topicReadBlocked && !detailQuery.isFetching ? topicDetail?.pendingOpening : undefined
+  );
   const canUseTopicReplies =
     selectedSource !== 'nodeseek' || (!selectedReadBlocked && topicReadPlan.cacheScope === repliesReadPlan.cacheScope);
   const openingReplies = useMemo(
@@ -648,7 +655,8 @@ export function useTopicController({
               ? firstReplyData(current, order)?.pages[0]?.items
               : undefined;
         if (currentRows && currentRows !== nodeSeekTopicPage.page.items) {
-          page.items = fillNodeSeekReplyPolls(currentRows, page.items, nodeSeekTopicPage.pollIds);
+          const polls = page.items.flatMap((reply) => reply.polls ?? []);
+          page.items = fillNodeSeekReplyPolls(currentRows, indexNodeSeekPolls(polls, nodeSeekTopicPage.pollIds));
         }
         if (updatesOpening && !snapshot.isInvalidated) {
           const { nodeSeekReplyPollIds, ...opening } = current;
@@ -890,7 +898,7 @@ export function useTopicController({
   const lastReplyPage = replyData?.pages.at(-1);
   const replyHasPrevious = !replyAccessDenied && Boolean(repliesQuery.hasPreviousPage);
   const replyHasMore = !replyAccessDenied && Boolean(repliesQuery.hasNextPage);
-  const nextReplyCursor = lastReplyPage ? nextReplyPage(lastReplyPage) : undefined;
+  const nextReplyCursor = useMemo(() => (lastReplyPage ? nextReplyPage(lastReplyPage) : undefined), [lastReplyPage]);
   const replyNextPage = nextReplyCursor?.page ?? null;
   const replyNextOffset = nextReplyCursor?.offset ?? null;
 
@@ -2203,8 +2211,9 @@ export function useTopicController({
   );
 
   const loadMoreReplies = useCallback(
-    (options?: { silent?: boolean }) => loadReplyEdge('end', options),
-    [loadReplyEdge]
+    // A delayed scroll can outlive its page while the query already points at the following one.
+    (options?: { silent?: boolean }) => loadReplyEdge('end', { ...options, expectedCursor: nextReplyCursor }),
+    [loadReplyEdge, nextReplyCursor]
   );
 
   const toggleTopicBodyQuote = useCallback(

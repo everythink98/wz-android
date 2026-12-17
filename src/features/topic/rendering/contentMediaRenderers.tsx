@@ -25,6 +25,8 @@ import { useTopicBodyMediaLease, useTopicBodyPlaybackEnabled } from '../media/To
 import { ManagedTopicContentAudio, ManagedTopicContentVideo } from '../media/ManagedTopicContentVideo';
 import { ManagedTopicMediaImage } from '../media/ManagedTopicMediaImage';
 import { useForumContentWidth } from '@/ui/content/ForumContentWidth';
+import { useCommittedRef } from '@/ui/hooks/useCommittedRef';
+import { supportsWebmSticker, WebmSticker, type StickerSource } from '@/ui/media/WebmSticker';
 import {
   normalizeMediaReferrerPolicy,
   type MediaReferrerContext,
@@ -35,6 +37,9 @@ import { embedStyles } from './mediaStyles';
 function isVideoStickerUrl(url: string) {
   return /\.(?:webm|mp4|mov)(?:[?#].*)?$/i.test(url);
 }
+
+// Match the small Fluent clips accepted by WebmStickerView. Other stickers keep their browser path.
+const nativeStickerUrl = /^https:\/\/(?:www\.)?nodeseek\.com\/static\/image\/sticker\/emoji\/\d{2}\.webm$/;
 
 function videoStickerRequestHeaders(
   url: string,
@@ -51,22 +56,46 @@ function videoStickerRequestHeaders(
     : undefined;
 }
 
-function ForumVideoStickerWebView({
+function ForumVideoStickerPlayback({
   document,
+  hasPreview,
   loadingColor,
+  nativeSource,
   nodeSeekUserAgent,
   requestIdentity
 }: {
   document: NonNullable<ReturnType<typeof videoStickerBrowserDocument>>;
+  hasPreview: boolean;
   loadingColor: string;
+  nativeSource?: StickerSource;
   nodeSeekUserAgent?: string;
   requestIdentity: string;
 }) {
+  const [browserOnly, setBrowserOnly] = useState(false);
+  const native = nativeSource && !browserOnly && supportsWebmSticker();
   const lease = useTopicBodyMediaLease({
-    kind: 'video',
+    kind: native ? 'nativeSticker' : hasPreview ? 'stickerAnimation' : 'video',
     requestIdentity
   });
+  const currentAttempt = useCommittedRef(lease.admitted ? lease.attemptId : null);
   if (!lease.admitted) return <View pointerEvents="none" style={embedStyles.stickerVideoFill} />;
+  if (native && nativeSource) {
+    return (
+      <WebmSticker
+        key={lease.attemptId}
+        pointerEvents="none"
+        source={nativeSource}
+        playing={lease.playing}
+        style={embedStyles.stickerVideoFill}
+        testID={`topic-native-sticker-${lease.attemptId}`}
+        onStickerReady={() => lease.settle('displayed')}
+        onStickerUnsupported={() => {
+          // Re-enter the normal browser queue, including its stricter scroll gate.
+          if (currentAttempt.current === lease.attemptId) setBrowserOnly(true);
+        }}
+      />
+    );
+  }
   return (
     <ForumVideoStickerDocument
       key={`${requestIdentity}:${lease.attemptId}`}
@@ -170,7 +199,7 @@ function ForumVideoStickerDocument({
   );
 }
 
-function ForumVideoStickerBrowser({
+function ForumVideoSticker({
   fallbackSrc,
   loadingColor,
   mediaContext,
@@ -193,11 +222,11 @@ function ForumVideoStickerBrowser({
     () => videoStickerBrowserDocument(src, mediaContext.referrer, referrerPolicy),
     [mediaContext.referrer, referrerPolicy, src]
   );
-  const requestIdentity = useMemo(() => {
-    const referrer =
-      videoStickerRequestHeaders(src, mediaContext, nodeSeekUserAgent, referrerPolicy)?.Referer || 'none';
-    return `video-sticker:${mediaSessionIdentity}:${src}:referrer:${referrer}`;
-  }, [mediaContext, mediaSessionIdentity, nodeSeekUserAgent, referrerPolicy, src]);
+  const source = useMemo(() => {
+    const headers = videoStickerRequestHeaders(src, mediaContext, nodeSeekUserAgent, referrerPolicy);
+    return headers ? { uri: src, headers } : undefined;
+  }, [mediaContext, nodeSeekUserAgent, referrerPolicy, src]);
+  const requestIdentity = `video-sticker:${mediaSessionIdentity}:${src}:referrer:${source?.headers.Referer || 'none'}`;
   return (
     <View pointerEvents="none" style={videoStyle}>
       {fallbackSrc ? (
@@ -212,9 +241,12 @@ function ForumVideoStickerBrowser({
         />
       ) : null}
       {document ? (
-        <ForumVideoStickerWebView
+        <ForumVideoStickerPlayback
+          key={requestIdentity}
           document={document}
+          hasPreview={Boolean(fallbackSrc)}
           loadingColor={loadingColor}
+          nativeSource={fallbackSrc && nativeStickerUrl.test(src) ? source : undefined}
           nodeSeekUserAgent={nodeSeekUserAgent}
           requestIdentity={requestIdentity}
         />
@@ -355,7 +387,7 @@ export function createContentMediaRenderers({
       );
     }
     return (
-      <ForumVideoStickerBrowser
+      <ForumVideoSticker
         key={`${mediaSessionIdentity}:${src}`}
         fallbackSrc={fallbackSrc}
         loadingColor={theme.primary}

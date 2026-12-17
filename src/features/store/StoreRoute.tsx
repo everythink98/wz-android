@@ -1,7 +1,7 @@
 import { useIsFocused } from '@react-navigation/native';
 import { createNativeStackNavigator, type NativeStackScreenProps } from '@react-navigation/native-stack';
 import { useQuery } from '@tanstack/react-query';
-import { ChevronLeft, ReceiptText, UserRound } from 'lucide-react-native';
+import { ChevronLeft } from 'lucide-react-native';
 import { useContext } from 'react';
 import { View } from 'react-native';
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
@@ -14,6 +14,7 @@ import type { RootStackParamList } from '@/ui/navigation/appRouteTypes';
 import { fillSpace } from '@/ui/theme/layout';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
 import { CatalogScreen } from './CatalogScreen';
+import { CatalogTopBar } from './CatalogToolbar';
 import { CheckoutScreen } from './CheckoutScreen';
 import { ConnectSheet } from './ConnectSheet';
 import { CouponScreen } from './CouponScreen';
@@ -53,9 +54,9 @@ const titles: Record<StoreDestination['kind'], string> = {
   coupons: '优惠券'
 };
 
-function Content({ target }: { target: StoreDestination }) {
-  const { user, connect, status } = useStore();
-  const { error, reload, phase, confirmed, clearSavedSearch } = useStoreOwner();
+function useStoreGate(target: StoreDestination) {
+  const { user, status } = useStore();
+  const { error, reload, phase, confirmed } = useStoreOwner();
   const { session: forum, login } = useStoreRouteRuntime();
   if (user && !confirmed) {
     if (forum.loggingOut || forum.isVerifying) return <LoadingState text={forum.summaryLabel} />;
@@ -73,7 +74,6 @@ function Content({ target }: { target: StoreDestination }) {
   }
   if (phase === 'restoring' || phase === 'awaiting-account') return <LoadingState text="正在核对士多账号" />;
   if (phase === 'disconnecting') return <LoadingState text="正在断开士多连接" />;
-  const resolving = phase === 'connecting' || phase === 'resuming';
   const listing = target.kind === 'catalog' || target.kind === 'merchant';
   if (
     (listing && !status.features.productListRead) ||
@@ -87,6 +87,22 @@ function Content({ target }: { target: StoreDestination }) {
       />
     );
   }
+  return null;
+}
+
+function Content({ target }: { target: StoreDestination }) {
+  const { user, connect } = useStore();
+  const { phase, clearSavedSearch } = useStoreOwner();
+  const gate = useStoreGate(target);
+  if (gate) {
+    return (
+      <>
+        {target.kind === 'catalog' ? <CatalogTopBar /> : null}
+        {gate}
+      </>
+    );
+  }
+  const resolving = phase === 'connecting' || phase === 'resuming';
   switch (target.kind) {
     case 'catalog':
       return (
@@ -188,6 +204,7 @@ function StoreNavigator({
         <Stack.Navigator
           screenOptions={({ navigation, route }) => ({
             animation: 'slide_from_right',
+            headerShown: route.params.target.kind !== 'catalog',
             headerShadowVisible: false,
             headerBackVisible: false,
             headerTitleAllowFontScaling: true,
@@ -203,28 +220,7 @@ function StoreNavigator({
                 label="返回"
                 onPress={() => goBackFromFocusedRoute(navigation)}
               />
-            ),
-            headerRight: () =>
-              route.params.target.kind === 'catalog' ? (
-                <View style={styles.heading}>
-                  <IconButton
-                    iconOnly
-                    icon={ReceiptText}
-                    label="我的订单"
-                    onPress={() => {
-                      if (navigation.isFocused()) navigation.push('StorePage', { target: { kind: 'orders' } });
-                    }}
-                  />
-                  <IconButton
-                    iconOnly
-                    icon={UserRound}
-                    label="我的士多"
-                    onPress={() => {
-                      if (navigation.isFocused()) navigation.push('StorePage', { target: { kind: 'personal' } });
-                    }}
-                  />
-                </View>
-              ) : null
+            )
           })}
         >
           <Stack.Screen name="StorePage" component={StorePage} initialParams={{ target }} />

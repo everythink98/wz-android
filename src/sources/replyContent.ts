@@ -3,7 +3,7 @@ import type { Reply, Source } from '@/domain/forum/models';
 import { nodeSeekMarkdownToHtml } from '@/sources/nodeseek/markdown';
 import { extractNodeSeekVoteIds, prepareNodeSeekForumContent } from '@/sources/nodeseek/topicParser';
 
-export { fillNodeSeekReplyPolls } from '@/sources/nodeseek/topicParser';
+export { fillNodeSeekOpeningPolls, fillNodeSeekReplyPolls, indexNodeSeekPolls } from '@/sources/nodeseek/topicParser';
 
 /** Render a submission once. Each cached copy retains only the polls it already knows. */
 export function createEditedReplyUpdater(

@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-require-imports -- Defer user-account module evaluation across Metro, Jest, and Vitest. */
 import {
   getNodeSeekCurrentUserIdentity,
+  getNodeSeekLinkedPolls,
   getNodeSeekReplies,
   getNodeSeekTopic,
   getNodeSeekUserDetails,
@@ -10,7 +11,13 @@ import {
   type NodeSeekTopicReplyPage
 } from '@/sources/nodeseek/reader';
 import { getV2exReplies, getV2exTopic } from '@/sources/v2ex/reader';
-import { checkYaohuoLoginDirect, getYaohuoTopicDirect, getYaohuoRepliesDirect } from '@/sources/yaohuo/reader';
+import {
+  checkYaohuoLoginDirect,
+  getYaohuoTopicFavorite,
+  getYaohuoTopicDirect,
+  getYaohuoRepliesDirect
+} from '@/sources/yaohuo/reader';
+import { annotateSourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { getLinuxDoReplies, getLinuxDoReply, getLinuxDoTopic, type LinuxDoReadAuth } from '@/sources/linuxdo/reader';
 import { isDiscourseSource } from '@/domain/forum/sourceCatalog';
 import type {
@@ -48,14 +55,20 @@ export function getTopic(
   input: TopicReadOptions & {
     topic?: Topic;
     diagnosticTrace?: DiagnosticTrace;
-    deferNodeSeekReplyPolls?: boolean;
+    deferTopicExtras?: boolean;
     trackVisit?: boolean;
   }
 ): Promise<TopicDetail> {
   const { source, id, topic, fetcher, signal, timeoutMs } = input;
   if (source === 'yaohuo') {
     if (!topic) throw new Error('妖火详情需要主题上下文');
-    return getYaohuoTopicDirect({ topic, yaohuoFetcher: fetcher, signal, timeoutMs });
+    return getYaohuoTopicDirect({
+      topic,
+      yaohuoFetcher: fetcher,
+      signal,
+      timeoutMs,
+      deferFavorite: input.deferTopicExtras
+    });
   }
   if (isDiscourseSource(source)) {
     const privateMessage = topic?.isPrivateMessage === true;
@@ -81,10 +94,41 @@ export function getTopic(
   if (source === 'nodeseek')
     return getNodeSeekTopic(
       id,
-      { ...options, deferReplyPolls: input.deferNodeSeekReplyPolls, verification: input.nodeSeekVerifiedTarget },
+      { ...options, deferPolls: input.deferTopicExtras, verification: input.nodeSeekVerifiedTarget },
       input.diagnosticTrace
     );
   return unsupportedSourceRead(source);
+}
+
+export async function getTopicExtras(
+  pending: NonNullable<TopicDetail['pendingOpening']>,
+  { fetcher, signal, nodeSeekAuthenticated, nodeSeekUserAgent }: Omit<SiteReadOptions, 'source'>
+) {
+  if (pending.source === 'yaohuo') {
+    const favorite = await getYaohuoTopicFavorite({ ...pending, yaohuoFetcher: fetcher, signal });
+    return annotateSourceDiagnosticSummary(
+      { source: pending.source, favorite },
+      {
+        parserVariant: 'html-topic',
+        validCount: favorite ? 1 : 0,
+        partialErrorCount: favorite ? 0 : 1
+      }
+    );
+  }
+  const { polls, partialErrorCount } = await getNodeSeekLinkedPolls(pending.pollIds, {
+    authenticated: nodeSeekAuthenticated,
+    fetcher,
+    nodeSeekUserAgent,
+    signal
+  });
+  return annotateSourceDiagnosticSummary(
+    { source: pending.source, polls },
+    {
+      parserVariant: 'html-topic',
+      validCount: polls?.length,
+      partialErrorCount
+    }
+  );
 }
 
 export function getReplies(

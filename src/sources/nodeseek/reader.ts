@@ -64,6 +64,7 @@ import {
 } from './feedParser';
 import {
   extractNodeSeekVoteIds,
+  indexNodeSeekPolls,
   mergeNodeSeekPolls,
   mergeRenderedNodeSeekReply,
   mergeRenderedNodeSeekReplies,
@@ -71,7 +72,7 @@ import {
   normalizePostData,
   normalizeReplies,
   parseRenderedNodeSeekTopicHtml,
-  prepareNodeSeekForumContent,
+  prepareNodeSeekOpeningWithPolls,
   prepareNodeSeekReplyWithPolls
 } from './topicParser';
 import {
@@ -111,7 +112,7 @@ export interface NodeSeekOptions extends RequestOptions {
 
 const MAX_POLL_READS_PER_PAGE = 4;
 
-async function readNodeSeekPollsFromVoteLinks(
+export async function getNodeSeekLinkedPolls(
   ids: readonly string[],
   options: NodeSeekOptions,
   knownPolls: readonly TopicPoll[] = []
@@ -124,6 +125,7 @@ async function readNodeSeekPollsFromVoteLinks(
     return { partialErrorCount: 0, polls: undefined };
   }
   const pending = [...missingIds];
+  const requestOptions = withDefaultBrowserFetchIntent(options, 'topic', 'foreground');
   const loaded: TopicPoll[] = [];
   let next = 0;
   async function readPending() {
@@ -134,7 +136,7 @@ async function readNodeSeekPollsFromVoteLinks(
       try {
         const { response, text } = await fetchNodeSeekTextResult(
           `/api/vote/info/${encodeURIComponent(id)}`,
-          options,
+          requestOptions,
           NODESEEK_VOTE_API_HEADERS
         );
         loaded[index] = await proveForumReadResponse(response, () => {
@@ -160,19 +162,16 @@ async function readNodeSeekPollsFromVoteLinks(
 async function readNodeSeekPagePolls(
   replies: RepliesResponse['items'],
   options: NodeSeekOptions,
-  requested: 'all' | 'opening' | readonly string[] = 'all',
+  requested: 'all' | 'defer' | readonly string[] = 'all',
   topic?: TopicDetail
 ) {
   const known = mergeNodeSeekPolls(topic?.polls, ...replies.map((reply) => reply.polls));
   const openingIds = topic ? extractNodeSeekVoteIds(topic.contentHtml) : [];
   const replyIds = replies.map((reply) => extractNodeSeekVoteIds(reply.contentHtml));
   const ids =
-    requested === 'opening' ? openingIds : requested === 'all' ? openingIds.concat(replyIds.flat()) : requested;
-  const loaded = await readNodeSeekPollsFromVoteLinks(ids, options, known);
-  const byId = new Map<string, TopicPoll>();
-  for (const poll of mergeNodeSeekPolls(known, loaded.polls) ?? []) {
-    if (poll.id) byId.set(poll.id, poll);
-  }
+    requested === 'all' ? openingIds.concat(replyIds.flat()) : requested === 'defer' ? replyIds.flat() : requested;
+  const loaded = requested === 'defer' ? undefined : await getNodeSeekLinkedPolls(ids, options, known);
+  const byId = indexNodeSeekPolls(loaded?.polls ? mergeNodeSeekPolls(known, loaded.polls) : known);
 
   function pollsFor(existing: TopicPoll[] | undefined, links: string[]) {
     if (!existing?.length && !links.length) return;
@@ -184,9 +183,12 @@ async function readNodeSeekPagePolls(
     return mergeNodeSeekPolls(existing, linked);
   }
 
+  // A link shared by the opening and a reply has one owner and one request.
+  const pendingOpening = new Set(requested === 'defer' ? openingIds.filter((id) => !byId.has(id)) : []);
   return {
-    pendingIds: [...new Set(requested === 'opening' ? replyIds.flat() : ids)].filter((id) => !byId.has(id)),
-    partialErrorCount: loaded.partialErrorCount,
+    pendingOpening: [...pendingOpening],
+    pendingIds: [...new Set(ids)].filter((id) => !byId.has(id) && !pendingOpening.has(id)),
+    partialErrorCount: loaded?.partialErrorCount ?? 0,
     opening: pollsFor(topic?.polls, openingIds),
     replies: replies.map((reply, index) => prepareNodeSeekReplyWithPolls(reply, pollsFor(reply.polls, replyIds[index])))
   };
@@ -418,40 +420,12 @@ async function fetchTopicPageData(id: string, page: number, options: NodeSeekOpt
   return { ...data, resolvedPage: resolvedNodeSeekPostPage(pageDocument, id, responseUrl) };
 }
 
-function prepareNodeSeekOpeningContent(
-  topic: ReturnType<typeof mergeRenderedNodeSeekTopic>,
-  polls?: TopicPoll[],
-  trace?: DiagnosticTrace
-) {
-  if (trace) markDiagnosticStage(trace, 'parse', { source: 'nodeseek', state: 'source-parsed' });
-  const preparedContent = prepareNodeSeekForumContent(topic.contentHtml, {
-    polls,
-    role: 'opening',
-    topicId: topic.id
-  });
-  if (trace) {
-    markDiagnosticStage(trace, 'parse', {
-      source: 'nodeseek',
-      state: 'content-plan-ready',
-      plannedRowCount: preparedContent.contentPlan.rows.length,
-      networkMediaCount: preparedContent.contentPlan.previewImages.length
-    });
-  }
-  return {
-    ...topic,
-    contentHtml: preparedContent.contentHtml,
-    preparedContent,
-    ...(polls ? { polls } : {})
-  };
-}
-
 export async function getNodeSeekTopic(
   id: string,
-  options: NodeSeekOptions & { replyLimit?: number; deferReplyPolls?: boolean } = {},
+  options: NodeSeekOptions & { replyLimit?: number; deferPolls?: boolean } = {},
   trace?: DiagnosticTrace
 ) {
-  const requestOptions = withDefaultBrowserFetchIntent(options, 'topic', 'foreground');
-  const { pageDocument, response, responseUrl } = await fetchTopicHtml(id, 1, requestOptions, trace);
+  const { pageDocument, response, responseUrl } = await fetchTopicHtml(id, 1, options, trace);
   const documentUrl = responseUrl || nodeSeekTopicUrl(id);
   const { postData, isAdmin, pages, rendered } = readTopicPage(pageDocument, id, 1, options.replyLimit || 30);
   const embeddedTopic = postData
@@ -502,17 +476,18 @@ export async function getNodeSeekTopic(
       dislikeCount: verified.dislikeCount
     };
   }
-  const pollOwners = await readNodeSeekPagePolls(
-    topic.replies,
-    requestOptions,
-    options.deferReplyPolls ? 'opening' : 'all',
-    topic
-  );
-  const preparedTopic = prepareNodeSeekOpeningContent(
-    { ...topic, replies: pollOwners.replies },
-    pollOwners.opening,
-    trace
-  );
+  const pollOwners = await readNodeSeekPagePolls(topic.replies, options, options.deferPolls ? 'defer' : 'all', topic);
+  if (trace) markDiagnosticStage(trace, 'parse', { source: 'nodeseek', state: 'source-parsed' });
+  const preparedTopic = prepareNodeSeekOpeningWithPolls({ ...topic, replies: pollOwners.replies }, pollOwners.opening);
+  if (trace) {
+    const { contentPlan } = preparedTopic.preparedContent;
+    markDiagnosticStage(trace, 'parse', {
+      source: 'nodeseek',
+      state: 'content-plan-ready',
+      plannedRowCount: contentPlan.rows.length,
+      networkMediaCount: contentPlan.previewImages.length
+    });
+  }
   const paged = withNodeSeekReplyPagination(preparedTopic, pages.nextPage, postData);
   const comments = postData ? arrayField(postData.comments) : [];
   const replyCandidates = Math.max(rendered?.replies.length ?? 0, comments.length - 1);
@@ -531,7 +506,10 @@ export async function getNodeSeekTopic(
       ).length;
   const result = {
     ...paged,
-    ...(options.deferReplyPolls && pollOwners.pendingIds.length ? { nodeSeekReplyPollIds: pollOwners.pendingIds } : {}),
+    ...(pollOwners.pendingOpening.length
+      ? { pendingOpening: { source: 'nodeseek' as const, pollIds: pollOwners.pendingOpening } }
+      : {}),
+    ...(options.deferPolls && pollOwners.pendingIds.length ? { nodeSeekReplyPollIds: pollOwners.pendingIds } : {}),
     replyWatermark: confirmedNodeSeekWatermark(
       {
         items: paged.replies,
@@ -982,11 +960,7 @@ export type NodeSeekTopicReplyPage = {
 };
 
 async function prepareReplyPagePolls(page: RepliesResponse, options: NodeSeekOptions, ids?: readonly string[]) {
-  const pollOwners = await readNodeSeekPagePolls(
-    page.items,
-    withDefaultBrowserFetchIntent(options, 'topic', 'foreground'),
-    ids
-  );
+  const pollOwners = await readNodeSeekPagePolls(page.items, options, ids);
   const { nodeSeekPendingPollIds: previousPending, ...window } = page;
   const prepared = copySourceDiagnosticSummary(
     {

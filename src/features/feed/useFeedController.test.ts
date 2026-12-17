@@ -1,6 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { feedOutcomeKind } from './useFeedController';
 import type { SourceErrors } from '@/domain/forum/models';
+
+vi.mock('@/platform/android/newTopicBackground', () => ({ holdNewTopicSubscription: vi.fn() }));
 
 describe('feedOutcomeKind', () => {
   const verify: SourceErrors = { linuxdo: { kind: 'verification-required', message: 'verify' } };

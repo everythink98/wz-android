@@ -2309,6 +2309,7 @@ describe('Android release evidence guards', () => {
                 setStartupTimingRecorder: () => calls.push('timing-installed'),
                 recordStartupPhase: (phase: string) => calls.push(phase)
               };
+            if (name.endsWith('/newTopicBackground')) return { registerNewTopicTask: () => calls.push('new-topics') };
             if (name.endsWith('/notificationSystem'))
               return { installMessageNotificationHandler: () => calls.push('notifications') };
             return {};
@@ -2318,7 +2319,15 @@ describe('Android release evidence guards', () => {
       execute(source);
       return calls;
     };
-    const expected = ['diagnostics', 'timing-installed', 'js-entry', 'app-import', 'notifications', 'register'];
+    const expected = [
+      'diagnostics',
+      'timing-installed',
+      'js-entry',
+      'app-import',
+      'new-topics',
+      'notifications',
+      'register'
+    ];
     expect(bootstrapCalls(entry)).toEqual(expected);
     expect(bootstrapCalls(entry.replace(bootstrapImport, ''))).not.toEqual(expected);
     expect(

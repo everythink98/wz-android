@@ -46,7 +46,7 @@ export function cloudflareChallengeDiagnostics(response: Pick<Response, 'status'
   };
 }
 
-function isCloudflareChallengeBody(body: string, status: number) {
+function isCloudflareChallengeBody(body: string, status: number, embeddedTurnstile = false) {
   if (
     !/cf[_-]|challenge|验证|请稍候|正在检查|checking your browser|just a moment|attention required|enable javascript and cookies/i.test(
       body
@@ -66,6 +66,9 @@ function isCloudflareChallengeBody(body: string, status: number) {
           executable = !mime || mime === 'module' || /^(?:text|application)\/(?:x-)?(?:java|ecma)script$/.test(mime);
           return '';
         }
+        // A verified, readable document may also contain a widget for a separate form.
+        // Keep challenge forms, scripts, headers and all other page markers intact.
+        if (embeddedTurnstile && /^<div\b/i.test(tag)) return tag.replace(/cf-turnstile/gi, '');
         return tag.startsWith('<!--') ? '' : tag;
       },
       (script) => {
@@ -100,14 +103,16 @@ export function canContainCloudflareChallengePage(headers: Pick<Headers, 'get'> 
   return !contentType || /^(?:text\/html|application\/xhtml\+xml)\b/i.test(contentType.trim());
 }
 
-export function isCloudflareChallengeResponse(response: Pick<Response, 'status' | 'headers'> & { bodyText?: string }) {
+export function isCloudflareChallengeResponse(
+  response: Pick<Response, 'status' | 'headers'> & { bodyText?: string; embeddedTurnstile?: boolean }
+) {
   if (hasCfMitigatedChallenge(response.headers)) return true;
   if (
     typeof response.bodyText === 'string' &&
     !/^\s*[{[]/.test(response.bodyText) &&
     canContainCloudflareChallengePage(response.headers)
   ) {
-    return isCloudflareChallengeBody(response.bodyText, response.status);
+    return isCloudflareChallengeBody(response.bodyText, response.status, response.embeddedTurnstile);
   }
   return false;
 }

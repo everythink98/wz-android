@@ -498,7 +498,7 @@ async function mountLinuxDoNewTopics({
     readGateway: {
       ...feedGateway(feed),
       watchLinuxDoNewTopics: watch,
-      ...(load && { getLinuxDoNewTopics: load })
+      getLinuxDoNewTopics: load ?? (async ({ ids }) => feedPage(ids.map((id) => feedTopic('linuxdo', id, '确认可见'))))
     }
   });
   expect(watch).not.toHaveBeenCalled();
@@ -509,6 +509,218 @@ async function mountLinuxDoNewTopics({
 }
 
 describe('Feed controller sessions', () => {
+  it('keeps confirmed linux.do overflow for the next banner after a retry', async () => {
+    const topics = Array.from({ length: 34 }, (_, i) =>
+      feedTopic('linuxdo', String(100 + i), '新帖', { createdAt: new Date(Date.UTC(2026, 7, 1, 0, i)).toISOString() })
+    );
+    const load = jest
+      .fn<Promise<FeedResponse>, Parameters<ReadGateway['getLinuxDoNewTopics']>>()
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(feedPage(topics.slice(5)))
+      .mockResolvedValueOnce(feedPage(topics.slice(0, 5)));
+    const { session, listener } = await mountLinuxDoNewTopics({ load, getFeed: async () => feedPage([]) });
+    try {
+      jest.useFakeTimers();
+      await act(() => listener.onTopics(topics, 100));
+      expect(session.current.newTopics?.retryLabel).toBe('新帖检查失败，点击重试');
+      await act(() => session.current.newTopics?.onPress());
+      await act(async () => jest.advanceTimersByTimeAsync(1000));
+      expect(session.items).toEqual(topics.slice(4).reverse());
+      expect(session.current.newTopics?.count).toBe(4);
+      await act(() => session.current.newTopics?.onPress());
+      await act(async () => jest.advanceTimersByTimeAsync(10));
+      expect(session.items).toEqual(topics.slice().reverse());
+      expect(load.mock.calls[2]![0].ids).toEqual(topics.slice(0, 5).map((topic) => topic.id));
+      expect(load).toHaveBeenCalledTimes(3);
+    } finally {
+      await session.unmount();
+      jest.useRealTimers();
+    }
+  });
+
+  it.each(['background', 'other list'])(
+    'waits for a click after returning from %s to a blocked linux.do batch',
+    async (away) => {
+      const topic = feedTopic('linuxdo', '41', '新帖');
+      const load = jest
+        .fn<Promise<FeedResponse>, Parameters<ReadGateway['getLinuxDoNewTopics']>>()
+        .mockRejectedValueOnce(cloudflareError())
+        .mockResolvedValue(feedPage([topic]));
+      const { session, listener } = await mountLinuxDoNewTopics({ load, getFeed: async () => feedPage([]) });
+      try {
+        await act(() => listener.onTopics([topic], 41));
+        expect(session.current.newTopics?.retryLabel).toBe('验证后查看新帖');
+        if (away === 'background') {
+          await act(async () => focusManager.setFocused(false));
+          await act(async () => focusManager.setFocused(true));
+        } else {
+          await act(() => session.current.setFeedFilter('hot'));
+          expect(session.current.newTopics).toBeUndefined();
+          await act(() => session.current.setFeedFilter('latest'));
+        }
+        expect(load).toHaveBeenCalledTimes(1);
+        expect(session.current.newTopics?.retryLabel).toBe('验证后查看新帖');
+        expect(session.showLinuxDoVerification).not.toHaveBeenCalled();
+        await act(() => session.current.newTopics?.onPress());
+        const recovery = session.showLinuxDoVerification.mock.calls[0]![1]!;
+        expect(load).toHaveBeenCalledTimes(1);
+        expect(await act(async () => await recovery.resume())).toBe('completed');
+        await waitFor(() => expect(session.items).toEqual([topic]));
+        expect(await recovery.resume()).toBe('stale');
+        expect(load.mock.calls.map(([request]) => request.ids)).toEqual([['41'], ['41']]);
+      } finally {
+        await session.unmount();
+        focusManager.setFocused(undefined);
+      }
+    }
+  );
+
+  it.each([true, false])(
+    'counts only confirmed visible linux.do rows after resume and inserts that exact set (guest=%s)',
+    async (guest) => {
+      const old = feedTopic('linuxdo', '20', '旧帖');
+      const next = feedTopic('linuxdo', '21', '已确认', { createdAt: '2026-12-17T06:00:11Z' });
+      const hidden = { id: '22', createdAt: '2026-12-17T06:00:35Z' };
+      const response = Promise.withResolvers<FeedResponse>();
+      const load = jest
+        .fn<Promise<FeedResponse>, Parameters<ReadGateway['getLinuxDoNewTopics']>>()
+        .mockReturnValueOnce(response.promise)
+        .mockResolvedValue(feedPage([]));
+      const { session, listener, watch } = await mountLinuxDoNewTopics({
+        guest,
+        load,
+        getFeed: async () => feedPage([old])
+      });
+      try {
+        jest.useFakeTimers();
+        await act(async () => focusManager.setFocused(false));
+        await act(() => listener.onTopics([next, hidden], 2));
+        expect(load).not.toHaveBeenCalled();
+        await act(async () => focusManager.setFocused(true));
+        expect(watch.mock.calls.at(-1)?.[0].cursor).toBe(2);
+        expect(session.current.newTopics?.count ?? 0).toBe(0);
+        await resolveInAct(response, feedPage([next]));
+        await act(async () => jest.advanceTimersByTimeAsync(5000));
+        expect(session.current.newTopics?.count).toBe(1);
+        expect(session.items).toEqual([old]);
+        expect(load.mock.calls.map(([r]) => r.ids)).toEqual([['21', '22'], ['22'], ['22']]);
+        await act(() => session.current.newTopics?.onPress());
+        expect(session.items).toEqual([next, old]);
+        expect(load).toHaveBeenCalledTimes(3);
+        expect(session.current.newTopics?.count ?? 0).toBe(0);
+      } finally {
+        await session.unmount();
+        jest.useRealTimers();
+        focusManager.setFocused(undefined);
+      }
+    }
+  );
+
+  it.each([true, false])(
+    'keeps the linux.do poll for five minutes in background and checks the latest position on every return (guest=%s)',
+    async (guest) => {
+      const { session, watch, listener } = await mountLinuxDoNewTopics({ guest, getFeed: async () => feedPage([]) });
+      const fresh = feedTopic('linuxdo', '81', '后台到达');
+      try {
+        await act(() => listener.onTopics([], 80));
+        jest.useFakeTimers();
+        await act(async () => focusManager.setFocused(false));
+        await act(async () => jest.advanceTimersByTimeAsync(299_999));
+        expect(listener.signal.aborted).toBe(false);
+        await act(() => listener.onTopics([fresh], 81));
+        expect(session.items).toEqual([]);
+        await act(async () => jest.advanceTimersByTimeAsync(1));
+        expect(listener.signal.aborted).toBe(true);
+        await act(() => listener.onTopics([{ ...fresh, id: '82' }], 82));
+        await act(async () => focusManager.setFocused(true));
+        expect(watch).toHaveBeenCalledTimes(2);
+        const second = watch.mock.calls[1]![0];
+        expect(second.cursor).toBe(81);
+        expect(session.current.newTopics?.count).toBe(1);
+        await act(async () => focusManager.setFocused(false));
+        await act(async () => jest.advanceTimersByTimeAsync(30_000));
+        expect(second.signal.aborted).toBe(false);
+        await act(async () => focusManager.setFocused(true));
+        expect(second.signal.aborted).toBe(true);
+        expect(watch).toHaveBeenCalledTimes(3);
+        const third = watch.mock.calls[2]![0];
+        expect(third.cursor).toBe(81);
+        await act(() => third.onTopics([fresh], 82));
+        expect(session.current.newTopics?.count).toBe(1);
+        await act(async () => jest.advanceTimersByTimeAsync(300_000));
+        expect(third.signal.aborted).toBe(false);
+        await act(async () => focusManager.setFocused(false));
+        await session.update({ active: false });
+        expect(third.signal.aborted).toBe(true);
+        await act(async () => focusManager.setFocused(true));
+        expect(watch).toHaveBeenCalledTimes(3);
+      } finally {
+        await session.unmount();
+        jest.useRealTimers();
+        focusManager.setFocused(undefined);
+      }
+    }
+  );
+
+  it.each([true, false])(
+    'recovers a temporarily missing linux.do post without reloading the returned one (guest=%s)',
+    async (guest) => {
+      const old = feedTopic('linuxdo', '101', '旧主题', { createdAt: '2026-12-16T20:27:45Z' });
+      const earlier = feedTopic('linuxdo', '102', '先发', { createdAt: '2026-12-16T20:34:42Z' });
+      const later = feedTopic('linuxdo', '103', '后发', { createdAt: '2026-12-16T20:36:06Z' });
+      const load = jest
+        .fn<ReturnType<ReadGateway['getLinuxDoNewTopics']>, Parameters<ReadGateway['getLinuxDoNewTopics']>>()
+        .mockResolvedValueOnce(feedPage([later]))
+        .mockResolvedValueOnce(feedPage([]))
+        .mockResolvedValueOnce(feedPage([earlier]))
+        .mockResolvedValueOnce(feedPage([{ ...later, id: '104' }]));
+      const { session, listener } = await mountLinuxDoNewTopics({ guest, load, getFeed: async () => feedPage([old]) });
+      try {
+        jest.useFakeTimers();
+        await act(() => listener.onTopics([earlier, later], 81));
+        expect(session.current.newTopics).toBeUndefined();
+        await act(async () => jest.advanceTimersByTimeAsync(5000));
+        expect(load.mock.calls.map(([request]) => request.ids)).toEqual([['102', '103'], ['102'], ['102']]);
+        expect(session.current.newTopics?.count).toBe(2);
+        expect(session.items).toEqual([old]);
+        await act(() => session.current.newTopics?.onPress());
+        expect(session.items.map((t) => t.id)).toEqual(['103', '102', '101']);
+        await act(() => listener.onTopics([{ ...later, id: '104' }], 82));
+        expect(session.current.newTopics?.count).toBe(1);
+      } finally {
+        await session.unmount();
+        jest.useRealTimers();
+      }
+    }
+  );
+
+  it.each(['not-visible', 'background', 'switched'] as const)(
+    'bounds and cancels linux.do visibility retries (%s)',
+    async (reason) => {
+      const load = jest.fn(async () => feedPage([]));
+      const { session, listener } = await mountLinuxDoNewTopics({ load, getFeed: async () => feedPage([]) });
+      try {
+        jest.useFakeTimers();
+        await act(() => listener.onTopics([feedTopic('linuxdo', '81', '待确认')], 81));
+        expect(session.current.newTopics).toBeUndefined();
+        if (reason === 'background') await act(async () => focusManager.setFocused(false));
+        if (reason === 'switched') await act(() => session.current.setFeedFilter('hot'));
+        await act(async () => jest.advanceTimersByTimeAsync(60_000));
+        expect(load).toHaveBeenCalledTimes(reason === 'not-visible' ? 3 : 1);
+        if (reason === 'not-visible') expect(session.current.newTopics).toBeUndefined();
+        if (reason === 'background') {
+          load.mockResolvedValueOnce(feedPage([feedTopic('linuxdo', '81', '确认可见')]));
+          await act(async () => focusManager.setFocused(true));
+          expect(session.current.newTopics).toMatchObject({ count: 1, loading: false });
+        }
+      } finally {
+        await session.unmount();
+        jest.useRealTimers();
+        focusManager.setFocused(undefined);
+      }
+    }
+  );
+
   it('bounds the linux.do banner request to recent candidates and clears an empty result without highlighting', async () => {
     const load = jest.fn<Promise<FeedResponse>, Parameters<ReadGateway['getLinuxDoNewTopics']>>(async () =>
       feedPage([])
@@ -518,10 +730,15 @@ describe('Feed controller sessions', () => {
       id: String(2_000_000 + i),
       createdAt: new Date(Date.UTC(2026, 7, 1, 0, i)).toISOString()
     }));
-    await act(() => listener.onTopics([...recent].reverse(), 1000));
-    expect(session.current.newTopics?.count).toBe(60);
-    await act(() => session.current.newTopics?.onPress());
-    expect(load).toHaveBeenCalledTimes(1);
+    jest.useFakeTimers();
+    try {
+      await act(() => listener.onTopics([...recent].reverse(), 1000));
+      expect(session.current.newTopics).toBeUndefined();
+      await act(async () => jest.advanceTimersByTimeAsync(5000));
+    } finally {
+      jest.useRealTimers();
+    }
+    expect(load).toHaveBeenCalledTimes(3);
     expect(new Set(load.mock.calls[0]![0].ids)).toEqual(new Set(recent.slice(-60).map((t) => t.id)));
     expect(session.current.newTopics).toBeUndefined();
     await session.unmount();
@@ -533,13 +750,15 @@ describe('Feed controller sessions', () => {
     const { session, watch, listener } = await mountLinuxDoNewTopics({ load, getFeed: async () => feedPage([]) });
     const fresh = feedTopic('linuxdo', '48', '新主题');
     await act(() => listener.onTopics([fresh], 47));
-    await act(() => session.current.newTopics?.onPress());
+    expect(session.current.newTopics).toBeUndefined();
     await session.resetSourceEpoch('nodeseek');
     expect(listener.signal.aborted).toBe(false);
     expect(load.mock.calls[0]![0].signal.aborted).toBe(false);
     expect(watch).toHaveBeenCalledTimes(1);
     expect(load).toHaveBeenCalledTimes(1);
     await resolveInAct(deferred, feedPage([fresh]));
+    expect(session.current.newTopics?.count).toBe(1);
+    await act(() => session.current.newTopics?.onPress());
     await waitFor(() => expect(session.items).toEqual([fresh]));
     await session.unmount();
   });
@@ -634,8 +853,8 @@ describe('Feed controller sessions', () => {
       if (timing === 'after') backlog.push(event(71, 1041));
       const feed = Promise.withResolvers<FeedResponse>();
       const delivery = Promise.withResolvers<void>();
-      const load = jest.fn<Promise<FeedResponse>, Parameters<ReadGateway['getLinuxDoNewTopics']>>(async () =>
-        feedPage([])
+      const load = jest.fn<Promise<FeedResponse>, Parameters<ReadGateway['getLinuxDoNewTopics']>>(async ({ ids }) =>
+        feedPage(ids.map((id) => topic(Number(id))))
       );
       const poll = jest.fn(async (cursor: number) => {
         if (timing === 'backoff' && poll.mock.calls.length === 1) throw new Error('offline');
@@ -704,6 +923,33 @@ describe('Feed controller sessions', () => {
     }
   );
 
+  it('offers verification on a blocked subscription with no visible rows, then resumes that list without changing categories', async () => {
+    const { session, watch, listener } = await mountLinuxDoNewTopics({
+      getFeed: async () => feedPage([feedTopic('linuxdo', '1', '原有主题')])
+    });
+    const renew = jest.fn(async (_signal: AbortSignal) => {});
+    try {
+      await act(() => listener.onTopics([], 1000));
+      await act(() => listener.onBlocked?.(renew));
+      expect(session.showLinuxDoVerification).not.toHaveBeenCalled();
+      expect(session.current.newTopics).toMatchObject({ count: 0, retryLabel: '验证后接收新帖' });
+      await act(() => session.current.newTopics?.onPress());
+      const recovery = session.showLinuxDoVerification.mock.calls[0]![1]!;
+      await session.update({ linuxDoVerificationActive: true });
+      expect(renew).not.toHaveBeenCalled();
+      expect(await act(async () => await recovery.resume())).toBe('completed');
+      await session.update({ linuxDoVerificationActive: false });
+      expect(renew).toHaveBeenCalledTimes(1);
+      expect(watch).toHaveBeenCalledTimes(2);
+      expect(watch.mock.calls.at(-1)![0].cursor).toBe(1000);
+      await act(() => watch.mock.calls.at(-1)![0].onTopics([feedTopic('linuxdo', '2', '新帖')], 1001));
+      expect(session.current.newTopics?.count).toBe(1);
+      expect(await recovery.resume()).toBe('stale');
+    } finally {
+      await session.unmount();
+    }
+  });
+
   it('waits for a successful feed refresh after a background or feed verification block', async () => {
     const old = feedTopic('linuxdo', '40', '旧主题');
     let blocked = false;
@@ -746,6 +992,8 @@ describe('Feed controller sessions', () => {
         .mockResolvedValue(feedPage([fresh]));
       const { session, watch, listener } = await mountLinuxDoNewTopics({ load, getFeed: async () => feedPage([old]) });
       await act(() => listener.onTopics([fresh], 41));
+      expect(session.showLinuxDoVerification).not.toHaveBeenCalled();
+      expect(session.current.newTopics).toMatchObject({ count: 0, retryLabel: '验证后查看新帖' });
       await act(() => session.current.newTopics?.onPress());
       expect(session.showLinuxDoVerification).toHaveBeenCalledTimes(1);
       const recovery = session.showLinuxDoVerification.mock.calls[0]![1]!;
@@ -754,7 +1002,7 @@ describe('Feed controller sessions', () => {
       if (action === 'cancel') {
         await act(() => recovery.cancel!());
         await session.update({ linuxDoVerificationActive: false });
-        expect(session.current.newTopics).toMatchObject({ count: 1, loading: false });
+        expect(session.current.newTopics).toMatchObject({ count: 0, loading: false, retryLabel: '验证后查看新帖' });
         expect(watch).toHaveBeenCalledTimes(1);
       } else if (action === 'switch') await act(() => session.current.setFeedFilter('hot'));
       else if (action === 'aborted') {
@@ -762,7 +1010,7 @@ describe('Feed controller sessions', () => {
         controller.abort();
         expect(await act(async () => await recovery.resume(controller.signal))).toBe('stale');
         await session.update({ linuxDoVerificationActive: false });
-        expect(session.current.newTopics).toMatchObject({ count: 1, loading: false });
+        expect(session.current.newTopics).toMatchObject({ count: 0, loading: false, retryLabel: '验证后查看新帖' });
       } else {
         expect(await act(async () => await recovery.resume())).toBe('completed');
         await session.update({ linuxDoVerificationActive: false });
@@ -838,16 +1086,20 @@ describe('Feed controller sessions', () => {
       const first = feedTopic('linuxdo', '41', '先到', { createdAt: '2026-08-15T00:00:01Z' });
       const second = feedTopic('linuxdo', '42', '后到', { createdAt: '2026-08-15T00:00:00Z' });
       const result = Promise.withResolvers<FeedResponse>();
+      const secondResult = Promise.withResolvers<FeedResponse>();
       const load = jest
         .fn<Promise<FeedResponse>, Parameters<ReadGateway['getLinuxDoNewTopics']>>()
         .mockReturnValueOnce(result.promise)
-        .mockResolvedValue(feedPage([second]));
+        .mockReturnValueOnce(secondResult.promise);
       const { session, listener } = await mountLinuxDoNewTopics({ guest, load, getFeed: async () => feedPage([old]) });
       await act(() => listener.onTopics([first], 51));
-      await act(() => session.current.newTopics?.onPress());
       await act(() => listener.onTopics([second], 52));
       await resolveInAct(result, feedPage([first]));
+      expect(session.current.newTopics?.count).toBe(1);
+      expect(session.items).toEqual([old]);
+      await act(() => session.current.newTopics?.onPress());
       await waitFor(() => expect(session.items).toEqual([first, old]));
+      await resolveInAct(secondResult, feedPage([second]));
       expect(session.current.newTopics?.count).toBe(1);
       await act(() => listener.onTopics([], 53));
       await act(() => session.current.newTopics?.onPress());
@@ -868,9 +1120,8 @@ describe('Feed controller sessions', () => {
       .mockReturnValueOnce(late.promise);
     const { session, watch, listener } = await mountLinuxDoNewTopics({ load, getFeed: async () => feedPage([old]) });
     await act(() => listener.onTopics([fresh], 42));
-    await act(() => session.current.newTopics?.onPress());
-    await waitFor(() => expect(session.notify).toHaveBeenCalledWith(expect.stringContaining('新帖加载失败')));
-    expect(session.current.newTopics).toMatchObject({ count: 1, loading: false });
+    expect(session.notify).not.toHaveBeenCalled();
+    expect(session.current.newTopics).toMatchObject({ count: 0, loading: false, retryLabel: '新帖检查失败，点击重试' });
     await act(() => session.current.newTopics?.onPress());
     expect(session.current.newTopics?.loading).toBe(true);
     await act(() => session.current.setCategoryFilter('11'));
@@ -912,7 +1163,10 @@ describe('Feed controller sessions', () => {
       page === 1 ? firstFeedPage([pin, old], 'page-two') : feedPage([older])
     );
     const result = Promise.withResolvers<FeedResponse>();
-    const load = jest.fn(() => result.promise);
+    const load = jest
+      .fn<Promise<FeedResponse>, Parameters<ReadGateway['getLinuxDoNewTopics']>>()
+      .mockReturnValueOnce(result.promise)
+      .mockImplementation(async ({ ids }) => feedPage(ids.map((id) => feedTopic('linuxdo', id, '剩余新帖'))));
     const { session, watch, listener, plan } = await mountLinuxDoNewTopics({ guest, load, getFeed });
     expect(plan.lane).toBe(guest ? 'public' : 'authenticated');
     const arrivals = Array.from({ length: 34 }, (_, i) => ({
@@ -922,13 +1176,7 @@ describe('Feed controller sessions', () => {
     let cursor = 0;
     const emit = (topics: typeof arrivals) => act(() => listener.onTopics(topics, ++cursor));
     await emit([...arrivals, arrivals[0]!, old]);
-    expect(session.current.newTopics?.count).toBe(34);
-    expect(load).not.toHaveBeenCalled();
-    expect(session.items).toEqual([pin, old]);
-    await act(() => {
-      void session.current.newTopics?.onPress();
-      void session.current.newTopics?.onPress();
-    });
+    expect(session.current.newTopics).toBeUndefined();
     expect(load).toHaveBeenCalledTimes(1);
     expect(load).toHaveBeenCalledWith(expect.objectContaining({ ids: arrivals.map((t) => t.id) }), plan);
     expect(session.items).toEqual([pin, old]);
@@ -938,8 +1186,15 @@ describe('Feed controller sessions', () => {
       .reverse()
       .map((topic) => feedTopic('linuxdo', topic.id, '新主题', topic));
     await resolveInAct(result, feedPage(batch));
+    expect(session.current.newTopics?.count).toBe(30);
+    expect(session.items).toEqual([pin, old]);
+    await act(() => {
+      void session.current.newTopics?.onPress();
+      void session.current.newTopics?.onPress();
+    });
     await waitFor(() => expect(session.items).toEqual([pin, ...batch, old]));
-    expect(session.current.newTopics?.count).toBe(1);
+    expect(session.current.newTopics?.count).toBe(5);
+    expect(load.mock.calls[1]![0].ids).toEqual(['10', '11', '12', '13', '44']);
     expect(session.current.activeFeedState.nextCursor).toBe('page-two');
     await session.loadMore();
     await waitFor(() => expect(session.items.at(-1)).toEqual(older));

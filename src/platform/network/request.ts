@@ -284,6 +284,20 @@ function createRequestTimeoutRace(
   };
 }
 
+// Wake on cancellation too. The caller checks whether it still owns the next request.
+export function waitForNextRequest(delay: number, signal: AbortSignal) {
+  if (signal.aborted || delay <= 0) return;
+  return new Promise<void>((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, Math.min(delay, 2_147_483_647));
+    signal.addEventListener('abort', finish, { once: true });
+  });
+}
+
 export async function withAbortableTimeout<T>(
   task: Promise<T> | ((signal: AbortSignal) => Promise<T>),
   {

@@ -32,7 +32,7 @@ import {
   type LinuxDoOptions,
   type LinuxDoReadAuth
 } from '@/sources/linuxdo/reader';
-import type { NewTopicListener } from '@/sources/linuxdo/newTopics';
+import type { NewTopicListener, NewTopicSession } from '@/sources/linuxdo/newTopics';
 import {
   RequestCanceledError,
   REQUEST_CANCELED_MESSAGE,
@@ -67,7 +67,7 @@ import {
 } from '@/platform/diagnostics/diagnosticPolicy';
 import { copySourceDiagnosticSummary, sourceDiagnosticSummary } from '@/platform/diagnostics/sourceDiagnosticSummary';
 import { runForumSourceReadAttempt, withForumSourceReadEligibility } from './forumSourceReadAttempt';
-import type { FeedResponse, FeedSource, Source, SourceErrors, Topic } from '@/domain/forum/models';
+import type { FeedResponse, FeedSource, Source, SourceErrors, Topic, TopicDetail } from '@/domain/forum/models';
 import {
   prepareRepliesContent,
   prepareReplyContent,
@@ -369,6 +369,7 @@ function assertPrivateMessageSession(expected: Topic['privateMessageScope'], aut
 }
 
 export function createReadGateway<Dependencies extends ReadGatewayDependencies>(dependencies: Dependencies) {
+  let linuxDoSubscription: { scope: string; identityKey: string; session: NewTopicSession } | undefined;
   function nodeSeekVerifiedTarget(source: Source, expected?: NodeSeekVerification) {
     if (!expected) return undefined;
     const session = dependencies.readSessionRuntimeSnapshot('nodeseek');
@@ -1082,29 +1083,44 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
     getReadingBatch,
     getReadPlan,
     watchLinuxDoNewTopics(listener: NewTopicListener, plan: Extract<ForumReadPlan, { state: 'ready' }>) {
-      const { signal } = listener;
-      const isCurrent = () =>
-        plan.source === 'linuxdo' && !signal.aborted && getReadPlan('linuxdo', 'feed').cacheScope === plan.cacheScope;
+      const { signal, sessionSignal = signal } = listener;
+      const { identityKey } = dependencies.readSessionRuntimeSnapshot('linuxdo');
+      const isCurrent = () => {
+        if (
+          plan.source !== 'linuxdo' ||
+          signal.aborted ||
+          sessionSignal.aborted ||
+          Date.now() >= (listener.backgroundUntil?.() ?? Infinity)
+        )
+          return false;
+        const current = captureSite('linuxdo', 'feed', currentEnabledSources());
+        return current.plan.cacheScope === plan.cacheScope && current.session?.identityKey === identityKey;
+      };
       if (!isCurrent()) return;
+      if (plan.lane !== 'authenticated') linuxDoSubscription = undefined;
+      else if (linuxDoSubscription?.scope !== plan.cacheScope || linuxDoSubscription.identityKey !== identityKey)
+        linuxDoSubscription = { scope: plan.cacheScope, identityKey, session: {} };
+      const session = linuxDoSubscription?.session;
       // The separate MessageBus host never receives forum cookies or participates in session expiry.
       void loadLinuxDoNewTopics()
-        .then(({ watchLinuxDoNewTopics, readLinuxDoSubscriptionKey }) =>
+        .then(({ watchLinuxDoNewTopics, readLinuxDoSubscription }) =>
           watchLinuxDoNewTopics(listener, {
             userAgent: dependencies.linuxDoUserAgent?.(),
             isCurrent,
+            session,
             fetcher: withRequestBeforeSend(dependencies.anonymousFetcher, () => {
               if (!isCurrent()) throw new RequestCanceledError();
             }),
-            loadSessionKey:
+            loadSubscription:
               plan.lane === 'authenticated'
-                ? (userAgent) =>
+                ? (userAgent, owner = sessionSignal) =>
                     read(
                       'linuxdo',
                       'getFeed',
                       'feed',
-                      ({ fetcher }) => readLinuxDoSubscriptionKey(fetcher, signal, userAgent),
+                      ({ fetcher }) => readLinuxDoSubscription(fetcher, owner, userAgent),
                       { plan },
-                      signal
+                      owner
                     )
                 : undefined
           })
@@ -1112,7 +1128,12 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         .catch(() => undefined);
     },
     getLinuxDoNewTopics(
-      { ids, category, signal }: { ids: string[]; category?: string; signal: AbortSignal },
+      {
+        ids,
+        category,
+        signal,
+        background
+      }: { ids: string[]; category?: string; signal: AbortSignal; background?: boolean },
       plan: ForumReadPlan
     ) {
       return read(
@@ -1120,7 +1141,13 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         'getFeed',
         'feed',
         ({ fetcher, discourseAuth }) =>
-          getLinuxDoNewTopics(ids, { category, signal, fetcher, linuxDoAccess: discourseAuth }),
+          getLinuxDoNewTopics(ids, {
+            category,
+            signal,
+            fetcher,
+            linuxDoAccess: discourseAuth,
+            browserFetchIntent: background ? { owner: 'feed', priority: 'background' } : undefined
+          }),
         { plan },
         signal
       );
@@ -1347,6 +1374,20 @@ export function createReadGateway<Dependencies extends ReadGatewayDependencies>(
         },
         context,
         options.signal
+      );
+    },
+    getTopicExtras(
+      pending: NonNullable<TopicDetail['pendingOpening']>,
+      signal: AbortSignal,
+      context: ReadGatewayReadContext
+    ) {
+      return read(
+        pending.source,
+        'getTopicExtras',
+        'topic',
+        async (credentials) => (await loadSourceRead()).getTopicExtras(pending, credentials),
+        context,
+        signal
       );
     },
     getReplies(options: ManagedGetRepliesOptions, context?: ReadGatewayReadContext) {

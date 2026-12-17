@@ -1,5 +1,6 @@
 import type { HTMLElement, Node } from 'node-html-parser';
 import type { Reply, TopicDetail, TopicPoll, TopicPollOption } from '@/domain/forum/models';
+import { mapChanged } from '@/domain/forum/mapChanged';
 import { transformHtmlSegments } from '@/domain/forum/htmlSegments';
 import {
   absoluteUrl,
@@ -722,29 +723,45 @@ export function mergeNodeSeekPolls(...groups: (readonly TopicPoll[] | undefined)
   return polls.length ? polls : undefined;
 }
 
+export function prepareNodeSeekOpeningWithPolls(topic: TopicDetail, polls?: TopicPoll[]) {
+  const preparedContent = prepareNodeSeekForumContent(topic.contentHtml, { polls, role: 'opening', topicId: topic.id });
+  return { ...topic, contentHtml: preparedContent.contentHtml, preparedContent, ...(polls ? { polls } : {}) };
+}
+
 export function prepareNodeSeekReplyWithPolls(reply: Reply, polls?: TopicPoll[]) {
   if (!polls?.length) return reply;
   const preparedContent = prepareNodeSeekForumContent(reply.contentHtml, { polls, role: 'reply' });
   return { ...reply, contentHtml: preparedContent.contentHtml, polls, preparedContent };
 }
 
-/** Add newly resolved links to the current bodies without replacing concurrent votes, edits or other reply fields. */
-export function fillNodeSeekReplyPolls(replies: Reply[], loaded: readonly Reply[], requestedIds: readonly string[]) {
-  const requested = new Set(requestedIds);
+export function indexNodeSeekPolls(polls: readonly TopicPoll[] | undefined, requestedIds?: readonly string[]) {
+  const requested = requestedIds && new Set(requestedIds);
   const byId = new Map<string, TopicPoll>();
-  for (const { polls } of loaded) {
-    if (!polls) continue;
-    for (const poll of polls) {
-      if (poll.id && requested.has(poll.id)) byId.set(poll.id, poll);
-    }
+  for (const poll of polls ?? []) {
+    if (poll.id && (!requested || requested.has(poll.id))) byId.set(poll.id, poll);
   }
-  if (!byId.size) return replies.slice();
-  return replies.map((reply) => {
-    const known = reply.polls?.length ? new Set(reply.polls.map((poll) => poll.id)) : undefined;
-    const missing = extractNodeSeekVoteIds(reply.contentHtml).flatMap((id) => {
-      const poll = byId.get(id);
-      return poll && !known?.has(id) ? [poll] : [];
-    });
+  return byId;
+}
+
+/** Resolve only links still present, keeping any votes or edits made since the request. */
+function missingLinkedPolls(post: Pick<Reply, 'contentHtml' | 'polls'>, byId: ReadonlyMap<string, TopicPoll>) {
+  return extractNodeSeekVoteIds(post.contentHtml).flatMap((id) => {
+    const poll = byId.get(id);
+    return poll && !post.polls?.some((known) => known.id === id) ? [poll] : [];
+  });
+}
+
+export function fillNodeSeekOpeningPolls(detail: TopicDetail, byId: ReadonlyMap<string, TopicPoll>) {
+  const missing = missingLinkedPolls(detail, byId);
+  const replies = fillNodeSeekReplyPolls(detail.replies, byId);
+  const opening = replies === detail.replies ? detail : { ...detail, replies };
+  return missing.length ? prepareNodeSeekOpeningWithPolls(opening, mergeNodeSeekPolls(detail.polls, missing)) : opening;
+}
+
+export function fillNodeSeekReplyPolls(replies: Reply[], byId: ReadonlyMap<string, TopicPoll>) {
+  if (!byId.size) return replies;
+  return mapChanged(replies, (reply) => {
+    const missing = missingLinkedPolls(reply, byId);
     if (!missing.length) return reply;
     return prepareNodeSeekReplyWithPolls(reply, mergeNodeSeekPolls(reply.polls, missing));
   });

@@ -22,14 +22,20 @@ import { OriginalImageUpgradeBoundary } from '@/platform/media/originalImageLoad
 const MAX_WARM_BLOCK_MEDIA = 8;
 const MAX_IN_FLIGHT_BODY_MEDIA = 4;
 const MEDIA_NO_PROGRESS_TIMEOUT_MS = 30_000;
+// Allow the list's delayed viewability update to discard rows we just scrolled past.
+const STICKER_SCROLL_SETTLE_MS = 300;
+// Native frames are already decoded. Only wait for a break in the 16 ms scroll events.
+const NATIVE_STICKER_SETTLE_MS = 64;
 
-type TopicBodyMediaKind = 'audio' | 'base' | 'inline' | 'sticker' | 'poster' | 'video' | 'original';
+type TopicBodyMediaKind =
+  'audio' | 'base' | 'inline' | 'sticker' | 'stickerAnimation' | 'nativeSticker' | 'poster' | 'video' | 'original';
 type TopicBodyMediaPriority = 'visible' | 'prefetch' | 'upgrade' | 'user';
 type TopicBodyMediaOutcome = 'displayed' | 'error';
 type TopicBodyMediaFailure = 'error' | 'timeout' | null;
 type TopicBodyMediaEntryState =
   | { phase: 'waiting' }
   | { phase: 'running'; deadline: number; lastProgressValue: number | null }
+  | { phase: 'prepared' }
   | { phase: 'displayed' }
   | { phase: 'failed'; failure: Exclude<TopicBodyMediaFailure, null> };
 
@@ -62,6 +68,7 @@ type TopicBodyMediaAggregateReporter = (aggregate: TopicBodyMediaAggregate) => v
 
 type TopicBodyMediaSnapshot = {
   admitted: boolean;
+  playing: boolean;
   attachmentKey: string;
   attemptId: string;
   failure: TopicBodyMediaFailure;
@@ -75,7 +82,13 @@ type TopicBodyMediaEntry = {
   kind: TopicBodyMediaKind;
   listener: (snapshot: TopicBodyMediaSnapshot) => void;
   priorityOrder: number;
-  published: { admitted: boolean; attachmentRevision: number; attempt: number; failure: TopicBodyMediaFailure };
+  published: {
+    admitted: boolean;
+    playing: boolean;
+    attachmentRevision: number;
+    attempt: number;
+    failure: TopicBodyMediaFailure;
+  };
   requestIdentity: string;
   rowKey: string;
   sequence: number;
@@ -122,6 +135,7 @@ class TopicBodyMediaCoordinator {
   private runningByIdentity = new Map<string, TopicBodyMediaEntry>();
   private runningHighWater = 0;
   private sequence = 0;
+  private lastScrollAt = -Infinity;
   private timer: { handle: ReturnType<typeof setTimeout>; deadline: number } | null = null;
   private timeoutCount = 0;
   private timerHighWater = 0;
@@ -168,7 +182,7 @@ class TopicBodyMediaCoordinator {
       kind: options.kind,
       listener,
       priorityOrder: PRIORITY_ORDER[options.priority],
-      published: { admitted: false, attachmentRevision: 0, attempt: 0, failure: null },
+      published: { admitted: false, playing: false, attachmentRevision: 0, attempt: 0, failure: null },
       requestIdentity: options.requestIdentity,
       rowKey: options.rowKey,
       sequence: this.sequence++,
@@ -210,6 +224,11 @@ class TopicBodyMediaCoordinator {
 
   inViewport(key: string) {
     return this.viewportRowOrder.has(key);
+  }
+
+  observeScroll() {
+    // A pending wakeup rechecks this deadline. Scrolling itself never queues a render or timer.
+    this.lastScrollAt = monotonicNowMs();
   }
 
   subscribeViewport(key: string, listener: () => void) {
@@ -276,6 +295,11 @@ class TopicBodyMediaCoordinator {
     if (outcome === 'error') {
       this.errorCount += 1;
       this.failAttempt(entry, 'error');
+    } else if (entry.kind === 'nativeSticker') {
+      // Release the network slot now. Keep the same attachment until playback or eviction.
+      entry.state = { phase: 'prepared' };
+      this.recompute();
+      return;
     } else {
       this.displayCount += 1;
       entry.state = { phase: 'displayed' };
@@ -415,19 +439,29 @@ class TopicBodyMediaCoordinator {
   }
 
   private publishSnapshot(entry: TopicBodyMediaEntry) {
-    const admitted = entry.state.phase === 'displayed' || entry.state.phase === 'running';
+    const admitted =
+      entry.state.phase === 'displayed' || entry.state.phase === 'running' || entry.state.phase === 'prepared';
+    const playing = entry.kind === 'nativeSticker' && entry.state.phase === 'displayed';
     const failure = entry.state.phase === 'failed' ? entry.state.failure : null;
     const previous = entry.published;
     if (
       previous.admitted === admitted &&
+      previous.playing === playing &&
       previous.failure === failure &&
       previous.attempt === entry.attempt &&
       previous.attachmentRevision === entry.attachmentRevision
     )
       return;
-    entry.published = { admitted, attachmentRevision: entry.attachmentRevision, attempt: entry.attempt, failure };
+    entry.published = {
+      admitted,
+      playing,
+      attachmentRevision: entry.attachmentRevision,
+      attempt: entry.attempt,
+      failure
+    };
     entry.listener({
       admitted,
+      playing,
       attachmentKey: `${entry.key}:attachment:${entry.attachmentRevision}`,
       attemptId: this.attemptIdFor(entry),
       failure
@@ -447,8 +481,10 @@ class TopicBodyMediaCoordinator {
   private selectRequests(afterDisplay: boolean) {
     const rowOrder = this.viewportRowOrder;
     const visibleRows = this.visibleRows;
+    const priorityFor = (entry: TopicBodyMediaEntry) =>
+      entry.kind === 'nativeSticker' && !visibleRows.has(entry.rowKey) ? PRIORITY_ORDER.prefetch : entry.priorityOrder;
     const compare = (left: TopicBodyMediaEntry, right: TopicBodyMediaEntry, promoted = false) => {
-      const priority = left.priorityOrder - right.priorityOrder;
+      const priority = priorityFor(left) - priorityFor(right);
       if (priority) return priority;
       const leftRunning = promoted || left.state.phase === 'running';
       const rightRunning = promoted || right.state.phase === 'running';
@@ -467,13 +503,31 @@ class TopicBodyMediaCoordinator {
     let stable = afterDisplay;
     let prior: TopicBodyMediaEntry | undefined;
     const candidates: TopicBodyMediaEntry[] = [];
+    let stickerWakeAt: number | null = null;
     let eligibleCount = 0;
     for (const entry of this.entries.values()) {
       if (entry.state.phase === 'failed' || entry.state.phase === 'displayed') continue;
-      if (rowOrder.get(entry.rowKey) === undefined || (entry.kind === 'audio' && !visibleRows.has(entry.rowKey)))
+      if (!rowOrder.has(entry.rowKey)) {
+        if (entry.state.phase === 'prepared') entry.state = { phase: 'waiting' };
         continue;
+      }
+      if (entry.kind === 'audio' && !visibleRows.has(entry.rowKey)) continue;
       eligibleCount += 1;
       if (!this.active || (this.paused && entry.state.phase !== 'running')) continue;
+      const prepared = entry.state.phase === 'prepared';
+      if (prepared || (entry.kind === 'stickerAnimation' && entry.state.phase === 'waiting')) {
+        if (!visibleRows.has(entry.rowKey)) continue;
+        const startAfter = this.lastScrollAt + (prepared ? NATIVE_STICKER_SETTLE_MS : STICKER_SCROLL_SETTLE_MS);
+        if (startAfter > monotonicNowMs()) {
+          stickerWakeAt = Math.min(stickerWakeAt ?? startAfter, startAfter);
+          continue;
+        }
+        if (prepared) {
+          entry.state = { phase: 'displayed' };
+          this.displayCount += 1;
+          continue;
+        }
+      }
       if (ordered && prior) {
         ordered = compare(prior, entry) <= 0;
         // A promotion can move a visible request ahead of an older one.
@@ -510,7 +564,7 @@ class TopicBodyMediaCoordinator {
     }
     const waiting =
       ordered && stable && scheduled.size < candidates.length ? { candidates, index: scheduled.size } : undefined;
-    return { scheduled, waiting };
+    return { scheduled, waiting, stickerWakeAt };
   }
 
   private start(entry: TopicBodyMediaEntry) {
@@ -535,6 +589,7 @@ class TopicBodyMediaCoordinator {
       displayed &&
       queue &&
       next &&
+      next.kind !== 'stickerAnimation' &&
       this.displayedRows.has(displayed.rowKey) &&
       (next.requestIdentity === displayed.requestIdentity || !this.runningByIdentity.has(next.requestIdentity))
     ) {
@@ -547,7 +602,7 @@ class TopicBodyMediaCoordinator {
       return;
     }
     this.waiting = undefined;
-    const { scheduled, waiting } = this.selectRequests(!!displayed);
+    const { scheduled, waiting, stickerWakeAt } = this.selectRequests(!!displayed);
     let canRefill = true;
     for (const entry of this.runningByIdentity.values()) {
       if (entry.state.phase === 'running' && scheduled.get(entry.requestIdentity) !== entry) {
@@ -559,7 +614,7 @@ class TopicBodyMediaCoordinator {
 
     this.runningByIdentity = scheduled;
     for (const entry of scheduled.values()) if (entry.state.phase === 'waiting') this.start(entry);
-    this.scheduleTimer();
+    this.scheduleTimer(stickerWakeAt);
     this.runningHighWater = Math.max(this.runningHighWater, scheduled.size);
     if (this.timer?.handle) this.timerHighWater = 1;
     const displayedRows = new Set<string>();
@@ -579,9 +634,9 @@ class TopicBodyMediaCoordinator {
       this.waiting = waiting;
   }
 
-  private scheduleTimer() {
+  // Progress and fast refills must preserve any earlier wakeup for a waiting animation.
+  private scheduleTimer(nextDeadline: number | null = this.timer?.deadline ?? null) {
     if (this.disposed) return;
-    let nextDeadline: number | null = null;
     for (const entry of this.runningByIdentity.values()) {
       if (entry.state.phase === 'running') {
         nextDeadline = nextDeadline === null ? entry.state.deadline : Math.min(nextDeadline, entry.state.deadline);
@@ -606,8 +661,8 @@ class TopicBodyMediaCoordinator {
     for (const entry of this.runningByIdentity.values()) {
       if (entry.state.phase === 'running' && entry.state.deadline <= now) {
         const { kind, requestIdentity } = entry;
-        if (kind === 'audio' || kind === 'video') {
-          recordMediaBudgetTimeout(requestIdentity, kind, MEDIA_NO_PROGRESS_TIMEOUT_MS);
+        if (kind === 'audio' || kind === 'video' || kind === 'stickerAnimation' || kind === 'nativeSticker') {
+          recordMediaBudgetTimeout(requestIdentity, kind === 'audio' ? 'audio' : 'video', MEDIA_NO_PROGRESS_TIMEOUT_MS);
         } else recordImageBudgetTimeout(requestIdentity, MEDIA_NO_PROGRESS_TIMEOUT_MS);
         timedOut.push(entry);
       }
@@ -766,8 +821,14 @@ export function useTopicBodyMediaFirstRowMarker() {
   return useCallback((elapsedMs: number) => coordinator?.markFirstRowElapsed(elapsedMs), [coordinator]);
 }
 
+export function useTopicBodyMediaScroll() {
+  const coordinator = useContext(TopicBodyMediaCoordinatorContext);
+  return useCallback(() => coordinator?.observeScroll(), [coordinator]);
+}
+
 const UNMANAGED_MEDIA_LEASE = {
   admitted: true,
+  playing: true,
   attachmentKey: 'unmanaged',
   attemptId: 'unmanaged',
   failure: null,
@@ -797,7 +858,13 @@ export function useTopicBodyMediaLease({
     [kind, registrationId, requestIdentity, rowKey]
   );
   const idleSnapshot = useMemo<TopicBodyMediaSnapshot>(
-    () => ({ admitted: false, attachmentKey: `${key}:attachment:0`, attemptId: `${key}:0`, failure: null }),
+    () => ({
+      admitted: false,
+      playing: false,
+      attachmentKey: `${key}:attachment:0`,
+      attemptId: `${key}:0`,
+      failure: null
+    }),
     [key]
   );
   const descriptor = useMemo(

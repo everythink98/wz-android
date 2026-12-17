@@ -424,7 +424,8 @@ describe('LD 士多原生路由', () => {
     access.restore.mockResolvedValue(session);
     const view = await render(tree({ session: { ...runtime.session, identityTrust: 'unknown', canWrite: false } }));
     await pressTexts(view, '先逛逛');
-    await fireEvent.changeText(await view.findByLabelText('搜索商品'), '蓝色杯子');
+    await fireEvent.press(await view.findByLabelText('展开商品搜索'));
+    await fireEvent.changeText(view.getByLabelText('搜索商品'), '蓝色杯子');
     await fireEvent.press(view.getByLabelText('提交商品搜索'));
     await pressTexts(view, '连接士多', '核对 L 站账号');
     expect(runtime.login).toHaveBeenCalledTimes(1);
@@ -762,7 +763,8 @@ describe('LD 士多原生路由', () => {
     const { tree, runtime, access, session, connected } = fixture({ kind: 'catalog' }, false);
     const view = await render(tree());
     await pressTexts(view, '先逛逛');
-    await fireEvent.changeText(await view.findByLabelText('搜索商品'), '蓝色杯子');
+    await fireEvent.press(await view.findByLabelText('展开商品搜索'));
+    await fireEvent.changeText(view.getByLabelText('搜索商品'), '蓝色杯子');
     await fireEvent.press(view.getByLabelText('提交商品搜索'));
     await pressTexts(view, '连接士多', '登录 L 站');
     expect(runtime.login).toHaveBeenCalledTimes(1);
@@ -779,7 +781,8 @@ describe('LD 士多原生路由', () => {
     const { tree, access, session, connected } = fixture({ kind: 'catalog' }, false);
     const view = await render(tree());
     await pressTexts(view, '先逛逛');
-    await fireEvent.changeText(await view.findByLabelText('搜索商品'), '蓝色杯子');
+    await fireEvent.press(await view.findByLabelText('展开商品搜索'));
+    await fireEvent.changeText(view.getByLabelText('搜索商品'), '蓝色杯子');
     await fireEvent.press(view.getByLabelText('提交商品搜索'));
     await pressTexts(view, '连接士多', '登录 L 站');
     await fireEvent.press(await view.findByLabelText('清空商品搜索'));
@@ -789,6 +792,7 @@ describe('LD 士多原生路由', () => {
     await view.findByText('陶瓷杯');
     expect(connected.mock.calls.some(([url]) => new URL(url).pathname.endsWith('/products'))).toBe(true);
     expect(connected.mock.calls.some(([url]) => new URL(url).searchParams.has('search'))).toBe(false);
+    await fireEvent.press(view.getByLabelText('展开商品搜索'));
     expect(view.getByLabelText('搜索商品').props.value).toBe('');
   });
 
@@ -869,7 +873,7 @@ describe('LD 士多原生路由', () => {
     expect(view.getByText('登录 L 站')).toBeTruthy();
     await pressTexts(view, '先逛逛');
     await act(async () => navigation.goBack());
-    expect(await view.findByLabelText('搜索商品')).toBeTruthy();
+    expect(await view.findByLabelText('展开商品搜索')).toBeTruthy();
     expect(access.restore).not.toHaveBeenCalled();
     expect(access.connect).not.toHaveBeenCalled();
   });

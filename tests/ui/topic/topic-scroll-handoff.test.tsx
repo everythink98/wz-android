@@ -1,6 +1,7 @@
 import { expect, it, jest } from '@jest/globals';
 import { fireEvent, render } from '@testing-library/react-native';
-import { FlashList } from '@shopify/flash-list';
+import { FlashList, type FlashListRef } from '@shopify/flash-list';
+import { useRef } from 'react';
 import { Text } from 'react-native';
 import { useTopicReplyEdgeLoad } from '@/features/topic/useTopicReplyEdgeLoad';
 
@@ -31,10 +32,12 @@ function scrollSample(y: number, timestamp: number, velocity = 0) {
 it.each(['drag', 'momentum'] as const)('keeps paginating after a retired %s ends during the next one', async (kind) => {
   const loadMoreReplies = jest.fn(async (): Promise<'completed'> => 'completed');
   function TopicReplies() {
+    const list = useRef<FlashListRef<string>>(null);
     const edge = useTopicReplyEdgeLoad({
       active: true,
       startIndex: -1,
-      list: { current: null },
+      endIndex: rows.length - 1,
+      list,
       read: {
         replyPreviousCursor: undefined,
         replyNextPage: 2,
@@ -51,6 +54,7 @@ it.each(['drag', 'momentum'] as const)('keeps paginating after a retired %s ends
     });
     return (
       <FlashList
+        ref={list}
         testID="topic-replies"
         data={rows}
         keyExtractor={(row) => row}

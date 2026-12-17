@@ -222,6 +222,7 @@ const operationValues = closedValues(
   'getReplies',
   'getReply',
   'getTopic',
+  'getTopicExtras',
   'getUserProfile',
   'guard',
   'hardware-back',

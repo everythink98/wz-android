@@ -70,6 +70,7 @@ class ForumPlatformPackageTest {
     assertEquals(
       setOf(
         "WzPreviewRegionImage",
+        "WzWebmSticker",
         "WzComposerKeyboardHost",
         "WzSearchHistoryIcon",
         "WzSearchHistoryFrame",
@@ -85,7 +86,7 @@ class ForumPlatformPackageTest {
     val platform = ForumPlatformPackage()
     val modules = platform.getReactModuleInfoProvider().getReactModuleInfos()
     assertEquals(
-      setOf("ApkInstallerModule", "ForumSearchCustomTabModule", "NotificationDigestModule"),
+      setOf("NewTopicBackgroundModule", "ApkInstallerModule", "ForumSearchCustomTabModule", "NotificationDigestModule"),
       modules.keys,
     )
     modules.forEach { (name, info) ->

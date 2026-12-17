@@ -649,7 +649,158 @@ function waitForTopicDetail(hook: TopicHook, expected: TopicDetail) {
   return waitFor(() => expect(hook.result.current.controller.topicDetail).toEqual(expected));
 }
 
+function openingFixture(source: 'nodeseek' | 'yaohuo', waitForExtra: () => Promise<void>) {
+  const topic = source === 'yaohuo' ? siteTopic('yaohuo') : firstTopic;
+  const fetcher = jest.fn(async (url: string) => {
+    const path = new URL(url).pathname;
+    if (path === '/api/vote/info/100') {
+      await waitForExtra();
+      return Response.json({ id: '100', items: [{ id: 'a', text: 'Option' }] });
+    }
+    if (path === '/bbs/favlist.aspx') {
+      await waitForExtra();
+      return new Response(
+        '<div class="modern-list-item"><a href="/bbs-1.html" class="modern-list-item-title">妖火帖子</a>' +
+          '<button data-fav-id="987" title="删除收藏"></button></div>'
+      );
+    }
+    if (path === '/bbs/book_re.aspx')
+      return new Response(
+        '<input name="page" value="1"><div class="list-reply line1" id="floor-1" data-floor="1">' +
+          '<span class="retext">Reply</span><span class="renick"><a href="/bbs/userinfo.aspx?touserid=39170">bob</a></span></div>'
+      );
+    return new Response(
+      source === 'yaohuo'
+        ? '<div class="content">[标题] 妖火帖子 (阅1) [时间] 2026-05-20 10:00</div>' +
+            '<div class="bbscontent"><!--listS--><p>Opening</p><!--listE--></div><a href="/bbs/book_re.aspx?classid=177&amp;id=1">查看回复</a>'
+        : '<a class="post-title" href="/post-1-1">First</a>' +
+            '<div class="content-item" data-comment-id="1"><a href="/space/1">alice</a>' +
+            '<article class="post-content">Opening nsapp://vote?id=100</article></div>' +
+            '<li id="1" class="content-item" data-comment-id="2"><a class="floor-link">#1</a><a href="/space/2">bob</a>' +
+            '<article class="post-content">Reply nsapp://vote?id=100</article></li>',
+      { headers: { 'content-type': 'text/html' } }
+    );
+  });
+  const readGateway = createReadGateway({
+    fetcher,
+    anonymousFetcher: fetcher,
+    nodeSeekUserAgent: () => 'Fixture',
+    readSessionRuntimeSnapshot: (site) => confirmedPollSession(site, `${site}:alice`)
+  });
+  return { topic, readGateway, fetcher };
+}
+
 describe('topic query controller', () => {
+  it.each(['nodeseek', 'yaohuo'] as const)(
+    'shows the %s opening before its extra request and preserves concurrent changes',
+    async (source) => {
+      const pending = Promise.withResolvers<void>();
+      const extra = jest.fn(() => pending.promise);
+      const input = openingFixture(source, extra);
+      const entryPrefetch = createTopicEntryPrefetch(appQueryClient);
+      const routeKey = 'opening';
+      entryPrefetch.start({ ...input, sessionEpochs: initialForumSessionEpochs, routeKey });
+      const hook = await renderTopicController({ ...input, entryPrefetch, routeKey });
+      try {
+        await waitForState(() => expect(extra).toHaveBeenCalledTimes(1));
+        await waitForState(() => expect(hook.result.current.controller.topicDetail?.contentHtml).toContain('Opening'));
+        const { topicDetail, topicBusy, topicQueryKey, topicReplies } = hook.result.current.controller;
+        expect(topicBusy).toBe(false);
+        if (source === 'yaohuo') {
+          expect(topicDetail?.bookmarked).toBeUndefined();
+          await waitForState(() =>
+            expect(hook.result.current.controller.topicReplies[0]?.contentHtml).toContain('Reply')
+          );
+        } else {
+          expect(topicDetail?.polls?.length ?? 0).toBe(0);
+          expect(topicReplies[0]?.contentHtml).toContain('Reply');
+        }
+        const before = appQueryClient.getQueryState(topicQueryKey);
+        await act(() => {
+          if (source === 'nodeseek')
+            appQueryClient.setQueryData<TopicDetail>(
+              topicQueryKey,
+              (current) => current && { ...current, liked: true }
+            );
+          pending.resolve();
+        });
+        await waitForState(() => {
+          const { topicDetail, topicReplies } = hook.result.current.controller;
+          if (source === 'yaohuo') {
+            expect(topicDetail).toMatchObject({ bookmarked: true, bookmarkId: 987 });
+            expect(appQueryClient.getQueryState(topicQueryKey)).toMatchObject({
+              isInvalidated: true,
+              dataUpdatedAt: before?.dataUpdatedAt
+            });
+          } else {
+            expect(topicDetail?.liked).toBe(true);
+            expect(topicDetail?.polls?.[0].id).toBe('100');
+            expect(topicReplies[0]?.polls?.[0].id).toBe('100');
+            expect(topicDetail?.preparedContent?.contentPlan.rows.some((row) => row.type === 'poll')).toBe(true);
+          }
+        });
+        expect(extra).toHaveBeenCalledTimes(1);
+      } finally {
+        pending.resolve();
+        await hook.unmount();
+        entryPrefetch.discardRemoved(() => false);
+      }
+    }
+  );
+  it.each(['nodeseek', 'yaohuo'] as const)(
+    'keeps %s readable without inventing a result when the optional request fails',
+    async (source) => {
+      const extra = jest.fn(async () => {
+        throw new Error('unavailable');
+      });
+      const hook = await renderTopicController(openingFixture(source, extra));
+      try {
+        await waitForState(() => {
+          expect(extra).toHaveBeenCalledTimes(1);
+          const { topicDetail, topicBusy } = hook.result.current.controller;
+          expect(topicBusy).toBe(false);
+          expect(topicDetail?.contentHtml).toContain('Opening');
+          expect(topicDetail?.pendingOpening).toBeUndefined();
+          if (source === 'yaohuo') expect(topicDetail?.bookmarked).toBeUndefined();
+          else {
+            expect(topicDetail?.contentHtml).toContain('nsapp://vote?id=100');
+            expect(topicDetail?.polls).toBeUndefined();
+          }
+        });
+      } finally {
+        await hook.unmount();
+      }
+    }
+  );
+
+  it('cancels an old favorite lookup and rejects a late result after the topic is reopened', async () => {
+    const input = openingFixture('yaohuo', async () => undefined);
+    const late = Promise.withResolvers<{ source: 'yaohuo'; favorite: { bookmarked: true; bookmarkId: number } }>();
+    const getTopicExtras = jest
+      .fn<ReadGateway['getTopicExtras']>()
+      .mockImplementationOnce(() => late.promise)
+      .mockResolvedValue({ source: 'yaohuo', favorite: { bookmarked: false } });
+    const readGateway = { ...input.readGateway, getTopicExtras };
+    const first = await renderTopicController({ ...input, readGateway });
+    await waitForState(() => expect(getTopicExtras).toHaveBeenCalledTimes(1));
+    const signal = getTopicExtras.mock.calls[0][1];
+    await first.unmount();
+    expect(signal.aborted).toBe(true);
+    const second = await renderTopicController({ ...input, readGateway });
+    try {
+      await waitForState(() => expect(second.result.current.controller.topicDetail?.bookmarked).toBe(false));
+      await act(async () => {
+        late.resolve({ source: 'yaohuo', favorite: { bookmarked: true, bookmarkId: 987 } });
+        await late.promise;
+      });
+      const key = second.result.current.controller.topicQueryKey;
+      expect(appQueryClient.getQueryData<TopicDetail>(key)?.bookmarked).toBe(false);
+      expect(input.fetcher.mock.calls.filter(([url]) => url.endsWith('/bbs-1.html'))).toHaveLength(1);
+    } finally {
+      await second.unmount();
+    }
+  });
+
   it.each(['polls', 'comments'] as const)(
     'refreshes NodeSeek %s independently when a reply poll is unresolved',
     async (intent) => {
@@ -3389,6 +3540,29 @@ describe('topic query controller', () => {
     await actResolveAndWait(pending, () => pending.promise, firstDetail);
     await waitForTopicDetail(hook, firstDetail);
     expect(getTopic).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not let a callback from the previous reply window load the next unseen page', async () => {
+    const floors = Array.from({ length: 21 }, (_, i) => i + 1);
+    const replies = floors.map((floor) => replyAt(floor));
+    const detail = { ...pagedFirstDetail(21, 10), replies: replies.slice(0, 10) };
+    const getReplies = jest
+      .fn<TestGetReplies>()
+      .mockResolvedValueOnce(tenReplyPage(replies.slice(10, 20), { current: 2, next: 3 }))
+      .mockResolvedValueOnce(tenReplyPage(replies.slice(20), { current: 3, next: null }));
+    const hook = await renderTopicController({ readGateway: replyPageGateway(detail, getReplies) });
+    await waitForState(() => expect(hook.result.current.controller.replyNextPage).toBe(2));
+    const loadSecondPage = hook.result.current.controller.loadMoreReplies;
+
+    await actAndWait(async () => {
+      await loadSecondPage();
+      await loadSecondPage();
+    });
+    expect(getReplies.mock.calls.map(([request]) => replyRequestPage(request))).toEqual([2]);
+    await waitForState(() => expect(hook.result.current.controller.replyNextPage).toBe(3));
+    await actAndWait(() => hook.result.current.controller.loadMoreReplies());
+    expect(getReplies.mock.calls.map(([request]) => replyRequestPage(request))).toEqual([2, 3]);
+    await waitForFloors(hook, floors);
   });
 
   it('converts a linux.do embedded seed offset into the real stream window once', async () => {

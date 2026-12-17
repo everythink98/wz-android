@@ -1307,6 +1307,24 @@ describe('hidden browser fetch scripts', () => {
     expect(body).not.toContain('private-user');
   });
 
+  it('forwards only numeric category mutes with a signed feed subscription', () => {
+    const user = { username: 'private-user', muted_category_ids: [12], indirectly_muted_category_ids: [13] };
+    const { postMessage } = runLinuxDoBrowserFetchScript(
+      '/latest',
+      '<meta name="shared_session_key" content="test-only"><script id="data-preloaded" type="application/json">' +
+        JSON.stringify({ siteSettings: { test: true }, currentUser: JSON.stringify(user) }) +
+        '</script>',
+      undefined,
+      '',
+      'feed'
+    );
+    const body = String(singleBrowserMessage(postMessage).body);
+    const doc = new DOMParser().parseFromString(body, 'text/html');
+    const result = JSON.parse(doc.querySelector('#data-preloaded')!.textContent!);
+    expect(result.currentUser).toEqual({ muted_category_ids: [12], indirectly_muted_category_ids: [13] });
+    expect(body).not.toContain('private-user');
+  });
+
   it.each(['script', 'attribute'] as const)(
     'compacts readable linux.do %s rules before challenge detection and the bridge limit',
     async (format) => {

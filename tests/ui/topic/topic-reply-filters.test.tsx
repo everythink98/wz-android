@@ -54,6 +54,7 @@ import {
 } from '@/domain/forum/topicContentSplit';
 import { sanitizeLinuxDoContentHtml } from '@/sources/linuxdo/parser';
 import { buildHtmlRenderingStyles } from '@/ui/content/forumHtmlStyles';
+import { TOPIC_DETAIL_LIST_PERFORMANCE_PROPS } from '@/ui/list/performance';
 import { createEmptyReaderData } from '@/domain/reader/readerData';
 import { TopicScreen } from '@/features/topic/TopicScreen';
 import { NavigationBackdropProvider } from '@/ui/navigation/NavigationGlass';
@@ -831,6 +832,7 @@ function TopicFilterHarness({
   newReplyFloorStart,
   unreadReplyCount = 0,
   replyHasMore = false,
+  replyNextPage = replyHasMore ? 2 : null,
   replyHasPrevious = false,
   replyPreviousCursor,
   replyEndError = null,
@@ -891,6 +893,7 @@ function TopicFilterHarness({
   newReplyFloorStart?: number;
   unreadReplyCount?: number;
   replyHasMore?: boolean;
+  replyNextPage?: ReturnType<typeof useTopicController>['replyNextPage'];
   replyHasPrevious?: boolean;
   replyPreviousCursor?: ReturnType<typeof useTopicController>['replyPreviousCursor'];
   replyEndError?: SourceErrorInfo | null;
@@ -1013,6 +1016,8 @@ function TopicFilterHarness({
     loadingPreviousReplies,
     loadingQuotedFloors,
     replyHasMore,
+    replyNextPage,
+    replyNextOffset: null,
     replyHasPrevious,
     replyPreviousCursor,
     replyEndError,
@@ -6397,6 +6402,74 @@ describe('Topic reply filters', () => {
     }
   );
 
+  it.each([
+    { size: 10, interaction: 'second drag' },
+    { size: 30, interaction: 'momentum' },
+    { size: 30, interaction: 'continued drag' }
+  ])('loads another $size replies only at the new bottom during $interaction', async ({ size, interaction }) => {
+    const pending = Promise.withResolvers<void>();
+    const onLoadMoreReplies = jest
+      .fn<() => Promise<void>>()
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValue(undefined);
+    const replies = Array.from({ length: size * 2 }, (_, i) => ({
+      ...sourceReplies[0],
+      floor: i + 1,
+      commentId: i + 1
+    }));
+    const tree = (page: number) => (
+      <TopicFilterHarness
+        replyHasMore
+        replyNextPage={page}
+        topicReplies={replies.slice(0, (page - 1) * size)}
+        onLoadMoreReplies={onLoadMoreReplies}
+      />
+    );
+    const view = await render(tree(2));
+    const initialRows = currentRows().length;
+    mockGetLayout.mockImplementation((index) => ({
+      x: 0,
+      y: 9800 + (index - initialRows) * 100,
+      width: 320,
+      height: 100
+    }));
+    mockGetFirstItemOffset.mockReturnValue(100);
+    await beginReplyDrag(8700);
+    await scrollReplies(8759);
+    expect(onLoadMoreReplies).not.toHaveBeenCalled();
+    await scrollReplies(8760);
+    expect(onLoadMoreReplies).toHaveBeenCalledTimes(1);
+    if (interaction === 'second drag') {
+      await act(() => lastFlashListProps.onScrollEndDrag(replyListScrollEvent(8760)));
+      await beginReplyDrag(8760);
+    } else if (interaction === 'momentum') {
+      await act(() => {
+        lastFlashListProps.onScrollEndDrag({
+          nativeEvent: { ...replyListScrollEvent(8760).nativeEvent, velocity: { x: 0, y: 1 } }
+        });
+        lastFlashListProps.onMomentumScrollBegin();
+      });
+    }
+    await scrollReplies(8761);
+    expect(onLoadMoreReplies).toHaveBeenCalledTimes(1);
+    await act(async () => pending.resolve());
+    await view.rerender(tree(3));
+    const growth = (currentRows().length - initialRows) * 100;
+    expect(growth).toBeGreaterThan(440);
+    await scrollReplies(8762);
+    expect(onLoadMoreReplies).toHaveBeenCalledTimes(1);
+
+    const scrollUpdatedList = (y: number) => {
+      const event = replyListScrollEvent(y);
+      event.nativeEvent.contentSize = { width: 320, height: 10000 + growth };
+      return act(() => lastFlashListProps.onScroll(event));
+    };
+    await scrollUpdatedList(8759 + growth);
+    expect(onLoadMoreReplies).toHaveBeenCalledTimes(1);
+    await scrollUpdatedList(8760 + growth);
+    expect(onLoadMoreReplies).toHaveBeenCalledTimes(2);
+  });
+
   it('keeps adjacent loading single-flight until the request settles', async () => {
     const pending = Promise.withResolvers<void>();
     const onLoadPreviousReplies = jest.fn(() => pending.promise);
@@ -6690,6 +6763,54 @@ describe('Topic reply filters', () => {
     }
   );
 
+  it('keeps the visible replies and prepares a short lead when appending at the bottom', () => {
+    // TOPIC-03. At the end of page 9, the existing replies filled 646 dp of the viewport.
+    const replies = Array.from({ length: 100 }, (_, index) => ({ key: String(index + 1) }));
+    let data = replies.slice(0, 90);
+    const props = () => ({
+      ...TOPIC_DETAIL_LIST_PERFORMANCE_PROPS,
+      data,
+      keyExtractor: (item: (typeof replies)[number]) => item.key,
+      renderItem: () => null
+    });
+    const manager = new RecyclerViewManager(props());
+    const rowHeight = 166;
+    const { measure } = prepareReplyRecycler(
+      manager,
+      () => data,
+      () => rowHeight,
+      86
+    );
+    manager.setScrollDirection('forward');
+    const offset = manager.getLayout(89).y + rowHeight - 646;
+    manager.updateScrollOffset(offset);
+    measure();
+    const visible = manager.computeVisibleIndices().toArray();
+    const before = [...manager.getRenderStack()]
+      .filter(([, row]) => visible.includes(row.index))
+      .map(([key, row]) => [key, row.stableId] as const);
+    expect(before).toHaveLength(visible.length);
+    data = replies;
+    manager.updateProps(props());
+    manager.processDataUpdate();
+    measure();
+
+    expect(manager.computeVisibleIndices().toArray()).toEqual([...visible, 90]);
+    for (const [key, stableId] of before) {
+      expect(manager.getRenderStack().get(key)?.stableId).toBe(stableId);
+    }
+    const added = [...manager.getRenderStack().values()].filter((row) => row.index >= 90);
+    expect(added.map((row) => row.index)).toEqual(expect.arrayContaining([90, 91, 92]));
+    expect(added.length).toBeLessThanOrEqual(4);
+    manager.updateScrollOffset(offset + manager.getWindowSize().height);
+    measure();
+    expect(manager.computeVisibleIndices().toArray()).toContain(95);
+    expect([...manager.getRenderStack().values()].map((row) => row.index)).toContain(95);
+    manager.updateScrollOffset(offset);
+    measure();
+    expect(manager.computeVisibleIndices().toArray()).toEqual([...visible, 90]);
+  });
+
   it.each([
     'prepend',
     'prepend-after-controls',
@@ -6723,8 +6844,7 @@ describe('Topic reply filters', () => {
       keyExtractor: (item: (typeof data)[number]) => item.key,
       getItemType: () => 'reply',
       renderItem: () => null,
-      drawDistance: 720,
-      maxItemsInRecyclePool: 40,
+      ...TOPIC_DETAIL_LIST_PERFORMANCE_PROPS,
       onViewableItemsChanged: delayedViewability ? viewability : undefined,
       viewabilityConfig: { minimumViewTime: 50 },
       maintainVisibleContentPosition: {
@@ -6932,8 +7052,7 @@ describe('Topic reply filters', () => {
       keyExtractor: topicListItemKey,
       getItemType: topicListItemType,
       renderItem: () => null,
-      drawDistance: 720,
-      maxItemsInRecyclePool: 40,
+      ...TOPIC_DETAIL_LIST_PERFORMANCE_PROPS,
       maintainVisibleContentPosition:
         change === 'default-anchor-policy'
           ? {}

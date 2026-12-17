@@ -45,7 +45,7 @@ const LINUXDO_BROWSER_FETCH_SCRIPT = `
       const raw = preload.siteSettings ?? preload.site_settings;
       const settings = typeof raw === "string" ? JSON.parse(raw) : raw;
       if (!settings || typeof settings !== "object" || Array.isArray(settings) || !Object.keys(settings).length) return "";
-      const json = JSON.stringify({ siteSettings: settings }).replace(/</g, "\\\\u003c");
+      const result = { siteSettings: settings };
       let head = "";
       if (__LINUXDO_FEED__ && location.origin === "https://linux.do") {
         const key = document.querySelector('meta[name="shared_session_key"]')?.getAttribute("content");
@@ -54,8 +54,17 @@ const LINUXDO_BROWSER_FETCH_SCRIPT = `
           meta.name = "shared_session_key";
           meta.content = key;
           head = meta.outerHTML;
+          let user = preload.currentUser;
+          if (typeof user === "string") {
+            try { user = JSON.parse(user); } catch { user = undefined; }
+          }
+          if (user && typeof user === "object") {
+            const ids = value => Array.isArray(value) ? value.filter(Number.isSafeInteger) : undefined;
+            result.currentUser = { muted_category_ids: ids(user.muted_category_ids), indirectly_muted_category_ids: ids(user.indirectly_muted_category_ids) };
+          }
         }
       }
+      const json = JSON.stringify(result).replace(/</g, "\\\\u003c");
       return '<html><head>' + head + '</head><body><script id="data-preloaded" type="application/json">' + json + '</script></body></html>';
     } catch {
       return "";

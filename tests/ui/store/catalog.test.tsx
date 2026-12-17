@@ -1,14 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { QueryClientProvider } from '@tanstack/react-query';
 import type { ReactElement } from 'react';
-import { Dimensions } from 'react-native';
+import { Dimensions, FlatList } from 'react-native';
 import type { StoreProduct } from '@/domain/store/catalog';
 import { StoreError } from '@/domain/store/store';
 import { CatalogScreen } from '@/features/store/CatalogScreen';
 import { MerchantScreen } from '@/features/store/MerchantScreen';
 import { appQueryClient } from '@/platform/query/serverState';
 import type { StoreGateway } from '@/sources/storeGateway';
-import { fireEvent, pressLabels, render, waitFor } from '../render';
+import { fireEvent, pressLabels, render, waitFor, within } from '../render';
 
 jest.mock('@/features/store/StoreContext', () => ({ useStore: () => mockStore }));
 const mockPhoto = jest.fn();
@@ -35,6 +35,7 @@ function store() {
     status: { features: { publicBrowse: true, productListRead: true } },
     user: undefined as { uid: string; username: string } | undefined,
     connect: jest.fn(),
+    back: jest.fn(),
     open: jest.fn(),
     gateway: {
       categories: jest.fn<StoreGateway['categories']>().mockResolvedValue([{ id: '3', name: '工具' }]),
@@ -59,6 +60,69 @@ function provider(screen: ReactElement) {
 }
 
 describe('store catalog', () => {
+  it('分类、排序、价格、筛选和视图切换常驻，已选条件随商品滚动', async () => {
+    const scroll = jest.spyOn(FlatList.prototype, 'scrollToOffset').mockImplementation(() => {});
+    const view = await render(provider(<CatalogScreen />));
+    await view.findByText('计时器');
+    const products = () => within(view.getByTestId('store-products'));
+    for (const label of ['商品分类，全部分类', '商品排序，综合', '价格从低到高', '筛选商品', '切换为单列']) {
+      expect(view.getByLabelText(label)).toBeEnabled();
+      expect(products().queryByLabelText(label)).toBeNull();
+    }
+    expect(view.queryByText('销量')).toBeNull();
+    await pressLabels(view, '商品排序，综合');
+    expect(view.getByRole('menuitem', { name: '综合' })).toBeSelected();
+    await pressLabels(view, '销量', '筛选商品');
+    await fireEvent(view.getByLabelText('仅看有货'), 'valueChange', true);
+    await pressLabels(view, '应用筛选');
+    expect(products().getByLabelText('移除仅看有货')).toBeTruthy();
+    expect(products().queryByText('LD 士多')).toBeNull();
+    await fireEvent.press(view.getByText('LD 士多'));
+    expect(scroll).toHaveBeenCalledWith(expect.objectContaining({ offset: 0 }));
+    expect(view.getByLabelText('商品排序，销量')).toBeTruthy();
+    expect(mockStore.gateway.products.mock.calls.at(-1)?.[0]).toMatchObject({ sort: 'sales', inStock: true });
+  });
+
+  it('更换分类后保留排序，关闭菜单不会更改结果，重新切换排序从第一页开始', async () => {
+    const { products } = mockStore.gateway;
+    const view = await render(provider(<CatalogScreen />));
+    await view.findByText('计时器');
+    await pressLabels(view, '商品排序，综合', '最新', '商品分类，全部分类', '工具');
+    await view.findByText('计时器');
+    expect(products).toHaveBeenLastCalledWith(
+      expect.objectContaining({ categoryId: '3', sort: 'newest' }),
+      1,
+      expect.anything()
+    );
+    await pressLabels(view, '商品分类，工具');
+    expect(view.getByRole('menuitem', { name: '工具' })).toBeSelected();
+    await pressLabels(view, '关闭分类菜单', '商品排序，最新', '关闭排序菜单');
+    expect(products).toHaveBeenCalledTimes(3);
+    await pressLabels(view, '商品排序，最新', '综合');
+    expect(products).toHaveBeenLastCalledWith(
+      expect.objectContaining({ categoryId: '3', sort: 'default' }),
+      1,
+      expect.anything()
+    );
+  });
+
+  it('浏览时收起搜索框，关闭搜索恢复原分类，顶栏保留订单和个人入口', async () => {
+    const view = await render(provider(<CatalogScreen categoryName="工具" />));
+    await view.findByText('计时器');
+    expect(view.queryByLabelText('搜索商品')).toBeNull();
+    await pressLabels(view, '展开商品搜索');
+    await fireEvent.changeText(view.getByLabelText('搜索商品'), '时钟');
+    await pressLabels(view, '提交商品搜索');
+    expect(view.getByText('连接士多后即可搜索商品')).toBeTruthy();
+    await pressLabels(view, '关闭商品搜索');
+    expect(view.queryByLabelText('搜索商品')).toBeNull();
+    expect(view.getByLabelText('商品分类，工具')).toBeTruthy();
+    await view.findByText('计时器');
+    await pressLabels(view, '我的订单', '我的士多', '返回');
+    expect(mockStore.open.mock.calls).toEqual([[{ kind: 'orders' }], [{ kind: 'personal' }]]);
+    expect(mockStore.back).toHaveBeenCalledTimes(1);
+  });
+
   it('closes the filter sheet when the catalog becomes inactive', async () => {
     const view = await render(provider(<CatalogScreen />));
     await view.findByText('计时器');
@@ -96,8 +160,9 @@ describe('store catalog', () => {
     });
     const view = await render(provider(<CatalogScreen />));
     await view.findByText('计时器');
-    await view.findByText('工具');
+    await view.findByLabelText('商品分类，全部分类');
     expect(mockPhoto).toHaveBeenCalledWith('https://example.com/timer.png');
+    await pressLabels(view, '展开商品搜索');
     mockPhoto.mockClear();
     const search = view.getByLabelText('搜索商品');
     for (const term of ['时', '时钟', '时钟 ', '']) await fireEvent.changeText(search, term);
@@ -113,6 +178,7 @@ describe('store catalog', () => {
     await view.findByText('商品加载失败');
     await pressLabels(view, '重试');
     await view.findByText('计时器');
+    await pressLabels(view, '商品分类，全部分类');
     await view.findByText('工具');
   });
 
@@ -133,6 +199,7 @@ describe('store catalog', () => {
     expect(view.queryByTestId('store-photo')).toBeNull();
     await pressLabels(view, '重试');
     await view.findByTestId('store-photo');
+    await pressLabels(view, '商品分类，全部分类');
     await view.findByText('新分类');
     expect(products.mock.calls.map(([, page]) => page)).toEqual([1, 1, 1]);
   });
@@ -174,6 +241,7 @@ describe('store catalog', () => {
     const view = await render(screen());
     await view.findByText('计时器');
     await pressLabels(view, '切换为单列', '切换为双列');
+    await pressLabels(view, '展开商品搜索');
     await fireEvent.changeText(view.getByLabelText('搜索商品'), ' 专注 ');
     await pressLabels(view, '提交商品搜索', '连接士多');
     expect(mockStore.connect).toHaveBeenCalledTimes(1);
@@ -209,7 +277,10 @@ describe('store catalog', () => {
     await view.findByText('计时器');
     await pressLabels(view, '价格从低到高', '价格升序，切换为降序');
     expect(view.getByLabelText('价格降序，切换为升序')).toBeTruthy();
+    await pressLabels(view, '商品排序');
+    expect(view.getAllByRole('menuitem').filter((item) => item.props.accessibilityState?.selected)).toHaveLength(0);
     await pressLabels(view, '最新');
+    expect(view.getByLabelText('商品排序，最新')).toBeTruthy();
     expect(view.getByLabelText('价格从低到高')).toBeTruthy();
     expect(view.queryByLabelText('价格降序，切换为升序')).toBeNull();
   });

@@ -11,7 +11,9 @@ import { FeedScreen } from '@/features/feed/FeedScreen';
 import { useFeedController } from '@/features/feed/useFeedController';
 import { createReadGateway, type ReadGateway } from '@/sources/readGateway';
 import { appQueryClient } from '@/platform/query/serverState';
-import { defaultScheduler, notifyManager } from '@tanstack/react-query';
+import { defaultScheduler, focusManager, notifyManager } from '@tanstack/react-query';
+import * as secureRandom from '@/platform/android/secureRandom';
+import { htmlResponse, jsonResponse, withResponseUrl } from '../../helpers/jsonResponse';
 import { QueryTestWrapper } from '../QueryTestWrapper';
 import { setStartupTimingRecorder, type StartupPhase } from '@/platform/diagnostics/startupTiming';
 import { createTheme } from '@/ui/theme/tokens';
@@ -120,6 +122,8 @@ jest.mock('@shopify/flash-list', () => {
             props.onScroll?.(event);
           },
           onScrollBeginDrag: props.onScrollBeginDrag,
+          onScrollEndDrag: props.onScrollEndDrag,
+          onMomentumScrollEnd: props.onMomentumScrollEnd,
           pointerEvents: props.pointerEvents,
           refreshControl: props.refreshControl,
           testID: props.testID
@@ -728,7 +732,10 @@ describe('Feed loading', () => {
     appQueryClient.clear();
     const items = [createTestTopic('linuxdo', '1', { title: '原有主题' })];
     const watch = jest.fn<ReadGateway['watchLinuxDoNewTopics']>();
-    const load = jest.fn(async () => ({ items: [], errors: {} }));
+    const load = jest.fn(async () => ({
+      items: [createTestTopic('linuxdo', '41', { title: '确认可见' })],
+      errors: {}
+    }));
     const gateway = {
       ...createTestFeedGateway(async () => new Response('{}')),
       getFeed: async () => ({ items, errors: {}, hasMore: false }),
@@ -780,10 +787,107 @@ describe('Feed loading', () => {
       expect(watch.mock.calls[0]![0].signal.aborted).toBe(true);
       const pausedBanner = view.getByRole('button', { name: '查看 1 个新帖', disabled: true });
       await fireEvent.press(pausedBanner);
-      expect(load).not.toHaveBeenCalled();
+      expect(load).toHaveBeenCalledTimes(1);
+      expect(view.queryByText('确认可见')).toBeNull();
       await view.rerender(screen());
       await fireEvent.press(view.getByText('查看 1 个新帖'));
       expect(load).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it('resumes linux.do at the saved cursor without revisiting a category or reopening the credential page', async () => {
+    appQueryClient.clear();
+    const items = [createTestTopic('linuxdo', '1', { title: '原有主题', createdAt: '2026-08-14T00:00:00Z' })];
+    const page = Promise.withResolvers<Response>();
+    const reads = jest.fn(() => page.promise);
+    const positions: number[] = [];
+    const busSignals: AbortSignal[] = [];
+    let published = false;
+    const gateway = {
+      ...createTestFeedGateway(
+        async (url, init) => {
+          if (String(url) === 'https://linux.do/latest') return reads();
+          const cursor = Number(new URLSearchParams(String(init?.body)).get('/new'));
+          positions.push(cursor);
+          busSignals.push(init!.signal!);
+          if (cursor < 0)
+            return withResponseUrl(jsonResponse([{ channel: '/__status', data: { '/new': 0 } }]), String(url));
+          if (cursor === 0 && published)
+            return withResponseUrl(
+              jsonResponse([
+                {
+                  channel: '/new',
+                  message_id: 1,
+                  data: {
+                    message_type: 'new_topic',
+                    topic_id: 41,
+                    payload: { category_id: 4, created_at: '2026-08-15T00:00:00Z', archetype: 'regular' }
+                  }
+                }
+              ]),
+              String(url)
+            );
+          return new Promise<never>(() => {});
+        },
+        { authenticated: true }
+      ),
+      getFeed: async () => ({ items, errors: {}, hasMore: false }),
+      getLinuxDoNewTopics: async () => ({ items: [createTestTopic('linuxdo', '41', { title: '已确认' })], errors: {} })
+    };
+    jest.spyOn(secureRandom, 'nativeSecureRandomHex').mockResolvedValue('a'.repeat(32));
+    const view = await renderControllerFeed({ gateway });
+    try {
+      await fireEvent.press(view.getByTestId('feed-source-linuxdo'));
+      await waitFor(() => expect(reads).toHaveBeenCalledTimes(1));
+      await fireEvent.press(view.getByLabelText('开发调优'));
+      await waitFor(() => expect(view.getByLabelText('开发调优，已选择')).toBeTruthy());
+      await fireEvent.press(within(view.getByTestId('feed-secondary-linuxdo')).getByLabelText('全部'));
+      await act(async () =>
+        page.resolve(
+          withResponseUrl(
+            htmlResponse(
+              '<meta name="shared_session_key" content="test-only"><script type="application/json" id="data-preloaded">' +
+                '{"siteSettings":{"long_polling_base_url":"https://ping.ldstatic.com"}}</script>'
+            ),
+            'https://linux.do/latest'
+          )
+        )
+      );
+      await waitFor(() => expect(positions).toEqual([-1, 0]));
+      expect(reads).toHaveBeenCalledTimes(1);
+      await fireEvent.scroll(view.getByTestId('feed-outcome-data-linuxdo-latest'), scrollEvent(0.5));
+      await act(async () => focusManager.setFocused(false));
+      expect(busSignals[1]!.aborted).toBe(false);
+      published = true;
+      await act(async () => focusManager.setFocused(true));
+      await waitFor(() => expect(positions[2]).toBe(0));
+      expect(busSignals[1]!.aborted).toBe(true);
+      expect(reads).toHaveBeenCalledTimes(1);
+      expect(view.getByText('查看 1 个新帖')).toBeTruthy();
+      expect(view.getByText('原有主题')).toBeTruthy();
+    } finally {
+      await view.unmount();
+      focusManager.setFocused(undefined);
+    }
+  });
+
+  it.each(['momentumScrollEnd', 'scrollEndDrag'])(
+    'uses the native %s position even when the last scroll sample was above zero',
+    async (endEvent) => {
+      const { view, list, publish } = await openLatestFeed();
+      try {
+        await fireEvent.scroll(list(), scrollEvent(634));
+        await fireEvent.scroll(list(), scrollEvent(50));
+        await fireEvent(list(), endEvent, scrollEvent(0));
+        await act(async () => focusManager.setFocused(false));
+        await publish();
+        await act(async () => focusManager.setFocused(true));
+        await waitFor(() => expect(view.getByRole('button', { name: '查看 1 个新帖' })).toBeTruthy());
+        expect(view.getByText('原有主题')).toBeTruthy();
+      } finally {
+        await view.unmount();
+        focusManager.setFocused(undefined);
+      }
     }
   );
 

@@ -1,4 +1,4 @@
-import { memo, useCallback, useReducer, type ReactElement, type ReactNode } from 'react';
+import { memo, useCallback, useReducer, type ReactElement, type ReactNode, type Ref } from 'react';
 import { FlatList, Pressable, Text, View, useWindowDimensions } from 'react-native';
 import type { StoreProduct } from '@/domain/store/catalog';
 import { formatStorePrice } from '@/domain/store/store';
@@ -75,6 +75,7 @@ const ProductSummary = memo(function ProductSummary({ product, grid }: { product
 });
 
 interface ProductListProps {
+  ref?: Ref<FlatList<StoreProduct>>;
   list: StoreList<StoreProduct>;
   grid?: boolean;
   header?: ReactElement;
@@ -83,7 +84,7 @@ interface ProductListProps {
   renderAction?: (product: StoreProduct) => ReactNode;
 }
 
-export function ProductList({ list, grid = false, header, empty, onRefresh, renderAction }: ProductListProps) {
+export function ProductList({ ref, list, grid = false, header, empty, onRefresh, renderAction }: ProductListProps) {
   const { open, isCurrent } = useStore();
   // Appending a page must not retry failed covers or redraw the other visible images.
   const [imageRevision, retryImages] = useReducer((revision: number) => revision + 1, 0);
@@ -117,6 +118,7 @@ export function ProductList({ list, grid = false, header, empty, onRefresh, rend
   return (
     <StoreImageRevision.Provider value={imageRevision}>
       <FlatList
+        ref={ref}
         testID="store-products"
         key={grid ? 'grid' : 'list'}
         numColumns={grid ? 2 : 1}

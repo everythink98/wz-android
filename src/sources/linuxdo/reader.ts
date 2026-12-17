@@ -1,5 +1,5 @@
 import { positiveNumber } from '@/domain/forum/numericValues';
-import { LINUX_DO_NEW_TOPIC_LIMIT } from '@/domain/forum/feedOptions';
+import { LINUX_DO_FEED_PAGE_SIZE, LINUX_DO_NEW_TOPIC_LIMIT } from '@/domain/forum/feedOptions';
 import { discourseTopicPath } from '@/domain/forum/topicLinkIdentity.cjs';
 import {
   withBrowserFetchIntent,
@@ -86,7 +86,7 @@ import { discourseReadingFromJson } from '@/domain/forum/discourseReading';
 import { sourceErrorFromUnknown } from '@/sources/sourceErrors';
 import { AGGREGATE_SOURCE_BUDGET_MS } from '@/sources/readAggregation';
 
-export const LIST_PAGE_SIZE = 30;
+export const LIST_PAGE_SIZE = LINUX_DO_FEED_PAGE_SIZE;
 const LATEST_PINS_TIMEOUT_MS = 1_500;
 const LINUXDO_FEED_CURSOR_SEEN_LIMIT = 200;
 const LINUXDO_FEED_HISTORY_LIMIT = 64;

@@ -7,7 +7,7 @@ import { mockFetchSvgDocument } from '../svgDocumentFixture';
 import { createImageTouch } from '../imageTouchFixture';
 import { act, fireEvent, render, renderHook, waitFor } from '@testing-library/react-native';
 import React, { useLayoutEffect } from 'react';
-import { Image, NativeModules, StyleSheet, Text, View } from 'react-native';
+import { Image, NativeModules, StyleSheet, Text, UIManager, View } from 'react-native';
 import { useHtmlRenderingController } from '@/features/topic/rendering/useHtmlRenderingController';
 import { ForumContentAudio } from '@/ui/content/ForumContentAudio';
 import { ForumContentVideo } from '@/ui/content/ForumContentVideo';
@@ -58,7 +58,8 @@ import {
 import {
   TopicBodyMediaCoordinatorProvider,
   TopicBodyMediaRowBoundary,
-  useTopicBodyMediaLease
+  useTopicBodyMediaLease,
+  useTopicBodyMediaScroll
 } from '@/features/topic/media/TopicBodyMediaCoordinator';
 import { ManagedTopicContentVideo } from '@/features/topic/media/ManagedTopicContentVideo';
 import { TopicContentPresentationProvider } from '@/features/topic/rendering/TopicContentPresentation';
@@ -806,15 +807,25 @@ function nodeSeekRenderingProps(mediaReferrer?: MediaReferrerContext) {
 
 const videoStickerFallbackUrl = 'https://www.nodeseek.com/static/image/sticker/emoji/13.png';
 
-function NodeSeekVideoStickerHarness() {
+function MediaScrollProbe() {
+  return <View testID="media-scroll" onTouchMove={useTopicBodyMediaScroll()} />;
+}
+
+function NodeSeekVideoStickerHarness({
+  preview = true,
+  src = 'https://www.nodeseek.com/static/image/sticker/emoji/13.webm'
+}: {
+  preview?: boolean;
+  src?: string;
+}) {
   return (
     <NodeSeekCustomMediaHarness
       rendererKey={FORUM_VIDEO_STICKER_TAG}
       attributes={{
         alt: 'sticker',
-        'data-fallback-src': videoStickerFallbackUrl,
+        ...(preview ? { 'data-fallback-src': videoStickerFallbackUrl } : {}),
         height: '100',
-        src: 'https://www.nodeseek.com/static/image/sticker/emoji/13.webm',
+        src,
         width: '100'
       }}
     />
@@ -1266,6 +1277,66 @@ describe('topic block image loading', () => {
 
     await screen.rerender(tree(false));
     await waitFor(() => expect(latestImageProps(secondStickerUrl)).toBeTruthy());
+  });
+
+  it('prefetches only the preview of a video sticker until its reply becomes visible', async () => {
+    const row = (visible: boolean) => (
+      <MediaViewportRow rowKey="reply" visibleRowKeys={visible ? ['reply'] : []}>
+        <NodeSeekVideoStickerHarness />
+      </MediaViewportRow>
+    );
+    const view = await render(row(false));
+    await waitFor(() => expect(latestImageProps(videoStickerFallbackUrl)).toBeTruthy());
+    await act(() => latestImageProps(videoStickerFallbackUrl).onDisplay?.());
+    expect(videoStickerWebViews()).toHaveLength(0);
+
+    await view.rerender(row(true));
+    await waitFor(() => expect(videoStickerWebViews()).toHaveLength(1));
+  });
+
+  it('starts only a settled, still visible sticker and keeps its player across another swipe', async () =>
+    withFakeMediaTimers(async () => {
+      const row = (visible: boolean, paused = false) => (
+        <MediaViewportRow rowKey="reply" visibleRowKeys={visible ? ['reply'] : []} paused={paused}>
+          <MediaScrollProbe />
+          <NodeSeekVideoStickerHarness />
+        </MediaViewportRow>
+      );
+      const view = await render(row(false));
+      const move = () => fireEvent(view.getByTestId('media-scroll'), 'touchMove');
+      await move();
+      await view.rerender(row(true));
+      await act(() => latestImageProps(videoStickerFallbackUrl).onDisplay?.());
+      await advanceMediaTimers(220);
+      await move();
+      await advanceMediaTimers(220);
+      expect(videoStickerWebViews()).toHaveLength(0);
+      await view.rerender(row(false));
+      await advanceMediaTimers(500);
+      expect(videoStickerWebViews()).toHaveLength(0);
+
+      await move();
+      await view.rerender(row(true, true));
+      await advanceMediaTimers(500);
+      expect(videoStickerWebViews()).toHaveLength(0);
+      await move();
+      await view.rerender(row(true));
+      expect(videoStickerWebViews()).toHaveLength(0);
+      await advanceMediaTimers(320);
+      expect(videoStickerWebViews()).toHaveLength(1);
+      const player = videoStickerWebViews()[0]!;
+      await move();
+      await act(() => player.onMessage?.({ nativeEvent: { data: 'wz-video-sticker-ready' } }));
+      await advanceMediaTimers(500);
+      expect(videoStickerWebViews().at(-1)?.testID).toBe(player.testID);
+      expect(flatStyle(videoStickerWebViews().at(-1)!)).toMatchObject({ opacity: 1 });
+      await view.unmount();
+    }));
+
+  it('keeps the original video path when a sticker has no preview', async () => {
+    await renderMediaRow('reply', <NodeSeekVideoStickerHarness preview={false} />, { visibleRowKeys: [] });
+    await waitFor(() => expect(videoStickerWebViews()).toHaveLength(1));
+    expect(imageWasRendered(videoStickerFallbackUrl)).toBe(false);
   });
 
   it('settles video-sticker readiness and iframe load before admitting the next resource', async () => {
@@ -3379,6 +3450,192 @@ describe('topic block image loading', () => {
       mockReleaseReadNetworkGeneration.mock.invocationCallOrder[0]
     );
     expect(mockReleasedVideoPlayerAccesses).toBe(0);
+  });
+
+  it('prepares a nearby native sticker but starts playback only once the visible row stops moving', async () =>
+    withFakeMediaTimers(async () => {
+      const available = jest
+        .spyOn(UIManager, 'hasViewManagerConfig')
+        .mockImplementation((name) => name === 'WzWebmSticker');
+      try {
+        const row = (visible: boolean, paused = false) => (
+          <MediaViewportRow rowKey="reply" visibleRowKeys={visible ? ['reply'] : []} paused={paused}>
+            <MediaScrollProbe />
+            <NodeSeekVideoStickerHarness />
+            <NodeSeekVideoStickerHarness src="https://www.nodeseek.com/static/image/sticker/other/13.webm" />
+          </MediaViewportRow>
+        );
+        const view = await render(row(false));
+        const native = view.getByTestId(/^topic-native-sticker-/);
+        const move = () => fireEvent(view.getByTestId('media-scroll'), 'touchMove');
+        await fireEvent(native, 'stickerReady');
+        await advanceMediaTimers(400);
+        expect(native.props.playing).toBe(false);
+        await move();
+        await view.rerender(row(true));
+        await advanceMediaTimers(45);
+        await move();
+        await advanceMediaTimers(45);
+        expect(native.props.playing).toBe(false);
+        await view.rerender(row(true, true));
+        await advanceMediaTimers(100);
+        expect(native.props.playing).toBe(false);
+        await move();
+        await view.rerender(row(true));
+        await advanceMediaTimers(90);
+        expect(native.props.playing).toBe(true);
+        await move();
+        expect(view.getByTestId(/^topic-native-sticker-/)).toBe(native);
+        expect(native.props.playing).toBe(true);
+        expect(videoStickerWebViews()).toHaveLength(0);
+        await advanceMediaTimers(320);
+        expect(videoStickerWebViews()).toHaveLength(1);
+        await view.unmount();
+      } finally {
+        available.mockRestore();
+      }
+    }));
+
+  it('drops a prepared sticker outside the window and defers browser fallback until a real stop', async () =>
+    withFakeMediaTimers(async () => {
+      const available = jest
+        .spyOn(UIManager, 'hasViewManagerConfig')
+        .mockImplementation((name) => name === 'WzWebmSticker');
+      try {
+        const row = (visible: boolean, nearby = true) => (
+          <MediaViewportRow
+            rowKey="reply"
+            viewportRowKeys={nearby ? ['reply'] : []}
+            visibleRowKeys={visible ? ['reply'] : []}
+          >
+            <MediaScrollProbe />
+            <NodeSeekVideoStickerHarness />
+          </MediaViewportRow>
+        );
+        const view = await render(row(false));
+        const first = view.getByTestId(/^topic-native-sticker-/);
+        const stale = first.props.onStickerUnsupported;
+        await fireEvent(first, 'stickerReady');
+        await view.rerender(row(false, false));
+        expect(view.queryByTestId(/^topic-native-sticker-/)).toBeNull();
+        await act(() => stale());
+        await view.rerender(row(false));
+        const next = view.getByTestId(/^topic-native-sticker-/);
+        await act(() => stale());
+        expect(view.getByTestId(/^topic-native-sticker-/)).toBe(next);
+        await fireEvent(next, 'stickerUnsupported');
+        await advanceMediaTimers(320);
+        expect(videoStickerWebViews()).toHaveLength(0);
+        await fireEvent(view.getByTestId('media-scroll'), 'touchMove');
+        await view.rerender(row(true));
+        await advanceMediaTimers(200);
+        expect(videoStickerWebViews()).toHaveLength(0);
+        await advanceMediaTimers(120);
+        expect(videoStickerWebViews()).toHaveLength(1);
+        await view.unmount();
+      } finally {
+        available.mockRestore();
+      }
+    }));
+
+  it('reuses the same native sticker source while each reply has its own playback and lifetime', async () => {
+    const available = jest
+      .spyOn(UIManager, 'hasViewManagerConfig')
+      .mockImplementation((name) => name === 'WzWebmSticker');
+    try {
+      const rows = (keys: string[], visible: string[]) => (
+        <MediaCoordinatorRows
+          rows={keys.map((rowKey) => ({ rowKey, content: <NodeSeekVideoStickerHarness /> }))}
+          visibleRowKeys={visible}
+        />
+      );
+      const keys = ['one', 'two', 'three'];
+      const view = await render(rows(keys, ['one', 'two']));
+      const animations = () => view.getAllByTestId(/^topic-native-sticker-/);
+      for (let i = 0; i < keys.length; i++) {
+        await waitFor(() => expect(animations()).toHaveLength(i + 1));
+        await fireEvent(animations()[i]!, 'stickerReady');
+      }
+      const [first, second, third] = animations();
+      expect(second!.props.source).toEqual(first!.props.source);
+      expect(third!.props.source).toEqual(first!.props.source);
+      expect(animations().map((row) => row.props.playing)).toEqual([true, true, false]);
+      await view.rerender(rows(['two', 'three'], ['two', 'three']));
+      expect(animations()[0]).toBe(second);
+      expect(animations()[1]).toBe(third);
+      expect(animations().map((row) => row.props.playing)).toEqual([true, true]);
+      expect(videoStickerWebViews()).toHaveLength(0);
+      await view.unmount();
+    } finally {
+      available.mockRestore();
+    }
+  });
+
+  it('plays a supported transparent sticker natively and releases its media slot on the first frame', async () => {
+    const available = jest
+      .spyOn(UIManager, 'hasViewManagerConfig')
+      .mockImplementation((name) => name === 'WzWebmSticker');
+    try {
+      const view = await renderMediaRow(
+        'native-sticker',
+        <>
+          <MediaLeaseBlockers count={3} />
+          <NodeSeekVideoStickerHarness />
+          <NodeSeekImageStickerHarness src={trailingStickerUrl} />
+        </>
+      );
+      await act(() => latestImageProps(videoStickerFallbackUrl).onDisplay?.());
+      const animation = view.getByTestId(/^topic-native-sticker-/);
+      expect(animation.props.source.uri).toBe('https://www.nodeseek.com/static/image/sticker/emoji/13.webm');
+      expect(animation.props.source.headers.Accept).toContain('video/webm');
+      expect(imageWasRendered(trailingStickerUrl)).toBe(false);
+      await fireEvent(animation, 'stickerReady');
+      await waitFor(() => expect(imageWasRendered(trailingStickerUrl)).toBe(true));
+      expect(view.getByTestId(/^topic-native-sticker-/)).toBe(animation);
+      expectNoCalls({ mockWebView, mockReplaceMediaSource });
+    } finally {
+      available.mockRestore();
+    }
+  });
+
+  it('sends other sticker paths directly to Chromium even when the native decoder is available', async () => {
+    const available = jest
+      .spyOn(UIManager, 'hasViewManagerConfig')
+      .mockImplementation((name) => name === 'WzWebmSticker');
+    try {
+      const view = await render(
+        <NodeSeekVideoStickerHarness src="https://www.nodeseek.com/static/image/sticker/other/13.webm" />
+      );
+      expect(view.queryByTestId(/^topic-native-sticker-/)).toBeNull();
+      expect(videoStickerWebViews()).toHaveLength(1);
+    } finally {
+      available.mockRestore();
+    }
+  });
+
+  it('keeps the preview and switches to Chromium if the native sticker decoder declines the clip', async () => {
+    const available = jest
+      .spyOn(UIManager, 'hasViewManagerConfig')
+      .mockImplementation((name) => name === 'WzWebmSticker');
+    try {
+      const view = await render(<NodeSeekVideoStickerHarness />);
+      const preview = latestImageProps(videoStickerFallbackUrl);
+      const native = view.getByTestId(/^topic-native-sticker-/);
+      const staleReady = native.props.onStickerReady;
+      await fireEvent(native, 'stickerUnsupported');
+      expect(view.queryByTestId(/^topic-native-sticker-/)).toBeNull();
+      expect(latestImageProps(videoStickerFallbackUrl).source).toBe(preview.source);
+      await act(() => staleReady());
+      expect(flatStyle(videoStickerWebViews().at(-1)!)).toMatchObject({ opacity: 0 });
+      await act(() =>
+        videoStickerWebViews()
+          .at(-1)!
+          .onMessage?.({ nativeEvent: { data: 'wz-video-sticker-ready' } })
+      );
+      expect(flatStyle(videoStickerWebViews().at(-1)!)).toMatchObject({ opacity: 1 });
+    } finally {
+      available.mockRestore();
+    }
   });
 
   it('renders transparent NodeSeek video stickers in Chromium without native player churn', async () => {

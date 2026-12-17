@@ -27,12 +27,14 @@ export function useTopicReplyEdgeLoad({
   active,
   read,
   startIndex,
+  endIndex,
   list
 }: {
   active: boolean;
   read: EdgeRead;
   startIndex: number;
-  list: RefObject<FlashListRef<TopicListItem> | null>;
+  endIndex: number;
+  list: RefObject<Pick<FlashListRef<TopicListItem>, 'getLayout' | 'getFirstItemOffset'> | null>;
 }) {
   const scroll = useRef({ gesture: 'idle' as Gesture, offset: 0, correction: 0, cycleId: 0, start: '', end: '' });
   const loadOwner = useRef<object | null>(null);
@@ -106,6 +108,12 @@ export function useTopicReplyEdgeLoad({
           current.end === cursor
         )
           return;
+        // A scroll event queued before an append can still describe the previous bottom.
+        // Only accept a native extent that covers the last row of the current projection.
+        const last = list.current?.getLayout(endIndex);
+        if (!last) return;
+        const bottom = (list.current?.getFirstItemOffset() || 0) + last.y + last.height;
+        if (Math.round((bottom - contentSize.height) * PixelRatio.get()) > 0) return;
         current.end = cursor;
         load = read.loadMoreReplies;
       }
@@ -118,6 +126,7 @@ export function useTopicReplyEdgeLoad({
     },
     [
       active,
+      endIndex,
       list,
       read.loadMoreReplies,
       read.loadPreviousReplies,

@@ -248,6 +248,7 @@ describe('production startup Metro transform', () => {
       'src/app/AppComposition.tsx',
       'src/app/useAppStartupRuntime.ts',
       'src/app/notificationBackgroundTask.ts',
+      'src/platform/android/newTopicBackground.ts',
       'src/platform/diagnostics/diagnosticBootstrap.ts'
     ];
     const modules = await productionTransform(files);
@@ -256,6 +257,7 @@ describe('production startup Metro transform', () => {
     const stubs: Record<string, ModuleExports> = {
       expo: { registerRootComponent: () => events.push('root') },
       'expo-task-manager': { isTaskDefined: () => false, defineTask: () => events.push('task') },
+      'react-native': { AppRegistry: { registerHeadlessTask: (name: string) => events.push(name) } },
       'expo-splash-screen': {
         preventAutoHideAsync: () => {
           events.push('splash-prevent');
@@ -295,7 +297,13 @@ describe('production startup Metro transform', () => {
       return stubs[name] || {};
     };
     load('./index');
-    expect(events.filter((event) => !event.startsWith('splash-'))).toEqual(['diagnostics', 'task', 'handler', 'root']);
+    expect(events.filter((event) => !event.startsWith('splash-'))).toEqual([
+      'diagnostics',
+      'task',
+      'NewTopicSubscription',
+      'handler',
+      'root'
+    ]);
     expect(events.filter((event) => event.startsWith('splash-'))).toEqual(['splash-prevent', 'splash-options']);
     expect(events.indexOf('splash-options')).toBeLessThan(events.indexOf('root'));
     expect(hide).not.toHaveBeenCalled();

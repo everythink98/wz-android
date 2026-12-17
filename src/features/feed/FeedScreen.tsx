@@ -122,6 +122,7 @@ export const FeedScreen = memo(function FeedScreen({
   feedScope?: string;
   newTopics?: {
     count: number;
+    retryLabel?: string;
     loading: boolean;
     disabled?: boolean;
     onPress: () => void;
@@ -278,13 +279,18 @@ export const FeedScreen = memo(function FeedScreen({
     ]
   );
 
+  const supportsNewTopics = feedSource === 'linuxdo' && feedFilter === 'latest';
+  const hasNewTopicsHeader = Boolean(newTopics?.count || newTopics?.retryLabel || newTopics?.loading);
+  const updateNewTopicsPosition = useVisitCallback(listVisit, (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    if (!supportsNewTopics) return;
+    // Never add or remove the header above a reader who has already scrolled into the list.
+    // A fling can reach the top between two throttled samples. Its end event has the final position.
+    if (event.nativeEvent.contentOffset.y <= 1) setDeferredFor(undefined);
+    else if (!hasNewTopicsHeader) setDeferredFor(listVisit);
+  });
   const handleScroll = useVisitCallback(listVisit, (event: NativeSyntheticEvent<NativeScrollEvent>) => {
     const offsetY = Math.max(0, event.nativeEvent.contentOffset.y);
-    // Never add or remove the header above a reader who has already scrolled into the list.
-    if (feedSource === 'linuxdo' && feedFilter === 'latest') {
-      if (!offsetY) setDeferredFor(undefined);
-      else if (!newTopics?.count) setDeferredFor(listVisit);
-    }
+    updateNewTopicsPosition(event);
     updateCreateActionForScroll(event);
     if (shouldLoadMoreFeedFromScroll(event.nativeEvent)) {
       requestFeedLoadMore('scroll', offsetY);
@@ -506,10 +512,12 @@ export const FeedScreen = memo(function FeedScreen({
               onLoad={onFeedListLoad}
               onCommitLayoutEffect={showLoadingCover && visibleFeedItems.length ? onFeedRowsLayout : undefined}
               onScrollBeginDrag={handleScrollBeginDrag}
-              scrollEventThrottle={64}
+              onScrollEndDrag={supportsNewTopics ? updateNewTopicsPosition : undefined}
+              onMomentumScrollEnd={supportsNewTopics ? updateNewTopicsPosition : undefined}
+              scrollEventThrottle={supportsNewTopics ? 16 : 64}
               {...FEED_LIST_PERFORMANCE_PROPS}
               ListHeaderComponent={
-                feedSource === 'linuxdo' && feedFilter === 'latest' && !deferNewTopics && newTopics?.count ? (
+                supportsNewTopics && !deferNewTopics && hasNewTopicsHeader && newTopics ? (
                   <Pressable
                     accessibilityRole="button"
                     accessibilityState={{ busy: newTopics.loading }}
@@ -519,7 +527,7 @@ export const FeedScreen = memo(function FeedScreen({
                     style={styles.newTopicsBanner}
                   >
                     <Text accessibilityLiveRegion="polite" style={styles.newTopicsLabel}>
-                      {newTopics.loading ? '正在加载新帖…' : `查看 ${newTopics.count} 个新帖`}
+                      {newTopics.loading ? '正在加载新帖…' : (newTopics.retryLabel ?? `查看 ${newTopics.count} 个新帖`)}
                     </Text>
                   </Pressable>
                 ) : feedSource === 'nodeseek' && !allSourcesDisabled && carouselTopics?.length ? (
@@ -656,6 +664,9 @@ export const FeedScreen = memo(function FeedScreen({
       feedSource,
       handleScroll,
       handleScrollBeginDrag,
+      hasNewTopicsHeader,
+      supportsNewTopics,
+      updateNewTopicsPosition,
       listRef,
       loadMoreErrorMessage,
       loadMoreFailureSignal,

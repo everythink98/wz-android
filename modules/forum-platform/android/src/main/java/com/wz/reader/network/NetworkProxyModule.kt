@@ -35,6 +35,25 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 
+// MainActivity starts the provider while React boots. WebKit shares process startup
+// across calls, so the proxy worker can independently await readiness, even headless.
+fun startForumWebView(context: Context): CompletableFuture<Unit> {
+  val ready = CompletableFuture<Unit>()
+  try {
+    WebViewCompat.startUpWebView(
+      context.applicationContext,
+      WebViewStartUpConfig.Builder(ForkJoinPool.commonPool()).build(),
+      object : WebViewOutcomeReceiver<WebViewStartUpResult, WebViewStartupException> {
+        override fun onResult(result: WebViewStartUpResult) { ready.complete(Unit) }
+        override fun onError(error: WebViewStartupException) { ready.completeExceptionally(error) }
+      }
+    )
+  } catch (error: Exception) {
+    ready.completeExceptionally(error)
+  }
+  return ready
+}
+
 internal fun readDefaultWebViewUserAgentOnMainThread(
   isMainThread: Boolean,
   postToMainThread: (Runnable) -> Boolean,
@@ -339,16 +358,7 @@ class NetworkProxyModule(private val reactContext: ReactApplicationContext) : Re
           proxyServers.apply(owner, parsed) {
             // ProxyController can load the provider without starting Chromium. Newer
             // providers reject its blocking worker-thread calls until startup completes.
-            val webViewReady = CompletableFuture<WebViewStartUpResult>()
-            WebViewCompat.startUpWebView(
-              reactContext,
-              WebViewStartUpConfig.Builder(ForkJoinPool.commonPool()).build(),
-              object : WebViewOutcomeReceiver<WebViewStartUpResult, WebViewStartupException> {
-                override fun onResult(result: WebViewStartUpResult) { webViewReady.complete(result) }
-                override fun onError(error: WebViewStartupException) { webViewReady.completeExceptionally(error) }
-              }
-            )
-            webViewReady.get(10, TimeUnit.SECONDS)
+            startForumWebView(reactContext).get(10, TimeUnit.SECONDS)
             check(!invalidated) { "代理 bridge 已销毁" }
             if (parsed != null && !WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
               throw UnsupportedOperationException("当前 WebView 不支持应用代理")

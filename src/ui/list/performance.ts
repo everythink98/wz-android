@@ -16,6 +16,7 @@ export const TOPIC_LIST_PERFORMANCE_PROPS = {
 export const TOPIC_DETAIL_LIST_PERFORMANCE_PROPS = {
   overScrollMode: 'never' as const,
   disableScrollViewPanResponder: true,
-  drawDistance: 720,
+  // Keep a few short replies ready without mounting most of the next page in a single commit.
+  drawDistance: 360,
   maxItemsInRecyclePool: 40
 };

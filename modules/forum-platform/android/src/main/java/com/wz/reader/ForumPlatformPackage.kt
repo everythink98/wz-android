@@ -15,6 +15,7 @@ class ForumPlatformPackage : BaseReactPackage() {
   )
 
   private val bridges = mapOf(
+    "NewTopicBackgroundModule" to Bridge(NewTopicBackgroundModule::class.java, ::NewTopicBackgroundModule),
     "ApkInstallerModule" to Bridge(ApkInstallerModule::class.java, ::ApkInstallerModule),
     "ForumSearchCustomTabModule" to Bridge(ForumSearchCustomTabModule::class.java, ::ForumSearchCustomTabModule),
     "NotificationDigestModule" to Bridge(NotificationDigestModule::class.java, ::NotificationDigestModule),
@@ -30,6 +31,7 @@ class ForumPlatformPackage : BaseReactPackage() {
   override fun createViewManagers(reactContext: ReactApplicationContext): List<ViewManager<*, *>> =
     listOf(
       PreviewRegionImageViewManager(),
+      WebmStickerViewManager(),
       ComposerKeyboardHostManager(),
       SearchHistoryIconViewManager(),
       SearchHistoryFrameViewManager(),

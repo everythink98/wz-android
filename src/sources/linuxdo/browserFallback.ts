@@ -32,6 +32,7 @@ import {
   registerForumReadResponseEvidence
 } from '@/sources/forumSourceReadAttempt';
 import { LINUXDO_BASE_URL } from './protocol';
+import { linuxDoSubscription } from './preloadedData';
 import { LINUXDO_CREDIT_URL } from './credit';
 
 export type LinuxDoHiddenBrowserFailureReason =
@@ -73,7 +74,17 @@ async function fetchLinuxDoDirectly(
       }
       if (!canContainCloudflareChallengePage(response.headers)) return direct;
       const bodyText = await response.clone().text();
-      return isCloudflareChallengeResponse({ status: response.status, headers: response.headers, bodyText })
+      const embeddedTurnstile =
+        input === LINUXDO_BASE_URL + '/latest' &&
+        browserFetchIntentFromInit(init)?.owner === 'feed' &&
+        /cf-turnstile/i.test(bodyText) &&
+        !!linuxDoSubscription(response, bodyText);
+      return isCloudflareChallengeResponse({
+        status: response.status,
+        headers: response.headers,
+        bodyText,
+        embeddedTurnstile
+      })
         ? { ...direct, challenge: cloudflareChallengeDiagnostics(response, bodyText) }
         : direct;
     },

@@ -586,11 +586,22 @@ describe('NodeSeek reader', () => {
       // A response to vote 200 that identifies vote 201 cannot supply either floor.
       return Response.json({ id: id === '200' ? '201' : id, items: [{ id: 'a', text: 'Option' }] });
     });
-    const [{ getNodeSeekTopic, getNodeSeekReplies }, { sourceDiagnosticSummary }] = await Promise.all([
+    const [
+      { getNodeSeekTopic, getNodeSeekReplies, getNodeSeekLinkedPolls },
+      { sourceDiagnosticSummary },
+      { fillNodeSeekOpeningPolls, indexNodeSeekPolls }
+    ] = await Promise.all([
       import('./reader'),
-      import('@/platform/diagnostics/sourceDiagnosticSummary')
+      import('@/platform/diagnostics/sourceDiagnosticSummary'),
+      import('./topicParser')
     ]);
-    const topic = await getNodeSeekTopic('1', { fetcher, deferReplyPolls: true });
+    const opening = await getNodeSeekTopic('1', { fetcher, deferPolls: true });
+    expect(opening.pendingOpening).toEqual({ source: 'nodeseek', pollIds: ['100'] });
+    expect(opening.nodeSeekReplyPollIds).toEqual(['200', '201']);
+    expect(fetcher.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(['/post-1-1']);
+    if (opening.pendingOpening?.source !== 'nodeseek') throw new Error('Expected a pending opening poll');
+    const { polls } = await getNodeSeekLinkedPolls(opening.pendingOpening.pollIds, { fetcher });
+    const topic = fillNodeSeekOpeningPolls(opening, indexNodeSeekPolls(polls));
     expect(topic.polls?.[0].id).toBe('100');
     expect(topic.replies[0].polls?.map(({ id }) => id)).toEqual(['100']);
     expect(fetcher.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(['/post-1-1', '/api/vote/info/100']);

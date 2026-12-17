@@ -49,6 +49,8 @@ export const nativeTestTasks = {
       file === 'src/platform/android/secureRandom.ts' ||
       file === 'src/platform/notifications/notificationSystem.ts' ||
       file === 'src/ui/media/PreviewRegionImage.tsx' ||
+      file === 'src/ui/media/WebmSticker.tsx' ||
+      file === 'src/features/topic/rendering/contentMediaRenderers.tsx' ||
       file === 'src/features/topic/components/TopicContentBlock.tsx' ||
       file === 'src/features/topic/rendering/TerminalText.tsx' ||
       file === 'src/features/topic/rendering/TopicSplitDisclosure.tsx' ||
@@ -77,6 +79,8 @@ export const nativeTestTasks = {
       'ReaderFontsModuleTest',
       'ReaderFontRenderingTest',
       'ImageDownloadTest',
+      'WebmStickerTest',
+      'StickerFrameStoreTest',
       'FullscreenPlayerActivityEarlyExitTest',
       'TopicShareCaptureTest',
       'ApkInstallerSignerTest',

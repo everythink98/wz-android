@@ -311,6 +311,8 @@ export interface TopicDetail extends Topic, ForumPost {
   postType?: Reply['postType'];
   mediaReferrer?: MediaReferrerContext;
   replies: Reply[];
+  /** Optional reads still needed for this opening, scoped to the topic query. */
+  pendingOpening?: { source: 'yaohuo'; id: string; title: string } | { source: 'nodeseek'; pollIds: string[] };
   /** Vote links in this NodeSeek page whose data belongs to the first replies query. */
   nodeSeekReplyPollIds?: string[];
   replyCompleteness?: ReplyCompleteness;

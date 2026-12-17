@@ -43,12 +43,18 @@ module.exports = function withForumPlatform(config) {
     return config;
   });
   return withMainActivity(config, (config) => {
-    const hook = 'com.wz.reader.ReaderTypeface.register(resources)';
-    const { contents } = config.modResults;
-    if (contents.includes(hook)) return config;
+    const hooks = [
+      'com.wz.reader.ReaderTypeface.register(resources)',
+      'com.wz.reader.startForumWebView(applicationContext)'
+    ];
+    let { contents } = config.modResults;
     const superCall = /^([ \t]*)super\.onCreate\(null\)$/m;
-    if (!superCall.test(contents)) throw new Error('无法注册阅坛字体：MainActivity 模板不匹配。');
-    config.modResults.contents = contents.replace(superCall, (match, indent) => indent + hook + '\n' + match);
+    for (const hook of hooks) {
+      if (contents.includes(hook)) continue;
+      if (!superCall.test(contents)) throw new Error('无法初始化阅坛：MainActivity 模板不匹配。');
+      contents = contents.replace(superCall, (match, indent) => indent + hook + '\n' + match);
+    }
+    config.modResults.contents = contents;
     return config;
   });
 };

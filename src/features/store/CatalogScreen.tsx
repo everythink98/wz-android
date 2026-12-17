@@ -1,14 +1,13 @@
 import { useQuery } from '@tanstack/react-query';
 import { SearchX, ShoppingBag } from 'lucide-react-native';
-import { useState } from 'react';
-import { Keyboard, ScrollView, View, useWindowDimensions } from 'react-native';
-import type { StoreFilters, StoreSort } from '@/domain/store/catalog';
+import { useRef, useState } from 'react';
+import { Keyboard, ScrollView, View, type FlatList } from 'react-native';
+import type { StoreFilters, StoreProduct, StoreSort } from '@/domain/store/catalog';
 import { AppButton } from '@/ui/controls/ButtonControls';
 import { EmptyText, LoadingState, RecoverableEmptyState } from '@/ui/controls/FeedbackStates';
-import { PillRail } from '@/ui/controls/SelectionControls';
 import { useReaderThemeStyles } from '@/ui/theme/ReaderStyleProvider';
-import { CatalogFilterSheet, type CatalogFilters } from './CatalogFilters';
-import { CatalogSearch, CatalogToolbar } from './CatalogToolbar';
+import { hasCatalogFilters, type CatalogFilters } from './CatalogFilters';
+import { AppliedCatalogFilters, CatalogSearch, CatalogToolbar, CatalogTopBar } from './CatalogToolbar';
 import { ProductList, useCanGrid } from './ProductList';
 import { useStore } from './StoreContext';
 import { createCatalogStyles } from './catalogStyles';
@@ -26,14 +25,13 @@ export function CatalogScreen({
 }) {
   const { gateway, user, status, active, isCurrent, queryKey, connect } = useStore();
   const { styles } = useReaderThemeStyles(createCatalogStyles);
-  const { height } = useWindowDimensions();
+  const products = useRef<FlatList<StoreProduct>>(null);
   const canGrid = useCanGrid();
-  const [search, setSearch] = useState(query.trim());
+  // null closes the search field. An empty string keeps it open without filtering.
+  const [search, setSearch] = useState(query.trim() || null);
   const [categoryId, setCategoryId] = useState<string>();
   const [sort, setSort] = useState<StoreSort>('default');
   const [filters, setFilters] = useState<CatalogFilters>({});
-  const [filterOpen, setFilterOpen] = useState(false);
-  if (!active && filterOpen) setFilterOpen(false);
   const [grid, setGrid] = useState(!query.trim());
   const readable = !!status?.features.publicBrowse && !!status.features.productListRead;
   const categories = useQuery({
@@ -54,54 +52,32 @@ export function CatalogScreen({
     ({ pageParam, signal }) => gateway.products(params, pageParam, signal)
   );
 
-  function submit(term: string) {
-    if (term === search) list.onRefresh();
-    else {
-      onSearchChange?.();
-      if (!term || !search) setGrid(!term);
-      setSearch(term);
-    }
+  function submit(term: string | null) {
+    if (term === search) return list.onRefresh();
+    if (term || search) onSearchChange?.();
+    if (!!term !== !!search) setGrid(!term);
+    setSearch(term);
   }
   function refreshCategories() {
     if (active && isCurrent() && readable) void categories.refetch({ cancelRefetch: false });
   }
-  if (!readable) return <EmptyText text={status?.message || '商品列表暂时不可用'} />;
+  if (!readable)
+    return (
+      <>
+        <CatalogTopBar />
+        <EmptyText text={status?.message || '商品列表暂时不可用'} />
+      </>
+    );
 
-  const tabs = categories.data?.map(({ id, name }) => ({ value: id, label: name })) ?? [];
-  const entry = tabs.findIndex((tab) => tab.label === categoryName);
-  if (entry > 0) tabs.unshift(...tabs.splice(entry, 1));
-  const controls = (
-    <View>
-      {categories.isError && !missingCategory ? (
-        <AppButton label="重新加载分类" variant="ghost" onPress={refreshCategories} />
-      ) : null}
-      {tabs.length > 0 || categories.isPending ? (
-        <View style={styles.categories}>
-          <PillRail
-            compactTabs
-            variant="tabs"
-            items={[{ value: '', label: '全部' }, ...tabs]}
-            value={selected?.id ?? (missingCategory ? 'missing' : '')}
-            testIDPrefix="store-category"
-            onChange={setCategoryId}
-          />
-        </View>
-      ) : null}
-      <CatalogToolbar
-        sort={sort}
-        filters={filters}
-        grid={grid}
-        onSort={setSort}
-        onToggleGrid={canGrid ? () => setGrid(!grid) : undefined}
-        onFilter={() => {
-          if (!isCurrent()) return;
-          Keyboard.dismiss();
-          setFilterOpen(true);
-        }}
-        onChange={setFilters}
-      />
-    </View>
-  );
+  const filtered = hasCatalogFilters(filters);
+  const retryCategories = categories.isError && !missingCategory;
+  const header =
+    filtered || retryCategories ? (
+      <>
+        {retryCategories ? <AppButton label="重新加载分类" variant="ghost" onPress={refreshCategories} /> : null}
+        {filtered ? <AppliedCatalogFilters filters={filters} onChange={setFilters} /> : null}
+      </>
+    ) : undefined;
   const gate = needsConnection ? (
     <RecoverableEmptyState message="连接士多后即可搜索商品" actionLabel="连接士多" onAction={() => connect(search)} />
   ) : missingCategory ? (
@@ -117,55 +93,62 @@ export function CatalogScreen({
       />
     )
   ) : null;
-  const scrollControls = height < 480;
-  const filtered = filters.inStock || filters.priceMin !== undefined || filters.priceMax !== undefined;
   return (
     <View style={styles.screen}>
-      <View style={styles.search}>
-        <CatalogSearch search={search} onSubmit={submit} />
-      </View>
+      <CatalogTopBar
+        searchOpen={search !== null}
+        onToggleSearch={() => {
+          Keyboard.dismiss();
+          submit(search === null ? '' : null);
+        }}
+        onTop={gate ? undefined : () => products.current?.scrollToOffset({ offset: 0, animated: false })}
+      />
+      {search !== null ? (
+        <View style={styles.search}>
+          <CatalogSearch search={search} onSubmit={submit} />
+        </View>
+      ) : null}
+      <CatalogToolbar
+        categories={categories.data ?? []}
+        categoryId={missingCategory ? undefined : (selected?.id ?? '')}
+        onCategory={setCategoryId}
+        sort={sort}
+        onSort={setSort}
+        filters={filters}
+        onChange={setFilters}
+        grid={grid}
+        onToggleGrid={canGrid ? () => setGrid(!grid) : undefined}
+      />
       {gate ? (
-        <ScrollView keyboardShouldPersistTaps="handled">
-          {controls}
+        <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.products}>
+          {header}
           {gate}
         </ScrollView>
       ) : (
-        <>
-          {!scrollControls && controls}
-          <ProductList
-            key={JSON.stringify(params)}
-            list={list}
-            onRefresh={refreshCategories}
-            grid={canGrid && grid}
-            header={scrollControls ? controls : undefined}
-            empty={
-              filtered || search ? (
-                <StoreEmpty
-                  icon={SearchX}
-                  text="没有符合条件的商品"
-                  action={
-                    filtered
-                      ? { label: '清除筛选', onPress: () => setFilters({}) }
-                      : { label: '清空搜索', onPress: () => submit('') }
-                  }
-                />
-              ) : (
-                <StoreEmpty icon={ShoppingBag} text="暂无在售商品" />
-              )
-            }
-          />
-        </>
-      )}
-      {filterOpen ? (
-        <CatalogFilterSheet
-          filters={filters}
-          onClose={() => setFilterOpen(false)}
-          onApply={(next) => {
-            setFilters(next);
-            setFilterOpen(false);
-          }}
+        <ProductList
+          ref={products}
+          key={JSON.stringify(params)}
+          list={list}
+          onRefresh={refreshCategories}
+          grid={canGrid && grid}
+          header={header}
+          empty={
+            filtered || search ? (
+              <StoreEmpty
+                icon={SearchX}
+                text="没有符合条件的商品"
+                action={
+                  filtered
+                    ? { label: '清除筛选', onPress: () => setFilters({}) }
+                    : { label: '清空搜索', onPress: () => submit('') }
+                }
+              />
+            ) : (
+              <StoreEmpty icon={ShoppingBag} text="暂无在售商品" />
+            )
+          }
         />
-      ) : null}
+      )}
     </View>
   );
 }

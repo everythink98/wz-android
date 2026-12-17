@@ -291,8 +291,9 @@ export async function getYaohuoTopicDirect({
   topic,
   yaohuoFetcher,
   signal,
-  timeoutMs
-}: YaohuoReadOptions & { topic: Topic }): Promise<TopicDetail> {
+  timeoutMs,
+  deferFavorite
+}: YaohuoReadOptions & { topic: Topic; deferFavorite?: boolean }): Promise<TopicDetail> {
   const id = topicIdValue(topic.id);
   const topicUrl = topic.url || `${YAOHUO_BASE_URL}/bbs-${id}.html`;
   const { page: topicPage, root } = await fetchYaohuoDocument(topicUrl, yaohuoFetcher, { signal, timeoutMs });
@@ -307,16 +308,10 @@ export async function getYaohuoTopicDirect({
     if (restored !== pagePoll) detail = { ...detail, polls: [restored] };
   }
 
-  const favorite = await getYaohuoFavoriteState({
-    id,
-    title: detail.title || topic.title,
-    yaohuoFetcher,
-    signal,
-    timeoutMs
-  }).catch((error) => {
-    if (signal?.aborted) throw error;
-    return null;
-  });
+  const title = detail.title || topic.title;
+  const favorite = deferFavorite
+    ? { pendingOpening: { source: 'yaohuo' as const, id, title } }
+    : await getYaohuoTopicFavorite({ id, title, yaohuoFetcher, signal, timeoutMs });
 
   const result = {
     ...detail,
@@ -351,6 +346,14 @@ export async function getYaohuoTopicDirect({
         hasDegradation: true
       })
     : mergedResult;
+}
+
+// A failed optional lookup must not replay a topic read or confirm a bookmark action.
+export function getYaohuoTopicFavorite(options: Parameters<typeof getYaohuoFavoriteState>[0]) {
+  return getYaohuoFavoriteState(options).catch((error) => {
+    if (options.signal?.aborted) throw error;
+    return null;
+  });
 }
 
 export async function getYaohuoFavoriteState({
