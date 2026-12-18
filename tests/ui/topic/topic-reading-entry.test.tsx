@@ -510,6 +510,7 @@ describe('topic reading entry', () => {
     async (sole) => {
       let now = 0;
       const topic = { ...firstTopic, source: 'linuxdo' as const, replyCount: 100 };
+      const openingReply = { ...firstReply, floor: 2 };
       const reading = createDiscourseReadingRuntime({
         queryClient: appQueryClient,
         scope: () => 'alice',
@@ -519,18 +520,21 @@ describe('topic reading entry', () => {
       const getTopic = jest.fn<TestGetTopic>(async () => ({
         ...firstDetail,
         ...topic,
-        replies: [{ ...firstReply, floor: 2 }],
+        replies: [openingReply],
         replyCompleteness: 'complete'
       }));
-      const getReplies = jest.fn<TestGetReplies>(async () => ({
-        items: [{ ...firstReply, floor: 58 }],
-        currentPage: 3,
-        previousPage: 2,
-        previousOffset: 30,
-        currentOffset: 50,
-        nextPage: null,
-        hasMore: false
-      }));
+      const getReplies = jest.fn<TestGetReplies>(async ({ position }) => {
+        if (position.kind === 'start') return lastReplyPage([openingReply], 1);
+        return {
+          items: [{ ...firstReply, floor: 58 }],
+          currentPage: 3,
+          previousPage: 2,
+          previousOffset: 30,
+          currentOffset: 50,
+          nextPage: null,
+          hasMore: false
+        };
+      });
       const registration = Promise.withResolvers<undefined>();
       const gateway = {
         reading,
@@ -544,6 +548,10 @@ describe('topic reading entry', () => {
       await actAndWait(() =>
         expect(first.result.current.controller.locateReply({ floor: 58 })).resolves.toBe('completed')
       );
+      await waitForState(() => expect(first.result.current.controller.topicReplies[0]?.floor).toBe(58));
+      expect(getReplies.mock.calls.map(([request]) => request.position)).toEqual([
+        { kind: 'target', target: { floor: 58 } }
+      ]);
       const session = reading.begin(topic.id);
       session.active(true);
       session.visible([58], { floor: 58 });

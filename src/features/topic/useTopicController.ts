@@ -291,10 +291,9 @@ export function useTopicController({
   );
   const replyWindowScope = JSON.stringify([topicQueryKey, repliesReadPlan.cacheScope]);
   const replyOrderScope = JSON.stringify(sharedRepliesQueryKey);
-  const repliesQueryKey =
-    centeredWindowOrders.scope === replyWindowScope && centeredWindowOrders.orders.includes(replyOrder)
-      ? scopedRepliesQueryKey
-      : sharedRepliesQueryKey;
+  const usesScopedWindow =
+    centeredWindowOrders.scope === replyWindowScope && centeredWindowOrders.orders.includes(replyOrder);
+  const repliesQueryKey = usesScopedWindow ? scopedRepliesQueryKey : sharedRepliesQueryKey;
   const entryKey = hashKey(topicQueryKey);
   const admittedVisit = routeKey ? entryPrefetch?.getVisit(routeKey, entryKey) : undefined;
   const [wholeTopicRevision, setWholeTopicRevision] = useState(0);
@@ -767,6 +766,7 @@ export function useTopicController({
     ordinaryLinuxDoTopic &&
     readingEntry.ready &&
     !entrySettled &&
+    !usesScopedWindow &&
     !targetReply &&
     cachedReplyPages?.pages[0] &&
     previousReplyPage(cachedReplyPages.pages[0], cachedReplyPages.pages)
